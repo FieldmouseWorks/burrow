@@ -69,6 +69,20 @@ fn policy() -> HashSet<String> {
     }
     texts.push(STUCK.into());
     texts.extend(Stuck::ALL.map(|s| s.told().to_string()));
+    let marks = [MARK.to_string()];
+    texts.push(review(&Review {
+        owner: MARK,
+        repo: MARK,
+        number: 0,
+        title: MARK,
+        base: MARK,
+        layout: MARK,
+        quoted: MARK,
+        rules: MARK,
+        house: MARK,
+        secret: &marks,
+        prior: MARK,
+    }));
     let mut windows = HashSet::new();
     for text in texts {
         for piece in text.split(MARK) {
@@ -189,6 +203,58 @@ fn a_copy_of_the_briefs_text_is_found() {
         found.iter().any(|f| f.contains("caller.py:2:")),
         "{found:?}"
     );
+}
+
+/// The review brief for fixed inputs, as tests/golden/review.txt holds it.
+fn sample_review() -> String {
+    let secret = ["secrets/db.yaml".to_string()];
+    review(&Review {
+        owner: "Sam",
+        repo: "sam/r",
+        number: 5,
+        title: "Use eval",
+        base: "main",
+        layout: "The PR's head is checked out in head/, the commit it branched off main at in base/, and changes.diff is the change between them.",
+        quoted: &quote("Adds a helper.\n\nWhy not Rust: quicker to write"),
+        rules: "- a rule",
+        house: "- a house rule",
+        secret: &secret,
+        prior: "- src/app.py:3: [P1] old\n  > it's fine",
+    })
+}
+
+#[test]
+fn the_review_brief_is_the_golden_one() {
+    let golden = burrow_test::manifest_dir!().join("tests/golden/review.txt");
+    let got = sample_review();
+    if std::env::var_os("BURROW_BLESS").is_some() {
+        fs::write(&golden, &got).unwrap();
+    }
+    assert_eq!(got, fs::read_to_string(&golden).unwrap());
+}
+
+#[test]
+fn the_review_brief_grades_four_severities_and_says_what_isnt_posted() {
+    let b = sample_review();
+    for grade in ["- \"P0\": ", "- \"P1\": ", "- \"P2\": ", "- \"P3\": "] {
+        assert!(b.contains(grade), "{grade}");
+    }
+    // Empty inputs read as none, never as a blank the look could fill.
+    let empty = review(&Review {
+        owner: "Sam",
+        repo: "sam/r",
+        number: 1,
+        title: "t",
+        base: "main",
+        layout: "L.",
+        quoted: "(none)",
+        rules: " ",
+        house: "",
+        secret: &[],
+        prior: "",
+    });
+    assert_eq!(empty.matches("\n(none)\n").count(), 4, "{empty}");
+    assert!(!empty.contains("secrets"), "{empty}");
 }
 
 #[test]
