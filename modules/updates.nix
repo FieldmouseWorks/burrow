@@ -748,8 +748,8 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "${updateTool}/bin/${update}";
-          # A tree that fails a VM test is a verdict (crates/burrow-update's VERDICT),
-          # kept as the unit's success: burrow-events would retry a failed
+          # A tree whose VM test or activation failed is a verdict (crates/burrow-update's
+          # VERDICT), kept as the unit's success: burrow-events would retry a failed
           # unit on the same trees, and burrow-units hand it to a second job.
           SuccessExitStatus = "3";
           # The run keeps its own limit, and is killed (SIGKILL) past it:

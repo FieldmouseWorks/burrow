@@ -231,7 +231,9 @@ impl Run<'_> {
     fn steps(&mut self) -> Step {
         self.begin()?;
         self.bump()?;
+        self.activation_failed()?;
         self.build()?;
+        self.activation_failed()?;
         self.replaces()?;
         self.already()?;
         self.vm_tests()?;
@@ -240,14 +242,30 @@ impl Run<'_> {
         self.put_up()
     }
 
+    /// A main or bump whose tree already failed activation and reverted
+    /// isn't tried again until main or an input it was built from changes
+    /// (or `--force` forgets what failed before).
+    fn activation_failed(&self) -> Step {
+        if self.changed && self.cfg.train.is_some() {
+            return Ok(());
+        }
+        if !self.memo.activation_failed(&self.main) {
+            return Ok(());
+        }
+        let what = self.what()?;
+        Err(self.verdict(&format!(
+            "{what} already failed activation; waiting for main or an input to change"
+        )))
+    }
+
     /// Says what the run did, and ends it: 1 when it failed, 0 otherwise.
     pub(crate) fn end(&self, outcome: Outcome, message: &str) -> End {
         note(self.cfg, outcome, message, self.behind, self.off_main);
         End::Exit(if outcome == Outcome::Failed { 1 } else { 0 })
     }
 
-    /// Says a VM test failed the run's trees, which the memo keeps, and
-    /// ends it with [`VERDICT`].
+    /// Says a VM test or activation failed the run's trees, which the memo
+    /// keeps, and ends it with [`VERDICT`].
     pub(crate) fn verdict(&self, message: &str) -> End {
         note(
             self.cfg,

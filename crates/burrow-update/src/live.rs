@@ -139,12 +139,19 @@ impl Run<'_> {
                 return Err(e);
             }
             _ => {
-                let back = if self.back(&log) {
-                    "reverted"
+                let reverted = self.back(&log);
+                let (back, e) = if reverted {
+                    if let Err(Broke(why)) = self.memo.failed_activation(&self.main) {
+                        eprintln!("{}: {why}", cfg.update);
+                    }
+                    ("reverted", self.verdict("activation failed; reverted"))
                 } else {
-                    "a switch since replaced it, and stays"
+                    let back = "a switch since replaced it, and stays";
+                    (
+                        back,
+                        self.end(Outcome::Failed, &format!("activation failed; {back}")),
+                    )
                 };
-                let e = self.end(Outcome::Failed, &format!("activation failed; {back}"));
                 self.dispatch(
                     "activation",
                     &format!(

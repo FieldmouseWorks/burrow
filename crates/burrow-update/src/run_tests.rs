@@ -470,27 +470,6 @@ fn a_switch_that_went_pending_while_it_built_holds_it_and_stays() {
 }
 
 #[test]
-fn an_activation_that_fails_is_taken_back() {
-    let m = machine();
-    let (was, main) = (m.running(), m.main());
-    m.upstream("nixpkgs", &sha('c'));
-    fs::write(m.path("switch-rc"), "1").unwrap();
-    assert_eq!(go(&m), 1);
-    assert_eq!(
-        said(&m),
-        ("failed".into(), "activation failed; reverted".into())
-    );
-    assert_eq!((m.running(), m.main()), (was, main));
-    assert!(took_back(&m), "{}", m.did("calls"));
-    assert!(
-        fs::read_to_string(m.cfg.state.join("logs/switch.log"))
-            .unwrap()
-            .ends_with("a switch's own words\ntaken back\n")
-    );
-    assert!(jobs(&m).contains("failed during activation; reverted."));
-}
-
-#[test]
 fn unhealthy_after_the_switch_goes_straight_back() {
     let m = machine();
     let (was, main) = (m.running(), m.main());
@@ -897,6 +876,9 @@ fn a_machine_without_its_clone_makes_one() {
         format!("install -d -o sam -g users {}\n", m.dir.path().display())
     );
 }
+
+#[path = "run_activation_tests.rs"]
+mod activation;
 
 #[path = "run_train_tests.rs"]
 mod train;
