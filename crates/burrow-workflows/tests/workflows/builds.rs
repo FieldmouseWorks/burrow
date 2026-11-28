@@ -765,7 +765,7 @@ esac
     assert_ne!(fb.code, 0, "docs builds-fallback missed drop:\n{log}");
 }
 
-/// Both `.github/flake-check/run.sh` (compiler bootstrap) and the `docs` job's
+/// Both `.github/flake-check/run.sh` (runner bootstrap) and the `docs` job's
 /// `build` step retry transient upstream substituter failures across the full
 /// `3 10 25` second backoff window before failing, and stop immediately on a
 /// non-substituter failure.
@@ -774,26 +774,23 @@ fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
     let wf = wf();
     let docs = &wf["jobs"]["docs"];
 
-    // 1. run.sh compiler bootstrap: fails twice on upstream 503, succeeds on
+    // 1. run.sh runner bootstrap: fails twice on upstream 503, succeeds on
     //    attempt 3 (sleeps 3s, 10s); then fails all 4 attempts (sleeps 3s, 10s, 25s).
     for (fail_count, expect_ok, want_sleeps) in [
         (2usize, true, vec!["3", "10"]),
         (10usize, false, vec!["3", "10", "25"]),
     ] {
         let s = Scratch::default();
-        let compiler = s.join("fake-compiler");
-        fs::create_dir_all(compiler.join("bin")).unwrap();
-        crate::harness::executable(
-            &compiler.join("bin/rustc"),
-            "while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '#!/bin/sh\\nexit 0\\n' > \"$out\"\nchmod +x \"$out\"\n",
-        );
+        let runner = s.join("fake-runner");
+        fs::create_dir_all(runner.join("bin")).unwrap();
+        crate::harness::executable(&runner.join("bin/burrow-flake-check"), "exit 0\n");
         let attempts = s.join("attempts");
         let sleeps = s.join("sleeps");
         write(&attempts, "0");
         write(&sleeps, "");
         s.stub("sleep", &format!("echo \"$1\" >> {}\n", sleeps.display()));
         s.stub(
-            "nix-build",
+            "nix",
             &format!(
                 r#"n=$(cat {a})
 n=$((n + 1))
@@ -803,10 +800,17 @@ if [ "$n" -le {fail_count} ]; then
   echo "error: unable to download 'https://cache.nixos.org/nar/x.nar.zst': HTTP error 503" >&2
   exit 1
 fi
-echo {c}
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --out-link ]; then
+    ln -s {r} "$2"
+    exit 0
+  fi
+  shift
+done
+exit 90
 "#,
                 a = attempts.display(),
-                c = compiler.display(),
+                r = runner.display(),
             ),
         );
         let temp = s.mkdtemp();

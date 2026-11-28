@@ -1,25 +1,26 @@
 # Only bootstrap glue. The policy lives in crates/burrow-flake-check.
-# Compile the workflow's pinned sources without Cargo or registry work. Never
-# reuse an executable a preceding step could have left in RUNNER_TEMP.
+# Build (or substitute from the build store) the workflow's pinned runner
+# package with Nix, keeping its store path rooted while it runs. Never reuse
+# an executable a preceding step could have left in RUNNER_TEMP.
 set -eo pipefail
 here=$(cd -- "${BASH_SOURCE[0]%/*}" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
 work=$(mktemp -d "$RUNNER_TEMP/runner.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-# Keep the compiler rooted.
-compiler_started=$SECONDS
-build_compiler() {
-  nix-build --extra-experimental-features 'nix-command flakes' "$here/compiler.nix" --out-link "$work/compiler"
+started=$SECONDS
+build_runner() {
+  nix build --extra-experimental-features 'nix-command flakes' --no-update-lock-file --out-link "$work/runner" "$repo#burrow-flake-check"
 }
 dropped=0
 delays=(3 10 25)
 upstream_try=0
 while true; do
-  if compiler=$(build_compiler 2>"$work/compiler.err"); then
-    cat "$work/compiler.err" >&2
+  if build_runner 2>"$work/runner.err"; then
+    cat "$work/runner.err" >&2
     break
   fi
-  cat "$work/compiler.err" >&2
-  grep -qE 'is required, but there is no substituter that can build it|some substitutes for the outputs of derivation .* failed|disabling binary cache ' "$work/compiler.err" || exit 1
+  cat "$work/runner.err" >&2
+  grep -qE 'is required, but there is no substituter that can build it|some substitutes for the outputs of derivation .* failed|disabling binary cache ' "$work/runner.err" || exit 1
   url=${BUILDS_SUBSTITUTER:-}; url=${url%%\?*}; url=${url%/}
   if [ "$dropped" = 0 ] && [ -n "$url" ] && URL="$url" awk '
     BEGIN { u = ENVIRON["URL"]; q = sprintf("%c", 39); u1 = q u q; u2 = q u "/" q }
@@ -30,7 +31,7 @@ while true; do
       index($0, "unable to download " q u "/") || index($0, "unable to download " u1) ||
       (index($0, "NAR for ") && (index($0, "fetched from " u1 " is incomplete") || index($0, "fetched from " u2 " is incomplete"))) { f = 1; exit 0 }
     END { exit !f }
-  ' "$work/compiler.err"; then
+  ' "$work/runner.err"; then
     rest=()
     for s in $(nix config show substituters 2>/dev/null || true); do
       u=${s%%\?*}; u=${u%/}
@@ -46,10 +47,5 @@ while true; do
   sleep "${delays[$upstream_try]}"
   upstream_try=$((upstream_try + 1))
 done
-printf 'flake-check: provisioned compiler in %ss\n' "$((SECONDS - compiler_started))"
-compile_started=$SECONDS
-# Rustup must not read a caller's rust-toolchain.toml. The edition is the
-# workspace's (crates/Cargo.toml), so Cargo, Clippy and this agree on the source.
-(cd -- "$work" && PATH="$compiler/bin:$PATH" "$compiler/bin/rustc" --edition=2024 "$here/../../crates/burrow-flake-check/src/main.rs" -o runner)
-printf 'flake-check: compiled runner in %ss\n' "$((SECONDS - compile_started))"
-"$work/runner" "$1"
+printf 'flake-check: built runner in %ss\n' "$((SECONDS - started))"
+"$work/runner/bin/burrow-flake-check" "$1"
