@@ -246,3 +246,52 @@ fn in_a_train_a_main_that_failed_activation_is_not_retried_until_main_moves() {
     );
     assert_ne!(m.running(), was);
 }
+
+#[test]
+fn main_moving_before_activation_failed_verdict_restarts_on_new_main() {
+    let m = machine();
+    let was = m.running();
+    let bad = merged(&m);
+    fs::write(m.path("switch-rc"), "1").unwrap();
+    assert_eq!(go(&m), VERDICT);
+
+    // Prepare a fixed commit in a separate clone, not yet pushed to origin.
+    let other = m.path("next");
+    m.git(
+        m.dir.path(),
+        &[
+            "clone",
+            "-q",
+            m.path("origin.git").to_str().unwrap(),
+            "next",
+        ],
+    );
+    fs::write(other.join("system.nix"), "{ fix = true; }\n").unwrap();
+    m.git(&other, &["add", "system.nix"]);
+    m.git(&other, &["commit", "-q", "-m", "fix activation"]);
+    let fixed = m.git(&other, &["rev-parse", "HEAD"]);
+    assert_ne!(fixed, bad);
+
+    // Push the fix to origin after begin() checks out `bad` so origin/main
+    // moves while this run still holds `self.main == bad`.
+    fs::remove_file(m.path("switch-rc")).unwrap();
+    let hook = m.cfg.work.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    burrow_test::executable(
+        &hook,
+        format!(
+            "#!/bin/sh\nrm -f \"$0\"\ngit -C '{}' push -q origin HEAD:main\n",
+            other.display()
+        ),
+    );
+
+    assert_eq!(go(&m), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "ok".into(),
+            format!("live and confirmed: main {}", &fixed[..7])
+        )
+    );
+    assert_ne!(m.running(), was);
+}

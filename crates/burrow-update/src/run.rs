@@ -252,6 +252,7 @@ impl Run<'_> {
         if !self.memo.activation_failed(&self.main) {
             return Ok(());
         }
+        self.still_main()?;
         let what = self.what()?;
         Err(self.verdict(&format!(
             "{what} already failed activation; waiting for main or an input to change"
