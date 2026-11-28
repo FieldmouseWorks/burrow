@@ -353,7 +353,7 @@ in
       };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 800 ''
+    burrow.claude.referenceMd = lib.mkOrder 800 ''
       ## Sandboxes, when a task wants one
 
       Any task can run in its own microVM instead: on a ZFS clone of the project,

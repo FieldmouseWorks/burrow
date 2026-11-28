@@ -208,7 +208,7 @@ in
       };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 702 ''
+    burrow.claude.referenceMd = lib.mkOrder 702 ''
       Read-only questions about this machine need no Claude: open an issue in
       ${cfg.repo} labelled `${cfg.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.authors)}), a question a line
       (`memory`, `units`, `crashes EXE [SINCE]`, `journal UNIT SINCE UNTIL`, `queue`, `why OWNER/REPO#N`, `deployed`,

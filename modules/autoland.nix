@@ -956,7 +956,7 @@ in
       staleMinutes = 120;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1050 ''
+    burrow.claude.referenceMd = lib.mkOrder 1050 ''
       ## Pull requests
 
       Every repo of ${lib.concatStringsSep ", " cfg.owners} merges its PRs on its own, through the

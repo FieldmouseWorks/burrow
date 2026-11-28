@@ -775,7 +775,7 @@ in
         ${config.burrow.scratchDir}.d = { mode = "0755"; inherit user; group = account.group; };
       };
 
-      burrow.claude.machineMd = lib.mkOrder 950 (''
+      burrow.claude.referenceMd = lib.mkOrder 950 (''
         ## Updates
 
         ${config.networking.hostName} keeps itself current; nobody runs updates by hand.
