@@ -578,7 +578,7 @@ fn a_switch_that_replaced_its_own_is_neither_kept_nor_taken_back() {
     // An activation that failed still did: it says another's switch stays.
     let m = machine();
     m.upstream("nixpkgs", &sha('c'));
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
     fs::write(m.path("replaced"), "").unwrap();
     assert_eq!(go(&m), 1);
     assert_eq!(

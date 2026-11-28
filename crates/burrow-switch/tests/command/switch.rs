@@ -282,12 +282,22 @@ fn an_activation_with_errors_or_past_its_deadline_isnt_kept() {
     assert_eq!(
         said(&m.switch(&["--toplevel", &two])),
         refused(
-            1,
+            5,
             "activation reported errors; it will revert in 10min unless you run box-confirm\n"
         )
     );
     // Still pending: the revert takes it back on schedule.
     assert_eq!(m.state("pending"), Some(format!("{two}\n")));
+    // Locked by another switch-to-configuration: transient (exit 1, not ACTIVATION).
+    let m = Machine::new(false);
+    m.set("exit-two", "11");
+    assert_eq!(
+        said(&m.switch(&["--toplevel", &two])),
+        refused(
+            1,
+            "activation reported errors; it will revert in 10min unless you run box-confirm\n"
+        )
+    );
     // Killed at its deadline, and the revert started.
     let m = Machine::new(false);
     let one = m.sys("one");
@@ -295,7 +305,7 @@ fn an_activation_with_errors_or_past_its_deadline_isnt_kept() {
     assert_eq!(
         said(&m.switch(&["--toplevel", &two])),
         refused(
-            1,
+            5,
             &format!(
                 "not kept: activating took too long for a 10min window, so it reverts to {one}\n"
             )

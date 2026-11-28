@@ -32,6 +32,11 @@ pub const DOWNGRADE: u8 = 3;
 /// pending is another: it changed nothing (HOST-update holds by it).
 pub const PENDING: u8 = 4;
 
+/// What a switch exits with when activation ran and failed or timed out
+/// (HOST-update remembers it once reverted, and does not blame the tree
+/// when the switch failed before activating).
+pub const ACTIVATION: u8 = 5;
+
 /// What switch-to-configuration exits with when someone else holds its
 /// lock: it changed nothing.
 const LOCKED: i32 = 11;
@@ -252,14 +257,22 @@ fn switch(
         complain(&format!(
             "not kept: activating took too long for a {within} window, so it reverts to {prev}"
         ));
-        return Ok(1);
+        return Ok(ACTIVATION);
     }
-    if exit_of(activated) != 0 {
+    let failed = match activated {
+        Ok(s) => match exit_of(Ok(s)) {
+            0 => None,
+            LOCKED => Some(1),
+            _ => Some(ACTIVATION),
+        },
+        Err(_) => Some(1),
+    };
+    if let Some(rc) = failed {
         complain(&format!(
             "activation reported errors; it will revert in {within} unless you run {}",
             cfg.confirm
         ));
-        return Ok(1);
+        return Ok(rc);
     }
     say(&format!("live: {}", new.display()));
     say(&format!(

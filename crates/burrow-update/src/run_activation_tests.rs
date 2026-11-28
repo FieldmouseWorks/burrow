@@ -13,7 +13,7 @@ fn an_activation_that_fails_is_taken_back() {
     let m = machine();
     let (was, main) = (m.running(), m.main());
     m.upstream("nixpkgs", &sha('c'));
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
     assert_eq!(go(&m), VERDICT);
     assert_eq!(
         said(&m),
@@ -34,7 +34,7 @@ fn a_main_that_failed_activation_is_not_tried_again_until_main_moves() {
     let m = machine();
     let was = m.running();
     let bad = merged(&m);
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
 
     // First run tries the commit, reverts, records it, hands it to a job,
     // and ends with VERDICT so its unit does not fail.
@@ -107,7 +107,7 @@ fn a_bump_that_failed_activation_waits_until_an_input_changes() {
     let m = machine();
     let was = m.running();
     m.upstream("nixpkgs", &sha('c'));
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
 
     assert_eq!(go(&m), VERDICT);
     assert_eq!(
@@ -152,7 +152,7 @@ fn a_partial_bump_that_failed_activation_is_not_retried_after_input_isolation() 
     m.upstream("burrow", &sha('e'));
     m.upstream("nixpkgs", &sha('c'));
     fs::write(m.home("build-breaks"), sha('e')).unwrap();
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
 
     assert_eq!(go(&m), VERDICT);
     assert_eq!(
@@ -175,7 +175,7 @@ fn in_a_train_a_main_that_failed_activation_is_not_retried_until_main_moves() {
     m.cfg.train = Some(train());
     let was = m.running();
     let bad = merged(&m);
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
     let none = || {
         let mut gh = Fake::default();
         takes_labels(&mut gh);
@@ -252,7 +252,7 @@ fn main_moving_before_activation_failed_verdict_restarts_on_new_main() {
     let m = machine();
     let was = m.running();
     let bad = merged(&m);
-    fs::write(m.path("switch-rc"), "1").unwrap();
+    fs::write(m.path("switch-rc"), "5").unwrap();
     assert_eq!(go(&m), VERDICT);
 
     // Prepare a fixed commit in a separate clone, not yet pushed to origin.
@@ -294,4 +294,52 @@ fn main_moving_before_activation_failed_verdict_restarts_on_new_main() {
         )
     );
     assert_ne!(m.running(), was);
+}
+
+#[test]
+fn a_pre_activation_switch_error_is_not_memoized_and_retries() {
+    let m = machine();
+    let was = m.running();
+    let target = merged(&m);
+    // Exit 1 means the switch failed before activating (for example, the
+    // revert couldn't arm and nothing went live), even though --abort exits 0.
+    fs::write(m.path("switch-rc"), "1").unwrap();
+
+    assert_eq!(go(&m), 1);
+    assert_eq!(
+        said(&m),
+        ("failed".into(), "switch failed; reverted".into())
+    );
+    assert_eq!(m.running(), was);
+    assert!(!m.cfg.state.join("activation-failed").exists());
+
+    // Once the switch recovers, the same commit is tried again and goes live.
+    fs::remove_file(m.path("switch-rc")).unwrap();
+    assert_eq!(go(&m), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "ok".into(),
+            format!("live and confirmed: main {}", &target[..7])
+        )
+    );
+    assert_ne!(m.running(), was);
+}
+
+#[test]
+fn an_activation_failure_whose_abort_fails_is_not_memoized() {
+    let m = machine();
+    merged(&m);
+    fs::write(m.path("switch-rc"), "5").unwrap();
+    fs::write(m.path("abort-fails"), "").unwrap();
+
+    assert_eq!(go(&m), 1);
+    assert_eq!(
+        said(&m),
+        (
+            "failed".into(),
+            "activation failed; abort failed; it reverts by itself".into()
+        )
+    );
+    assert!(!m.cfg.state.join("activation-failed").exists());
 }
