@@ -65,6 +65,11 @@ own, say), in seconds and without starting a Claude.
   - `contains REPO COMMIT`: whether a commit is an ancestor of the running
     input revision, using its repository identity and local history; unavailable
     or ambiguous history is reported as unknown
+  - `hotspots OWNER/REPO [SINCE]`: top 30 non-test code files on the
+    repository's default branch ranked by commits touching the file since
+    `SINCE` (`-60d` by default, up to `-366d`) times its current non-test line
+    count, using `burrow-house`'s file classification and line counter. Read-only
+    and on demand only, from local git history.
   - `usage [SINCE] [--totals]`: engine turns, tokens and cost; defaults to
     `-5h`. It leads with a table of totals by engine, by engine and role, by
     engine and project (the job's checkout) and by all three. The leading
@@ -220,7 +225,8 @@ into project jobs.
   context. A reply sent while a turn runs waits for it to finish.
 - **Done:** a turn that ends `proj done` closes the issue once its answer is
   posted, unless a reply is waiting or the issue changed since the job was
-  handed it (its title or text edited, a comment edited or deleted): then the
+  handed it (its title or text edited, a comment edited or deleted; a machine
+  author's own body edits to its own issue don't count): then the
   job is handed the issue as it stands instead. The stuck issue is excepted:
   the steward closes that. Reopen it to pick the work back up, as a fresh job from the
   issue as it stands. Closing it yourself, or taking the label off, ends the
