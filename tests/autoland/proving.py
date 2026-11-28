@@ -1,5 +1,5 @@
 """A proof check that's a build (proofBuilds) is the steward's own to build,
-with no Claude job: a unit of the machine user's that runs one `nix-store
+with no agent job: a unit of the machine user's that runs one `nix-store
 --realise --add-root` per derivation, all at once (heavy-slotted where the
 machine has heavy), its log beside them and how it ended in end.json, then
 kicks its repo's pass. That pass posts each check as its realise passed or
@@ -281,7 +281,7 @@ assert p.returncode == 0 and end(jid)["state"] == "done", p.stderr
 assert not os.path.exists(f"{tmp}/state/pass.lock"), "a build takes no pass's lock"
 print("proof builds' start: ok")
 
-# A pass over a PR whose vm check is a build: no Claude job, a build.
+# A pass over a PR whose vm check is a build: no agent job, a build.
 S.CFG["repos"]["sam/r"] = {"proofBuilds": {"vm": "checks.x86_64-linux.vm"}}
 VM = CI_GREEN + [{"__typename": "StatusContext", "context": "vm", "state": "PENDING", "description": ""}]
 BUILT = []
@@ -290,7 +290,7 @@ kept_outputs, kept_build = P.outputs, P.build
 
 def outputs(repo, pr, checks, st):
     drvs = {"vm": X + ".drv", "other": Y + ".drv"}
-    if not set(checks) <= drvs.keys():  # a Claude job's, with no attribute
+    if not set(checks) <= drvs.keys():  # an agent job's, with no attribute
         return None
     st["proofOutputs"] = {"for": None, "paths": sorted(drvs[c].removesuffix(".drv") for c in checks), "drvs": drvs, "at": C.NOW}
     return st["proofOutputs"]["paths"]
@@ -431,7 +431,7 @@ assert statuses() == [] and "Settled; the last build of vm crashed, so another s
 status, _ = run(clean(checks=VM), 1100)
 assert len(BUILT) == 2 and "Settled; building vm here again (the last one crashed)" in status, (status, BUILT)
 assert statuses() == [] and JOBS == [], WROTE
-# Its deadline is proofTimeout's, not a Claude job's.
+# Its deadline is proofTimeout's, not an agent job's.
 assert min(C.WAKE.values()) >= C.NOW + S.CFG["proofTimeout"] * 60, C.WAKE
 # A parked proof build awaiting policy restoration after its repo is
 # re-allowed is never treated as lost or broken, even across passes past the
@@ -454,7 +454,7 @@ assert "Settled; building vm here" in status and BUILT == [parked_jid], (status,
 finish(parked_jid, [X], 0)
 status, _ = run(clean(checks=VM), 1300)
 assert statuses()[0]["state"] == "success" and "verdict posted" in status and BUILT == [parked_jid], (status, WROTE, BUILT)
-# A Claude job from before its check had a build, on this head: stopped
+# An agent job from before its check had a build, on this head: stopped
 # while it's at work, and a build starts afresh, the job's lost answer and
 # retries not carried over; one that ended without its verdict, the same.
 for job_state, stopped in (("running", ["job-old"]), ("done", [])):
@@ -468,7 +468,7 @@ for job_state, stopped in (("running", ["job-old"]), ("done", [])):
     status, _ = run(clean(checks=VM), 700)
     assert STOPPED == stopped and len(BUILT) == 1 and "Settled; building vm here" in status, (job_state, status, STOPPED)
     assert "provedAgain" not in pr_state() and "again" not in status, pr_state()
-# The Claude jobs after a build start afresh too: the build's done isn't a
+# The agent jobs after a build start afresh too: the build's done isn't a
 # job that lost its answer, and their first is no second.
 fresh_pr_state()
 BUILT.clear()
@@ -546,7 +546,7 @@ finish(BUILT[0], [X, Y])
 S.CFG["repos"]["sam/r"] = {"proofBuilds": {"vm": "checks.x86_64-linux.vm"}}
 status, _ = run(clean(checks=VM), 900)
 assert [s["state"] for s in statuses()] == ["success"] and statuses("other") == [], (status, WROTE)
-# A Claude job that's posted one of its two checks is the same proof still:
+# An agent job that's posted one of its two checks is the same proof still:
 # nothing stops it, and no other starts.
 fresh_pr_state()
 STOPPED.clear()
@@ -611,57 +611,18 @@ assert C.machine({"proofJobs": {"VM": "Run it.", "x": "Run x."}, "proofBuilds": 
 print("proof builds' verdicts: ok")
 
 # An eval of a check takes minutes on a loaded machine, so the steward gives
-# it a deadline past that: the one it passes nix is what's asserted.
-eval_deadlines, real_nix = [], P.nix
-P.nix = lambda *a, timeout=60: (eval_deadlines.append(timeout) if a[0] == "nix" else None, "/nix/store/x.drv\n")[1]
-try:
-    P.derivations("sam/r", f"{tmp}/mirror", "refs/pr/1", "a" * 40, ["vm"])
-finally:
-    P.nix = real_nix
-assert eval_deadlines and min(eval_deadlines) >= 900, eval_deadlines
+# its eval unit a deadline past that: build.json's timeout is what's asserted.
+assert P.EVAL_TIMEOUT >= 900, P.EVAL_TIMEOUT
+srun_log = f"{tmp}/proving-srun.log"
+with open(f"{bin_dir}/systemd-run", "w") as f:
+    f.write(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {srun_log}\nexit 0\n")
+os.chmod(f"{bin_dir}/systemd-run", 0o755)
+fresh_pr_state()
+S.CFG["repos"]["sam/r"] = {"proofBuilds": {"vm": "checks.x86_64-linux.vm"}, "proofSlots": 1}
+jid_eval = P.start_eval("sam/r", {"number": 1, "headRefOid": "a" * 40}, ["vm"], "outputs", f"{tmp}/mirror")
+assert jid_eval and json.load(open(f"{tmp}/state/builds/{jid_eval}/build.json"))["timeout"] >= 900, jid_eval
+assert f"--property=RuntimeMaxSec={P.EVAL_TIMEOUT}s" in open(srun_log).read(), open(srun_log).read()
 print("proof eval deadline: ok")
-
-# The pass's own deadline bounds an eval, which is then counted against
-# nobody: a slow nix under a 2s pass deadline is cut at 2s, not run its 900s.
-slow_dir = f"{tmp}/slow-nix"
-os.makedirs(slow_dir)
-with open(f"{slow_dir}/nix", "w") as f:
-    f.write(f"#!{sys.executable}\nimport time\ntime.sleep(20)\n")
-os.chmod(f"{slow_dir}/nix", 0o755)
-kept_cfg_nix = S.CFG["nix"]
-S.CFG["nix"] = slow_dir
-try:
-    started = time.monotonic()
-    try:
-        with C.pass_deadline(2):
-            P.nix("nix", "eval", timeout=900)
-        raise AssertionError("the eval ran past the pass's deadline")
-    except C.Unavailable as e:
-        assert isinstance(e, P.Cut) and time.monotonic() - started < 10, (e, time.monotonic() - started)
-    # Outside a pass, the eval's own deadline still applies, and its expiry is a failure as before.
-    try:
-        P.nix("nix", timeout=2)
-        raise AssertionError("no timeout")
-    except subprocess.TimeoutExpired:
-        pass
-    # merged() is optional: with too little of the pass left, it isn't run at all.
-    real_nix_fn = P.nix
-    P.nix = lambda *a, **k: (_ for _ in ()).throw(AssertionError("merged ran its eval with too little pass left"))
-    try:
-        with C.pass_deadline(60):
-            assert P.merged("sam/r", {"number": 1, "headRefOid": "a" * 40, "baseRefName": "main"}, ["vm"], {}, "b" * 40) is None
-            # The deadline only stops a fresh eval: outputs already worked out
-            # for this head on this tip are served, with any time left.
-            cached = ["/nix/store/merged-out"]
-            key = ["a" * 40, "b" * 40, {"vm": C.repo_cfg("sam/r")["proofBuilds"]["vm"]}]
-            st = {"mergedOutputs": {"for": key, "paths": cached, "failed": False, "at": C.NOW}}
-            got = P.merged("sam/r", {"number": 1, "headRefOid": "a" * 40, "baseRefName": "main"}, ["vm"], st, "b" * 40)
-            assert got == cached, got
-    finally:
-        P.nix = real_nix_fn
-finally:
-    S.CFG["nix"] = kept_cfg_nix
-print("proof evals bounded by the pass: ok")
 
 P.outputs, P.build, C.gh = kept_outputs, kept_build, kept_gh
 del S.CFG["repos"]["sam/r"]

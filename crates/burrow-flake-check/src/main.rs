@@ -223,7 +223,7 @@ fn nix_string(v: &str) -> String {
 /// A build that prints nothing for this long has stopped making progress:
 /// nix kills it (its `max-silent-time`) and the gate fails, rather than hold
 /// its runner until the run's own limit ([`RUN_SECONDS`]) runs out (#1102). The rest of the
-/// builds go on (`--keep-going`), and a push's leg still keeps what they
+/// builds go on (`--keep-going`), and the leg still uploads what they
 /// built. burrow's longest quiet stretch in a build that went on to pass
 /// was 14 to 16 minutes, codex linking on a hosted runner.
 const SILENT_SECONDS: u32 = 60 * 60;
@@ -320,17 +320,6 @@ fn main() {
             }
         }
     }
-    // The wait step runs its own plan and prints to the step's log.
-    if mode == "cold" {
-        match gate::plan() {
-            Ok(true) => return,
-            Ok(false) => std::process::exit(1),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-    }
     // gate-reuse's lookup, before anything is built; its answer goes to
     // the step's outputs.
     if mode == "reuse" {
@@ -344,6 +333,7 @@ fn main() {
         }
     }
     if mode == "--worker" {
+        builds::announce_bootstrap_drop();
         let result = match env::args().nth(2).as_deref() {
             Some("gate") => std::process::exit(verdict::worker(gate::gate())),
             Some("negative") => negative::negative(),

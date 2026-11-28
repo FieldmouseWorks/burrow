@@ -2,7 +2,7 @@
 # `autoland-shadow@` on it, a unit of its own, so its errors and timeout
 # never touch the pass; the hourly pass starts none, and a machine with no
 # shadowed repo has no such unit. It runs `cn flow compare` on the ledger's
-# env and the steward's own token, only for a repo with a config, which is
+# env and the App's token (burrow-upkeep's), only for a repo with a config, which is
 # at its lowercased name, as burrow-events names a pass's instance. Each
 # config holds exactly the keys Conary's flow::Config takes
 # (crates/conary-github/src/flow/pass.rs, types.rs, evidence.rs), which
@@ -26,6 +26,8 @@ let
         proofRuns.gate = "make check"; proofBuilds.vm = "checks.x86_64-linux.vm";
       };
       burrow.github.machinery = lib.mkIf (!machinery) (lib.mkForce null);
+      # A stage label renamed: the flow's must follow it, not Conary's default.
+      burrow.autoland.labels.waiting.ci.name = "waiting: checks";
     }];
   }).config;
   machine = base true;
@@ -61,14 +63,56 @@ let
   }).config;
   failed = map (a: a.message) (lib.filter (a: !a.assertion) taken.assertions);
   uncontrolled = builtins.tryEval (builtins.deepSeq (machine.burrow.ledger.flow.producer "x") true);
+  # A machine with another owner and customized waiting labels: every stage
+  # name in labels.nix must flow into settings.stage_labels, including the
+  # default owner label `waiting: ${owner}`.
+  customLabels = (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.owner = lib.mkForce "Alice";
+      burrow.autoland.shadow = [ "sam/plain" ];
+      burrow.autoland.labels.waiting = {
+        review.name = "stage: review";
+        fix.name = "stage: fix";
+        ci.name = "stage: CI";
+        proofSlot.name = "stage: proof slot";
+        proof.name = "stage: machine checks";
+        releaseAge.name = "stage: release age";
+        train.name = "stage: train";
+        merge.name = "stage: merge";
+        base.name = "stage: base branch";
+      };
+    }];
+  }).config;
+  customPlain = "${customLabels.burrow.autoland.flow.base}/sam/plain.json";
+  # The flow's label for each of its stages (Conary's StageLabels, by its
+  # keys) is burrow's own for that stage (autoland/labels.nix), so the flow
+  # puts on the labels the steward and proj read.
+  expectedStageLabels = m: let
+    w = m.burrow.autoland.labels.waiting;
+  in {
+    review = w.review.name;
+    fix = w.fix.name;
+    ci = w.ci.name;
+    proof_slot = w.proofSlot.name;
+    proof = w.proof.name;
+    release_age = w.releaseAge.name;
+    train = w.train.name;
+    merge = w.merge.name;
+    owner = w.owner.name;
+    base = w.base.name;
+  };
+  expectedWaitingStages = [
+    "base" "ci" "fix" "merge" "owner" "proof" "proofSlot" "releaseAge" "review" "train"
+  ];
   keys = {
     top = [ "evidence" "plugins" "settings" "trusted_authors" ];
     evidence = [ "fresh" "negative" "require" "signer" ];
     settings = [ "bot_emails" "flow_authors" "handoff_after" "hold_label" "hold_stall_after"
       "job_login" "job_timeout" "judge_engines" "major_key_file" "owner_label" "people" "priority_labels" "proof_slots" "proof_timeout" "proofs"
       "renovate_email" "renovate_login" "renovate_sweep" "require_ci"
-      "review_authors" "reviewers" "rounds" "session_handoff_after" "settle_delay" "stall_after"
+      "review_authors" "reviewers" "rounds" "session_handoff_after" "settle_delay" "stage_labels" "stall_after"
       "train" "train_size" "train_stall_after" "verdict_authors" ];
+    stage_labels = [ "base" "ci" "fix" "merge" "owner" "proof" "proof_slot" "release_age" "review" "train" ];
   };
   # Every key a config has: all of Settings' but the seal keys (the
   # example runs renovate-sweep, whose key the config names by its file),
@@ -90,10 +134,14 @@ let
     controller = controlledShadow.serviceConfig.User == "conary-flow"
       && controlledShadow.environment.CONARY_DATA == "${controlled.burrow.stateDir}/flow";
     ledger = shadow.environment.CONARY_LEDGER == machine.burrow.ledger.dir;
-    token = lib.hasSuffix "/bin/autoland-steward token" shadow.environment.CONARY_TOKEN_COMMAND;
+    # Conary's token command, the shadow's and conaryd's alike: burrow-upkeep's.
+    token = let t = shadow.environment.CONARY_TOKEN_COMMAND; in
+      t == machine.burrow.autoland.flow.token
+      && builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" t != null;
     packageCarriesGit = !(lib.elem machine.programs.git.package shadow.path);
     key = lib.any (lib.hasPrefix "app-key:") shadow.serviceConfig.LoadCredential;
     unshadowed = !(none ? "autoland-shadow@") && (none."autoland@".unitConfig.OnSuccess or [ ]) == [ ];
+    waitingStagesMapped = builtins.attrNames machine.burrow.autoland.labels.waiting == expectedWaitingStages;
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) wiring);
   # A flow config or policy beside burrow's, in the machine's environment or
@@ -126,12 +174,21 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
   ${lib.concatMapStrings (w: "fail 'a Conary file set by hand beside the rendered ones is not refused: ${w}'\n") unrefused}
   [ "$(cd ${configs} && find . -type l -o -type f | sort | tr '\n' ' ')" = "./sam/homelab.json ./sam/plain.json " ] \
     || fail "configs aren't each shadowed repo's, lowercased: $(cd ${configs} && find . -type l -o -type f)"
-  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do
+  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain}; do
     jq -e --argjson k '${builtins.toJSON keys}' '
       (keys == $k.top) and (.settings | keys == $k.settings)
+      and (.settings.stage_labels | keys == $k.stage_labels)
       and (.evidence == null or (.evidence | keys == $k.evidence))' $f >/dev/null \
-      || fail "$f has keys Conary's doesn't: $(jq -c '[keys, (.settings | keys)]' $f)"
+      || fail "$f has keys Conary's doesn't: $(jq -c '[keys, (.settings | keys), (.settings.stage_labels | keys)]' $f)"
   done
+  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do
+    jq -e --argjson want '${builtins.toJSON (expectedStageLabels machine)}' \
+      '.settings.stage_labels == $want and .settings.stage_labels.ci == "waiting: checks" and .settings.stage_labels.owner == "waiting: Sam"' $f >/dev/null \
+      || fail "$f stage_labels differ from labels.nix: $(jq -c .settings.stage_labels $f)"
+  done
+  jq -e --argjson want '${builtins.toJSON (expectedStageLabels customLabels)}' \
+    '.settings.stage_labels == $want and .settings.stage_labels.owner == "waiting: Alice"' ${customPlain} >/dev/null \
+    || fail "custom stage_labels differ from labels.nix: $(jq -c .settings.stage_labels ${customPlain})"
   jq -e '.evidence.negative == "negative" and .settings.train and .settings.train_size == 3' ${withApp.homelab} >/dev/null \
     || fail "homelab's overrides (its train, negative and train size) are lost to its name's case"
   jq -e '.evidence == null and (.settings.train | not)' ${withApp.plain} >/dev/null || fail "plain has evidence with no train negative"
@@ -158,15 +215,20 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
     jq -e '.settings.major_key_file == "/run/autoland-flow-keys/major-seal"' $f >/dev/null \
       || fail "$f doesn't name renovate-sweep's key by its file"
   done
-  ${flowFiles} flow --stand-in-keys ${withApp.homelab} ${withApp.plain} ${noApp.plain} || fail "Conary's flow::Config refuses a rendered config"
+  ${flowFiles} flow --stand-in-keys ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain} || fail "Conary's flow::Config refuses a rendered config"
   ${flowFiles} policy ${policy} || fail "Conary's Policy refuses the machine's class policy"
   # And they refuse what the machine's cn would: a key Conary doesn't know,
-  # a value of the wrong type, a policy with a key it doesn't take.
+  # a value of the wrong type, an unknown or colliding stage label, a policy
+  # with a key it doesn't take.
   jq '.settings.bogus = 1' ${withApp.homelab} > key.json
   jq '.settings.rounds = "two"' ${withApp.homelab} > type.json
+  jq '.settings.stage_labels.bogus = "waiting: bogus"' ${withApp.homelab} > stage-key.json
+  jq '.settings.stage_labels.owner = .settings.hold_label' ${withApp.homelab} > stage-collide.json
   jq '. + {bogus: []}' ${policy} > policy.json
   ! ${flowFiles} flow --stand-in-keys key.json || fail "a flow config with a key Conary doesn't know was taken"
   ! ${flowFiles} flow --stand-in-keys type.json || fail "a flow config with a value of the wrong type was taken"
+  ! ${flowFiles} flow --stand-in-keys stage-key.json || fail "a flow config with a stage_labels key Conary doesn't know was taken"
+  ! ${flowFiles} flow --stand-in-keys stage-collide.json || fail "a flow config with colliding stage_labels was taken"
   ! ${flowFiles} policy policy.json || fail "a policy with a key Conary doesn't know was taken"
   touch $out
 ''

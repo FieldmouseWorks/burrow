@@ -1,4 +1,4 @@
-"""What a PR's new head stops: its Claude jobs still at work on the last
+"""What a PR's new head stops: its agent jobs still at work on the last
 head, whose answers would be for a head it no longer has. Those are its
 proofs, but for one building what the new head's proof wants
 (proofs.superseded), its judge, and the build of what its last proof is
@@ -23,10 +23,12 @@ def moved(repo, pr, st):
     old = P.superseded(repo, pr, st)
     if st.get("judged") and st.get("judgedJob") and P.running(st["judgedJob"]):
         old.append(st["judgedJob"])
-    # And the build of what its last head's proof is built from.
-    pre = st.pop("proofInputs", None) or {}
-    if pre.get("job") and pre["for"][0] != pr["headRefOid"] and P.running(pre["job"]):
-        old.append(pre["job"])
+    # And the build of what its last head's proof is built from, and any
+    # running derivation eval units for the old head.
+    for field in ("proofInputs", "proofEval", "mergedEval"):
+        rec = st.pop(field, None) or {}
+        if rec.get("job") and rec["for"][0] != pr["headRefOid"] and P.running(rec["job"]):
+            old.append(rec["job"])
     for kind in KINDS:
         if st.get(kind + "Job") in old:
             for k in (kind, kind + "Lost", kind + "Again"):
@@ -43,7 +45,7 @@ def stop(tag, st):
         if not P.running(jid):
             continue
         if C.stop_job(jid):
-            log(f"{tag}: stopped Claude job {jid}, at work on a head it no longer has")
+            log(f"{tag}: stopped agent job {jid}, at work on a head it no longer has")
         else:
             left.append(jid)
     if left:

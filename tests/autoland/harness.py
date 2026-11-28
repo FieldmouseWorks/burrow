@@ -1,5 +1,5 @@
 """What the steward's checks share (check.py runs them): its config and
-state in a temp dir; stand-ins for gh, Claude jobs, GitHub's git remote and
+state in a temp dir; stand-ins for gh, agent jobs, GitHub's git remote and
 Conary's `cn` (each records how it was run, then does what it's told) and
 burrow-events' kick port; and PRs shaped like its query's, Codex's
 connector's posts among them."""
@@ -257,7 +257,7 @@ with open(f"{tmp}/config.json", "w") as f:
                      "proofJobs": {}, "proofBuilds": {}, "proofRuns": {}, "codex": True,
                      "train": False, "trainSize": 8, "trainRequire": [], "trainNegative": None, "trainStallAfter": 240},
         "trainContext": "conary/train",
-        "conary": {"cn": f"{tmp}/cn", "env": {"CONARY_LEDGER": f"{tmp}/ledger", "CONARY_ANCHOR_REPO": "sam/homelab",
+        "conary": {"cn": f"{tmp}/cn", "token": f"{tmp}/upkeep-none upkeep.json token --bare", "env": {"CONARY_LEDGER": f"{tmp}/ledger", "CONARY_ANCHOR_REPO": "sam/homelab",
                                               "CONARY_POLICY": POLICY}},
         "repos": {}, "pipelineRepos": ["Sam/Pipe"], "leadRepos": ["Sam/Lead"],
         "kick": f"http://127.0.0.1:{kicks.server_port}/kick/autoland",
@@ -681,7 +681,7 @@ def onto(repo, pr):
 
 
 def stand_in():
-    """gh, Claude jobs and what a merge would change (every merge changes
+    """gh, agent jobs and what a merge would change (every merge changes
     something unless ALREADY says), for handle() and the passes."""
     H.onto = onto
     C.gh = gh_stub
