@@ -2,7 +2,7 @@
 # `autoland-shadow@` on it, a unit of its own, so its errors and timeout
 # never touch the pass; the hourly pass starts none, and a machine with no
 # shadowed repo has no such unit. It runs `cn flow compare` on the ledger's
-# env and the steward's own token, only for a repo with a config, which is
+# env and the App's token (burrow-upkeep's), only for a repo with a config, which is
 # at its lowercased name, as burrow-events names a pass's instance. Each
 # config holds every setting the pinned Conary's schema lists but those
 # left to its defaults (`defaulted`, each with why), and Conary refuses any
@@ -26,6 +26,8 @@ let
         proofRuns.gate = "make check"; proofBuilds.vm = "checks.x86_64-linux.vm";
       };
       burrow.github.machinery = lib.mkIf (!machinery) (lib.mkForce null);
+      # A stage label renamed: the flow's must follow it, not Conary's default.
+      burrow.autoland.labels.waiting.ci.name = "waiting: checks";
     }];
   }).config;
   machine = base true;
@@ -60,6 +62,15 @@ let
     }];
   }).config;
   failed = map (a: a.message) (lib.filter (a: !a.assertion) taken.assertions);
+  # The flow's label for each of its stages (Conary's StageLabels, by its
+  # keys) is burrow's own for that stage (autoland/labels.nix), so the flow
+  # puts on the labels the steward and proj read.
+  stageLabels = let w = machine.burrow.autoland.labels.waiting; in {
+    review = w.review.name; fix = w.fix.name; ci = w.ci.name;
+    proof_slot = w.proofSlot.name; proof = w.proof.name;
+    release_age = w.releaseAge.name; train = w.train.name;
+    merge = w.merge.name; owner = w.owner.name; base = w.base.name;
+  };
   uncontrolled = builtins.tryEval (builtins.deepSeq (machine.burrow.ledger.flow.producer "x") true);
   keys = {
     top = [ "evidence" "plugins" "settings" "trusted_authors" ];
@@ -111,7 +122,10 @@ let
     controller = controlledShadow.serviceConfig.User == "conary-flow"
       && controlledShadow.environment.CONARY_DATA == "${controlled.burrow.stateDir}/flow";
     ledger = shadow.environment.CONARY_LEDGER == machine.burrow.ledger.dir;
-    token = lib.hasSuffix "/bin/autoland-steward token" shadow.environment.CONARY_TOKEN_COMMAND;
+    # Conary's token command, the shadow's and conaryd's alike: burrow-upkeep's.
+    token = let t = shadow.environment.CONARY_TOKEN_COMMAND; in
+      t == machine.burrow.autoland.flow.token
+      && builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" t != null;
     packageCarriesGit = !(lib.elem machine.programs.git.package shadow.path);
     key = lib.any (lib.hasPrefix "app-key:") shadow.serviceConfig.LoadCredential;
     unshadowed = !(none ? "autoland-shadow@") && (none."autoland@".unitConfig.OnSuccess or [ ]) == [ ];
@@ -156,6 +170,11 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
     || fail "the pin's default changed for a setting left to it: $(jq -c --argjson d '${builtins.toJSON (lib.mapAttrs (_: e: e.default) defaulted)}' '.properties.settings.default as $p | [$d | to_entries[] | select($p[.key] != .value) | {key, held: .value, pin: $p[.key]}]' schema.json)"
   jq -c --argjson d '${builtins.toJSON (lib.attrNames defaulted)}' \
     '{settings: ((."$defs".Settings.properties | keys) - $d), stages: (."$defs".StageLabels.properties | keys)}' schema.json > pinned.json
+  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do
+    jq -e --argjson l '${builtins.toJSON stageLabels}' \
+      '.settings.stage_labels == $l and $l.ci == "waiting: checks" and $l.owner == "waiting: Sam"' $f >/dev/null \
+      || fail "$f's stage labels aren't burrow's: $(jq -c .settings.stage_labels $f)"
+  done
   for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do
     jq -e --argjson k '${builtins.toJSON keys}' --slurpfile p pinned.json '
       (keys == $k.top) and (.settings | keys == $p[0].settings)
