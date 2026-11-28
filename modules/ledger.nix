@@ -717,7 +717,7 @@ in
       about = "The ledger door";
       look = "journalctl -u burrow-ledger-door: its pass was held off by GitHub's rate limit (`gh api rate_limit` with the workers token says until when). Requests wait meanwhile; cut the other consumers' calls on the installation.";
     };
-    burrow.claude.machineMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
+    burrow.claude.referenceMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
       An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
       `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.door.authors)}), its body one line:
       `undo OWNER/REPO#N`, `undo --actor SESSION_URL` or

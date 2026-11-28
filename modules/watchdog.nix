@@ -126,7 +126,7 @@ in
     };
     systemd.tmpfiles.settings.burrow.${dir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
 
-    burrow.claude.machineMd = lib.mkOrder 1060 ''
+    burrow.claude.referenceMd = lib.mkOrder 1060 ''
       ## Stalls
 
       `burrow-watchdog` watches what the pipeline waits on (${lib.concatStringsSep ", " (lib.attrNames cfg.sources)}) and, past
