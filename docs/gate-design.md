@@ -33,7 +33,7 @@ One question, asked of a tree: do its checks pass? Around it:
   a policy written in YAML).
 
 Its results have three readers: a person looking at a PR, the landing flow
-(the steward today, Conary's flow after), which reads check runs and
+(Conary's flow, the steward before it), which reads check runs and
 attestations, and the machine, which builds what a hosted runner can't (the
 `agents` check boots a microVM inside a VM) as a proof.
 
@@ -53,9 +53,9 @@ attestations, and the machine, which builds what a hosted runner can't (the
 - **A PR may skip the gate** when the train will run it (`pr-gate`), or run
   only the checks that read docs when it changes only docs (`docs-paths`).
 - **A check a hosted runner can't build is skipped by name** (`build-skip`)
-  and built on the machine instead, by the steward, as a proof.
+  and built on the machine instead, by the proof plugin, as a proof.
 - **On the machine none of this exists.** A runner there shares the
-  machine's store, and the steward's proofs say it outright: a path is
+  machine's store, and the machine's proofs say it outright: a path is
   valid in the store only once its build has passed, so a check whose
   output is there passed and isn't run again.
 
@@ -252,7 +252,7 @@ A proof is the same line seen from the machine. A check a hosted runner
 can't build is one the plan leaves to another kind of runner. The machine
 builds it with this program, on the same tree, and its verdict is the same
 fact: the output is in the store. Who starts that build is the flow's (the
-steward's proofs today, a Conary proof plugin after,
+Conary proof plugin's, the steward's proofs before it,
 [Conary#311](https://github.com/FieldmouseWorks/Conary/issues/311)). Which
 checks need it stops being a name the caller gives (`build-skip`): a check
 says what it needs, and a runner says what it has.
