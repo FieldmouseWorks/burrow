@@ -340,9 +340,25 @@ fn the_train_gate_is_the_whole_gate_from_mains_copy() {
     w.remove("negative");
     w.insert("pr-gate".into(), false.into());
     assert_eq!(train["with"], with);
-    // Twelve legs, and the agents check skipped only where it always was.
     assert_eq!(train["with"]["legs"], 12);
-    assert_eq!(train["with"]["build-skip"], "agents");
+}
+
+/// Nothing burrow's gate is called with skips a check: the train counts no
+/// result that skipped one (Conary's train/gate.rs), so a skip in `train`
+/// would hold every candidate forever. The agents test, which hosted runners
+/// can't boot, is a proof (legacyPackages.SYSTEM.proofs), not a check.
+#[test]
+fn no_call_skips_a_check() {
+    for file in [CALLER, RETARGET] {
+        let wf = workflow(file);
+        for job in ["check", "train"] {
+            assert!(
+                wf["jobs"][job]["with"].get("build-skip").is_none(),
+                "{file}'s {job} skips {:?}",
+                wf["jobs"][job]["with"]["build-skip"]
+            );
+        }
+    }
 }
 
 /// The names the train's configuration gives: the gate's own job, which with

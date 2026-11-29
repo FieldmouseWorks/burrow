@@ -332,7 +332,7 @@ in
       content = rules;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 850 ''
+    burrow.claude.referenceMd = lib.mkOrder 850 ''
       ## The browser
 
       A Chromium runs here for ${config.burrow.owner}, signed in to their accounts by them,

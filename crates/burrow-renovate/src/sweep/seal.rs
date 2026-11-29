@@ -2,8 +2,8 @@
 //! state dir, which only the sweep holds. Every Claude job posts as the same
 //! login, so without it a job quoting PR text that holds a well-formed
 //! marker would pass for the verdict. The MAC is Conary's `SealKey::seal`,
-//! the one the autoland steward (modules/autoland/seal.py) and conaryd check
-//! a major's verdict with, so the marker is the v1 one they read:
+//! the one conaryd checks a major's verdict with (and the steward did, before
+//! it went: burrow#1310), so the marker is the v1 one it read:
 //! `<!-- major-verdict: ok|held SHA on BASE MAC -->`. In a repo the landing
 //! record gives conaryd, which reads only Conary's v2 issuance, the same
 //! key seals that instead (v2.rs).

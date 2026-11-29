@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::shown;
 
-/// A major as the steward takes one (dep_kind in modules/autoland/touches.py)
-/// by its title: from one major version to another.
+/// A major as the steward took one by its title: from one major version to
+/// another.
 static FROM_TO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"from v?(?<a>[0-9]+)\S* to v?(?<b>[0-9]+)").expect("a regex"));
 
@@ -29,9 +29,8 @@ static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
 static ISSUANCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^<!-- major-verdict:v2 ([^\n]*) -->$").expect("a regex"));
 
-/// A check's state, as the steward reads it (ci_state in
-/// modules/autoland/prs.py), so a head neither calls the other's is never
-/// left between them.
+/// A check's state, as the steward read it, so a head neither calls the
+/// other's is never left between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
     Green,
@@ -96,6 +95,7 @@ impl Pr<'_> {
     /// with whether it's one of the steward's proofs (`proofs`, their
     /// names).
     pub fn checks(&self, settled: &str, proofs: &[Value]) -> Vec<Check> {
+        let pr_number = self.0.get("number").and_then(Value::as_u64);
         items(self.0.get("statusCheckRollup"))
             .into_iter()
             .filter_map(|c| {
@@ -104,6 +104,13 @@ impl Pr<'_> {
                     return None;
                 }
                 let status = c.get("__typename").and_then(Value::as_str) == Some("StatusContext");
+                if status
+                    && let (Some(pr), Some(other)) =
+                        (pr_number, name.as_str().and_then(burrow_house::status_pr))
+                    && other != pr
+                {
+                    return None;
+                }
                 let field = |k: &str| c.get(k).and_then(Value::as_str);
                 let state = if status {
                     match field("state") {
@@ -276,6 +283,42 @@ mod tests {
         assert_eq!(checks[0].at, json!("t1"));
         assert_eq!(checks[5].at, json!("t2"));
         assert_eq!(checks[1].at, Value::Null);
+    }
+
+    #[test]
+    fn checks_ignore_another_prs_house_status_on_the_same_commit() {
+        let p = json!({
+            "number": 1627,
+            "statusCheckRollup": [
+                {"__typename": "StatusContext", "context": "house/branch (#1625)", "state": "FAILURE"},
+                {"__typename": "StatusContext", "context": "house/branch (#1627)", "state": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "house/title (#1627)", "state": "FAILURE"},
+                {"__typename": "StatusContext", "context": "other/branch (#1625)", "state": "FAILURE"},
+            ]
+        });
+        let got: Vec<(String, State)> = Pr(&p)
+            .checks("review-settled", &[])
+            .into_iter()
+            .map(|c| (shown(Some(&c.name)), c.state))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("house/branch (#1627)".into(), State::Green),
+                ("house/title (#1627)".into(), State::Red),
+                ("other/branch (#1625)".into(), State::Red),
+            ]
+        );
+
+        let no_num = json!({"statusCheckRollup": [
+            {"__typename": "StatusContext", "context": "house/branch (#1625)", "state": "FAILURE"},
+        ]});
+        let got: Vec<(String, State)> = Pr(&no_num)
+            .checks("review-settled", &[])
+            .into_iter()
+            .map(|c| (shown(Some(&c.name)), c.state))
+            .collect();
+        assert_eq!(got, [("house/branch (#1625)".into(), State::Red)]);
     }
 
     #[test]

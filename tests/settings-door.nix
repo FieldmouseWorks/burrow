@@ -67,7 +67,7 @@ in pkgs.testers.runNixOSTest {
   testScript = ''
     machine.wait_for_unit("multi-user.target")
     # No scheduler or inbox is available to perform the change.
-    machine.succeed('systemctl mask --runtime proj-retry-transfer.service proj-retry-barrier.service burrow-events.service proj-inbox.service proj-inbox@.service proj-watch.service proj-watch@.service autoland.service autoland@.service burrow-update.service burrow-ledger.service burrow-ledger@.service')
+    machine.succeed('systemctl mask --runtime proj-retry-transfer.service proj-retry-barrier.service burrow-events.service proj-inbox.service proj-inbox@.service proj-watch.service proj-watch@.service burrow-update.service burrow-ledger.service burrow-ledger@.service')
     # Boot can cancel queued control jobs; require the actual stopped state.
     stopped, output = machine.execute("systemctl stop 'proj-retry*' 'burrow-events.service' 'proj-inbox*' 'proj-watch*' 'autoland*' 'burrow-update*' 'burrow-ledger*'")
     if stopped:
@@ -98,5 +98,9 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("burrow-settings /etc/settings-tracked allows sam/code")
     for unit in ["burrow-events", "proj-inbox", "proj-watch", "autoland", "burrow-update", "burrow-ledger"]:
         machine.fail(f"systemctl is-active {unit}.service")
+    # Repeated rapid starts must not hit systemd's default 5-in-10s start limit.
+    assert machine.succeed("systemctl show -P StartLimitIntervalUSec burrow-settings-door.service").strip() == "0"
+    machine.succeed("rm -f /var/lib/settings-fixture/pause")
+    machine.succeed("for i in 1 2 3 4 5 6; do systemctl start burrow-settings-door.service; done")
   '';
 }

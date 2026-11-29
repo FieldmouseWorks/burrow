@@ -20,7 +20,7 @@ lib.recursiveUpdate ({
   # head is there (crates/burrow-house/src/rules.rs, RENOVATE_PREFIX).
   requireConfig = "optional";
   # Each repo's issue listing what Renovate hasn't opened a PR for, and
-  # why: the autoland steward reads it for what's stuck there (its
+  # why: burrow-upkeep reads it for what's stuck there (autoland's
   # dashboard option).
   dependencyDashboard = true;
   binarySource = "global";
@@ -86,7 +86,7 @@ lib.recursiveUpdate ({
   rebaseWhen = "conflicted";
 
   # What renovate-sweep puts on a lock file refresh to have it redone
-  # (modules/autoland/lock_wait.py's REQUEST): Renovate redoes the branch on
+  # (lock_wait.py's REQUEST, beside autoland): Renovate redoes the branch on
   # its next run and takes the label off, so one ask is one redo. A
   # "rebase!" title has it redo the branch on every run until someone takes
   # it off, and each of those pushes starts the next run.

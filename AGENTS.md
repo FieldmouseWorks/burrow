@@ -6,16 +6,16 @@ NixOS modules for a machine you run by talking to Claude. Where things live:
 - [docs/modules.md](docs/modules.md): detailed behavior and operational notes for each module.
 - [docs/front-door.md](docs/front-door.md): the doors into a machine (probe,
   engines, undo, inbox jobs) and how a chat thread uses them.
-- [docs/repo-baseline.md](docs/repo-baseline.md): the steward, the PR flow and
-  what every repo is held to.
+- [docs/repo-baseline.md](docs/repo-baseline.md): the PR flow and what every
+  repo is held to.
 - [docs/gate-design.md](docs/gate-design.md): the CI gate's design (one build
   store, one plan a run, the line with Conary) and its stages.
 - [docs/house-style.md](docs/house-style.md): what every repo shares (the
   house blocks in [house/](house/), the flake gate, AGENTS.md).
 - [docs/flaky-tests.md](docs/flaky-tests.md): how a flaky test is retried,
   fixed and held.
-- [docs/landing.md](docs/landing.md): who lands each repo, the steward or
-  conaryd, the one setting that switches it and how a handover goes.
+- [docs/landing.md](docs/landing.md): who lands each repo (conaryd, or
+  nobody), the one setting that gives it and how a handover goes.
 - [docs/proj-design.md](docs/proj-design.md): proj's design (one record per
   job and issue, waits that say what ends them, one pass) and its stages.
 - [docs/engines.md](docs/engines.md): modular engine and outside-service
@@ -30,72 +30,24 @@ NixOS modules for a machine you run by talking to Claude. Where things live:
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## House rules
 
-These hold in every repo. This file's own sections add to them and win where
-they're more specific.
+Repo-specific sections add to these and win where they are more specific.
 
-- Design the class, not the instance. When a bug, finding or stall shares a
-  cause with others, fix the cause once, where it lives (one owning path, a
-  type, a check), so none of its cases come back.
-- Do work once. Look for what's already open or built first, extend the
-  shared crate, client or job that does it rather than write another copy,
-  and never run work twice that once would do.
-- Fix the whole cause: no workarounds, shims, silent fallbacks that hide a
-  failure, or untracked half-migrations. When you replace something, delete
-  the old path in the same change; a staged migration names the issue that
-  ends it.
-- One fact, one home. Each rule or fact lives in one place; link to it
-  instead of restating it.
-- Before you edit, say what done looks like and how it will be checked.
-- Keep your context small: every step re-sends all you've read, and a
-  long wait makes it pay again. Read a file you're about to edit in full
-  unless it's large; for everything else read the lines you need (`rg -n`,
-  ranges, a diff's stat then its hunks), not whole logs; cap command output;
-  hand broad searches to a subagent; don't re-read what you have.
-- Report only the checks you ran and what they said. Skipped, unavailable
-  or "should pass" is never a pass. Keep local and CI results apart.
-- A new check comes with proof that it fails on the bug it's for.
-- The code is the memory. When something goes wrong, make the code, a type,
-  a test or a check stop it happening again; a new rule here is the last
-  resort. Say in the PR which one you did.
-- Keep going on work you were asked to do: don't ask again for what's
-  already been asked for.
-- Never commit what the repo keeps private: secrets, tokens, personal data,
-  and anything under this file's "Private" section.
-- `Closes #N` only when the issue is fully done; otherwise `Refs #N`.
+- Fix root causes, not symptoms: avoid shims, silent fallbacks, or untracked half-migrations, and delete replaced paths in the same change.
+- Extend existing shared code and docs instead of duplicating them; link to a fact's single home rather than restating it.
+- Prefer making mistakes impossible in code, types, tests, or checks over adding more prose rules.
+- Report only checks you actually ran and their results; keep local and CI results separate. New checks should be proven to fail on the bug they target.
+- Keep going on authorized work without re-asking for what was already asked.
+- Never commit secrets, tokens, personal data, or anything listed under this file's `Private` section.
+- Use `Closes #N` only when an issue is fully done; otherwise `Refs #N`.
 
-CI's house check holds every PR to its title's style and to the rules below,
-each of which a PR can pass with a line in its body starting as shown and a
-reason of four words or more. Editing the body or title runs it again.
-
-- Rust by default for tools, scripts and services, shell included: new code
-  meant to last starts in Rust unless its platform picks the language, and a
-  coin toss goes to Rust. A PR that adds Python, or grows Python and shell
-  past a fix, says `Why not Rust:` (a file a tool generates, glue that only
-  runs another program, a throwaway script, a tool still being tuned) unless
-  the path has a standing waiver in `.github/workflows/house.yml`. Port
-  existing Python and shell whenever Rust buys anything, system and pipeline
-  code first.
-- Work starts from an event (a push, a webhook, a unit finishing), not a
-  clock. A PR that adds a timer or a cron schedule says `Why a timer:`.
-- Split a non-test code file before it passes 1,000 lines (test files and
-  inline `#[cfg(test)]` blocks don't count), or say `Why not split:` unless
-  the path has a standing waiver in `.github/workflows/house.yml`.
-- AGENTS.md is a map: what the repo is, its own rules, and where things live
-  (a feature map, the doc that owns each subject). Detail goes in the doc
-  that owns it, linked from here. A PR that grows the repo's own part (the
-  lines outside these blocks) past 100 lines says `Why a longer guide:`.
-- Tracked files never name a model: which model does what is the machine's
-  business, and names go stale in weeks. A line that has to (a recorded
-  screen in a test) says `Why a model name:`.
+Preferences enforced by CI's house check (if a PR needs an exception, CI will ask for the matching `Why ...:` line in the PR body):
+- Rust by default for durable tools, scripts, and services unless the platform picks the language.
+- Event-driven over timers/cron; keep code files modular (1,000 non-test lines backstop) and `AGENTS.md` concise as a map (100 own lines backstop).
+- No model names in tracked files.
 
 ### Commits
 
-Subjects are `area: plain sentence`, the area being the module, directory or
-tool the change is about (`autoland: merge only the head that was checked`):
-lowercase after the colon, no trailing period, no `feat:`/`fix:`. The body,
-if any, says why. A PR's title is the subject main gets, so it's written the
-same way. Keep the git identity your machine gives you: a commit signed with
-a key that isn't its author's shows as Unverified, and CI fails it.
+Use `area: plain sentence` (lowercase after the colon, no trailing period, no `feat:`/`fix:`). PR titles use the same format. Keep the machine's git identity so commits stay verified.
 <!-- house:rules end -->
 
 ## Build and test
@@ -107,8 +59,8 @@ more than a Claude job on the machine may, so the gate evaluates each output
 apart. It builds the example machine (`examples/`), evaluates each module
 alone, runs `lib/project.nix`'s gates on the projects in `tests/house/`, and
 builds each check, one file per check in `checks/NAME.nix`.
-`nix build .#checks.x86_64-linux.agents -L` boots the agent sandboxes and
-needs `/dev/kvm`.
+`nix build .#legacyPackages.x86_64-linux.proofs.agents -L` boots the agent
+sandboxes and needs `/dev/kvm`: a proof the machine builds, not a check.
 
 The programs the modules run are Rust, one Cargo workspace in `crates/`: each
 crate is a package of its own (`packages.SYSTEM.CRATE`) and a check
@@ -127,34 +79,21 @@ where one is kept.
 <!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## Pull requests
 
-One task, one PR: finish what the task set out to do, then open one PR, so
-it goes through review and CI once. No PR per step or round, and no stacks.
-A fix to the pipeline (the steward, CI, the machine) lands as soon as it's
-ready, and so does a change to these rules that the work needs, in a PR of
-its own: reviewers read the default branch's rules, not the PR's.
-
-Open PRs ready for review, never as drafts, and leave them to the steward:
-once the review bot finds nothing on your head, every thread is resolved and
-CI is green, it merges. Don't merge it yourself. Answer every finding: push
-the fix and reply with the commit, or reply with why it's wrong, then
-resolve the thread. A PR touching a one-way path (secrets, CODEOWNERS) gets
-a judgment first, and lands unless it can't be undone or is the owner's
-call.
-
-A red default branch is the steward's to fix, from a branch named
-`autoland/red-` and the commit. Don't fix it yourself, in any repo, unless
-the pipeline's stuck issue says the steward's jobs gave up; then fix it from
-a branch of that name.
+- One task, one PR: finish the task and open one ready-for-review PR (never draft, no stacks). Pipeline or rule changes land in their own PR first.
+- Leave merging to `conaryd`: once review is clean, all threads are resolved, and CI is green, it merges automatically. Answer every finding, push fixes or explain why not, and resolve the thread.
+- Nothing repairs a red default branch on its own yet: fix it from `autoland/red-<commit>`, in a PR of its own.
 <!-- house:prs end -->
 
 ## Code Review Rules
 
-For every reviewer, the steward's included. Flag as P1:
+<!-- house:review v1 begin. Copied from FieldmouseWorks/burrow house/review.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+For reviewers, the review bot included. Flag as P1:
 
 - a change that makes a check pass without fixing the thing it checks
 - tests or checks weakened, skipped or deleted to get green
 - secrets, tokens or personal data in the diff or the logs it adds
 - behavior changed beyond what the PR says it does
+<!-- house:review end -->
 - a one-way door that stops asking: an R2 `ask` rule in `modules/engines/anthropic.nix`
   dropped or narrowed, or the guard (`crates/burrow-guard`) letting a
   delete through without its snapshot or a default-branch force-push without

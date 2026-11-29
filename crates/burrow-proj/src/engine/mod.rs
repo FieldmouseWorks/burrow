@@ -25,8 +25,9 @@ pub use command::{LONG, NEXT};
 pub use handoff::{first_prompt, first_prompt_for};
 pub use plugin::{PluginRefusal, RefusalKind, RunResult, Running, SpawnError, exec_plugin, spawn};
 pub use stream::{
-    Said, answer, is_error, last_result, names_session, record_session, refused_file, result_of,
-    results, resume_for, stream_names_session, stream_session, stream_tail,
+    Said, answer, clear_session, is_error, last_result, names_session, record_session,
+    refused_file, result_of, results, resume_for, stream_names_session, stream_session,
+    stream_tail,
 };
 
 /// Default engine name when legacy records predate explicit engine tracking.
@@ -93,10 +94,38 @@ pub fn choice(cfg: &Config, job: &Job) -> Result<Choice, String> {
     if let Some(n) = job.turns()
         && let Some(identity) = crate::retry::Identity::load(job, &n)?
     {
-        return Ok(identity.choice);
+        let removed = cfg
+            .settings
+            .as_ref()
+            .and_then(|_| cfg.role_settings().ok())
+            .is_some_and(|s| s.fallback_for(&identity.choice.engine).is_some());
+        if !removed {
+            return Ok(identity.choice);
+        }
     }
     let request = crate::job::Request::load(job)?;
     requested(cfg, job, &request, request.engine.as_deref())
+}
+
+/// Apply per-job `--model` and `--effort` overrides onto a resolved base choice.
+/// When `--model` selects a different model without an explicit `--effort`,
+/// clear the role's tuned effort for the old model rather than carrying an
+/// incompatible pair onto the overridden model.
+pub(crate) fn apply_overrides(
+    mut base: Choice,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Choice {
+    if let Some(m) = model {
+        if effort.is_none() && base.model.as_deref() != Some(m) {
+            base.effort = None;
+        }
+        base.model = Some(m.to_owned());
+    }
+    if let Some(e) = effort {
+        base.effort = Some(e.to_owned());
+    }
+    base
 }
 
 /// Re-resolve a waiting turn against live host settings so a queued turn
@@ -139,19 +168,57 @@ pub(crate) fn requested(
     } else {
         crate::policy::repository(job)
     };
+    let settings = cfg.role_settings()?;
     // A sandbox has its engine's login and hosts alone: its turns run on
     // that engine, whatever the route says now.
     if request.agent.is_some()
         && let Some(engine) = request.agent_engine.as_deref()
     {
-        let tuning = cfg.role_settings()?.tuning(role, repo.as_deref(), engine);
-        return Ok(Choice {
-            engine: engine.to_owned(),
-            model: tuning.model,
-            effort: tuning.effort,
-        });
+        let tuning = settings.tuning(role, repo.as_deref(), engine);
+        let candidate = apply_overrides(
+            Choice {
+                engine: engine.to_owned(),
+                model: tuning.model,
+                effort: tuning.effort,
+            },
+            request.model.as_deref(),
+            request.effort.as_deref(),
+        );
+        if cfg.settings.is_some() && (request.model.is_some() || request.effort.is_some()) {
+            settings.validate_choice(
+                &candidate.engine,
+                candidate.model.as_deref(),
+                candidate.effort.as_deref(),
+            )?;
+        }
+        return Ok(candidate);
     }
-    resolve(cfg, role, repo.as_deref(), pinned, request.agent.is_some())
+    let (choice, fell_back) = resolve_with(
+        cfg,
+        &settings,
+        role,
+        repo.as_deref(),
+        pinned,
+        request.agent.is_some(),
+    )?;
+    let override_fell_back = fell_back
+        || request
+            .override_engine
+            .as_deref()
+            .is_some_and(|orig| orig != choice.engine && settings.fallback_for(orig).is_some());
+    if !override_fell_back && (request.model.is_some() || request.effort.is_some()) {
+        let candidate =
+            apply_overrides(choice, request.model.as_deref(), request.effort.as_deref());
+        if cfg.settings.is_some() {
+            settings.validate_choice(
+                &candidate.engine,
+                candidate.model.as_deref(),
+                candidate.effort.as_deref(),
+            )?;
+        }
+        return Ok(candidate);
+    }
+    Ok(choice)
 }
 
 /// The engine a new job's sandbox is made for: where its role's route, for
@@ -169,6 +236,46 @@ pub(crate) fn for_sandbox(
     resolve(cfg, role, repo, request.engine.as_deref(), true).map(|c| c.engine)
 }
 
+/// Resolve using an already-loaded [`burrow_settings::roles::InForce`] snapshot,
+/// also returning whether a removed pinned engine fell back to its recorded
+/// fallback.
+pub(crate) fn resolve_with(
+    cfg: &Config,
+    settings: &burrow_settings::roles::InForce,
+    role: &str,
+    repo: Option<&str>,
+    pinned: Option<&str>,
+    sandboxed: bool,
+) -> Result<(Choice, bool), String> {
+    let parsed_pin = pinned.map(parse_engine).transpose()?;
+    let (effective_pin, fell_back) = match parsed_pin.as_deref() {
+        Some(pin) => match settings.fallback_for(pin) {
+            Some(fb) => (Some(fb.to_owned()), true),
+            None => (Some(pin.to_owned()), false),
+        },
+        None => (None, false),
+    };
+    let meters = route::Live {
+        cfg,
+        sandboxed,
+        now: crate::now(),
+    };
+    let engine = route::engine(
+        settings.route(role, repo),
+        effective_pin.as_deref(),
+        &meters,
+    )?;
+    let tuning = settings.tuning(role, repo, &engine);
+    Ok((
+        Choice {
+            engine,
+            model: tuning.model,
+            effort: tuning.effort,
+        },
+        fell_back,
+    ))
+}
+
 /// Turn startup, a refused run's retry and drain admission share role
 /// scopes, pins and routes: the engine is where the role's route runs a
 /// turn now ([`route`]), from the pinned engine on when the route names it,
@@ -183,19 +290,7 @@ pub(crate) fn resolve(
     // One version of the settings: the engine and its tuning can't come
     // from either side of an `engines use`.
     let settings = cfg.role_settings()?;
-    let pinned = pinned.map(parse_engine).transpose()?;
-    let meters = route::Live {
-        cfg,
-        sandboxed,
-        now: crate::now(),
-    };
-    let engine = route::engine(settings.route(role, repo), pinned.as_deref(), &meters)?;
-    let tuning = settings.tuning(role, repo, &engine);
-    Ok(Choice {
-        engine,
-        model: tuning.model,
-        effort: tuning.effort,
-    })
+    resolve_with(cfg, &settings, role, repo, pinned, sandboxed).map(|(c, _)| c)
 }
 
 /// Conversation key for any engine name: `claude` and `claude-api` share the
@@ -366,68 +461,6 @@ mod tests {
         fs::create_dir_all(&other.dir).unwrap();
         fs::write(other.path("role"), "fix").unwrap();
         assert_eq!(choice(&cfg, &other).unwrap(), Choice::default());
-    }
-
-    #[test]
-    fn a_judge_job_starts_fresh_without_a_writer_or_reviewer_session() {
-        // Exercise the steward's actual creation path without its service imports.
-        let path = burrow_test::manifest_dir!().join("../../modules/autoland/step_jobs.py");
-        let output = std::process::Command::new("python3")
-            .args([
-                "-c",
-                r#"
-import pathlib
-import sys
-import types
-from unittest.mock import Mock
-
-for name in ('claims', 'common', 'proofs', 'stages', 'waits', 'step_context'):
-    sys.modules[name] = types.ModuleType(name)
-common = sys.modules['common']
-common.CFG, common.MIN, common.NOW = {}, 60, 123
-common.log, common.ts = lambda _: None, lambda value: value
-sys.modules['claims'].KINDS = ()
-context = sys.modules['step_context']
-for name in ('STRIKES', 'STRIKE_LIMIT', 'ON', 'VERB', 'clock', '_HEAD'):
-    setattr(context, name, object())
-source = pathlib.Path(sys.argv[1]).read_text()
-
-def assert_fresh(source):
-    namespace = {}
-    exec(compile(source, sys.argv[1], 'exec'), namespace)
-    job = namespace['Jobs']()
-    job.repo, job.head, job.tag = 'owner/repo', 'head', 'owner/repo#1'
-    job.pr = {'createdAt': 'created'}
-    job.st = {'handedJob': 'writer-job', 'reviewJob': 'reviewer-job'}
-    job.deadline, job.cleared = lambda _: None, lambda _: None
-    common.job = Mock(return_value='fresh-judge-job')
-    assert job.started('judged', 'judge this head', at='base')
-    common.job.assert_called_once_with(
-        'owner/repo', 'judge this head', since='created', role='steward-judged')
-    assert job.st['judgedJob'] == 'fresh-judge-job'
-
-assert_fresh(source)
-# Negative controls: the same assertion must reject either inherited session.
-call = 'role=f"steward-{kind}")'
-assert source.count(call) == 1
-for session in ('writer-session', 'reviewer-session'):
-    inherited = source.replace(call, f'role=f"steward-{{kind}}", session={session!r})')
-    try:
-        assert_fresh(inherited)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError(f'inherited {session} escaped the fresh-session check')
-"#,
-            ])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[test]
