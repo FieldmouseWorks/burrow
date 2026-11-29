@@ -869,6 +869,7 @@ name = "burrow-proj"
 version = "0.0.0"
 dependencies = [
  "boon",
+ "burrow-agent",
  "burrow-events",
  "burrow-github",
  "burrow-grants",
@@ -1223,7 +1224,7 @@ dependencies = [
 [[package]]
 name = "conary-core"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=18b0baa149ed98ef217a4843f884e82aaadc284b#18b0baa149ed98ef217a4843f884e82aaadc284b"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
 dependencies = [
  "blake3",
  "conary-plugin",
@@ -1240,7 +1241,7 @@ dependencies = [
 [[package]]
 name = "conary-github"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=18b0baa149ed98ef217a4843f884e82aaadc284b#18b0baa149ed98ef217a4843f884e82aaadc284b"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
 dependencies = [
  "base64 0.23.1",
  "conary-core",
@@ -1263,7 +1264,7 @@ dependencies = [
 [[package]]
 name = "conary-plugin"
 version = "5.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=18b0baa149ed98ef217a4843f884e82aaadc284b#18b0baa149ed98ef217a4843f884e82aaadc284b"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
 dependencies = [
  "schemars 1.2.3",
  "serde",
