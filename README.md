@@ -133,10 +133,10 @@ operational notes, see [docs/modules.md](docs/modules.md).
 
 ```nix
 {
-  inputs.burrow = {
-    url = "git+https://github.com/FieldmouseWorks/burrow";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
+  inputs.burrow.url = "git+https://github.com/FieldmouseWorks/burrow";
+  # The nixpkgs burrow's lock pins, which its own checks ran on: the machine
+  # builds what burrow was proved with, and a bump of burrow brings it.
+  inputs.nixpkgs.follows = "burrow/nixpkgs";
 
   outputs = { nixpkgs, burrow, ... }@inputs: {
     nixosConfigurations.mybox = nixpkgs.lib.nixosSystem {

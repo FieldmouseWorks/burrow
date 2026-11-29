@@ -281,8 +281,11 @@ in
             repo = let
               lockPath = if cfg.flakeInputs ? self then cfg.flakeInputs.self.outPath + "/flake.lock" else null;
               lock = if lockPath != null && builtins.pathExists lockPath then builtins.fromJSON (builtins.readFile lockPath) else { };
-              node = lock.nodes.${lock.root or "root"}.inputs.${name} or null;
-              source = if builtins.isString node then lock.nodes.${node}.locked or { } else { };
+              # One that follows another's (the machine's nixpkgs taken
+              # from its module source's lock, say) is that one's repo.
+              node = import ../lib/lock-node.nix { inherit lib; } lock
+                (lock.nodes.${lock.root or "root"}.inputs.${name} or null);
+              source = if node != null then lock.nodes.${node}.locked or { } else { };
             in (import ../lib/locked-repo.nix { inherit lib; }) source;
           })
             (removeAttrs cfg.flakeInputs [ "self" ])
