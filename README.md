@@ -60,8 +60,8 @@ merges only once review and CI pass on the exact commit.
    grants (`agents`).
 3. **PRs land once proven.** GitHub webhooks (`events`) wake the landing
    pipeline in seconds. A reviewer checks each PR, agent jobs settle findings,
-   red checks, and conflicts, and either the steward (`autoland`) or Conary's
-   landing flow and merge train merges once review and CI pass on the exact
+   red checks, and conflicts, and Conary's landing flow (conaryd, configured
+   by `autoland`) and merge train merges once review and CI pass on the exact
    head. Every change is recorded in Conary's verifiable ledger (`ledger`), and
    `watchdog` and `dispatch` unstick stalled jobs, failed units, and CI runners.
 4. **The machine keeps itself current and recoverable.** `updates` bumps flake
@@ -114,7 +114,7 @@ operational notes, see [docs/modules.md](docs/modules.md).
 
 | Module | Option | What it does |
 | --- | --- | --- |
-| [`autoland`](modules/autoland.nix) | `burrow.autoland` | PR steward, Renovate dashboard watcher, flaky-test fixer, repo baseline keeper, and Conary landing-flow shadow/plugins (`fix`, `job`, `proof`, `judge`) ([repo-baseline](docs/repo-baseline.md), [landing](docs/landing.md)). |
+| [`autoland`](modules/autoland.nix) | `burrow.autoland` | What Conary's landing flow lands every repo with: its App, each repo's flow configuration, its plugins (`fix`, `job`, `proof`, `judge`) and labels ([repo-baseline](docs/repo-baseline.md), [landing](docs/landing.md)). |
 | [`ledger`](modules/ledger.nix) | `burrow.ledger` | Conary PR provenance ledger (`cn why`, `cn verify`), read-only MCP daemon, `undo` issue door, gate-reuse server, and isolated flow controller user. |
 | [`events`](modules/events.nix) | `burrow.events` | Socket-activated GitHub webhook receiver and local event dispatcher that starts passes in seconds. |
 | [`watchdog`](modules/watchdog.nix) | `burrow.watchdog` | Deadline-driven stall detector for PRs, jobs, failed systemd units, core dumps, and soft CI degradations ([degradations](docs/degradations.md)). |
@@ -223,10 +223,11 @@ so the machine isn't tied to one vendor or CLI:
 
 ```sh
 flake-gate                                    # CI gate, evaluated per output (see AGENTS.md)
-nix build .#checks.x86_64-linux.agents -L     # nested-KVM sandbox & plugin conformance tests
+nix build .#legacyPackages.x86_64-linux.proofs.agents -L  # nested-KVM sandbox & plugin conformance tests
 ```
 
-`checks.agents` boots a host VM with nested KVM to verify sandbox isolation,
+`proofs.agents`, a proof the machine builds rather than a check hosted CI
+builds, boots a host VM with nested KVM to verify sandbox isolation,
 egress filtering, `agent fetch`, `proj run --vm`, capability grants
 (`agents.entries.plugins`), and plugin conformance
 (`conformance-example`, `conformance-antigravity`, `conformance-claude`,

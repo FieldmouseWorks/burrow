@@ -97,9 +97,7 @@ in
         default = [
           "${prefix}-*.service"
           "burrow-*.service"
-          # The steward's (autoland.nix): its pass, each repo's, and the rest.
-          "autoland.service"
-          "autoland@*.service"
+          # autoland's: the flow's configs and keys, the proof producer's.
           "autoland-*.service"
           # Updates dispatches a full pass or one repository's pass.
           "renovate.service"
@@ -126,7 +124,7 @@ in
           "nix-daemon.service"
           "systemd-oomd.service"
         ];
-        defaultText = lib.literalExpression ''[ "''${config.burrow.prefix}-*.service" "burrow-*.service" "autoland.service" "autoland@*.service" "autoland-*.service" "renovate.service" "renovate@*.service" "renovate-sweep.service" "renovate-sweep@*.service" "renovate-sweep-key.service" "proj-*.service" "house-sync.service" "house-sync@*.service" "cargo-follow.service" "cargo-follow@*.service" "conaryd.service" "advisory-watch.service" "firmware-*.service" "agent-*.service" "agents-*.service" "prune-pre-snapshots.service" "zfs-delegate-*.service" "rust-cache-*.service" "hardware-watchdog-link.service" "nix-daemon.service" "systemd-oomd.service" ]'';
+        defaultText = lib.literalExpression ''[ "''${config.burrow.prefix}-*.service" "burrow-*.service" "autoland-*.service" "renovate.service" "renovate@*.service" "renovate-sweep.service" "renovate-sweep@*.service" "renovate-sweep-key.service" "proj-*.service" "house-sync.service" "house-sync@*.service" "cargo-follow.service" "cargo-follow@*.service" "conaryd.service" "advisory-watch.service" "firmware-*.service" "agent-*.service" "agents-*.service" "prune-pre-snapshots.service" "zfs-delegate-*.service" "rust-cache-*.service" "hardware-watchdog-link.service" "nix-daemon.service" "systemd-oomd.service" ]'';
         description = ''
           The system units whose journals a probe may read (globs: `*`, `?`,
           `[...]`). Keep off any whose log can hold a secret: the scrubber only
@@ -208,7 +206,7 @@ in
       };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 702 ''
+    burrow.claude.referenceMd = lib.mkOrder 702 ''
       Read-only questions about this machine need no Claude: open an issue in
       ${cfg.repo} labelled `${cfg.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.authors)}), a question a line
       (`memory`, `units`, `crashes EXE [SINCE]`, `journal UNIT SINCE UNTIL`, `queue`, `why OWNER/REPO#N`, `deployed`,

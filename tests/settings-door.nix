@@ -67,7 +67,7 @@ in pkgs.testers.runNixOSTest {
   testScript = ''
     machine.wait_for_unit("multi-user.target")
     # No scheduler or inbox is available to perform the change.
-    machine.succeed('systemctl mask --runtime proj-retry-transfer.service proj-retry-barrier.service burrow-events.service proj-inbox.service proj-inbox@.service proj-watch.service proj-watch@.service autoland.service autoland@.service burrow-update.service burrow-ledger.service burrow-ledger@.service')
+    machine.succeed('systemctl mask --runtime proj-retry-transfer.service proj-retry-barrier.service burrow-events.service proj-inbox.service proj-inbox@.service proj-watch.service proj-watch@.service burrow-update.service burrow-ledger.service burrow-ledger@.service')
     # Boot can cancel queued control jobs; require the actual stopped state.
     stopped, output = machine.execute("systemctl stop 'proj-retry*' 'burrow-events.service' 'proj-inbox*' 'proj-watch*' 'autoland*' 'burrow-update*' 'burrow-ledger*'")
     if stopped:

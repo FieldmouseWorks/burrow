@@ -65,15 +65,29 @@ pub fn tracked(p: &mut Pass, ask: &Ask) -> Result<Tracked, Error> {
     }
 }
 
+/// Whether s names an issue or PR as `OWNER/REPO#N`.
+pub fn names(s: &str) -> bool {
+    let Some((repo, n)) = s.split_once('#') else {
+        return false;
+    };
+    let name = |x: &str| {
+        !x.is_empty()
+            && x.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    repo.split_once('/')
+        .is_some_and(|(o, r)| name(o) && name(r))
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && !n.starts_with('0')
+}
+
 /// The tracker: open, closed and when, or none GitHub has. Any other no
 /// (a token that won't do) fails the word, as GitHub not answering does:
 /// only GitHub saying there's none lets the head go to a job.
 fn read(p: &mut Pass, tracker: &str) -> Result<Tracked, Error> {
     let mut out = Tracked::default();
-    let Some((repo, n)) = tracker
-        .split_once('#')
-        .filter(|_| crate::answer::tracker(tracker))
-    else {
+    let Some((repo, n)) = tracker.split_once('#').filter(|_| names(tracker)) else {
         out.unknown = Some(format!("{tracker:?} isn't OWNER/REPO#N"));
         return Ok(out);
     };

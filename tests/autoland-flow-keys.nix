@@ -6,8 +6,8 @@
 # (`flow::Config::load`, as conaryd and `cn flow` load it at each pass),
 # the config's judge_key is the sealFile's; burrow.user, whom authoring
 # sessions run as, reads neither the key nor its file, and nor does a
-# producer; and no store path holds it. Both units that run the
-# flow (the shadow's and conaryd's) require the keys' unit. With the judge
+# producer; and no store path holds it. The unit that runs the flow
+# (conaryd's) requires the keys' unit. With the judge
 # off there's no such unit (checks/autoland-flow-plugins.nix).
 #
 # The configs are the machine's live ones (burrow#1393): with the judging
@@ -128,8 +128,8 @@ pkgs.testers.runNixOSTest {
         # credential, checks the flow names that file before it judges.
         machine.succeed("jq -e '.flow_key == \"${keyFile}\" and .seal == \"judge-seal\"' /etc/burrow/autoland-judge-plugin.json")
 
-    with subtest("both units that run the flow require the keys' unit"):
-        for unit in ["conary-flow.service", "autoland-shadow@acme-widget.service"]:
+    with subtest("the unit that runs the flow requires the keys' unit"):
+        for unit in ["conary-flow.service"]:
             requires = machine.succeed(f"systemctl show -P Requires {unit}").split()
             after = machine.succeed(f"systemctl show -P After {unit}").split()
             assert "autoland-flow-keys.service" in requires and "autoland-flow-keys.service" in after, (unit, requires, after)

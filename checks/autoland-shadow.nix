@@ -1,19 +1,16 @@
-# The shadow (autoland/shadow.nix): a successful pass of a repo starts
-# `autoland-shadow@` on it, a unit of its own, so its errors and timeout
-# never touch the pass; the hourly pass starts none, and a machine with no
-# shadowed repo has no such unit. It runs `cn flow compare` on the ledger's
-# env and the App's token (burrow-upkeep's), only for a repo with a config, which is
-# at its lowercased name, as burrow-events names a pass's instance. Each
-# config holds exactly the keys Conary's flow::Config takes
-# (crates/conary-github/src/flow/pass.rs, types.rs, evidence.rs), which
-# refuses any other: the steward's settings for that repo, its overrides
-# found whatever their case, in seconds, trusting its authors and its bots
-# (the machinery's App only where there is one), with evidence only where
-# the repo has a train negative. The machine's cn loads each as it's built
-# (here the stand-in, which takes any), so each, and the machine's class
-# policy, is read here by Conary's own loaders (crates/burrow-flow-files),
-# which refuse a key Conary doesn't know or a value of the wrong type. A
-# flow config or policy set by hand beside the rendered ones is refused.
+# The flow configurations (autoland/shadow.nix): one for each shadowed repo,
+# at its lowercased name, the one conaryd lands it with. Each config holds
+# every setting the pinned Conary's schema lists but those left to its
+# defaults (`defaulted`, each with why), and Conary refuses any other: the
+# repo's settings, its overrides found whatever their case, in seconds,
+# trusting its authors and its bots (the machinery's App only where there is
+# one), with evidence only where the repo has a train negative. The
+# machine's cn loads each as it's built (here the stand-in, which takes
+# any), so each, and the machine's class policy, is read here by Conary's
+# own loaders (crates/burrow-flow-files), which refuse a key Conary doesn't
+# know or a value of the wrong type. A flow config or policy set by hand
+# beside the rendered ones is refused. The steward's units, and the shadow's
+# own beside its passes, are gone (burrow#1310).
 { self, pkgs, nixpkgs, system, ... }:
 let
   lib = nixpkgs.lib;
@@ -32,18 +29,12 @@ let
   }).config;
   machine = base true;
   units = machine.systemd.services;
-  shadow = units."autoland-shadow@";
-  # The unit reads the live configs, which the machine renders from the
-  # base the build renders (autoland/shadow.nix): with no role-run plugin,
-  # the same.
-  live = lib.removeSuffix "/%I.json" shadow.unitConfig.ConditionPathExists;
   configs = machine.burrow.autoland.flow.base;
   # The flow config of each machine's homelab and plain, as JSON.
   read = m: let dir = m.burrow.autoland.flow.base;
     in { homelab = "${dir}/sam/homelab.json"; plain = "${dir}/sam/plain.json"; };
   withApp = read machine;
   noApp = read (base false);
-  none = (self.nixosConfigurations.example.extendModules { modules = [ ]; }).config.systemd.services;
   # With a controller of its own (burrow.ledger.controllerUser), the flow
   # runs as it, on state of its own.
   controlled = (self.nixosConfigurations.example.extendModules {
@@ -52,7 +43,6 @@ let
       burrow.ledger.controllerUser = "conary-flow";
     }];
   }).config;
-  controlledShadow = controlled.systemd.services."autoland-shadow@";
   # Someone else's user as the controller is refused, and so is a
   # producer's wiring with no controller at all.
   taken = (self.nixosConfigurations.example.extendModules {
@@ -107,40 +97,51 @@ let
   keys = {
     top = [ "evidence" "plugins" "settings" "trusted_authors" ];
     evidence = [ "fresh" "negative" "require" "signer" ];
-    settings = [ "bot_emails" "flow_authors" "handoff_after" "hold_label" "hold_stall_after"
-      "job_login" "job_timeout" "judge_engines" "major_key_file" "owner_label" "people" "priority_labels" "proof_slots" "proof_timeout" "proofs"
-      "renovate_email" "renovate_login" "renovate_sweep" "require_ci"
-      "review_authors" "reviewers" "rounds" "session_handoff_after" "settle_delay" "stage_labels" "stall_after"
-      "train" "train_size" "train_stall_after" "verdict_authors" ];
-    stage_labels = [ "base" "ci" "fix" "merge" "owner" "proof" "proof_slot" "release_age" "review" "train" ];
   };
-  # Every key a config has: all of Settings' but the seal keys (the
-  # example runs renovate-sweep, whose key the config names by its file),
-  # renovate_run and default_priority, left to Conary's defaults. Conary's defaults name no
-  # machine (Conary#381), so the engines a judge is owed for and the bots'
-  # addresses are the steward's own.
+  # The settings burrow leaves to Conary's defaults, each with why and the
+  # default it relies on. A config has every other key of Settings, as the
+  # pinned Conary's own schema (`burrow-flow-files schema`) lists them, not
+  # a list written here, and the pin's default for each of these is the one
+  # held here: a pin follow that adds a setting, or changes the default of
+  # one left to it, fails this check until burrow renders it or says here
+  # why the new default is burrow's too. Conary's defaults name no machine
+  # (Conary#381), so the engines a judge is owed for and the bots' addresses
+  # are the steward's own.
+  defaulted = {
+    default_priority = { default = "medium"; why = "the steward's one priority is its first label: an unlabelled PR is at Conary's medium"; };
+    deferred = {
+      default = { attempts = 3; checks = { }; run_timeout = 21600; start_timeout = 900; };
+      why = "the steward defers no check until review is ready, and Conary's default defers none";
+    };
+    disputed_p2 = { default = "block"; why = "undecided, for FieldmouseWorks/burrow#1612: the steward has no rule for a re-raised P2 or P3"; };
+    fix_growth = { default = null; why = "the steward hands no PR over for what its fix rounds add, nor does Conary's default"; };
+    judge_key = { default = null; why = "a seal key is named by its file, never written in the config"; };
+    major_key = { default = null; why = "a seal key is named by its file, never written in the config"; };
+    judge_key_file = { default = null; why = "only a machine with the judge's seal has one, and the example has none"; };
+    renovate_run = { default = 7200; why = "undecided, for FieldmouseWorks/burrow#1612: the steward waits Renovate's own timeout (renovateRun)"; };
+  };
   wiring = {
-    onSuccess = units."autoland@".unitConfig.OnSuccess == [ "autoland-shadow@%i.service" ];
-    hourly = (units.autoland.unitConfig.OnSuccess or [ ]) == [ ];
-    noPost = !(units."autoland@".serviceConfig ? ExecStartPost);
-    exec = shadow.serviceConfig.ExecStart == "${machine.burrow.ledger.package}/bin/cn flow compare %I --config ${live}/%I.json"
-      && live == machine.burrow.autoland.flowConfigs;
-    timeout = shadow.serviceConfig.TimeoutStartSec == "10min";
-    user = shadow.serviceConfig.User == machine.burrow.user && !(shadow.environment ? CONARY_DATA);
+    # The reviewer's protocol, as `cn` is told it, on every writer of the
+    # ledger: conaryd's from this env. Without it `cn` reads the
+    # connector's posts as Conary's markers.
+    reviewAdapter = machine.burrow.ledger.env.CONARY_REVIEW_ADAPTER or null == "codex";
+    # The steward's units and the shadow's beside them are gone
+    # (burrow#1310), and nothing else has their names.
+    noSteward = lib.all (u: !(units ? ${u})) [ "autoland" "autoland@" "autoland-continue" "autoland-continue@" "autoland-shadow@" ];
+    # And its Python with them: the one file left beside autoland is
+    # Renovate's lock-file wait, until burrow#1309 ports it.
+    noStewardPython = lib.attrNames (lib.filterAttrs (n: _: lib.hasSuffix ".py" n) (builtins.readDir ../modules/autoland))
+      == [ "lock_wait.py" ];
+    # A red-fix branch of the machine's own is taken: nothing else holds
+    # a copy of it any more.
+    redFixOwn = refused [{ burrow.autoland.redFixBranch = "fix/red-"; }] == [ ];
     controlledHolds = lib.all (a: a.assertion) controlled.assertions;
     taken = lib.any (lib.hasInfix "burrow-events is already someone else's") failed;
     producerNeedsController = !uncontrolled.success && controlled.burrow.ledger.flow.controller == "conary-flow"
       && machine.burrow.ledger.flow.controller == null;
-    controller = controlledShadow.serviceConfig.User == "conary-flow"
-      && controlledShadow.environment.CONARY_DATA == "${controlled.burrow.stateDir}/flow";
-    ledger = shadow.environment.CONARY_LEDGER == machine.burrow.ledger.dir;
-    # Conary's token command, the shadow's and conaryd's alike: burrow-upkeep's.
-    token = let t = shadow.environment.CONARY_TOKEN_COMMAND; in
-      t == machine.burrow.autoland.flow.token
-      && builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" t != null;
-    packageCarriesGit = !(lib.elem machine.programs.git.package shadow.path);
-    key = lib.any (lib.hasPrefix "app-key:") shadow.serviceConfig.LoadCredential;
-    unshadowed = !(none ? "autoland-shadow@") && (none."autoland@".unitConfig.OnSuccess or [ ]) == [ ];
+    # Conary's token command, conaryd's: burrow-upkeep's, with the App's key.
+    token = builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" machine.burrow.autoland.flow.token != null
+      && lib.any (lib.hasPrefix "app-key:") machine.burrow.autoland.flow.credentials;
     waitingStagesMapped = builtins.attrNames machine.burrow.autoland.labels.waiting == expectedWaitingStages;
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) wiring);
@@ -153,9 +154,9 @@ let
     renderedPasses = !(lib.any (lib.hasInfix "set by hand") (map (a: a.message) (lib.filter (a: !a.assertion) machine.assertions)));
     flowVariable = says "environment.variables.CONARY_FLOW_CONFIG"
       (refused [{ environment.variables.CONARY_FLOW_CONFIG = "/etc/conary/flow.json"; }]);
-    flowUnit = says "systemd.services.autoland-shadow@.environment.CONARY_FLOW_CONFIG" (refused [{
+    flowUnit = says "systemd.services.conary-flow.environment.CONARY_FLOW_CONFIG" (refused [{
       burrow.autoland.shadow = [ "sam/plain" ];
-      systemd.services."autoland-shadow@".environment.CONARY_FLOW_CONFIG = "/etc/conary/flow.json";
+      systemd.services.conary-flow.environment.CONARY_FLOW_CONFIG = "/etc/conary/flow.json";
     }]);
     # A unit handed a repo's rendered config, as the flow's own may be.
     renderedFlowPasses = !(lib.any (lib.hasInfix "set by hand") (refused [({ config, ... }: {
@@ -170,16 +171,29 @@ let
   policy = machine.burrow.ledger.env.CONARY_POLICY;
 in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fail() { echo "$*"; exit 1; }
-  ${lib.concatMapStrings (w: "fail 'the shadow unit is wrong: ${w}'\n") wrong}
+  ${lib.concatMapStrings (w: "fail 'the flow configs' wiring is wrong: ${w}'\n") wrong}
   ${lib.concatMapStrings (w: "fail 'a Conary file set by hand beside the rendered ones is not refused: ${w}'\n") unrefused}
   [ "$(cd ${configs} && find . -type l -o -type f | sort | tr '\n' ' ')" = "./sam/homelab.json ./sam/plain.json " ] \
     || fail "configs aren't each shadowed repo's, lowercased: $(cd ${configs} && find . -type l -o -type f)"
+  ${flowFiles} schema > schema.json || fail "burrow-flow-files can't print the pinned Conary's flow schema"
+  jq -e --argjson d '${builtins.toJSON (lib.attrNames defaulted)}' \
+    '(."$defs".Settings.properties | keys) as $s | ($d - $s) == [] and ($s | length) > ($d | length)' schema.json >/dev/null \
+    || fail "a setting left to Conary's default isn't one of the pin's: $(jq -c '."$defs".Settings.properties | keys' schema.json)"
+  jq -e --argjson d '${builtins.toJSON (lib.mapAttrs (_: e: e.default) defaulted)}' \
+    '.properties.settings.default as $p | [$d | to_entries[] | .key as $k | select(($p | has($k) | not) or $p[$k] != .value)] == []' schema.json >/dev/null \
+    || fail "the pin's default changed for a setting left to it: $(jq -c --argjson d '${builtins.toJSON (lib.mapAttrs (_: e: e.default) defaulted)}' '.properties.settings.default as $p | [$d | to_entries[] | select($p[.key] != .value) | {key, held: .value, pin: $p[.key]}]' schema.json)"
+  jq -c --argjson d '${builtins.toJSON (lib.attrNames defaulted)}' \
+    '{settings: ((."$defs".Settings.properties | keys) - $d), stages: (."$defs".StageLabels.properties | keys)}' schema.json > pinned.json
   for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain}; do
-    jq -e --argjson k '${builtins.toJSON keys}' '
-      (keys == $k.top) and (.settings | keys == $k.settings)
-      and (.settings.stage_labels | keys == $k.stage_labels)
+    jq -e --argjson k '${builtins.toJSON keys}' --slurpfile p pinned.json '
+      (keys == $k.top) and (.settings | keys == $p[0].settings)
+      and (.settings.stage_labels | keys == $p[0].stages)
       and (.evidence == null or (.evidence | keys == $k.evidence))' $f >/dev/null \
-      || fail "$f has keys Conary's doesn't: $(jq -c '[keys, (.settings | keys), (.settings.stage_labels | keys)]' $f)"
+      || fail "$f's keys aren't the pinned Conary's, but for those left to its defaults: $(jq -c --slurpfile p pinned.json '{top: keys, missing: ($p[0].settings - (.settings | keys)), extra: ((.settings | keys) - $p[0].settings), stages: (.settings.stage_labels | keys)}' $f)"
+    # The settings the pin's defaults changed, at what the old code did:
+    # the connector's protocol, and the steward's red-fix branch.
+    jq -e '.settings.review_adapter == "codex" and .settings.red_fix_branch == "autoland/red-"' $f >/dev/null \
+      || fail "$f's reviewer protocol or red-fix branch isn't burrow's: $(jq -c '.settings | {review_adapter, red_fix_branch}' $f)"
   done
   for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do
     jq -e --argjson want '${builtins.toJSON (expectedStageLabels machine)}' \
