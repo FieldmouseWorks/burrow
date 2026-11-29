@@ -192,12 +192,18 @@ impl Snapshot {
     /// Keep it as ENGINE's reading in DIR when it is not older than the
     /// snapshot already there, and add it to the log.
     pub fn record(&self, dir: &Path, engine: &str) -> Result<(), String> {
-        self.record_if_newer(dir, engine).map(|_| ())
+        let recorded = self.record_if_newer(dir, engine)?;
+        match recorded.log_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    /// Record this reading, returning whether `{engine}.json` was updated
-    /// (`false` when an already-recorded reading was requested later).
-    fn record_if_newer(&self, dir: &Path, engine: &str) -> Result<bool, String> {
+    /// Record this reading, returning whether `{engine}.json` was updated or
+    /// superseded by an already-recorded snapshot requested later. Any error
+    /// appending to `log` is reported separately so callers never lose track
+    /// of whether `{engine}.json` was superseded.
+    fn record_if_newer(&self, dir: &Path, engine: &str) -> Result<RecordResult, String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let lock_path = dir.join(format!(".{engine}.lock"));
         let lock = OpenOptions::new()
@@ -214,25 +220,60 @@ impl Snapshot {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let json = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        let replaced = !existing.as_ref().is_some_and(|old| self.is_older_than(old));
-        if replaced {
-            write(&path, format!("{json}\n").as_bytes())?;
-        }
+        let outcome = match existing {
+            Some(old) if self.is_older_than(&old) => RecordOutcome::Superseded(old),
+            _ => {
+                write(&path, format!("{json}\n").as_bytes())?;
+                RecordOutcome::Replaced
+            }
+        };
         let mut line = serde_json::json!({ "engine": engine });
         if let (Some(line), serde_json::Value::Object(fields)) = (line.as_object_mut(), json) {
             line.extend(fields);
         }
         let log = dir.join("log");
-        let mut file = OpenOptions::new()
+        let log_error = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
-            .map_err(|e| format!("{}: {e}", log.display()))?;
-        file.write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("{}: {e}", log.display()))?;
-        Ok(replaced)
+            .and_then(|mut file| {
+                file.write_all(format!("{line}\n").as_bytes())?;
+                file.sync_all()
+            })
+            .err()
+            .map(|e| format!("{}: {e}", log.display()));
+        Ok(RecordResult { outcome, log_error })
     }
+
+    /// As a reading to stand in for a slower live read that started at STARTED
+    /// when this already-recorded snapshot superseded it at NOW. Requires a
+    /// finite `requested_at` in `STARTED..=read_at` so a legacy reading without
+    /// request time or a clock-skewed snapshot can't pretend to postdate a
+    /// reset or an intervening read, and requires the snapshot to be fresh,
+    /// not from the future, and carry a valid weekly reading.
+    fn superseding_reading(&self, started: f64, now: f64) -> Option<(f64, Reading)> {
+        let req = self.requested_at?;
+        if !req.is_finite()
+            || req < started
+            || req > self.read_at
+            || !self.valid_for_ordering()
+            || self.read_at > now
+            || now - self.read_at >= FRESH
+        {
+            return None;
+        }
+        Some((self.observed_at(), self.reading()?))
+    }
+}
+
+enum RecordOutcome {
+    Replaced,
+    Superseded(Snapshot),
+}
+
+struct RecordResult {
+    outcome: RecordOutcome,
+    log_error: Option<String>,
 }
 
 /// Claude's meter in a reading: its week, and its session while one runs.
@@ -255,12 +296,15 @@ pub fn claude(reading: &Reading, at: f64) -> Snapshot {
     }
 }
 
-/// An account whose every fresh reading is kept as Claude's meter in DIR;
-/// keeping it never changes what the pass decides.
+/// An account whose every fresh reading is kept as Claude's meter in DIR; when
+/// a later-requested snapshot already superseded a slower live read, `read()`
+/// adopts that newer snapshot if eligible and fails rather than returning the
+/// superseded reading otherwise.
 pub struct Meter<A> {
     pub inner: A,
     pub dir: PathBuf,
-    /// When `read()` last recorded `claude.json` in this pass.
+    /// Timestamp of the `claude.json` reading `read()` last recorded or
+    /// adopted in this pass.
     pub recorded_at: Option<f64>,
 }
 impl<A: Account> Account for Meter<A> {
@@ -271,11 +315,33 @@ impl<A: Account> Account for Meter<A> {
         let mut snapshot = claude(&reading, at);
         snapshot.requested_at = Some(started);
         match snapshot.record_if_newer(&self.dir, "claude") {
-            Err(e) => eprintln!("couldn't record Claude's meter: {e}"),
-            Ok(true) => self.recorded_at = Some(at),
-            Ok(false) => {}
+            Err(e) => {
+                eprintln!("couldn't record Claude's meter: {e}");
+                Ok(reading)
+            }
+            Ok(recorded) => {
+                if let Some(e) = recorded.log_error {
+                    eprintln!("couldn't record Claude's meter: {e}");
+                }
+                match recorded.outcome {
+                    RecordOutcome::Replaced => {
+                        self.recorded_at = Some(at);
+                        Ok(reading)
+                    }
+                    RecordOutcome::Superseded(newer) => {
+                        if let Some((observed_at, newer_reading)) =
+                            newer.superseding_reading(started, crate::now())
+                        {
+                            self.recorded_at = Some(observed_at);
+                            Ok(newer_reading)
+                        } else {
+                            Err("meter reading was superseded by an unusable newer snapshot"
+                                .to_owned())
+                        }
+                    }
+                }
+            }
         }
-        Ok(reading)
     }
     fn recorded(&mut self) -> Option<(f64, Reading)> {
         let snapshot = Snapshot::read(&self.dir, "claude", crate::now())?;
@@ -529,17 +595,21 @@ mod tests {
 
         struct Interleaved {
             dir: PathBuf,
+            newer_at: f64,
         }
         impl Account for Interleaved {
             fn read(&mut self) -> Result<Reading, String> {
                 // While this read is in flight, another process starts later
                 // and records a newer snapshot first.
-                let later = crate::now() + 0.05;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let later = crate::now();
+                self.newer_at = later;
                 let newer = Snapshot {
                     requested_at: Some(later),
                     ..snapshot(&[("seven_day", 90.0)], false, later)
                 };
                 newer.record(&self.dir, "claude").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 Ok(Reading {
                     used: 50.0,
                     week: "2026-11-04T19:00".into(),
@@ -558,6 +628,7 @@ mod tests {
         let mut metered = Meter {
             inner: Interleaved {
                 dir: dir.path().into(),
+                newer_at: 0.0,
             },
             dir: dir.path().into(),
             recorded_at: None,
@@ -566,12 +637,302 @@ mod tests {
         assert_eq!(recorded_at, now - 20.0);
         assert_eq!(reading.used, 40.0);
 
-        metered.read().unwrap();
+        let got = metered.read().unwrap();
         assert_eq!(
-            metered.recorded_at, None,
-            "must not advance recorded_at when a newer snapshot was kept"
+            got.used, 90.0,
+            "must adopt the newer eligible snapshot instead of returning the superseded reading"
         );
-        let kept = Snapshot::read(dir.path(), "claude", crate::now() + 1.0).unwrap();
+        assert_eq!(
+            metered.recorded_at,
+            Some(metered.inner.newer_at),
+            "recorded_at must track the newer snapshot's request time, not the slower read's completion"
+        );
+        let kept = Snapshot::read(dir.path(), "claude", crate::now()).unwrap();
         assert_eq!(kept.windows["seven_day"].used, 90.0);
+    }
+
+    #[test]
+    fn superseded_read_uses_newer_eligible_snapshot_for_pass_decisions() {
+        use crate::pass::{State, pass};
+
+        // Case 1: slow read sees 99% in old week, but a later-requested
+        // snapshot records 0% after rollover or manual reset -> must not press.
+        struct SlowOverLine {
+            dir: PathBuf,
+            newer_used: f64,
+            newer_ends: f64,
+            newer_at: f64,
+            break_log: bool,
+            asked: usize,
+        }
+        impl Account for SlowOverLine {
+            fn read(&mut self) -> Result<Reading, String> {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let later = crate::now();
+                self.newer_at = later;
+                let newer = Snapshot {
+                    windows: BTreeMap::from([(
+                        "seven_day".to_owned(),
+                        Window {
+                            used: self.newer_used,
+                            resets_at: self.newer_ends,
+                        },
+                    )]),
+                    credits: false,
+                    read_at: later,
+                    requested_at: Some(later),
+                };
+                newer.record(&self.dir, "claude").unwrap();
+                if self.break_log {
+                    fs::remove_file(self.dir.join("log")).unwrap();
+                    fs::create_dir(self.dir.join("log")).unwrap();
+                }
+                // Simulate waiting for EXIT_GRACE after the newer snapshot landed.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Ok(Reading {
+                    used: 99.0,
+                    week: "2026-11-04T19:00".into(),
+                    ends: 1_793_818_800.0,
+                    session: None,
+                })
+            }
+            fn copy(&mut self) -> Option<(f64, Reading)> {
+                None
+            }
+            fn reset(&mut self, _: &mut dyn FnMut() -> Result<(), String>) -> Reset {
+                self.asked += 1;
+                Reset::Pressed("should not press".into())
+            }
+        }
+
+        // Rollover to next week at 0% used.
+        let dir = tempfile::tempdir().unwrap();
+        let next_week_ends = 1_794_423_600.0; // 2026-11-11T19:00
+        let mut metered = Meter {
+            inner: SlowOverLine {
+                dir: dir.path().into(),
+                newer_used: 0.0,
+                newer_ends: next_week_ends,
+                newer_at: 0.0,
+                break_log: false,
+                asked: 0,
+            },
+            dir: dir.path().into(),
+            recorded_at: None,
+        };
+        let now = crate::now();
+        let outcome = pass(
+            &mut metered,
+            &mut |_| Ok(()),
+            State::default(),
+            2.0,
+            now,
+            "now",
+        );
+        assert_eq!(
+            metered.inner.asked, 0,
+            "rollover snapshot must prevent reset"
+        );
+        assert!(!outcome.state.pressed);
+        assert_eq!(outcome.state.week.as_deref(), Some("2026-11-11T19:00"));
+        assert_eq!(outcome.state.last, Some((now, 0.0)));
+        assert_eq!(metered.recorded_at, Some(metered.inner.newer_at));
+
+        // Same week after manual reset to 5% used, even if appending to log fails.
+        let dir = tempfile::tempdir().unwrap();
+        let mut metered = Meter {
+            inner: SlowOverLine {
+                dir: dir.path().into(),
+                newer_used: 5.0,
+                newer_ends: 1_793_818_800.0,
+                newer_at: 0.0,
+                break_log: true,
+                asked: 0,
+            },
+            dir: dir.path().into(),
+            recorded_at: None,
+        };
+        let now = crate::now();
+        let outcome = pass(
+            &mut metered,
+            &mut |_| Ok(()),
+            State::default(),
+            2.0,
+            now,
+            "now",
+        );
+        assert_eq!(
+            metered.inner.asked, 0,
+            "manual reset snapshot must prevent reset"
+        );
+        assert_eq!(outcome.state.last, Some((now, 5.0)));
+        assert_eq!(metered.recorded_at, Some(metered.inner.newer_at));
+
+        // Case 2: slow read sees 80% (under the line), but a later-requested
+        // snapshot records 99% (over the line) -> must press the banked reset.
+        struct SlowUnderLine {
+            dir: PathBuf,
+            reads: usize,
+            asked: usize,
+        }
+        impl Account for SlowUnderLine {
+            fn read(&mut self) -> Result<Reading, String> {
+                self.reads += 1;
+                if self.reads == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let later = crate::now();
+                    let newer = Snapshot {
+                        windows: BTreeMap::from([(
+                            "seven_day".to_owned(),
+                            Window {
+                                used: 99.0,
+                                resets_at: 1_793_818_800.0,
+                            },
+                        )]),
+                        credits: false,
+                        read_at: later,
+                        requested_at: Some(later),
+                    };
+                    newer.record(&self.dir, "claude").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    Ok(Reading {
+                        used: 80.0,
+                        week: "2026-11-04T19:00".into(),
+                        ends: 1_793_818_800.0,
+                        session: None,
+                    })
+                } else {
+                    Ok(Reading {
+                        used: 0.0,
+                        week: "2026-11-04T19:00".into(),
+                        ends: 1_793_818_800.0,
+                        session: None,
+                    })
+                }
+            }
+            fn copy(&mut self) -> Option<(f64, Reading)> {
+                None
+            }
+            fn reset(&mut self, keep: &mut dyn FnMut() -> Result<(), String>) -> Reset {
+                self.asked += 1;
+                keep().unwrap();
+                Reset::Pressed("Weekly reset used".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut metered = Meter {
+            inner: SlowUnderLine {
+                dir: dir.path().into(),
+                reads: 0,
+                asked: 0,
+            },
+            dir: dir.path().into(),
+            recorded_at: None,
+        };
+        let now = crate::now();
+        let outcome = pass(
+            &mut metered,
+            &mut |_| Ok(()),
+            State::default(),
+            2.0,
+            now,
+            "now",
+        );
+        assert_eq!(
+            metered.inner.asked, 1,
+            "newer over-line snapshot must trigger reset"
+        );
+        assert!(outcome.state.pressed);
+        assert_eq!(outcome.state.last, Some((now, 0.0)));
+    }
+
+    #[test]
+    fn superseded_read_rejects_ineligible_newer_snapshot_and_blocks_reset() {
+        use crate::pass::{RETRY, State, pass};
+
+        struct IneligibleSuperseder {
+            dir: PathBuf,
+            make_existing: fn(f64) -> Snapshot,
+            asked: usize,
+        }
+        impl Account for IneligibleSuperseder {
+            fn read(&mut self) -> Result<Reading, String> {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let existing = (self.make_existing)(crate::now());
+                existing.record(&self.dir, "claude").unwrap();
+                Ok(Reading {
+                    used: 99.0,
+                    week: "2026-11-04T19:00".into(),
+                    ends: 1_793_818_800.0,
+                    session: None,
+                })
+            }
+            fn copy(&mut self) -> Option<(f64, Reading)> {
+                None
+            }
+            fn reset(&mut self, _: &mut dyn FnMut() -> Result<(), String>) -> Reset {
+                self.asked += 1;
+                Reset::Pressed("should not press".into())
+            }
+        }
+
+        type MakeSnapshot = fn(f64) -> Snapshot;
+        let cases: [(&str, MakeSnapshot); 4] = [
+            ("missing requested_at", |t| Snapshot {
+                requested_at: None,
+                ..snapshot(&[("seven_day", 5.0)], false, t)
+            }),
+            ("future read_at", |t| Snapshot {
+                requested_at: Some(t + 60.0),
+                ..snapshot(&[("seven_day", 5.0)], false, t + 60.0)
+            }),
+            ("requested_at after read_at", |t| Snapshot {
+                requested_at: Some(t + 10.0),
+                ..snapshot(&[("seven_day", 5.0)], false, t)
+            }),
+            ("missing seven_day window", |t| Snapshot {
+                requested_at: Some(t),
+                ..snapshot(&[("five_hour", 5.0)], false, t)
+            }),
+        ];
+
+        for (label, make_existing) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut metered = Meter {
+                inner: IneligibleSuperseder {
+                    dir: dir.path().into(),
+                    make_existing,
+                    asked: 0,
+                },
+                dir: dir.path().into(),
+                recorded_at: None,
+            };
+            let now = crate::now();
+            let outcome = pass(
+                &mut metered,
+                &mut |_| Ok(()),
+                State::default(),
+                2.0,
+                now,
+                "now",
+            );
+            assert_eq!(
+                metered.inner.asked, 0,
+                "{label}: superseded reading must not press reset"
+            );
+            assert_eq!(
+                metered.recorded_at, None,
+                "{label}: must not advance recorded_at"
+            );
+            assert_eq!(outcome.state.failed_reads, 1, "{label}: should retry");
+            assert_eq!(outcome.wake, now + RETRY, "{label}: should book RETRY");
+            let kept = Snapshot::load(dir.path(), "claude").unwrap();
+            assert_ne!(
+                kept.windows.get("seven_day").map(|w| w.used),
+                Some(99.0),
+                "{label}: must not overwrite claude.json with superseded reading"
+            );
+        }
     }
 }
