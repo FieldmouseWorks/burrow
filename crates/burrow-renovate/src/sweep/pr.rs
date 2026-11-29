@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::shown;
 
-/// A major as the steward takes one (dep_kind in modules/autoland/touches.py)
-/// by its title: from one major version to another.
+/// A major as the steward took one by its title: from one major version to
+/// another.
 static FROM_TO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"from v?(?<a>[0-9]+)\S* to v?(?<b>[0-9]+)").expect("a regex"));
 
@@ -29,9 +29,8 @@ static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
 static ISSUANCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^<!-- major-verdict:v2 ([^\n]*) -->$").expect("a regex"));
 
-/// A check's state, as the steward reads it (ci_state in
-/// modules/autoland/prs.py), so a head neither calls the other's is never
-/// left between them.
+/// A check's state, as the steward read it, so a head neither calls the
+/// other's is never left between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
     Green,

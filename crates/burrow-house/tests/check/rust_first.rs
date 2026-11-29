@@ -463,11 +463,11 @@ fn forks() {
 // paths) still fail.
 #[test]
 fn standing_waiver() {
-    let allow = "modules/autoland/** # steward stays Python until ported\nscripts/run?.sh\n";
+    let allow = "legacy/** # stays Python until ported\nscripts/run?.sh\n";
     passes(
         &case(vec![
-            change("added", "modules/autoland/new_step.py", 120, 0),
-            change("modified", "modules/autoland/common.py", 80, 0),
+            change("added", "legacy/new_step.py", 120, 0),
+            change("modified", "legacy/common.py", 80, 0),
             change("added", "scripts/run1.sh", 90, 0),
         ])
         .rust_first_allow(allow),
@@ -475,7 +475,7 @@ fn standing_waiver() {
     // A non-waived path in the same PR still triggers rust-first.
     fails(
         &case(vec![
-            change("modified", "modules/autoland/common.py", 80, 0),
+            change("modified", "legacy/common.py", 80, 0),
             change("added", "tools/other.py", 10, 0),
         ])
         .rust_first_allow(allow),
@@ -486,7 +486,7 @@ fn standing_waiver() {
     fails(
         &case(vec![from(
             change("renamed", "tools/moved.py", 1, 0),
-            "modules/autoland/old.py",
+            "legacy/old.py",
         )])
         .rust_first_allow(allow),
         "rust-first",

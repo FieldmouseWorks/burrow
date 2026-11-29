@@ -142,8 +142,8 @@ the projects folder, such as a worktree in a job's scratch, is refused.
 
 `lib.engineConformance` ([lib/engine-conformance.nix](../lib/engine-conformance.nix))
 builds a VM test for any engine's plugin, given its package, its engine's
-name and the owner's list. An engine adds one to `checks.agents`
-([checks/agents.nix](../checks/agents.nix)), which a machine builds, since
+name and the owner's list. An engine adds one to `proofs.agents`
+([proofs/agents.nix](../proofs/agents.nix)), a proof a machine builds, since
 it needs nested KVM; the example plugin's is there. From a proj job, as a
 Conary runner calls it, it checks three things:
 
@@ -239,7 +239,7 @@ CLI) currently hits five places where burrow still assumes Claude Code:
   plugins)—lives in one module,
   [`modules/engines/anthropic.nix`](../modules/engines/anthropic.nix). Both
   modes pass [`lib.engineConformance`](../lib/engine-conformance.nix) in
-  [`checks/agents.nix`](../checks/agents.nix) inside the shared sandbox.
+  [`proofs/agents.nix`](../proofs/agents.nix) inside the shared sandbox.
   [`modules/agents.nix`](../modules/agents.nix) builds one guest image and
   one filtered proxy per entry, so a VM started for an engine (`agent new
   --engine`) gets only that engine's packages and credential, and reaches
@@ -277,13 +277,14 @@ CLI) currently hits five places where burrow still assumes Claude Code:
 
 Three redesigns are in flight under
 [Conary's `m6-order.md`](https://github.com/FieldmouseWorks/Conary/blob/main/docs/m6-order.md):
-M6 (Conary landing flow replacing the Python steward), `proj`'s state
+M6 (Conary landing flow replacing the Python steward, now deleted), `proj`'s state
 redesign ([proj-design.md](proj-design.md)), and the CI gate redesign
 ([gate-design.md](gate-design.md)). To keep blast radius small while those
 land:
 
-1. **Do not add engine support to `modules/autoland/*.py`**—the steward is
-   deleted in M6 switch S4, and Conary's flow is already engine-agnostic.
+1. **Engine support goes into Conary's flow and its plugins**: the Python
+   steward is deleted (M6 switch S4, burrow#1310), and Conary's flow is
+   already engine-agnostic.
 2. **Do not add a third engine as another `Engine` enum branch inside
    `burrow-proj` mid-refactor.** Wait for `proj`'s state/pass stages to
    settle, then cut over to the `conary-plugin` `job` boundary at stage 8
@@ -307,7 +308,7 @@ now follows this shape for both `claude` and `claude-api`, serving its
 `conary-plugin v5` `job` plugins through `agent-plugin-claude` and
 `agent-plugin-claude-api` and passing
 [its conformance check](#a-plugins-conformance-check) in
-[`checks/agents.nix`](../checks/agents.nix). Adding another LLM harness (such
+[`proofs/agents.nix`](../proofs/agents.nix). Adding another LLM harness (such
 as Antigravity) to the pipeline requires:
 
 1. One executable plugin/adapter crate passing

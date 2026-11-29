@@ -147,10 +147,33 @@ inputs:
             type = types.lines;
             default = "";
             description = ''
-              Shared machine instructions: /etc/claude-code/CLAUDE.md for Claude.
-              burrow's modules fill in their sections at lib.mkOrder 600 to 1400;
+              Slim always-loaded machine instructions written to /etc/burrow/AGENTS.md
+              for all engines (and /etc/claude-code/CLAUDE.md for Claude Code).
+              Keep this short (box identity, authority/safety boundaries, and pointers);
+              put detailed per-module operational manuals in referenceMd.
+              burrow's modules fill in their sections at lib.mkOrder 600 to 1450;
               put an intro in lib.mkBefore (500) and an ending in lib.mkAfter (1500).
             '';
+          };
+          claude.referenceMd = mkOption {
+            type = types.lines;
+            default = "";
+            description = ''
+              On-demand machine operations reference written to /etc/burrow/machine-reference.md
+              and linked from /etc/burrow/AGENTS.md. Modules add their detailed CLI and
+              workflow runbooks here so everyday sessions stay slim.
+            '';
+          };
+        };
+
+        config.environment.etc = {
+          "burrow/AGENTS.md" = lib.mkIf (config.burrow.claude.machineMd != "") {
+            mode = "0444";
+            text = config.burrow.claude.machineMd;
+          };
+          "burrow/machine-reference.md" = lib.mkIf (config.burrow.claude.referenceMd != "") {
+            mode = "0444";
+            text = config.burrow.claude.referenceMd;
           };
         };
 

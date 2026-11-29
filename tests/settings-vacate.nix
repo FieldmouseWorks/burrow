@@ -1,5 +1,5 @@
-# A real user manager, a job slot and the unstick slot, an inherited heavy
-# lock and native proof fences. Only engine/GitHub replies are fixtures.
+# A real user manager, a job slot and the unstick slot. Only engine/GitHub
+# replies are fixtures.
 { self, pkgs }:
 let
   inherit (import ./proj/stand-ins.nix { inherit pkgs; filterLabels = true; }) gh;
@@ -42,17 +42,11 @@ in pkgs.testers.runNixOSTest {
         inbox = { enable=true; planning=false; authors=[ { login = "sam"; id = 1; } ]; triage = { enable=true; drain="claude"; drainJobs=1; }; };
       };
     };
-    environment.systemPackages = [ pkgs.git pkgs.jq self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-proof ];
+    environment.systemPackages = [ pkgs.git pkgs.jq ];
     systemd.tmpfiles.rules = [
       "d /data/dev/src/ib 0755 dev dev -"
       "d /data/dev/src/web 0755 dev dev -"
-      "d /data/proof-checkout 0755 dev dev -"
-      "d /data/proof-trees 0755 dev dev -"
-      "d /var/lib/burrow/autoland/builds 0755 dev dev -"
     ];
-    environment.etc."test-proof-tools".text = builtins.toJSON {
-      bash="${pkgs.bash}/bin/bash"; git="${config.programs.git.package}/bin/git"; heavy="${config.burrow.tools.heavy}/bin/heavy";
-    };
   };
   testScript = ''
     import json, shlex
@@ -99,8 +93,6 @@ in pkgs.testers.runNixOSTest {
         machine.succeed("mkdir -p /tmp/gh && printf %s " + shlex.quote(json.dumps(value)) + " >" + path + "; chmod -R a+rwX /tmp/gh")
     dev("git -C /data/dev/src/ib init -q && git -C /data/dev/src/ib -c user.name=Fixture -c user.email=fixture@example.org commit -q --allow-empty -m initial")
     dev("git -C /data/dev/src/web init -q && git -C /data/dev/src/web -c user.name=Fixture -c user.email=fixture@example.org commit -q --allow-empty -m initial")
-    machine.succeed("install -d -o dev -g dev /srv")
-    dev("git clone -q --bare /data/dev/src/ib /srv/origin.git && git -C /data/dev/src/ib push -q /srv/origin.git HEAD:refs/pull/1/head && git clone -q /srv/origin.git /data/proof-checkout")
     dev("git -C /data/dev/src/ib remote add origin https://github.com/o/r && git -C /data/dev/src/web remote add origin https://github.com/o/web")
     for path,val in {
       "repos/o/r/issues":[], "repos/o/r/issues/1":{"pull_request":{},"state":"open","comments":0},
@@ -128,17 +120,6 @@ in pkgs.testers.runNixOSTest {
     sessions={j:machine.succeed("cat /data/dev/jobs/"+j+"/session") for j in [run,code]}
     machine.succeed("install -d -o dev -g dev /var/lib/burrow/proj-inbox/o_r-20")
     dev("printf 'o/r#20\\n' >/var/lib/burrow/proj-inbox/o_r-20/drained; printf '%s\\n' "+code+" >/var/lib/burrow/proj-inbox/o_r-20/job")
-    head=dev("git -C /data/dev/src/ib rev-parse HEAD")
-    tools=json.loads(machine.succeed("cat /etc/test-proof-tools"))
-    proof="proof-o-r-1-aaaaaaaaaaaa-1"
-    folder="/var/lib/burrow/autoland/builds/"+proof
-    record={"repo":"o/r","number":1,"head":head,"checkout":"/data/proof-checkout","toolsRef":dev("git -C /data/dev/src/ib symbolic-ref HEAD"),"unit":"autoland-"+proof+".service","timeout":600,"bash":tools["bash"],"git":tools["git"],"trees":"/data/proof-trees","kick":None,"commentBytes":1000,
-      "runs":{"a-complete":"echo complete >>/data/proof-events", "b-hold":"echo preserved >preserved; if [ ! -e \"$PROOF_TOOLS/preserved\" ]; then echo initialized >>/data/proof-events; echo kept >\"$PROOF_TOOLS/preserved\"; fi; if [ ! -e /data/release-proof ]; then "+tools["heavy"]+" --all -- sleep 600; fi; echo resumed >>/data/proof-events"}}
-    machine.succeed("install -d -o dev -g dev "+folder+"; touch /data/proof-events; chown dev:dev /data/proof-events")
-    machine.succeed("printf %s "+shlex.quote(json.dumps(record))+" >"+folder+"/build.json; chown dev:dev "+folder+"/build.json")
-    dev("burrow-proof start "+folder)
-    machine.wait_until_succeeds("test -s "+folder+"/ran.json && test -e /data/proof-trees/"+proof+"-1/preserved")
-    machine.wait_until_fails("runuser -u dev -- heavy --wait 1 -- true", timeout=15)
     permitted=dev("proj run --role testing --owned --kick proj-inbox/o/web web fixture-finish")
     eventually(permitted,"queued")
     dev("settings pause o/r")
@@ -146,15 +127,11 @@ in pkgs.testers.runNixOSTest {
     eventually(permitted,"done")
     for j in [run,queued,code]:
         machine.fail("runuser -u dev -- systemctl --user is-active 'proj-"+j.replace("-","\\x2d")+".service'")
-    machine.wait_until_succeeds("test -e "+folder+"/policy-paused")
-    machine.succeed("test -e /data/proof-trees/"+proof+"-tools1/preserved")
-    machine.wait_until_succeeds("runuser -u dev -- heavy --wait 1 -- true")
     for j in [run,code]:
         machine.succeed("test -f /data/dev/scratch/jobs/"+j+"/preserved")
         assert machine.succeed("cat /data/dev/jobs/"+j+"/session")==sessions[j]
     assert machine.succeed("cat /var/lib/burrow/proj-questions/"+ask+"/question")==question
     assert machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")==awaiting
-    machine.succeed("test -e /data/proof-trees/"+proof+"-1/preserved; test $(grep -c complete /data/proof-events) = 1")
     # A paused drained record no longer reserves the only drain handoff.
     issue={"number":30,"user":{"login":"sam","id":1,"type":"User"},"html_url":"https://github.com/o/web/issues/30","repository_url":"https://api.github.com/repos/o/web","title":"fixture","body":"fixture-finish","state":"open","labels":[{"name":"ready"}],"created_at":"2026-01-01T00:00:00Z"}
     data("repos/o/web/issues",[issue]); data("repos/o/web/issues/30",issue); data("repos/o/web/issues/30/comments",[])
@@ -167,8 +144,7 @@ in pkgs.testers.runNixOSTest {
     eventually(fresh,"done")
     dev("proj-inbox o/web")
     machine.succeed("test ! -e /var/lib/burrow/proj-inbox/o_web-30/job")
-    # Restore with the completed proof check, conversation and order intact.
-    machine.succeed("touch /data/release-proof")
+    # Restore with the conversation and order intact.
     dev("settings allow o/r")
     eventually(queued,"running")
     eventually(run,"queued")
@@ -181,8 +157,5 @@ in pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /data/dev/jobs/"+j+"/session")==sessions[j]
     assert dev("proj state "+ask)=="done" and "[asks]" in dev("proj status 100")
     assert machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")[0]==awaiting[0]
-    machine.wait_until_succeeds("grep -F 'kept interrupted tools' "+folder+"/log")
-    machine.wait_until_succeeds("jq -e '.state == \"done\"' "+folder+"/end.json")
-    machine.succeed("test $(grep -c complete /data/proof-events) = 1; test $(grep -c initialized /data/proof-events) = 2; grep -x resumed /data/proof-events")
   '';
 }

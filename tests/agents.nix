@@ -2,7 +2,7 @@
 # defaults, the agents and proj modules) boots sandboxes inside itself (nested
 # KVM) and checks what they promise. Run it on a machine with /dev/kvm:
 #
-#   nix build .#checks.x86_64-linux.agents -L
+#   nix build .#legacyPackages.x86_64-linux.proofs.agents -L
 { self, pkgs }:
 let
   # How long burrow-agent itself gives a sandbox to answer, booting or

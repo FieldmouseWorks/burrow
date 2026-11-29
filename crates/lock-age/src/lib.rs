@@ -250,7 +250,9 @@ fn when(s: &str) -> Result<Timestamp, String> {
 mod tests {
     use super::{semver_key, waiting};
 
-    /// The steward reads the wait in Renovate's comment on the failure.
+    /// Renovate's lock-file wait (lock_wait.py) reads the wait in Renovate's
+    /// comment on the failure: the steward's reader once, and the one Python
+    /// file left beside autoland until burrow#1309 ports it.
     #[test]
     fn the_steward_reads_its_wait() {
         let reader = include_str!("../../../modules/autoland/lock_wait.py");

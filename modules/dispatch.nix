@@ -304,7 +304,7 @@ in
       staleMinutes = 120;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1065 (''
+    burrow.claude.referenceMd = lib.mkOrder 1065 (''
       ## Runners and deploys
 
       `burrow-dispatch` restarts an Actions runner (${lib.concatStringsSep ", " (lib.attrNames cfg.runners)}) that sits idle

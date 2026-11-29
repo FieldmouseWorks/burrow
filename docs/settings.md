@@ -53,11 +53,11 @@ dashboard can be built from it alone.
 
 `burrow.settings.allowed` is the tracked allow list, set by the importing
 machine's flake. It defaults to empty: new repos cannot drain issues or
-start automated inbox, steward fix, judge or proof jobs until opted in.
+start automated inbox, fix, judge or proof jobs until opted in.
 Triage and its planner sessions can sort issues in unlisted repositories;
 offering planned children and implementation stay gated. An explicit runtime
 pause or scoped exclusion parks every role, including sorting and manual work.
-The steward also holds their settled PRs. Existing watchdog snapshots are
+Existing watchdog snapshots are
 gated at the reader, so a stopped publisher cannot turn a pause into repair
 work or an owner escalation.
 
@@ -70,14 +70,13 @@ The host's `settings` command and `proj settings` share the write door:
 settings show
 settings pause OWNER/REPO
 settings allow OWNER/REPO
-settings land OWNER/REPO#N HEAD
-settings landing OWNER/REPO steward|conaryd
+settings landing OWNER/REPO conaryd
 proj usage hold UNIX_TIMESTAMP --only pipeline
 proj usage back
 ```
 
-`landing` says who lands the repo's PRs, the steward or conaryd
-([landing.md](landing.md) owns the subject).
+`landing` gives the repo's PRs to conaryd to land; a repo it isn't given
+is landed by nobody ([landing.md](landing.md) owns the subject).
 
 Pipeline scope intersects the effective allow list with `pipelineRepos`
 (including `leadRepos`). It expires at the deadline, or
@@ -119,36 +118,17 @@ wakes reconciliation immediately, scope expiry books its own wake, and a
 short recovery timer handles a machine restart or interrupted reconciliation.
 Turn completions and inbox admission changes also wake control directly.
 
-### Handing one PR to the steward
+### No PR is handed to the steward
 
-`settings land OWNER/REPO#N HEAD` (or the door's `land OWNER/REPO#N HEAD`)
-hands one PR, at its full head commit id, to the steward while its
-repository stays paused: the sanctioned way for a session to have a PR in a
-paused repo merged, since the steward is what merges. It is the same
-authority as `allow` (the machine user, or the door's authors), scoped to
-far less, and logged with its actor like every write. The handoff admits
-that PR's own steward pass and its landing at that head, and nothing else:
-
-- every landing requirement still holds: a clean review of the change on
-  that head, every thread resolved, CI green, proofs passed, no hold or
-  owner label, a judge's verdict where one is owed, and the train's own
-  checks where the repo has one;
-- whatever it still needs is paused with the repository: no Claude job
-  (a fix, a judge, a proof job), no proof build or run and no review starts
-  for it, so a PR missing any of them keeps waiting, its status saying so;
-- another head isn't the one handed, so a push since keeps it paused; a new
-  request for the new head replaces the old one;
-- in a train repo it may join the train, and the train steps only while
-  every PR in it is handed, so no other PR lands with it;
-- it is one-shot: the steward spends it once the PR has merged, and on the
-  repo's next pass after the PR has closed or the train landed it, so a
-  redelivered request (a door receipt answers again without writing),
-  duplicate event or restarted steward finds nothing to reuse;
-- a `pause OWNER/REPO` written after it revokes every handoff in the repo.
-
-`settings show` lists the outstanding handoffs, and `decision OWNER/REPO`
-gives them (`handed`) to the steward
-([admission.py](../modules/autoland/admission.py)).
+`settings land OWNER/REPO#N HEAD` (and the door's `land`) once handed one PR
+of a paused repo to the steward, which landed it at that head. The steward
+is gone (burrow#1310) and nothing else would spend a handoff, so `land` is
+refused, saying so: in a repo conaryd lands, a paused repo's PR lands once
+its automated work is allowed again (`settings allow OWNER/REPO`), and a
+repo conaryd doesn't land is landed by nobody. `settings landing
+OWNER/REPO steward` is refused the same way: the way back from conaryd is a
+pause. An overlay's handoffs from before are still read, and `settings show`
+lists them, but nothing acts on them.
 
 Automation binds its repository identity in host-owned control state before
 launch. A missing identity fails closed; deliberately local automated work

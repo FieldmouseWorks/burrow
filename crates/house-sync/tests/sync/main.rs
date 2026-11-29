@@ -202,11 +202,15 @@ fn current() -> String {
 }
 
 fn stale() -> String {
-    current().replace("These hold in every repo.", "These held in every repo.")
+    let out = current().replace("## House rules\n", "## House rules\n\nOld rule.\n");
+    assert_ne!(out, current(), "stale() must differ from current()");
+    out
 }
 
 fn stale_prs() -> String {
-    current().replace("never as drafts", "as drafts")
+    let out = current().replace("## Pull requests\n", "## Pull requests\n\nOld PR rule.\n");
+    assert_ne!(out, current(), "stale_prs() must differ from current()");
+    out
 }
 
 fn branch() -> String {
@@ -375,7 +379,7 @@ fn each_block_is_rewritten_on_its_own() {
     for agents in [
         stale_prs(),
         stale(),
-        stale().replace("never as drafts", "as drafts"),
+        stale().replace("## Pull requests\n", "## Pull requests\n\nOld PR rule.\n"),
         empty_prs,
     ] {
         let ran = sync(&[repo("sam/a", Some(&agents))], Some("sam/a"));
@@ -390,7 +394,7 @@ fn each_block_is_rewritten_on_its_own() {
     let ran = sync(
         &[repo(
             "sam/a",
-            Some(&only_rules.replace("These hold", "These held")),
+            Some(&only_rules.replace("## House rules\n", "## House rules\n\nOld rule.\n")),
         )],
         Some("sam/a"),
     );
@@ -400,7 +404,7 @@ fn each_block_is_rewritten_on_its_own() {
     );
     let only_prs = format!(
         "# AGENTS.md\n\n{}",
-        prs.replace("never as drafts", "as drafts")
+        prs.replace("## Pull requests\n", "## Pull requests\n\nOld PR rule.\n")
     );
     let ran = sync(&[repo("sam/a", Some(&only_prs))], Some("sam/a"));
     assert_eq!(
@@ -864,8 +868,8 @@ fn source_repo(agents: &str, rules: &str, prs: &str) -> Repo {
 fn a_pass_never_takes_out_blocks_newer_than_the_systems_from_their_own_repo() {
     // A merge to burrow, before the switch: its house/ and its AGENTS.md have
     // blocks the system doesn't yet, in either file, or its AGENTS.md is stale.
-    let newer_prs = prs().replace("never as drafts", "never, ever, as drafts");
-    let newer_rules = rules().replace("These hold in every repo.", "These hold everywhere.");
+    let newer_prs = prs().replace("## Pull requests\n", "## Pull requests\n\nNewer PR rule.\n");
+    let newer_rules = rules().replace("## House rules\n", "## House rules\n\nNewer rule.\n");
     assert!(newer_prs != prs() && newer_rules != rules());
     for (agents, source_rules, source_prs) in [
         (
