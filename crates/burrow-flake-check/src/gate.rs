@@ -8,25 +8,25 @@ use serde::{Deserialize, Serialize};
 /// reads a leg's name has a cap of its own.
 pub const MAX_LEGS: usize = 12;
 #[derive(Deserialize)]
-struct Plan {
+pub(crate) struct Plan {
     #[serde(default)]
-    other: Vec<String>,
+    pub(crate) other: Vec<String>,
     #[serde(default)]
-    unknown: Vec<String>,
+    pub(crate) unknown: Vec<String>,
     #[serde(default)]
-    entries: Vec<PlanEntry>,
+    pub(crate) entries: Vec<PlanEntry>,
     #[serde(default, rename = "nixConfig")]
     nix_config: bool,
 }
 #[derive(Deserialize)]
-struct PlanEntry {
-    what: String,
+pub(crate) struct PlanEntry {
+    pub(crate) what: String,
     #[serde(default)]
-    check: bool,
+    pub(crate) check: bool,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    nixos: bool,
+    pub(crate) nixos: bool,
 }
 #[derive(Debug, PartialEq, Serialize)]
 struct AnnotatedEntry {
@@ -39,9 +39,9 @@ struct AnnotatedEntry {
     mine: bool,
 }
 #[derive(Deserialize)]
-struct EvalOut {
+pub(crate) struct EvalOut {
     #[serde(default)]
-    drv: Option<String>,
+    pub(crate) drv: Option<String>,
 }
 #[derive(Deserialize)]
 struct FlakeMetadata {
@@ -97,7 +97,7 @@ fn plan_args(url: &str, system: &str, skip: &str) -> Vec<String> {
         ),
     ]
 }
-fn evaluate(flake: &Path, system: &str, entry: &str) -> Command {
+pub(crate) fn evaluate(flake: &Path, system: &str, entry: &str) -> Command {
     cmd(
         "nix",
         &[
