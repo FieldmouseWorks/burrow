@@ -574,21 +574,7 @@ fn probe_stores(
     ))
 }
 
-/// Evaluate the flake once under `eval-apart`, query local and build stores,
-/// and return the computed [`GatePlan`].
-pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
-    // Keep memory-budget diagnostics off stdout so canonical JSON stdout stays
-    // valid even inside sandboxes where cgroup limits are unreadable.
-    memory::log_to_stderr(true);
-    let total_started = Instant::now();
-    let system = match &opts.system {
-        Some(s) => s.clone(),
-        None => system()?,
-    };
-    let work = Work::new_in(&plan_temp_base(), "flake-plan")?;
-    let source = work.0.join("source");
-    let (flake, tree) = snapshot_and_identify(&opts.flake, &source, opts.tree_override.as_deref())?;
-
+fn reject_nix_config(flake: &Path) -> Result<()> {
     if text_output(judged(cmd(
         "nix-instantiate",
         &[
@@ -606,6 +592,31 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
             "eval-apart can't carry this flake's nixConfig to every evaluation and build",
         ));
     }
+    Ok(())
+}
+
+/// Evaluate the flake once under `eval-apart`, query local and build stores,
+/// and return the computed [`GatePlan`].
+pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
+    // Keep memory-budget diagnostics off stdout so canonical JSON stdout stays
+    // valid even inside sandboxes where cgroup limits are unreadable.
+    memory::log_to_stderr(true);
+    let mut disk = crate::result::DiskSpace::start(
+        env::var_os("NIX_STORE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .as_deref()
+            .or(Some(Path::new("/nix/store"))),
+    );
+    let total_started = Instant::now();
+    let system = match &opts.system {
+        Some(s) => s.clone(),
+        None => system()?,
+    };
+    let work = Work::new_in(&plan_temp_base(), "flake-plan")?;
+    let source = work.0.join("source");
+    let (flake, tree) = snapshot_and_identify(&opts.flake, &source, opts.tree_override.as_deref())?;
+    reject_nix_config(&flake)?;
 
     let eval_started = Instant::now();
     let discovery_started = Instant::now();
@@ -666,10 +677,10 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         store_query_ms,
         total_ms: elapsed_ms(total_started),
         build_ms: None,
-        queue_wait_ms: None,
+        queue_wait_ms: opts.queue_wait_ms,
     };
 
-    compute_plan(PlanInputs {
+    let mut plan = compute_plan(PlanInputs {
         tree,
         system,
         eval_apart: true,
@@ -686,5 +697,8 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         skipped: opts.skip.clone(),
         graph,
         store_facts,
-    })
+    })?;
+    disk.finish();
+    plan.disk = Some(disk);
+    Ok(plan)
 }

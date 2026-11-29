@@ -50,6 +50,11 @@ pub fn normalize_url(url: &str) -> &str {
 }
 
 /// Whether `BUILDS_SUBSTITUTER` was already dropped in this process.
+pub fn was_dropped() -> bool {
+    DROPPED.lock().ok().is_some_and(|d| d.is_some())
+}
+
+/// Active `NIX_CONFIG` with any mid-run build-store drop applied.
 pub fn nix_config() -> String {
     let base = var("NIX_CONFIG");
     let extra = DROPPED.lock().ok().and_then(|d| d.clone());
