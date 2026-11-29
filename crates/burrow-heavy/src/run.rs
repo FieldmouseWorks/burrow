@@ -21,7 +21,7 @@ const LOOK: Duration = Duration::from_millis(100);
 
 /// Runs `command` in slot `slot` (its number, or `all`) and returns its
 /// exit status, once the whole of it has stopped.
-pub fn run(config: &Config, slot: &str, share: u64, command: &[OsString]) -> u8 {
+pub fn run(config: &Config, slot: &str, share: u64, nix_jobs: u64, command: &[OsString]) -> u8 {
     // Listening before the start: a signal that comes in between is the
     // command's to answer as soon as it has a pid. SIGCHLD wakes the wait
     // when the command exits.
@@ -42,9 +42,10 @@ pub fn run(config: &Config, slot: &str, share: u64, command: &[OsString]) -> u8 
         }
     }
     // One derivation per Nix client gives parallel builders the whole share
-    // without concurrent VM tests in that client. max-jobs * cores = share.
-    // Later assignments win in Nix, so keep the caller's overrides last.
-    let mut nix_config = OsString::from(format!("max-jobs = 1\ncores = {share}\n"));
+    // without concurrent VM tests in that client, unless the caller asked
+    // for more (`--nix-jobs`): max-jobs * cores = share either way. Later
+    // assignments win in Nix, so keep the caller's overrides last.
+    let mut nix_config = OsString::from(crate::nix_config(share, nix_jobs));
     if let Some(caller) = std::env::var_os("NIX_CONFIG") {
         nix_config.push(caller);
     }

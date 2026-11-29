@@ -765,5 +765,14 @@ fn nix_builds_get_the_share_and_caller_settings_win() {
         assert!(out.status.success());
         // Nix reads assignments in order: the caller's later values win.
         assert_eq!(text(&out.stdout), format!("{defaults}{caller}"));
+        // Asked for three at once: the share divided among them.
+        let mut asked = vec!["--nix-jobs", "3"];
+        asked.extend(&args);
+        let out = s.run(&asked);
+        assert!(out.status.success());
+        assert_eq!(
+            text(&out.stdout),
+            format!("max-jobs = 3\ncores = {}\n", (share / 3).max(1))
+        );
     }
 }
