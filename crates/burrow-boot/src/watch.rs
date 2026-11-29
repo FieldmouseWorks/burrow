@@ -41,7 +41,7 @@ pub fn run(cfg: &Config) -> Result<u8, Broke> {
     Err(Broke(format!("journalctl stopped following: {status}")))
 }
 fn kick(cfg: &Config) -> Result<(), Broke> {
-    if !cfg.state.join(crate::boot::TRIAL).exists() {
+    if !cfg.state.join(crate::boot::TRIAL).exists() || crate::boot::rebooting(cfg) {
         return Ok(());
     }
     let status = Command::new(&cfg.tools.systemctl)
