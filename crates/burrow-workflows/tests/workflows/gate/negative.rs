@@ -36,6 +36,9 @@ mod runs;
 /// A check that never ends on the old code: built once, under a timeout,
 /// and caught where it passes on the head.
 mod timeouts;
+/// Every check's derivation in one evaluation a tree, finding what apart
+/// does.
+mod whole;
 
 /// t's derivation once its test wants 2, which fails it.
 const WANTS_2: &str = r#""want":"2\n""#;
