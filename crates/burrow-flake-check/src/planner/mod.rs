@@ -297,8 +297,8 @@ where
             }
             "--build-store" => {
                 let v = next(&mut i, "--build-store")?;
-                let norm = builds::normalize_url(v.trim()).to_owned();
-                build_store_cli = (!norm.is_empty()).then_some(norm);
+                let trimmed = v.trim().to_owned();
+                build_store_cli = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
             }
             "--build-store-key" => {
                 let v = next(&mut i, "--build-store-key")?;
@@ -359,8 +359,7 @@ where
     let build_store = build_store_cli.or_else(|| {
         non_empty(env_var("BUILDS_SUBSTITUTER"))
             .or_else(|| non_empty(env_var("BUILDS")))
-            .map(|u| builds::normalize_url(&u).to_owned())
-            .filter(|u| !u.is_empty())
+            .filter(|u| !builds::normalize_url(u).is_empty())
     });
 
     let build_store_key = build_store_key_cli.or_else(|| {

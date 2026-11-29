@@ -423,7 +423,7 @@ fn cli_parsing_respects_burrow_max_legs_and_flags() {
     let env_map = |k: &str| match k {
         "BURROW_MAX_LEGS" => Some("40".to_owned()),
         "SKIP" => Some("agents vm".to_owned()),
-        "BUILDS_SUBSTITUTER" => Some("https://builds.example/builds/".to_owned()),
+        "BUILDS_SUBSTITUTER" => Some("https://builds.example/builds/?trusted=true".to_owned()),
         _ => None,
     };
     let opts = parse_args(&[], env_map).unwrap().unwrap();
@@ -434,17 +434,28 @@ fn cli_parsing_respects_burrow_max_legs_and_flags() {
     );
     assert_eq!(
         opts.build_store.as_deref(),
-        Some("https://builds.example/builds")
+        Some("https://builds.example/builds/?trusted=true")
     );
 
-    // Explicit --max-legs overrides BURROW_MAX_LEGS.
-    let cli_args: Vec<String> = ["--max-legs", "64", "--flake", "/tmp/repo"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    // Explicit --max-legs and --build-store override env and preserve query options.
+    let cli_args: Vec<String> = [
+        "--max-legs",
+        "64",
+        "--flake",
+        "/tmp/repo",
+        "--build-store",
+        "https://cache.example/store?priority=30&trusted=true",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     let opts = parse_args(&cli_args, env_map).unwrap().unwrap();
     assert_eq!(opts.max_legs, 64);
     assert_eq!(opts.flake, PathBuf::from("/tmp/repo"));
+    assert_eq!(
+        opts.build_store.as_deref(),
+        Some("https://cache.example/store?priority=30&trusted=true")
+    );
 
     // Zero max_legs is rejected.
     let bad: Vec<String> = ["--max-legs", "0"].into_iter().map(str::to_owned).collect();

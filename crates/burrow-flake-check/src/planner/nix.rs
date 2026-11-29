@@ -154,7 +154,10 @@ fn effective_nix_config(build_store: Option<&str>, build_store_key: Option<&str>
     if let Some(url) = build_store {
         let norm = builds::normalize_url(url);
         let active = active_substituters(&cfg);
-        if !norm.is_empty() && !active.iter().any(|a| builds::normalize_url(a) == norm) {
+        let already_present = active
+            .iter()
+            .any(|a| a == url || (!url.contains('?') && builds::normalize_url(a) == norm));
+        if !norm.is_empty() && !already_present {
             if !cfg.is_empty() {
                 cfg.push('\n');
             }

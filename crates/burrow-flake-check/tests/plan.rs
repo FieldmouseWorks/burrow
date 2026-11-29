@@ -823,3 +823,97 @@ exec "{}" "$@"
     assert_eq!(plan2["summary"]["checks_to_build"], 1);
     assert_eq!(plan2["summary"]["leg_count"], 1);
 }
+
+/// Regression test: query options on `--build-store` (such as `?trusted=true`)
+/// must be preserved when passed to Nix while provenance lookup still strips
+/// query options to fetch `<hash>.provenance.json`.
+#[test]
+fn plan_preserves_build_store_query_options_such_as_trusted() {
+    let env = RealEnv::new();
+    let sys = &env.system;
+    let flake_src = format!(
+        r#"{{
+  outputs = {{ self }}: {{
+    checks.{sys}.unsigned-ok = derivation {{
+      name = "unsigned-ok";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "echo unsigned > $out" ];
+    }};
+  }};
+}}
+"#
+    );
+    let flake = env.make_flake("trusted-query", &flake_src);
+    let (s1, l1, x1) = env.fresh_state();
+
+    // Build and copy UNSIGNED to the HTTP build store (no `nix store sign`).
+    let out_path = env
+        .nix_in(
+            &s1,
+            &l1,
+            &x1,
+            "",
+            &[
+                "build",
+                "--no-link",
+                "--print-out-paths",
+                &format!("{}#checks.{sys}.unsigned-ok", flake.display()),
+            ],
+        )
+        .trim()
+        .to_owned();
+    let dest = format!("file://{}", env.cache.display());
+    env.nix_in(&s1, &l1, &x1, "", &["copy", "--to", &dest, &out_path]);
+    if let Some(base) = out_path.rsplit('/').next()
+        && let Some((hash, _)) = base.split_once('-')
+    {
+        fs::write(
+            env.cache.join(format!("{hash}.provenance.json")),
+            r#"{"run":"https://github.com/owner/repo/actions/runs/555"}"#,
+        )
+        .unwrap();
+    }
+
+    // Clear the local store and plan against `<url>?trusted=true` with
+    // `require-sigs = true` and no signing key: only preserving `?trusted=true`
+    // allows Nix to accept the unsigned cache entry.
+    env.clear_store();
+    let (s2, l2, x2) = env.fresh_state();
+    let cfg = format!("{}\nrequire-sigs = true", env.base_config(&s2, &l2));
+    let trusted_url = format!("{}?trusted=true", env.url);
+    let out = burrow_test::command(burrow_test::program!("burrow-flake-check"))
+        .args([
+            "plan",
+            "--flake",
+            flake.to_str().unwrap(),
+            "--build-store",
+            &trusted_url,
+        ])
+        .env("NIX_CONFIG", &cfg)
+        .env("NIX_STORE_DIR", &env.store)
+        .env("XDG_CACHE_HOME", &x2)
+        .env_remove("RUNNER_TEMP")
+        .env_remove("BUILDS")
+        .env_remove("BUILDS_SUBSTITUTER")
+        .env_remove("BURROW_BUILDS_PUBLIC_KEY")
+        .env_remove("BUILDS_PUBLIC_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["store"]["build_store"], trusted_url);
+    assert_eq!(plan["summary"]["nothing_to_build"], true, "{plan}");
+    assert_eq!(plan["summary"]["cached_checks"], 1);
+    assert_eq!(plan["summary"]["leg_count"], 0);
+    assert_eq!(plan["checks"][0]["status"], "cached");
+    assert_eq!(plan["checks"][0]["cache_source"], "build_store");
+    assert_eq!(
+        plan["checks"][0]["built_by"],
+        "https://github.com/owner/repo/actions/runs/555"
+    );
+}
