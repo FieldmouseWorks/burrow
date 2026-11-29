@@ -6,7 +6,7 @@
 #     switch with the dead man's switch, health-check, confirm, push to main.
 #     Breakage reverts itself and goes to a Claude job.
 #   - Renovate: dependency PRs for every repo you own, merged on green CI
-#     where the steward lands (docs/landing.md);
+#     where conaryd doesn't land (docs/landing.md);
 #     renovate-sweep gives the stuck ones to a Claude job. A repo's push to
 #     its default branch, or its Renovate PRs moving or finishing CI, start
 #     both for that repo (burrow.events); all of them go hourly, for the
@@ -281,7 +281,9 @@ let
     };
   };
   # What reads lock-age's refusal for age in Renovate's comment
-  # (autoland/lock_wait.py, the steward's too), linted as it's built.
+  # (autoland/lock_wait.py), linted as it's built. The one Python file left
+  # beside autoland, where the steward's was: it stays, in place, until
+  # burrow#1309 ports it to Rust.
   lockWaitSrc = pkgs.runCommand "lock-wait-src" { nativeBuildInputs = [ pkgs.python3Packages.flake8 ]; } ''
     mkdir $out
     cp ${./autoland/lock_wait.py} $out/lock_wait.py
@@ -309,7 +311,7 @@ let
       inherit (cfg.renovate) owners;
       ghToken = "${tools.gh-token}/bin/gh-token";
     };
-    # Renovate merges only where the steward lands.
+    # Renovate merges only where conaryd doesn't land.
     landing = landingRecord;
     # A full run as the user leaves out the repos it may not merge in.
     inherit (renovateSettings) autodiscoverFilter;
@@ -333,8 +335,11 @@ let
     projects = config.burrow.projectsDir;
     owner = config.burrow.owner;
     settled = vars.SETTLED;
-    # For repos the steward holds; conaryd's come from landing and flow.
-    steward = if config.burrow.autoland.enable or false then "${stateDir}/autoland/repos.json" else null;
+    # The steward's list of its repos, which nothing writes now that it's
+    # gone (burrow#1310): every repo conaryd doesn't hold is landed by
+    # nobody, and conaryd's come from landing and flow. Its reader goes
+    # with N3 (coverage from the landing record).
+    steward = null;
     landing = landingRecord;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
@@ -620,7 +625,7 @@ in
         readOnly = true;
         default = "${cfg.renovate.dir}/run.lock";
         defaultText = lib.literalExpression ''"''${config.burrow.updates.renovate.dir}/run.lock"'';
-        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-renovate): burrow-landing hands a repo the steward lands over only while none holds it.";
+        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-renovate): burrow-landing gives a repo conaryd doesn't hold, where Renovate merges, to conaryd only while none holds it.";
       };
       settings = lib.mkOption {
         type = lib.types.attrs;
@@ -788,8 +793,8 @@ in
         - `${update} status` says what the last run did. When ${config.burrow.owner} asks how
           updates are going, start there${lib.optionalString (vars.BOOT != "") ", plus `${vars.BOOT} status`"}.
       '' + lib.optionalString rcfg.enable ''
-        - Renovate opens dependency PRs in every repo, and merges them where the
-          steward lands (where conaryd does, conaryd lands them); renovate-sweep
+        - Renovate opens dependency PRs in every repo, and merges them where
+          conaryd doesn't land (where it does, conaryd lands them); renovate-sweep
           hands the stuck ones to Claude jobs.
       '' + lib.optionalString cfg.advisories.enable ''
         - advisory-watch hands new CVEs to Claude jobs. Jobs from it show up in
