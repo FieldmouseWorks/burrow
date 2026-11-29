@@ -1,6 +1,6 @@
 //! `burrow-landing CONFIG`: one run (lib.rs says what it does), started by
-//! modules/landing.nix whenever the settings or the steward's release
-//! marker change, at boot and at each deploy.
+//! modules/autoland/landing.nix whenever the settings change, at boot and
+//! at each deploy.
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -25,7 +25,6 @@ fn main() -> ExitCode {
                 let before = burrow_landing::inputs(&cfg)?;
                 let this = burrow_landing::run(
                     &cfg,
-                    &mut burrow_landing::Kick(&cfg.steward_kick),
                     // A pass is minutes at most; a worker is waited for
                     // until it exits, under the unit's own timeout.
                     &burrow_landing::Patience {

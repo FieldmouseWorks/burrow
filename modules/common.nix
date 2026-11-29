@@ -147,10 +147,33 @@ inputs:
             type = types.lines;
             default = "";
             description = ''
-              Shared machine instructions: /etc/claude-code/CLAUDE.md for Claude.
-              burrow's modules fill in their sections at lib.mkOrder 600 to 1400;
+              Slim always-loaded machine instructions written to /etc/burrow/AGENTS.md
+              for all engines (and /etc/claude-code/CLAUDE.md for Claude Code).
+              Keep this short (box identity, authority/safety boundaries, and pointers);
+              put detailed per-module operational manuals in referenceMd.
+              burrow's modules fill in their sections at lib.mkOrder 600 to 1450;
               put an intro in lib.mkBefore (500) and an ending in lib.mkAfter (1500).
             '';
+          };
+          claude.referenceMd = mkOption {
+            type = types.lines;
+            default = "";
+            description = ''
+              On-demand machine operations reference written to /etc/burrow/machine-reference.md
+              and linked from /etc/burrow/AGENTS.md. Modules add their detailed CLI and
+              workflow runbooks here so everyday sessions stay slim.
+            '';
+          };
+        };
+
+        config.environment.etc = {
+          "burrow/AGENTS.md" = lib.mkIf (config.burrow.claude.machineMd != "") {
+            mode = "0444";
+            text = config.burrow.claude.machineMd;
+          };
+          "burrow/machine-reference.md" = lib.mkIf (config.burrow.claude.referenceMd != "") {
+            mode = "0444";
+            text = config.burrow.claude.referenceMd;
           };
         };
 
@@ -191,12 +214,33 @@ inputs:
         # The git the machine and burrow's units run. curl 8.23 strips the
         # credentials from the URL it reports, and git 2.54 takes that for a
         # redirect and forgets them, so a clone with a token-only URL
-        # (Renovate's) fails. Drop the patch once nixpkgs' git has it (it then
-        # stops applying). Here and not an overlay: that would rebuild all
-        # that builds with git.
+        # (Renovate's) fails. git 2.54 also has a TOCTOU race in parallel
+        # submodule cloning where a nested gitdir (a/b) can pass
+        # validate_submodule_git_dir() before its sibling (a) writes HEAD,
+        # flaking t7450-bad-git-dotfiles.sh test 48 (#1568). Drop each patch
+        # once nixpkgs' git has it (it then stops applying). Here and not an
+        # overlay: that would rebuild all that builds with git.
         config.programs.git.package = lib.mkDefault (pkgs.git.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [ ../patches/git-curl-effective-url.patch ];
+          patches = (old.patches or [ ]) ++ [
+            ../patches/git-curl-effective-url.patch
+            ../patches/git-submodule-parallel-gitdir.patch
+          ];
         }));
+
+        # Single owner of the machine's git packing bounds (inherited by host,
+        # services, and microVM sandboxes alike). Unbounded pack-objects uses
+        # every core and unbounded delta window memory, which can OOM-kill a
+        # shared host. Repos outside proj keep git's own automatic maintenance
+        # under these bounds; concurrent proj jobs disable auto-maintenance via
+        # their GitMetadata grant and run serialized geometric repacks when
+        # finished job worktrees are pruned (crates/burrow-proj/src/scratch.rs).
+        config.programs.git.config = {
+          pack = {
+            threads = lib.mkDefault 2;
+            windowMemory = lib.mkDefault "256m";
+            packSizeLimit = lib.mkDefault "512m";
+          };
+        };
       })
   ];
 }

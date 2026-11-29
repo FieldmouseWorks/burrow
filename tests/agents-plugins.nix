@@ -4,7 +4,7 @@
 # are the real ones, and checks both halves of each grant: it works when
 # declared and approved, and is absent, to the VM's root too, when it isn't.
 #
-#   nix build .#checks.x86_64-linux.agents -L
+#   nix build .#legacyPackages.x86_64-linux.proofs.agents -L
 { self, pkgs }:
 let
   example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin;

@@ -1,13 +1,16 @@
-//! Who lands each repository's PRs: the steward or conaryd (Conary#313).
+//! Who lands each repository's PRs: conaryd (Conary#313), or, for a repo it
+//! isn't given, nobody. The steward that landed those is gone (burrow#1310):
+//! a repo the record still names it for is landed by nobody, and no setting
+//! hands a repo back to it.
 //!
 //! Two things say it. The configured owner is a live setting, `settings
-//! landing OWNER/REPO steward|conaryd`, kept in the overlay with the rest of
+//! landing OWNER/REPO conaryd`, kept in the overlay with the rest of
 //! admission. The record says who holds landing now, and is written only by
 //! burrow-landing, which moves a repo from one owner to the other only once
 //! the one letting go has nothing left at work there: while a handover is
 //! under way (`to` set) neither owner lands anything in the repo. Every
-//! reader (the steward through `decision`, burrow-events' routing, conaryd's
-//! events file) acts on the record, so the two never land at once.
+//! reader (burrow-events' routing, conaryd's events file, Renovate's merges)
+//! acts on the record, so two never land at once.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -195,8 +198,6 @@ mod tests {
             ..cfg.clone()
         };
         assert!(narrower.landing_owners().unwrap().is_empty());
-        say(&cfg, &["landing", "sam/box", "steward"]).unwrap();
-        assert!(cfg.landing_owners().unwrap().is_empty());
         assert!(crate::valid_command(&[
             "landing".into(),
             "sam/box".into(),
@@ -206,6 +207,28 @@ mod tests {
             "landing".into(),
             "sam/box".into(),
             "nobody".into()
+        ]));
+    }
+
+    #[test]
+    fn no_repo_is_handed_back_to_the_steward() {
+        // The steward is gone (burrow#1310): asking for it changes nothing
+        // and says so, and a repo given to conaryd stays given.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        say(&cfg, &["landing", "sam/box", "conaryd"]).unwrap();
+        let why = say(&cfg, &["landing", "sam/box", "steward"]).unwrap_err();
+        assert!(why.contains("the steward is gone"), "{why}");
+        assert_eq!(
+            cfg.landing_owners().unwrap().get("sam/box"),
+            Some(&Owner::Conaryd)
+        );
+        // Well formed, so the door answers with that refusal rather than
+        // its usage.
+        assert!(crate::valid_command(&[
+            "landing".into(),
+            "sam/box".into(),
+            "steward".into()
         ]));
     }
 
@@ -235,32 +258,44 @@ mod tests {
     }
 
     #[test]
-    fn no_handoff_to_the_steward_where_it_doesnt_land() {
+    fn no_pr_is_handed_to_the_steward() {
+        // The steward is gone (burrow#1310): nothing would spend a
+        // handoff, so the door refuses one and says what lands it instead.
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(dir.path());
         let head = "a".repeat(40);
-        for holding in [
-            Holding {
-                owner: Owner::Conaryd,
-                to: None,
-                generation: 1,
-                since: 0,
-            },
-            Holding {
-                owner: Owner::Steward,
-                to: Some(Owner::Conaryd),
-                generation: 1,
-                since: 0,
-            },
+        say(&cfg, &["pause", "sam/box"]).unwrap();
+        let why = say(&cfg, &["land", "sam/box#3", &head]).unwrap_err();
+        assert!(why.contains("the steward is gone"), "{why}");
+        assert!(why.contains("allow sam/box"), "{why}");
+        assert!(why.contains("landed by nobody"), "{why}");
+        // And settings show, which it points to, says which repos those are,
+        // none being given to conaryd included.
+        assert!(
+            cfg.show()
+                .unwrap()
+                .contains("no repo is landed by conaryd: every repo by nobody"),
+            "{}",
+            cfg.show().unwrap()
+        );
+        assert!(cfg.decision("sam/box").unwrap().handed.is_empty());
+        // Well formed, so the door answers with that refusal; malformed,
+        // with its usage.
+        let words =
+            |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+        assert!(crate::valid_command(&words(&format!(
+            "land Sam/Box#7 {head}"
+        ))));
+        for bad in [
+            format!("land sam/box {head}"),
+            format!("land sam/box#0 {head}"),
+            format!("land sam/box#07 {head}"),
+            format!("land sam/box#7 {}", &head[..12]),
+            format!("land sam/box#7 {}", "z".repeat(40)),
+            format!("land ../box#7 {head}"),
+            format!("spent sam/box#7 {head}"),
         ] {
-            let mut record = Record::default();
-            record.repos.insert("sam/box".into(), holding);
-            record.write(&dir.path().join("owners.json")).unwrap();
-            assert!(say(&cfg, &["land", "sam/box#3", &head]).is_err());
+            assert!(!crate::valid_command(&words(&bad)), "{bad}");
         }
-        Record::default()
-            .write(&dir.path().join("owners.json"))
-            .unwrap();
-        say(&cfg, &["land", "sam/box#3", &head]).unwrap();
     }
 }

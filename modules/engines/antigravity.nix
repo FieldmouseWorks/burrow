@@ -113,6 +113,9 @@ let
     }
   );
 
+  hasMachineMd = config.burrow.claude.machineMd != "";
+  machinePluginDir = "/etc/burrow/antigravity-plugin";
+
   hostPluginConfig = pkgs.writeText "burrow-engine-antigravity-host.json" (
     builtins.toJSON ({
       binary = resolvedBinary;
@@ -135,6 +138,7 @@ let
           cfg.settingsFile
         else
           defaultHostSettingsFile;
+      machine_plugin_dir = if hasMachineMd then machinePluginDir else null;
       mode = cfg.host.mode;
       host_mode = true;
       dangerously_skip_permissions = false;
@@ -386,9 +390,9 @@ in
     };
 
     deadlineSeconds = mkOption {
-      type = types.ints.positive;
-      default = 14400;
-      description = "Outer hard wall-clock deadline in seconds enforced on the child process group (matches `burrow.proj.timeout`'s 4h default).";
+      type = types.nullOr types.ints.positive;
+      default = null;
+      description = "Optional outer hard wall-clock deadline in seconds enforced on the child process group; null leaves turn deadlines to the caller (such as proj's timeout).";
     };
 
     meters = mkOption {
@@ -538,6 +542,32 @@ in
         message = "burrow.engines.antigravity.host.credentialFile must be set when burrow.engines.antigravity.host.enable is true and credentialMode is \"home-file\".";
       }
     ];
+
+    environment.etc = lib.mkIf hasMachineMd {
+      "burrow/antigravity-plugin/plugin.json" = {
+        mode = "0444";
+        text = builtins.toJSON { name = "burrow-machine"; } + "\n";
+      };
+      "burrow/antigravity-plugin/rules/AGENTS.md" = {
+        mode = "0444";
+        text = config.burrow.claude.machineMd;
+      };
+    };
+
+    systemd.tmpfiles.rules =
+      lib.optionals (hasMachineMd && config.users.users ? ${config.burrow.user}) (
+        let
+          user = config.burrow.user;
+          group = config.users.users.${user}.group;
+          home = config.users.users.${user}.home;
+        in
+        [
+          "d ${home}/.gemini 0755 ${user} ${group} -"
+          "d ${home}/.gemini/config 0755 ${user} ${group} -"
+          "d ${home}/.gemini/config/plugins 0755 ${user} ${group} -"
+          "L+ ${home}/.gemini/config/plugins/burrow-machine - - - - ${machinePluginDir}"
+        ]
+      );
 
     burrow.agents.engines.antigravity = {
       packages = lib.optional (cfg.package != null) cfg.package ++ cfg.extraPackages;

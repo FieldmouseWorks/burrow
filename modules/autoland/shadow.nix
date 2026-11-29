@@ -1,16 +1,10 @@
-# The shadow: Conary's landing flow beside the steward, deciding but never
-# acting. Each pass of a repo in `burrow.autoland.shadow` that succeeds
-# starts `autoland-shadow@REPO` (OnSuccess=), which runs `cn flow compare`:
-# a dry pass of the repo's PRs, each decision set beside the `waiting: …`
-# label and `review-settled` status the steward just left, in that unit's
-# journal, disagreements first. It's how the flow is checked against the
-# steward it replaces before any repo switches over (Conary's docs/flow.md,
-# "Comparing decisions"). A unit of its own, so nothing it does (an error, a
-# signal, its timeout) touches the pass's result.
+# Each shadowed repo's flow configuration (burrow.autoland.shadow), the one
+# conaryd lands it with (autoland/landing.nix). The name is the shadow's,
+# from when Conary's flow ran beside the steward, deciding but never acting,
+# before any repo switched over; the steward is gone (burrow#1310).
 #
-# Each repo's flow config is the steward's own settings for it, in the
-# flow's terms (Conary's flow::Config), at OWNER/NAME.json lowercased, as
-# burrow-events names a pass's instance. The seal keys stay out of it:
+# Each repo's flow config is its settings here, in the flow's terms
+# (Conary's flow::Config), at OWNER/NAME.json lowercased. The seal keys stay out of it:
 # they're secrets, and a config is everyone's to read. Each is named by its
 # file instead (`judge_key_file`, `major_key_file`, which Conary reads at
 # each load): autoland-flow-keys's copy of its credential, which only the
@@ -38,12 +32,14 @@
 # engines use` takes effect with no deploy (burrow#1393). A role whose
 # choice its jobs would refuse (no model, or one its engine doesn't offer)
 # fails the render, which then writes nothing.
-{ lib, pkgs, cfg, settings, ledger, steward, credentials, flowFiles, config }:
+{ lib, pkgs, cfg, settings, ledger, flowFiles, config }:
 let
   inherit (config.burrow) stateDir;
   settingsSource = config.burrow.settings;
   minutes = m: m * 60;
   bot = lib.hasSuffix "[bot]";
+  # A camelCase name in snake_case, as Conary's keys are: proofSlot, proof_slot.
+  snake = s: lib.concatMapStrings (c: if c != lib.toLower c then "_${lib.toLower c}" else c) (lib.stringToCharacters s);
   stewardLogin = "${cfg.app.slug}[bot]";
   # The plugins turned on, by the kind the flow knows each by.
   enabled = lib.filterAttrs (_: p: p.enable) { inherit (cfg.plugins) fix job judge proof; };
@@ -155,6 +151,8 @@ let
         reviewers = lib.optional codex "codex";
         # Codex's GitHub connector posts the reviews: the ledger's own list.
         review_authors = ledger.reviewAuthors;
+        # And the protocol they speak, as `cn` is told it (ledger.nix).
+        review_adapter = ledger.reviewAdapter;
         # The flow's own account: review-settled, the conary/train status and
         # its answers are read only from it.
         flow_authors = [ stewardLogin ];
@@ -166,8 +164,7 @@ let
           ++ (if settings.machineryLogin != null then [ settings.machineryLogin ] else people);
         # No job engine's commits go to a judge on their own: there are no
         # Codex jobs. One by none of the bots' addresses is someone editing a
-        # dependency update, as the steward reads a PR's commits (touches.py,
-        # burrow-upkeep's commits).
+        # dependency update.
         judge_engines = [ ];
         bot_emails = [ settings.dependabotEmail ];
         renovate_email = settings.renovateEmail;
@@ -178,6 +175,12 @@ let
         # left out, and an unlabelled PR is at Conary's default (medium).
         priority_labels = { ${cfg.labels.first} = "high"; };
         owner_label = cfg.labels.owner;
+        # The branch a red's fix comes from (autoland/red-fix.nix).
+        red_fix_branch = cfg.redFixBranch;
+        # Each stage's label is the steward's own (autoland/labels.nix), by
+        # Conary's name for the stage (proofSlot as proof_slot), so the flow
+        # puts on what the steward and proj read, never Conary's default.
+        stage_labels = lib.mapAttrs' (stage: l: lib.nameValuePair (snake stage) l.name) cfg.labels.waiting;
         inherit people;
         require_ci = rc.requireCi;
         inherit proofs;
@@ -254,7 +257,6 @@ let
   # The role settings, where `proj settings role`, `model`, `offer` and
   # `proj engines use` write them (burrow-settings' roles_file).
   rolesFile = "${lib.removeSuffix ".json" settingsSource.effective.overlay}.roles.json";
-  instanceConfig = "${live}/%I.json";
   render = lib.optional (cfg.shadow != [ ]) "${renderUnit}.service";
 in
 {
@@ -342,32 +344,5 @@ in
         ExecStart = map (name: "${pkgs.coreutils}/bin/install -m 0400 %d/${name} ${keyFile name}") (lib.attrNames seals);
       };
     }; };
-  };
-  # What a successful pass starts: the shadow, which skips a repo with no
-  # config.
-  onSuccess = lib.optional (cfg.shadow != [ ] && !cfg.dryRun) "autoland-shadow@%i.service";
-  service = {
-    description = "autoland: Conary's flow beside the steward's pass of %I";
-    restartIfChanged = false;
-    # After a render under way, and starting none: it runs after each
-    # pass, and a pass changes nothing the render reads.
-    after = [ "network-online.target" ] ++ needs ++ render;
-    wants = [ "network-online.target" ];
-    requires = needs;
-    unitConfig.ConditionPathExists = instanceConfig;
-    environment = ledger.env // ledger.flow.env // {
-      CONARY_TOKEN_COMMAND = "${steward}/bin/autoland-steward token";
-    };
-    serviceConfig = {
-      Type = "oneshot";
-      # The flow's controller where it has one (burrow.ledger.controllerUser).
-      User = ledger.flow.user;
-      ExecStart = "${ledger.package}/bin/cn flow compare %I --config ${instanceConfig}";
-      # Well inside the next pass's: a compare is one read of each PR.
-      TimeoutStartSec = "10min";
-      Nice = 15;
-      # The App's key, which the steward's token reads.
-      LoadCredential = credentials;
-    };
   };
 }

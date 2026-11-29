@@ -46,9 +46,6 @@ pub struct Config {
     pub settle: Settle,
     /// The branches nothing needs any more, when they're deleted.
     pub branches: Option<Branches>,
-    /// Where the steward's mirrors fetch each repo from: OWNER/NAME.git
-    /// under it (mirror.rs).
-    pub git: String,
 }
 
 /// The steward's App: its bot is SLUG[bot]; its id is the one its tokens

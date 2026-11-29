@@ -113,8 +113,8 @@ pkgs.testers.runNixOSTest {
         machine.fail("runuser -u ${user} -- cat ${copy}")
         machine.fail("runuser -u ${user} -- ${flowFiles} flow ${config}")
 
-    with subtest("both units that run the flow require the keys' unit"):
-        for unit in ["conary-flow.service", "autoland-shadow@acme-widget.service"]:
+    with subtest("the unit that runs the flow requires the keys' unit"):
+        for unit in ["conary-flow.service"]:
             requires = machine.succeed(f"systemctl show -P Requires {unit}").split()
             assert "autoland-flow-keys.service" in requires, (unit, requires)
 

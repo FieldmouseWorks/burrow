@@ -91,7 +91,7 @@ in
       "${dir}/meter.json".r = { };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1320 ''
+    burrow.claude.referenceMd = lib.mkOrder 1320 ''
       ## Usage reset
 
       ${name} reads the plan's weekly meter through Claude Code and, once

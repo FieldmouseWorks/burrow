@@ -48,7 +48,7 @@ in
     environment.systemPackages = [ robot ];
     burrow.tools.robot = robot;
 
-    burrow.claude.machineMd = lib.mkOrder 1300 ''
+    burrow.claude.referenceMd = lib.mkOrder 1300 ''
       ## When ${config.networking.hostName} is in trouble
 
       `robot status | rescue on | rescue off | reset [sw|hw|power] | wol` drives

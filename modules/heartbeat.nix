@@ -139,7 +139,7 @@ in
       };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1310 ''
+    burrow.claude.referenceMd = lib.mkOrder 1310 ''
       ${name} pings a Healthchecks check (${cfg.check}) every ${cfg.every}
       with the health checks' verdict, and Healthchecks tells ${config.burrow.owner} when the
       pings stop or say a check keeps failing. So taking ${config.networking.hostName} down for
@@ -173,7 +173,7 @@ in
         AccuracySec = "10s";
       };
     }) cfg.sites;
-    burrow.claude.machineMd = lib.mkIf (cfg.sites != { }) (lib.mkOrder 1311 ''
+    burrow.claude.referenceMd = lib.mkIf (cfg.sites != { }) (lib.mkOrder 1311 ''
       ${name} also watches ${lib.concatStringsSep ", " (lib.mapAttrsToList (slug: url: "${url} (check ${slug})") cfg.sites)}:
       while a site answers, its check gets a ping every ${cfg.every}, and
       when it stops, Healthchecks tells ${config.burrow.owner}.
