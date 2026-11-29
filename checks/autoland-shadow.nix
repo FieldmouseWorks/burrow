@@ -19,7 +19,7 @@ let
       burrow.autoland.shadow = [ "Sam/HomeLab" "sam/plain" ];
       burrow.autoland.repos."sam/homelab" = { trainNegative = "negative"; trainSize = 3; };
       burrow.autoland.repos."sam/plain" = {
-        settleDelay = 2; codex = false; proofSlots = 1;
+        settleDelay = 2; review = "none"; proofSlots = 1;
         proofRuns.gate = "make check"; proofBuilds.vm = "checks.x86_64-linux.vm";
       };
       burrow.github.machinery = lib.mkIf (!machinery) (lib.mkForce null);

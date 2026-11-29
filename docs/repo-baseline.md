@@ -167,9 +167,10 @@ root only.
    edited, after its head was pushed (as GitHub dates both) isn't Codex's to
    settle: clean, it's judged (step 6), and the judge's verdict binds the base
    and description too. A
-   repo can turn the wait off (its `codex` override, in the
-   [settings reference](settings-reference.md)), and then nothing settles it
-   but the owner. A change to documentation
+   repo can turn the wait off (its `review` override set to `"none"`, in
+   `burrow.autoland.repos`), and then nothing settles it but the owner, or
+   have the machine's own reviewer review it instead (`"machine"`,
+   autoland/reviewer.nix). A change to documentation
    alone (Conary's class policy, `burrow.ledger.policy`'s `docs`) gets no
    review round, unless it's R2: it lands once CI is green and nothing is
    open on it.
