@@ -236,6 +236,17 @@ fn switch(
         return Err(e);
     }
 
+    run_activation(cfg, me, within, window, &new, &prev)
+}
+
+fn run_activation(
+    cfg: &Config,
+    me: &Me,
+    within: &str,
+    window: u64,
+    new: &Path,
+    prev: &Path,
+) -> Result<u8, Broke> {
     // Activating in a unit of its own, so it finishes even if it restarts
     // whatever called it. switch-to-configuration holds the lock the revert
     // needs, so a hung activation would hold off the revert for good: it
@@ -254,15 +265,15 @@ fn switch(
         .arg("--property=TimeoutStopSec=5s")
         .arg(format!(
             "--property=ExecStopPost={}",
-            me.line(&[Path::new("--activation-stopped"), &new])
+            me.line(&[Path::new("--activation-stopped"), new])
         ))
         .arg(&me.exe)
         .arg(&me.config)
         .arg("--activate")
-        .arg(&new)
+        .arg(new)
         .stdin(Stdio::null())
         .status();
-    let ran = cfg.recorded("activation-ran")?.as_deref() == Some(new.as_path());
+    let ran = cfg.recorded("activation-ran")?.as_deref() == Some(new);
     let _ = cfg.remove("activation-ran");
     let prev = prev.display();
     // The timer's gone once the revert has fired or the deadline started
