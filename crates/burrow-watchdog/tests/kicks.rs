@@ -149,8 +149,9 @@ fn a_run_for_a_later_commit_clears_the_old_stall() {
         json!({"deploy/sam/r": it})
     };
     let old = "https://github.com/sam/r/compare/aaaa1111...main";
+    let renamed = "https://github.com/sam/r/compare/aaaa1111...trunk";
     let unknown = "https://github.com/sam/r";
-    let next = "https://github.com/sam/r/compare/bbbb2222...main";
+    let next = "https://github.com/sam/r/compare/bbbb2222...trunk";
 
     let m = Machine::new();
     let since = T - 2.0 * H;
@@ -165,6 +166,13 @@ fn a_run_for_a_later_commit_clears_the_old_stall() {
     // Same compare base still holds the stall while the run works.
     let at = T + 3.0 * GRACE;
     m.write(&m.steward, deploy_at(at, old, true), at);
+    let (_, stalls) = m.run(at);
+    assert_eq!((stalls.len(), m.escalated()), (1, entries.clone()));
+
+    // Renaming the default branch without advancing the deployed base still
+    // holds the stall.
+    let at = at + MIN;
+    m.write(&m.steward, deploy_at(at, renamed, true), at);
     let (_, stalls) = m.run(at);
     assert_eq!((stalls.len(), m.escalated()), (1, entries.clone()));
 
