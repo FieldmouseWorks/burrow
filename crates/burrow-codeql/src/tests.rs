@@ -80,11 +80,7 @@ fn a_pr_scans_the_languages_it_touches() {
     assert_eq!(
         picked(
             BURROW,
-            &[
-                ".github/workflows/flake.yml",
-                "tools/step.py",
-                "Cargo.lock"
-            ]
+            &[".github/workflows/flake.yml", "tools/step.py", "Cargo.lock"]
         ),
         ["actions", "javascript-typescript", "python", "rust"]
     );
