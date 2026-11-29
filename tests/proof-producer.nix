@@ -5,8 +5,8 @@
 # producer lays it out (producer.rs, `lay`), reads its copy of the repo
 # though it's another user's, and whose exit the unit keeps: 0 and 1 are a
 # pass and a fail, 2 the worker's word that the machine failed (a tree
-# that isn't the head's), kept too, and a run killed no verdict, the unit
-# gone. A build proves its derivation with the
+# that isn't the head's, a command killed), kept too, and a worker killed
+# no verdict, the unit gone. A build proves its derivation with the
 # machine's nix. One run can't reach another's processes or folder, nor the
 # mirrors or the producer's key; only the producer starts and stops runs,
 # and nothing else; and its runs end with it. The crate's tests
@@ -172,10 +172,16 @@ pkgs.testers.runNixOSTest {
         assert run("a2", {"Run": ["bash", "-c", "exit 3"]}) == 1, printed("a2")
         stop("a2")
 
-    with subtest("a run killed is no verdict, and its unit goes"):
-        assert run("a3", {"Run": ["bash", "-c", "kill -9 $$"]}) is None, shown("a3")
+    with subtest("a worker killed keeps no exit, and its unit goes"):
+        # The command's parent is the worker itself (`enter` execs it).
+        assert run("a3", {"Run": ["bash", "-c", "kill -9 $PPID; sleep 30"]}) is None, shown("a3")
         machine.wait_until_fails(f"systemctl list-units --all --plain --no-legend {unit('a3')} | grep -q .", timeout=30)
         stop("a3")
+
+    with subtest("a command killed is the machine failing: its worker says so, and its unit keeps that"):
+        assert run("a6", {"Run": ["bash", "-c", "kill -9 $$"]}) == 2, shown("a6")
+        assert "the machine failing, not a verdict" in printed("a6"), printed("a6")
+        stop("a6")
 
     with subtest("a worker that says the machine failed is no verdict, and its unit keeps that, with why in its log"):
         # A tree that isn't the head's: the worker's own exit 2, kept
