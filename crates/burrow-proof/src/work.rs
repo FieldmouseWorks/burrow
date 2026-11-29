@@ -77,6 +77,15 @@ impl<'a> Deref for Worker<'a> {
     }
 }
 
+/// `text` as the worker's own line in run `id`'s log, which the producer
+/// reads why a run broke from: for what ends a worker outside [`work`]
+/// (a panic, a fence it can't make).
+pub fn note(bench: Bench, id: &str, text: &str) {
+    if let Ok(log) = OpenOptions::new().append(true).open(bench.log(id)) {
+        let _ = writeln!(&log, "burrow-proof: {text}");
+    }
+}
+
 /// Run `id`'s work on `bench`, each command fenced by `fence`: its exit.
 pub fn work(bench: Bench, id: &str, fence: &mut dyn Fence) -> u8 {
     let cfg = Worker {

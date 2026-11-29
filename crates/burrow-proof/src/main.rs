@@ -13,7 +13,7 @@ use burrow_proof::fence::Cgroups;
 use burrow_proof::plugin::Config;
 use burrow_proof::run::run;
 use burrow_proof::start::start;
-use burrow_proof::work::{BROKE, work};
+use burrow_proof::work::{BROKE, note, work};
 
 const USAGE: &str = "usage:
   burrow-proof start DIR        start the run DIR/build.json says, in its unit
@@ -49,16 +49,24 @@ fn main() -> ExitCode {
         }
         [word, config, id] if word == "work" => {
             // Its only exits are its own three, which its unit keeps
-            // (autoland/proof.nix): a panic is the machine failing too.
+            // (autoland/proof.nix): a panic is the machine failing too,
+            // and why goes to its run's log, where the producer reads it,
+            // once it knows where that is.
+            let cfg = match Config::read(Path::new(config)) {
+                Ok(cfg) => cfg,
+                Err(why) => {
+                    eprintln!("burrow-proof: {why}");
+                    return ExitCode::from(BROKE);
+                }
+            };
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Config::read(Path::new(config)).and_then(|cfg| {
-                    let mut fences = Cgroups::own(exe()?)?;
-                    Ok(work(cfg.bench(), id, &mut fences))
-                })
+                let mut fences = Cgroups::own(exe()?)?;
+                Ok(work(cfg.bench(), id, &mut fences))
             }))
-            .unwrap_or_else(|_| Err("its worker panicked".into()));
+            .unwrap_or_else(|panic| Err(panicked(panic.as_ref())));
             return ExitCode::from(code.unwrap_or_else(|why| {
                 eprintln!("burrow-proof: {why}");
+                note(cfg.bench(), id, &why);
                 BROKE
             }));
         }
@@ -82,4 +90,16 @@ fn main() -> ExitCode {
 fn failed(why: &str) -> ExitCode {
     eprintln!("burrow-proof: {why}");
     ExitCode::FAILURE
+}
+
+/// Why a worker panicked, as its panic said it.
+fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+    let said = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    match said {
+        Some(said) => format!("its worker panicked: {said}"),
+        None => "its worker panicked".into(),
+    }
 }

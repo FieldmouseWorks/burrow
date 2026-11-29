@@ -606,6 +606,22 @@ fn a_worker_that_broke_says_why_in_the_reason_and_names_no_path_of_the_machines(
 }
 
 #[test]
+fn what_ends_a_worker_outside_its_work_is_its_last_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        state: dir.path().into(),
+        ..rig().cfg
+    };
+    std::fs::create_dir_all(cfg.run("abc")).unwrap();
+    std::fs::write(cfg.log("abc"), "burrow-proof: agents on acme/widget at x\n").unwrap();
+    work::note(cfg.bench(), "abc", "its worker panicked: boom");
+    assert_eq!(
+        crate::producer::said(&cfg.log("abc"), &cfg.state).as_deref(),
+        Some("its worker panicked: boom")
+    );
+}
+
+#[test]
 fn a_reason_from_a_worker_is_one_bounded_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
