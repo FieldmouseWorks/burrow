@@ -134,6 +134,17 @@ echo $! >'{jobs}'/$id/pid
     }
 }
 
+/// One look, as these tests read it: `WouldBlock` when it left anything
+/// for later.
+fn pass(cfg: &Config) -> io::Result<()> {
+    let later = look(cfg)?;
+    if later.locked.is_empty() && later.at.is_none() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
 #[track_caller]
 fn until(mut f: impl FnMut() -> bool) {
     let began = Instant::now();
@@ -202,6 +213,23 @@ fn child() {
     let cfg = config(Path::new(&std::env::var(ROOT).unwrap()));
     if mode == "watcher" {
         watch(&cfg).unwrap();
+        return;
+    }
+    if mode == "counted" {
+        // The watcher, with a line for each scan it makes, in a file outside
+        // what it watches.
+        let scans = Path::new(&std::env::var(ROOT).unwrap()).join("scans");
+        watch_with(&cfg, |cfg| {
+            let looked = look(cfg);
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&scans)
+                .and_then(|mut f| io::Write::write_all(&mut f, b"scan\n"))
+                .unwrap();
+            looked
+        })
+        .unwrap();
         return;
     }
     let id = std::env::args()
@@ -895,3 +923,4 @@ mod rollback;
 
 mod pending;
 mod policy;
+mod wake;

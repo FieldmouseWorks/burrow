@@ -38,7 +38,12 @@ schedulers serialize on `.slots/.admission-lock`; they still census the same
 physical slot files, including existing holders. The emergency pool has
 its own slot files and does not pass through the barrier.
 
-`proj-retry-transfer` scans at startup and watches job and queue events. A
+`proj-retry-transfer` scans at startup and watches job and queue events. It
+locks only jobs with a checkpoint to act on; one whose lock, or the usage
+lock, is held is looked at again when that lock frees, and a clock brings
+the next look only for a pending transfer that no event announces (a launch
+two seconds from its last, a unit still ending, a failed start). With
+nothing pending and nothing changing, it doesn't scan. A
 waiting old turn is checkpointed before its transient unit stops, then starts
 again as the same turn on the deployed executable. The checkpoint preserves
 the queue name and arrival time, original deadline, refusal prompt and engine.
