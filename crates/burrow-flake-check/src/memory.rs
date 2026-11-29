@@ -125,31 +125,60 @@ fn room() -> Result<i128> {
     Ok(free)
 }
 /// What an evaluation needs free to start, and so what `side` gives each.
-/// Half of burrow's 163 checks evaluate in under 0.7G and nine take 2-4.8G;
-/// `agents` (its sandboxes' VMs and each engine's conformance VM) took 7.7G,
-/// and 9.8G with #1476's, all measured on 2026-11-23 (#1484). A reserve sized to the largest would
-/// evaluate one at a time on a hosted runner; the watch covers those.
-const RESERVE: i128 = 2 << 30;
+/// Evaluations grow as they run, so this is what one comes to hold, not what
+/// it starts with. On a 16G hosted runner, four side by side ran it out
+/// nineteen times in one negative (#1667's, on 2026-11-28): the watch
+/// stopped evaluations holding up to 4G (rounded down), nine of them 3G or
+/// more, and they ran again alone for 33 minutes. To measure again, grep a
+/// gate's or negative's log for `side by side: stopped` and read the figure
+/// in brackets: a floor, as the watch stops one before it's done growing.
+const RESERVE: i128 = 4 << 30;
 /// Below this much free the evaluations side by side hold more than the
 /// job has: two `agents` together ran a 16G hosted runner out (#1484).
 const FLOOR: i128 = 1 << 30;
 /// How often the watch reads the room left. An evaluation grows by tens of
 /// megabytes a second, well inside [`FLOOR`] between two reads.
 const POLL: std::time::Duration = std::time::Duration::from_millis(200);
-pub fn side() -> usize {
-    match room() {
+/// How many evaluations side by side `free` and `cores` give: a core and
+/// [`RESERVE`] each, and always one.
+fn fits(free: i128, cores: usize) -> usize {
+    cores.min((free / RESERVE).max(1) as usize).max(1)
+}
+/// How many run side by side, for the rest of the run: what the job's
+/// memory and cores give at its start, one fewer after each stop, never
+/// fewer than one. A stop says the run's evaluations hold more than
+/// [`RESERVE`], so starting as many again would only stop another.
+pub struct Side(std::sync::atomic::AtomicUsize);
+impl Side {
+    fn new(n: usize) -> Self {
+        Side(n.max(1).into())
+    }
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// One fewer from here on, and how many that leaves; none at one.
+    fn fewer(&self) -> Option<usize> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0
+            .try_update(SeqCst, SeqCst, |n| (n > 1).then(|| n - 1))
+            .ok()
+            .map(|n| n - 1)
+    }
+}
+pub fn side() -> Side {
+    Side::new(match room() {
         Ok(free) => {
             let cores = string(cmd("nproc", &[]))
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            cores.min((free / RESERVE).max(1) as usize).max(1)
+            fits(free, cores)
         }
         Err(e) => {
             println!("this job's memory limit is unknown ({e}): one evaluation at a time");
             1
         }
-    }
+    })
 }
 /// What the watch reads: the room left, and what a process holds.
 pub struct Gauge {
@@ -190,10 +219,11 @@ fn victim(held: &[i128]) -> Option<usize> {
     (1..held.len()).max_by_key(|&i| (held[i], i))
 }
 impl Watch {
-    /// One look at the room left: below [`FLOOR`], stop one. Not while one
-    /// stopped still holds its memory, or the next look would stop another
-    /// for what that one is already giving back.
-    fn look(&self, gauge: &Gauge) {
+    /// One look at the room left: below [`FLOOR`], stop one, and run one
+    /// fewer side by side from here on. Not while one stopped still holds
+    /// its memory, or the next look would stop another for what that one is
+    /// already giving back.
+    fn look(&self, gauge: &Gauge, side: &Side) {
         let Ok(room) = (gauge.room)() else {
             return;
         };
@@ -220,6 +250,9 @@ impl Watch {
                 r.what,
                 held[i] >> 30
             );
+            if let Some(n) = side.fewer() {
+                println!("{n} side by side from here on");
+            }
         }
     }
 }
@@ -289,11 +322,12 @@ impl Slot<'_> {
 }
 /// All workers finish before results are consumed; logs are printed in plan
 /// order. Each worker owns its evaluator and roots, never a shell job table.
-/// A task starts only while [`RESERVE`] is free (or nothing else runs), and
-/// one the watch stopped runs again, alone, once the rest have.
+/// A task starts only while [`RESERVE`] is free and fewer than [`Side`]
+/// run (or nothing else runs), and one the watch stopped runs again, alone,
+/// once the rest have.
 pub fn parallel<T: Sync, R: Send>(
     items: &[T],
-    side: usize,
+    side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Vec<R> {
     within(&Gauge::machine(), items, side, f)
@@ -301,7 +335,7 @@ pub fn parallel<T: Sync, R: Send>(
 fn within<T: Sync, R: Send>(
     gauge: &Gauge,
     items: &[T],
-    side: usize,
+    side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Vec<R> {
     use std::sync::{
@@ -315,7 +349,7 @@ fn within<T: Sync, R: Send>(
     let watch = Watch::default();
     let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..side.min(items.len()))
+        let workers: Vec<_> = (0..side.get().min(items.len()))
             .map(|_| {
                 scope.spawn(|| {
                     loop {
@@ -323,9 +357,11 @@ fn within<T: Sync, R: Send>(
                         // only one takes the start an idle job allows.
                         let turn = admit.lock().unwrap();
                         loop {
-                            let idle = busy.load(Ordering::SeqCst) == 0;
+                            let busy = busy.load(Ordering::SeqCst);
+                            let idle = busy == 0;
+                            let full = busy >= side.get();
                             let short = (gauge.room)().is_ok_and(|r| r < RESERVE);
-                            if idle || !short {
+                            if idle || !(full || short) {
                                 break;
                             }
                             std::thread::sleep(POLL);
@@ -352,7 +388,7 @@ fn within<T: Sync, R: Send>(
         scope.spawn(|| {
             while !done.load(Ordering::SeqCst) {
                 std::thread::sleep(POLL);
-                watch.look(gauge);
+                watch.look(gauge, side);
             }
         });
         for w in workers {
@@ -381,6 +417,89 @@ mod tests {
         assert_eq!(victim(&[8 * G, G, 7 * G, G]), Some(2));
         assert_eq!(victim(&[G, 7 * G, 7 * G]), Some(2));
     }
+    /// A core and what an evaluation comes to hold each: a 16G hosted
+    /// runner with 14G free and four cores runs three, not four, the four
+    /// that ran it out nineteen times in #1667's negative.
+    #[test]
+    fn each_side_by_side_has_what_an_evaluation_holds() {
+        assert_eq!(fits(14 * G, 4), 3);
+        assert_eq!(fits(15 * G, 4), 3);
+        assert_eq!(fits(16 * G, 4), 4);
+        assert_eq!(fits(9 * G, 8), 2);
+        assert_eq!(fits(100 * G, 12), 12);
+        assert_eq!(fits(3 * G, 4), 1);
+        assert_eq!(fits(0, 4), 1);
+        assert_eq!(fits(-G, 4), 1);
+        assert_eq!(fits(100 * G, 0), 1);
+    }
+    /// Each stop leaves one fewer side by side, down to one and no lower.
+    #[test]
+    fn a_stop_leaves_one_fewer_and_never_none() {
+        let side = Side::new(3);
+        assert_eq!((side.fewer(), side.get()), (Some(2), 2));
+        assert_eq!((side.fewer(), side.get()), (Some(1), 1));
+        assert_eq!((side.fewer(), side.get()), (None, 1));
+        assert_eq!(Side::new(0).get(), 1);
+    }
+    /// Evaluations that each grow to 4G after they start (as #1667's did),
+    /// in a job with room for two of them and not three, started three side by
+    /// side, as an estimate one too many would. Each start finds the room
+    /// it needs, as the others are still growing, so the watch stops one;
+    /// from then on two run, which always fit, and nothing else is
+    /// stopped. Every task ends, the one stopped once more alone.
+    ///
+    /// What a task holds is what its process has grown to by now, from when
+    /// it wrote its pid until it dies (a zombie holds nothing), so a
+    /// stopped one gives its memory back when it's killed, as it would.
+    #[test]
+    fn a_stop_leaves_the_run_fewer_side_by_side() {
+        use std::time::SystemTime;
+        const ROOM: i128 = 10 * G;
+        const HOLDS: i128 = 4 * G;
+        const GROW: f64 = 0.5;
+        let dir = std::env::temp_dir().join(format!("memory-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pids = dir.clone();
+        let held_now = move || -> i128 {
+            let mut held = 0;
+            for e in fs::read_dir(&pids).unwrap().flatten() {
+                let Ok(pid) = fs::read_to_string(e.path()) else {
+                    continue;
+                };
+                let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+                let alive = stat.is_ok_and(|s| {
+                    s.rsplit_once(") ")
+                        .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+                });
+                let since = e.metadata().and_then(|m| m.modified()).ok();
+                let age = since.and_then(|t| SystemTime::now().duration_since(t).ok());
+                if let (true, Some(age)) = (alive, age) {
+                    let grown = (age.as_secs_f64() / GROW).min(1.0);
+                    held += (HOLDS as f64 * grown) as i128;
+                }
+            }
+            held
+        };
+        let gauge = Gauge {
+            room: Box::new(move || Ok(ROOM - held_now())),
+            held: Box::new(|_| 0),
+        };
+        let stops = std::sync::atomic::AtomicUsize::new(0);
+        let results = within(&gauge, &[(); 8], &Side::new(3), |(), slot| {
+            let at = dir.join(format!("{:?}", std::thread::current().id()));
+            let script = format!("echo $$ > '{}'; exec sleep 1", s(&at));
+            let o = slot.output(cmd("sh", &["-c", &script]), "a growing evaluation");
+            let _ = fs::remove_file(&at);
+            if o.is_err() {
+                stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            o.is_ok_and(|o| o.status.success())
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(results, vec![true; 8]);
+        let stops = stops.into_inner();
+        assert!(stops <= 1, "{stops} stopped");
+    }
     /// A job with 15G (a 16G hosted runner's) and four cores evaluating two
     /// checks of 8G and three of 1G, the two big ones first, as the negative
     /// put `agents`'s base and negative tree side by side (#1484). A task
@@ -404,7 +523,7 @@ mod tests {
         };
         // Each task that ran to its end: its weight, and what the job held.
         let ends = Mutex::new(Vec::new());
-        let results = within(&gauge, &tasks, 4, |secs, slot| {
+        let results = within(&gauge, &tasks, &Side::new(4), |secs, slot| {
             let w = weight(secs);
             *used.lock().unwrap() += w;
             let o = slot.output(cmd("sleep", &[secs]), &format!("a {}G evaluation", w >> 30));
@@ -456,7 +575,7 @@ mod tests {
             held: Box::new(|_| 0),
         };
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        within(&gauge, &[(); SIDE], SIDE, |_, _| {
+        within(&gauge, &[(); SIDE], &Side::new(SIDE), |_, _| {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(50));
             now.fetch_sub(1, Ordering::SeqCst);

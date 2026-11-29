@@ -176,8 +176,12 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
     let evals = work.join("evals");
     fs::create_dir(&evals)?;
     let side = memory::side();
-    println!("{} outputs to evaluate, {side} side by side", mine.len());
-    let results = memory::parallel(&mine, side, |&i, slot| -> Result<Option<Check>> {
+    println!(
+        "{} outputs to evaluate, {} side by side",
+        mine.len(),
+        side.get()
+    );
+    let results = memory::parallel(&mine, &side, |&i, slot| -> Result<Option<Check>> {
         let entry = &entries[i];
         let what = &entry.what;
         let mut log = format!("evaluating {what}\n");
