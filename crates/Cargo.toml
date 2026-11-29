@@ -48,6 +48,7 @@ members = [
     "burrow-proof",
     "burrow-renovate",
     "burrow-review-ask",
+    "burrow-reviewer",
     "burrow-robot",
     "burrow-rustc-wrapper",
     "burrow-switch",

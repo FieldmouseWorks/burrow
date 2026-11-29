@@ -1,0 +1,12 @@
+{
+  "findings": [
+    {"path": "src/a.rs", "line": 11, "severity": "P1", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "src/a.rs", "line": null, "severity": "P2", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "src/a.rs", "line": 29, "severity": "P0", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "old.rs", "line": 2, "severity": "P1", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "src/b.rs", "line": 4, "severity": "P2", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "logo.png", "line": null, "severity": "P2", "title": "A title", "body": "What's wrong.", "covers": "Every caller."},
+    {"path": "src/a.rs", "line": 12, "severity": "P3", "title": "A title", "body": "What's wrong.", "covers": "Every caller."}
+  ],
+  "summary": "One sentence."
+}

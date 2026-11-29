@@ -949,6 +949,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "burrow-reviewer"
+version = "0.0.0"
+dependencies = [
+ "burrow-brief",
+ "burrow-test",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "burrow-robot"
 version = "0.0.0"
 dependencies = [
