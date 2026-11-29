@@ -287,7 +287,7 @@ in
         );
       };
 
-      burrow.claude.machineMd = lib.mkOrder 900 (''
+      burrow.claude.referenceMd = lib.mkOrder 900 (''
         ## Changing the system
 
         1. Edit the flake in ${config.burrow.flake}.

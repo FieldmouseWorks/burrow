@@ -14,9 +14,9 @@ the loop.
    issue is open the test is quarantined: each time it flakes again it's
    noted on the issue, and a failure that fails both tries fails the gate,
    as any test's does.
-4. The steward (`autoland`,
-   [burrow-upkeep](../crates/burrow-upkeep/src/flaky.rs)) hands the issue
-   to an agent job, which finds the cause and opens a PR that says
+4. Upkeep ([burrow-upkeep](../crates/burrow-upkeep/src/flaky.rs), whose
+   pass the steward ran; until upkeep's own pass, burrow#1303, nothing runs
+   it) hands the issue to an agent job, which finds the cause and opens a PR that says
    `Closes #N`. Merged, it closes the issue. The job is the project's, not
    the pipeline's, and has hours (`flaky.jobTimeoutMinutes`). One still open
    a day after its job ends goes to the pipeline's stuck issue; at once, when
@@ -140,7 +140,7 @@ organization's repo includes triage. The tool doesn't read closed or
 unlabelled issues, so it doesn't ask who did that. What it gives back is the
 second try alone: a test that fails both still fails the gate.
 
-The steward reads the quarantine as its App, as it makes every other call,
+Upkeep reads the quarantine as autoland's App, as it makes every other call,
 and hands a job only the issues its App, one of its authors or the CI
 opened; one someone else opened is listed for the owner. The job is
 handed each issue's body and what those same logins said on it, each only

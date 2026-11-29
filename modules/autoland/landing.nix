@@ -1,18 +1,18 @@
-# Who lands each repo's PRs: the steward, or Conary's flow in conaryd
-# (Conary#313). The steward, by default, for every repo. A repo listed in
-# burrow.landing.conaryd may be given to conaryd with one live setting,
-# `settings landing OWNER/REPO conaryd`, and handed back with
-# `settings landing OWNER/REPO steward`: no deploy either way, so the way
-# back never waits on the pipeline it leaves.
+# Who lands each repo's PRs: Conary's flow in conaryd (Conary#313), for a
+# repo listed in burrow.landing.conaryd once it's given to conaryd with one
+# live setting, `settings landing OWNER/REPO conaryd`. Any other repo is
+# landed by nobody: the steward that landed them is gone (burrow#1310), and
+# the setting no longer hands a repo back to it. The way back from conaryd
+# is a pause (`settings pause OWNER/REPO`, or Conary's `cn flow pause`).
 #
 # burrow-landing (crates/burrow-landing) moves a repo once the one letting
 # go has nothing left at work there, and alone writes the record that says
 # who holds it (landing/owners.json) and conaryd's events file, whose `repos` are the
-# ones the record gives it. Everything that could land reads the record: the
-# steward (its decision), burrow-events (the steward's handlers take only
-# its repos' events and wake-ups, and the deliveries of conaryd's go on to
-# conaryd), and conaryd (its events file). Its README and docs/landing.md
-# say how a handover goes.
+# ones the record gives it. Everything that could land reads the record:
+# burrow-events (the deliveries of conaryd's repos go on to conaryd),
+# conaryd (its events file) and Renovate (which merges only where conaryd
+# doesn't hold the repo). Its README and docs/landing.md say how a handover
+# goes.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -66,8 +66,9 @@ let
     HOME=$TMPDIR ${ledger.package}/bin/cn flow settings --events-config "$eventsPath" >/dev/null
     cp "$eventsPath" "$out"
   '';
-  # renovate-run's run lock, where Renovate runs: a repo the steward
-  # lands is handed over only once no run of it holds that.
+  # renovate-run's run lock, where Renovate runs: a repo conaryd doesn't
+  # hold, where Renovate merges, is handed over only once no run of it holds
+  # that.
   # Another module may declare some of burrow.updates' options without the
   # updates module: Renovate runs only where both are enabled.
   updates = config.burrow.updates or { };
@@ -75,12 +76,10 @@ let
     then updates.renovate.runLock else null;
   driver = pkgs.writeText "burrow-landing.json" (builtins.toJSON {
     settings = config.burrow.settings.file;
-    stewardReleased = "${stateDir}/autoland/landing-released.json";
     inherit data;
     # Without conaryd, a repo the record still gives it (its last one taken
     # off at a deploy) is handed back once the workers it left have exited.
     conaryd = if on then { eventsTemplate = cfg.eventsTemplate; inherit events serial started given; } else null;
-    stewardKick = "${config.burrow.events.kick}/autoland";
     inherit renovateLock;
   });
 in
@@ -93,11 +92,10 @@ in
       description = ''
         Repos (OWNER/NAME) that may be given to conaryd's landing flow with
         `settings landing OWNER/REPO conaryd`. Being listed gives none of
-        them to it: the setting does, and `settings landing OWNER/REPO
-        steward` hands one back. Each must be shadowed first
-        (burrow.autoland.shadow), so the flow has been checked against the
-        steward on it; each lands on its own flow configuration, the one its
-        shadow reads. Empty, the default, runs no conaryd for landing.
+        them to it: the setting does. Each must be shadowed
+        (burrow.autoland.shadow), which renders its flow configuration, and
+        lands on that. A repo not given to conaryd is landed by nobody.
+        Empty, the default, runs no conaryd for landing.
       '';
     };
     record = mkOption {
@@ -127,12 +125,9 @@ in
 
   config = lib.mkIf autoland.enable (lib.mkMerge [
     {
-      # Read wherever the steward is, so a repo conaryd held stays its
-      # (the steward landing nothing there) even on a machine that stopped
-      # running conaryd: nothing lands it twice.
+      # Read wherever autoland is: burrow-events forwards conaryd's repos'
+      # deliveries by it.
       burrow.events.landing.record = record;
-      burrow.events.handlers.autoland.landing = true;
-      burrow.events.handlers.autoland-continue.landing = true;
     }
     # burrow-landing wherever the ledger is, conaryd or not: a repo the
     # record gives conaryd is handed back through it even once the last
@@ -145,7 +140,7 @@ in
       };
 
       systemd.services.burrow-landing = {
-        description = "landing: move each repo's landing between the steward and conaryd as its setting says";
+        description = "landing: give each repo's landing to conaryd, or take it off, as its setting says";
         # And once as the machine starts, carrying on a handover a
         # shutdown cut short.
         wantedBy = [ "multi-user.target" ];
@@ -157,8 +152,8 @@ in
         # A switch leaves a running one be: the path unit's next start is
         # the new one, and it goes on from the record.
         restartIfChanged = false;
-        # A handover's own steps (the setting, the steward's release,
-        # conaryd's restart on the publication) start it several times at
+        # A handover's own steps (the setting, conaryd's restart on the
+        # publication) start it several times at
         # once, and a start refused by systemd's default limit (five in ten
         # seconds) fails burrow-landing.path too, which then hears nothing
         # until the timer's backstop. A publication does start one more run
@@ -196,7 +191,6 @@ in
         wantedBy = [ "multi-user.target" ];
         pathConfig.PathChanged = [
           config.burrow.settings.effective.overlay
-          "${stateDir}/autoland/landing-released.json"
           "/run/current-system"
           # Its last close, as a run of Renovate's ends, frees it.
         ] ++ lib.optional on started ++ lib.optional (renovateLock != null) renovateLock;
@@ -208,7 +202,7 @@ in
         message = "burrow.landing.conaryd: conaryd lands through the ledger: enable burrow.ledger.";
       } {
         assertion = lib.all (r: lib.any (s: lib.toLower s == lib.toLower r) autoland.shadow) cfg.conaryd;
-        message = "burrow.landing.conaryd: shadow each repo first (burrow.autoland.shadow), so the flow is checked against the steward on it before it can land it.";
+        message = "burrow.landing.conaryd: shadow each repo first (burrow.autoland.shadow), which renders the flow configuration conaryd lands it with.";
       } {
         # Conary's train steps only on its evidence, which a repo's
         # trainNegative renders.

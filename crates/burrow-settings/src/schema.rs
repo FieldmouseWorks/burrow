@@ -143,7 +143,7 @@ const OVERLAY: &str = "settings/overlay.json";
 /// Role routing and tuning, beside it under the same lock (roles::store).
 const ROLES_OVERLAY: &str = "settings/overlay.roles.json";
 const REPOS: Kind = Kind::List(&Kind::Repo);
-const LANDING_OWNER: Kind = Kind::OneOf(&["steward", "conaryd"]);
+const LANDING_OWNER: Kind = Kind::OneOf(&["conaryd"]);
 const MINUTES: Kind = Kind::Count { min: 1 };
 const SLOTS: Kind = Kind::Count { min: 1 };
 const ENGINE: Kind = Kind::Engine;
@@ -468,7 +468,7 @@ pub static SETTINGS: &[Setting] = &[
         OVERLAY,
         "Until this timestamp only pipeline repositories may move; null means no scoped hold.",
     ),
-    // Who lands each repo's PRs: the steward or conaryd (Conary#313).
+    // Who lands each repo's PRs: conaryd, or nobody (Conary#313, burrow#1310).
     flake(
         "landing.conaryd",
         &REPOS,
@@ -481,7 +481,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&LANDING_OWNER),
         "{}",
         OVERLAY,
-        "Each repo's configured landing owner where it isn't the steward (settings landing OWNER/REPO steward|conaryd). burrow-landing moves a repo once the one holding it has let go of its work there.",
+        "Each repo given to conaryd (settings landing OWNER/REPO conaryd); any other is landed by nobody. burrow-landing moves a repo once the one holding it has let go of its work there.",
     ),
     flake(
         "settings.plugins.fallback",

@@ -355,4 +355,3 @@ mod policy_scale_tests;
 mod regression_569;
 
 pub mod policy;
-mod policy_proofs;

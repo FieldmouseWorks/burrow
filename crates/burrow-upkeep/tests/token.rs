@@ -73,8 +73,7 @@ fn steward(dir: &Path, github: &Fake) {
             "defaults": {"directPush": false, "ruleset": true, "train": false},
             "repos": {}
         },
-        "branches": null,
-        "git": "git"
+        "branches": null
     });
     fs::write(dir.join("upkeep.json"), config.to_string()).unwrap();
     fs::create_dir_all(dir.join("creds")).unwrap();

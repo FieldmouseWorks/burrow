@@ -45,6 +45,26 @@ pub fn script(step: &Value) -> &str {
     step["run"].as_str().expect("a step that runs a script")
 }
 
+/// The most legs the gate splits across: burrow-flake-check's `MAX_LEGS`,
+/// read from the gate that enforces it, a program with no library to link.
+pub fn max_legs() -> usize {
+    let path = repo_file("crates/burrow-flake-check/src/gate.rs");
+    let file = syn::parse_file(&read(&path)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    file.items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Const(c) if c.ident == "MAX_LEGS" => match &*c.expr {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(n),
+                    ..
+                }) => n.base10_parse().ok(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{}: no `const MAX_LEGS: usize = N`", path.display()))
+}
+
 /// A string value, or none.
 pub fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v:?}"))
@@ -87,6 +107,36 @@ pub fn workspace_bin(name: &str) -> PathBuf {
                 exe.display()
             )
         })
+}
+
+/// Bash snippet for a `nix` stub that intercepts `.github/flake-check/run.sh`'s
+/// `nix build ... "$repo#burrow-flake-check"` call and links the workspace's
+/// compiled `burrow-flake-check` package, so workflow tests run the real runner
+/// without rebuilding the repo flake inside the test sandbox.
+pub fn runner_build_hook(s: &Scratch) -> String {
+    let runner = s.join("runner");
+    let bin = runner.join("bin");
+    if !bin.join("burrow-flake-check").exists() {
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            workspace_bin("burrow-flake-check"),
+            bin.join("burrow-flake-check"),
+        )
+        .unwrap();
+    }
+    let repo = repo_file(".").canonicalize().unwrap();
+    format!(
+        r#"if [ "$1" = build ] && [ "$#" = 7 ] && [ "$2" = --extra-experimental-features ] && [ "$3" = 'nix-command flakes' ] \
+   && [ "$4" = --no-update-lock-file ] && [ "$5" = --out-link ] \
+   && [ "$7" = '{repo}#burrow-flake-check' ]; then
+  [ -d "${{6%/*}}" ] || exit 90
+  ln -s '{runner}' "$6"
+  exit 0
+fi
+"#,
+        repo = repo.display(),
+        runner = runner.display(),
+    )
 }
 
 /// What a step did.

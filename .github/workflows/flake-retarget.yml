@@ -37,7 +37,6 @@ jobs:
       attestations: write
       issues: write
     with:
-      build-skip: agents
       eval-apart: true
       legs: 12
       docs-paths: >-
@@ -82,7 +81,6 @@ jobs:
       attestations: write
       issues: write
     with:
-      build-skip: agents
       eval-apart: true
       legs: 12
       docs-paths: >-

@@ -231,7 +231,7 @@ in
       };
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1150 ''
+    burrow.claude.referenceMd = lib.mkOrder 1150 ''
       ## Off-site backups
 
       Each new snapshot (`${cfg.snapshots}`) of ${lib.concatStringsSep ", " cfg.datasets}

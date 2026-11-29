@@ -3,11 +3,13 @@
 # gives it one. Listed and given nothing, it isn't started at all, so a
 # machine without its credentials (the rehearsal of one, whose secrets
 # aren't there) has nothing fail when a switch or boot starts the unit.
-# Given the repo, conaryd starts on the publication that gives it; taken
-# off its last one, its restart stops it and the handback completes; and a
+# Given the repo, conaryd starts on the publication that gives it, with
+# no release of the steward's to wait for (it's gone, burrow#1310); a
 # machine whose marker is missing with the repo still given (one deployed
-# from before it) gets conaryd back at burrow-landing's next run. A
-# handover's burst of starts doesn't cost burrow-landing its path unit.
+# from before it) gets conaryd back at burrow-landing's next run; handing
+# the repo back to the steward is refused; and paused, its last repo
+# taken off its events file, conaryd's restart stops it. A handover's
+# burst of starts doesn't cost burrow-landing its path unit.
 # crates/burrow-landing's tests hold the files to the same, without systemd.
 #
 #   nix build .#checks.x86_64-linux.landing-flow -L
@@ -92,10 +94,6 @@ pkgs.testers.runNixOSTest {
     with subtest("given the repo, conaryd starts on the publication that gives it"):
         machine.succeed("install -D -m 0400 /dev/null /run/keys/steward.pem && echo stand-in > /run/keys/steward.pem")
         machine.succeed("settings landing ${repo} conaryd")
-        machine.wait_until_succeeds("jq -e '.repos[\"${repo}\"].to == \"conaryd\"' ${landing}/owners.json", timeout=60)
-        # The steward lets go: its pass's release marker, which no pass
-        # writes here.
-        machine.succeed("install -D -m 0644 /dev/null ${state}/autoland/landing-released.json && echo '{\"${repo}\": 1}' > ${state}/autoland/landing-released.json")
         machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=90)
         machine.succeed("test -e ${landing}/conaryd-given")
         machine.wait_for_unit("conary-flow.service")
@@ -114,10 +112,14 @@ pkgs.testers.runNixOSTest {
         assert int(serial()) == int(before) + 1, (before, serial())
         started_on_serial()
 
-    with subtest("taken off its last repo, conaryd stops, fails on nothing, and the handback completes"):
-        machine.succeed("settings landing ${repo} steward")
-        machine.wait_until_succeeds("jq -e '.repos[\"${repo}\"] | .owner == \"steward\" and .to == null' ${landing}/owners.json", timeout=120)
-        machine.succeed("jq -e '.repos == []' ${landing}/conaryd-events.json")
+    with subtest("handing the repo back to the steward is refused"):
+        said = machine.fail("settings landing ${repo} steward 2>&1")
+        assert "the steward is gone" in said, said
+        assert record()["owner"] == "conaryd" and record().get("to") is None, record()
+
+    with subtest("paused, its last repo taken off, conaryd stops and fails on nothing"):
+        machine.succeed("settings pause ${repo}")
+        machine.wait_until_succeeds("jq -e '.repos == []' ${landing}/conaryd-events.json", timeout=120)
         machine.fail("test -e ${landing}/conaryd-given")
         started_on_serial()
         machine.fail("systemctl -q is-active conary-flow.service")
@@ -128,7 +130,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a handover's burst of starts doesn't cost burrow-landing its path"):
         # More than systemd's default limit lets through in ten seconds: the
-        # setting, the steward's release and conaryd's restart can.
+        # setting, a run of Renovate's end and conaryd's restart can.
         for _ in range(8):
             landing()
         machine.succeed("systemctl -q is-active burrow-landing.path")
