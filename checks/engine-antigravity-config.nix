@@ -141,7 +141,15 @@ pkgs.runCommand "engine-antigravity-config-check" { nativeBuildInputs = [ pkgs.j
   jq -e '.credential_mode == "home-file" and .credential_home_path == ".config/antigravity/oauth-token"' "$homeFileCfg" >/dev/null
 
   hostCfg=${hostPlugin.config}
-  jq -e '.host_mode == true and .dangerously_skip_permissions == false and .mode == "accept-edits" and .credential_file == "/run/secrets/antigravity-host-credential" and (.settings_file | type == "string")' "$hostCfg" >/dev/null
+  jq -e '.host_mode == true and .dangerously_skip_permissions == false and .mode == "accept-edits" and .credential_file == "/run/secrets/antigravity-host-credential" and (.settings_file | type == "string") and .machine_plugin_dir == "/etc/burrow/antigravity-plugin"' "$hostCfg" >/dev/null
+  jq -e '.name == "burrow-machine"' ${
+    pkgs.writeText "plugin.json" withDedicatedHost.config.environment.etc."burrow/antigravity-plugin/plugin.json".text
+  } >/dev/null
+  [ ${pkgs.lib.boolToString (
+    withDedicatedHost.config.environment.etc."burrow/AGENTS.md".text != ""
+    && withDedicatedHost.config.environment.etc."burrow/AGENTS.md".text
+      == withDedicatedHost.config.environment.etc."burrow/antigravity-plugin/rules/AGENTS.md".text
+  )} = true ] || { echo "burrow/AGENTS.md and antigravity-plugin rules mismatch"; exit 1; }
   hostSettings=$(jq -r '.settings_file' "$hostCfg")
   jq -e '
     .toolPermission == "always-proceed"
