@@ -199,15 +199,7 @@ fn scanner_distinguishes_upstream_build_store_and_builder_errors() {
     assert!(s.failed.is_empty());
 }
 
-#[test]
-fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
-    let active = vec![
-        "https://cache.nixos.org/".to_owned(),
-        "https://builds.example/builds".to_owned(),
-    ];
-    let builds = "https://builds.example/builds";
-
-    // A. Build store fails -> dropped immediately (no sleep), upstream kept, retry succeeds.
+fn assert_build_store_dropped_immediately(active: &[String], builds: &str) {
     let mut attempts = 0usize;
     let mut dropped = Vec::new();
     let mut sleeps = Vec::new();
@@ -219,10 +211,10 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
         || {
             attempts += 1;
             if attempts == 1 {
-                let mut scan = FailureScan::new(&active);
+                let mut scan = FailureScan::new(active);
                 scan.feed_line("copying path '/nix/store/x' from 'https://builds.example/builds'...");
                 scan.feed_line("error: path '/nix/store/x' is required, but there is no substituter that can build it");
-                Ok((1, active.clone(), scan))
+                Ok((1, active.to_vec(), scan))
             } else {
                 Ok((0, vec!["https://cache.nixos.org/".to_owned()], FailureScan::default()))
             }
@@ -243,8 +235,9 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
         dropped,
         ["substituters = https://cache.nixos.org/\nextra-substituters ="]
     );
+}
 
-    // B. Upstream cache fails transiently once -> NOT dropped, sleeps 3s, retry succeeds.
+fn assert_transient_upstream_retries_without_dropping(active: &[String], builds: &str) {
     let mut attempts = 0usize;
     let mut dropped = false;
     let mut sleeps = Vec::new();
@@ -256,12 +249,12 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
         || {
             attempts += 1;
             if attempts == 1 {
-                let mut scan = FailureScan::new(&active);
+                let mut scan = FailureScan::new(active);
                 scan.feed_line("disabling binary cache 'https://cache.nixos.org' for 60 seconds");
                 scan.feed_line("error: unable to download 'https://cache.nixos.org/nar/x.nar.zst': Timeout was reached (28)");
-                Ok((1, active.clone(), scan))
+                Ok((1, active.to_vec(), scan))
             } else {
-                Ok((0, active.clone(), FailureScan::default()))
+                Ok((0, active.to_vec(), FailureScan::default()))
             }
         },
         |_, _| {
@@ -274,6 +267,21 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
     assert_eq!(attempts, 2);
     assert!(!dropped);
     assert_eq!(sleeps, [3]);
+}
+
+#[test]
+fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
+    let active = vec![
+        "https://cache.nixos.org/".to_owned(),
+        "https://builds.example/builds".to_owned(),
+    ];
+    let builds = "https://builds.example/builds";
+
+    // A. Build store fails -> dropped immediately (no sleep), upstream kept, retry succeeds.
+    assert_build_store_dropped_immediately(&active, builds);
+
+    // B. Upstream cache fails transiently once -> NOT dropped, sleeps 3s, retry succeeds.
+    assert_transient_upstream_retries_without_dropping(&active, builds);
 
     // C. Upstream cache stays down across all retries -> returns Err (gate error, not check fail).
     let mut attempts = 0usize;

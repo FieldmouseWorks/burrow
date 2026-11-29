@@ -240,50 +240,9 @@ impl Query {
                 _ => Err(format!("`why` takes one OWNER/REPO#N ({VOCABULARY})")),
             },
             "deployed" => none(Query::Deployed),
-            "contains" => match args {
-                [repo, commit]
-                    if repository(repo)
-                        && (7..=40).contains(&commit.len())
-                        && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                {
-                    Ok(Query::Contains {
-                        repo: repo.to_string(),
-                        commit: commit.to_string(),
-                    })
-                }
-                _ => Err(format!(
-                    "contains expects OWNER/REPO and a 7–40 digit commit ({VOCABULARY})"
-                )),
-            },
-            "hotspots" => match args {
-                [repo] if repository(repo) => Ok(Query::Hotspots {
-                    repo: repo.to_string(),
-                    since: When::Ago(HOTSPOTS_DEFAULT_SINCE),
-                }),
-                [repo, since] if repository(repo) => Ok(Query::Hotspots {
-                    repo: repo.to_string(),
-                    since: When::parse_bounded(since, HOTSPOTS_MAX_BACK)?,
-                }),
-                _ => Err(format!(
-                    "`hotspots` takes OWNER/REPO and an optional time ({VOCABULARY})"
-                )),
-            },
-            "usage" => {
-                let totals = args.iter().filter(|a| **a == "--totals").count();
-                let times: Vec<&&str> = args.iter().filter(|a| **a != "--totals").collect();
-                let since = match times[..] {
-                    [] => When::Ago(18000),
-                    [since] => When::parse(since)?,
-                    _ => return Err(format!("`usage` takes one time at most ({VOCABULARY})")),
-                };
-                if totals > 1 {
-                    return Err(format!("`usage` takes `--totals` once ({VOCABULARY})"));
-                }
-                Ok(Query::Usage {
-                    since,
-                    totals: totals == 1,
-                })
-            }
+            "contains" => Self::parse_contains(args),
+            "hotspots" => Self::parse_hotspots(args),
+            "usage" => Self::parse_usage(args),
             "oom" => match args {
                 [] => Ok(Query::Oom {
                     since: When::Ago(86400),
@@ -305,6 +264,57 @@ impl Query {
             },
             _ => Err(format!("{first:?} isn't a question ({VOCABULARY})")),
         }
+    }
+
+    fn parse_contains(args: &[&str]) -> Result<Query, String> {
+        match args {
+            [repo, commit]
+                if repository(repo)
+                    && (7..=40).contains(&commit.len())
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Ok(Query::Contains {
+                    repo: (*repo).to_string(),
+                    commit: (*commit).to_string(),
+                })
+            }
+            _ => Err(format!(
+                "contains expects OWNER/REPO and a 7–40 digit commit ({VOCABULARY})"
+            )),
+        }
+    }
+
+    fn parse_hotspots(args: &[&str]) -> Result<Query, String> {
+        match args {
+            [repo] if repository(repo) => Ok(Query::Hotspots {
+                repo: (*repo).to_string(),
+                since: When::Ago(HOTSPOTS_DEFAULT_SINCE),
+            }),
+            [repo, since] if repository(repo) => Ok(Query::Hotspots {
+                repo: (*repo).to_string(),
+                since: When::parse_bounded(since, HOTSPOTS_MAX_BACK)?,
+            }),
+            _ => Err(format!(
+                "`hotspots` takes OWNER/REPO and an optional time ({VOCABULARY})"
+            )),
+        }
+    }
+
+    fn parse_usage(args: &[&str]) -> Result<Query, String> {
+        let totals = args.iter().filter(|a| **a == "--totals").count();
+        let times: Vec<&&str> = args.iter().filter(|a| **a != "--totals").collect();
+        let since = match times[..] {
+            [] => When::Ago(18000),
+            [since] => When::parse(since)?,
+            _ => return Err(format!("`usage` takes one time at most ({VOCABULARY})")),
+        };
+        if totals > 1 {
+            return Err(format!("`usage` takes `--totals` once ({VOCABULARY})"));
+        }
+        Ok(Query::Usage {
+            since,
+            totals: totals == 1,
+        })
     }
 }
 

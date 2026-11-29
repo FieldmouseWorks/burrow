@@ -482,69 +482,7 @@ impl Config {
             actor,
             receipt,
             args,
-            |state: &mut Overlay| {
-                match words.as_slice() {
-                    [verb @ ("allow" | "pause"), repo] if burrow_github::repo_name(repo) => {
-                        let repo = repo.to_ascii_lowercase();
-                        if *verb == "pause" {
-                            // A pause is newer than any handoff in its repo.
-                            let prefix = format!("{repo}#");
-                            state.handoffs.retain(|pr, _| !pr.starts_with(&prefix));
-                        }
-                        state.repos.insert(repo, *verb == "allow");
-                    }
-                    // The steward's: the handoff is used up (its PR landed or
-                    // closed). Only the head it was given, so a newer request
-                    // for another head stays.
-                    ["spent", target, head] => {
-                        let (key, _, _) = handoff(target).ok_or("spent needs OWNER/REPO#N")?;
-                        if state
-                            .handoffs
-                            .get(&key)
-                            .is_none_or(|h| !h.head.eq_ignore_ascii_case(head))
-                        {
-                            return Ok(None);
-                        }
-                        state.handoffs.remove(&key);
-                    }
-                    // `steward` is refused before this (refused).
-                    ["landing", repo, "conaryd"] if burrow_github::repo_name(repo) => {
-                        let repo = repo.to_ascii_lowercase();
-                        if !self.may_have(&repo) {
-                            return Err(format!(
-                                "conaryd has no flow configuration for {repo}: add it to burrow.landing.conaryd first"
-                            ));
-                        }
-                        state.landing.insert(repo.clone(), landing::Owner::Conaryd);
-                        return Ok(Some(format!(
-                            "{repo}'s landing goes to the conaryd flow once nothing is left at work there. \
-                             settings show says where it stands."
-                        )));
-                    }
-                    ["pipeline", until] => {
-                        let t: i64 = until
-                            .parse()
-                            .map_err(|_| "pipeline needs a Unix timestamp")?;
-                        if t <= now() {
-                            return Err("pipeline deadline must be in the future".into());
-                        }
-                        state.pipeline_until = Some(t);
-                    }
-                    ["back"] => state.pipeline_until = None,
-                    _ => {
-                        return Err(format!(
-                            "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
-{}
-{}
-{}",
-                            roles::USAGE,
-                            credit::USAGE,
-                            plugins::USAGE
-                        ));
-                    }
-                }
-                Ok(Some(String::new()))
-            },
+            |state: &mut Overlay| self.apply_overlay_command(state, &words),
         )?;
         match answer {
             Some(said) if !said.is_empty() => Ok(said),
@@ -553,6 +491,74 @@ impl Config {
             }
             _ => self.show(),
         }
+    }
+
+    fn apply_overlay_command(
+        &self,
+        state: &mut Overlay,
+        words: &[&str],
+    ) -> Result<Option<String>, String> {
+        match words {
+            [verb @ ("allow" | "pause"), repo] if burrow_github::repo_name(repo) => {
+                let repo = repo.to_ascii_lowercase();
+                if *verb == "pause" {
+                    // A pause is newer than any handoff in its repo.
+                    let prefix = format!("{repo}#");
+                    state.handoffs.retain(|pr, _| !pr.starts_with(&prefix));
+                }
+                state.repos.insert(repo, *verb == "allow");
+            }
+            // The steward's: the handoff is used up (its PR landed or
+            // closed). Only the head it was given, so a newer request
+            // for another head stays.
+            ["spent", target, head] => {
+                let (key, _, _) = handoff(target).ok_or("spent needs OWNER/REPO#N")?;
+                if state
+                    .handoffs
+                    .get(&key)
+                    .is_none_or(|h| !h.head.eq_ignore_ascii_case(head))
+                {
+                    return Ok(None);
+                }
+                state.handoffs.remove(&key);
+            }
+            // `steward` is refused before this (refused).
+            ["landing", repo, "conaryd"] if burrow_github::repo_name(repo) => {
+                let repo = repo.to_ascii_lowercase();
+                if !self.may_have(&repo) {
+                    return Err(format!(
+                        "conaryd has no flow configuration for {repo}: add it to burrow.landing.conaryd first"
+                    ));
+                }
+                state.landing.insert(repo.clone(), landing::Owner::Conaryd);
+                return Ok(Some(format!(
+                    "{repo}'s landing goes to the conaryd flow once nothing is left at work there. \
+                     settings show says where it stands."
+                )));
+            }
+            ["pipeline", until] => {
+                let t: i64 = until
+                    .parse()
+                    .map_err(|_| "pipeline needs a Unix timestamp")?;
+                if t <= now() {
+                    return Err("pipeline deadline must be in the future".into());
+                }
+                state.pipeline_until = Some(t);
+            }
+            ["back"] => state.pipeline_until = None,
+            _ => {
+                return Err(format!(
+                    "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
+{}
+{}
+{}",
+                    roles::USAGE,
+                    credit::USAGE,
+                    plugins::USAGE
+                ));
+            }
+        }
+        Ok(Some(String::new()))
     }
 }
 
