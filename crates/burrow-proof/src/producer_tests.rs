@@ -622,6 +622,28 @@ fn what_ends_a_worker_outside_its_work_is_its_last_word() {
 }
 
 #[test]
+fn what_a_command_says_is_logged_whole_and_only_its_end_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    std::fs::write(&log, "").unwrap();
+    let file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    // Far more than is kept, then the line that says why.
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        "head -c 1000000 /dev/zero | tr '\\0' x >&2; echo >&2; echo 'error: the last word' >&2; exit 1",
+    ]);
+    let why = work::read(c, &file).unwrap_err();
+    assert!(why.ends_with(": error: the last word"), "{why}");
+    assert!(
+        std::fs::metadata(&log).unwrap().len() > 1_000_000,
+        "logged whole"
+    );
+    let kept = work::stream(&b"one\ntwo\n"[..], file);
+    assert_eq!(kept, "one\ntwo\n");
+}
+
+#[test]
 fn a_reason_from_a_worker_is_one_bounded_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");

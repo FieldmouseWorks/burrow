@@ -193,25 +193,66 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
 
 /// What `command` printed, its errors going to `log`, or why it failed:
 /// how it exited, and the line of its errors that says why.
-fn read(mut command: Command, log: &File) -> Result<String, String> {
+pub(crate) fn read(mut command: Command, log: &File) -> Result<String, String> {
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let out = command
+    let failed = |e: std::io::Error| format!("{program}: {e}");
+    let mut child = command
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
-    let _ = (&*log).write_all(&out.stderr);
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
+        .spawn()
+        .map_err(failed)?;
+    // Its errors go to the log as it says them, and only their end is
+    // kept: a PR's flake may say any amount.
+    let errors = child.stderr.take();
+    let to = log.try_clone().map_err(failed)?;
+    let said = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
+    let mut printed = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut printed).map_err(failed)?;
+    }
+    let status = child.wait().map_err(failed)?;
+    let said = said.join().unwrap_or_default();
+    if !status.success() {
         return Err(match last_error(&said) {
-            Some(line) => format!("{program} {}: {line}", out.status),
-            None => format!("{program} {}", out.status),
+            Some(line) => format!("{program} {status}: {line}"),
+            None => format!("{program} {status}"),
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&printed).trim().to_owned())
+}
+
+/// How much of what a command says is kept for why it failed.
+const SAID: usize = 1 << 16;
+
+/// What `from` says, written to `log` as it comes: its last [`SAID`]
+/// bytes, from the first whole line in them.
+pub(crate) fn stream(mut from: impl Read, mut log: File) -> String {
+    let mut kept = std::collections::VecDeque::new();
+    let mut buf = vec![0; 1 << 16];
+    let mut cut = false;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let _ = log.write_all(&buf[..n]);
+        kept.extend(&buf[..n]);
+        if kept.len() > SAID {
+            kept.drain(..kept.len() - SAID);
+            cut = true;
+        }
+    }
+    let text = String::from_utf8_lossy(kept.make_contiguous()).into_owned();
+    match text.split_once('\n') {
+        Some((_, rest)) if cut => rest.to_owned(),
+        _ => text,
+    }
 }
 
 /// The line of what a command said that says why it failed: its last
