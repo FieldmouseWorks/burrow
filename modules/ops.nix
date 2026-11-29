@@ -198,6 +198,13 @@ in
     systemd.services.sshd = lib.mkIf
       (cfg.oomd && config.services.openssh.enable && !config.services.openssh.startWhenNeeded) omit;
     systemd.services.tailscaled = lib.mkIf (cfg.oomd && config.services.tailscale.enable) omit;
+    # The update is taken last: a run is hours of bumping, building and VM
+    # tests that a kill throws away, and while it evaluates it can hold more
+    # swap than any other unit, which is what oomd's swap rule picks by
+    # (#1681). Others go before it; it is still killed if nothing else would do.
+    systemd.services."${config.burrow.prefix}-update" = lib.mkIf (cfg.oomd && config.burrow.updates.enable) {
+      serviceConfig.ManagedOOMPreference = "avoid";
+    };
 
     services.fwupd.enable = true;
     services.smartd.enable = true;

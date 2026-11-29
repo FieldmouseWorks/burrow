@@ -759,12 +759,6 @@ in
           # run's own switch's included (tests/update-limit.nix).
           TimeoutStartSec = "infinity";
           Nice = 10;
-          # systemd-oomd (burrow.ops.oomd) takes it last: a run is hours of
-          # bumping, building and VM tests that a kill throws away, and while
-          # it evaluates it can hold more swap than any other unit, which is
-          # what oomd's swap rule picks by (#1681). Others go before it; it
-          # is still killed if nothing else would do.
-          ManagedOOMPreference = "avoid";
         };
       };
       # A push to the flake's main or a watched input's default branch starts
