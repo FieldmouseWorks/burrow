@@ -69,6 +69,8 @@ struct Script {
     printed: String,
     /// Whether a run waits until its work is abandoned.
     hang: bool,
+    /// How many runs fail before any end, as a unit that won't start.
+    fails: usize,
     /// Optional barrier tracking concurrent active/peak unit runs.
     gate: Option<Arc<Gate>>,
     started: Vec<Spec>,
@@ -110,6 +112,13 @@ impl Units for Scripted {
             }
             if work.abandoned() {
                 return Err("the request was abandoned".into());
+            }
+        }
+        {
+            let mut s = self.0.lock().unwrap();
+            if s.fails > 0 {
+                s.fails -= 1;
+                return Err("its unit wouldn't start".into());
             }
         }
         if hang {
@@ -756,6 +765,79 @@ fn a_ready_prepare_is_no_verdict_and_clears_no_count() {
         .unwrap_err();
     assert!(why.contains("isn't run again on this head"), "{why}");
     assert_eq!(r.started().len(), 4);
+}
+
+#[test]
+fn a_prepare_whose_run_never_ends_is_ready_and_counted() {
+    let r = rig();
+    r.units.0.lock().unwrap().fails = strikes::LIMIT as usize;
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
+    assert!(
+        got["why"]
+            .as_str()
+            .unwrap()
+            .contains("its unit wouldn't start; the proof decides"),
+        "{got}"
+    );
+    // A proof's the same no verdict, and counted with the prepare's.
+    for _ in 1..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(why.contains("isn't run again on this head"), "{why}");
+}
+
+#[test]
+fn a_verdict_that_isnt_delivered_is_counted_as_none() {
+    let r = rig();
+    // GitHub takes the check run but not its result.
+    {
+        let mut fake = r.github.0.lock().unwrap();
+        for (method, _, answers) in &mut fake.answers {
+            if method == "PATCH" {
+                *answers = [Err(Failed {
+                    why: "GitHub is down".into(),
+                    transient: false,
+                })]
+                .into();
+            }
+        }
+    }
+    r.script(&vec![Ended::Exited(PASSED); strikes::LIMIT as usize]);
+    for _ in 0..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(why.contains("isn't run again on this head"), "{why}");
+    assert_eq!(r.started().len(), strikes::LIMIT as usize);
+}
+
+#[test]
+fn a_run_recipes_proof_with_no_verdict_is_counted_too() {
+    let r = rig();
+    r.script(&vec![Ended::Exited(BROKE); strikes::LIMIT as usize]);
+    for _ in 0..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["gate"]))
+            .unwrap_err();
+    }
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["gate"]))
+        .unwrap_err();
+    assert!(why.contains("isn't run again on this head"), "{why}");
+    assert_eq!(r.started().len(), strikes::LIMIT as usize);
 }
 
 #[test]

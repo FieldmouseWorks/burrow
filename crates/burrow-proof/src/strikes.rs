@@ -1,4 +1,4 @@
-//! How many runs of a build on one head ended with no verdict, kept in the
+//! How many runs of a check on one head ended with no verdict, kept in the
 //! producer's state across restarts. Conary's flow asks again for a proof
 //! that broke, with a backoff that settles at once an hour, for as long as
 //! the head stands; and a build that gives no verdict is the machine's
@@ -138,10 +138,17 @@ impl Strikes {
         };
         let path = self.path(key);
         let tmp = path.with_extension("tmp");
-        if let Ok(text) = serde_json::to_vec(&count)
-            && fs::write(&tmp, text).is_ok()
-        {
-            let _ = fs::rename(&tmp, &path);
+        let kept = serde_json::to_vec(&count)
+            .map_err(|e| e.to_string())
+            .and_then(|text| fs::write(&tmp, text).map_err(|e| e.to_string()))
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| e.to_string()));
+        if let Err(e) = kept {
+            // Uncounted, the head would be asked again for ever: said
+            // where the machine's failures are looked for.
+            eprintln!(
+                "burrow-proof: {}: a run with no verdict isn't counted: {e}",
+                path.display()
+            );
         }
         self.prune();
     }

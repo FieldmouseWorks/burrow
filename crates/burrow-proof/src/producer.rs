@@ -320,20 +320,16 @@ impl Producer {
         recipe: &Recipe,
         work: &Work,
     ) -> Result<CheckResult, String> {
-        // A build that has had its runs with no verdict on this head isn't
+        // A check that has had its runs with no verdict on this head isn't
         // run again: nothing is started, and the flow hears why. One let
-        // in holds its place in the count until it's over.
+        // in holds its place in the count until it's over. Every run that
+        // starts ends counted, or with a verdict delivered, which clears
+        // the count.
         let key = Strikes::key(repo, head, name, recipe);
-        let built = matches!(recipe, Recipe::Build(_));
-        let _admitted = if built {
-            Some(
-                self.strikes
-                    .admit(&key, head)
-                    .map_err(|why| format!("{name}: {why}"))?,
-            )
-        } else {
-            None
-        };
+        let _admitted = self
+            .strikes
+            .admit(&key, head)
+            .map_err(|why| format!("{name}: {why}"))?;
         let mut record = self
             .records
             .begin::<Proof>(Target {
@@ -363,16 +359,19 @@ impl Producer {
                 said,
             }) => Ok((false, log, said)),
             Ok(ran) => {
-                if built {
-                    self.strikes.add(&key, ran.said.as_deref());
-                }
+                self.strikes.add(&key, ran.said.as_deref());
                 Err(ran.broke(name))
             }
-            Err(why) => Err(format!("{name}: {why}")),
+            // Its run never got as far as an end (its folder, its unit, a
+            // wait that ran out): no verdict, counted, unless the request
+            // went.
+            Err(why) => {
+                if !work.abandoned() {
+                    self.strikes.add(&key, Some(&why));
+                }
+                Err(format!("{name}: {why}"))
+            }
         };
-        if built && passed.is_ok() {
-            self.strikes.clear(&key);
-        }
         let (passed, log, said) = match passed {
             Ok(got) => got,
             Err(why) => {
@@ -389,11 +388,18 @@ impl Producer {
             passed,
             log,
         };
+        // A verdict that isn't delivered is none to the flow, which asks
+        // again: counted, as a run with no verdict is.
         if let Err(why) = self.records.keep(&mut record, proof) {
+            self.strikes.add(&key, Some(&why));
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
-        publish::complete(api, &self.records, &self.signer, work, &mut record)?;
+        if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
+            self.strikes.add(&key, Some(&why));
+            return Err(why);
+        }
+        self.strikes.clear(&key);
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -476,7 +482,10 @@ impl Producer {
                     why.push(format!("{}; the proof decides", ran.broke(name)));
                 }
                 Err(err) if work.abandoned() => return Err(err),
+                // A run that never got as far as an end is no verdict
+                // either: ready all the same, and counted.
                 Err(err) => {
+                    self.strikes.add(&key, Some(&err));
                     slot = true;
                     why.push(format!("{name}: {err}; the proof decides"));
                 }
