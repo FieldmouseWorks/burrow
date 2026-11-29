@@ -612,7 +612,12 @@ see [README.md](../README.md).
 - **`updates`** (`burrow.updates`): Everything current, unattended.
   `HOST-update` (on each push to the flake's main or a watched input, and
   hourly for nixpkgs and, when `claudeManifest` is configured, Claude Code)
-  bumps the flake's inputs and Claude Code manifest, builds, runs your VM
+  bumps the flake's inputs and Claude Code manifest (an input that follows
+  another's, such as nixpkgs taken from the module source's lock so the
+  machine builds what that source was proved on, moves only with that one,
+  and the bump says so: burrow's nix lock refresh is nightly, so a nixpkgs
+  fix takes up to a day and the bump's own checks to arrive, and one that
+  can't wait is patched ahead by `advisory-watch`), builds, runs your VM
   tests, switches with the dead man's switch,
   compares health checks before and after (`HOST-health`), confirms and pushes
   to main (as a PR the merge train lands, when the flake's repo has its train

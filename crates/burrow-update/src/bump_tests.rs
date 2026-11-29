@@ -174,6 +174,43 @@ fn a_bump_says_what_moved_and_is_committed() {
 }
 
 #[test]
+fn an_input_that_follows_another_isnt_bumped_on_its_own() {
+    let m = machine();
+    fs::write(
+        m.cfg.work.join("flake.lock"),
+        lock(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]).replace(
+            "\"nixpkgs\": \"nixpkgs\"",
+            "\"nixpkgs\": [\"burrow\", \"nixpkgs\"]",
+        ),
+    )
+    .unwrap();
+    assert_eq!(inputs(&m.cfg), Ok(vec!["burrow".to_string()]));
+}
+
+#[test]
+fn an_input_that_follows_another_moves_with_it() {
+    // nixpkgs follows burrow's, which follows the lock's own pkgs: a bump of
+    // pkgs is said as nixpkgs moving too.
+    let m = machine();
+    let follows = |pkgs: char| {
+        format!(
+            "{{\"nodes\": {{\n\"root\": {{\"inputs\": {{\"burrow\": \"burrow\", \"pkgs\": \"pkgs\", \"nixpkgs\": [\"burrow\", \"nixpkgs\"], \"lost\": [\"burrow\", \"none\"]}}}},\n\"burrow\": {{\"inputs\": {{\"nixpkgs\": [\"pkgs\"]}}, \"locked\": {{\"rev\": \"{}\"}}}},\n\"pkgs\": {{\"locked\": {{\"rev\": \"{}\"}}}}\n}}}}",
+            sha('b'),
+            sha(pkgs)
+        )
+    };
+    fs::write(m.cfg.work.join("flake.lock"), follows('a')).unwrap();
+    m.work(&["commit", "-qam", "follows"]);
+    fs::write(m.cfg.work.join("flake.lock"), follows('c')).unwrap();
+    let every = inputs(&m.cfg).unwrap();
+    assert_eq!(every, ["burrow", "pkgs"]);
+    assert_eq!(
+        said(&describe(&m.cfg, &every, "HEAD")),
+        "nixpkgs aaaaaaa -> ccccccc, pkgs aaaaaaa -> ccccccc"
+    );
+}
+
+#[test]
 fn an_input_that_follows_another_or_wasnt_there_moves_from_nothing() {
     let m = machine();
     fs::write(
@@ -187,8 +224,9 @@ fn an_input_that_follows_another_or_wasnt_there_moves_from_nothing() {
     )
     .unwrap();
     let every = inputs(&m.cfg).unwrap();
+    // burrow follows nixpkgs now: it's at nixpkgs' commit.
     assert_eq!(
         said(&describe(&m.cfg, &every, "HEAD")),
-        "burrow bbbbbbb -> , fresh  -> fffffff"
+        "burrow bbbbbbb -> aaaaaaa, fresh  -> fffffff"
     );
 }
