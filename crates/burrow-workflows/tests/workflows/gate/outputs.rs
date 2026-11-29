@@ -93,11 +93,13 @@ fn outputs_are_evaluated_side_by_side() {
     assert_eq!(most, Some(side(&r.out).min(6)), "{}", r.out);
 }
 
-/// In a heavy slot (HEAVY_SLOT set), as a job's local run is, no more than
-/// two side by side, however much the machine has free: other runs grow into
-/// that room (#1681). Outside one, as many as memory and cores give.
+/// In a heavy slot (HEAVY_SLOT set), as a job's local run is, or on a
+/// self-hosted runner (RUNNER_ENVIRONMENT), no more than two side by side,
+/// however much the machine has free: other runs grow into that room
+/// (#1681). On GitHub's own runners, or with neither, as many as memory and
+/// cores give.
 #[test]
-fn a_gate_in_a_slot_runs_two_at_most() {
+fn a_gate_sharing_its_machine_runs_two_at_most() {
     let run = |env: &[(&str, &str)]| {
         let g = Gate::new();
         let env = [env, &[("EVAL_OVERLAP", "1")]].concat();
@@ -118,11 +120,19 @@ fn a_gate_in_a_slot_runs_two_at_most() {
         (side(&r.out), most, r.out)
     };
     let (alone, _, out) = run(&[]);
-    for slot in ["1", "all"] {
-        let (side, most, out2) = run(&[("HEAVY_SLOT", slot)]);
-        assert_eq!(side, alone.min(2), "{out}\n{out2}");
-        assert!(most <= 2, "{most} at once: {out2}");
+    for env in [
+        ("HEAVY_SLOT", "1"),
+        ("HEAVY_SLOT", "all"),
+        ("RUNNER_ENVIRONMENT", "self-hosted"),
+    ] {
+        let (side, most, out2) = run(&[env]);
+        assert_eq!(side, alone.min(2), "{env:?}: {out}\n{out2}");
+        assert!(most <= 2, "{env:?}: {most} at once: {out2}");
     }
+    // GitHub's own runners stay uncapped: as many as the machine's free
+    // memory gives, which may move a little between the two runs.
+    let (hosted, _, out2) = run(&[("RUNNER_ENVIRONMENT", "github-hosted")]);
+    assert_eq!(hosted > 2, alone > 2, "{out}\n{out2}");
 }
 
 /// What the gate makes of a stand-in for its job's cgroups: CGROUP is
