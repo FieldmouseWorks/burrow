@@ -31,6 +31,9 @@ pub struct Config {
     /// What it keeps between boots: the kernels that booted here, the ones
     /// that failed, the default it made and the trial it queued.
     pub state: PathBuf,
+    /// What it keeps for this boot only (/run/HOST-boot): cleared on reboot,
+    /// holds the sentinel while a reboot is already underway.
+    pub run_state: PathBuf,
     /// Where HOST-switch keeps its state: a switch is pending while it has
     /// a `pending` file, and a trial boot waits for it.
     pub switch_state: PathBuf,
@@ -105,7 +108,7 @@ mod tests {
         let path = dir.path().join("boot.json");
         let config = serde_json::json!({
             "boot": "box-boot", "host": "box", "state": "/var/lib/burrow",
-            "switchState": "/run/box-switch", "user": "sam",
+            "runState": "/run/box-boot", "switchState": "/run/box-switch", "user": "sam",
             "booted": "/run/booted-system", "current": "/run/current-system",
             "grubCfg": "/boot/grub/grub.cfg", "grubDirs": ["/boot", "/boot-fallback"],
             "tools": {"sudo": "/s", "grubEditenv": "/g", "systemctl": "/c", "notify": "/n", "logger": "/l"},

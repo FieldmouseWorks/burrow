@@ -16,6 +16,7 @@ let
   boot = "${prefix}-boot";
 
   switchState = "/run/${prefix}-switch";
+  bootRunState = "/run/${prefix}-boot";
   system = pkgs.stdenv.hostPlatform.system;
   # A binary of one of burrow's crates, with its config built in.
   wrapped = name: crate: bin: conf: pkgs.runCommand name {
@@ -36,6 +37,7 @@ let
       ++ lib.optional (config.burrow.dispatch.fresh.enable or false) "${config.burrow.dispatch.fresh.template}*.service";
     host = config.networking.hostName;
     state = stateDir;
+    runState = bootRunState;
     booted = "/run/booted-system";
     current = "/run/current-system";
     grubCfg = "/boot/grub/grub.cfg";

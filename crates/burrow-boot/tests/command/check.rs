@@ -58,10 +58,12 @@ fn after_a_boot_its_bits_are_proven_once_and_next_entry_cleared() {
     assert!(
         editenv.ends_with(&format!(
             "{} unset next_entry\n",
-            m.path("boot-fallback/grub/grubenv").display()
+            m.path("boot-fallback/grub/grubenv.tmp").display()
         )),
         "{editenv}"
     );
+    assert!(m.path("boot-fallback/grub/grubenv").exists());
+    assert!(!m.path("boot-fallback/grub/grubenv.tmp").exists());
     assert_eq!(said(&m.run(&["check"])), ok(""));
     assert_eq!(m.state("boot-proven"), Some(m.bits("one")));
     // No trial: nothing else.
