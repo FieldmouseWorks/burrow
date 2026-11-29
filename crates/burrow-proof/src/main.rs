@@ -12,7 +12,7 @@ use burrow_proof::fence::Cgroups;
 use burrow_proof::plugin::Config;
 use burrow_proof::run::run;
 use burrow_proof::start::start;
-use burrow_proof::work::{BROKE, hold, note, slot, work};
+use burrow_proof::work::{BROKE, HELD_ENV, held, hold, note, slot, work};
 
 const USAGE: &str = "usage:
   burrow-proof start DIR        start the run DIR/build.json says, in its unit
@@ -39,11 +39,14 @@ fn main() -> ExitCode {
             // (autoland/proof.nix): a panic is the machine failing too,
             // and why goes to its run's log, where the producer reads it,
             // once it knows where that is.
+            // Held in a heavy slot (work.rs, `hold`), its exits say so,
+            // so heavy's own failing is never read as one of them.
+            let is_held = std::env::var_os(HELD_ENV).is_some();
             let cfg = match Config::read(Path::new(config)) {
                 Ok(cfg) => cfg,
                 Err(why) => {
                     eprintln!("burrow-proof: {why}");
-                    return ExitCode::from(BROKE);
+                    return ExitCode::from(held(BROKE, is_held));
                 }
             };
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -57,11 +60,12 @@ fn main() -> ExitCode {
                 Ok(work(cfg.bench(), id, &mut fences))
             }))
             .unwrap_or_else(|panic| Err(panicked(panic.as_ref())));
-            return ExitCode::from(code.unwrap_or_else(|why| {
+            let code = code.unwrap_or_else(|why| {
                 eprintln!("burrow-proof: {why}");
                 note(cfg.bench(), id, &why);
                 BROKE
-            }));
+            });
+            return ExitCode::from(held(code, is_held));
         }
         [word, fence, dashes, program, rest @ ..] if word == "enter" && dashes == "--" => {
             let e = enter(Path::new(fence), program, rest);

@@ -103,9 +103,23 @@ pub fn slot(bench: Bench, id: &str, in_slot: bool) -> Option<Vec<String>> {
     matches!(spec.recipe, Recipe::Build(_)).then(|| heavy.to_vec())
 }
 
+/// A held worker's exits are its own plus this, which neither heavy nor
+/// a shell gives (heavy fails with 1, 2, 75, 126, 127 or a signal's), so
+/// heavy's own failing is never read as the worker's verdict.
+pub const HELD: u8 = 40;
+
+/// What tells a worker it's held, so it exits [`held`].
+pub const HELD_ENV: &str = "BURROW_PROOF_HELD";
+
+/// A worker's exit as it leaves: plus [`HELD`] when [`hold`] started it.
+pub fn held(code: u8, is_held: bool) -> u8 {
+    if is_held { HELD + code } else { code }
+}
+
 /// `exe work CONFIG ID` again, under `heavy` (from [`slot`]), which holds
-/// its slot until that ends: its exit, when it's one of the worker's own,
-/// and else [`BROKE`] (heavy's own failing, or a signal), said in its log.
+/// its slot until that ends: its exit, when it's one of the worker's own
+/// (as [`held`] gives it), and else [`BROKE`] (heavy's own failing, or a
+/// signal), said in its log.
 pub fn hold(bench: Bench, id: &str, heavy: &[String], exe: &Path, config: &Path) -> u8 {
     let Some((program, words)) = heavy.split_first() else {
         return BROKE;
@@ -116,12 +130,13 @@ pub fn hold(bench: Bench, id: &str, heavy: &[String], exe: &Path, config: &Path)
         .arg("work")
         .arg(config)
         .arg(id)
+        .env(HELD_ENV, "1")
         .stdin(Stdio::null())
         .status();
     let why = match status {
         Ok(s) => match s.code().and_then(|c| u8::try_from(c).ok()) {
-            Some(c @ (PASSED | FAILED | BROKE)) => return c,
-            Some(c) => format!("its heavy slot ended with {c}, not one of its own exits"),
+            Some(c) if (HELD..=HELD + BROKE).contains(&c) => return c - HELD,
+            Some(c) => format!("its heavy slot ended with {c}, not one of its worker's own exits"),
             None => format!("its heavy slot ended {s}"),
         },
         Err(e) => format!("can't take a heavy slot: {e}"),

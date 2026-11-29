@@ -155,9 +155,28 @@ fn a_build_holds_one_heavy_slot_with_the_machines_nix_jobs() {
     // and anything else is no verdict, said in its log.
     let exe = b.file("worker");
     let config = b.file("config.json");
-    for (exit, got) in [(0, PASSED), (1, FAILED), (2, BROKE), (7, BROKE)] {
-        burrow_test::executable(&exe, format!("#!/bin/sh\nexit {exit}\n"));
+    // The worker exits its own code plus HELD when it's told it's held;
+    // heavy's own failing (1, 2, 75, 126, ...) is never a verdict.
+    let worker = |exit: u8| {
+        burrow_test::executable(
+            &exe,
+            format!(
+                "#!/bin/sh\n[ \"${}\" = 1 ] || exit 99\nexit {exit}\n",
+                work::HELD_ENV
+            ),
+        );
+    };
+    for (code, got) in [(PASSED, PASSED), (FAILED, FAILED), (BROKE, BROKE)] {
+        worker(work::held(code, true));
         assert_eq!(work::hold(bench, &b.id, &heavy, &exe, &config), got);
+    }
+    for exit in [0, 1, 2, 75, 126, 7] {
+        worker(exit);
+        assert_eq!(
+            work::hold(bench, &b.id, &heavy, &exe, &config),
+            BROKE,
+            "{exit}"
+        );
     }
     let words = std::fs::read_to_string(b.file("heavy.log")).unwrap();
     assert_eq!(
@@ -170,7 +189,10 @@ fn a_build_holds_one_heavy_slot_with_the_machines_nix_jobs() {
         )
     );
     let log = std::fs::read_to_string(b.cfg.log(&b.id)).unwrap();
-    assert!(log.contains("its heavy slot ended with 7"), "{log}");
+    assert!(
+        log.contains("its heavy slot ended with 1, not one of its worker"),
+        "{log}"
+    );
 }
 
 #[test]
