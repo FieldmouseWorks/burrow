@@ -321,12 +321,19 @@ impl Producer {
         work: &Work,
     ) -> Result<CheckResult, String> {
         // A build that has had its runs with no verdict on this head isn't
-        // run again: nothing is started, and the flow hears why.
+        // run again: nothing is started, and the flow hears why. One let
+        // in holds its place in the count until it's over.
         let key = Strikes::key(repo, head, name, recipe);
         let built = matches!(recipe, Recipe::Build(_));
-        if built && let Some(why) = self.strikes.spent(&key, head) {
-            return Err(format!("{name}: {why}"));
-        }
+        let _admitted = if built {
+            Some(
+                self.strikes
+                    .admit(&key, head)
+                    .map_err(|why| format!("{name}: {why}"))?,
+            )
+        } else {
+            None
+        };
         let mut record = self
             .records
             .begin::<Proof>(Target {
@@ -428,11 +435,14 @@ impl Producer {
                 continue;
             }
             let key = Strikes::key(repo, head, name, recipe);
-            if let Some(spent) = self.strikes.spent(&key, head) {
-                slot = true;
-                why.push(format!("{name}: {spent}"));
-                continue;
-            }
+            let _admitted = match self.strikes.admit(&key, head) {
+                Ok(admitted) => admitted,
+                Err(spent) => {
+                    slot = true;
+                    why.push(format!("{name}: {spent}"));
+                    continue;
+                }
+            };
             let spec = Spec {
                 mode: Mode::Prepare,
                 repo: repo.into(),

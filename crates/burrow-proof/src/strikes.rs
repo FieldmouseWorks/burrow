@@ -11,6 +11,7 @@
 //! ready is none).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -31,10 +32,32 @@ pub struct Count {
 }
 
 /// Every head's count: a file a head, in the producer's state. Its
-/// changes are one at a time: the producer serves requests side by side.
+/// changes are one at a time, and so is letting a run in, counted with
+/// the runs of its head still going: the producer serves requests side by
+/// side.
 pub struct Strikes {
     dir: PathBuf,
-    changing: Mutex<()>,
+    /// Each key's runs let in and not ended yet.
+    running: Mutex<HashMap<String, u32>>,
+}
+
+/// A run of a head's build, let in: its place in the count is held until
+/// it's dropped, so runs side by side can't pass [`LIMIT`] between them.
+pub struct Admitted<'a> {
+    strikes: &'a Strikes,
+    key: String,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        let mut running = self.strikes.lock();
+        if let Some(n) = running.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                running.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Strikes {
@@ -46,8 +69,12 @@ impl Strikes {
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self {
             dir: dir.into(),
-            changing: Mutex::new(()),
+            running: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The key of a check's build on a head: its repo, commit, check and
@@ -75,24 +102,36 @@ impl Strikes {
     }
 
     /// Why `key`'s build isn't run again, once it has had its [`LIMIT`].
-    pub fn spent(&self, key: &str, head: &str) -> Option<String> {
+    /// A run of `key`'s build let in, or why not: it has had its [`LIMIT`]
+    /// of runs with no verdict, those still going counted as such.
+    pub fn admit(&self, key: &str, head: &str) -> Result<Admitted<'_>, String> {
+        let mut running = self.lock();
         let count = self.count(key);
-        (count.runs >= LIMIT).then(|| {
+        let going = running.get(key).copied().unwrap_or(0);
+        if count.runs.saturating_add(going) >= LIMIT {
             let head = head.get(..12).unwrap_or(head);
-            let mut why = format!(
-                "{} runs on {head} gave no verdict, so it isn't run again on this head: a new head, or the machine looked at",
-                count.runs
+            let mut why = format!("{} runs on {head} gave no verdict", count.runs);
+            if going > 0 {
+                why.push_str(&format!(" and {going} more are running"));
+            }
+            why.push_str(
+                ", so it isn't run again on this head: a new head, or the machine looked at",
             );
             if let Some(last) = count.last {
                 why.push_str(&format!(" (the last said: {last})"));
             }
-            why
+            return Err(why);
+        }
+        *running.entry(key.into()).or_default() += 1;
+        Ok(Admitted {
+            strikes: self,
+            key: key.into(),
         })
     }
 
     /// One more run of `key` with no verdict, which `said` what it said.
     pub fn add(&self, key: &str, said: Option<&str>) {
-        let _one = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.lock();
         let count = Count {
             runs: self.count(key).runs.saturating_add(1),
             last: said.map(str::to_owned),
@@ -109,7 +148,7 @@ impl Strikes {
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) {
-        let _one = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.lock();
         let _ = fs::remove_file(self.path(key));
     }
 
@@ -154,8 +193,35 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(strikes.count("k").runs, 16 * 8);
-        assert!(strikes.spent("k", "abc").is_some());
+        assert!(strikes.admit("k", "abc").is_err());
         strikes.clear("k");
         assert_eq!(strikes.count("k"), Count::default());
+    }
+
+    #[test]
+    fn runs_let_in_side_by_side_hold_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+        strikes.add("k", None);
+        // One run with no verdict, and two let in: none more, until one ends.
+        let a = strikes.admit("k", "abc").unwrap();
+        let b = strikes.admit("k", "abc").unwrap();
+        let why = strikes.admit("k", "abc").err().unwrap();
+        assert!(
+            why.contains("1 runs on abc gave no verdict and 2 more are running"),
+            "{why}"
+        );
+        drop(a);
+        // The one that ended without being counted (a verdict, or the
+        // request gone) gives its place back.
+        let c = strikes.admit("k", "abc").unwrap();
+        strikes.add("k", None);
+        drop(b);
+        drop(c);
+        // Two counted now, one place left.
+        let _d = strikes.admit("k", "abc").unwrap();
+        assert!(strikes.admit("k", "abc").is_err());
+        // Another key is another count.
+        assert!(strikes.admit("j", "abc").is_ok());
     }
 }
