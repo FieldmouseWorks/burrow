@@ -268,6 +268,7 @@ mod tests {
         let why = say(&cfg, &["land", "sam/box#3", &head]).unwrap_err();
         assert!(why.contains("the steward is gone"), "{why}");
         assert!(why.contains("allow sam/box"), "{why}");
+        assert!(why.contains("landed by nobody"), "{why}");
         assert!(cfg.decision("sam/box").unwrap().handed.is_empty());
         // Well formed, so the door answers with that refusal; malformed,
         // with its usage.
