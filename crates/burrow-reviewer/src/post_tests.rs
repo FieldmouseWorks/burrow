@@ -238,3 +238,47 @@ fn a_read_answer_plans_as_the_reader_gave_it() {
     let plan = plan(HEAD, &answer::read(text).unwrap(), &files()).unwrap();
     assert_eq!(plan.review.unwrap()["comments"][0]["line"], 12);
 }
+
+/// GitHub's most for one comment's or review's body, in characters.
+const GITHUB: usize = 65_536;
+
+#[test]
+fn what_goes_up_fits_github_however_much_the_look_noted() {
+    // Text that grows most as it's quieted: each `<!--` is escaped longer.
+    let worst = format!("{} @someone", "<!--".repeat(LIMIT));
+    let long = |path: &str, severity| {
+        let mut f = finding(path, Some(1), severity);
+        f.title = worst.clone();
+        f.body = worst.clone();
+        f.covers = worst.clone();
+        f
+    };
+    let mut a = answer(
+        (0..500)
+            .map(|i| long(&format!("{}{i}.rs", "d/".repeat(3000)), Severity::P3))
+            .collect(),
+    );
+    a.findings
+        .push(long(&format!("{}x.rs", "d/".repeat(3000)), Severity::P1));
+    a.summary = worst.clone();
+    let plan = plan(HEAD, &a, &files()).unwrap();
+    let size = |s: &str| s.chars().count();
+    assert!(size(&plan.state) <= GITHUB, "{}", size(&plan.state));
+    assert!(
+        plan.state.ends_with("\n- and 480 more."),
+        "{}",
+        &plan.state[plan.state.len() - 200..]
+    );
+    let review = plan.review.unwrap();
+    assert!(size(review["body"].as_str().unwrap()) <= GITHUB);
+    let thread = review["comments"][0]["body"].as_str().unwrap();
+    assert!(size(thread) <= GITHUB, "{}", size(thread));
+    // A title goes up as one short line, wherever it goes.
+    assert!(
+        size(thread.lines().next().unwrap()) <= TITLE + 10,
+        "{thread}"
+    );
+    for note in plan.state.lines().filter(|l| l.starts_with("- `")) {
+        assert!(size(note) <= 2 * TITLE + 20, "{note}");
+    }
+}

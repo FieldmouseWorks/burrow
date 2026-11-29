@@ -39,13 +39,21 @@ impl Severity {
 #[serde(deny_unknown_fields)]
 pub struct Finding {
     pub path: String,
-    /// The line at the head it's about, or none for the file as a whole.
+    /// The line at the head it's about, or none (`null`) for the file as a
+    /// whole. The key is required all the same, as `schema()` says: serde
+    /// would read a missing `Option` as none.
+    #[serde(deserialize_with = "required")]
     pub line: Option<u64>,
     pub severity: Severity,
     pub title: String,
     pub body: String,
     /// What a complete fix has to hold.
     pub covers: String,
+}
+
+/// An `Option` whose key must be there, `null` or not.
+fn required<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// A look's whole answer.

@@ -109,3 +109,29 @@ fn the_schema_asks_for_what_the_reader_takes() {
         assert!(read(&answer(vec![self::finding(s, "c")])).is_ok(), "{s}");
     }
 }
+
+#[test]
+fn every_key_the_schema_requires_the_reader_requires() {
+    // `null` says a finding is about its file as a whole; no `line` at all
+    // is an answer that isn't the brief's.
+    let s = schema();
+    for k in s["properties"]["findings"]["items"]["required"]
+        .as_array()
+        .unwrap()
+    {
+        let mut f = finding("P1", "c");
+        f.as_object_mut()
+            .unwrap()
+            .remove(k.as_str().unwrap())
+            .unwrap();
+        assert!(read(&answer(vec![f])).is_err(), "a finding with no {k}");
+    }
+    for k in s["required"].as_array().unwrap() {
+        let mut a: Value = serde_json::from_str(&answer(vec![])).unwrap();
+        a.as_object_mut()
+            .unwrap()
+            .remove(k.as_str().unwrap())
+            .unwrap();
+        assert!(read(&a.to_string()).is_err(), "an answer with no {k}");
+    }
+}

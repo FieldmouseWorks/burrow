@@ -52,7 +52,7 @@ pub fn brief(l: &Look) -> String {
         title: l.title,
         base: l.base,
         layout: &layout,
-        quoted: &quote(l.body),
+        body: l.body,
         rules: l.rules,
         house: l.house,
         secret: l.secret,
@@ -60,13 +60,18 @@ pub fn brief(l: &Look) -> String {
     })
 }
 
-/// The earlier threads, each its place and what it said, quoted, then its
-/// replies, each quoted under it: none of it reads as the brief going on.
+/// The earlier threads, each its path and what it said, quoted, then its
+/// replies, each quoted under it: none of it reads as the brief going on,
+/// the path a PR's author chose included.
 fn earlier(threads: &[Earlier]) -> String {
     let mut out = vec![];
     for t in threads {
-        let at = t.line.map(|l| format!(":{l}")).unwrap_or_default();
-        out.push(format!("- {}{at}:", t.path.replace(['\n', '\r'], " ")));
+        out.push(match t.line {
+            Some(l) => format!("- A thread on line {l} of:"),
+            None => "- A thread on the file:".into(),
+        });
+        out.push(indent(&quote(t.path), "  "));
+        out.push("  It said:".into());
         out.push(indent(&quote(t.said), "  "));
         for r in t.replies {
             out.push("  Reply:".into());

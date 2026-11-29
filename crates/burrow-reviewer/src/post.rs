@@ -24,6 +24,13 @@ pub const RECEIPT: &str = "conary-review-receipt:v1";
 
 /// The most of a look's text any one field carries up, in characters.
 const LIMIT: usize = 6000;
+/// The most of a title or a path that goes up, on its one line.
+const TITLE: usize = 200;
+/// The most P3 notes the state comment lists, the rest counted: with the
+/// limits above, what goes up stays well inside GitHub's 65,536 characters
+/// for a comment, which would refuse the state comment, and with it the
+/// look's word, whole.
+const NOTES: usize = 20;
 
 /// What goes up for one look, in this order: the review, if there is one,
 /// then the state comment. Each only while the PR's head is still `head`.
@@ -106,14 +113,17 @@ pub fn plan(head: &str, answer: &Answer, files: &[File]) -> Result<Plan, Unplann
     );
     if !notes.is_empty() {
         state.push_str("\n\nNoted, holding nothing up:");
-        for f in notes {
+        for f in notes.iter().take(NOTES) {
             state.push_str(&format!(
                 "\n- `{}`{}: {} {}",
-                quiet(&f.path),
+                one_line(&quiet(&f.path)),
                 f.line.map(|l| format!(":{l}")).unwrap_or_default(),
                 f.severity.tag(),
-                quiet(&one_line(&f.title)),
+                one_line(&quiet(&f.title)),
             ));
+        }
+        if notes.len() > NOTES {
+            state.push_str(&format!("\n- and {} more.", notes.len() - NOTES));
         }
     }
     Ok(Plan {
@@ -154,13 +164,13 @@ fn thread(f: &Finding, files: &[File]) -> Option<Value> {
     let mut body = format!(
         "{} {}\n\n{}\n\n**A complete fix covers:** {}",
         f.severity.tag(),
-        quiet(&one_line(&f.title)),
+        one_line(&quiet(&f.title)),
         quiet(&f.body),
         quiet(&f.covers),
     );
     let about = format!(
         "`{}`{}",
-        quiet(&f.path),
+        one_line(&quiet(&f.path)),
         f.line.map(|l| format!(" line {l}")).unwrap_or_default()
     );
     if own.is_none() {
@@ -173,9 +183,15 @@ fn thread(f: &Finding, files: &[File]) -> Option<Value> {
     Some(json!({"path": file.name, "line": line, "side": side, "body": body}))
 }
 
-/// A title on one line.
+/// A title or a path as it goes up, once [`quiet`]: on one line, cut to
+/// [`TITLE`]. Cutting what's quiet can't make a mark or a mention again.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut cut: String = line.chars().take(TITLE).collect();
+    if cut.len() < line.len() {
+        cut.push('…');
+    }
+    cut
 }
 
 /// Model text as it may go up: cut to [`LIMIT`], with no @-mention that
