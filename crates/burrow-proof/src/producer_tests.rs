@@ -64,6 +64,8 @@ struct Gate {
 struct Script {
     runs: PathBuf,
     ends: VecDeque<Ended>,
+    /// Optional error returned from `Units::run` before producing `Ended`.
+    run_err: Option<String>,
     printed: String,
     /// Whether a run waits until its work is abandoned.
     hang: bool,
@@ -117,6 +119,9 @@ impl Units for Scripted {
             return Err("the request was abandoned".into());
         }
         let mut s = self.0.lock().unwrap();
+        if let Some(err) = s.run_err.take() {
+            return Err(err);
+        }
         Ok(s.ends.pop_front().expect("a scripted end"))
     }
 
@@ -809,6 +814,79 @@ fn a_prepare_posts_no_check_run() {
             .all(|s| s.mode == Mode::Prepare && s.check == "agents")
     );
     assert_eq!(r.started().len(), 3);
+    assert!(r.runs().is_empty(), "{:?}", r.runs());
+}
+
+#[test]
+fn a_prepare_whose_run_cant_start_still_answers_ready() {
+    let r = rig();
+    // If `lay` cannot create the run directory, prepare still answers ready
+    // needing a slot so the proof decides instead of retrying prepare.
+    std::fs::remove_dir(r.cfg.state.join("runs")).unwrap();
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
+    let why = got["why"].as_str().unwrap();
+    assert!(
+        why.contains("agents:") && why.ends_with("; the proof decides"),
+        "{why}"
+    );
+    assert!(r.started().is_empty(), "lay failed before starting a unit");
+
+    // Same if `Units::run` itself errors before producing `Ended`.
+    std::fs::create_dir(r.cfg.state.join("runs")).unwrap();
+    r.units.0.lock().unwrap().run_err = Some("systemctl start failed".into());
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
+    let why = got["why"].as_str().unwrap();
+    assert!(
+        why.contains("agents:")
+            && why.contains("systemctl start failed")
+            && why.ends_with("; the proof decides"),
+        "{why}"
+    );
+    assert_eq!(r.started().len(), 1);
+    assert!(r.runs().is_empty(), "{:?}", r.runs());
+}
+
+#[test]
+fn an_abandoned_prepare_stops_its_unit_and_runs_no_more_checks() {
+    let r = rig();
+    settings(
+        r.dir.path(),
+        json!({"agents": {"Build": "legacyPackages.x86_64-linux.proofs.agents"},
+               "other": {"Build": "legacyPackages.x86_64-linux.proofs.other"}}),
+    );
+    r.units.0.lock().unwrap().hang = true;
+    let served = r.serve(1);
+    let mut stream = UnixStream::connect(&r.cfg.socket).unwrap();
+    let mut line = request("prepare", &r.head, &r.tree, &["agents", "other"]).to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while r.started().is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(r.started().len(), 1);
+    drop(stream);
+    served.join().unwrap();
+    assert_eq!(r.stopped().len(), 1, "its unit is stopped");
+    assert_eq!(
+        r.started().len(),
+        1,
+        "an abandoned prepare does not move on to the next check"
+    );
     assert!(r.runs().is_empty(), "{:?}", r.runs());
 }
 

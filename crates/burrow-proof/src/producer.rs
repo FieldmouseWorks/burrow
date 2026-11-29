@@ -434,6 +434,9 @@ impl Producer {
                 why.push(format!("{name} runs on a fetched commit"));
                 continue;
             }
+            if work.abandoned() {
+                return Err("the request was abandoned".into());
+            }
             let key = Strikes::key(repo, head, name, recipe);
             let _admitted = match self.strikes.admit(&key, head) {
                 Ok(admitted) => admitted,
@@ -451,21 +454,31 @@ impl Producer {
                 check: name.clone(),
                 recipe: recipe.clone(),
             };
-            let ran = self.run(&run_id(), &spec, work)?;
-            match ran.ended {
+            match self.run(&run_id(), &spec, work) {
                 // Ready is no verdict: only a proof's clears the count.
-                Ended::Exited(PASSED) => why.push(format!("{name} is built already")),
-                Ended::Exited(FAILED) => {
+                Ok(Ran {
+                    ended: Ended::Exited(PASSED),
+                    ..
+                }) => why.push(format!("{name} is built already")),
+                Ok(Ran {
+                    ended: Ended::Exited(FAILED),
+                    ..
+                }) => {
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
                 // A prepare that fails is ready all the same: the proof
                 // decides, with a verdict if the PR's at fault, and none
                 // if the machine is. Asking again would only fail again.
-                _ => {
+                Ok(ran) => {
                     self.strikes.add(&key, ran.said.as_deref());
                     slot = true;
                     why.push(format!("{}; the proof decides", ran.broke(name)));
+                }
+                Err(err) if work.abandoned() => return Err(err),
+                Err(err) => {
+                    slot = true;
+                    why.push(format!("{name}: {err}; the proof decides"));
                 }
             }
         }
