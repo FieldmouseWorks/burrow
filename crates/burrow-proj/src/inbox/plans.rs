@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 mod bound;
 mod end;
 mod place;
+mod split;
 pub(super) use place::{CHANGED, Place};
+pub(super) use split::{RetainedPartial, SplitFail, invalid_split_marker, invalid_split_message};
 
 use std::{
     collections::BTreeSet,
@@ -880,6 +882,19 @@ impl Pass<'_> {
             && self.engine(&issue).is_none()
             && !self.has_task_list(Some(repo), &child.to_string())
         {
+            match self.check_open_closing_pr(repo, &child.to_string()) {
+                super::closing_pr::OpenClosingPr::None => {}
+                super::closing_pr::OpenClosingPr::Open(pr) => {
+                    self.reconcile_notice(repo, n, None);
+                    return Hold::Yes(format!(
+                        "its next child #{child} is carried by open closing PR {pr}"
+                    ));
+                }
+                super::closing_pr::OpenClosingPr::Unknown => {
+                    self.miss(repo);
+                    return Hold::Unknown;
+                }
+            }
             if !self.add_label(repo, &child.to_string(), "ready")
                 || !self.remove_label(repo, &child.to_string(), "later")
             {
@@ -976,3 +991,7 @@ mod trust_tests;
 #[cfg(test)]
 #[path = "maintained_tests.rs"]
 mod maintained_tests;
+
+#[cfg(test)]
+#[path = "plans_split_validation_tests.rs"]
+mod split_validation_tests;

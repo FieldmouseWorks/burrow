@@ -420,6 +420,32 @@ in
         )
       ))
 
+      (lib.mkIf (cfg.standingAuthority != "") (
+        lib.mkOrder 1150 ''
+          ## Standing authority
+
+          ${cfg.standingAuthority}''
+      ))
+
+      (lib.mkOrder 1200 ''
+        ## What still asks ${config.burrow.owner}
+
+        Only one-way doors: destroying or rolling back ZFS datasets, wiping or
+        partitioning disks, deleting remote data (rclone delete/purge/sync, gh repo
+        delete), force-pushing a default branch, flashing firmware${lib.optionalString robot ", and Hetzner Robot\ncalls that cancel or reinstall the server"}. Everything else: just do it, then
+        say what you did.${lib.optionalString (cfg.standingAuthority != "") "\nThe standing authority above is already given: never ask ${config.burrow.owner} to restate it."}
+      '')
+
+      (lib.mkIf (cfg.referenceMd != "") (
+        lib.mkOrder 1450 ''
+          ## Machine reference
+
+          Detailed runbooks for this machine (`proj`, sandboxes, browser, system switch/updates, PR steward, watchdog, dispatch, backups, recovery, and tools) live in `/etc/burrow/machine-reference.md` — read it when you need them.
+        ''
+      ))
+    ];
+
+    burrow.claude.referenceMd = lib.mkMerge [
       (lib.mkIf (doors != [ ]) (
         lib.mkOrder 650 ''
           ## The cheapest door first
@@ -443,22 +469,6 @@ in
 
         Claude Code is the exception: it's closed source, so it gets wrapped and
         configured (burrow's modules/engines/anthropic.nix), not patched.
-      '')
-
-      (lib.mkIf (cfg.standingAuthority != "") (
-        lib.mkOrder 1150 ''
-          ## Standing authority
-
-          ${cfg.standingAuthority}''
-      ))
-
-      (lib.mkOrder 1200 ''
-        ## What still asks ${config.burrow.owner}
-
-        Only one-way doors: destroying or rolling back ZFS datasets, wiping or
-        partitioning disks, deleting remote data (rclone delete/purge/sync, gh repo
-        delete), force-pushing a default branch, flashing firmware${lib.optionalString robot ", and Hetzner Robot\ncalls that cancel or reinstall the server"}. Everything else: just do it, then
-        say what you did.${lib.optionalString (cfg.standingAuthority != "") "\nThe standing authority above is already given: never ask ${config.burrow.owner} to restate it."}
       '')
     ];
   };

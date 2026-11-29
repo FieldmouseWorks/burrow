@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -16,7 +16,9 @@ use crate::config::{
     Config, CredentialMode, Effort, HOST_HOME_ENV, InputFormat, Mode, OutputFormat,
     validate_credential_home_path,
 };
-use crate::normalize::{RunError, TurnOutput, normalize_output};
+use crate::normalize::{
+    RunError, StreamForwarder, StreamStep, TurnOutput, normalize_output, partial_turn_output,
+};
 use crate::schema::Schema;
 
 /// Cross-engine credentials that must NEVER leak into the `antigravity` child,
@@ -456,6 +458,73 @@ fn materialize_home_file(
     Ok(target)
 }
 
+fn materialize_machine_plugin(home: &Path, plugin_dir: &Path) -> Result<(), String> {
+    if !plugin_dir.is_dir() {
+        return Ok(());
+    }
+    let mut dir = home.to_path_buf();
+    for part in [".gemini", "config", "plugins"] {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink at plugin directory {}",
+                    dir.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("plugin path {} is not a directory", dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new().mode(0o700).create(&dir).map_err(|e| {
+                    format!("failed to create plugin directory {}: {e}", dir.display())
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect plugin directory {}: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    let link = dir.join("burrow-machine");
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::read_link(&link).ok().as_deref() == Some(plugin_dir) {
+                return Ok(());
+            }
+            fs::remove_file(&link).map_err(|e| {
+                format!(
+                    "failed to replace stale machine plugin link {}: {e}",
+                    link.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to overwrite non-symlink at {}",
+                link.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect machine plugin link {}: {e}",
+                link.display()
+            ));
+        }
+    }
+    symlink(plugin_dir, &link).map_err(|e| {
+        format!(
+            "failed to link machine plugin {} -> {}: {e}",
+            link.display(),
+            plugin_dir.display()
+        )
+    })
+}
+
 fn prepare_credential(
     config: &Config,
     home: Option<&Path>,
@@ -581,6 +650,18 @@ pub fn run_invocation(
     invocation: &Invocation,
     stop: &dyn Fn() -> bool,
 ) -> TurnOutput {
+    run_invocation_streaming(config, invocation, stop, None)
+}
+
+/// Like [`run_invocation`], scrubbing and normalizing each complete stdout line
+/// via `on_step` as it arrives and preserving any partial session/usage on
+/// timeout or cancellation.
+pub fn run_invocation_streaming(
+    config: &Config,
+    invocation: &Invocation,
+    stop: &dyn Fn() -> bool,
+    mut on_step: Option<&mut dyn FnMut(StreamStep)>,
+) -> TurnOutput {
     // A schema that can't be held to is refused before the child runs: never
     // "any JSON will do".
     let schema = match invocation
@@ -673,6 +754,19 @@ pub fn run_invocation(
         }
     };
 
+    if let (Some(plugin_dir), Some(home)) = (&config.machine_plugin_dir, resolved_home.as_deref())
+        && let Err(why) = materialize_machine_plugin(home, plugin_dir)
+    {
+        return TurnOutput {
+            error: Some(RunError::ProcessFailed {
+                exit_code: None,
+                signal: None,
+                message: why,
+            }),
+            ..TurnOutput::default()
+        };
+    }
+
     let mut command = Command::new(&config.binary);
     command
         .args(build_args(invocation))
@@ -751,10 +845,12 @@ pub fn run_invocation(
         command.env(key, val);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(config.deadline_secs);
+    let deadline = config
+        .deadline_secs
+        .map(|secs| Instant::now() + Duration::from_secs(secs));
     // In `stream-json` input mode, deliver the prompt as a single NDJSON
     // `{"event":"user","message":{"content":...}}` line on stdin (which
-    // `output_unless` closes immediately on write, and binds to `/dev/null`
+    // `stream_unless` closes immediately on write, and binds to `/dev/null`
     // when empty). In single-shot `json`/`text` mode, `--print=<prompt>` carries
     // the prompt and stdin stays `/dev/null`.
     let stdin_payload: Option<Vec<u8>> =
@@ -769,15 +865,21 @@ pub fn run_invocation(
         } else {
             None
         };
-    let result = burrow_process::output_unless(
+    let secrets: Vec<&str> = prepared.secrets.iter().map(String::as_str).collect();
+    let mut forwarder = StreamForwarder::for_continuation(invocation.conversation.as_deref());
+    let mut on_stdout_line = |line: &str| {
+        if let Some(cb) = on_step.as_deref_mut() {
+            cb(forwarder.process_line_scrubbed(line, &secrets));
+        }
+    };
+    let result = burrow_process::stream_unless(
         &mut command,
         stdin_payload.as_deref(),
         deadline,
         config.max_output_bytes,
         stop,
+        &mut on_stdout_line,
     );
-
-    let secrets: Vec<&str> = prepared.secrets.iter().map(String::as_str).collect();
 
     match result {
         Ok(output) => normalize_output(
@@ -789,19 +891,17 @@ pub fn run_invocation(
             schema.as_ref(),
             &secrets,
         ),
-        Err(why) if why == "command was stopped" => TurnOutput {
-            error: Some(RunError::Cancelled),
-            ..TurnOutput::default()
-        },
-        Err(why) if why == "command exceeded its time limit" => TurnOutput {
-            error: Some(RunError::TimedOut),
-            ..TurnOutput::default()
-        },
-        Err(why) => TurnOutput {
+        Err(err) if err.reason == "command was stopped" => {
+            partial_turn_output(&err.stdout, RunError::Cancelled, &secrets)
+        }
+        Err(err) if err.reason == "command exceeded its time limit" => {
+            partial_turn_output(&err.stdout, RunError::TimedOut, &secrets)
+        }
+        Err(err) => TurnOutput {
             error: Some(RunError::ProcessFailed {
                 exit_code: None,
                 signal: None,
-                message: crate::normalize::scrub(&why, &secrets),
+                message: crate::normalize::scrub(&err.reason, &secrets),
             }),
             ..TurnOutput::default()
         },

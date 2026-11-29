@@ -181,7 +181,7 @@ down by a stall or a bill in the days after this was first written.
   denies everything in it but the trackers it names. Both vacate, and both
   are shown as a person's pause. What a pause can't do is carry one PR
   through: a PR handed over while its repo is paused gets its merge and
-  nothing it still needs ([settings](settings.md#handing-one-pr-to-the-steward)),
+  nothing it still needs (a door gone with the steward: [settings](settings.md#no-pr-is-handed-to-the-steward)),
   so only one that was already reviewed and proven can use that door.
   Whether a handed PR gets its review and proofs is the landing flow's to
   settle, not a wait's.

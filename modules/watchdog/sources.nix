@@ -1,5 +1,5 @@
 # The watchdog's options its sources use, on their own: a module with waits
-# to watch (autoland, proj) adds its source here without importing the
+# to watch (proj, say) adds its source here without importing the
 # watchdog, which imports proj.
 { config, lib, ... }:
 let
@@ -14,8 +14,8 @@ in
       readOnly = true;
       description = ''
         Its state. escalated.json there lists the stalls it took past a Claude
-        job, as `[why, line, desc]` digest entries, for the steward to put on
-        its stuck issue (autoland/waits.py).
+        job, as `[why, line, desc]` digest entries, for the stuck issue's
+        publisher (burrow#1302) to put on it.
       '';
     };
 

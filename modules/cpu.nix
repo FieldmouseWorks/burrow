@@ -104,6 +104,12 @@ in
         ++ [ "f ${cfg.heavy.dir}/all 0444 root root -" ];
 
       burrow.claude.machineMd = lib.mkOrder 720 ''
+        ## Heavy work
+
+        Wrap multi-core runs (gates, full test suites, VM tests, large builds) in `heavy -- COMMAND...` so jobs share the box cleanly (${toString cfg.heavy.slots} slots; see `/etc/burrow/machine-reference.md` for flags).
+      '';
+
+      burrow.claude.referenceMd = lib.mkOrder 720 ''
         ## Heavy work: take a slot
 
         Wrap anything that keeps several cores busy for minutes (a gate, a

@@ -16,6 +16,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -31,6 +32,11 @@ pub const DOWNGRADE: u8 = 3;
 /// pending, and a confirm or an abort told the system it means when what's
 /// pending is another: it changed nothing (HOST-update holds by it).
 pub const PENDING: u8 = 4;
+
+/// What a switch exits with when activation ran and failed or timed out
+/// (HOST-update remembers it once reverted, and does not blame the tree
+/// when the switch failed before activating).
+pub const ACTIVATION: u8 = 5;
 
 /// What switch-to-configuration exits with when someone else holds its
 /// lock: it changed nothing.
@@ -60,6 +66,9 @@ pub enum Word {
     Abort(Option<PathBuf>),
     /// What the revert's units run: the confirmed system put back.
     RevertTo(PathBuf),
+    /// What the activation's unit runs: record that activation began, then
+    /// exec `switch-to-configuration test`.
+    Activate(PathBuf),
     /// What the activation's unit runs as it stops, with the system it was
     /// putting live.
     ActivationStopped(PathBuf),
@@ -95,6 +104,7 @@ pub fn parse(words: &[String]) -> Option<Word> {
         ["--abort", p] if p.starts_with('/') => Word::Abort(Some(p.into())),
         ["--toplevel", p] => switch(System::Toplevel(path(p)?)),
         ["--revert-to", p] => Word::RevertTo(path(p)?),
+        ["--activate", p] => Word::Activate(path(p)?),
         ["--activation-stopped", p] => Word::ActivationStopped(path(p)?),
         [dir] if !dir.starts_with('-') => switch(System::Flake(Some(path(dir)?))),
         _ => return None,
@@ -131,6 +141,7 @@ pub fn run(cfg: &Config, me: &Me, within: &str, word: &Word) -> Result<u8, Broke
         Word::Status => status(cfg),
         Word::Abort(mine) => abort(cfg, me, mine.as_deref()),
         Word::RevertTo(prev) => revert_to(cfg, prev),
+        Word::Activate(new) => activate(cfg, new),
         Word::ActivationStopped(new) => activation_stopped(cfg, new),
     }
 }
@@ -214,6 +225,7 @@ fn switch(
     let before = Before::read(cfg)?;
     cfg.systemctl_quiet(&["reset-failed", &cfg.timer(), &cfg.service()]);
     cfg.remove("revert-failed")?;
+    cfg.remove("activation-ran")?;
     cfg.write("prev", &prev)?;
     cfg.write("pending", &new)?;
 
@@ -232,6 +244,9 @@ fn switch(
     // units it stopped from the list switch-to-configuration keeps in
     // /run/nixos, a start that never ends is stopped by the revert's own
     // activation, and tests/switch.nix holds them to that.
+    // Run through `--activate` so a transient unit that never started
+    // `switch-to-configuration` (e.g. a systemd-run/manager failure) does
+    // not leave `activation-ran` and stays retryable (exit 1, not ACTIVATION).
     let activated = Command::new(&cfg.tools.systemd_run)
         .arg(format!("--unit={}-activate", cfg.switch))
         .args([KEEP, "--collect", "--wait", "--pipe", "--quiet"])
@@ -241,10 +256,14 @@ fn switch(
             "--property=ExecStopPost={}",
             me.line(&[Path::new("--activation-stopped"), &new])
         ))
-        .arg(new.join("bin/switch-to-configuration"))
-        .arg("test")
+        .arg(&me.exe)
+        .arg(&me.config)
+        .arg("--activate")
+        .arg(&new)
         .stdin(Stdio::null())
         .status();
+    let ran = cfg.recorded("activation-ran")?.as_deref() == Some(new.as_path());
+    let _ = cfg.remove("activation-ran");
     let prev = prev.display();
     // The timer's gone once the revert has fired or the deadline started
     // it: the old system is coming back whatever the activation said.
@@ -252,14 +271,23 @@ fn switch(
         complain(&format!(
             "not kept: activating took too long for a {within} window, so it reverts to {prev}"
         ));
-        return Ok(1);
+        return Ok(if ran { ACTIVATION } else { 1 });
     }
-    if exit_of(activated) != 0 {
+    let failed = match activated {
+        Ok(s) => match exit_of(Ok(s)) {
+            0 => None,
+            LOCKED => Some(1),
+            _ if ran => Some(ACTIVATION),
+            _ => Some(1),
+        },
+        Err(_) => Some(1),
+    };
+    if let Some(rc) = failed {
         complain(&format!(
             "activation reported errors; it will revert in {within} unless you run {}",
             cfg.confirm
         ));
-        return Ok(1);
+        return Ok(rc);
     }
     say(&format!("live: {}", new.display()));
     say(&format!(
@@ -646,6 +674,21 @@ fn revert_to(cfg: &Config, prev: &Path) -> Result<u8, Broke> {
     }
 }
 
+/// What the activation's unit runs: record that activation began, then
+/// replace itself with `switch-to-configuration test` so the unit's main
+/// process, signals, and exit status are unchanged. If `exec` itself fails,
+/// remove the marker so the failure stays retryable.
+fn activate(cfg: &Config, new: &Path) -> Result<u8, Broke> {
+    let script = new.join("bin/switch-to-configuration");
+    cfg.write("activation-ran", new)?;
+    let err = Command::new(&script)
+        .arg("test")
+        .stdin(Stdio::null())
+        .exec();
+    let _ = cfg.remove("activation-ran");
+    Err(Broke(format!("{}: {err}", script.display())))
+}
+
 /// Run as the activation's unit stops. Past its deadline, if the timer
 /// hasn't fired yet, the revert starts now: the timer would land it after
 /// the window. A switch no longer pending (confirmed, aborted, reverted, or
@@ -736,6 +779,10 @@ mod tests {
         assert_eq!(
             parsed(&["--revert-to", "/nix/store/p"]),
             Some(Word::RevertTo("/nix/store/p".into()))
+        );
+        assert_eq!(
+            parsed(&["--activate", "/nix/store/n"]),
+            Some(Word::Activate("/nix/store/n".into()))
         );
         assert_eq!(
             parsed(&["--activation-stopped", "/nix/store/n"]),

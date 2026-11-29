@@ -212,7 +212,7 @@ fn rig() -> Rig {
     );
     settings(
         d,
-        json!({"agents": {"Build": "checks.x86_64-linux.agents"},
+        json!({"agents": {"Build": "legacyPackages.x86_64-linux.proofs.agents"},
                "gate": {"Run": ["bash", "-c", "make gate"]},
                "think": {"Job": "think hard"}}),
     );
@@ -423,7 +423,7 @@ fn a_pass_is_signed_for_its_commit_and_its_recipe_alone() {
     assert_eq!(got["head"], r.head.as_str());
     // The worker ran the flow's recipe on the commit, under the settings'
     // name for the check, and its unit is let go of.
-    let recipe = Recipe::Build("checks.x86_64-linux.agents".into());
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
     let started = r.started();
     assert_eq!(started.len(), 1);
     assert_eq!(
@@ -560,7 +560,7 @@ fn another_commit_with_the_same_tree_runs_again_and_is_signed_for_itself() {
         [r.head.as_str(), r.twin.as_str()],
         "it ran again"
     );
-    let recipe = Recipe::Build("checks.x86_64-linux.agents".into());
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
     let texts: Vec<String> = r.runs().into_iter().filter_map(|r| r.1).collect();
     assert_eq!(texts.len(), 2);
     assert!(verify(&texts[1], "success", "agents", &r.twin, &r.tree, &recipe).is_ok());

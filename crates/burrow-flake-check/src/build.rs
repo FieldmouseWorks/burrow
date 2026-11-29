@@ -5,19 +5,73 @@ fn has_slots() -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p.join("heavy").is_file())
 }
 fn in_slot(args: &[String]) -> Result<bool> {
-    if has_slots() {
-        // Heavy owns the Nix defaults; a CLI max-jobs would override them.
-        let mut c = cmd("heavy", &["--", "nix"]);
-        c.args(args);
-        run(c)
-    } else {
-        let mut c = cmd("nix", &[]);
-        c.args(args);
-        run(c)
-    }
+    // Heavy owns the Nix defaults; a CLI max-jobs would override them.
+    super::builds::run_nix(has_slots(), args)
 }
 pub fn slot(args: &[&str]) -> Result<bool> {
     in_slot(&args.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>())
+}
+fn vm_derivations(json: &[u8]) -> Result<Vec<String>> {
+    let map = derivations_map(json)?;
+    let mut names = Vec::new();
+    for (key, val) in &map {
+        let env = val
+            .get("env")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| err("a derivation with no env"))?;
+        let mut features: Vec<String> = Vec::new();
+        if let Some(v) = env.get("requiredSystemFeatures")
+            && !v.is_null()
+        {
+            let text = v
+                .as_str()
+                .ok_or_else(|| err("requiredSystemFeatures in env is not a string"))?;
+            features.extend(
+                text.split([' ', '\t', '\n', '\r'])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(v) = val
+            .get("structuredAttrs")
+            .and_then(|s| s.get("requiredSystemFeatures"))
+            && !v.is_null()
+        {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| err("structuredAttrs.requiredSystemFeatures is not an array"))?;
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    features.push(s.to_owned());
+                }
+            }
+        }
+        if let Some(v) = env.get("__json")
+            && !v.is_null()
+        {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| err("env.__json is not a string"))?;
+            let parsed: serde_json::Value = serde_json::from_str(raw)?;
+            if let Some(arr) = parsed
+                .get("requiredSystemFeatures")
+                .filter(|v| !v.is_null())
+            {
+                let arr = arr
+                    .as_array()
+                    .ok_or_else(|| err("env.__json.requiredSystemFeatures is not an array"))?;
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        features.push(s.to_owned());
+                    }
+                }
+            }
+        }
+        if features.iter().any(|f| f == "kvm" || f == "nixos-test") {
+            names.push(key.rsplit('/').next().unwrap_or(key).to_owned());
+        }
+    }
+    Ok(names)
 }
 fn unbuilt_vms(targets: &[String], roots: &Path) -> Result<Vec<String>> {
     let mut c = cmd("nix", &["derivation", "show", "-r"]);
@@ -27,21 +81,13 @@ fn unbuilt_vms(targets: &[String], roots: &Path) -> Result<Vec<String>> {
             .map(|t| format!("{}^*", t.trim_end_matches("^*"))),
     );
     let json = checked(c)?;
-    let names = jq(
-        &json,
-        r#"(.derivations // .) | to_entries[]
-      | (.value.env | if type != "object" then error("a derivation with no env") else . end) as $env
-      | select(($env.requiredSystemFeatures // "" | [splits("[ \t\n\r]+")])
-        + (.value.structuredAttrs.requiredSystemFeatures // [])
-        + ($env.__json // "{}" | fromjson | .requiredSystemFeatures // [])
-        | any(. == "kvm" or . == "nixos-test")) | .key | sub(".*/"; "")"#,
-    )?;
+    let names = vm_derivations(&json)?;
     let store = Path::new(&targets[0])
         .parent()
         .ok_or_else(|| err("no derivation directory"))?;
     let mut pending = Vec::new();
     let mut i = 0;
-    for name in names.lines() {
+    for name in &names {
         let outs = output(cmd("nix-store", &["-q", "--outputs", s(&store.join(name))]))?;
         let paths = String::from_utf8(outs.stdout)?;
         let mut missing = !outs.status.success() || paths.trim().is_empty();
@@ -79,7 +125,7 @@ pub fn cold_drvs(dry_run_stderr: &str) -> Vec<String> {
             building = true;
         } else if l.contains("will be fetched") || l.contains("don't know how to build") {
             building = false;
-        } else if building && l.starts_with("/nix/store/") {
+        } else if building && l.starts_with('/') && l.ends_with(".drv") {
             drvs.push(l.to_owned());
         }
     }
@@ -100,17 +146,17 @@ pub fn cold_names(dry_run_stderr: &str) -> Vec<String> {
 /// Say by name what this leg will compile because no cache has it, so a long
 /// quiet build isn't mistaken for a hang: those derivations. Informational:
 /// it never fails a leg.
-fn announce_cold(targets: &[String]) -> Vec<String> {
+fn announce_cold(targets: &[String]) {
     let mut c = cmd("nix-store", &["--realise", "--dry-run"]);
     c.args(targets.iter().map(|t| t.trim_end_matches("^*")));
-    let Ok(o) = output(c) else { return Vec::new() };
+    let Ok(o) = output(c) else { return };
     let said = String::from_utf8_lossy(&o.stderr);
-    let (drvs, names) = (cold_drvs(&said), cold_names(&said));
+    let names = cold_names(&said);
     if names.is_empty() {
-        return drvs;
+        return;
     }
     let mut msg = format!(
-        "cold build: {} derivations no cache has will be built here, not restored: {}",
+        "cold build: {} derivations no cache has will be built here: {}",
         names.len(),
         names
             .iter()
@@ -128,62 +174,12 @@ fn announce_cold(targets: &[String]) -> Vec<String> {
     {
         let _ = writeln!(f, "{msg}");
     }
-    drvs
-}
-pub fn plan(targets: &[String]) -> Result<()> {
-    let mut cold: Vec<String> = if targets.is_empty() {
-        Vec::new()
-    } else {
-        announce_cold(targets)
-            .iter()
-            .map(|d| super::builds::name(d))
-            .collect()
-    };
-    cold.sort();
-    cold.dedup();
-    fs::write(temp().join("cold.txt"), cold.join("\n"))?;
-    Ok(())
-}
-/// What the store has of the checks the whole-flake fallback builds by
-/// attribute (gate::whole), as [`checks`] says it of derivations: their
-/// derivations, from `nix path-info --derivation`. Only in a run that names
-/// a store, and never failing.
-pub fn shadow_attributes(attributes: &[String]) {
-    if !super::builds::writes() || attributes.is_empty() {
-        return;
-    }
-    let mut args = vec!["path-info", "--derivation"];
-    args.extend(attributes.iter().map(String::as_str));
-    let mut c = cmd("nix", &super::gate::locked(&args));
-    c.stdin(Stdio::null());
-    let drvs = match output(c) {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>(),
-        Ok(o) => {
-            println!(
-                "build store (shadow, nothing substituted): couldn't tell which derivations the checks are: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            return;
-        }
-        Err(e) => {
-            println!(
-                "build store (shadow, nothing substituted): couldn't tell which derivations the checks are: {e}"
-            );
-            return;
-        }
-    };
-    super::builds::shadow(&announce_cold(&drvs));
 }
 pub fn checks(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<bool> {
     if targets.is_empty() {
         return Ok(true);
     }
-    // What the build store would have served of them, when the run names
-    // one: nothing is taken from it (builds.rs).
-    super::builds::shadow(&announce_cold(targets));
+    announce_cold(targets);
     built(link, targets, roots)
 }
 /// The gate's checks, with a second try for a flaky one (flaky.rs): the
@@ -215,10 +211,15 @@ pub fn gated(
             built(link.as_deref(), targets, self.roots)
         }
         fn pending(&mut self, target: &str) -> Result<Vec<String>> {
-            let o = output(cmd(
+            let mut c = cmd(
                 "nix-store",
                 &["--realise", "--dry-run", target.trim_end_matches("^*")],
-            ))?;
+            );
+            let cfg = super::builds::nix_config();
+            if !cfg.is_empty() {
+                c.env("NIX_CONFIG", cfg);
+            }
+            let o = output(c)?;
             if !o.status.success() {
                 return Err(err(String::from_utf8_lossy(&o.stderr).trim().to_owned()));
             }
@@ -262,9 +263,7 @@ fn built(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<bool> 
         a
     };
     if !has_slots() {
-        let mut c = cmd("nix", &[]);
-        c.args(args(targets, false));
-        return run(c);
+        return super::builds::run_nix(false, &args(targets, false));
     }
     let mut plain = Vec::new();
     let mut vms = Vec::new();
@@ -290,9 +289,7 @@ fn built(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<bool> 
     }
     let mut ok = true;
     if !plain.is_empty() {
-        let mut c = cmd("nix", &[]);
-        c.args(args(&plain, false));
-        ok = run(c)?;
+        ok = super::builds::run_nix(false, &args(&plain, false))?;
     }
     if !vms.is_empty() {
         println!(
@@ -310,5 +307,30 @@ mod tests {
         let out = "this derivation will be built:\n  /nix/store/aaa-codex-1.0.drv\nthese 2 derivations will be built:\n  /nix/store/bbb-x.drv\n  /nix/store/ccc-y.drv\nthese 3 paths will be fetched (1 MiB download):\n  /nix/store/ddd-z\n";
         assert_eq!(super::cold_names(out), ["codex-1.0", "x", "y"]);
         assert!(super::cold_names("this path will be fetched:\n  /nix/store/d-z\n").is_empty());
+        let custom = "this derivation will be built:\n  /tmp/alt-store/aaa-cold.drv\nthis path will be fetched:\n  /tmp/alt-store/bbb-cached\n";
+        assert_eq!(super::cold_drvs(custom), ["/tmp/alt-store/aaa-cold.drv"]);
+        assert_eq!(super::cold_names(custom), ["cold"]);
+    }
+
+    #[test]
+    fn vm_derivations_reads_env_structured_attrs_and_json_in_both_formats() {
+        let newer = br#"{
+            "version": 4,
+            "derivations": {
+                "aaa-env.drv": {"env": {"requiredSystemFeatures": "big-parallel\tkvm"}},
+                "bbb-struct.drv": {"env": {}, "structuredAttrs": {"requiredSystemFeatures": ["nixos-test"]}},
+                "ccc-plain.drv": {"env": {"requiredSystemFeatures": "big-parallel"}}
+            }
+        }"#;
+        assert_eq!(
+            super::vm_derivations(newer).unwrap(),
+            ["aaa-env.drv", "bbb-struct.drv"]
+        );
+        let older = br#"{
+            "/nix/store/ddd-json.drv": {"env": {"__json": "{\"requiredSystemFeatures\":[\"kvm\"]}"}},
+            "/nix/store/eee-plain.drv": {"env": {}}
+        }"#;
+        assert_eq!(super::vm_derivations(older).unwrap(), ["ddd-json.drv"]);
+        assert!(super::vm_derivations(br#"{"aaa.drv": {}}"#).is_err());
     }
 }

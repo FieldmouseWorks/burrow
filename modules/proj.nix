@@ -2,7 +2,8 @@
 # background job (crates/burrow-proj). Jobs run as burrow.user, in
 # burrow.projectsDir/PROJECT, and keep everything they said in jobsDir. Each
 # makes its worktrees in a scratch dir of its own under burrow.scratchDir,
-# cleared once the job is over (its scratch.rs).
+# set aside once the job is over (its scratch.rs) and removed by a root-side
+# unit (proj/scratch.nix).
 # With proj.inbox, issues labelled for an engine in the projects' GitHub repos
 # become jobs too (proj-inbox, in the same crate). A job waiting on a PR
 # doesn't hold a slot: proj-watch resumes it when the PR changes. Both are
@@ -191,10 +192,6 @@ let
     policyUnit = "proj-policy.service";
     # The configured sandbox wrapper; without sandboxes there are no VM jobs to stop.
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
-    proofsState = "${stateDir}/autoland/builds";
-    proofRun = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-proof}/bin/burrow-proof";
-    proofDriverConfig = config.burrow.autoland.configFile or null;
-    proofBuildDriver = [ "${pkgs.python3}/bin/python3" "-E" "-s" "${./autoland}/steward.py" ];
     usagePaid = cfg.usage.paid;
     usageTrickle = cfg.usageTrickle;
     inherit oldConfig;
@@ -298,6 +295,7 @@ in
     { key = "burrow/watchdog/sources"; imports = [ ./watchdog/sources.nix ]; }
     { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
     { key = "burrow/probe"; imports = [ (import ./probe.nix inputs) ]; }
+    (import ./proj/scratch.nix inputs)
     # Who Renovate is: its App (updates.renovate.app) is one of the settings
     # this module renders for `proj settings show` (settings/tracked.nix),
     # and its default is derived, so it has to be here with proj alone too.
@@ -762,8 +760,8 @@ in
       # The change stream's subscriber sockets: the user's own readers bind here.
       "d ${stateDir}/proj-stream 0700 ${user} ${config.users.users.${user}.group} -"
       "d ${stateDir}/proj-watch 0755 ${user} ${config.users.users.${user}.group} -"
-      # Each job's scratch (burrow-proj's scratch.rs), which it clears itself once the
-      # job is over: no age here.
+      # Each job's scratch (burrow-proj's scratch.rs), set aside once the job is
+      # over and removed then (proj/scratch.nix): no age here.
       "d ${config.burrow.scratchDir}/jobs 0755 ${user} ${config.users.users.${user}.group} -"
     ];
 
@@ -776,11 +774,7 @@ in
       look = "`proj status` lists the jobs, and `proj log ID` (with --raw, its whole stream) shows what one did and where it stopped; `proj reply ID \"...\"` gives it its next turn, and `proj stop ID` ends one that's finished or no longer wanted.";
     };
 
-    burrow.claude.codeMd = ''
-      A Claude job has the machine's MCP servers but not the claude.ai connectors
-      (mail, calendar, drive) or skills: work that needs those is a session's.
-    '';
-    burrow.claude.machineMd = lib.mkOrder 700 ''
+    burrow.claude.referenceMd = lib.mkOrder 700 ''
       ## Projects, from the operator
 
       ${config.burrow.owner} talks to one chat, the operator, for machine and project work alike. For
@@ -819,6 +813,8 @@ in
       beats the bare role in that repo, a named role beats `*`.
       A job can't ask ${config.burrow.owner} anything: R2 commands get refused, so bring those to
       them. ${config.burrow.owner} can also open any project's own session directly from their phone.
+      A Claude job has the machine's MCP servers but not the claude.ai connectors
+      (mail, calendar, drive) or skills: work that needs those is a session's.
     '';
   }
 
@@ -922,7 +918,7 @@ in
     };
     systemd.tmpfiles.rules = [ "d ${stateDir}/proj-inbox 0755 ${user} ${config.users.users.${user}.group} -" ];
 
-    burrow.claude.machineMd = lib.mkOrder 701 ''
+    burrow.claude.referenceMd = lib.mkOrder 701 ''
       Issues work too: label one `${lib.concatStringsSep "` or `" (lib.attrNames cfg.inbox.labels)}` in a project's GitHub repo
       (opened by ${lib.concatStringsSep " or " (map (a: a.login) cfg.inbox.authors)}) and within seconds it's a job there.
       The answer comes back as a comment, a reply on the issue continues the job,
