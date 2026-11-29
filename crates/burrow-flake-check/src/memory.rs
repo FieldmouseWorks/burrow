@@ -27,7 +27,12 @@ fn unescape(s: &str) -> String {
     s.replace("\\040", " ").replace("\\011", "\t")
 }
 fn room() -> Result<i128> {
-    let mut free = field(&read(Path::new("/proc/meminfo"))?, "MemAvailable:")? * 1024;
+    // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
+    // tests, which give the machine's free memory rather than read it.
+    let meminfo = env::var_os("MEMINFO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/proc/meminfo".into());
+    let mut free = field(&read(&meminfo)?, "MemAvailable:")? * 1024;
     let proc = env::var_os("CGROUP_PROC")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/proc/self".into());

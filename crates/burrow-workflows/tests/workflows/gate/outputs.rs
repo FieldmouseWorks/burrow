@@ -135,12 +135,18 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
     assert_eq!(hosted > 2, alone > 2, "{out}\n{out2}");
 }
 
+/// What the machine has free in [`under`]'s runs, as MEMINFO gives it: so
+/// what a limit leaves is compared with a fixed figure, not with what the
+/// machine has free at that moment, which other runs move.
+const FREE_KB: u64 = 64 << 20;
+
 /// What the gate makes of a stand-in for its job's cgroups: CGROUP is
 /// /proc/self/cgroup (None, one that can't be read: a directory), MOUNTS
 /// /proc/self/mountinfo with `{mnt}` for where the stand-in mounts are, and
 /// FILES each cgroup file there by its path under them (one ending in `/`,
-/// a file that can't be read: a directory, which even root can't). What it
-/// said, and how many it ran side by side.
+/// a file that can't be read: a directory, which even root can't), on a
+/// machine with [`FREE_KB`] free. What it said, and how many it ran side by
+/// side.
 fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (String, usize) {
     let g = Gate::new();
     let proc = g.s.join("proc");
@@ -150,6 +156,11 @@ fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (Str
         Some(cgroup) => fs::write(proc.join("cgroup"), cgroup).unwrap(),
         None => fs::create_dir(proc.join("cgroup")).unwrap(),
     }
+    fs::write(
+        proc.join("meminfo"),
+        format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+    )
+    .unwrap();
     fs::write(
         proc.join("mountinfo"),
         mounts.replace("{mnt}", mnt.to_str().unwrap()),
@@ -168,7 +179,10 @@ fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (Str
         &g.flake(EVERY),
         Run {
             skip: "vm",
-            env: &[("CGROUP_PROC", proc.to_str().unwrap())],
+            env: &[
+                ("CGROUP_PROC", proc.to_str().unwrap()),
+                ("MEMINFO", proc.join("meminfo").to_str().unwrap()),
+            ],
             ..Run::default()
         },
     );
