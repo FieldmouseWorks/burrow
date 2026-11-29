@@ -11,7 +11,7 @@
 #     engine = { };           # more of its engine's entry: packages, say
 #   }
 #
-# It needs /dev/kvm, nested: CI only evaluates it (checks/agents.nix).
+# It needs /dev/kvm, nested: a machine builds it, as a proof (proofs/agents.nix).
 { self }:
 { pkgs, name, plugin, capabilities, engine ? { } }:
 let
