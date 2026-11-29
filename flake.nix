@@ -104,12 +104,12 @@
       # read these files and run git, jq and nix, and the gate's run its VM
       # tests in a slot of the real heavy (burrow-heavy); proj's clone repos
       # to read their origins, gh-token's make keys with openssl, lock-age's
-      # check its wait against what the steward reads (lock_wait.py),
-      # burrow-brief's that none of the steward's code holds its text, and
+      # check its wait against what Renovate's lock-file wait reads
+      # (lock_wait.py), burrow-brief's that no other code holds its text, and
       # house-sync's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
-      # token server of their own with curl, and baseline_docs's the docs the
-      # steward's config carries (modules/autoland/baseline-docs.json) and
+      # token server of their own with curl, and baseline_docs's the docs a
+      # new repo's baseline names (modules/autoland/baseline-docs.json) and
       # their links, and burrow-test's build two checkouts with the repo's
       # .cargo. No test reads README.md, AGENTS.md, CLAUDE.md or any
       # other doc under docs/: they're the docs lane's (.github/workflows/flake.yml).
@@ -185,6 +185,16 @@
       nixosConfigurations.example = nixpkgs.lib.nixosSystem {
         modules = [ self.nixosModules.default ./examples/minimal.nix ];
       };
+
+      # A proof is what a machine runs on a PR's head, the checks are what the
+      # hosted gate builds: the agents test boots microVMs inside its test VM,
+      # which no hosted runner can (one that deep boots about ten times slower
+      # and finds no PCI devices, tried 2026-10-29), so it's a proof,
+      # proofs/agents.nix, and the gate builds every check and skips none. A machine names it by this path in its
+      # proofBuilds (burrow.autoland.repos) and builds it before it deploys.
+      # The gate's plan reads only legacyPackages' system names, so it builds
+      # none of this; checks/proofs-evaluate.nix evaluates it there.
+      legacyPackages.${system}.proofs.agents = import ./proofs/agents.nix { inherit self pkgs; };
 
       # Each check is a file of its own, checks/NAME.nix, so a PR that adds
       # one touches no file another PR does: when they were all here, this

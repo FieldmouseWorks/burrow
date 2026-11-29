@@ -1,5 +1,21 @@
 # The repo baseline
 
+**Since the steward went (burrow#1310):** the autoland steward, whose
+passes kept most of this page, is deleted. In a repo conaryd lands
+([landing.md](landing.md)), Conary's flow does the PR flow below, with the
+same reviews, fix and judge jobs, proofs, train and merge; where this page
+says the steward merges, settles or asks, read conaryd's flow. A repo it
+doesn't land is landed by nobody. Until upkeep has a pass of its own, the
+rest lapses: the Settings and webhooks aren't corrected
+([burrow#1303](https://github.com/FieldmouseWorks/burrow/issues/1303)), a new
+or renamed repo gets no baseline job
+([burrow#1305](https://github.com/FieldmouseWorks/burrow/issues/1305)), stray
+branches aren't cleaned
+([burrow#1304](https://github.com/FieldmouseWorks/burrow/issues/1304)), the
+owner and stuck issues aren't published
+([burrow#1302](https://github.com/FieldmouseWorks/burrow/issues/1302)), and
+nothing repairs a red default branch. The page keeps what they're held to.
+
 Every repo the autoland steward covers (`burrow.autoland.owners`) is held to
 this, new ones included. The steward keeps the **Settings** itself, every
 day. When it first sees a repo, a Claude job brings the **Files** up to it in
@@ -37,22 +53,6 @@ way, what the steward kept about it (its settings, hook, PRs, reviews and
 the reviewers' sessions) is forgotten, so the new one gets its own clone and
 its own baseline job. A pass that fails partway, or finds a review still
 under way, does it all again on the next.
-
-Steward passes stop taking new PR steps after eight minutes once they have
-advanced durable work. Slow preparation gets a useful work slice rather than restarting without
-processing PRs; remote calls share an eighteen-minute deadline to leave publication time
-before systemd's hard timeout. A contending pass requeues on its own event
-line instead of spending that deadline waiting for the other pass's lock.
-
-`pass-progress.json` keeps traversal receipts after their waits and wake-ups
-have been saved. Internal `autoland-continue` passes use `continue.json` and
-retain those receipts. Ordinary `autoland` events, completion kicks and
-expired decision waits invalidate decisions, including their local inputs,
-while retaining visited ordering. A bounded full pass requeues ordinary
-requests for every repo it did not handle, so it cannot consume their events
-or deadlines. Train steps, branch cleanup and upkeep wait for the repo's
-traversal to complete, retaining previous failure-watch clocks until those
-operations are retried. Later repos retain their notices and watches.
 
 A Claude bringing a repo up to the baseline: add only what's missing, keep
 what the repo already does better (a stricter gate, its own license), and
@@ -278,10 +278,8 @@ root only.
    already present on the base, and they are never cleared to merge.
 
 A repo whose automated work is paused (docs/settings.md) has its PRs wait
-too, the steward posting why; one PR can still land through it when a
-trusted request hands it over at its head
-([Handing one PR to the steward](settings.md#handing-one-pr-to-the-steward)),
-on every check above and nothing more.
+too; they land once it's allowed again. No PR is handed over on its own any
+more ([settings](settings.md#no-pr-is-handed-to-the-steward)).
 
 Waiting for the owner instead, listed in one issue: what a judge job sent
 them (or anyone labelled `needs-owner`), held Renovate majors, and outside
@@ -301,10 +299,9 @@ any other PR.
 Apart from CODEOWNERS, `.github/` isn't one-way. A Renovate
 major merges once its CI is green and renovate-sweep's job has given it an
 ok verdict for that head; a security fix merges on green CI alone, a major
-one too. An ok major in a repo nothing lands (neither the steward nor
-conaryd has it) is listed for the owner, since nothing else merges it; one
-that doesn't merge where something lands it is stuck there, not the
-owner's (the steward's stalls are the stall watchdog's).
+one too. An ok major in a repo nothing lands (conaryd doesn't have it) is
+listed for the owner, since nothing else merges it; one that doesn't merge
+where conaryd lands it is stuck there, not the owner's.
 
 ## Files (a Claude job, once)
 

@@ -52,10 +52,10 @@ let
   leaked = lib.concatLists (lib.mapAttrsToList (scope: s:
     map (u: "${scope} ${u}") (lib.filter (on s.globs) denied)) scopes);
 in
-# The units the steward, Renovate and house-sync hand to jobs on failure,
-# so a change to how units are read can't empty the list unnoticed.
+# The units landing, Renovate and house-sync hand to jobs on failure, so a
+# change to how units are read can't empty the list unnoticed.
 assert lib.assertMsg (lib.all (u: lib.elem u scopes.system.units) [
-  "autoland.service" "autoland@sam-homelab.service" "renovate.service" "renovate@sam-homelab.service"
+  "burrow-landing.service" "renovate.service" "renovate@sam-homelab.service"
   "house-sync.service" "house-sync@sam-homelab.service"
 ]) "probe-journals: burrow's units: ${builtins.toJSON scopes.system.units}";
 assert lib.assertMsg (lib.all (u: lib.elem u minting) [

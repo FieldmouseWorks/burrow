@@ -10,9 +10,10 @@
 # off, a PR to main gets only that and its commits there, and its whole gate
 # from `check`, which turns its own negative off there, until the train lands
 # burrow's PRs. The train asks for `train / check`, and `train / negative`.
-# Both skip the agents check, as `check` does (below), and the train counts
-# no result that skipped one until the machine's proof of it on the
-# candidate covers it (FieldmouseWorks/Conary#341).
+# No call skips a check (build-skip): the train counts no result that skipped
+# one. The agents test, which boots microVMs no hosted runner can, isn't a
+# check but a proof (flake.nix, legacyPackages.SYSTEM.proofs.agents), which
+# the machine builds on each PR's head and before every deploy.
 name: flake
 on:
   # A PR retargeted onto another branch runs from flake-retarget.yml.
@@ -49,14 +50,6 @@ jobs:
       attestations: write
       issues: write
     with:
-      # The agents check boots microVMs inside its test VM. A hosted runner
-      # has KVM, and the test VM gets KVM of its own there, but a microVM that
-      # deep boots about ten times slower and its kernel finds no PCI devices
-      # (tried 2026-10-29). So CI only evaluates it; remi builds it on every
-      # PR's head before the steward merges it (the `agents` status) and
-      # before every deploy (remi's modules/burrow.nix, `proofJobs` and
-      # `checks`).
-      build-skip: agents
       # Evaluating the whole flake at once holds 6-7G until the last build
       # ends, beside everything else on remi, and flake-gate runs this same
       # gate in Claude jobs there, inputs and all.
@@ -120,7 +113,6 @@ jobs:
       attestations: write
       issues: write
     with:
-      build-skip: agents
       eval-apart: true
       legs: 12
       docs-paths: >-

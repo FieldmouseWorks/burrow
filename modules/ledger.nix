@@ -607,8 +607,7 @@ in
       description = ''
         `cn` as a writer of the ledger (burrow-ledger-cn): as the machine's
         App where there is one, else the user's gh login, told about the
-        ledger as `env` says. The undo door runs its undos with it, and so
-        does the steward a red default branch's (autoland/repos.py), so an
+        ledger as `env` says. The undo door runs its undos with it, so an
         undo's PR is the machinery's, like the fixes its jobs open.
       '';
     };

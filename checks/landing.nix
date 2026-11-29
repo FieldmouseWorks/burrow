@@ -1,11 +1,12 @@
-# Who lands each repo (autoland/landing.nix, Conary#313). By default the
-# steward lands every repo: no conaryd runs for landing and nothing is
-# forwarded, but the steward's handlers and its decision read the record,
-# so a repo conaryd held stays off the steward's hands. With repos conaryd
+# Who lands each repo (autoland/landing.nix, Conary#313). By default
+# nobody does (the steward is gone, burrow#1310): no conaryd runs for
+# landing and nothing is forwarded, but burrow-events and the settings'
+# decision read the record, and no handler is held to it, the steward's
+# having gone with it. With repos conaryd
 # may have, conaryd's flow runs as the flow's user on the events file
 # burrow-landing writes, which Conary's own loader takes as rendered and
 # refuses with a key it doesn't know; burrow-landing runs as that user too,
-# on each change of the setting, the steward's release and each deploy;
+# on each change of the setting, each run of Renovate's end and each deploy;
 # deliveries go on to conaryd's port, and each repo's hook sends what
 # conaryd takes. Each repo conaryd may have reads its own flow config, the
 # one its shadow reads, so a remi-shaped repo (its train's gate on runners
@@ -84,9 +85,9 @@ let
     (if !(plain.systemd.services ? burrow-landing) || plain.systemd.services.burrow-landing.serviceConfig.User != plain.burrow.ledger.flow.user then "with no repo for conaryd, nothing could hand back one the record still gives it" else null)
     (if plain.burrow.events.landing.forward != null then "deliveries are forwarded with no conaryd" else null)
     (if plain.burrow.events.landing.record != plain.burrow.landing.record then "burrow-events doesn't read the record by default" else null)
-    (if !(handlers plain).autoland.landing || !(handlers plain).autoland-continue.landing then "the steward's handlers take repos the record gives conaryd" else null)
-    (if lib.any (h: h.landing) (lib.attrValues (lib.removeAttrs (handlers plain) [ "autoland" "autoland-continue" ])) then "a handler other than the steward's is held to the record" else null)
-    (if plain.burrow.settings.effective.landingRecord != plain.burrow.landing.record then "the steward's decision doesn't read the record" else null)
+    (if (handlers plain) ? autoland || (handlers plain) ? autoland-continue then "the steward's handlers are still there" else null)
+    (if lib.any (h: h.landing) (lib.attrValues (handlers plain)) then "a handler is held to the record, which only the steward's were" else null)
+    (if plain.burrow.settings.effective.landingRecord != plain.burrow.landing.record then "the settings' decision doesn't read the record" else null)
     (if plain.burrow.settings.effective.conaryd != [ ] then "a repo conaryd may have by default" else null)
     (if failing (controlled [ ]) != [ ] then "a machine with a flow controller and no repo for conaryd fails: ${toString (failing (controlled [ ]))}" else null)
     (if failing (controlled [ "sam/homelab" ]) != [ ] then "a machine with a flow controller and a repo for conaryd fails: ${toString (failing (controlled [ "sam/homelab" ]))}" else null)
@@ -97,7 +98,7 @@ let
     (if flow.environment.CONARY_EVENTS_CONFIG != "${on.burrow.stateDir}/landing/conaryd-events.json" then "conaryd doesn't read the events file burrow-landing writes" else null)
     (if !(lib.elem given flow.unitConfig.ConditionPathExists) then "conaryd starts with no repo given it, and fails on credentials a machine that gives it none needn't have" else null)
     (if flow.serviceConfig.KillMode != "process" then "a restart of conaryd kills the flow's workers" else null)
-    (if !(lib.elem "${on.burrow.stateDir}/autoland/landing-released.json" on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear the steward let go" else null)
+    (if lib.any (lib.hasInfix "landing-released") on.systemd.paths.burrow-landing.pathConfig.PathChanged then "burrow-landing still waits on the steward's release marker" else null)
     (if !(lib.elem "${on.burrow.stateDir}/landing/conaryd-started" on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear conaryd start again without a repo it let go of" else null)
     (if !(lib.hasInfix "conaryd-started" units.conary-flow-given.script) || on.systemd.paths.conary-flow-given.pathConfig.PathChanged != "${on.burrow.stateDir}/landing/conaryd-events.serial" then "conaryd's restart isn't recorded by publication, so a free lock would count as its release" else null)
     (if lib.toInt (toString (driver.unitConfig.StartLimitBurst or 5)) < 20 then "a handover's burst of starts can hit burrow-landing's start limit, and fail its path unit" else null)
