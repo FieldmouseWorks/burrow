@@ -192,8 +192,8 @@
       # and finds no PCI devices, tried 2026-10-29), so it's a proof,
       # proofs/agents.nix, and the gate builds every check and skips none. A machine names it by this path in its
       # proofBuilds (burrow.autoland.repos) and builds it before it deploys.
-      # The gate checks only legacyPackages' system names, so it evaluates
-      # none of this.
+      # The gate's plan reads only legacyPackages' system names, so it builds
+      # none of this; checks/proofs-evaluate.nix evaluates it there.
       legacyPackages.${system}.proofs.agents = import ./proofs/agents.nix { inherit self pkgs; };
 
       # Each check is a file of its own, checks/NAME.nix, so a PR that adds
