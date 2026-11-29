@@ -281,9 +281,8 @@ let
     };
   };
   # What reads lock-age's refusal for age in Renovate's comment
-  # (autoland/lock_wait.py), linted as it's built. The one Python file left
-  # beside autoland, where the steward's was: it stays, in place, until
-  # burrow#1309 ports it to Rust.
+  # (autoland/lock_wait.py), linted as it's built. It stays, in place,
+  # until burrow#1309 ports it to Rust.
   lockWaitSrc = pkgs.runCommand "lock-wait-src" { nativeBuildInputs = [ pkgs.python3Packages.flake8 ]; } ''
     mkdir $out
     cp ${./autoland/lock_wait.py} $out/lock_wait.py
@@ -335,10 +334,8 @@ let
     projects = config.burrow.projectsDir;
     owner = config.burrow.owner;
     settled = vars.SETTLED;
-    # The steward's list of its repos, which nothing writes now that it's
-    # gone (burrow#1310): every repo conaryd doesn't hold is landed by
-    # nobody, and conaryd's come from landing and flow. Its reader goes
-    # with N3 (coverage from the landing record).
+    # Nothing writes the steward's repos.json now it's gone (burrow#1310):
+    # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
     steward = null;
     landing = landingRecord;
     flow = flowConfigs;
