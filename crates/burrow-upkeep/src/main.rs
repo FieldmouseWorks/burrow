@@ -1,17 +1,13 @@
-//! `burrow-upkeep CONFIG settle|branches|watch ...`, run by a pass of the autoland
-//! steward (modules/autoland/steward.py) for each repo, with the App's token
-//! for the repo's owner in GH_TOKEN, under the pass's lock; `verdict`,
-//! which reads what Codex's GitHub connector said of one of its PRs;
-//! `claims`, which sees to the steward's Claude jobs that
-//! settle a PR, posting each one's answers once its push is the PR's head;
-//! `fetch`, which fetches refs into the steward's mirror of a
-//! repo; `commits`, which reads a PR's commits whole for
-//! who made them; `ci`, which owns the CI verdict and cancelled workflow
-//! recovery; `tracked`, which runs a red check again once what tracks its
-//! cause outside the PR closes; `token`, which mints the pass
-//! that token, and with `--bare` is Conary's token command (conaryd's and
-//! `cn`'s, as the App); and `hooks`, which a full pass ends with, and which mints its
-//! own. What it says of itself, on stderr, goes to the steward's journal.
+//! `burrow-upkeep CONFIG settle|branches|watch ...`, a repo's upkeep, with
+//! the App's token for the repo's owner in GH_TOKEN; `verdict`, which reads
+//! what Codex's GitHub connector said of one of its PRs; `ci`, which owns
+//! the CI verdict and cancelled workflow recovery; `tracked`, which runs a
+//! red check again once what tracks its cause outside the PR closes;
+//! `token`, which mints that token, and with `--bare` is Conary's token
+//! command (conaryd's and `cn`'s, as the App); and `hooks`, a full pass's
+//! webhooks, which mints its own. The steward's passes ran them; with the
+//! steward gone (burrow#1310) only `token` runs, until upkeep has a pass of
+//! its own (burrow#1303). What it says of itself goes to stderr.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -23,18 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use burrow_github::Gh;
 use burrow_upkeep::branches::{self, Git};
 use burrow_upkeep::ci;
-use burrow_upkeep::claims;
-use burrow_upkeep::commits::{self, Read as Commits};
 use burrow_upkeep::config::Config;
 use burrow_upkeep::hook::{self, Hooks};
-use burrow_upkeep::mirror;
 use burrow_upkeep::pass::{Out, Pass, Proj};
 use burrow_upkeep::settle::Repo;
 use burrow_upkeep::token::{self, Installations, Token};
 use burrow_upkeep::tracked;
 use burrow_upkeep::verdict::{self, Asked};
 use gh_token::app::Minted;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -68,21 +60,6 @@ const USAGE: &str = "usage:
       the PR's reviews and comments: the verdict (none, running, clean or
       findings), when, and its rounds with findings, or why it couldn't
       tell, as JSON on stdout
-  burrow-upkeep CONFIG claims OWNER/REPO --now SECONDS
-      a PR's steward Claude jobs that settle it, seen to; a JSON object on
-      stdin gives the PR's number, its head and branch, the login its jobs
-      push as (or null), proj's jobs dir, its jobs as its state keeps them
-      and who pushed a head as last found: each one that's over (or between
-      turns, awaiting the PR, each turn's new ones) has its
-      answers posted only while the PR's head is its push (or the head it
-      was handed, when it pushed none), and each at work on a head someone
-      else moved the PR past is named to stop, and is kept, retiring, until
-      proj says it's over; with retire true (a new fix job is to be handed
-      the PR) so is each one waiting between turns, and clear says when no
-      kept job may still push; the jobs to keep, who pushed
-      the head, the jobs to stop, what came of each one's answers (posted,
-      wrong, unpushed, moved, refused or unanswered), when to look again and
-      a rate limit's reset, as JSON on stdout
   burrow-upkeep CONFIG tracked OWNER/REPO --now SECONDS [--dry]
       a head whose fix job found its red check's cause outside the PR; a
       JSON object on stdin gives what tracks it (tracker, OWNER/REPO#N):
@@ -92,12 +69,6 @@ const USAGE: &str = "usage:
       run that last started before then asked to run again whole: what was
       asked, what's going, what GitHub refused and what ran since, as JSON
       on stdout
-  burrow-upkeep CONFIG commits OWNER/REPO --now SECONDS [--dry]
-      a PR's commits, every one on its head since it left its base, read
-      whole from GitHub's compare a page at a time; a JSON object on stdin
-      gives the head's sha, the base branch, the bots' addresses and the
-      committers' that aren't an edit: whether anyone but the bots made one, or why GitHub won't list them
-      all (short), or why they couldn't be read this time, as JSON on stdout
   burrow-upkeep CONFIG ci OWNER/REPO --now SECONDS [--dry]
       the head's CI verdict and cancelled workflow recovery; a JSON object
       on stdin supplies the PR's GraphQL nodes, proof names, moved paths,
@@ -215,24 +186,12 @@ fn run(args: &[String]) -> Result<(), Stop> {
     if !burrow_github::repo_name(repo) {
         return Err(Stop::Usage(format!("{repo:?} isn't OWNER/REPO")));
     }
-    if ![
-        "settle", "branches", "watch", "verdict", "claims", "fetch", "commits", "ci", "tracked",
-    ]
-    .contains(&word)
-    {
+    if !["settle", "branches", "watch", "verdict", "ci", "tracked"].contains(&word) {
         return Err(Stop::Usage(format!("no word {word:?}")));
     }
     let f = flags(rest)?;
     if let Some((flag, its)) = f.own.iter().find(|(_, its)| *its != word) {
         return Err(Stop::Usage(format!("{flag} is {its}'s")));
-    }
-    if f.dry && word == "claims" {
-        return Err(Stop::Usage(format!(
-            "{word} has no status run: it posts what it's given"
-        )));
-    }
-    if word == "fetch" {
-        return fetched(config, repo, f.dry);
     }
     let asked = match word {
         "verdict" => Some(stdin::<Asked>(
@@ -240,21 +199,6 @@ fn run(args: &[String]) -> Result<(), Stop> {
         )?),
         _ => None,
     };
-    let claimed = match word {
-        "claims" => Some(stdin::<claims::Look>(
-            "the PR and its Claude jobs, as a JSON object on stdin",
-        )?),
-        _ => None,
-    };
-    let reading = match word {
-        "commits" => Some(stdin::<commits::Ask>(
-            "the PR's head and base and the bots' addresses, as a JSON object on stdin",
-        )?),
-        _ => None,
-    };
-    if let Some(why) = reading.as_ref().and_then(commits::Ask::wrong) {
-        return Err(Stop::Usage(why));
-    }
     let open = match word {
         "branches" => Some(stdin::<BTreeSet<String>>(
             "the open PRs' branches, as a JSON list on stdin",
@@ -332,27 +276,6 @@ fn run(args: &[String]) -> Result<(), Stop> {
                 Err(why) => json!({"said": null, "why": why, "limited": null}),
             }
         }
-        ("claims", _) => {
-            let Some(l) = &claimed else {
-                return Err(Stop::Usage("no PR to see to".into()));
-            };
-            let seen = claims::claims(&mut p, l);
-            let mut out = serde_json::to_value(&seen).map_err(|e| Stop::Failed(e.to_string()))?;
-            out["wake"] = json!(p.out.wake);
-            out["limited"] = json!(p.out.limited);
-            out
-        }
-        ("commits", _) => {
-            let Some(ask) = &reading else {
-                return Err(Stop::Usage("no PR to read".into()));
-            };
-            let (commits, short, why) = match commits::read(&mut p, ask) {
-                Ok(Commits::Whole { edited }) => (Some(json!({"edited": edited})), None, None),
-                Ok(Commits::Short(why)) => (None, Some(why), None),
-                Err(why) => (None, None, Some(why)),
-            };
-            json!({"commits": commits, "short": short, "why": why, "limited": p.out.limited})
-        }
         ("branches", Some(open)) => {
             let default = f
                 .default
@@ -377,58 +300,15 @@ fn run(args: &[String]) -> Result<(), Stop> {
     Ok(())
 }
 
-/// What the steward hands the word on stdin, `what` it is: the open PRs'
-/// branches, none of which is deleted, the PR whose verdict is read, a
-/// PR's Claude jobs, the refs to fetch, the PR whose commits are read, or the
-/// repos a full pass's hooks are about. What isn't stops the word before it starts.
+/// What the word is handed on stdin, `what` it is: the open PRs' branches,
+/// none of which is deleted, the PR whose verdict is read, or the repos a
+/// full pass's hooks are about. What isn't stops the word before it starts.
 fn stdin<T: DeserializeOwned>(what: &str) -> Result<T, Stop> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| Stop::Failed(format!("stdin: {e}")))?;
     serde_json::from_str(&text).map_err(|e| Stop::Usage(format!("{what}: {e}")))
-}
-
-/// What `fetch` is asked for: refspecs, and a PR's head into refs/pr/N
-/// (`mirror::fetch_pr`).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Fetch {
-    #[serde(default)]
-    pr: Option<FetchPr>,
-    refs: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FetchPr {
-    number: u64,
-    /// The head the PR reports.
-    head: String,
-}
-
-/// `fetch`, which a status run never asks for: the steward's mirror is
-/// fetched into by the steward alone. It doesn't talk to GitHub's API, so
-/// it never meets its rate limit.
-fn fetched(config: &str, repo: &str, dry: bool) -> Result<(), Stop> {
-    if dry {
-        return Err(Stop::Usage(
-            "fetch has no status run: it writes the steward's mirror".into(),
-        ));
-    }
-    let ask: Fetch = stdin("what to fetch, as a JSON object on stdin")?;
-    let cfg = Config::read(Path::new(config)).map_err(Stop::Failed)?;
-    let (state, refs) = (&cfg.state_dir, &ask.refs);
-    let got = match &ask.pr {
-        Some(pr) => mirror::fetch_pr(&cfg, state, repo, pr.number, &pr.head, refs),
-        None => mirror::fetch(&cfg, state, repo, refs),
-    };
-    let out = match got {
-        Ok(m) => json!({"mirror": m, "why": null, "limited": null}),
-        Err(why) => json!({"mirror": null, "why": why, "limited": null}),
-    };
-    println!("{out}");
-    Ok(())
 }
 
 /// systemd's credentials for the pass: the App's key (app-key) and the
