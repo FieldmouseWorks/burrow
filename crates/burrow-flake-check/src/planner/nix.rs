@@ -208,6 +208,106 @@ pub(crate) fn parse_path_info_present(
     Ok(present)
 }
 
+/// Whether `nix path-info` stderr indicates one or more requested paths are
+/// absent from the queried store (as Nix 2.36+ reports with a non-zero exit),
+/// rather than a store/daemon/network infrastructure failure.
+pub(crate) fn is_missing_path_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("is not valid")
+        || lower.contains("does not exist")
+        || lower.contains("don't know how to build"))
+        && !lower.contains("unable to download")
+        && !lower.contains("cannot connect")
+        && !lower.contains("connection refused")
+        && !lower.contains("timed out")
+        && !lower.contains("http error")
+}
+
+/// Filter output paths before querying the local store: anything Nix's dry run
+/// already marked to fetch is absent locally, and outputs of single-output
+/// cold derivations are absent locally (multi-output cold derivations may
+/// still have one output present locally while another is cold).
+pub(crate) fn local_query_candidates(
+    graph: &BTreeMap<String, super::graph::DrvNode>,
+    dry: &super::graph::DryRunPlan,
+) -> Vec<String> {
+    let mut single_output_cold: BTreeSet<&str> = BTreeSet::new();
+    for drv in &dry.to_build {
+        if let Some(node) = graph.get(drv)
+            && node.outputs.len() == 1
+            && let Some(out_path) = node.outputs.values().next()
+        {
+            single_output_cold.insert(out_path.as_str());
+        }
+    }
+    graph
+        .values()
+        .flat_map(|n| n.outputs.values())
+        .filter(|p| !dry.to_fetch.contains(p.as_str()) && !single_output_cold.contains(p.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Absence-tolerant batch `nix path-info` query. On Nix versions where
+/// `path-info` exits non-zero if any requested path is absent (such as Nix
+/// 2.36+), uses any valid partial JSON emitted on stdout or bisects the batch
+/// down to individual paths so absent paths are skipped instead of aborting
+/// planning, while genuine store/daemon failures still error.
+pub(crate) fn query_path_info_with<F>(
+    paths: &[String],
+    store_dir: &str,
+    run_batch: &mut F,
+) -> Result<BTreeSet<String>>
+where
+    F: FnMut(&[String]) -> Result<(bool, Vec<u8>, String)>,
+{
+    let mut present = BTreeSet::new();
+    if paths.is_empty() {
+        return Ok(present);
+    }
+    for chunk in paths.chunks(256) {
+        query_chunk(chunk, store_dir, run_batch, &mut present)?;
+    }
+    Ok(present)
+}
+
+fn query_chunk<F>(
+    chunk: &[String],
+    store_dir: &str,
+    run_batch: &mut F,
+    present: &mut BTreeSet<String>,
+) -> Result<()>
+where
+    F: FnMut(&[String]) -> Result<(bool, Vec<u8>, String)>,
+{
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let (ok, stdout, stderr) = run_batch(chunk)?;
+    if ok {
+        present.extend(parse_path_info_present(&stdout, store_dir)?);
+        return Ok(());
+    }
+    if is_missing_path_error(&stderr) {
+        if !stdout.is_empty()
+            && let Ok(found) = parse_path_info_present(&stdout, store_dir)
+        {
+            present.extend(found);
+            return Ok(());
+        }
+        if chunk.len() == 1 {
+            return Ok(());
+        }
+        let mid = chunk.len() / 2;
+        query_chunk(&chunk[..mid], store_dir, run_batch, present)?;
+        query_chunk(&chunk[mid..], store_dir, run_batch, present)?;
+        return Ok(());
+    }
+    Err(err(format!("nix path-info failed: {}", stderr.trim())))
+}
+
 /// Query which paths in `paths` exist in the local store or in `--store url`.
 fn query_path_info(
     store_url: Option<&str>,
@@ -215,11 +315,7 @@ fn query_path_info(
     nix_cfg: &str,
     store_dir: &str,
 ) -> Result<BTreeSet<String>> {
-    let mut present = BTreeSet::new();
-    if paths.is_empty() {
-        return Ok(present);
-    }
-    for chunk in paths.chunks(256) {
+    query_path_info_with(paths, store_dir, &mut |chunk| {
         let mut c = cmd("nix", &["path-info", "--json", "--json-format", "2"]);
         if let Some(url) = store_url {
             c.args(["--store", url]);
@@ -230,16 +326,12 @@ fn query_path_info(
         }
         c.stdin(Stdio::null());
         let o = output(c)?;
-        if !o.status.success() {
-            return Err(err(format!(
-                "nix path-info failed ({}): {}",
-                o.status,
-                String::from_utf8_lossy(&o.stderr).trim()
-            )));
-        }
-        present.extend(parse_path_info_present(&o.stdout, store_dir)?);
-    }
-    Ok(present)
+        Ok((
+            o.status.success(),
+            o.stdout,
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ))
+    })
 }
 
 /// Extract the 32-character Nix store hash prefix from a full store path.
@@ -480,17 +572,9 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         let drv_json = checked(show_cmd)?;
         let graph = parse_derivations(&drv_json, &store_dir)?;
 
-        let all_output_paths: Vec<String> = graph
-            .values()
-            .flat_map(|n| n.outputs.values().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        let local_paths = query_path_info(None, &all_output_paths, &nix_cfg, &store_dir)?;
-
-        // Dry-run build against local store + configured build store + upstream
-        // substituters (respecting signature verification).
+        // Run dry-run first against local store + configured build store +
+        // upstream substituters (respecting signature verification) so absent
+        // outputs are skipped before querying local path-info.
         let mut dry_cmd = cmd("nix", &["build", "--dry-run", "--no-link"]);
         dry_cmd.args(unique_check_drvs.iter().map(|d| format!("{d}^*")));
         if !nix_cfg.is_empty() {
@@ -507,17 +591,21 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         }
         let dry = parse_dry_run(&String::from_utf8_lossy(&dry_out.stderr));
 
+        let local_candidates = local_query_candidates(&graph, &dry);
+        let local_paths = query_path_info(None, &local_candidates, &nix_cfg, &store_dir)?;
+
         let mut build_store_paths = BTreeSet::new();
         let mut build_store_provenance = BTreeMap::new();
         if let Some(url) = opts.build_store.as_deref() {
-            let check_output_paths: Vec<String> = unique_check_drvs
+            let cached_check_output_paths: Vec<String> = unique_check_drvs
                 .iter()
+                .filter(|d| !dry.to_build.contains(d.as_str()))
                 .filter_map(|d| graph.get(d))
                 .flat_map(|n| n.outputs.values().cloned())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            match query_path_info(Some(url), &check_output_paths, &nix_cfg, &store_dir) {
+            match query_path_info(Some(url), &cached_check_output_paths, &nix_cfg, &store_dir) {
                 Ok(found) => {
                     build_store_paths = found;
                 }

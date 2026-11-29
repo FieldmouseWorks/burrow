@@ -3,7 +3,8 @@ use super::graph::{
     parse_dry_run,
 };
 use super::nix::{
-    parse_narinfo_provenance, parse_path_info_present, parse_provenance_json, store_path_hash,
+    is_missing_path_error, local_query_candidates, parse_narinfo_provenance,
+    parse_path_info_present, parse_provenance_json, query_path_info_with, store_path_hash,
 };
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -588,4 +589,84 @@ fn skipped_checks_are_excluded_from_builds_and_legs() {
     let agents = plan.checks.iter().find(|c| c.name == "agents").unwrap();
     assert_eq!(agents.status, CheckStatus::Skipped);
     assert_eq!(agents.assigned_leg, None);
+}
+
+#[test]
+fn local_query_skips_cold_and_fetched_outputs_and_path_info_tolerates_nix_236_errors() {
+    use super::graph::DryRunPlan;
+
+    // Single-output cold drv + fetched drv are skipped; local drv and
+    // multi-output cold drv (one output may still be local) stay candidates.
+    let mut graph: BTreeMap<_, _> = [
+        node("cold-single", &[]),
+        node("fetched-dep", &[]),
+        node("local-hit", &[]),
+    ]
+    .into_iter()
+    .collect();
+    let multi_path = drv("cold-multi");
+    graph.insert(
+        multi_path.clone(),
+        DrvNode {
+            path: multi_path.clone(),
+            name: "cold-multi".to_owned(),
+            outputs: BTreeMap::from([
+                ("out".to_owned(), out("cold-multi-out")),
+                ("dev".to_owned(), out("cold-multi-dev")),
+            ]),
+            input_drvs: BTreeMap::new(),
+        },
+    );
+    let dry = DryRunPlan {
+        to_build: BTreeSet::from([drv("cold-single"), multi_path]),
+        to_fetch: BTreeSet::from([out("fetched-dep")]),
+    };
+    let candidates = local_query_candidates(&graph, &dry);
+    assert!(!candidates.contains(&out("cold-single")));
+    assert!(!candidates.contains(&out("fetched-dep")));
+    assert!(candidates.contains(&out("local-hit")));
+    assert!(candidates.contains(&out("cold-multi-out")));
+    assert!(candidates.contains(&out("cold-multi-dev")));
+
+    // Simulate Nix 2.36 `nix path-info` failing with exit 1 and no JSON
+    // whenever any requested path in the batch does not exist.
+    let existing = BTreeSet::from([out("p1"), out("p3")]);
+    let asked = vec![out("p1"), out("miss1"), out("p3"), out("miss2")];
+    let found = query_path_info_with(&asked, "/nix/store", &mut |chunk| {
+        if let Some(missing) = chunk.iter().find(|p| !existing.contains(*p)) {
+            return Ok((
+                false,
+                Vec::new(),
+                format!("error: path '{missing}' is not valid\n"),
+            ));
+        }
+        let mut info = serde_json::Map::new();
+        for p in chunk {
+            let base = p.rsplit('/').next().unwrap();
+            info.insert(base.to_owned(), serde_json::json!({"narSize": 10}));
+        }
+        let json = serde_json::json!({"storeDir": "/nix/store", "info": info});
+        Ok((true, serde_json::to_vec(&json).unwrap(), String::new()))
+    })
+    .unwrap();
+    assert_eq!(found, existing);
+
+    // Genuine infrastructure failures still return Err.
+    assert!(is_missing_path_error(
+        "error: path '/nix/store/x' is not valid"
+    ));
+    assert!(!is_missing_path_error(
+        "error: cannot connect to socket at '/nix/var/nix/daemon-socket/socket'"
+    ));
+    assert!(!is_missing_path_error(
+        "error: unable to download 'https://builds.example/x.narinfo': HTTP error 503"
+    ));
+    let infra_err = query_path_info_with(&[out("p1")], "/nix/store", &mut |_| {
+        Ok((
+            false,
+            Vec::new(),
+            "error: cannot connect to daemon socket".to_owned(),
+        ))
+    });
+    assert!(infra_err.is_err());
 }

@@ -709,3 +709,117 @@ fn plan_local_store_only_caches_built_checks_and_records_non_check_outputs() {
         "expected non-check package output with eval_ms: {plan}"
     );
 }
+
+/// Regression test for Nix 2.36+ where `nix path-info` exits non-zero without
+/// JSON whenever any requested store path does not exist: planning a flake
+/// with cold checks (both all-cold and mixed cached+cold) must still succeed.
+#[test]
+fn plan_succeeds_when_nix_path_info_fails_on_absent_paths() {
+    let env = RealEnv::new();
+    let sys = &env.system;
+    let flake_src = format!(
+        r#"{{
+  outputs = {{ self }}: {{
+    checks.{sys} = {{
+      cached-one = derivation {{
+        name = "cached-one";
+        system = "{sys}";
+        builder = "/bin/sh";
+        args = [ "-c" "echo ok > $out" ];
+      }};
+      cold-one = derivation {{
+        name = "cold-one";
+        system = "{sys}";
+        builder = "/bin/sh";
+        args = [ "-c" "echo cold > $out" ];
+      }};
+    }};
+  }};
+}}
+"#
+    );
+    let flake = env.make_flake("strict-path-info", &flake_src);
+    let (s1, l1, x1) = env.fresh_state();
+    let cfg = env.base_config(&s1, &l1);
+
+    // Wrap real `nix` so `nix path-info` exits 1 with "is not valid" and no
+    // stdout if any requested path is absent (Nix 2.36 behavior).
+    let real_nix = which("nix");
+    let bin = env.root.join("strict-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let wrapper = format!(
+        r#"#!/bin/sh
+if [ "${{1:-}}" = "path-info" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      /*)
+        if [ ! -e "$arg" ]; then
+          echo "error: path '$arg' is not valid" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+fi
+exec "{}" "$@"
+"#,
+        real_nix.display()
+    );
+    burrow_test::executable(bin.join("nix"), wrapper);
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let strict_path = format!("{}:{orig_path}", bin.display());
+
+    // 1. All checks cold (normal first-run case): succeeds and plans 2 legs.
+    let out1 = burrow_test::command(burrow_test::program!("burrow-flake-check"))
+        .args(["plan", "--flake", flake.to_str().unwrap()])
+        .env("PATH", &strict_path)
+        .env("NIX_CONFIG", &cfg)
+        .env("NIX_STORE_DIR", &env.store)
+        .env("XDG_CACHE_HOME", &x1)
+        .env_remove("RUNNER_TEMP")
+        .env_remove("BUILDS")
+        .env_remove("BUILDS_SUBSTITUTER")
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "all-cold plan failed under strict nix path-info:\nstderr:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let plan1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(plan1["summary"]["checks_to_build"], 2);
+    assert_eq!(plan1["summary"]["leg_count"], 2);
+
+    // 2. Build one check locally -> mixed cached + cold succeeds and plans 1 leg.
+    env.nix_in(
+        &s1,
+        &l1,
+        &x1,
+        "",
+        &[
+            "build",
+            "--no-link",
+            &format!("{}#checks.{sys}.cached-one", flake.display()),
+        ],
+    );
+    let out2 = burrow_test::command(burrow_test::program!("burrow-flake-check"))
+        .args(["plan", "--flake", flake.to_str().unwrap()])
+        .env("PATH", &strict_path)
+        .env("NIX_CONFIG", &cfg)
+        .env("NIX_STORE_DIR", &env.store)
+        .env("XDG_CACHE_HOME", &x1)
+        .env_remove("RUNNER_TEMP")
+        .env_remove("BUILDS")
+        .env_remove("BUILDS_SUBSTITUTER")
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "mixed plan failed under strict nix path-info:\nstderr:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let plan2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(plan2["summary"]["cached_checks"], 1);
+    assert_eq!(plan2["summary"]["checks_to_build"], 1);
+    assert_eq!(plan2["summary"]["leg_count"], 1);
+}
