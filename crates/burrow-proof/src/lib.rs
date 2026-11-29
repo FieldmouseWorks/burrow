@@ -35,7 +35,6 @@
 pub mod blame;
 pub mod comment;
 pub mod end;
-pub mod eval;
 pub mod fence;
 pub mod inputs;
 pub mod plugin;
