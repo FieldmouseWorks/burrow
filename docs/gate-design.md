@@ -35,7 +35,8 @@ One question, asked of a tree: do its checks pass? Around it:
 Its results have three readers: a person looking at a PR, the landing flow
 (Conary's flow, the steward before it), which reads check runs and
 attestations, and the machine, which builds what a hosted runner can't (the
-`agents` check boots a microVM inside a VM) as a proof.
+`agents` test boots a microVM inside a VM) as a proof: it's no check, but
+`legacyPackages.SYSTEM.proofs.agents`, so the gate skips nothing.
 
 ## How it works today
 

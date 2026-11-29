@@ -186,6 +186,16 @@
         modules = [ self.nixosModules.default ./examples/minimal.nix ];
       };
 
+      # A proof is what a machine runs on a PR's head, the checks are what the
+      # hosted gate builds: the agents test boots microVMs inside its test VM,
+      # which no hosted runner can (one that deep boots about ten times slower
+      # and finds no PCI devices, tried 2026-10-29), so it's a proof,
+      # proofs/agents.nix, and the gate builds every check and skips none. A machine names it by this path in its
+      # proofBuilds (burrow.autoland.repos) and builds it before it deploys.
+      # The gate's plan reads only legacyPackages' system names, so it builds
+      # none of this; checks/proofs-evaluate.nix evaluates it there.
+      legacyPackages.${system}.proofs.agents = import ./proofs/agents.nix { inherit self pkgs; };
+
       # Each check is a file of its own, checks/NAME.nix, so a PR that adds
       # one touches no file another PR does: when they were all here, this
       # was the file burrow's PRs conflicted on most. A check's name is its

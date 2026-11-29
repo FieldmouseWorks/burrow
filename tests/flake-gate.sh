@@ -200,7 +200,9 @@ grep -qx "env: TOOLS=$d/.github/flake-check" "$tmp/print" || fail "burrow's gate
 # The whole flake at once holds 6-7G until its last build ends, beside every
 # other job on remi; one output at a time holds a fraction of that.
 grep -qx 'env: APART=true' "$tmp/print" || fail "burrow's gate evaluates the whole flake at once: $(head -3 "$tmp/print")"
-grep -qx 'env: SKIP=agents' "$tmp/print" || fail "burrow's gate skips $(grep SKIP "$tmp/print")"
+# It skips no check: the train counts no result that skipped one, and the
+# agents test, which needs nested KVM, is a proof, not a check.
+grep -qx 'env: SKIP=' "$tmp/print" || fail "burrow's gate skips $(grep SKIP "$tmp/print")"
 # CI splits it across legs; here it runs whole, every leg's share at once.
 grep -qE 'legs: ([2-9]|[1-9][0-9]+)$' "$d/.github/workflows/flake.yml" || fail "burrow's CI runs its gate in one leg"
 for leg in LEGS LEG; do

@@ -223,10 +223,11 @@ so the machine isn't tied to one vendor or CLI:
 
 ```sh
 flake-gate                                    # CI gate, evaluated per output (see AGENTS.md)
-nix build .#checks.x86_64-linux.agents -L     # nested-KVM sandbox & plugin conformance tests
+nix build .#legacyPackages.x86_64-linux.proofs.agents -L  # nested-KVM sandbox & plugin conformance tests
 ```
 
-`checks.agents` boots a host VM with nested KVM to verify sandbox isolation,
+`proofs.agents`, a proof the machine builds rather than a check hosted CI
+builds, boots a host VM with nested KVM to verify sandbox isolation,
 egress filtering, `agent fetch`, `proj run --vm`, capability grants
 (`agents.entries.plugins`), and plugin conformance
 (`conformance-example`, `conformance-antigravity`, `conformance-claude`,

@@ -2,8 +2,9 @@
 # engine's plugin in one of its own, with its grants and nothing else; and
 # hold each engine's plugin to its conformance check there
 # (lib/engine-conformance.nix). Nested KVM: run it on a machine that has
-# /dev/kvm. One check, since a machine proves it by this name (CI only
-# evaluates it): an engine's plugin adds its conformance here.
+# /dev/kvm. A proof, not a check (flake.nix, legacyPackages.SYSTEM.proofs):
+# hosted CI neither builds nor evaluates it. One derivation, since a machine
+# proves it by this name: an engine's plugin adds its conformance here.
 { self, pkgs, ... }:
 let
   example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin;
