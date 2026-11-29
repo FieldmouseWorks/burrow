@@ -269,6 +269,15 @@ mod tests {
         assert!(why.contains("the steward is gone"), "{why}");
         assert!(why.contains("allow sam/box"), "{why}");
         assert!(why.contains("landed by nobody"), "{why}");
+        // And settings show, which it points to, says which repos those are,
+        // none being given to conaryd included.
+        assert!(
+            cfg.show()
+                .unwrap()
+                .contains("no repo is landed by conaryd: every repo by nobody"),
+            "{}",
+            cfg.show().unwrap()
+        );
         assert!(cfg.decision("sam/box").unwrap().handed.is_empty());
         // Well formed, so the door answers with that refusal; malformed,
         // with its usage.

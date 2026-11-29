@@ -410,8 +410,10 @@ impl Config {
             } else {
                 format!("; handed to the steward: {}", handed.join(", "))
             },
+            // Said either way, so `land`'s refusal can point here: no repo
+            // given to conaryd is every repo landed by nobody.
             if landing.is_empty() {
-                String::new()
+                "; no repo is landed by conaryd: every repo by nobody".to_string()
             } else {
                 format!(
                     "; landed by conaryd or handing over: {}; every other repo by nobody",
