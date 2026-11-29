@@ -123,8 +123,9 @@ Turn completions and inbox admission changes also wake control directly.
 `settings land OWNER/REPO#N HEAD` (and the door's `land`) once handed one PR
 of a paused repo to the steward, which landed it at that head. The steward
 is gone (burrow#1310) and nothing else would spend a handoff, so `land` is
-refused, saying so: a PR in a paused repo lands once the repo's automated
-work is allowed again (`settings allow OWNER/REPO`). `settings landing
+refused, saying so: in a repo conaryd lands, a paused repo's PR lands once
+its automated work is allowed again (`settings allow OWNER/REPO`), and a
+repo conaryd doesn't land is landed by nobody. `settings landing
 OWNER/REPO steward` is refused the same way: the way back from conaryd is a
 pause. An overlay's handoffs from before are still read, and `settings show`
 lists them, but nothing acts on them.

@@ -772,7 +772,8 @@ in
         The flow's own labels (${lib.concatMapStringsSep ", " (x: "`${x.name}`") (lib.attrValues cfg.labels.waiting)})
         say which stage of the pipeline a PR is at, one at a time, as its status does: leave them to it.
       - A PR in a repo whose automated work is paused waits with it: `settings allow OWNER/REPO`
-        lets its PRs land again. Never merge one yourself or have anyone else do it instead.
+        lets its PRs land again where conaryd lands the repo. Never merge one yourself or have
+        anyone else do it instead.
       - `cn flow status OWNER/REPO --config ${cfg.flowConfigs}/owner/repo.json` (lowercased) shows where
         each open PR of a repo conaryd lands stands, changing nothing.
     '';

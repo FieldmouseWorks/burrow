@@ -218,9 +218,10 @@ pub fn refused(args: &[String]) -> Option<String> {
     {
         ["land", target, head] if commit(head) => handoff(target).map(|(_, repo, _)| {
             format!(
-                "nothing is handed a PR any more: the steward is gone (burrow#1310). A PR in a \
-                 paused repo lands once the repo's automated work is allowed again (settings \
-                 allow {repo})."
+                "nothing is handed a PR any more: the steward is gone (burrow#1310). In a \
+                 repo conaryd lands, a PR lands once the repo's automated work is allowed \
+                 again (settings allow {repo}); a repo it doesn't land (settings show says \
+                 which) is landed by nobody until it's given to conaryd."
             )
         }),
         ["landing", repo, "steward"] if burrow_github::repo_name(repo) => {
@@ -409,8 +410,10 @@ impl Config {
             } else {
                 format!("; handed to the steward: {}", handed.join(", "))
             },
+            // Said either way, so `land`'s refusal can point here: no repo
+            // given to conaryd is every repo landed by nobody.
             if landing.is_empty() {
-                String::new()
+                "; no repo is landed by conaryd: every repo by nobody".to_string()
             } else {
                 format!(
                     "; landed by conaryd or handing over: {}; every other repo by nobody",
