@@ -6,9 +6,39 @@
 # breaking the proof's expression fails the hosted gate, not first a
 # machine's deploy. It runs no tests (testFiles), so the negative run doesn't
 # count it as running the proof's.
+#
+# It also holds what one evaluation of the proof costs: the NixOS systems
+# it evaluates (each test's host and the guests its sandboxes are built
+# from) and the package sets they make. The hosts take the flake's pkgs and
+# every guest the set they share (modules/agents.nix); a system with an
+# overlay of its own, or whose nixpkgs module makes its own set, adds one.
+# Out of this same evaluation, so the gate evaluates the proof once.
 { self, pkgs, system, ... }:
+let
+  inherit (pkgs) lib;
+  proof = self.legacyPackages.${system}.proofs.agents;
+  hosts = map (entry: entry.path.config.nodes.host) proof.entries;
+  guests = lib.concatMap (host: lib.attrValues host.burrow.agents.guests) hosts;
+  ownSet = guest: !guest.options.nixpkgs.pkgs.isDefined || guest.config.nixpkgs.overlays != [ ];
+  counted = {
+    systems = lib.length hosts + lib.length guests;
+    packageSets = 2
+      + lib.count (host: host.nixpkgs.overlays != [ ]) hosts
+      + lib.count ownSet guests;
+  };
+  expected = {
+    systems = 26;
+    packageSets = 2;
+  };
+in
 pkgs.runCommand "proofs-evaluate" {
-  agents = builtins.unsafeDiscardStringContext self.legacyPackages.${system}.proofs.agents.drvPath;
+  agents = builtins.unsafeDiscardStringContext proof.drvPath;
+  cost =
+    if counted == expected then builtins.toJSON counted
+    else throw ''
+      checks/proofs-evaluate.nix: one evaluation of the agents proof now makes ${toString counted.systems} NixOS systems and ${toString counted.packageSets} package sets, where it made ${toString expected.systems} and ${toString expected.packageSets}.
+      A new test, engine or guest module changed it. If the change needs it, set the numbers here and say why in the PR; otherwise let the guests share their package set (modules/agents.nix) and the test hosts carry only the engines their tests start.
+    '';
   passthru.testFiles = [ ];
 } ''
   printf '%s\n' "$agents" > $out

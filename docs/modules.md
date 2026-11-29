@@ -259,7 +259,10 @@ see [README.md](../README.md).
   `agent.credential`), its own egress hosts on its own filtered proxy, and
   the capabilities and MCP servers the owner approved for it
   ([a plugin's grants](CANON.md#a-plugins-grants)). A VM for one engine gets none
-  of another's. An engine's `plugin` runs in
+  of another's. Every guest is built on one package set they share (nixpkgs
+  with unfree packages allowed, never the host's): a guest module may add an
+  overlay, which costs that guest a set of its own, but not set
+  `nixpkgs.config`. An engine's `plugin` runs in
   [a VM of its own per call](CANON.md#a-plugins-sandbox), as
   `agent-plugin-NAME`, with its grants and nothing else, and passes
   [its conformance check](CANON.md#a-plugins-conformance-check)
