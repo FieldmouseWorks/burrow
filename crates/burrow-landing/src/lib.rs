@@ -1,23 +1,24 @@
-//! burrow-landing: who lands each repository's PRs, the steward or conaryd,
-//! moved as `settings landing OWNER/REPO steward|conaryd` says (Conary#313).
+//! burrow-landing: who lands each repository's PRs, conaryd or nobody,
+//! moved as `settings landing OWNER/REPO conaryd` says (Conary#313). The
+//! record still names the steward for a repo conaryd isn't given, the
+//! steward's own repos once; the steward is gone (burrow#1310), so those
+//! are landed by nobody, but Renovate, which merges only where conaryd
+//! doesn't hold a repo (burrow-renovate's run.rs), still does there.
 //!
 //! It alone writes the record (burrow_settings::landing), and conaryd's
 //! events file, whose `repos` are the ones the record gives conaryd, each
 //! with its own flow configuration (`flow_config`) and no other. A repo
-//! changes hands in two steps, so the two never land in it at once:
+//! changes hands in two steps, so two never land in it at once:
 //!
 //! 1. The handover starts: the record names who it goes to (`to`). From
-//!    then on neither owner lands there. The steward reads that in its
-//!    `decision` and lets go: it stops its jobs and proof builds in the repo
-//!    and, once none is left, says so in its release marker, naming the
-//!    handover's generation. conaryd lets go by being taken off its events
-//!    file: it passes no repo it isn't given.
+//!    then on neither owner lands there, and Renovate merges nothing there.
+//!    conaryd lets go by being taken off its events file: it passes no repo
+//!    it isn't given.
 //! 2. Once the one letting go is quiet, the record gives the repo to the
-//!    other. The steward is quiet when its marker names this handover and
-//!    no run of Renovate holds renovate-run's run lock: one that read the
-//!    record before the handover started may still merge as the steward
-//!    held it, and one that takes the lock later reads the record that
-//!    step 1 published (burrow-renovate's run.rs).
+//!    other. A repo the record names the steward for is quiet when no run
+//!    of Renovate holds renovate-run's run lock: one that read the record
+//!    before the handover started may still merge, and one that takes the
+//!    lock later reads the record that step 1 published.
 //!    conaryd is when it has started again since the events file's last
 //!    publication, which no longer lists the repo, by that publication's
 //!    serial, never its contents (a pass reads its repos before it takes
@@ -26,9 +27,9 @@
 //!    (Conary's own lock and its workers' `.running` locks, waited on,
 //!    never guessed).
 //!
-//! Then the new owner is woken: conaryd is given the repo in its events
+//! Then conaryd, if the repo went to it, is given the repo in its events
 //! file, whose change restarts it (autoland/landing.nix), and its start kicks
-//! every repo it's given; the steward gets a kick of the repo's pass.
+//! every repo it's given.
 //!
 //! conaryd runs only while it's given a repo: its marker (`given`) is there
 //! exactly then, and conary-flow starts only while it is, so a machine that
@@ -37,8 +38,9 @@
 //! conaryd is given a repo it holds only while the repo's automated work is
 //! allowed: `settings pause OWNER/REPO` takes it off conaryd's events file,
 //! so it lands nothing there, without moving who holds it.
-//! Setting the owner back before a handover is done ends it where it is,
-//! and the owner that was letting go carries on. Each run reads everything
+//! A repo taken off burrow.landing.conaryd before its handover is done
+//! ends it where it is, and the owner that was letting go carries on. Each
+//! run reads everything
 //! again, so one cut short (a restart, a crash) goes on from the record.
 
 use burrow_settings::landing::{Holding, Owner, Record};
@@ -54,17 +56,12 @@ pub struct Config {
     /// burrow-settings' tracked file: the overlay, the record's path and
     /// the repos conaryd may have.
     pub settings: PathBuf,
-    /// The steward's release marker: repo -> the generation it let go at.
-    pub steward_released: PathBuf,
     /// The flow's data directory: its repositories' locks and workers.
     pub data: PathBuf,
     /// conaryd's files, where it runs for landing. Without them a repo the
     /// record still gives conaryd (its last one taken off at a deploy) is
     /// handed back once the workers it left have exited.
     pub conaryd: Option<Conaryd>,
-    /// Where a kick of the steward's pass of a repo goes, `/OWNER/REPO`
-    /// added: burrow-events' kick of the steward's handler.
-    pub steward_kick: String,
     /// renovate-run's run lock, which each run of Renovate holds from
     /// before it reads the record until it has exited; none where Renovate
     /// doesn't run.
@@ -98,23 +95,6 @@ pub struct Conaryd {
     pub given: PathBuf,
 }
 
-/// What a run does beyond its files: wake the owner a repo went to.
-pub trait Wake {
-    fn steward(&mut self, repo: &str) -> Result<(), String>;
-}
-
-/// burrow-events' kick port.
-pub struct Kick<'a>(pub &'a str);
-
-impl Wake for Kick<'_> {
-    fn steward(&mut self, repo: &str) -> Result<(), String> {
-        ureq::post(format!("{}/{repo}", self.0))
-            .send_empty()
-            .map(drop)
-            .map_err(|e| format!("kicking the steward's pass of {repo}: {e}"))
-    }
-}
-
 /// How long a run waits for conaryd to let go of a repo: its pass to end
 /// and each of its workers to exit. A worker's own deadline is the job or
 /// proof timeout, so the unit's timeout bounds this, not the code.
@@ -140,7 +120,7 @@ pub struct Moved {
 /// quiet completes. Fails, changing nothing, when the settings, the record,
 /// the marker or the template can't be read: nobody's landing moves on a
 /// guess.
-pub fn run(cfg: &Config, wake: &mut dyn Wake, patience: &Patience) -> Result<Moved, String> {
+pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
     let settings: burrow_settings::Config = read_json(&cfg.settings)?;
     let path = settings
         .landing_record
@@ -190,26 +170,18 @@ pub fn run(cfg: &Config, wake: &mut dyn Wake, patience: &Patience) -> Result<Mov
         };
         record.repos.insert(repo.clone(), next);
     }
-    // Published before anything waits on it: from here the steward lets go
-    // at its next decision, and conaryd is no longer given a repo it's
-    // handing back.
+    // Published before anything waits on it: from here Renovate merges
+    // nothing in a repo going to conaryd, and conaryd is no longer given a
+    // repo it's handing back.
     publish(&record, &path, cfg, template.as_ref(), &allowed)?;
-    for repo in moved.started.keys().chain(&moved.undone) {
-        if record.holding(repo).owner == Owner::Steward {
-            // It lets go, or carries on, at its next pass: this one.
-            wake_steward(wake, repo);
-        }
-    }
 
     // Step 2: each handover whose letting-go side is quiet completes.
-    let released: BTreeMap<String, u64> = match std::fs::read(&cfg.steward_released) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        _ => read_json(&cfg.steward_released)?,
-    };
     for (repo, h) in record.repos.clone() {
         let Some(to) = h.to else { continue };
         let quiet = match h.owner {
-            Owner::Steward => released.get(&repo) == Some(&h.generation) && renovate_quiet(cfg)?,
+            // Nothing of the steward's is left at work: only a run of
+            // Renovate that read the record before step 1.
+            Owner::Steward => renovate_quiet(cfg)?,
             Owner::Conaryd => restarted(cfg)? && conaryd_quiet(&cfg.data, &repo, patience)?,
         };
         if !quiet {
@@ -230,20 +202,7 @@ pub fn run(cfg: &Config, wake: &mut dyn Wake, patience: &Patience) -> Result<Mov
     if !moved.moved.is_empty() {
         publish(&record, &path, cfg, template.as_ref(), &allowed)?;
     }
-    for (repo, to) in &moved.moved {
-        if *to == Owner::Steward {
-            wake_steward(wake, repo);
-        }
-    }
     Ok(moved)
-}
-
-/// A kick that doesn't get through is no failure: the record already says
-/// who lands, and the steward's own catch-up pass reads it.
-fn wake_steward(wake: &mut dyn Wake, repo: &str) {
-    if let Err(e) = wake.steward(repo) {
-        eprintln!("burrow-landing: {e}");
-    }
 }
 
 /// Whether no run of Renovate is under way: none holds renovate-run's run
@@ -488,7 +447,7 @@ fn conaryd_quiet(data: &Path, repo: &str, patience: &Patience) -> Result<bool, S
 /// while a run is under way and start none of its own.
 pub fn inputs(cfg: &Config) -> Result<Vec<Option<Vec<u8>>>, String> {
     let settings: burrow_settings::Config = read_json(&cfg.settings)?;
-    let mut inputs = [settings.overlay.as_path(), &cfg.steward_released]
+    let mut inputs = [settings.overlay.as_path()]
         .into_iter()
         .chain(cfg.conaryd.as_ref().map(|c| c.started.as_path()))
         .map(|p| match std::fs::read(p) {

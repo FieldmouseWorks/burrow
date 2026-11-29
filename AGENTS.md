@@ -6,16 +6,16 @@ NixOS modules for a machine you run by talking to Claude. Where things live:
 - [docs/modules.md](docs/modules.md): detailed behavior and operational notes for each module.
 - [docs/front-door.md](docs/front-door.md): the doors into a machine (probe,
   engines, undo, inbox jobs) and how a chat thread uses them.
-- [docs/repo-baseline.md](docs/repo-baseline.md): the steward, the PR flow and
-  what every repo is held to.
+- [docs/repo-baseline.md](docs/repo-baseline.md): the PR flow and what every
+  repo is held to.
 - [docs/gate-design.md](docs/gate-design.md): the CI gate's design (one build
   store, one plan a run, the line with Conary) and its stages.
 - [docs/house-style.md](docs/house-style.md): what every repo shares (the
   house blocks in [house/](house/), the flake gate, AGENTS.md).
 - [docs/flaky-tests.md](docs/flaky-tests.md): how a flaky test is retried,
   fixed and held.
-- [docs/landing.md](docs/landing.md): who lands each repo, the steward or
-  conaryd, the one setting that switches it and how a handover goes.
+- [docs/landing.md](docs/landing.md): who lands each repo (conaryd, or
+  nobody), the one setting that gives it and how a handover goes.
 - [docs/proj-design.md](docs/proj-design.md): proj's design (one record per
   job and issue, waits that say what ends them, one pass) and its stages.
 - [docs/engines.md](docs/engines.md): modular engine and outside-service

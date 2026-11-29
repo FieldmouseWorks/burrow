@@ -464,68 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn a_judge_job_starts_fresh_without_a_writer_or_reviewer_session() {
-        // Exercise the steward's actual creation path without its service imports.
-        let path = burrow_test::manifest_dir!().join("../../modules/autoland/step_jobs.py");
-        let output = std::process::Command::new("python3")
-            .args([
-                "-c",
-                r#"
-import pathlib
-import sys
-import types
-from unittest.mock import Mock
-
-for name in ('claims', 'common', 'proofs', 'stages', 'waits', 'step_context'):
-    sys.modules[name] = types.ModuleType(name)
-common = sys.modules['common']
-common.CFG, common.MIN, common.NOW = {}, 60, 123
-common.log, common.ts = lambda _: None, lambda value: value
-sys.modules['claims'].KINDS = ()
-context = sys.modules['step_context']
-for name in ('STRIKES', 'STRIKE_LIMIT', 'ON', 'VERB', 'clock', '_HEAD'):
-    setattr(context, name, object())
-source = pathlib.Path(sys.argv[1]).read_text()
-
-def assert_fresh(source):
-    namespace = {}
-    exec(compile(source, sys.argv[1], 'exec'), namespace)
-    job = namespace['Jobs']()
-    job.repo, job.head, job.tag = 'owner/repo', 'head', 'owner/repo#1'
-    job.pr = {'createdAt': 'created'}
-    job.st = {'handedJob': 'writer-job', 'reviewJob': 'reviewer-job'}
-    job.deadline, job.cleared = lambda _: None, lambda _: None
-    common.job = Mock(return_value='fresh-judge-job')
-    assert job.started('judged', 'judge this head', at='base')
-    common.job.assert_called_once_with(
-        'owner/repo', 'judge this head', since='created', role='steward-judged')
-    assert job.st['judgedJob'] == 'fresh-judge-job'
-
-assert_fresh(source)
-# Negative controls: the same assertion must reject either inherited session.
-call = 'role=f"steward-{kind}")'
-assert source.count(call) == 1
-for session in ('writer-session', 'reviewer-session'):
-    inherited = source.replace(call, f'role=f"steward-{{kind}}", session={session!r})')
-    try:
-        assert_fresh(inherited)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError(f'inherited {session} escaped the fresh-session check')
-"#,
-            ])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
     fn a_judge_follows_its_role_or_inbox_override() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();

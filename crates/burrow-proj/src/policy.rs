@@ -318,9 +318,6 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
             crate::record::noted(&job, "the policy's pass");
         }
     }
-    if let Err(error) = crate::policy_proofs::reconcile(cfg) {
-        errors.push(error);
-    }
     // What the watchdog watches, its waits as the policy leaves them: a job
     // it denied or parked drops out, and one it released rewatched itself.
     // Never every job there is, which would put back long-finished ones

@@ -1,7 +1,4 @@
-//! The briefs' text, and that no other code holds a copy of any of it. The
-//! briefs as main rendered them before the text moved here are kept in
-//! tests/golden, which the steward's tests (tests/autoland/briefs.py) hold
-//! their callers to.
+//! The briefs' text, and that no other code holds a copy of any of it.
 
 use std::collections::HashSet;
 use std::fs;
@@ -118,8 +115,8 @@ fn code(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Where the text's copies lived before it moved here, from the root of
-/// burrow's tree: the crates, and the steward's tasks beside them.
+/// Where a copy of the text could live, from the root of burrow's tree: the
+/// crates, and the modules beside autoland that render what jobs are told.
 fn roots() -> Vec<PathBuf> {
     let root = burrow_test::manifest_dir!().join("../..");
     vec![root.join("crates"), root.join("modules/autoland")]

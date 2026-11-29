@@ -1,6 +1,5 @@
 //! `burrow-brief texts --owner OWNER`: the fix job's and the judge's
-//! policy text, as one JSON object by name, for the steward's tasks
-//! (modules/autoland/tasks.py), which hold no copy of it.
+//! policy text, as one JSON object by name.
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

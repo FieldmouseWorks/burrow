@@ -67,9 +67,11 @@ pub fn pass(api: &mut dyn Api, cfg: &DoorConfig) -> Result<(), Error> {
         };
         let args = parse_args(&text);
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (body, reason) = if !crate::valid_command(&args) {
+        let (body, reason) = if let Some(why) = crate::refused(&args) {
+            (format!("Nothing changed: {why}"), "not_planned")
+        } else if !crate::valid_command(&args) {
             (
-                "Nothing changed. Ask show, allow OWNER/REPO, pause OWNER/REPO, land OWNER/REPO#N HEAD, landing OWNER/REPO steward|conaryd, pipeline TIMESTAMP, back, credit BUDGET RENEWS MONTHLY RESERVE, credit off, or plugin list|show|picker|verify|install|update|remove.".into(),
+                "Nothing changed. Ask show, allow OWNER/REPO, pause OWNER/REPO, landing OWNER/REPO conaryd, pipeline TIMESTAMP, back, credit BUDGET RENEWS MONTHLY RESERVE, credit off, or plugin list|show|picker|verify|install|update|remove.".into(),
                 "completed",
             )
         } else if crate::plugins::is_mutation_command(&words) {
@@ -218,7 +220,9 @@ mod tests {
     }
 
     #[test]
-    fn only_authorized_requests_hand_a_pr_to_the_steward() {
+    fn a_pr_handed_to_the_steward_is_refused() {
+        // The steward is gone (burrow#1310): even its authors' ask hands
+        // nothing over, and the door's answer says why.
         let dir = tempfile::tempdir().unwrap();
         let cfg = DoorConfig {
             repo: "sam/box".into(),
@@ -231,14 +235,19 @@ mod tests {
             },
         };
         let ask = format!("land sam/game#4 {}", "d".repeat(40));
-        for (author, editor) in [("outsider", None), ("sam", Some("outsider"))] {
-            pass(&mut github(author, editor, &ask), &cfg).unwrap();
-            assert!(cfg.settings.decision("sam/game").unwrap().handed.is_empty());
-        }
-        pass(&mut github("sam", None, &ask), &cfg).unwrap();
-        let handed = cfg.settings.decision("sam/game").unwrap().handed;
-        assert_eq!(handed.len(), 1);
-        assert_eq!(handed[0].actor, "github:sam/box#1:sam");
+        let mut api = github("sam", None, &ask);
+        pass(&mut api, &cfg).unwrap();
+        assert!(cfg.settings.decision("sam/game").unwrap().handed.is_empty());
         assert!(!cfg.settings.allows("sam/game").unwrap());
+        let said: Vec<String> = api
+            .asked("POST")
+            .iter()
+            .filter(|a| a.1.ends_with("/comments"))
+            .filter_map(|a| a.2.as_ref().map(ToString::to_string))
+            .collect();
+        assert!(
+            said.iter().any(|c| c.contains("the steward is gone")),
+            "{said:?}"
+        );
     }
 }

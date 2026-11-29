@@ -277,13 +277,14 @@ CLI) currently hits five places where burrow still assumes Claude Code:
 
 Three redesigns are in flight under
 [Conary's `m6-order.md`](https://github.com/FieldmouseWorks/Conary/blob/main/docs/m6-order.md):
-M6 (Conary landing flow replacing the Python steward), `proj`'s state
+M6 (Conary landing flow replacing the Python steward, now deleted), `proj`'s state
 redesign ([proj-design.md](proj-design.md)), and the CI gate redesign
 ([gate-design.md](gate-design.md)). To keep blast radius small while those
 land:
 
-1. **Do not add engine support to `modules/autoland/*.py`**—the steward is
-   deleted in M6 switch S4, and Conary's flow is already engine-agnostic.
+1. **Engine support goes into Conary's flow and its plugins**: the Python
+   steward is deleted (M6 switch S4, burrow#1310), and Conary's flow is
+   already engine-agnostic.
 2. **Do not add a third engine as another `Engine` enum branch inside
    `burrow-proj` mid-refactor.** Wait for `proj`'s state/pass stages to
    settle, then cut over to the `conary-plugin` `job` boundary at stage 8
