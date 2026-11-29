@@ -97,8 +97,9 @@ fn outputs_are_evaluated_side_by_side() {
 /// self-hosted runner (RUNNER_ENVIRONMENT), no more than two side by side,
 /// however much the machine has free: other runs grow into that room
 /// (#1681). On GitHub's own runners, or with neither, as many as memory and
-/// cores give. Each run's machine has [`FREE_KB`] free, so the runs compare
-/// one figure, not what the machine has free at each moment.
+/// cores give. Each run's machine has [`FREE_KB`] free and no cgroup limit,
+/// so the runs compare one figure, not what the machine or the job has free
+/// at each moment.
 #[test]
 fn a_gate_sharing_its_machine_runs_two_at_most() {
     let run = |env: &[(&str, &str)]| {
@@ -109,11 +110,16 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
             format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
         )
         .unwrap();
+        // No cgroups: a stand-in /proc/self without them, so no job's limit
+        // moves the figure either.
+        let proc = g.s.join("proc");
+        fs::create_dir_all(&proc).unwrap();
         let env = [
             env,
             &[
                 ("EVAL_OVERLAP", "1"),
                 ("MEMINFO", meminfo.to_str().unwrap()),
+                ("CGROUP_PROC", proc.to_str().unwrap()),
             ],
         ]
         .concat();
