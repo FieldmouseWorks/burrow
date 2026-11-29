@@ -5,7 +5,8 @@
 # for byte: switching one repo changes no other. What would let another
 # account pass as the reviewer, have the owner's door ask Codex where the
 # flow doesn't read it, or have the ledger's own sync misread the
-# reviewer's posts, fails the build, and so does the retired `codex`.
+# reviewer's posts, fails the build. (The retired `codex` is refused as
+# any name that's no setting is: checks/autoland-repos.nix.)
 { self, pkgs, nixpkgs, system, ... }:
 let
   lib = nixpkgs.lib;
@@ -50,9 +51,6 @@ let
     # A value that's none of the three.
     otherValue = says "a repo's review is"
       [{ burrow.autoland.repos."sam/other".review = "Machine"; }];
-    # The setting `review` replaces.
-    codexRetired = says "no such setting: \"sam/other\".codex"
-      [{ burrow.autoland.repos."sam/other".codex = false; }];
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) held);
   flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
