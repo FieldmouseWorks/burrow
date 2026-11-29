@@ -2,10 +2,10 @@
 //! B1): what a reviewer looks for and how it grades a finding, what a fix
 //! job must fix and may answer, and what a judge lands, sends to the owner
 //! and counts as failing. The machine's own reviewer (burrow-reviewer)
-//! renders its look's brief with [`review`], and the steward's tasks
-//! (modules/autoland/tasks.py) read the fix job's and the judge's text
-//! through the CLI ([`texts`]). No caller holds a copy. Where Codex's GitHub
-//! connector still reviews, it reads the repo's AGENTS.md itself.
+//! renders its look's brief with [`review`]; burrow-fix and burrow-judge
+//! link the rest, and the CLI gives the same texts ([`texts`]). No caller
+//! holds a copy. Where Codex's GitHub connector still reviews, it reads the
+//! repo's AGENTS.md itself.
 
 /// What a review is asked about, and what it's shown beside the change.
 pub struct Review<'a> {

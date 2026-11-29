@@ -775,7 +775,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -1067,7 +1066,6 @@ name = "burrow-upkeep"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "burrow-brief",
  "burrow-github",
  "burrow-house",
  "burrow-process",

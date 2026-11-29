@@ -84,7 +84,6 @@ pub fn config(dir: &Path) -> Config {
             repos: Default::default(),
             train: "conary/*".into(),
         }),
-        git: dir.join("origin").display().to_string(),
     }
 }
 

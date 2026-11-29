@@ -2,8 +2,8 @@
 //! however the unit ended (done, failed, stopped, past its RuntimeMaxSec),
 //! once it has ended every other process of the unit. Every fence left is
 //! cleared and every worktree of the run removed; then `end.json` says how
-//! it ended, as the steward reads a proof's end (modules/autoland/proofs.py
-//! `verdicts`, common.py `build_state`):
+//! it ended, as the steward read a proof's end before it went
+//! (burrow#1310):
 //!
 //! - `done`, with each check's verdict and exit, only when the run's own
 //!   process exited 0 and left `ran.json`;
