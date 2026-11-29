@@ -186,3 +186,22 @@ fn a_tracker_github_has_none_of_is_nothing_to_wait_on() {
     };
     assert!(seen(&mut hub, &a, false).is_err());
 }
+
+#[test]
+fn a_tracker_is_owner_repo_and_number() {
+    for good in ["o/r#1", "Field-mouse/re.po_x#1566"] {
+        assert!(super::names(good), "{good}");
+    }
+    for bad in [
+        "o/r",
+        "o/r#",
+        "o/r#01",
+        "o#1",
+        "/r#1",
+        "o/r#1x",
+        "o/r/x#1",
+        "https://github.com/o/r/issues/1",
+    ] {
+        assert!(!super::names(bad), "{bad}");
+    }
+}

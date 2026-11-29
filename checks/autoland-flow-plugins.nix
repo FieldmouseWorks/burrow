@@ -115,13 +115,12 @@ let
     bareNoProducers = producers on "sam/bare" == null;
     twins = file on "sam/bare" == file on "sam/twin";
     # The judge's seal key reaches the flow as a credential of a unit of
-    # the controller's own, which the shadow's units require; with the
+    # the controller's own, which conaryd requires (flow.needs); with the
     # judge off there's no such unit and nothing requires one
     # (tests/autoland-flow-keys.nix runs it). Either way they require the
     # flow's state, carried to its user (tests/ledger-flow-data.nix).
     offNoKeys = lib.all (m: !(m.systemd.services ? autoland-flow-keys)
       && !(m.systemd.paths ? autoland-flow-keys-again)
-      && m.systemd.services."autoland-shadow@".requires == [ "burrow-flow-data.service" ]
       && m.burrow.autoland.flow.needs == [ "burrow-flow-data.service" ]) [ off on ];
     # renovate-sweep's key: made first, by the sweep as the user, taken as
     # the controller's credential, and taken again when it changes.
@@ -137,11 +136,10 @@ let
       && lib.hasSuffix "/bin/renovate-sweep --key" s.services.renovate-sweep-key.serviceConfig.ExecStart
       && s.paths.autoland-flow-keys-again.pathConfig == { PathChanged = [ verdictKey ]; Unit = "autoland-flow-keys-again.service"; }
       && lib.hasSuffix "systemctl try-restart autoland-flow-keys.service" s.services.autoland-flow-keys-again.serviceConfig.ExecStart
-      && s.services."autoland-shadow@".requires == [ "burrow-flow-data.service" "autoland-flow-keys.service" ];
+      && plain.burrow.autoland.flow.needs == [ "burrow-flow-data.service" "autoland-flow-keys.service" ];
     judgedKeys = let k = judged.systemd.services.autoland-flow-keys; in
       k.serviceConfig.User == "conary-flow"
       && k.serviceConfig.LoadCredential == [ "judge-seal:/run/secrets/judge-seal" ]
-      && judged.systemd.services."autoland-shadow@".requires == [ "burrow-flow-data.service" "autoland-flow-keys.service" ]
       && judged.burrow.autoland.flow.needs == [ "burrow-flow-data.service" "autoland-flow-keys.service" ];
     # Named for `job` only when it's on.
     jobNamed = let p = (entries jobbed)."sam/homelab.json".plugins; in
@@ -157,8 +155,6 @@ let
       r.paths.autoland-flow-configs.pathConfig.PathChanged == [ "/var/lib/burrow/settings/overlay.roles.json" ]
       && lib.elem "multi-user.target" r.services.autoland-flow-configs.wantedBy
       && r.services.autoland-flow-configs.serviceConfig.User == "autoland-flow-configs"
-      && lib.elem "autoland-flow-configs.service" r.services."autoland-shadow@".after
-      && !(lib.elem "autoland-flow-configs.service" r.services."autoland-shadow@".wants)
       && lib.elem "autoland-flow-configs.service" r.services.burrow-fix.after
       && lib.elem "autoland-flow-configs.service" r.services.autoland-proof.after
       && lib.elem "autoland-flow-configs.service" judged.systemd.services.autoland-judge.after;

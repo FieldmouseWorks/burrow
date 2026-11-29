@@ -38,7 +38,7 @@ and conformance harness:
 - [modules/agents/engines.nix](../modules/agents/engines.nix) —
   the `burrow.agents.engines` schema (how each engine gets its own microVM
   image, systemd `agent.credential`, and filtered egress proxy).
-- [checks/agents.nix](../checks/agents.nix) — how `lib.engineConformance` tests
+- [proofs/agents.nix](../proofs/agents.nix) — how `lib.engineConformance` tests
   an engine plugin inside its sandbox.
 
 ## 1. Implement the plugin crate (`crates/burrow-engine-<name>`)
@@ -98,9 +98,9 @@ Copy the structure of [modules/engines/antigravity.nix](../modules/engines/antig
 - Register the module in [flake.nix](../flake.nix) (`moduleFiles`, `names`, and
   its standalone evaluation check in `standalone-<name>`).
 
-## 3. Add the conformance check (`checks/agents.nix`)
+## 3. Add the conformance check (`proofs/agents.nix`)
 
-Wire a `conformance-<name>` entry in [checks/agents.nix](../checks/agents.nix)
+Wire a `conformance-<name>` entry in [proofs/agents.nix](../proofs/agents.nix)
 using `self.lib.engineConformance` with a stand-in CLI binary and placeholder
 config (never real credentials or real model IDs). This boots a microVM and
 proves both `cn plugin check` and capability isolation for your plugin.
@@ -133,7 +133,7 @@ cargo fmt --manifest-path crates/Cargo.toml --all -- --check
 cargo clippy --manifest-path crates/Cargo.toml -p burrow-engine-<name> --all-targets -- -D warnings
 cargo test --manifest-path crates/Cargo.toml -p burrow-engine-<name>
 nix build --no-link .#checks.x86_64-linux.standalone-<name>
-nix build --no-link .#checks.x86_64-linux.agents   # includes conformance-<name>; needs /dev/kvm
+nix build --no-link .#legacyPackages.x86_64-linux.proofs.agents   # includes conformance-<name>; needs /dev/kvm
 nix build --no-link .#checks.x86_64-linux.guidance
 ```
 

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -458,6 +458,73 @@ fn materialize_home_file(
     Ok(target)
 }
 
+fn materialize_machine_plugin(home: &Path, plugin_dir: &Path) -> Result<(), String> {
+    if !plugin_dir.is_dir() {
+        return Ok(());
+    }
+    let mut dir = home.to_path_buf();
+    for part in [".gemini", "config", "plugins"] {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink at plugin directory {}",
+                    dir.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("plugin path {} is not a directory", dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new().mode(0o700).create(&dir).map_err(|e| {
+                    format!("failed to create plugin directory {}: {e}", dir.display())
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect plugin directory {}: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    let link = dir.join("burrow-machine");
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::read_link(&link).ok().as_deref() == Some(plugin_dir) {
+                return Ok(());
+            }
+            fs::remove_file(&link).map_err(|e| {
+                format!(
+                    "failed to replace stale machine plugin link {}: {e}",
+                    link.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to overwrite non-symlink at {}",
+                link.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect machine plugin link {}: {e}",
+                link.display()
+            ));
+        }
+    }
+    symlink(plugin_dir, &link).map_err(|e| {
+        format!(
+            "failed to link machine plugin {} -> {}: {e}",
+            link.display(),
+            plugin_dir.display()
+        )
+    })
+}
+
 fn prepare_credential(
     config: &Config,
     home: Option<&Path>,
@@ -686,6 +753,19 @@ pub fn run_invocation_streaming(
             };
         }
     };
+
+    if let (Some(plugin_dir), Some(home)) = (&config.machine_plugin_dir, resolved_home.as_deref())
+        && let Err(why) = materialize_machine_plugin(home, plugin_dir)
+    {
+        return TurnOutput {
+            error: Some(RunError::ProcessFailed {
+                exit_code: None,
+                signal: None,
+                message: why,
+            }),
+            ..TurnOutput::default()
+        };
+    }
 
     let mut command = Command::new(&config.binary);
     command

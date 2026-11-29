@@ -202,7 +202,7 @@ in
     services.fwupd.enable = true;
     services.smartd.enable = true;
 
-    burrow.claude.machineMd = lib.mkOrder 1400 ''
+    burrow.claude.referenceMd = lib.mkOrder 1400 ''
       ## Tools
 
       perf, bpftrace and the bcc tools, strace, gdb, tcpdump, nvme-cli, smartctl,

@@ -210,7 +210,7 @@ in
       staleMinutes = 120;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1061 ''
+    burrow.claude.referenceMd = lib.mkOrder 1061 ''
       Failed units and programs that dumped core are the stall watchdog's too (`${name}`):
       ${toString cfg.graceMinutes} minutes after one is seen it goes to its Claude job. Units and programs that fail by
       design go in `burrow.watchdog.units.ignore`.

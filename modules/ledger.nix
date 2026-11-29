@@ -375,6 +375,19 @@ in
       '';
     };
 
+    reviewAdapter = mkOption {
+      type = types.enum [ "codex" "conary" ];
+      default = "codex";
+      description = ''
+        The protocol `reviewAuthors` speak (Conary's review adapter): how
+        the reviewer is asked, how its verdicts and findings read, and the
+        name of its check in the ledger. `codex` is Codex's GitHub
+        connector's; `conary` is Conary's own marker protocol. Both `cn`
+        (CONARY_REVIEW_ADAPTER) and the flow (review_adapter) take it from
+        here.
+      '';
+    };
+
     ownContexts = mkOption {
       type = types.listOf types.str;
       default = lib.optional (autoland.enable or false) autoland.context;
@@ -458,6 +471,8 @@ in
         CONARY_REVIEWERS = lib.concatStringsSep "," cfg.reviewers;
         # The reviewer's own word, recorded unattested.
         CONARY_REVIEW_AUTHORS = lib.concatStringsSep "," cfg.reviewAuthors;
+        # And the protocol it speaks.
+        CONARY_REVIEW_ADAPTER = cfg.reviewAdapter;
         CONARY_OWN_CONTEXTS = lib.concatStringsSep "," cfg.ownContexts;
         CONARY_SESSION_LINKS = lib.concatStringsSep "," cfg.sessionLinks;
         # Whose attestations count: a train's gate and a PR's negative.
@@ -592,8 +607,7 @@ in
       description = ''
         `cn` as a writer of the ledger (burrow-ledger-cn): as the machine's
         App where there is one, else the user's gh login, told about the
-        ledger as `env` says. The undo door runs its undos with it, and so
-        does the steward a red default branch's (autoland/repos.py), so an
+        ledger as `env` says. The undo door runs its undos with it, so an
         undo's PR is the machinery's, like the fixes its jobs open.
       '';
     };
@@ -702,7 +716,7 @@ in
       about = "The ledger door";
       look = "journalctl -u burrow-ledger-door: its pass was held off by GitHub's rate limit (`gh api rate_limit` with the workers token says until when). Requests wait meanwhile; cut the other consumers' calls on the installation.";
     };
-    burrow.claude.machineMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
+    burrow.claude.referenceMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
       An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
       `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.door.authors)}), its body one line:
       `undo OWNER/REPO#N`, `undo --actor SESSION_URL` or
