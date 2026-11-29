@@ -73,7 +73,7 @@ in
       '') cfg.datasets;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1100 ''
+    burrow.claude.referenceMd = lib.mkOrder 1100 ''
       ## Undo
 
       - Files: anything that deletes or rewrites files in

@@ -201,7 +201,7 @@ in
       };
     }) users);
 
-    burrow.claude.machineMd = lib.mkOrder 1410 ''
+    burrow.claude.referenceMd = lib.mkOrder 1410 ''
       ## Rust builds
 
       cargo runs rustc through sccache here (`RUSTC_WRAPPER`), and so does the

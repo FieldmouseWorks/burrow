@@ -123,8 +123,7 @@ impl std::fmt::Display for Stuck {
 /// Whether its open PR `pr` is stuck on a head HOST-update pushed, and why,
 /// with that head fetched when it is (`replaces` reads it): None when it
 /// isn't, or when the head is anyone else's. Red is
-/// CI as the steward reads it (ci_state in modules/autoland/prs.py, whose
-/// rules these are), in `failing`; a finding is a review thread on that
+/// CI as the steward read it (whose rules these are), in `failing`; a finding is a review thread on that
 /// head, in `found`; in conflict is GitHub's CONFLICTING for the PR, and
 /// nothing less (while it hasn't worked that out, UNKNOWN, the head isn't
 /// stuck: asking is what makes GitHub work it out, so the next run reads

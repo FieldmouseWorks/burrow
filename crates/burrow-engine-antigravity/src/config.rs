@@ -27,6 +27,9 @@ pub const JSON_SCHEMA_ENV: &str = "BURROW_ANTIGRAVITY_JSON_SCHEMA";
 pub const JUDGE_SCHEMA_ENV: &str = "BURROW_JUDGE_JSON_SCHEMA";
 pub const JUDGE_DIR_ENV: &str = "BURROW_JUDGE_DIR";
 pub const PRINT_TIMEOUT_ENV: &str = "BURROW_ANTIGRAVITY_PRINT_TIMEOUT_SECS";
+/// Environment variable supplying a per-job isolated `$HOME` directory for
+/// host-mode runs so Antigravity conversation state persists across turns.
+pub const HOST_HOME_ENV: &str = "PROJ_ENGINE_HOME";
 
 /// Default outer wall-clock deadline (seconds) for one headless invocation.
 pub const DEFAULT_DEADLINE_SECS: u64 = 1800;
@@ -198,11 +201,15 @@ pub struct Config {
     pub credential_home_path: PathBuf,
     /// Optional `--settings` path passed to `antigravity`.
     pub settings_file: Option<PathBuf>,
+    /// Optional absolute directory holding the machine's Antigravity rules plugin
+    /// (linked into `$HOME/.gemini/config/plugins/burrow-machine` for host runs).
+    pub machine_plugin_dir: Option<PathBuf>,
     /// Optional `--mode` (`accept-edits`, `auto`, `plan`).
     pub mode: Option<Mode>,
     /// Run as a host-mode `proj` plugin (`Sandbox::None`) rather than inside a
     /// microVM sandbox (`Sandbox::Needs`). Refuses `dangerously_skip_permissions`
-    /// and isolates `$HOME` per turn so desktop/T3 userdata is never touched.
+    /// and isolates `$HOME` (persisted per job via `PROJ_ENGINE_HOME`, or a
+    /// per-turn tempdir when unset) so desktop/T3 userdata is never touched.
     pub host_mode: bool,
     /// Pass `--dangerously-skip-permissions` (intended only inside an isolated microVM).
     pub dangerously_skip_permissions: bool,
@@ -220,8 +227,9 @@ pub struct Config {
     pub json_schema: Option<String>,
     /// Optional `--print-timeout` (seconds) passed to `antigravity`.
     pub print_timeout_secs: Option<u64>,
-    /// Outer wall-clock deadline (seconds) enforced on the child process group.
-    pub deadline_secs: u64,
+    /// Optional outer wall-clock deadline (seconds) enforced on the child process group.
+    #[serde(default)]
+    pub deadline_secs: Option<u64>,
     /// Maximum stdout/stderr bytes captured per stream.
     pub max_output_bytes: usize,
     /// Whether `describe` declares the `network` capability.
@@ -249,6 +257,7 @@ impl Default for Config {
             credential_mode: CredentialMode::Env,
             credential_home_path: PathBuf::from(DEFAULT_CREDENTIAL_HOME_PATH),
             settings_file: None,
+            machine_plugin_dir: None,
             mode: None,
             host_mode: false,
             dangerously_skip_permissions: false,
@@ -259,7 +268,7 @@ impl Default for Config {
             add_dirs: Vec::new(),
             json_schema: None,
             print_timeout_secs: None,
-            deadline_secs: DEFAULT_DEADLINE_SECS,
+            deadline_secs: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             network: true,
             devices: Vec::new(),
@@ -333,8 +342,8 @@ impl Config {
                 "host_mode cannot be combined with dangerously_skip_permissions".to_owned(),
             );
         }
-        if self.deadline_secs == 0 {
-            return Err("deadline_secs must be positive".to_owned());
+        if self.deadline_secs == Some(0) {
+            return Err("deadline_secs must be positive when set".to_owned());
         }
         if self.activity_secs == 0 {
             return Err("activity_secs must be positive".to_owned());
@@ -387,6 +396,15 @@ impl Config {
             }
         }
         validate_credential_home_path(&self.credential_home_path)?;
+        if let Some(plugin_dir) = &self.machine_plugin_dir {
+            let raw = plugin_dir.as_os_str().as_encoded_bytes();
+            if !plugin_dir.is_absolute() || raw.contains(&0) {
+                return Err(format!(
+                    "machine_plugin_dir {:?} must be an absolute path without NUL bytes",
+                    plugin_dir
+                ));
+            }
+        }
         validate_unique_nonblank("devices", &self.devices)?;
         validate_unique_nonblank("meters", &self.meters)?;
         if let Some(spec) = &self.json_schema {

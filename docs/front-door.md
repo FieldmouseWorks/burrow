@@ -13,8 +13,8 @@ the box; a job holds an agent, and its memory, only for as long as it works.
    unit's log, what's deployed, the job queue), answered in seconds
    ([below](#probes-facts-with-no-claude)).
 2. **Run:** a build, gate or proof whose exit is its verdict. The repo names
-   it in `proofBuilds` or `proofRuns`, and the steward runs it on each
-   settled PR's head and posts its status
+   it in `proofBuilds` or `proofRuns`, and conaryd's proof plugin runs it
+   on each settled PR's head and posts its status
    ([the PR flow](repo-baseline.md#the-pr-flow-the-steward), step 7). A job
    told to run one command and report, or a `proofJobs` prompt that asks for
    no more, is a run that hasn't been written yet.
@@ -65,6 +65,11 @@ own, say), in seconds and without starting a Claude.
   - `contains REPO COMMIT`: whether a commit is an ancestor of the running
     input revision, using its repository identity and local history; unavailable
     or ambiguous history is reported as unknown
+  - `hotspots OWNER/REPO [SINCE]`: top 30 non-test code files on the
+    repository's default branch ranked by commits touching the file since
+    `SINCE` (`-60d` by default, up to `-366d`) times its current non-test line
+    count, using `burrow-house`'s file classification and line counter. Read-only
+    and on demand only, from local git history.
   - `usage [SINCE] [--totals]`: engine turns, tokens and cost; defaults to
     `-5h`. It leads with a table of totals by engine, by engine and role, by
     engine and project (the job's checkout) and by all three. The leading
@@ -144,9 +149,9 @@ in the pipeline's owner issue, so they have a reader. Until a reply or a
 reversible default resumes it, or `proj stop` ends it, the job is still at work:
 `proj lifecycle ID` says how a job stands and what it holds open (its
 question, a one-way one left for the owner, the PRs and issues it awaits),
-read together under its turn-start lock, and the steward never takes one that
-holds anything for ended, however its turn ended, or starts a second job on
-its work. `proj why ID` says the rest of its record: what each wait is and what
+read together under its turn-start lock, and nothing takes one that holds
+anything for ended, however its turn ended, or starts a second job on its
+work. `proj why ID` says the rest of its record: what each wait is and what
 ends it, since when, when it's overdue, what happens next, and the changes
 its history noted (`--json` for the record whole, with how its latest turn
 said it ends and the engine, model, effort and session that turn ran on).
@@ -202,7 +207,8 @@ probe's repo and from its authors unless set otherwise (`door.repo`,
 - **What keeps it safe:** the probe's door, whose text runs only when its
   authors alone wrote it; no shell, and nothing of the issue's text reaches
   `cn` but the words the grammar checked. The PR is a change like any other:
-  the steward settles it, and undoing an undo puts things back.
+  conaryd's flow settles it where it lands the repo, and undoing an undo
+  puts things back.
 
 ## Jobs: the inbox, nothing to approve
 
@@ -220,9 +226,10 @@ into project jobs.
   context. A reply sent while a turn runs waits for it to finish.
 - **Done:** a turn that ends `proj done` closes the issue once its answer is
   posted, unless a reply is waiting or the issue changed since the job was
-  handed it (its title or text edited, a comment edited or deleted): then the
+  handed it (its title or text edited, a comment edited or deleted; a machine
+  author's own body edits to its own issue don't count): then the
   job is handed the issue as it stands instead. The stuck issue is excepted:
-  the steward closes that. Reopen it to pick the work back up, as a fresh job from the
+  its publisher closes that. Reopen it to pick the work back up, as a fresh job from the
   issue as it stands. Closing it yourself, or taking the label off, ends the
   job too. If author replies arrived during its last turn and were never
   handed on, the inbox posts links to them before retiring the job. Reopen

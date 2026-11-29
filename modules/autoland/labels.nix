@@ -30,7 +30,8 @@ in
         fix the rest of the line waits on, opened after them. Conary's flow
         ranks it high too (priority_labels). Fixes that keep the pipeline
         moving get it by themselves: a red default branch's fix (the
-        steward's pass), HOST-update's PR (burrow-update's train), and the
+        steward's pass), HOST-update's PR (burrow-update's train),
+        cargo-follow's PRs in pipeline repos (crates/cargo-follow), and the
         PR a job run --first, --pipeline or --unstick opened and awaits
         (crates/burrow-proj/src/first.rs).
       '';
@@ -80,11 +81,11 @@ in
         {
           review = {
             name = "waiting: review";
-            description = "Its reviewers, or a Claude job judging it, are looking at this head";
+            description = "Its reviewers, or an agent job judging it, are looking at this head";
           };
           fix = {
             name = "waiting: fix";
-            description = "A Claude job, or the session that opened it, fixes findings, red CI or a conflict";
+            description = "An agent job, or the session that opened it, fixes findings, red CI or a conflict";
           };
           ci = {
             name = "waiting: CI";
