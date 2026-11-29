@@ -12,10 +12,13 @@
 //! holds the test's output: a garbage collection takes the output away, not
 //! the fact that it passed. Only a test that ran and passed or failed is
 //! kept: one that was killed, or lost `nix-daemon`, says nothing of its
-//! derivation (check.rs).
+//! derivation (check.rs). A failure's log is kept with it
+//! (`logs/drv-NAME.log`), so a tree that comes to the same derivation later
+//! says what failed rather than nothing.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::status::epoch;
 use crate::{Broke, Config};
@@ -112,13 +115,32 @@ impl Memo<'_> {
     }
 
     /// That the VM test `check`, whose derivation is `drv`, went `result`,
-    /// now.
-    pub fn record_drv(&self, check: &str, drv: &str, result: Verdict) -> Result<(), Broke> {
+    /// now, with what it said in `log`, which a failure keeps (`drv_log`).
+    pub fn record_drv(
+        &self,
+        check: &str,
+        drv: &str,
+        result: Verdict,
+        log: &Path,
+    ) -> Result<(), Broke> {
+        if result == Verdict::Fail {
+            let kept = self.drv_log(drv);
+            fs::copy(log, &kept).map_err(|e| Broke(format!("{}: {e}", kept.display())))?;
+        }
         append(
             self.cfg,
             DRV_RESULTS,
             &format!("{drv} {} {} {check}", result.word(), epoch()),
         )
+    }
+
+    /// Where the log of the run that failed the derivation `drv` is kept.
+    pub fn drv_log(&self, drv: &str) -> PathBuf {
+        let name = Path::new(drv).file_name().map_or_else(
+            || drv.replace('/', "-"),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        self.cfg.state.join("logs").join(format!("drv-{name}.log"))
     }
 
     /// Whether `(main, HEAD^{tree})` failed activation and reverted before.

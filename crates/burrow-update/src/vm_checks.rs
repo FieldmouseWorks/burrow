@@ -73,7 +73,7 @@ impl Run<'_> {
                 let on_main = logs.join(format!("check-{c}-main.log"));
                 let said = self.test(&c, &self.main, &on_main)?;
                 let base = verdict(said.passed);
-                self.remember(&c, &said, base)?;
+                self.remember(&c, &said, base, &on_main)?;
                 self.memo.record(&c, &self.main, base)?;
                 base
             };
@@ -209,10 +209,11 @@ impl Run<'_> {
     }
 
     /// That the VM test `c` went `result` for the derivation it `said`,
-    /// when it ran rather than came from the memo.
-    fn remember(&self, c: &str, said: &Said, result: Verdict) -> Result<(), Broke> {
+    /// with what it said in `log`, when it ran rather than came from the
+    /// memo.
+    fn remember(&self, c: &str, said: &Said, result: Verdict, log: &Path) -> Result<(), Broke> {
         match &said.drv {
-            Some(drv) if !said.remembered => self.memo.record_drv(c, drv, result),
+            Some(drv) if !said.remembered => self.memo.record_drv(c, drv, result, log),
             _ => Ok(()),
         }
     }
@@ -230,7 +231,7 @@ impl Run<'_> {
             return Ok(verdict(first.passed));
         }
         if first.passed {
-            self.remember(c, &first, Verdict::Pass)?;
+            self.remember(c, &first, Verdict::Pass, log)?;
             if clean(cfg, c, true)? >= STEADY {
                 settled(
                     cfg,
@@ -244,10 +245,10 @@ impl Run<'_> {
         let second = self.test(c, head, &again)?;
         if !second.passed {
             moved(&again, log)?;
-            self.remember(c, &first, Verdict::Fail)?;
+            self.remember(c, &first, Verdict::Fail, log)?;
             return Ok(Verdict::Fail);
         }
-        self.remember(c, &first, Verdict::Pass)?;
+        self.remember(c, &first, Verdict::Pass, log)?;
         let first_log = logs.join(format!("{flaky}.log"));
         moved(log, &first_log)?;
         moved(&again, log)?;

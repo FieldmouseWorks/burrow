@@ -324,6 +324,14 @@ fn a_derivation_that_failed_its_test_isnt_tried_again_blindly() {
     assert_eq!(go(&m), crate::VERDICT);
     assert_eq!(built(&m).len(), 3, "{:?}", built(&m));
     assert!(said(&m).contains("fails with burrow"), "{}", said(&m));
+    // The log its fix job is pointed at says what failed, from the run that
+    // built it.
+    let log = fs::read_to_string(m.cfg.state.join("logs/check-vm.log")).unwrap();
+    assert!(
+        log.contains("failed its test in the last day; not built again"),
+        "{log}"
+    );
+    assert!(log.contains("ran build --no-link"), "{log}");
 }
 
 #[test]

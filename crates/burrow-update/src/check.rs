@@ -138,7 +138,38 @@ pub(crate) fn run_check(
         _ if daemon_lost(log) => Check::DaemonLost,
         _ => Check::Fail,
     };
+    if let (Check::Remembered(v), Some(d)) = (&check, &drv) {
+        said_remembered(memo, log, name, d, *v);
+    }
     Tested { check, drv }
+}
+
+/// What a VM test whose result came from the memo says in `log`, which
+/// nothing was built into: that, and for a failure the log of the run that
+/// failed, so whatever reads it (a fix job's brief) sees what failed.
+fn said_remembered(memo: &Memo, log: &Path, name: &str, drv: &str, v: Verdict) {
+    let text = match v {
+        Verdict::Pass => format!("{name}: {drv} passed in the last day; not built again.\n"),
+        Verdict::Fail => {
+            let kept = memo.drv_log(drv);
+            match std::fs::read_to_string(&kept) {
+                Ok(earlier) => format!(
+                    "{name}: {drv} failed its test in the last day; not built again. The log of that run ({}):\n\n{earlier}",
+                    kept.display()
+                ),
+                Err(_) => format!(
+                    "{name}: {drv} failed its test in the last day; not built again, and the log of that run is gone.\n"
+                ),
+            }
+        }
+    };
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("{}: {e}", log.display());
+    }
 }
 
 /// Whether `log` says, in nix's own words (not a builder's output, which

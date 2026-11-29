@@ -100,7 +100,8 @@ fn a_derivation_the_memo_has_a_result_for_is_not_built() {
     // Another commit of the same derivation (main moved on with a README).
     m.landed("README", "notes");
     let now = m.at_main();
-    memo.record_drv("agents", &drv, Verdict::Pass).unwrap();
+    memo.record_drv("agents", &drv, Verdict::Pass, &log)
+        .unwrap();
     let t = tested(&m.cfg, false, "agents", &now, &now, &log);
     assert_eq!(
         t,
@@ -110,14 +111,38 @@ fn a_derivation_the_memo_has_a_result_for_is_not_built() {
         }
     );
     assert_eq!(builds(&m), 1, "not built again");
+    let said = fs::read_to_string(&log).unwrap();
+    assert!(
+        said.contains(&format!(
+            "agents: {drv} passed in the last day; not built again."
+        )),
+        "{said}"
+    );
 
-    // A failure is remembered as one, not tried again.
-    memo.record_drv("agents", &drv, Verdict::Fail).unwrap();
+    // A failure is remembered as one, not tried again, and its log says
+    // what failed then.
+    let then_log = m.path("check-agents-then.log");
+    fs::write(&then_log, "what failed then\n").unwrap();
+    memo.record_drv("agents", &drv, Verdict::Fail, &then_log)
+        .unwrap();
     assert_eq!(
         run_check(&m.cfg, "agents", &now, &now, &log),
         Check::Remembered(Verdict::Fail)
     );
     assert_eq!(builds(&m), 1);
+    let said = fs::read_to_string(&log).unwrap();
+    assert!(
+        said.contains(&format!(
+            "agents: {drv} failed its test in the last day; not built again. The log of that run ("
+        )),
+        "{said}"
+    );
+    assert!(said.ends_with("what failed then\n"), "{said}");
+    // Its kept log gone, it says so.
+    fs::remove_file(memo.drv_log(&drv)).unwrap();
+    run_check(&m.cfg, "agents", &now, &now, &log);
+    let said = fs::read_to_string(&log).unwrap();
+    assert!(said.contains("and the log of that run is gone"), "{said}");
 
     // Forced, it remembers nothing.
     assert_eq!(
