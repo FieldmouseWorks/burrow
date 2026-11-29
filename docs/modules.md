@@ -622,7 +622,16 @@ see [README.md](../README.md).
   too, so a merged PR goes live the same way. It never tests or switches to a
   main that has moved on: it looks again before each VM test (and in its
   heavy slot) and before the switch, and starts over from the new head. Waiting
-  for a slot doesn't count against its time limit. The `proj-config` health check
+  for a slot doesn't count against its time limit. Starting over, or after a
+  run that was cut short (a kill, `nix-daemon` lost), it brings in the bump
+  it was testing (its flake.lock and Claude Code manifest) rather than
+  what's newest, for a day from when those inputs were fetched and while
+  main hasn't changed either file; any other end of a bump is done with it. A VM
+  test's result is kept by its tree and by its derivation for a day, so a
+  test main's move didn't touch isn't built again, and one that failed isn't
+  tried again blindly. A remembered pass counts for its day even after a
+  garbage collection takes the test's output away. A test that was killed (an
+  out-of-memory kill, a signal) or lost `nix-daemon` keeps nothing. The `proj-config` health check
   runs `proj check-config` as `burrow.user`, validating the deployed config
   and the role settings every turn reads before confirmation. Failed
   checks include stderr diagnostics in the rollback notice. A check that

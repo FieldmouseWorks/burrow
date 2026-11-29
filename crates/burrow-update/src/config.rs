@@ -38,8 +38,8 @@ pub struct Config {
     #[serde(skip)]
     pub work_limit: Option<Duration>,
     /// burrow-update itself, unwrapped: what a VM test runs in its heavy
-    /// slot, as the user, to look at origin's main once more before the
-    /// test starts (`unless-moved`, follow.rs).
+    /// slot, as the user, to look at origin's main once more and evaluate
+    /// the test's derivation before it's built (`vm-test`, check.rs).
     pub program: PathBuf,
     /// The machine's own project, where its fix jobs go (proj run), and the
     /// App they act as on GitHub, when it has one.

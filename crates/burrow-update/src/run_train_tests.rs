@@ -553,3 +553,117 @@ fn a_stuck_bump_the_old_updater_left_live_goes_back_to_main_without_waiting() {
     assert!(calls.contains("--allow-downgrade"), "{calls}");
     assert_ne!(m.running(), live);
 }
+
+/// GitHub with no PR of its own open, and its next one opened as #8.
+fn none_open() -> Fake {
+    let mut gh = Fake::default();
+    takes_labels(&mut gh);
+    gh.on(
+        "GET",
+        "repos/sam/homelab/pulls?",
+        vec![ok(200, json!([]), &[])],
+    );
+    gh.on(
+        "POST",
+        "repos/sam/homelab/pulls",
+        vec![ok(
+            201,
+            json!({"html_url": "https://github.com/sam/homelab/pull/8"}),
+            &[],
+        )],
+    );
+    gh
+}
+
+#[test]
+fn a_bump_main_moved_under_goes_up_with_its_pins_after_main_goes_live() {
+    let mut m = machine();
+    m.cfg.train = Some(train());
+    m.cfg.checks = vec!["vm".into(), "boot".into()];
+    m.upstream("nixpkgs", &sha('c'));
+    // As the bump's first VM test ends, a change to the system lands, and
+    // nixpkgs moves on upstream.
+    let next = m.path("next");
+    m.git(
+        m.dir.path(),
+        &[
+            "clone",
+            "-q",
+            m.path("origin.git").to_str().unwrap(),
+            "next",
+        ],
+    );
+    fs::write(next.join("system.nix"), "a change\n").unwrap();
+    m.git(&next, &["add", "system.nix"]);
+    m.git(&next, &["commit", "-qm", "landed"]);
+    fs::write(
+        m.home("after-check"),
+        format!(
+            "git -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            next.display(),
+            sha('d'),
+            m.home("upstream-nixpkgs").display()
+        ),
+    )
+    .unwrap();
+    // It starts over, and main, which no longer runs, goes live first.
+    assert_eq!(once(&m.cfg, &mut none_open(), false), 0);
+    let main = m.main();
+    assert_eq!(
+        said(&m),
+        (
+            "ok".into(),
+            format!("live and confirmed: main {}", &main[..7])
+        )
+    );
+    assert!(m.cfg.state.join("kept-bump").exists());
+
+    // The next run puts up the bump it was testing, on the new main: its
+    // first test, the same derivation, isn't built again.
+    let before = m.kept("vm-tests").lines().count();
+    assert_eq!(once(&m.cfg, &mut none_open(), false), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "ok".into(),
+            "tested, not live (it goes live after it lands): nixpkgs aaaaaaa -> ccccccc (up as https://github.com/sam/homelab/pull/8)".into()
+        )
+    );
+    let built: Vec<String> = m
+        .kept("vm-tests")
+        .lines()
+        .skip(before)
+        .map(String::from)
+        .collect();
+    assert_eq!(built.len(), 1, "{built:?}");
+    assert!(built[0].starts_with("boot "), "{built:?}");
+    assert_eq!(m.work(&["rev-parse", "HEAD^"]), main);
+    assert!(
+        !m.cfg.state.join("kept-bump").exists(),
+        "done with, once up"
+    );
+}
+
+#[test]
+fn a_bump_held_for_its_stuck_pr_isnt_kept() {
+    // #8 is red, and what's newest is its own head: a fresh bump the same
+    // as it holds for the jobs on it.
+    let (m, red_head) = proposed();
+    let mut gh = open_at(&red_head, &[true, true]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert_eq!(said(&m).0, "held", "{:?}", said(&m));
+    assert!(!m.cfg.state.join("kept-bump").exists());
+    // Upstream moves on: the next run brings that in, in its place.
+    m.upstream("nixpkgs", &sha('d'));
+    let mut gh = open_at(&red_head, &[true, true]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert!(
+        said(&m).1.contains("nixpkgs aaaaaaa -> ddddddd"),
+        "{:?}",
+        said(&m)
+    );
+    assert_ne!(
+        m.origin(&["rev-parse", &format!("refs/heads/{BRANCH}")]),
+        red_head
+    );
+}
