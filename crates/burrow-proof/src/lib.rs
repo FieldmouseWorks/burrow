@@ -41,6 +41,7 @@ pub mod plugin;
 pub mod producer;
 pub mod run;
 pub mod start;
+pub mod strikes;
 pub mod tools;
 pub mod trees;
 pub mod turns;

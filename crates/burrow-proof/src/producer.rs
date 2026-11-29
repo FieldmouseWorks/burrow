@@ -26,6 +26,7 @@
 //! Every request runs new work: nothing here is cached, so another commit
 //! with the same tree runs again, and is signed for itself.
 use crate::plugin::{Bench, Config, ENGINE};
+use crate::strikes::Strikes;
 use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::{Api, call};
@@ -63,6 +64,8 @@ pub struct Producer {
     /// time, so concurrent prepares never flood heavy slots or units, in the
     /// order they're asked for.
     prepares: Turns,
+    /// Each head's builds that gave no verdict ([`crate::strikes`]).
+    strikes: Strikes,
 }
 
 impl Producer {
@@ -82,7 +85,9 @@ impl Producer {
                 .create(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        let strikes = Strikes::open(&cfg.state.join("broke"))?;
         Ok(Self {
+            strikes,
             cfg,
             github,
             units,
@@ -315,6 +320,13 @@ impl Producer {
         recipe: &Recipe,
         work: &Work,
     ) -> Result<CheckResult, String> {
+        // A build that has had its runs with no verdict on this head isn't
+        // run again: nothing is started, and the flow hears why.
+        let key = Strikes::key(repo, head, name, recipe);
+        let built = matches!(recipe, Recipe::Build(_));
+        if built && let Some(why) = self.strikes.spent(&key, head) {
+            return Err(format!("{name}: {why}"));
+        }
         let mut record = self
             .records
             .begin::<Proof>(Target {
@@ -343,9 +355,17 @@ impl Producer {
                 log,
                 said,
             }) => Ok((false, log, said)),
-            Ok(ran) => Err(ran.broke(name)),
+            Ok(ran) => {
+                if built {
+                    self.strikes.add(&key, ran.said.as_deref());
+                }
+                Err(ran.broke(name))
+            }
             Err(why) => Err(format!("{name}: {why}")),
         };
+        if built && passed.is_ok() {
+            self.strikes.clear(&key);
+        }
         let (passed, log, said) = match passed {
             Ok(got) => got,
             Err(why) => {
@@ -407,6 +427,12 @@ impl Producer {
                 why.push(format!("{name} runs on a fetched commit"));
                 continue;
             }
+            let key = Strikes::key(repo, head, name, recipe);
+            if let Some(spent) = self.strikes.spent(&key, head) {
+                slot = true;
+                why.push(format!("{name}: {spent}"));
+                continue;
+            }
             let spec = Spec {
                 mode: Mode::Prepare,
                 repo: repo.into(),
@@ -417,8 +443,12 @@ impl Producer {
             };
             let ran = self.run(&run_id(), &spec, work)?;
             match ran.ended {
-                Ended::Exited(PASSED) => why.push(format!("{name} is built already")),
+                Ended::Exited(PASSED) => {
+                    self.strikes.clear(&key);
+                    why.push(format!("{name} is built already"));
+                }
                 Ended::Exited(FAILED) => {
+                    self.strikes.clear(&key);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
@@ -426,6 +456,7 @@ impl Producer {
                 // decides, with a verdict if the PR's at fault, and none
                 // if the machine is. Asking again would only fail again.
                 _ => {
+                    self.strikes.add(&key, ran.said.as_deref());
                     slot = true;
                     why.push(format!("{}; the proof decides", ran.broke(name)));
                 }

@@ -5,6 +5,7 @@
 use crate::fence::Fence;
 use crate::plugin::{Config, describe, plugin};
 use crate::producer::{GitHub, Producer, lay};
+use crate::strikes;
 use crate::work::{self, BROKE, FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::fake::{Fake, ok};
 use burrow_github::{Api, Failed, Response as GhResponse};
@@ -669,6 +670,59 @@ fn a_proof_that_failed_says_why_in_its_result() {
             && why.contains("does not provide attribute 'x'"),
         "{why}"
     );
+}
+
+#[test]
+fn a_head_whose_build_never_gives_a_verdict_is_run_a_bounded_number_of_times() {
+    let r = rig();
+    r.units.0.lock().unwrap().printed =
+        "burrow-proof: its evaluation failed: error: timed out (the PR's own throw, read as the machine's)\n".into();
+    // A prepare and then the flow's retries of the proof, every one with no
+    // verdict: the head is run LIMIT times, and then not at all.
+    r.script(&vec![Ended::Exited(BROKE); strikes::LIMIT as usize]);
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(got["ready"], true, "{got}");
+    for _ in 1..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+    assert_eq!(r.started().len(), strikes::LIMIT as usize);
+    for _ in 0..3 {
+        let why = r
+            .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+        assert!(
+            why.contains("3 runs on") && why.contains("isn't run again on this head"),
+            "{why}"
+        );
+        assert!(
+            why.contains("timed out"),
+            "it says what the last said: {why}"
+        );
+    }
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert!(
+        got["why"].as_str().unwrap().contains("isn't run again"),
+        "{got}"
+    );
+    assert_eq!(r.started().len(), strikes::LIMIT as usize, "nothing ran");
+    // Another head is another build, and a verdict clears its count.
+    r.script(&[
+        Ended::Exited(BROKE),
+        Ended::Exited(PASSED),
+        Ended::Exited(BROKE),
+    ]);
+    r.ask(&request("proof", &r.twin, &r.tree, &["agents"]))
+        .unwrap_err();
+    r.ask(&request("proof", &r.twin, &r.tree, &["agents"]))
+        .unwrap();
+    r.ask(&request("proof", &r.twin, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert_eq!(r.started().len(), strikes::LIMIT as usize + 3);
 }
 
 #[test]
