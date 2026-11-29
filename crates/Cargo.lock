@@ -1216,7 +1216,7 @@ dependencies = [
 [[package]]
 name = "conary-core"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=735781eca205bb9b6f524c4c2d0a90d2b059bf1d#735781eca205bb9b6f524c4c2d0a90d2b059bf1d"
 dependencies = [
  "blake3",
  "conary-plugin",
@@ -1233,7 +1233,7 @@ dependencies = [
 [[package]]
 name = "conary-github"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=735781eca205bb9b6f524c4c2d0a90d2b059bf1d#735781eca205bb9b6f524c4c2d0a90d2b059bf1d"
 dependencies = [
  "base64 0.23.1",
  "conary-core",
@@ -1256,7 +1256,7 @@ dependencies = [
 [[package]]
 name = "conary-plugin"
 version = "5.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=7591c649bfcfe7c85c22abe90a1e89443c44cf30#7591c649bfcfe7c85c22abe90a1e89443c44cf30"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=735781eca205bb9b6f524c4c2d0a90d2b059bf1d#735781eca205bb9b6f524c4c2d0a90d2b059bf1d"
 dependencies = [
  "schemars 1.2.3",
  "serde",
