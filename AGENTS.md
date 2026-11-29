@@ -59,8 +59,8 @@ more than a Claude job on the machine may, so the gate evaluates each output
 apart. It builds the example machine (`examples/`), evaluates each module
 alone, runs `lib/project.nix`'s gates on the projects in `tests/house/`, and
 builds each check, one file per check in `checks/NAME.nix`.
-`nix build .#checks.x86_64-linux.agents -L` boots the agent sandboxes and
-needs `/dev/kvm`.
+`nix build .#legacyPackages.x86_64-linux.proofs.agents -L` boots the agent
+sandboxes and needs `/dev/kvm`: a proof the machine builds, not a check.
 
 The programs the modules run are Rust, one Cargo workspace in `crates/`: each
 crate is a package of its own (`packages.SYSTEM.CRATE`) and a check

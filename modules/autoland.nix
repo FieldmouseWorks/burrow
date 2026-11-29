@@ -791,8 +791,8 @@ in
         splits a red one to find the PR that broke it. An R2 PR
         (burrow.ledger.policy) rides alone, landing only while the default branch is
         still the base its CI ran on. CI on the PRs themselves is optional:
-        with none, a reviewed PR goes straight in. It needs burrow.ledger,
-        isn't directPush, and has no proofJobs, proofBuilds or proofRuns yet), trainSize (the
+        with none, a reviewed PR goes straight in. It needs burrow.ledger
+        and isn't directPush. A proof runs on each PR's head before it joins), trainSize (the
         most PRs a candidate holds, 8), trainRequire (checks the train's CI
         waits for even before they report, when more than one workflow
         runs there), trainNegative (the check run of the repo's CI that runs
@@ -838,10 +838,6 @@ in
       # Each PR's class is Conary's, and the merge train is on its log.
       assertion = ledger.enable;
       message = "burrow.autoland needs burrow.ledger: each PR's class comes from Conary's policy (burrow.ledger.policy).";
-    } {
-      # A proof runs on a PR's head; the train's evidence is its candidates'.
-      assertion = lib.all (r: lib.all (kind: (cfg.repos.${r}.${kind} or { }) == { }) [ "proofJobs" "proofBuilds" "proofRuns" ]) trains;
-      message = "burrow.autoland: a repo with its train on can't have proofJobs, proofBuilds or proofRuns yet.";
     } {
       # A check is a build or a run, never both: GitHub's contexts ignore case.
       assertion = both == [ ];

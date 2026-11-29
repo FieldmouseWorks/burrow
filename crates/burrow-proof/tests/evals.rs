@@ -132,7 +132,7 @@ fn eval_outputs_start_work_and_end_kicks_repo() {
     let dir = tmp.path().join("proof-eval-sam-r-7");
     fs::create_dir_all(&dir).unwrap();
     let mut attrs = BTreeMap::new();
-    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    attrs.insert("agents".into(), "legacyPackages.x86_64-linux.proofs.agents".into());
     let rec = EvalRecord {
         repo: "sam/r".into(),
         number: 7,
@@ -194,7 +194,7 @@ fn eval_outputs_start_work_and_end_kicks_repo() {
     let log = fs::read_to_string(tmp.path().join("nix.log")).unwrap();
     assert!(
         log.contains(&format!(
-            "?ref=refs/pr/7&rev={pr7}#checks.x86_64-linux.agents.drvPath"
+            "?ref=refs/pr/7&rev={pr7}#legacyPackages.x86_64-linux.proofs.agents.drvPath"
         )),
         "{log}"
     );
@@ -207,7 +207,7 @@ fn eval_merged_handles_clean_merge_conflict_and_timeout() {
     let out_path = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-proof-z";
     let nix = make_fake_nix(tmp.path(), out_path);
     let mut attrs = BTreeMap::new();
-    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    attrs.insert("agents".into(), "legacyPackages.x86_64-linux.proofs.agents".into());
 
     // Clean merge (PR 7 onto main): evaluates merged commit.
     let dir7 = tmp.path().join("merged-7");
@@ -282,7 +282,7 @@ fn eval_run_wraps_in_heavy_when_configured() {
         ),
     );
     let mut attrs = BTreeMap::new();
-    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    attrs.insert("agents".into(), "legacyPackages.x86_64-linux.proofs.agents".into());
     let rec = EvalRecord {
         repo: "sam/r".into(),
         number: 7,
@@ -327,7 +327,7 @@ fn resumed_eval_clears_policy_restoring_and_finishes_done() {
     let out_path = "/nix/store/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr-proof-r";
     let nix = make_fake_nix(tmp.path(), out_path);
     let mut attrs = BTreeMap::new();
-    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    attrs.insert("agents".into(), "legacyPackages.x86_64-linux.proofs.agents".into());
     let dir = tmp.path().join("resumed-eval");
     fs::create_dir_all(&dir).unwrap();
     let rec = EvalRecord {
@@ -370,7 +370,7 @@ fn eval_with_heavy_omits_runtime_max_sec_and_times_out_in_work() {
     let dir = tmp.path().join("eval-heavy-timeout");
     fs::create_dir_all(&dir).unwrap();
     let mut attrs = BTreeMap::new();
-    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    attrs.insert("agents".into(), "legacyPackages.x86_64-linux.proofs.agents".into());
     let heavy = tmp.path().join("heavy");
     write_exec(&heavy, "#!/bin/sh\nexit 0\n");
     let rec = EvalRecord {

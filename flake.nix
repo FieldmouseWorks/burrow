@@ -187,9 +187,10 @@
       };
 
       # A proof is what a machine runs on a PR's head, the checks are what the
-      # hosted gate builds: the agents test boots microVMs, which no hosted
-      # runner can, so it's a proof, proofs/agents.nix, and the gate builds
-      # every check and skips none. A machine names it by this path in its
+      # hosted gate builds: the agents test boots microVMs inside its test VM,
+      # which no hosted runner can (one that deep boots about ten times slower
+      # and finds no PCI devices, tried 2026-10-29), so it's a proof,
+      # proofs/agents.nix, and the gate builds every check and skips none. A machine names it by this path in its
       # proofBuilds (burrow.autoland.repos) and builds it before it deploys.
       # The gate checks only legacyPackages' system names, so it evaluates
       # none of this.
