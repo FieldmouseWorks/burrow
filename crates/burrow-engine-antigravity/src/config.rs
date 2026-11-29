@@ -201,6 +201,9 @@ pub struct Config {
     pub credential_home_path: PathBuf,
     /// Optional `--settings` path passed to `antigravity`.
     pub settings_file: Option<PathBuf>,
+    /// Optional absolute directory holding the machine's Antigravity rules plugin
+    /// (linked into `$HOME/.gemini/config/plugins/burrow-machine` for host runs).
+    pub machine_plugin_dir: Option<PathBuf>,
     /// Optional `--mode` (`accept-edits`, `auto`, `plan`).
     pub mode: Option<Mode>,
     /// Run as a host-mode `proj` plugin (`Sandbox::None`) rather than inside a
@@ -254,6 +257,7 @@ impl Default for Config {
             credential_mode: CredentialMode::Env,
             credential_home_path: PathBuf::from(DEFAULT_CREDENTIAL_HOME_PATH),
             settings_file: None,
+            machine_plugin_dir: None,
             mode: None,
             host_mode: false,
             dangerously_skip_permissions: false,
@@ -392,6 +396,15 @@ impl Config {
             }
         }
         validate_credential_home_path(&self.credential_home_path)?;
+        if let Some(plugin_dir) = &self.machine_plugin_dir {
+            let raw = plugin_dir.as_os_str().as_encoded_bytes();
+            if !plugin_dir.is_absolute() || raw.contains(&0) {
+                return Err(format!(
+                    "machine_plugin_dir {:?} must be an absolute path without NUL bytes",
+                    plugin_dir
+                ));
+            }
+        }
         validate_unique_nonblank("devices", &self.devices)?;
         validate_unique_nonblank("meters", &self.meters)?;
         if let Some(spec) = &self.json_schema {

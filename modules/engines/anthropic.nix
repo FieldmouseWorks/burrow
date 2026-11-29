@@ -396,10 +396,6 @@ in
       mode = "0444";
       text = cfg.machineMd + "\n" + cfg.codeMd;
     };
-    environment.etc."burrow/machine-reference.md" = lib.mkIf (cfg.referenceMd != "") {
-      mode = "0444";
-      text = cfg.referenceMd;
-    };
 
     burrow.claude.codeMd = ''
       You have sudo with no password in Claude Code. Use it when you need it.
