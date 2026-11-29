@@ -1,5 +1,5 @@
 # Renovate's policy for every repo, settings included (a repo's own
-# renovate.json can add to it), before ../updates.nix puts lock-age in
+# renovate.json can add to it), before ./renovate.nix puts lock-age in
 # (its renovateSettings).
 { lib, rcfg, githubRepo, batchLabel }:
 let
