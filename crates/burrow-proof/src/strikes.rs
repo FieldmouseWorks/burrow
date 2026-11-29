@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// The runs with no verdict a head's build is given.
@@ -28,9 +29,11 @@ pub struct Count {
     pub last: Option<String>,
 }
 
-/// Every head's count: a file a head, in the producer's state.
+/// Every head's count: a file a head, in the producer's state. Its
+/// changes are one at a time: the producer serves requests side by side.
 pub struct Strikes {
     dir: PathBuf,
+    changing: Mutex<()>,
 }
 
 impl Strikes {
@@ -40,7 +43,10 @@ impl Strikes {
             .mode(0o700)
             .create(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Self { dir: dir.into() })
+        Ok(Self {
+            dir: dir.into(),
+            changing: Mutex::new(()),
+        })
     }
 
     /// The key of a check's build on a head: its repo, commit, check and
@@ -85,6 +91,7 @@ impl Strikes {
 
     /// One more run of `key` with no verdict, which `said` what it said.
     pub fn add(&self, key: &str, said: Option<&str>) {
+        let _one = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         let count = Count {
             runs: self.count(key).runs.saturating_add(1),
             last: said.map(str::to_owned),
@@ -101,6 +108,7 @@ impl Strikes {
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) {
+        let _one = self.changing.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fs::remove_file(self.path(key));
     }
 
@@ -119,5 +127,34 @@ impl Strikes {
                 let _ = fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn runs_counted_side_by_side_are_each_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Arc::new(Strikes::open(dir.path()).unwrap());
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let strikes = strikes.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        strikes.add("k", Some("said"));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(strikes.count("k").runs, 16 * 8);
+        assert!(strikes.spent("k", "abc").is_some());
+        strikes.clear("k");
+        assert_eq!(strikes.count("k"), Count::default());
     }
 }
