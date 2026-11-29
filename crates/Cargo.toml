@@ -79,8 +79,8 @@ publish = false
 base64 = "0.23.1"
 # Conary's own types: one rev for every crate, so a bump moves them all, a
 # crate a branch adds meanwhile too.
-conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
-conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
+conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "735781eca205bb9b6f524c4c2d0a90d2b059bf1d" }
+conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "735781eca205bb9b6f524c4c2d0a90d2b059bf1d" }
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
