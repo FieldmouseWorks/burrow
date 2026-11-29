@@ -547,7 +547,7 @@ pub fn negative() -> Result<bool> {
         .into_iter()
         .flat_map(|at| names.iter().enumerate().map(move |(i, name)| (i, name, at)))
         .collect();
-    let evals = memory::parallel(&tasks, side, |(i, name, at), slot| {
+    let evals = memory::parallel(&tasks, &side, |(i, name, at), slot| {
         n.evaluate_in(
             slot,
             &work.join(at),
@@ -620,7 +620,7 @@ pub fn negative() -> Result<bool> {
             CHECK_SECONDS / 60
         );
     }
-    let built = memory::parallel(&targets, side, |t, _| n.alone(&t.drv, &roots));
+    let built = memory::parallel(&targets, &side, |t, _| n.alone(&t.drv, &roots));
     for (t, b) in targets.iter().zip(built) {
         match b.map_err(|e| err(e.to_string()))? {
             Alone::Passed => println!("{} built: it passes", t.drv),
@@ -643,7 +643,13 @@ pub fn negative() -> Result<bool> {
         return n.found("fail", Some(&tree));
     }
     let when = n.when.clone();
-    coverage(&mut n, &targets, &added, (&fork, &head, &tree, &when), side)?;
+    coverage(
+        &mut n,
+        &targets,
+        &added,
+        (&fork, &head, &tree, &when),
+        &side,
+    )?;
     if !n.unrun.is_empty() || !n.skipped.is_empty() {
         if !n.unrun.is_empty() {
             println!(
@@ -673,7 +679,7 @@ fn coverage(
     targets: &[Target],
     added: &[String],
     revision: (&str, &str, &str, &str),
-    side: usize,
+    side: &memory::Side,
 ) -> Result<()> {
     let (fork, head, tree, when) = revision;
     let work = n.work.0.clone();

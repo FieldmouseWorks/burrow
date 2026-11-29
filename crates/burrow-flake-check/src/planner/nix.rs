@@ -488,7 +488,7 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
 
     let indices: Vec<usize> = (0..raw_plan.entries.len()).collect();
     let side = memory::side();
-    let results = memory::parallel(&indices, side, |&i, slot| -> Result<EvaluatedOutput> {
+    let results = memory::parallel(&indices, &side, |&i, slot| -> Result<EvaluatedOutput> {
         let entry = &raw_plan.entries[i];
         let what = &entry.what;
         let out_started = Instant::now();
