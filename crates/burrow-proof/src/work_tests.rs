@@ -74,7 +74,7 @@ impl Rigged {
 /// says what nix 2.34 said of the fixture's derivations; what it realises
 /// goes to `realised`.
 fn store(dir: &Path) -> String {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
+    let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
     format!(
         "case \"$1\" in\n\
          --query) echo /nix/store/x-top ;;\n\
@@ -88,7 +88,7 @@ fn store(dir: &Path) -> String {
 
 #[test]
 fn prepare_builds_its_inputs_but_no_vm_test() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
+    let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
     let nix = format!(
         "case \"$*\" in\n*' eval '*) echo {TOP} ;;\n*'derivation show'*) cat '{}' ;;\nesac",
         fixtures.join("derivation-show.json").display()
