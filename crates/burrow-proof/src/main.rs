@@ -48,10 +48,15 @@ fn main() -> ExitCode {
             eval::end(Path::new(dir), &Ended::from_env()).map(drop)
         }
         [word, config, id] if word == "work" => {
-            let code = Config::read(Path::new(config)).and_then(|cfg| {
-                let mut fences = Cgroups::own(exe()?)?;
-                Ok(work(cfg.bench(), id, &mut fences))
-            });
+            // Its only exits are its own three, which its unit keeps
+            // (autoland/proof.nix): a panic is the machine failing too.
+            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Config::read(Path::new(config)).and_then(|cfg| {
+                    let mut fences = Cgroups::own(exe()?)?;
+                    Ok(work(cfg.bench(), id, &mut fences))
+                })
+            }))
+            .unwrap_or_else(|_| Err("its worker panicked".into()));
             return ExitCode::from(code.unwrap_or_else(|why| {
                 eprintln!("burrow-proof: {why}");
                 BROKE

@@ -12,7 +12,8 @@
 //!   proving it builds; anything else, not ready.
 //!
 //! What it prints goes to the run's log, which the producer hashes into
-//! the statement it signs.
+//! the statement it signs. Its last `burrow-proof:` line says why, when it
+//! exits [`BROKE`], and the producer passes that on.
 //!
 //! A `Build` recipe is its flake attribute's derivation at the commit, as
 //! the steward works it out (no import from derivation, no flake config),
@@ -181,17 +182,40 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
     cfg.nix.unwrap_or(Path::new("/")).join(program)
 }
 
-/// What `command` printed, its errors going to `log`, or why it failed.
+/// What `command` printed, its errors going to `log`, or why it failed:
+/// how it exited, and the line of its errors that says why.
 fn read(mut command: Command, log: &File) -> Result<String, String> {
-    let err = log.try_clone().map_err(|e| e.to_string())?;
+    let program = Path::new(command.get_program())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let out = command
-        .stderr(err)
+        .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("{:?}: {e}", command.get_program()))?;
+        .map_err(|e| format!("{program}: {e}"))?;
+    let _ = (&*log).write_all(&out.stderr);
     if !out.status.success() {
-        return Err(format!("{:?} exited {}", command.get_program(), out.status));
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(match last_error(&said) {
+            Some(line) => format!("{program} {}: {line}", out.status),
+            None => format!("{program} {}", out.status),
+        });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The line of what a command said that says why it failed: its last
+/// `error: ...` with words after it (nix ends a trace with one), or else
+/// its last line with any.
+pub(crate) fn last_error(said: &str) -> Option<&str> {
+    let lines = || said.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .rfind(|l| {
+            l.strip_prefix("error:")
+                .is_some_and(|rest| !rest.trim().is_empty())
+        })
+        .or_else(|| lines().next_back())
 }
 
 /// The check's derivation: its flake attribute at the commit, as the
@@ -214,10 +238,11 @@ fn derivation(
     {
         return Err(format!("{attr:?} isn't a flake attribute"));
     }
-    let url = format!(
-        "git+file://{at}?ref=refs/proof/{head}&rev={head}#{attr}.drvPath",
+    let flake = format!(
+        "git+file://{at}?ref=refs/proof/{head}&rev={head}",
         head = spec.head
     );
+    let url = format!("{flake}#{attr}.drvPath");
     let argv = [
         nix_program(cfg, "nix").to_string_lossy().into_owned(),
         "--extra-experimental-features".into(),
@@ -236,7 +261,9 @@ fn derivation(
         "--no-update-lock-file".into(),
         url,
     ];
-    let drv = read(heavy(cfg, &argv), log)?;
+    // Named in what it says by its commit, not the run's folder: why it
+    // failed is the producer's to pass on (producer.rs).
+    let drv = read(heavy(cfg, &argv), log).map_err(|why| why.replace(&flake, &spec.head))?;
     if !drv.starts_with('/') || !drv.ends_with(".drv") {
         return Err(format!("{attr} evaluated to {drv:?}, not a derivation"));
     }
