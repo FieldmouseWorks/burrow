@@ -4,6 +4,7 @@
 //! is watched while they do: a new one starts only with [`RESERVE`] free,
 //! and below [`FLOOR`] the biggest but the eldest is stopped, to run again alone.
 use super::*;
+use std::ffi::OsStr;
 fn read(p: &Path) -> Result<String> {
     Ok(fs::read_to_string(p)?)
 }
@@ -178,22 +179,45 @@ impl Side {
             .map(|n| n - 1)
     }
 }
-pub fn side() -> Side {
-    Side::new(match room() {
-        Ok(free) => {
-            let cores = string(cmd("nproc", &[]))
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            fits(free, cores)
-        }
+/// How many evaluations a run in a heavy slot has side by side at most,
+/// however much is free. A slot is a share of a machine that other runs
+/// share too (other slots' gates, runners' negatives, proofs, the system's
+/// update), and the room free when a gate starts is room their evaluations,
+/// and its own, have yet to grow into: on a 62G machine with two slots, one
+/// gate there started eight, which grew to 30G beside others' 23G, and the
+/// system's guard killed the update (#1681). One of a gate's plan has
+/// reached 6G, one of a whole check 8 to 10G, so two a slot keep two slots'
+/// gates near 40G at worst. A stopgap: #1681's machine-wide count replaces it.
+const SLOT: usize = 2;
+/// What a run's heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs,
+/// a number or `all`) allows side by side: [`SLOT`] in one, none outside, a
+/// runner's job alone on its machine.
+fn slot(slot: Option<&OsStr>) -> Option<usize> {
+    slot.filter(|s| !s.is_empty()).map(|_| SLOT)
+}
+/// What `free` and `cores` give, within what the run's heavy slot gives.
+fn sized(free: Result<i128>, cores: usize, slot: Option<usize>) -> usize {
+    let fit = match free {
+        Ok(free) => fits(free, cores),
         Err(e) => {
             note(format_args!(
                 "this job's memory limit is unknown ({e}): one evaluation at a time"
             ));
             1
         }
-    })
+    };
+    slot.map_or(fit, |n| fit.min(n))
+}
+pub fn side() -> Side {
+    let cores = string(cmd("nproc", &[]))
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    Side::new(sized(
+        room(),
+        cores,
+        slot(env::var_os("HEAVY_SLOT").as_deref()),
+    ))
 }
 /// What the watch reads: the room left, and what a process holds.
 pub struct Gauge {
@@ -446,6 +470,21 @@ mod tests {
         assert_eq!(fits(0, 4), 1);
         assert_eq!(fits(-G, 4), 1);
         assert_eq!(fits(100 * G, 0), 1);
+    }
+    /// In a heavy slot, no more side by side than [`SLOT`], however much is
+    /// free: the 62G, 12-thread machine of #1681 started eight there.
+    /// Outside one, what memory and cores give, as before.
+    #[test]
+    fn a_slot_runs_no_more_than_its_share_whatever_is_free() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        assert_eq!(slot(None), None);
+        assert_eq!(slot(os("")), None);
+        assert_eq!(slot(os("1")), Some(SLOT));
+        assert_eq!(slot(os("all")), Some(SLOT));
+        assert_eq!(sized(Ok(60 * G), 12, slot(os("1"))), 2);
+        assert_eq!(sized(Ok(60 * G), 12, None), 12);
+        assert_eq!(sized(Ok(6 * G), 12, slot(os("1"))), 1);
+        assert_eq!(sized(Err(err("unknown")), 12, slot(os("1"))), 1);
     }
     /// Each stop leaves one fewer side by side, down to one and no lower.
     #[test]

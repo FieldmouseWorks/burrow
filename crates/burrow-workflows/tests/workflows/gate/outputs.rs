@@ -93,6 +93,38 @@ fn outputs_are_evaluated_side_by_side() {
     assert_eq!(most, Some(side(&r.out).min(6)), "{}", r.out);
 }
 
+/// In a heavy slot (HEAVY_SLOT set), as a job's local run is, no more than
+/// two side by side, however much the machine has free: other runs grow into
+/// that room (#1681). Outside one, as many as memory and cores give.
+#[test]
+fn a_gate_in_a_slot_runs_two_at_most() {
+    let run = |env: &[(&str, &str)]| {
+        let g = Gate::new();
+        let env = [env, &[("EVAL_OVERLAP", "1")]].concat();
+        let r = g.run(
+            &g.flake(EVERY),
+            Run {
+                skip: "vm",
+                env: &env,
+                ..Run::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{env:?}: {}", r.out);
+        let most = super::lines(&g.s.join("nix.log.overlap"))
+            .iter()
+            .map(|n| n.trim().parse::<usize>().unwrap())
+            .max()
+            .unwrap();
+        (side(&r.out), most, r.out)
+    };
+    let (alone, _, out) = run(&[]);
+    for slot in ["1", "all"] {
+        let (side, most, out2) = run(&[("HEAVY_SLOT", slot)]);
+        assert_eq!(side, alone.min(2), "{out}\n{out2}");
+        assert!(most <= 2, "{most} at once: {out2}");
+    }
+}
+
 /// What the gate makes of a stand-in for its job's cgroups: CGROUP is
 /// /proc/self/cgroup (None, one that can't be read: a directory), MOUNTS
 /// /proc/self/mountinfo with `{mnt}` for where the stand-in mounts are, and
