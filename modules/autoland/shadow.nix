@@ -112,7 +112,31 @@ let
     let
       own = overrides repo;
       rc = settings.defaults // own;
-      codex = rc.codex;
+      # Who reviews its PRs (the repo's `review`): what the flow waits for,
+      # whose posts it reads, and in which protocol. The connector's are the
+      # ledger's own (ledger.nix), which `cn` reads every repo with; the
+      # machine's own reviewer's (autoland/reviewer.nix) are its App's posts
+      # alone, in Conary's own protocol, which the flow records for this
+      # repo with its own adapter.
+      review = {
+        connector = {
+          reviewers = [ "codex" ];
+          authors = ledger.reviewAuthors;
+          adapter = ledger.reviewAdapter;
+        };
+        none = {
+          reviewers = [ ];
+          authors = ledger.reviewAuthors;
+          adapter = ledger.reviewAdapter;
+        };
+        machine = {
+          reviewers = [ "conary" ];
+          # None without its App, which autoland/reviewer.nix refuses:
+          # the flow then counts no one's posts as a review.
+          authors = lib.optional (cfg.reviewer.app.slug != null) "${cfg.reviewer.app.slug}[bot]";
+          adapter = "conary";
+        };
+      }.${rc.review};
       proofs = lib.mapAttrs (_: j: { Job = j; }) rc.proofJobs
         // lib.mapAttrs (_: c: { Run = [ settings.bash "-c" c ]; }) rc.proofRuns
         // lib.mapAttrs (_: a: { Build = a; }) rc.proofBuilds;
@@ -132,11 +156,13 @@ let
         } // lib.optionalAttrs (trusted != [ ]) {
           producers = producersFile trusted;
         } else null;
-    } // lib.optionalAttrs (cfg.askAsOwner.door != null) {
+    } // lib.optionalAttrs (cfg.askAsOwner.door != null && rc.review != "machine") {
       # Where the connector takes no App's ask, the flow asks for a late
       # review through the owner's door (autoland/review-ask.nix), as the
       # steward does: its command, run with REPO PR HEAD, and its repos.
-      # Absent with no door: the flow then asks with its own comment.
+      # Absent with no door, and where the machine's own reviewer reviews,
+      # whom the owner's door never asks: the flow then asks with its own
+      # comment.
       review_ask = { inherit (cfg.askAsOwner.door) command repos; };
     } // {
       settings = {
@@ -148,11 +174,9 @@ let
         proof_slots = own.proofSlots or null;
         proof_timeout = minutes cfg.proofTimeoutMinutes;
         job_timeout = minutes cfg.jobTimeoutMinutes;
-        reviewers = lib.optional codex "codex";
-        # Codex's GitHub connector posts the reviews: the ledger's own list.
-        review_authors = ledger.reviewAuthors;
-        # And the protocol they speak, as `cn` is told it (ledger.nix).
-        review_adapter = ledger.reviewAdapter;
+        inherit (review) reviewers;
+        review_authors = review.authors;
+        review_adapter = review.adapter;
         # The flow's own account: review-settled, the conary/train status and
         # its answers are read only from it.
         flow_authors = [ stewardLogin ];

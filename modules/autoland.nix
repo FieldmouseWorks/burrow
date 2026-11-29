@@ -106,7 +106,7 @@ let
       proofJobs = { };
       proofBuilds = { };
       proofRuns = { };
-      codex = true;
+      review = "connector";
       train = false;
       trainSize = 8;
       trainRequire = [ ];
@@ -189,6 +189,7 @@ in
     ./autoland/labels.nix
     ./autoland/red-fix.nix
     (import ./autoland/review-ask.nix inputs)
+    (import ./autoland/reviewer.nix inputs)
     (import ./autoland/landing.nix inputs)
     { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
     # The heavy slots its proof builds take, where the machine has them.
@@ -639,8 +640,15 @@ in
         but outside the line, so a slot is held only while those derivations
         themselves build, a VM test's run say; unset, no limit), keepBranches
         (more branch globs the cleanup never touches in this repo, on top of
-        the machine's, for branches a repo keeps as evidence), codex (false:
-        the steward doesn't wait for Codex's review in this repo), train
+        the machine's, for branches a repo keeps as evidence), review (who
+        reviews its PRs, as the flow waits for and reads them: "connector",
+        Codex's GitHub connector, the default; "none", nobody, so nothing
+        settles a PR but the owner; "machine", the machine's own reviewer
+        (burrow.autoland.reviewer), whose posts as its App the flow reads in
+        Conary's own reviewer protocol. Until the reviewer's service is on
+        the machine, nothing answers the ask the flow posts in a "machine"
+        repo, and its heads stay unreviewed: no repo is set to "machine"
+        before then), train
         (true: a PR it settles goes into the repo's merge train, Conary's
         `cn train`, instead of being merged: the train merges the PRs in it
         onto the default branch together, has CI run on that on a
