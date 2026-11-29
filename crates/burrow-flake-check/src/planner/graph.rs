@@ -366,6 +366,7 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
                 eval_ms: out.eval_ms,
                 status: CheckStatus::Skipped,
                 cache_source: None,
+                output_cache_sources: BTreeMap::new(),
                 built_by: None,
                 cold_drvs: Vec::new(),
                 shared_cold_drvs: Vec::new(),
@@ -383,15 +384,23 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
             &available_paths,
         );
         if cold_set.is_empty() {
-            let all_in = |set: &BTreeSet<String>| {
-                !drv_outputs.is_empty() && drv_outputs.values().all(|p| set.contains(p))
-            };
-            let cache_source = if all_in(&inputs.store_facts.local_paths) {
-                CacheSource::Local
-            } else if all_in(&inputs.store_facts.build_store_paths) {
-                CacheSource::BuildStore
-            } else {
-                CacheSource::Substituter
+            let mut output_cache_sources = BTreeMap::new();
+            let mut distinct_sources = BTreeSet::new();
+            for (out_name, path) in &drv_outputs {
+                let src = if inputs.store_facts.local_paths.contains(path) {
+                    CacheSource::Local
+                } else if inputs.store_facts.build_store_paths.contains(path) {
+                    CacheSource::BuildStore
+                } else {
+                    CacheSource::Substituter
+                };
+                output_cache_sources.insert(out_name.clone(), src);
+                distinct_sources.insert(src);
+            }
+            let cache_source = match distinct_sources.len() {
+                0 => None,
+                1 => distinct_sources.into_iter().next(),
+                _ => Some(CacheSource::Mixed),
             };
             let built_by = drv_outputs
                 .values()
@@ -403,7 +412,8 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
                 outputs: drv_outputs,
                 eval_ms: out.eval_ms,
                 status: CheckStatus::Cached,
-                cache_source: Some(cache_source),
+                cache_source,
+                output_cache_sources,
                 built_by,
                 cold_drvs: Vec::new(),
                 shared_cold_drvs: Vec::new(),
@@ -427,6 +437,7 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
                 eval_ms: out.eval_ms,
                 status: CheckStatus::Build,
                 cache_source: None,
+                output_cache_sources: BTreeMap::new(),
                 built_by: None,
                 cold_drvs: cold_set.into_iter().collect(),
                 shared_cold_drvs: Vec::new(),

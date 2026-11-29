@@ -681,3 +681,52 @@ fn local_query_skips_cold_and_fetched_outputs_and_path_info_tolerates_nix_236_er
     });
     assert!(infra_err.is_err());
 }
+
+#[test]
+fn multi_output_check_split_between_local_and_build_store_is_mixed_not_substituter() {
+    let multi_drv = drv("multi-check");
+    let mut graph = BTreeMap::new();
+    graph.insert(
+        multi_drv.clone(),
+        DrvNode {
+            path: multi_drv,
+            name: "multi-check".to_owned(),
+            outputs: BTreeMap::from([
+                ("out".to_owned(), out("multi-out")),
+                ("dev".to_owned(), out("multi-dev")),
+            ]),
+            input_drvs: BTreeMap::new(),
+        },
+    );
+    let mut facts = StoreFacts::default();
+    facts.local_paths.insert(out("multi-out"));
+    facts.build_store_paths.insert(out("multi-dev"));
+    facts.fetched_paths.insert(out("multi-dev"));
+    facts.build_store_provenance.insert(
+        out("multi-dev"),
+        "https://github.com/owner/repo/actions/runs/77".to_owned(),
+    );
+
+    let plan = compute_plan(base_inputs(
+        vec![check_out("multi-check", 9)],
+        graph,
+        facts,
+        4,
+    ))
+    .unwrap();
+    assert!(plan.summary.nothing_to_build);
+    let check = &plan.checks[0];
+    assert_eq!(check.status, CheckStatus::Cached);
+    assert_eq!(check.cache_source, Some(CacheSource::Mixed));
+    assert_eq!(
+        check.output_cache_sources,
+        BTreeMap::from([
+            ("dev".to_owned(), CacheSource::BuildStore),
+            ("out".to_owned(), CacheSource::Local),
+        ])
+    );
+    assert_eq!(
+        check.built_by.as_deref(),
+        Some("https://github.com/owner/repo/actions/runs/77")
+    );
+}

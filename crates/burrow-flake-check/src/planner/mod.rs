@@ -94,13 +94,14 @@ pub enum CheckStatus {
     Skipped,
 }
 
-/// Where an already-built check was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Where an already-built check (or individual output) was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheSource {
     Local,
     BuildStore,
     Substituter,
+    Mixed,
 }
 
 /// One check's store status, cold derivations, cost, and leg assignment.
@@ -113,6 +114,7 @@ pub struct PlannedCheck {
     pub eval_ms: u64,
     pub status: CheckStatus,
     pub cache_source: Option<CacheSource>,
+    pub output_cache_sources: BTreeMap<String, CacheSource>,
     pub built_by: Option<String>,
     pub cold_drvs: Vec<String>,
     pub shared_cold_drvs: Vec<String>,
