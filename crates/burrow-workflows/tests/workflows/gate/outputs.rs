@@ -97,12 +97,26 @@ fn outputs_are_evaluated_side_by_side() {
 /// self-hosted runner (RUNNER_ENVIRONMENT), no more than two side by side,
 /// however much the machine has free: other runs grow into that room
 /// (#1681). On GitHub's own runners, or with neither, as many as memory and
-/// cores give.
+/// cores give. Each run's machine has [`FREE_KB`] free, so the runs compare
+/// one figure, not what the machine has free at each moment.
 #[test]
 fn a_gate_sharing_its_machine_runs_two_at_most() {
     let run = |env: &[(&str, &str)]| {
         let g = Gate::new();
-        let env = [env, &[("EVAL_OVERLAP", "1")]].concat();
+        let meminfo = g.s.join("meminfo");
+        fs::write(
+            &meminfo,
+            format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+        )
+        .unwrap();
+        let env = [
+            env,
+            &[
+                ("EVAL_OVERLAP", "1"),
+                ("MEMINFO", meminfo.to_str().unwrap()),
+            ],
+        ]
+        .concat();
         let r = g.run(
             &g.flake(EVERY),
             Run {
@@ -129,10 +143,9 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
         assert_eq!(side, alone.min(2), "{env:?}: {out}\n{out2}");
         assert!(most <= 2, "{env:?}: {most} at once: {out2}");
     }
-    // GitHub's own runners stay uncapped: as many as the machine's free
-    // memory gives, which may move a little between the two runs.
+    // GitHub's own runners stay uncapped: as many as memory and cores give.
     let (hosted, _, out2) = run(&[("RUNNER_ENVIRONMENT", "github-hosted")]);
-    assert_eq!(hosted > 2, alone > 2, "{out}\n{out2}");
+    assert_eq!(hosted, alone, "{out}\n{out2}");
 }
 
 /// What the machine has free in [`under`]'s runs, as MEMINFO gives it: so
