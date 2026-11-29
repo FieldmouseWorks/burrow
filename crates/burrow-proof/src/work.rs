@@ -12,7 +12,8 @@
 //!   proving it builds; anything else, not ready.
 //!
 //! What it prints goes to the run's log, which the producer hashes into
-//! the statement it signs.
+//! the statement it signs. Its last `burrow-proof:` line says why, when it
+//! exits [`BROKE`], and the producer passes that on.
 //!
 //! A `Build` recipe is its flake attribute's derivation at the commit, as
 //! the steward works it out (no import from derivation, no flake config),
@@ -73,6 +74,15 @@ impl<'a> Deref for Worker<'a> {
     type Target = Bench<'a>;
     fn deref(&self) -> &Bench<'a> {
         &self.bench
+    }
+}
+
+/// `text` as the worker's own line in run `id`'s log, which the producer
+/// reads why a run broke from: for what ends a worker outside [`work`]
+/// (a panic, a fence it can't make).
+pub fn note(bench: Bench, id: &str, text: &str) {
+    if let Ok(log) = OpenOptions::new().append(true).open(bench.log(id)) {
+        let _ = writeln!(&log, "burrow-proof: {text}");
     }
 }
 
@@ -181,17 +191,81 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
     cfg.nix.unwrap_or(Path::new("/")).join(program)
 }
 
-/// What `command` printed, its errors going to `log`, or why it failed.
-fn read(mut command: Command, log: &File) -> Result<String, String> {
-    let err = log.try_clone().map_err(|e| e.to_string())?;
-    let out = command
-        .stderr(err)
-        .output()
-        .map_err(|e| format!("{:?}: {e}", command.get_program()))?;
-    if !out.status.success() {
-        return Err(format!("{:?} exited {}", command.get_program(), out.status));
+/// What `command` printed, its errors going to `log`, or why it failed:
+/// how it exited, and the line of its errors that says why.
+pub(crate) fn read(mut command: Command, log: &File) -> Result<String, String> {
+    let program = Path::new(command.get_program())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let failed = |e: std::io::Error| format!("{program}: {e}");
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    // Its errors go to the log as it says them, and only their end is
+    // kept: a PR's flake may say any amount.
+    let errors = child.stderr.take();
+    let to = log.try_clone().map_err(failed)?;
+    let said = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
+    let mut printed = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut printed).map_err(failed)?;
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let status = child.wait().map_err(failed)?;
+    let said = said.join().unwrap_or_default();
+    if !status.success() {
+        return Err(match last_error(&said) {
+            Some(line) => format!("{program} {status}: {line}"),
+            None => format!("{program} {status}"),
+        });
+    }
+    Ok(String::from_utf8_lossy(&printed).trim().to_owned())
+}
+
+/// How much of what a command says is kept for why it failed.
+const SAID: usize = 1 << 16;
+
+/// What `from` says, written to `log` as it comes: its last [`SAID`]
+/// bytes, from the first whole line in them.
+pub(crate) fn stream(mut from: impl Read, mut log: File) -> String {
+    let mut kept = std::collections::VecDeque::new();
+    let mut buf = vec![0; 1 << 16];
+    let mut cut = false;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let _ = log.write_all(&buf[..n]);
+        kept.extend(&buf[..n]);
+        if kept.len() > SAID {
+            kept.drain(..kept.len() - SAID);
+            cut = true;
+        }
+    }
+    let text = String::from_utf8_lossy(kept.make_contiguous()).into_owned();
+    match text.split_once('\n') {
+        Some((_, rest)) if cut => rest.to_owned(),
+        _ => text,
+    }
+}
+
+/// The line of what a command said that says why it failed: its last
+/// `error: ...` with words after it (nix ends a trace with one), or else
+/// its last line with any.
+pub(crate) fn last_error(said: &str) -> Option<&str> {
+    let lines = || said.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .rfind(|l| {
+            l.strip_prefix("error:")
+                .is_some_and(|rest| !rest.trim().is_empty())
+        })
+        .or_else(|| lines().next_back())
 }
 
 /// The check's derivation: its flake attribute at the commit, as the
@@ -214,10 +288,11 @@ fn derivation(
     {
         return Err(format!("{attr:?} isn't a flake attribute"));
     }
-    let url = format!(
-        "git+file://{at}?ref=refs/proof/{head}&rev={head}#{attr}.drvPath",
+    let flake = format!(
+        "git+file://{at}?ref=refs/proof/{head}&rev={head}",
         head = spec.head
     );
+    let url = format!("{flake}#{attr}.drvPath");
     let argv = [
         nix_program(cfg, "nix").to_string_lossy().into_owned(),
         "--extra-experimental-features".into(),
@@ -236,7 +311,9 @@ fn derivation(
         "--no-update-lock-file".into(),
         url,
     ];
-    let drv = read(heavy(cfg, &argv), log)?;
+    // Named in what it says by its commit, not the run's folder: why it
+    // failed is the producer's to pass on (producer.rs).
+    let drv = read(heavy(cfg, &argv), log).map_err(|why| why.replace(&flake, &spec.head))?;
     if !drv.starts_with('/') || !drv.ends_with(".drv") {
         return Err(format!("{attr} evaluated to {drv:?}, not a derivation"));
     }

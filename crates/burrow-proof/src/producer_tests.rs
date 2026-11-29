@@ -570,6 +570,96 @@ fn another_commit_with_the_same_tree_runs_again_and_is_signed_for_itself() {
 }
 
 #[test]
+fn a_worker_that_broke_says_why_in_the_reason_and_names_no_path_of_the_machines() {
+    let r = rig();
+    let state = r.cfg.state.display().to_string();
+    // What a worker leaves when the proof's attribute won't evaluate: nix's
+    // own words, then its note of them (work.rs, `read`), as it was on
+    // 2026-11-29 for PRs older than the attribute.
+    r.units.0.lock().unwrap().printed = format!(
+        "burrow-proof: agents on {REPO} at {head}\n\
+         evaluation warning: something long\n\
+         error: flake 'git+file://{state}/runs/x/repo.git?ref=refs/proof/{head}' does not provide attribute 'legacyPackages.x86_64-linux.proofs.agents.drvPath'\n\
+         burrow-proof: nix exited exit status: 1: error: flake '{head}' does not provide attribute 'legacyPackages.x86_64-linux.proofs.agents.drvPath' \x1b[31mat {state}/runs/x/repo.git\x1b[0m\n",
+        head = r.head,
+    );
+    let line = "error: flake '{head}' does not provide attribute 'legacyPackages.x86_64-linux.proofs.agents.drvPath'"
+        .replace("{head}", &r.head);
+    r.script(&[Ended::Exited(BROKE)]);
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(got["ready"], false, "{got}");
+    let why = got["why"].as_str().unwrap();
+    assert!(why.contains("exit 2"), "{why}");
+    assert!(why.contains(&line), "{why}");
+    assert!(!why.contains(&state) && !why.contains("/runs/"), "{why}");
+    assert!(!why.chars().any(char::is_control), "{why:?}");
+    assert!(!why.contains("success"), "{why}");
+    // A proof's the same, its check run withdrawn.
+    r.script(&[Ended::Exited(BROKE)]);
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(why.contains("exit 2") && why.contains(&line), "{why}");
+    assert!(!why.contains(&state), "{why}");
+}
+
+#[test]
+fn what_ends_a_worker_outside_its_work_is_its_last_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        state: dir.path().into(),
+        ..rig().cfg
+    };
+    std::fs::create_dir_all(cfg.run("abc")).unwrap();
+    std::fs::write(cfg.log("abc"), "burrow-proof: agents on acme/widget at x\n").unwrap();
+    work::note(cfg.bench(), "abc", "its worker panicked: boom");
+    assert_eq!(
+        crate::producer::said(&cfg.log("abc"), &cfg.state).as_deref(),
+        Some("its worker panicked: boom")
+    );
+}
+
+#[test]
+fn what_a_command_says_is_logged_whole_and_only_its_end_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    std::fs::write(&log, "").unwrap();
+    let file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    // Far more than is kept, then the line that says why.
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        "head -c 1000000 /dev/zero | tr '\\0' x >&2; echo >&2; echo 'error: the last word' >&2; exit 1",
+    ]);
+    let why = work::read(c, &file).unwrap_err();
+    assert!(why.ends_with(": error: the last word"), "{why}");
+    assert!(
+        std::fs::metadata(&log).unwrap().len() > 1_000_000,
+        "logged whole"
+    );
+    let kept = work::stream(&b"one\ntwo\n"[..], file);
+    assert_eq!(kept, "one\ntwo\n");
+}
+
+#[test]
+fn a_reason_from_a_worker_is_one_bounded_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    std::fs::write(
+        &log,
+        format!("burrow-proof: {}\nnix: more\n", "x".repeat(1000)),
+    )
+    .unwrap();
+    let said = crate::producer::said(&log, Path::new("/state")).unwrap();
+    assert_eq!(said.chars().count(), 240);
+    assert!(said.ends_with('…'));
+    std::fs::write(&log, "nothing of its own\n").unwrap();
+    assert_eq!(crate::producer::said(&log, Path::new("/state")), None);
+}
+
+#[test]
 fn a_prepare_posts_no_check_run() {
     let r = rig();
     r.script(&[Ended::Exited(PASSED)]);
@@ -645,7 +735,7 @@ fn startup_stops_what_a_restart_left_and_withdraws_unfinished_runs() {
 fn only_an_exit_systemd_kept_as_the_units_success_is_one() {
     let shown = |active: &str, sub: &str, result: &str, code: &str, status: &str| {
         ended(&format!(
-            "ActiveState={active}\nSubState={sub}\nResult={result}\nExecMainCode={code}\nExecMainStatus={status}\n"
+            "LoadState=loaded\nActiveState={active}\nSubState={sub}\nResult={result}\nExecMainCode={code}\nExecMainStatus={status}\n"
         ))
     };
     assert_eq!(
@@ -674,11 +764,18 @@ fn only_an_exit_systemd_kept_as_the_units_success_is_one() {
         shown("failed", "failed", "timeout", "2", "15"),
         Ended::Broke(_)
     ));
-    // Collected, or never loaded.
     assert!(matches!(
         shown("inactive", "dead", "success", "0", "0"),
         Ended::Broke(_)
     ));
+    // Collected: systemd shows its defaults, which are no word of the
+    // unit's, and never read as one.
+    let Ended::Broke(why) = ended(
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=0\nExecMainStatus=0\n",
+    ) else {
+        panic!("a collected unit kept no exit");
+    };
+    assert!(why.contains("is gone") && !why.contains("success"), "{why}");
     assert!(matches!(ended(""), Ended::Broke(_)));
 }
 
@@ -1045,4 +1142,19 @@ fn concurrent_fetches_for_same_repo_serialize_mirror_init() {
             "{got}"
         );
     }
+}
+
+#[test]
+fn a_failed_commands_reason_is_its_last_error_line() {
+    // nix's two shapes, as it printed them: one line, and a trace ending
+    // in the error itself.
+    let missing = "evaluation warning: w\nerror: flake 'f' does not provide attribute 'a'\n";
+    assert_eq!(
+        work::last_error(missing),
+        Some("error: flake 'f' does not provide attribute 'a'")
+    );
+    let thrown = "error:\n       … while calling the 'throw' builtin\n         at «f»/flake.nix:1:98:\n\n       error: boom here\n";
+    assert_eq!(work::last_error(thrown), Some("error: boom here"));
+    assert_eq!(work::last_error("no such file\n\n"), Some("no such file"));
+    assert_eq!(work::last_error(""), None);
 }

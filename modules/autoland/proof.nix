@@ -14,8 +14,9 @@
 # which its group lets it read and the log write: never another run's
 # folder, tree or processes, another repo's mirror, nor the producer's
 # key, records or App. The verdict is the work's exit, which the unit
-# keeps (0 or 1 leave it active, anything else fails it), and the producer
-# alone may start and stop those units (polkit).
+# keeps (0 or 1, or 2 for the machine failing, leave it active; a kill or
+# a timeout fails it), and the producer alone may start and stop those
+# units (polkit).
 #
 # Off by default: Conary#314 turns the flow's plugins on, with the
 # producer's key and its line in the machine's producers file.
@@ -207,7 +208,7 @@ in
       # is no one's.
       bindsTo = [ "autoland-proof.service" ];
       after = [ "autoland-proof.service" ];
-      # Anything but 0 or 1 is no verdict: the unit fails, and goes.
+      # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.
       restartIfChanged = false;
@@ -222,8 +223,10 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        # A fail is a verdict too, kept as the unit's success.
-        SuccessExitStatus = "1";
+        # A fail is a verdict too, and the worker's own word that the
+        # machine failed (2) is no verdict but is kept as well, so the
+        # producer reads it, and why, before systemd collects the unit.
+        SuccessExitStatus = "1 2";
         # A user of its own, named for the run (an unnamed one would be
         # named for the template, which every run would share), and the
         # producer's group, for its run's folder, the only part of the

@@ -11,7 +11,9 @@
 //! - The work runs as another user, the worker's, in a unit of its own
 //!   (`UNIT@ID.service`, [`crate::work`]), which can't read the key: a
 //!   proof runs the repo's own code. The verdict is the worker's exit, as
-//!   systemd keeps it, and the log is what it printed.
+//!   systemd keeps it (never a file the repo's code could write), and the
+//!   log is what it printed. A worker that broke says why in its log's
+//!   last line of its own, which the reason carries.
 //! - A proof is its own record and check run, started before the work:
 //!   once the work has a verdict it's kept, signed for the commit it ran
 //!   on alone, and published. Work abandoned or ended with no verdict
@@ -36,7 +38,7 @@ use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -298,10 +300,10 @@ impl Producer {
         Ok(())
     }
 
-    /// Run `id`'s unit, to its end, and let go of it: how it ended, and
-    /// the digest of what it printed, read once nothing of it is left
-    /// running. Its folder goes either way.
-    fn run(&self, id: &str, spec: &Spec, work: &Work) -> Result<(Ended, String), String> {
+    /// Run `id`'s unit, to its end, and let go of it: how it ended, the
+    /// digest of what it printed and its own last word ([`said`]), read
+    /// once nothing of it is left running. Its folder goes either way.
+    fn run(&self, id: &str, spec: &Spec, work: &Work) -> Result<Ran, String> {
         let laid = {
             let lock = self.mirror_lock(&spec.repo);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,10 +315,15 @@ impl Producer {
         });
         let stopped = self.units.stop(id);
         let log = digest(&self.cfg.log(id));
+        let said = said(&self.cfg.log(id), &self.cfg.state);
         let _ = fs::remove_dir_all(self.cfg.run(id));
         let ended = ran?;
         stopped.map_err(|e| format!("its unit wouldn't stop: {e}"))?;
-        Ok((ended, log?))
+        Ok(Ran {
+            ended,
+            log: log?,
+            said,
+        })
     }
 
     /// One check proved on `head`: its record and check run first, then
@@ -351,12 +358,18 @@ impl Producer {
             recipe: recipe.clone(),
         };
         let passed = match self.run(&run_id(), &spec, work) {
-            Ok((Ended::Exited(PASSED), log)) => Ok((true, log)),
-            Ok((Ended::Exited(FAILED), log)) => Ok((false, log)),
-            Ok((Ended::Exited(code), _)) => Err(format!(
-                "{name}: its worker exited {code}, the machine failing"
-            )),
-            Ok((Ended::Broke(why), _)) | Err(why) => Err(format!("{name}: {why}")),
+            Ok(Ran {
+                ended: Ended::Exited(PASSED),
+                log,
+                ..
+            }) => Ok((true, log)),
+            Ok(Ran {
+                ended: Ended::Exited(FAILED),
+                log,
+                ..
+            }) => Ok((false, log)),
+            Ok(ran) => Err(ran.broke(name)),
+            Err(why) => Err(format!("{name}: {why}")),
         };
         let (passed, log) = match passed {
             Ok(got) => got,
@@ -422,16 +435,14 @@ impl Producer {
                 check: name.clone(),
                 recipe: recipe.clone(),
             };
-            match self.run(&run_id(), &spec, work)?.0 {
+            let ran = self.run(&run_id(), &spec, work)?;
+            match ran.ended {
                 Ended::Exited(PASSED) => why.push(format!("{name} is built already")),
                 Ended::Exited(FAILED) => {
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
-                Ended::Exited(code) => {
-                    return Ok(not_ready(format!("{name}'s worker exited {code}")));
-                }
-                Ended::Broke(e) => return Ok(not_ready(format!("{name}: {e}"))),
+                _ => return Ok(not_ready(ran.broke(name))),
             }
         }
         Ok(Answer::Prepare {
@@ -440,6 +451,68 @@ impl Producer {
             why: why.join("; "),
         })
     }
+}
+
+/// How a run's unit ended, the digest of its log, and its worker's own
+/// last word.
+struct Ran {
+    ended: Ended,
+    log: String,
+    said: Option<String>,
+}
+
+impl Ran {
+    /// Why `check`'s run gave no verdict, nor anything ready: how it
+    /// ended, and what its worker last said of it, which is the reason
+    /// when the worker said it broke.
+    fn broke(&self, check: &str) -> String {
+        let said = self.said.as_deref();
+        match (&self.ended, said) {
+            (Ended::Exited(code), Some(said)) => {
+                format!("{check}: its worker broke (exit {code}): {said}")
+            }
+            (Ended::Exited(code), None) => {
+                format!("{check}: its worker broke (exit {code}), saying nothing of why")
+            }
+            (Ended::Broke(why), Some(said)) => format!("{check}: {why}; it last said: {said}"),
+            (Ended::Broke(why), None) => format!("{check}: {why}"),
+        }
+    }
+}
+
+/// How much of a run's own words a reason carries, in characters.
+const SAID: usize = 240;
+
+/// The worker's own last word in its log at `path`: its last
+/// `burrow-proof:` line, as one line of at most [`SAID`] characters, with
+/// no control characters and no word naming anything under the
+/// producer's `state`. It's the PR's own code's output, which the flow
+/// posts on the PR, and the machine's paths are no part of it.
+pub fn said(path: &Path, state: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(1 << 16)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("burrow-proof: "))
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())?;
+    let state = state.to_string_lossy();
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .map(|w| if w.contains(&*state) { "…" } else { w })
+        .collect();
+    let line = words.join(" ");
+    Some(if line.chars().count() > SAID {
+        line.chars().take(SAID - 1).chain(['…']).collect()
+    } else {
+        line
+    })
 }
 
 fn not_ready(why: String) -> Answer {
