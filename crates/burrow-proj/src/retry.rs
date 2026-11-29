@@ -28,22 +28,31 @@ use crate::{config::Config, engine, job::Job, now_nanos, read, swap, systemd, tu
 /// one up (see [`Later::at`]) is looked at again as often.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// The most jobs whose lock the watcher waits on at once, each on a thread
-/// of its own: one a transfer held up by its job's lock, so a handful at
-/// most. Past it, a held-up transfer is looked at again on [`RETRY`].
+/// The most locks the watcher waits on at once, each on a thread of its
+/// own: one a transfer held up by its job's lock, and the usage lock, so a
+/// handful at most. Past it, what's held up is looked at again on [`RETRY`].
 const WAITERS: usize = 32;
+
+/// A lock a look found held, whose freeing brings the next look.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Busy {
+    /// The lock of a job with a transfer to make.
+    Job(String),
+    /// The usage lock, under which a look first repairs usage admission.
+    Usage,
+}
 
 /// What a look left for later, and so what brings the next one.
 #[derive(Debug, Default)]
 struct Later {
-    /// Jobs with a transfer to make whose lock someone else held. Its
-    /// freeing is what's waited for ([`wait_for_lock`]): the lock file's own
-    /// close can't say it, as every look's probe closes it too.
-    locked: Vec<String>,
+    /// Locks someone else held, whose freeing is what's waited for
+    /// ([`wait_for_lock`]): a lock file's own close can't say it, as every
+    /// look's probe closes it too.
+    locked: Vec<Busy>,
     /// When to look again for a transfer held up by what no file event says:
     /// a launch two seconds from its last, a unit still ending, a failed
-    /// prepare or launch, the census or the usage lock held, or an old
-    /// parent not yet seen waiting.
+    /// prepare or launch, the census held, or an old parent not yet seen
+    /// waiting.
     at: Option<Instant>,
 }
 
@@ -335,7 +344,7 @@ fn look(cfg: &Config) -> io::Result<Later> {
             continue;
         }
         let Some(_lock) = job.try_lock()? else {
-            later.locked.push(id.clone());
+            later.locked.push(Busy::Job(id.clone()));
             continue;
         };
         let Some(n) = job.turns() else { continue };
@@ -401,20 +410,19 @@ fn look(cfg: &Config) -> io::Result<Later> {
         // none isn't locked: whoever holds its lock holds up nothing here, and
         // a folder being removed, whose own deletes wake this look, gets no
         // lock file put back into it. A checkpoint written after this read
-        // wakes the watcher by its own rename (N.retry-migration), and is
-        // read again under the lock.
+        // wakes the watcher by its own rename (N.retry-migration). It is read
+        // again under the lock, which says what any other error is.
         let Some(n) = job.turns() else { continue };
-        match crate::record::checkpoint(&job, &n) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-            Ok(_) => (),
+        if matches!(crate::record::checkpoint(&job, &n), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
         }
         let lock = match job.try_lock_existing() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => job.try_lock()?,
             held => held?,
         };
         let Some(_lock) = lock else {
-            later.locked.push(id.clone());
+            later.locked.push(Busy::Job(id.clone()));
             continue;
         };
         // One locked snapshot owns cancellation, turn identity and launch.
@@ -488,9 +496,9 @@ fn look(cfg: &Config) -> io::Result<Later> {
         }
     }
     match release_error {
-        // The usage lock busy: its repair waits for the next look, on the
-        // timer, as nothing says when that lock frees.
-        Some(error) if error.kind() == io::ErrorKind::WouldBlock => later.retry_in(RETRY),
+        // The usage lock busy: its repair waits for the look that comes
+        // when that lock frees.
+        Some(error) if error.kind() == io::ErrorKind::WouldBlock => later.locked.push(Busy::Usage),
         Some(error) => return Err(error),
         None => (),
     }
@@ -547,8 +555,8 @@ fn watch_with(cfg: &Config, mut look: impl FnMut(&Config) -> io::Result<Later>) 
             woke?;
         }
         let mut later = look(cfg)?;
-        for id in later.locked.split_off(0) {
-            if !wait_for_lock(cfg, &id, &waiting, &wake) {
+        for busy in later.locked.split_off(0) {
+            if !wait_for_lock(cfg, busy, &waiting, &wake) {
                 later.retry_in(RETRY);
             }
         }
@@ -599,10 +607,10 @@ fn events(fd: Arc<OwnedFd>, jobs: PathBuf, roots: Vec<i32>, wake: mpsc::Sender<i
     });
 }
 
-/// Waits on a thread of its own for job `id`'s lock, which a look found
-/// held with a transfer to make, and wakes the watcher once it frees. False
-/// when it can't, for a timed look instead: its lock file gone or not to be
-/// opened, or [`WAITERS`] waiting already. One a job, as one is enough.
+/// Waits on a thread of its own for a lock a look found held, and wakes the
+/// watcher once it frees. False when it can't, for a timed look instead:
+/// its lock file gone or not to be opened, or [`WAITERS`] waiting already.
+/// One a lock, as one is enough.
 ///
 /// The wait is exclusive, as a look's lock is: a shared one would end while
 /// readers still held it, and the look find it busy again at once. It holds
@@ -612,22 +620,28 @@ fn events(fd: Arc<OwnedFd>, jobs: PathBuf, roots: Vec<i32>, wake: mpsc::Sender<i
 /// is let go, the folder still there or not.
 fn wait_for_lock(
     cfg: &Config,
-    id: &str,
-    waiting: &Arc<Mutex<HashSet<String>>>,
+    busy: Busy,
+    waiting: &Arc<Mutex<HashSet<Busy>>>,
     wake: &mpsc::Sender<io::Result<()>>,
 ) -> bool {
-    let mut ids = waiting.lock().unwrap_or_else(PoisonError::into_inner);
-    if ids.contains(id) {
+    let mut locks = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    if locks.contains(&busy) {
         return true;
     }
-    if ids.len() >= WAITERS {
+    if locks.len() >= WAITERS {
         return false;
     }
-    let Ok(file) = Job::new(cfg, id).existing_lock_file() else {
+    let file = match &busy {
+        Busy::Job(id) => Job::new(cfg, id).existing_lock_file(),
+        Busy::Usage => fs::OpenOptions::new()
+            .append(true)
+            .open(cfg.jobs.join(".usage.lock")),
+    };
+    let Ok(file) = file else {
         return false;
     };
-    ids.insert(id.to_owned());
-    let (id, waiting, wake) = (id.to_owned(), Arc::clone(waiting), wake.clone());
+    locks.insert(busy.clone());
+    let (waiting, wake) = (Arc::clone(waiting), wake.clone());
     std::thread::spawn(move || {
         if Held::lock(file).is_err() {
             // A wait that failed: the next look comes on the timer instead.
@@ -636,7 +650,7 @@ fn wait_for_lock(
         waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+            .remove(&busy);
         let _ = wake.send(Ok(()));
     });
     true

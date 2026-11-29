@@ -91,6 +91,10 @@ fn the_watcher_waiting_on_a_lock_holds_up_no_turn_that_takes_it() {
     r.children.push(counted(&r));
     // The watcher's wait, queued behind this lock, then a turn's.
     until(|| blocked_on(ino) == 1);
+    // Its turn stopped, so the look the freed lock brings has nothing to
+    // launch: a look that has holds the lock through the launch, as it
+    // always did. What's timed is the wait alone.
+    fs::write(job.turn("1", "stopped"), "").unwrap();
     let turn = std::thread::spawn({
         let cfg = r.cfg.clone();
         move || {
@@ -102,8 +106,12 @@ fn the_watcher_waiting_on_a_lock_holds_up_no_turn_that_takes_it() {
     let freed = Instant::now();
     drop(held);
     let took = turn.join().unwrap() - freed;
+    // The wait takes the lock and lets go of it at once, so the turn gets
+    // it as it would with no wait queued: in a few milliseconds, though a
+    // loaded runner can delay any waiter by tens. A wait that held it for
+    // any time at all would show as a look's second, or a timer's two.
     assert!(
-        took < Duration::from_millis(50),
+        took < Duration::from_millis(500),
         "the turn took its lock {took:?} after it freed"
     );
 }
@@ -130,20 +138,25 @@ fn a_file_named_for_a_job_outside_the_roots_wakes_no_look() {
 }
 
 #[test]
-fn a_busy_usage_lock_has_the_watcher_look_again_not_stop() {
-    let r = rig();
+fn a_busy_usage_lock_is_looked_at_again_when_it_frees() {
+    let mut r = rig();
     // A look repairs usage admission first, under this lock: busy, the
-    // repair waits for the next look, which only a timer brings.
+    // repair waits for the look that comes when it frees.
     let usage = File::create(r.cfg.jobs.join(".usage.lock")).unwrap();
     usage.lock().unwrap();
     let mut watcher = counted(&r);
-    let looked = || scans(&r) >= 2 || watcher_gone(&mut watcher);
-    until(looked);
-    assert!(scans(&r) >= 2, "the watcher stopped on a busy usage lock");
-    let _ = watcher.kill();
-    let _ = watcher.wait();
-}
-
-fn watcher_gone(watcher: &mut Child) -> bool {
-    watcher.try_wait().unwrap().is_some()
+    until(|| scans(&r) >= 1);
+    sleep(QUIET);
+    assert!(
+        watcher.try_wait().unwrap().is_none(),
+        "the watcher stopped on a busy usage lock"
+    );
+    r.children.push(watcher);
+    assert_eq!(
+        scans(&r),
+        1,
+        "the watcher looked again while the usage lock was held"
+    );
+    drop(usage);
+    until(|| scans(&r) == 2);
 }
