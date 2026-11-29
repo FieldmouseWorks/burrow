@@ -7,7 +7,8 @@
 //! head whose run never gives a verdict would cost a whole-check
 //! evaluation (8-10 GiB) every hour, for ever. After [`LIMIT`] such runs
 //! the head's build isn't run again, and the answer says so: a new head
-//! starts its count again, and a verdict clears it.
+//! starts its count again, and a proof's verdict clears it (a prepare's
+//! ready is none).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;

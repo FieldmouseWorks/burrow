@@ -726,6 +726,34 @@ fn a_head_whose_build_never_gives_a_verdict_is_run_a_bounded_number_of_times() {
 }
 
 #[test]
+fn a_ready_prepare_is_no_verdict_and_clears_no_count() {
+    let r = rig();
+    // Two proofs with no verdict, a prepare that's ready, a third proof
+    // with none: the head has had its runs.
+    r.script(&[
+        Ended::Exited(BROKE),
+        Ended::Exited(BROKE),
+        Ended::Exited(PASSED),
+        Ended::Exited(BROKE),
+    ]);
+    for _ in 0..2 {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(got["slot"], false, "built already: {got}");
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(why.contains("isn't run again on this head"), "{why}");
+    assert_eq!(r.started().len(), 4);
+}
+
+#[test]
 fn a_reason_from_a_worker_is_one_bounded_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");

@@ -443,12 +443,9 @@ impl Producer {
             };
             let ran = self.run(&run_id(), &spec, work)?;
             match ran.ended {
-                Ended::Exited(PASSED) => {
-                    self.strikes.clear(&key);
-                    why.push(format!("{name} is built already"));
-                }
+                // Ready is no verdict: only a proof's clears the count.
+                Ended::Exited(PASSED) => why.push(format!("{name} is built already")),
                 Ended::Exited(FAILED) => {
-                    self.strikes.clear(&key);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
