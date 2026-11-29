@@ -429,6 +429,151 @@ fn query_provenance(build_store: &str, store_path: &str) -> Option<String> {
     None
 }
 
+fn evaluate_outputs(
+    flake: &Path,
+    system: &str,
+    entries: &[gate::PlanEntry],
+    roots: &Path,
+) -> Result<Vec<EvaluatedOutput>> {
+    let indices: Vec<usize> = (0..entries.len()).collect();
+    let side = memory::side();
+    let results = memory::parallel(&indices, &side, |&i, slot| -> Result<EvaluatedOutput> {
+        let entry = &entries[i];
+        let what = &entry.what;
+        let out_started = Instant::now();
+        let o = slot.output(
+            gate::evaluate(flake, system, &format!("entry = {i};")),
+            &format!("evaluating {what}"),
+        )?;
+        let out_ms = elapsed_ms(out_started);
+        if !verdict::passed("nix eval", o.status)? {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            return Err(failed(format!(
+                "evaluation of {what} failed: {}",
+                stderr.trim()
+            )));
+        }
+        if entry.nixos {
+            return Ok(EvaluatedOutput {
+                what: what.clone(),
+                check: entry.check,
+                name: entry.name.clone(),
+                nixos: true,
+                drv: None,
+                eval_ms: out_ms,
+            });
+        }
+        let drv = serde_json::from_slice::<gate::EvalOut>(&o.stdout)?
+            .drv
+            .unwrap_or_default();
+        let none = || failed(format!("evaluating {what} gave no derivation"));
+        if drv.is_empty() {
+            return Err(none());
+        }
+        if let Err(e) = root(&drv, &roots.join(i.to_string())) {
+            let has = output(cmd("nix-store", &["--check-validity", &drv]))?;
+            return Err(if has.status.success() { e } else { none() });
+        }
+        Ok(EvaluatedOutput {
+            what: what.clone(),
+            check: entry.check,
+            name: entry.name.clone(),
+            nixos: false,
+            drv: Some(drv),
+            eval_ms: out_ms,
+        })
+    });
+
+    let mut evaluated = Vec::with_capacity(results.len());
+    for res in results {
+        evaluated.push(res?);
+    }
+    Ok(evaluated)
+}
+
+fn probe_stores(
+    unique_check_drvs: &[String],
+    build_store: Option<&str>,
+    nix_cfg: &str,
+    store_dir: &str,
+) -> Result<(BTreeMap<String, super::graph::DrvNode>, StoreFacts)> {
+    if unique_check_drvs.is_empty() {
+        return Ok((BTreeMap::new(), StoreFacts::default()));
+    }
+    let mut show_cmd = cmd("nix", &["derivation", "show", "-r"]);
+    show_cmd.args(unique_check_drvs.iter().map(|d| format!("{d}^*")));
+    if !nix_cfg.is_empty() {
+        show_cmd.env("NIX_CONFIG", nix_cfg);
+    }
+    let drv_json = checked(show_cmd)?;
+    let graph = parse_derivations(&drv_json, store_dir)?;
+
+    // Run dry-run first against local store + configured build store +
+    // upstream substituters (respecting signature verification) so absent
+    // outputs are skipped before querying local path-info.
+    let mut dry_cmd = cmd("nix", &["build", "--dry-run", "--no-link"]);
+    dry_cmd.args(unique_check_drvs.iter().map(|d| format!("{d}^*")));
+    if !nix_cfg.is_empty() {
+        dry_cmd.env("NIX_CONFIG", nix_cfg);
+    }
+    dry_cmd.stdin(Stdio::null());
+    let dry_out = output(dry_cmd)?;
+    if !dry_out.status.success() {
+        return Err(err(format!(
+            "nix build --dry-run failed ({}): {}",
+            dry_out.status,
+            String::from_utf8_lossy(&dry_out.stderr).trim()
+        )));
+    }
+    let dry = parse_dry_run(&String::from_utf8_lossy(&dry_out.stderr));
+
+    let local_candidates = local_query_candidates(&graph, &dry);
+    let local_paths = query_path_info(None, &local_candidates, nix_cfg, store_dir)?;
+
+    let mut build_store_paths = BTreeSet::new();
+    let mut build_store_provenance = BTreeMap::new();
+    if let Some(url) = build_store {
+        let cached_check_output_paths: Vec<String> = unique_check_drvs
+            .iter()
+            .filter(|d| !dry.to_build.contains(d.as_str()))
+            .filter_map(|d| graph.get(d))
+            .flat_map(|n| n.outputs.values().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        match query_path_info(Some(url), &cached_check_output_paths, nix_cfg, store_dir) {
+            Ok(found) => build_store_paths = found,
+            Err(e) => eprintln!("warning: build store {url} query failed (continuing cold): {e}"),
+        }
+        for drv in unique_check_drvs {
+            if dry.to_build.contains(drv) {
+                continue;
+            }
+            if let Some(node) = graph.get(drv) {
+                for out_path in node.outputs.values() {
+                    if build_store_paths.contains(out_path)
+                        && !build_store_provenance.contains_key(out_path)
+                        && let Some(run) = query_provenance(url, out_path)
+                    {
+                        build_store_provenance.insert(out_path.clone(), run);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((
+        graph,
+        StoreFacts {
+            local_paths,
+            build_store_paths,
+            build_store_provenance,
+            cold_drvs: dry.to_build,
+            fetched_paths: dry.to_fetch,
+        },
+    ))
+}
+
 /// Evaluate the flake once under `eval-apart`, query local and build stores,
 /// and return the computed [`GatePlan`].
 pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
@@ -486,166 +631,32 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         }
     };
 
-    let indices: Vec<usize> = (0..raw_plan.entries.len()).collect();
-    let side = memory::side();
-    let results = memory::parallel(&indices, &side, |&i, slot| -> Result<EvaluatedOutput> {
-        let entry = &raw_plan.entries[i];
-        let what = &entry.what;
-        let out_started = Instant::now();
-        let o = slot.output(
-            gate::evaluate(&flake, &system, &format!("entry = {i};")),
-            &format!("evaluating {what}"),
-        )?;
-        let out_ms = elapsed_ms(out_started);
-        if !verdict::passed("nix eval", o.status)? {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            return Err(failed(format!(
-                "evaluation of {what} failed: {}",
-                stderr.trim()
-            )));
-        }
-        if entry.nixos {
-            return Ok(EvaluatedOutput {
-                what: what.clone(),
-                check: entry.check,
-                name: entry.name.clone(),
-                nixos: true,
-                drv: None,
-                eval_ms: out_ms,
-            });
-        }
-        let drv = serde_json::from_slice::<gate::EvalOut>(&o.stdout)?
-            .drv
-            .unwrap_or_default();
-        let none = || failed(format!("evaluating {what} gave no derivation"));
-        if drv.is_empty() {
-            return Err(none());
-        }
-        if let Err(e) = root(&drv, &roots.join(i.to_string())) {
-            let has = output(cmd("nix-store", &["--check-validity", &drv]))?;
-            return Err(if has.status.success() { e } else { none() });
-        }
-        Ok(EvaluatedOutput {
-            what: what.clone(),
-            check: entry.check,
-            name: entry.name.clone(),
-            nixos: false,
-            drv: Some(drv),
-            eval_ms: out_ms,
-        })
-    });
-
-    let mut evaluated = Vec::with_capacity(results.len());
-    for res in results {
-        evaluated.push(res?);
-    }
+    let evaluated = evaluate_outputs(&flake, &system, &raw_plan.entries, &roots)?;
     let eval_ms = elapsed_ms(eval_started);
     let eval_outputs_sum_ms: u64 = evaluated.iter().map(|o| o.eval_ms).sum();
 
-    // Query stores for every unskipped check's derivation closure.
     let store_started = Instant::now();
     let nix_cfg =
         effective_nix_config(opts.build_store.as_deref(), opts.build_store_key.as_deref());
-    let check_drvs: Vec<String> = evaluated
+    let unique_check_drvs: Vec<String> = evaluated
         .iter()
         .filter(|o| o.check && o.name.as_deref().is_none_or(|n| !opts.skip.contains(n)))
         .filter_map(|o| o.drv.clone())
-        .collect();
-    let unique_check_drvs: Vec<String> = check_drvs
-        .iter()
-        .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-
     let store_dir = unique_check_drvs
         .first()
         .and_then(|d| Path::new(d).parent().map(|p| s(p).to_owned()))
         .unwrap_or_else(|| nix_store_dir(&nix_cfg));
     let substituters = active_substituters(&nix_cfg);
 
-    let (graph, store_facts) = if unique_check_drvs.is_empty() {
-        (BTreeMap::new(), StoreFacts::default())
-    } else {
-        let mut show_cmd = cmd("nix", &["derivation", "show", "-r"]);
-        show_cmd.args(unique_check_drvs.iter().map(|d| format!("{d}^*")));
-        if !nix_cfg.is_empty() {
-            show_cmd.env("NIX_CONFIG", &nix_cfg);
-        }
-        let drv_json = checked(show_cmd)?;
-        let graph = parse_derivations(&drv_json, &store_dir)?;
-
-        // Run dry-run first against local store + configured build store +
-        // upstream substituters (respecting signature verification) so absent
-        // outputs are skipped before querying local path-info.
-        let mut dry_cmd = cmd("nix", &["build", "--dry-run", "--no-link"]);
-        dry_cmd.args(unique_check_drvs.iter().map(|d| format!("{d}^*")));
-        if !nix_cfg.is_empty() {
-            dry_cmd.env("NIX_CONFIG", &nix_cfg);
-        }
-        dry_cmd.stdin(Stdio::null());
-        let dry_out = output(dry_cmd)?;
-        if !dry_out.status.success() {
-            return Err(err(format!(
-                "nix build --dry-run failed ({}): {}",
-                dry_out.status,
-                String::from_utf8_lossy(&dry_out.stderr).trim()
-            )));
-        }
-        let dry = parse_dry_run(&String::from_utf8_lossy(&dry_out.stderr));
-
-        let local_candidates = local_query_candidates(&graph, &dry);
-        let local_paths = query_path_info(None, &local_candidates, &nix_cfg, &store_dir)?;
-
-        let mut build_store_paths = BTreeSet::new();
-        let mut build_store_provenance = BTreeMap::new();
-        if let Some(url) = opts.build_store.as_deref() {
-            let cached_check_output_paths: Vec<String> = unique_check_drvs
-                .iter()
-                .filter(|d| !dry.to_build.contains(d.as_str()))
-                .filter_map(|d| graph.get(d))
-                .flat_map(|n| n.outputs.values().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            match query_path_info(Some(url), &cached_check_output_paths, &nix_cfg, &store_dir) {
-                Ok(found) => {
-                    build_store_paths = found;
-                }
-                Err(e) => {
-                    eprintln!("warning: build store {url} query failed (continuing cold): {e}");
-                }
-            }
-            // Fetch optional provenance metadata for cached checks present in
-            // the build store.
-            for drv in &unique_check_drvs {
-                if dry.to_build.contains(drv) {
-                    continue;
-                }
-                if let Some(node) = graph.get(drv) {
-                    for out_path in node.outputs.values() {
-                        if build_store_paths.contains(out_path)
-                            && !build_store_provenance.contains_key(out_path)
-                            && let Some(run) = query_provenance(url, out_path)
-                        {
-                            build_store_provenance.insert(out_path.clone(), run);
-                        }
-                    }
-                }
-            }
-        }
-
-        (
-            graph,
-            StoreFacts {
-                local_paths,
-                build_store_paths,
-                build_store_provenance,
-                cold_drvs: dry.to_build,
-                fetched_paths: dry.to_fetch,
-            },
-        )
-    };
+    let (graph, store_facts) = probe_stores(
+        &unique_check_drvs,
+        opts.build_store.as_deref(),
+        &nix_cfg,
+        &store_dir,
+    )?;
     let store_query_ms = elapsed_ms(store_started);
 
     let timing = PlanTiming {

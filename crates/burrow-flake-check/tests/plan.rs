@@ -356,6 +356,74 @@ impl Drop for RealEnv {
     }
 }
 
+fn assert_first_cold_plan_and_collect(plan1: &Value) -> (String, Vec<String>) {
+    assert_eq!(plan1["contract"], "burrow-flake-plan/v1");
+    assert_eq!(plan1["summary"]["nothing_to_build"], false);
+    assert_eq!(plan1["summary"]["checks_to_build"], 3);
+    assert_eq!(plan1["summary"]["leg_count"], 3);
+    assert_eq!(plan1["legs"].as_array().unwrap().len(), 3);
+
+    // shared-lib must be in shared_cold (plan job) and in NO leg's cold_drvs.
+    let shared_cold = plan1["shared_cold"].as_array().unwrap();
+    assert_eq!(
+        shared_cold.len(),
+        1,
+        "expected 1 shared cold drv: {shared_cold:?}"
+    );
+    let shared_drv = shared_cold[0]["drv"].as_str().unwrap().to_owned();
+    assert!(shared_drv.ends_with("-shared-lib.drv"), "{shared_drv}");
+    assert_eq!(
+        shared_cold[0]["needed_by"],
+        serde_json::json!(["crate-a", "crate-b"])
+    );
+
+    let mut leg_drvs: Vec<String> = Vec::new();
+    let mut seen_cold: BTreeSet<String> = BTreeSet::new();
+    for leg in plan1["legs"].as_array().unwrap() {
+        for d in leg["drvs"].as_array().unwrap() {
+            leg_drvs.push(d.as_str().unwrap().to_owned());
+        }
+        for d in leg["cold_drvs"].as_array().unwrap() {
+            let ds = d.as_str().unwrap().to_owned();
+            assert_ne!(
+                ds, shared_drv,
+                "shared cold dep must not be built by any leg"
+            );
+            assert!(
+                seen_cold.insert(ds.clone()),
+                "duplicate cold drv across legs: {ds}"
+            );
+        }
+    }
+    assert_eq!(leg_drvs.len(), 3);
+
+    // Per-output and total eval timings are recorded separately from build/queue wait.
+    assert!(plan1["timing"]["eval_ms"].is_u64());
+    assert!(plan1["timing"]["discovery_ms"].is_u64());
+    assert!(plan1["timing"]["store_query_ms"].is_u64());
+    assert!(plan1["timing"]["build_ms"].is_null());
+    assert!(plan1["timing"]["queue_wait_ms"].is_null());
+    for out in plan1["outputs"].as_array().unwrap() {
+        assert!(out["eval_ms"].is_u64());
+    }
+    (shared_drv, leg_drvs)
+}
+
+fn assert_all_cached_with_provenance(plan2: &Value, expected_run: &str) {
+    assert_eq!(plan2["summary"]["nothing_to_build"], true, "{plan2}");
+    assert_eq!(plan2["summary"]["cached_checks"], 3);
+    assert_eq!(plan2["summary"]["checks_to_build"], 0);
+    assert_eq!(plan2["summary"]["shared_cold_drvs"], 0);
+    assert_eq!(plan2["summary"]["leg_count"], 0);
+    assert!(plan2["legs"].as_array().unwrap().is_empty());
+    assert!(plan2["shared_cold"].as_array().unwrap().is_empty());
+    for check in plan2["checks"].as_array().unwrap() {
+        assert_eq!(check["status"], "cached");
+        assert_eq!(check["cache_source"], "build_store");
+        assert_eq!(check["built_by"], expected_run);
+    }
+}
+
 /// Design test + shared cold dep + provenance + single-crate change:
 /// 1. Plan a tree with two checks sharing a cold dependency (`shared-lib`) and
 ///    one independent check (`solo`): `shared-lib` is assigned only to the
@@ -406,96 +474,22 @@ fn plan_shared_cold_design_test_and_single_crate_change() {
 "#
     );
     let flake = env.make_flake("repo", &flake_v1);
+    let run_url = "https://github.com/owner/repo/actions/runs/101";
 
     // --- Plan 1: empty local store + empty HTTP build store ---
     let (s1, l1, x1) = env.fresh_state();
     let (plan1, _bytes1, digest1) = env.run_plan(&flake, &s1, &l1, &x1, &["--max-legs", "40"], &[]);
-    assert_eq!(plan1["contract"], "burrow-flake-plan/v1");
-    assert_eq!(plan1["summary"]["nothing_to_build"], false);
-    assert_eq!(plan1["summary"]["checks_to_build"], 3);
-    // Dynamic leg count: min(3, 40) == 3.
-    assert_eq!(plan1["summary"]["leg_count"], 3);
-    assert_eq!(plan1["legs"].as_array().unwrap().len(), 3);
-
-    // shared-lib must be in shared_cold (plan job) and in NO leg's cold_drvs.
-    let shared_cold = plan1["shared_cold"].as_array().unwrap();
-    assert_eq!(
-        shared_cold.len(),
-        1,
-        "expected 1 shared cold drv: {shared_cold:?}"
-    );
-    let shared_drv = shared_cold[0]["drv"].as_str().unwrap().to_owned();
-    assert!(shared_drv.ends_with("-shared-lib.drv"), "{shared_drv}");
-    assert_eq!(
-        shared_cold[0]["needed_by"],
-        serde_json::json!(["crate-a", "crate-b"])
-    );
-
-    let mut leg_drvs: Vec<String> = Vec::new();
-    let mut seen_cold: BTreeSet<String> = BTreeSet::new();
-    for leg in plan1["legs"].as_array().unwrap() {
-        for d in leg["drvs"].as_array().unwrap() {
-            leg_drvs.push(d.as_str().unwrap().to_owned());
-        }
-        for d in leg["cold_drvs"].as_array().unwrap() {
-            let ds = d.as_str().unwrap().to_owned();
-            assert_ne!(
-                ds, shared_drv,
-                "shared cold dep must not be built by any leg"
-            );
-            assert!(
-                seen_cold.insert(ds.clone()),
-                "duplicate cold drv across legs: {ds}"
-            );
-        }
-    }
-    assert_eq!(leg_drvs.len(), 3);
-
-    // Per-output and total eval timings are recorded separately from build/queue wait.
-    assert!(plan1["timing"]["eval_ms"].is_u64());
-    assert!(plan1["timing"]["discovery_ms"].is_u64());
-    assert!(plan1["timing"]["store_query_ms"].is_u64());
-    assert!(plan1["timing"]["build_ms"].is_null());
-    assert!(plan1["timing"]["queue_wait_ms"].is_null());
-    for out in plan1["outputs"].as_array().unwrap() {
-        assert!(out["eval_ms"].is_u64());
-    }
+    let (shared_drv, leg_drvs) = assert_first_cold_plan_and_collect(&plan1);
 
     // Carry out Plan 1: build shared_cold first, then legs, and publish to HTTP build store.
-    env.build_and_publish(
-        &s1,
-        &l1,
-        &x1,
-        &[shared_drv],
-        Some("https://github.com/owner/repo/actions/runs/101"),
-    );
-    env.build_and_publish(
-        &s1,
-        &l1,
-        &x1,
-        &leg_drvs,
-        Some("https://github.com/owner/repo/actions/runs/101"),
-    );
+    env.build_and_publish(&s1, &l1, &x1, &[shared_drv], Some(run_url));
+    env.build_and_publish(&s1, &l1, &x1, &leg_drvs, Some(run_url));
 
     // --- Plan 2 (THE DESIGN TEST): clear local store completely, re-plan same tree ---
     env.clear_store();
     let (s2, l2, x2) = env.fresh_state();
     let (plan2, _bytes2, digest2) = env.run_plan(&flake, &s2, &l2, &x2, &["--max-legs", "40"], &[]);
-    assert_eq!(plan2["summary"]["nothing_to_build"], true, "{plan2}");
-    assert_eq!(plan2["summary"]["cached_checks"], 3);
-    assert_eq!(plan2["summary"]["checks_to_build"], 0);
-    assert_eq!(plan2["summary"]["shared_cold_drvs"], 0);
-    assert_eq!(plan2["summary"]["leg_count"], 0);
-    assert!(plan2["legs"].as_array().unwrap().is_empty());
-    assert!(plan2["shared_cold"].as_array().unwrap().is_empty());
-    for check in plan2["checks"].as_array().unwrap() {
-        assert_eq!(check["status"], "cached");
-        assert_eq!(check["cache_source"], "build_store");
-        assert_eq!(
-            check["built_by"],
-            "https://github.com/owner/repo/actions/runs/101"
-        );
-    }
+    assert_all_cached_with_provenance(&plan2, run_url);
     assert_eq!(plan2["tree"]["git_tree"], plan1["tree"]["git_tree"]);
     assert_ne!(digest1, digest2);
 

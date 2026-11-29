@@ -321,28 +321,67 @@ fn topo_sort_shared(
     (ordered, roots)
 }
 
-/// Compute the complete, deterministic [`GatePlan`] from evaluated outputs,
-/// derivation graph, and store facts.
-pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
-    if inputs.max_legs == 0 {
-        return Err(err("max_legs must be at least 1"));
+struct ClassifiedChecks {
+    checks: Vec<PlannedCheck>,
+    check_cold_sets: BTreeMap<String, BTreeSet<String>>,
+    cold_consumers: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn classify_cached_check(
+    name: String,
+    out: &EvaluatedOutput,
+    drv: String,
+    drv_outputs: BTreeMap<String, String>,
+    store_facts: &StoreFacts,
+) -> PlannedCheck {
+    let mut output_cache_sources = BTreeMap::new();
+    let mut distinct_sources = BTreeSet::new();
+    for (out_name, path) in &drv_outputs {
+        let src = if store_facts.local_paths.contains(path) {
+            CacheSource::Local
+        } else if store_facts.build_store_paths.contains(path) {
+            CacheSource::BuildStore
+        } else {
+            CacheSource::Substituter
+        };
+        output_cache_sources.insert(out_name.clone(), src);
+        distinct_sources.insert(src);
     }
+    let cache_source = match distinct_sources.len() {
+        0 => None,
+        1 => distinct_sources.into_iter().next(),
+        _ => Some(CacheSource::Mixed),
+    };
+    let built_by = drv_outputs
+        .values()
+        .find_map(|p| store_facts.build_store_provenance.get(p).cloned());
+    PlannedCheck {
+        name,
+        what: out.what.clone(),
+        drv,
+        outputs: drv_outputs,
+        eval_ms: out.eval_ms,
+        status: CheckStatus::Cached,
+        cache_source,
+        output_cache_sources,
+        built_by,
+        cold_drvs: Vec::new(),
+        shared_cold_drvs: Vec::new(),
+        leg_cold_drvs: Vec::new(),
+        cost: 0,
+        assigned_leg: None,
+    }
+}
 
-    let mut unknown_outputs = inputs.unknown_outputs;
-    unknown_outputs.sort();
-    unknown_outputs.dedup();
-
-    let mut outputs = inputs.outputs;
-    outputs.sort_by(|a, b| a.what.cmp(&b.what));
-
-    let mut available_paths: BTreeSet<String> = BTreeSet::new();
-    available_paths.extend(inputs.store_facts.local_paths.iter().cloned());
-    available_paths.extend(inputs.store_facts.build_store_paths.iter().cloned());
-    available_paths.extend(inputs.store_facts.fetched_paths.iter().cloned());
-
-    // Build initial check entries sorted by check name.
-    let mut checks: Vec<PlannedCheck> = Vec::new();
-    let mut check_cold_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+fn classify_checks(
+    outputs: &[EvaluatedOutput],
+    skipped: &BTreeSet<String>,
+    graph: &BTreeMap<String, DrvNode>,
+    store_facts: &StoreFacts,
+    available_paths: &BTreeSet<String>,
+) -> ClassifiedChecks {
+    let mut checks = Vec::new();
+    let mut check_cold_sets = BTreeMap::new();
     let mut cold_consumers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for out in outputs.iter().filter(|o| o.check) {
@@ -351,13 +390,12 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
             .clone()
             .unwrap_or_else(|| out.what.rsplit('.').next().unwrap_or(&out.what).to_owned());
         let drv = out.drv.clone().unwrap_or_default();
-        let drv_outputs = inputs
-            .graph
+        let drv_outputs = graph
             .get(&drv)
             .map(|n| n.outputs.clone())
             .unwrap_or_default();
 
-        if inputs.skipped.contains(&name) {
+        if skipped.contains(&name) {
             checks.push(PlannedCheck {
                 name,
                 what: out.what.clone(),
@@ -377,50 +415,15 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
             continue;
         }
 
-        let cold_set = cold_closure_for_check(
-            &drv,
-            &inputs.graph,
-            &inputs.store_facts.cold_drvs,
-            &available_paths,
-        );
+        let cold_set = cold_closure_for_check(&drv, graph, &store_facts.cold_drvs, available_paths);
         if cold_set.is_empty() {
-            let mut output_cache_sources = BTreeMap::new();
-            let mut distinct_sources = BTreeSet::new();
-            for (out_name, path) in &drv_outputs {
-                let src = if inputs.store_facts.local_paths.contains(path) {
-                    CacheSource::Local
-                } else if inputs.store_facts.build_store_paths.contains(path) {
-                    CacheSource::BuildStore
-                } else {
-                    CacheSource::Substituter
-                };
-                output_cache_sources.insert(out_name.clone(), src);
-                distinct_sources.insert(src);
-            }
-            let cache_source = match distinct_sources.len() {
-                0 => None,
-                1 => distinct_sources.into_iter().next(),
-                _ => Some(CacheSource::Mixed),
-            };
-            let built_by = drv_outputs
-                .values()
-                .find_map(|p| inputs.store_facts.build_store_provenance.get(p).cloned());
-            checks.push(PlannedCheck {
+            checks.push(classify_cached_check(
                 name,
-                what: out.what.clone(),
+                out,
                 drv,
-                outputs: drv_outputs,
-                eval_ms: out.eval_ms,
-                status: CheckStatus::Cached,
-                cache_source,
-                output_cache_sources,
-                built_by,
-                cold_drvs: Vec::new(),
-                shared_cold_drvs: Vec::new(),
-                leg_cold_drvs: Vec::new(),
-                cost: 0,
-                assigned_leg: None,
-            });
+                drv_outputs,
+                store_facts,
+            ));
         } else {
             for cold_drv in &cold_set {
                 cold_consumers
@@ -448,18 +451,26 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
         }
     }
     checks.sort_by(|a, b| a.name.cmp(&b.name));
+    ClassifiedChecks {
+        checks,
+        check_cold_sets,
+        cold_consumers,
+    }
+}
 
-    // Shared cold derivations: needed by more than one check.
+fn extract_shared_cold(
+    cold_consumers: &BTreeMap<String, BTreeSet<String>>,
+    graph: &BTreeMap<String, DrvNode>,
+) -> (BTreeSet<String>, Vec<SharedColdDrv>) {
     let shared_set: BTreeSet<String> = cold_consumers
         .iter()
         .filter_map(|(drv, users)| (users.len() > 1).then_some(drv.clone()))
         .collect();
-    let (shared_ordered, shared_roots) = topo_sort_shared(&shared_set, &inputs.graph);
-    let shared_cold: Vec<SharedColdDrv> = shared_ordered
+    let (shared_ordered, shared_roots) = topo_sort_shared(&shared_set, graph);
+    let shared_cold = shared_ordered
         .into_iter()
         .map(|drv| {
-            let (name, drv_outputs) = inputs
-                .graph
+            let (name, drv_outputs) = graph
                 .get(&drv)
                 .map(|n| (n.name.clone(), n.outputs.clone()))
                 .unwrap_or_else(|| (builds::name(&drv), BTreeMap::new()));
@@ -477,9 +488,121 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
             }
         })
         .collect();
+    (shared_set, shared_cold)
+}
 
-    // Exclude shared cold derivations from per-leg cold work and collect the
-    // remaining checks whose own derivation still needs building on a leg.
+fn assign_legs(
+    checks: &mut [PlannedCheck],
+    mut leg_candidates: Vec<usize>,
+    max_legs: usize,
+) -> Vec<PlannedLeg> {
+    let leg_count = leg_candidates.len().min(max_legs);
+    if leg_count == 0 {
+        return Vec::new();
+    }
+    // Longest Processing Time first (LPT): heaviest cold checks placed first.
+    leg_candidates.sort_by(|&a, &b| {
+        checks[b]
+            .cost
+            .cmp(&checks[a].cost)
+            .then_with(|| checks[a].name.cmp(&checks[b].name))
+            .then_with(|| checks[a].drv.cmp(&checks[b].drv))
+    });
+
+    struct Bucket {
+        cost: u64,
+        check_indices: Vec<usize>,
+    }
+    let mut buckets: Vec<Bucket> = (0..leg_count)
+        .map(|_| Bucket {
+            cost: 0,
+            check_indices: Vec::new(),
+        })
+        .collect();
+
+    for idx in leg_candidates {
+        let best = (0..buckets.len())
+            .min_by_key(|&b| (buckets[b].cost, buckets[b].check_indices.len(), b))
+            .unwrap();
+        buckets[best].cost += checks[idx].cost;
+        buckets[best].check_indices.push(idx);
+    }
+
+    for b in &mut buckets {
+        b.check_indices
+            .sort_by(|&a, &c| checks[a].name.cmp(&checks[c].name));
+    }
+    buckets.sort_by(|a, b| {
+        b.cost.cmp(&a.cost).then_with(|| {
+            let a_first = a
+                .check_indices
+                .first()
+                .map(|&i| checks[i].name.as_str())
+                .unwrap_or("");
+            let b_first = b
+                .check_indices
+                .first()
+                .map(|&i| checks[i].name.as_str())
+                .unwrap_or("");
+            a_first.cmp(b_first)
+        })
+    });
+
+    let mut legs = Vec::with_capacity(buckets.len());
+    for (i, bucket) in buckets.into_iter().enumerate() {
+        let leg_num = i + 1;
+        let mut leg_checks = Vec::with_capacity(bucket.check_indices.len());
+        let mut leg_drvs = Vec::with_capacity(bucket.check_indices.len());
+        let mut leg_cold: BTreeSet<String> = BTreeSet::new();
+        for idx in bucket.check_indices {
+            checks[idx].assigned_leg = Some(leg_num);
+            leg_checks.push(checks[idx].name.clone());
+            leg_drvs.push(checks[idx].drv.clone());
+            leg_cold.extend(checks[idx].leg_cold_drvs.iter().cloned());
+        }
+        legs.push(PlannedLeg {
+            leg: leg_num,
+            cost: bucket.cost,
+            checks: leg_checks,
+            drvs: leg_drvs,
+            cold_drvs: leg_cold.into_iter().collect(),
+        });
+    }
+    legs
+}
+
+/// Compute the complete, deterministic [`GatePlan`] from evaluated outputs,
+/// derivation graph, and store facts.
+pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
+    if inputs.max_legs == 0 {
+        return Err(err("max_legs must be at least 1"));
+    }
+
+    let mut unknown_outputs = inputs.unknown_outputs;
+    unknown_outputs.sort();
+    unknown_outputs.dedup();
+
+    let mut outputs = inputs.outputs;
+    outputs.sort_by(|a, b| a.what.cmp(&b.what));
+
+    let mut available_paths: BTreeSet<String> = BTreeSet::new();
+    available_paths.extend(inputs.store_facts.local_paths.iter().cloned());
+    available_paths.extend(inputs.store_facts.build_store_paths.iter().cloned());
+    available_paths.extend(inputs.store_facts.fetched_paths.iter().cloned());
+
+    let ClassifiedChecks {
+        mut checks,
+        check_cold_sets,
+        cold_consumers,
+    } = classify_checks(
+        &outputs,
+        &inputs.skipped,
+        &inputs.graph,
+        &inputs.store_facts,
+        &available_paths,
+    );
+    let (shared_set, shared_cold) = extract_shared_cold(&cold_consumers, &inputs.graph);
+
     let mut leg_candidates: Vec<usize> = Vec::new();
     for (idx, check) in checks.iter_mut().enumerate() {
         if check.status != CheckStatus::Build {
@@ -489,15 +612,8 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
             .get(&check.name)
             .cloned()
             .unwrap_or_default();
-        let mut check_shared = Vec::new();
-        let mut check_leg = Vec::new();
-        for d in cold_set {
-            if shared_set.contains(&d) {
-                check_shared.push(d);
-            } else {
-                check_leg.push(d);
-            }
-        }
+        let (check_shared, check_leg): (Vec<_>, Vec<_>) =
+            cold_set.into_iter().partition(|d| shared_set.contains(d));
         check.shared_cold_drvs = check_shared;
         check.cost = check_leg.len() as u64;
         check.leg_cold_drvs = check_leg;
@@ -506,93 +622,17 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
         }
     }
 
-    // Dynamic leg count: min(derivations_to_build, max_legs), 0 when none.
-    let leg_count = leg_candidates.len().min(inputs.max_legs);
-    let mut legs: Vec<PlannedLeg> = Vec::with_capacity(leg_count);
-
-    if leg_count > 0 {
-        // Longest Processing Time first (LPT): heaviest cold checks placed first.
-        leg_candidates.sort_by(|&a, &b| {
-            checks[b]
-                .cost
-                .cmp(&checks[a].cost)
-                .then_with(|| checks[a].name.cmp(&checks[b].name))
-                .then_with(|| checks[a].drv.cmp(&checks[b].drv))
-        });
-
-        struct Bucket {
-            cost: u64,
-            check_indices: Vec<usize>,
-        }
-        let mut buckets: Vec<Bucket> = (0..leg_count)
-            .map(|_| Bucket {
-                cost: 0,
-                check_indices: Vec::new(),
-            })
-            .collect();
-
-        for idx in leg_candidates {
-            let best = (0..buckets.len())
-                .min_by_key(|&b| (buckets[b].cost, buckets[b].check_indices.len(), b))
-                .unwrap();
-            buckets[best].cost += checks[idx].cost;
-            buckets[best].check_indices.push(idx);
-        }
-
-        for b in &mut buckets {
-            b.check_indices
-                .sort_by(|&a, &c| checks[a].name.cmp(&checks[c].name));
-        }
-        buckets.sort_by(|a, b| {
-            b.cost.cmp(&a.cost).then_with(|| {
-                let a_first = a
-                    .check_indices
-                    .first()
-                    .map(|&i| checks[i].name.as_str())
-                    .unwrap_or("");
-                let b_first = b
-                    .check_indices
-                    .first()
-                    .map(|&i| checks[i].name.as_str())
-                    .unwrap_or("");
-                a_first.cmp(b_first)
-            })
-        });
-
-        for (i, bucket) in buckets.into_iter().enumerate() {
-            let leg_num = i + 1;
-            let mut leg_checks = Vec::with_capacity(bucket.check_indices.len());
-            let mut leg_drvs = Vec::with_capacity(bucket.check_indices.len());
-            let mut leg_cold: BTreeSet<String> = BTreeSet::new();
-            for idx in bucket.check_indices {
-                checks[idx].assigned_leg = Some(leg_num);
-                leg_checks.push(checks[idx].name.clone());
-                leg_drvs.push(checks[idx].drv.clone());
-                leg_cold.extend(checks[idx].leg_cold_drvs.iter().cloned());
-            }
-            legs.push(PlannedLeg {
-                leg: leg_num,
-                cost: bucket.cost,
-                checks: leg_checks,
-                drvs: leg_drvs,
-                cold_drvs: leg_cold.into_iter().collect(),
-            });
-        }
-    }
+    let legs = assign_legs(&mut checks, leg_candidates, inputs.max_legs);
 
     // Defensive check of core disjointness invariant: no derivation in two legs
     // and no shared cold derivation in any leg.
     debug_assert!({
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut ok = true;
-        for leg in &legs {
-            for d in &leg.cold_drvs {
-                if shared_set.contains(d) || !seen.insert(d.as_str()) {
-                    ok = false;
-                }
-            }
-        }
-        ok
+        legs.iter().all(|leg| {
+            leg.cold_drvs
+                .iter()
+                .all(|d| !shared_set.contains(d) && seen.insert(d.as_str()))
+        })
     });
 
     let cached_checks = checks

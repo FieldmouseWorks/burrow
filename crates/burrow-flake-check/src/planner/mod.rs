@@ -257,25 +257,26 @@ pub(crate) fn parse_max_legs(raw: &str, source: &str) -> Result<usize> {
     Ok(n)
 }
 
-/// Parse `plan` CLI arguments with environment fallbacks.
-pub(crate) fn parse_args<F>(args: &[String], mut env_var: F) -> Result<Option<PlanOptions>>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+#[derive(Default)]
+struct CliOverrides {
+    flake: PathBuf,
+    system: Option<String>,
+    max_legs: Option<usize>,
+    skip: Vec<String>,
+    skip_seen: bool,
+    build_store: Option<String>,
+    build_store_key: Option<String>,
+    out: Option<PathBuf>,
+    digest_out: Option<PathBuf>,
+    roots_dir: Option<PathBuf>,
+    tree_override: Option<String>,
+}
 
-    let mut flake = PathBuf::from(".");
-    let mut system: Option<String> = None;
-    let mut max_legs_cli: Option<usize> = None;
-    let mut skip_cli: Vec<String> = Vec::new();
-    let mut skip_seen = false;
-    let mut build_store_cli: Option<String> = None;
-    let mut build_store_key_cli: Option<String> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut digest_out: Option<PathBuf> = None;
-    let mut roots_dir: Option<PathBuf> = None;
-    let mut tree_override: Option<String> = None;
-
+fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
+    let mut cli = CliOverrides {
+        flake: PathBuf::from("."),
+        ..CliOverrides::default()
+    };
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -287,52 +288,54 @@ where
         };
         match arg {
             "-h" | "--help" => return Ok(None),
-            "--flake" => flake = PathBuf::from(next(&mut i, "--flake")?),
-            "--system" => system = Some(next(&mut i, "--system")?),
+            "--flake" => cli.flake = PathBuf::from(next(&mut i, "--flake")?),
+            "--system" => cli.system = Some(next(&mut i, "--system")?),
             "--max-legs" => {
                 let v = next(&mut i, "--max-legs")?;
-                max_legs_cli = Some(parse_max_legs(&v, "--max-legs")?);
+                cli.max_legs = Some(parse_max_legs(&v, "--max-legs")?);
             }
             "--skip" => {
-                skip_seen = true;
-                skip_cli.push(next(&mut i, "--skip")?);
+                cli.skip_seen = true;
+                cli.skip.push(next(&mut i, "--skip")?);
             }
             "--build-store" => {
-                let v = next(&mut i, "--build-store")?;
-                let trimmed = v.trim().to_owned();
-                build_store_cli = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
+                let trimmed = next(&mut i, "--build-store")?.trim().to_owned();
+                cli.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
             }
             "--build-store-key" => {
-                let v = next(&mut i, "--build-store-key")?;
-                let trimmed = v.trim().to_owned();
-                build_store_key_cli = (!trimmed.is_empty()).then_some(trimmed);
+                let trimmed = next(&mut i, "--build-store-key")?.trim().to_owned();
+                cli.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
             }
-            "--out" => out = Some(PathBuf::from(next(&mut i, "--out")?)),
-            "--digest-out" => digest_out = Some(PathBuf::from(next(&mut i, "--digest-out")?)),
-            "--roots-dir" => roots_dir = Some(PathBuf::from(next(&mut i, "--roots-dir")?)),
+            "--out" => cli.out = Some(PathBuf::from(next(&mut i, "--out")?)),
+            "--digest-out" => cli.digest_out = Some(PathBuf::from(next(&mut i, "--digest-out")?)),
+            "--roots-dir" => cli.roots_dir = Some(PathBuf::from(next(&mut i, "--roots-dir")?)),
             "--tree" => {
-                let v = next(&mut i, "--tree")?;
-                let trimmed = v.trim().to_owned();
+                let trimmed = next(&mut i, "--tree")?.trim().to_owned();
                 if trimmed.is_empty() {
                     return Err(err("--tree requires a non-empty value"));
                 }
-                tree_override = Some(trimmed);
+                cli.tree_override = Some(trimmed);
             }
-            other if other.starts_with('-') => {
-                return Err(err(format!("unknown flag {other:?}")));
-            }
-            positional => {
-                if flake == Path::new(".") {
-                    flake = PathBuf::from(positional);
-                } else {
-                    return Err(err(format!("unexpected argument {positional:?}")));
-                }
-            }
+            other if other.starts_with('-') => return Err(err(format!("unknown flag {other:?}"))),
+            positional if cli.flake == Path::new(".") => cli.flake = PathBuf::from(positional),
+            positional => return Err(err(format!("unexpected argument {positional:?}"))),
         }
         i += 1;
     }
+    Ok(Some(cli))
+}
 
-    let max_legs = match max_legs_cli {
+/// Parse `plan` CLI arguments with environment fallbacks.
+pub(crate) fn parse_args<F>(args: &[String], mut env_var: F) -> Result<Option<PlanOptions>>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let Some(cli) = parse_cli_flags(args)? else {
+        return Ok(None);
+    };
+    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+
+    let max_legs = match cli.max_legs {
         Some(n) => n,
         None => {
             if let Some(v) = non_empty(env_var("BURROW_MAX_LEGS")) {
@@ -346,40 +349,36 @@ where
     };
 
     let mut skip = BTreeSet::new();
-    if skip_seen {
-        for item in &skip_cli {
-            for name in item.split_whitespace() {
-                skip.insert(name.to_owned());
-            }
+    if cli.skip_seen {
+        for item in &cli.skip {
+            skip.extend(item.split_whitespace().map(str::to_owned));
         }
     } else if let Some(v) = non_empty(env_var("SKIP")) {
-        for name in v.split_whitespace() {
-            skip.insert(name.to_owned());
-        }
+        skip.extend(v.split_whitespace().map(str::to_owned));
     }
 
-    let build_store = build_store_cli.or_else(|| {
+    let build_store = cli.build_store.or_else(|| {
         non_empty(env_var("BUILDS_SUBSTITUTER"))
             .or_else(|| non_empty(env_var("BUILDS")))
             .filter(|u| !builds::normalize_url(u).is_empty())
     });
 
-    let build_store_key = build_store_key_cli.or_else(|| {
+    let build_store_key = cli.build_store_key.or_else(|| {
         non_empty(env_var("BURROW_BUILDS_PUBLIC_KEY"))
             .or_else(|| non_empty(env_var("BUILDS_PUBLIC_KEY")))
     });
 
     Ok(Some(PlanOptions {
-        flake,
-        system,
+        flake: cli.flake,
+        system: cli.system,
         max_legs,
         skip,
         build_store,
         build_store_key,
-        out,
-        digest_out,
-        roots_dir,
-        tree_override,
+        out: cli.out,
+        digest_out: cli.digest_out,
+        roots_dir: cli.roots_dir,
+        tree_override: cli.tree_override,
     }))
 }
 
