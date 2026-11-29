@@ -271,9 +271,10 @@ see [README.md](../README.md).
 - **`probe`** (`burrow.probe`): `burrow-probe`: read-only questions about the
   box, asked as an issue labelled `probe` in a private repo
   (`burrow.probe.repo`) and answered there in seconds, with no agent:
-  `memory`, `units`, `journal UNIT SINCE UNTIL`, `rc`, `queue`, `why OWNER/REPO#N`, `deployed`,
-  `oom [SINCE]`, one a line, above any `---` rule (a signature under it is
-  left be). No shell, journals only of the units on its allowlist, every
+  `memory`, `units`, `crashes EXE [SINCE]`, `journal UNIT SINCE UNTIL`, `queue`,
+  `why OWNER/REPO#N`, `deployed`, `contains REPO COMMIT`,
+  `hotspots OWNER/REPO [SINCE]`, `usage [SINCE] [--totals]`, `oom [SINCE]`, one
+  a line, above any `---` rule (a signature under it is left be). No shell, journals only of the units on its allowlist, every
   answer through a secret scrubber before it's posted, and only `authors` get
   answers. `burrow-probe ask QUESTION` answers one on the box itself.
 - **`dashboard`** (`burrow.dashboard`): The machine's own web app, for your
@@ -389,40 +390,31 @@ see [README.md](../README.md).
 
 ## Review and landing
 
-- **`autoland`** (`burrow.autoland`): The PR steward for every repo you own:
-  an AI reviewer checks each ready PR through its GitHub connector (Codex on
-  the owner's ChatGPT account, set up once per repo), agent jobs settle every
-  finding, red check and
-  conflict with its base (what a job says it did goes up only once its push is
-  the PR's head, and one whose PR someone else pushes to stands down), and
-  once the reviewer finds nothing in the head's own change and CI is green on
-  the head it merges and deletes the branch. A PR pushed again keeps its place:
-  its reviews and fix jobs wait in line by when it was opened, not when its
-  latest head came. A repo can land through
-  [Conary](https://github.com/FieldmouseWorks/Conary)'s merge train instead
-  (`train`, on `burrow.ledger`): settled PRs are merged onto the default
-  branch together, and land once CI is green on that, a red batch split to
-  find the PR that broke it. One-way paths get an automated judge; only what can't
-  be undone waits for you, in one issue, and what the pipeline itself is stuck
-  on goes to an agent job through proj's inbox. Watches each repo's Renovate
-  dashboard too: an update stuck there without a PR (waiting days, or
-  erroring) goes to an agent job, and to that inbox if it's still there a day
-  later. So does each flaky test a gate quarantines
-  ([docs/flaky-tests.md](flaky-tests.md)): an agent job fixes it, which
-  lifts the quarantine. Keeps every repo at
-  [docs/repo-baseline.md](repo-baseline.md). Repos in `shadow` have
-  Conary's landing flow, the steward's replacement, decide beside each pass
-  without acting (`cn flow compare`, in `autoland-shadow@`'s journal after
-  each pass), showing where the two part before a repo switches over.
-  A shadowed repo in `burrow.landing.conaryd` switches with one live
-  setting, `settings landing OWNER/REPO conaryd` (and back with `steward`):
-  burrow-landing hands it over once the one letting go has nothing at work
-  there, and the two never land it at once
-  ([docs/landing.md](landing.md)).
+- **`autoland`** (`burrow.autoland`): What Conary's landing flow, in
+  conaryd, lands every repo you own with: an AI reviewer checks each ready PR
+  through its GitHub connector (Codex on the owner's ChatGPT account, set up
+  once per repo), fix jobs settle every finding, red check and conflict with
+  its base, and once the reviewer finds nothing in the head's own change and
+  CI is green on the head the flow merges and deletes the branch. A repo can
+  land through [Conary](https://github.com/FieldmouseWorks/Conary)'s merge
+  train instead (`train`, on `burrow.ledger`): settled PRs are merged onto
+  the default branch together, and land once CI is green on that, a red batch
+  split to find the PR that broke it. One-way paths get an automated judge.
+  Each repo in `shadow` gets a flow configuration of its own, rendered from
+  its settings here; one in `burrow.landing.conaryd` is given to conaryd
+  with one live setting, `settings landing OWNER/REPO conaryd`, and
+  burrow-landing hands it over once nothing is left at work there
+  ([docs/landing.md](landing.md)). A repo conaryd isn't given is landed by
+  nobody. The steward that landed them, and kept up each repo's settings,
+  Renovate dashboard, flaky tests, baseline and branches, is gone
+  (burrow#1310); upkeep's own pass brings those back (burrow#1302 to
+  burrow#1305).
   `plugins.fix.enable` (off) runs Conary's fix plugin and its broker
   (`crates/burrow-fix`): the flow's fixes run as proj jobs on the fixing role
   (`plugins.fix.role`), one live fix a PR, stopped when the flow's request
-  is; it needs `burrow.ledger.controllerUser`. `plugins.job.enable` (off)
+  is. A restart of the broker leaves its jobs at work and re-adopts them,
+  and the flow's request made again is answered from its job; it needs
+  `burrow.ledger.controllerUser`. `plugins.job.enable` (off)
   has the same broker serve the flow's `job` kind through a plugin of its
   own: a PR the flow can't settle, handed to the stuck role
   (`plugins.job.role`) as one proj job a PR, with the handoff and answer
@@ -514,9 +506,9 @@ see [README.md](../README.md).
   only the issue events about issues with some titles; one told issues has an
   issue's event's pass look at that issue alone (`issueNumbers`, the inbox's),
   rather than list every one. A repo's pass runs beside its handler's full
-  pass, never folded into it (the steward's full pass yields after a slice),
-  and a handler can yield to another (`yieldTo`, the steward's
-  continuations): the two go in the order their passes fell due, and neither
+  pass, never folded into it (a full pass may yield after a slice), and a
+  handler can yield to another (`yieldTo`, as the steward's continuations
+  did): the two go in the order their passes fell due, and neither
   starts one while one of the other's runs. A turn ending and the
   passes' own wake-ups (a settle delay, a review that hasn't come) kick them
   locally, and so does a switch that changes a handler's
@@ -526,22 +518,19 @@ see [README.md](../README.md).
   for deliveries GitHub never resends and repos too new to have a hook.
 - **`watchdog`** (`burrow.watchdog`): `burrow-watchdog`: work that has stopped
   moving gets a look before anyone has to notice it. Each source keeps a file
-  of what it waits on now and by when that should be over: the steward, every
-  open PR's wait as its status says it (`stallAfterMinutes`, longer for a
-  hold), due at once when one of its steps has failed three times in a row;
-  proj, every job's turn waiting in line (`proj.stallAfterMinutes`), running
+  of what it waits on now and by when that should be over: proj, every job's turn waiting in line (`proj.stallAfterMinutes`), running
   past its timeout, awaiting GitHub past `awaitHours`, or ended without
   saying what comes next or in a failure (at once). Past a deadline it kicks
   that item's pass (one kick for all that share it, and none again when the
   run it started fails), then hands
   every stall that's ready to one agent job ahead of proj's line, then puts
-  what's still stuck on the steward's stuck issue, whose own `--unstick` job
-  takes it from there. A job of its own that's still waiting for a slot once
+  what's still stuck to you, as a notice: the stuck issue the steward
+  published, and its `--unstick` job, are gone with it until their
+  publisher (burrow#1302). A job of its own that's still waiting for a slot once
   none of its stalls need it (they cleared, or went on to the issue) is
   withdrawn (`proj withdraw`, which ends a job only while its turn waits for a
   slot, so one that has started is never stopped), so it never takes a slot
-  for nothing. You hear only of what that issue can't take: the steward itself
-  stuck, no steward, or that issue's own job stuck. A job that finds one
+  for nothing. A job that finds one
   legitimately slow gives it more time, once, with a reason. While proj says
   an engine is out of usage, it holds what only that engine can move (a
   turn in proj's line, a wait its source says is on a job using it) and not
@@ -658,8 +647,9 @@ see [README.md](../README.md).
   (offers go to you: flashing is yours) and daily `rustup update`.
 - **`house`** (`burrow.house`): `house-sync` (when the blocks change, and on
   each repo's pushes to its default branch): every repo's copies of the house
-  blocks (the house rules, [house/rules.md](../house/rules.md), and the Pull
-  requests section, [house/prs.md](../house/prs.md), each between its markers in
+  blocks (the house rules, [house/rules.md](../house/rules.md), the Pull
+  requests section, [house/prs.md](../house/prs.md), and the shared review
+  rules, [house/review.md](../house/review.md), each between its markers in
   AGENTS.md) kept the same as burrow's, as one PR per repo when a block
   changes. Broken markers, and repos it couldn't get through, go to the owner
   through `notify`; a pass GitHub's rate limit holds off is booked again for

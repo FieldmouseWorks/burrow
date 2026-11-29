@@ -1,6 +1,9 @@
-//! What a run remembers of trees it built and VM-tested, for a day: a tree
-//! that failed to build isn't tried again, nor a VM test run again on a
-//! tree it passed or failed. A forced run (`--force`) remembers nothing.
+//! What a run remembers of trees it built, VM-tested, and tried to activate:
+//! a tree that failed to build isn't tried again for a day, nor a VM test
+//! run again on a tree it passed or failed for a day, and a main or bump
+//! that failed activation and reverted isn't tried again until main or an
+//! input it was built from changes. A forced run (`--force`) remembers
+//! nothing.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -102,6 +105,32 @@ impl Memo<'_> {
             "check-results",
             &format!("{check}:{tree} {} {}", result.word(), epoch()),
         )
+    }
+
+    /// Whether `(main, HEAD^{tree})` failed activation and reverted before.
+    /// Remembered without expiry until `main` or an input changes (or
+    /// `--force` forgets what failed before).
+    pub fn activation_failed(&self, main: &str) -> bool {
+        if self.force {
+            return false;
+        }
+        let Some(tree) = self.tree("HEAD") else {
+            return false;
+        };
+        let key = format!("{main}:{tree}");
+        lines(self.cfg, "activation-failed").any(|l| l.trim() == key)
+    }
+
+    /// Record that `(main, HEAD^{tree})` failed activation and reverted.
+    pub fn failed_activation(&self, main: &str) -> Result<(), Broke> {
+        let Some(tree) = self.tree("HEAD") else {
+            return Ok(());
+        };
+        let key = format!("{main}:{tree}");
+        if lines(self.cfg, "activation-failed").any(|l| l.trim() == key) {
+            return Ok(());
+        }
+        append(self.cfg, "activation-failed", &key)
     }
 
     pub(crate) fn tree(&self, commit: &str) -> Option<String> {

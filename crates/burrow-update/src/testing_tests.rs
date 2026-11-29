@@ -67,11 +67,12 @@ pub const BRANCH: &str = "box-update";
 ///
 /// - switch puts T/current-system at the system it's given, keeping the
 ///   one before (T/previous) for --abort to go back to, and exits with
-///   T/switch-rc's code when there is one (3 or 4 changing nothing, as
-///   a downgrade's and a pending switch's refusals); confirm fails with
-///   T/confirm-fails there. With T/replaced there (another's switch
-///   pending in place of the one they're told), --abort and confirm exit
-///   4 changing nothing.
+///   T/switch-rc's code when there is one (1, 3 or 4 changing nothing, as
+///   a pre-activation error, a downgrade's and a pending switch's refusals;
+///   5 activating and failing); confirm fails with T/confirm-fails there.
+///   With T/replaced there (another's switch pending in place of the one
+///   they're told), --abort and confirm exit 4 changing nothing; with
+///   T/abort-fails there, --abort exits 1 changing nothing.
 /// - health snapshots, and compares unhealthy, saying T/unhealthy, when
 ///   that's there, or healthy, then T/excused when that's there.
 /// - notify keeps what it opens (only `--handled`) and closes in T/notices,
@@ -128,7 +129,13 @@ esac
 case "$*" in *'#checks.'*)
   echo "ran $*"
   echo "a VM test's log" >&2
+  disconnect=
+  if [ -f "$HOME/check-disconnects" ]; then rm -f "$HOME/check-disconnects"; disconnect=1; fi
   if [ -e "$HOME/after-check" ]; then mv "$HOME/after-check" "$HOME/after-check.now"; sh "$HOME/after-check.now"; rm "$HOME/after-check.now"; fi
+  if [ -n "$disconnect" ]; then
+    echo "error: read of 32768 bytes: Connection reset by peer" >&2
+    exit 1
+  fi
   [ ! -e "$HOME/check-fails" ] || exit 1
   if [ -e "$HOME/check-flaky" ]; then rm "$HOME/check-flaky"; exit 1; fi
   ref=$(printf '%s\n' "$*" | sed -n 's|.*git+file://\([^?]*\)?rev=\([0-9a-f]*\)#.*|\1 \2|p')
@@ -229,6 +236,7 @@ printf 'switch %s\n' "$*" >>"$T/calls"
 case $1 in
   --abort)
     [ ! -e "$T/replaced" ] || { echo "another is pending, not $2" >&2; exit 4; }
+    [ ! -e "$T/abort-fails" ] || { echo "revert failed" >&2; exit 1; }
     [ ! -e "$T/previous" ] || ln -sfn "$(cat "$T/previous")" "$T/current-system"
     echo "taken back"
     exit 0 ;;
@@ -236,7 +244,7 @@ case $1 in
     echo "switching to $2, to confirm within $BURROW_CONFIRM_WITHIN"
     echo "a switch's own words" >&2
     rc=$(cat "$T/switch-rc" 2>/dev/null || echo 0)
-    case $rc in 3|4) exit "$rc" ;; esac
+    case $rc in 1|3|4) exit "$rc" ;; esac
     readlink -f "$T/current-system" >"$T/previous"
     ln -sfn "$2" "$T/current-system"
     exit "$rc" ;;

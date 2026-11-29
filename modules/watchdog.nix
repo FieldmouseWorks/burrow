@@ -1,10 +1,9 @@
 # watchdog: work that has stopped moving gets a look before anyone has to
-# notice it (crates/burrow-watchdog). Each source (the steward's open PRs, say)
+# notice it (crates/burrow-watchdog). Each source (proj's jobs, say)
 # keeps a watch file of what it waits on and by when that should have moved
 # on. Past that, the watchdog kicks the item's pass, then hands it to a
-# Claude job, then to the steward's stuck issue, whose own job (proj run
-# --unstick) takes it from there. The owner hears only what that can't take:
-# with no steward, when the steward is what's stuck, or when that job is.
+# Claude job, then to the owner, as a notice (the stuck issue's publisher,
+# the steward's pass, is gone: burrow#1302 brings one back).
 # It's a burrow-events handler: a source kicks it when its items change, its
 # job's end kicks it, and it books its own next pass at the next deadline.
 # No timer, and no GitHub calls of its own.
@@ -33,9 +32,10 @@ let
     app = if config.burrow.github.machineApp == null then null else config.burrow.github.machineApp.name;
     inherit (config.burrow.events) kick;
     escalateAfter = cfg.escalateAfterMinutes * 60;
-    # The stuck issue is the steward's to publish (autoland/repos.py), on the
-    # pass this kicks.
-    stewardKick = if autoland then "autoland" else null;
+    # The stuck issue had the steward's pass publish it; with the steward
+    # gone (burrow#1310) nothing does until its own publisher (burrow#1302),
+    # so an escalation is an owner notice.
+    stewardKick = null;
     labels = if autoland then { inherit (config.burrow.autoland.labels) owner hold; } else null;
     notify = lib.optionalString (config.burrow.tools ? notify) (lib.getExe config.burrow.tools.notify);
     inherit (config.burrow) owner;
@@ -126,7 +126,7 @@ in
     };
     systemd.tmpfiles.settings.burrow.${dir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
 
-    burrow.claude.machineMd = lib.mkOrder 1060 ''
+    burrow.claude.referenceMd = lib.mkOrder 1060 ''
       ## Stalls
 
       `burrow-watchdog` watches what the pipeline waits on (${lib.concatStringsSep ", " (lib.attrNames cfg.sources)}) and, past

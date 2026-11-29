@@ -35,6 +35,7 @@ let
     echo "$*" >>/tmp/cn-calls
     echo "$CONARY_REVIEWERS" >/tmp/cn-reviewers
     echo "$CONARY_REVIEW_AUTHORS" >/tmp/cn-review-authors
+    echo "$CONARY_REVIEW_ADAPTER" >/tmp/cn-review-adapter
     echo "''${GH_TOKEN:-none} ''${CONARY_TOKEN_COMMAND:-none}" >/tmp/cn-auth
     case $1 in
       init) touch "$CONARY_LEDGER/anchor" ;;
@@ -126,6 +127,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the connector's posts are the reviewer's word, recorded unattested"):
         assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]\n"
+        # In the connector's own protocol, which cn's default isn't.
+        assert machine.succeed("cat /tmp/cn-review-adapter") == "codex\n"
 
     with subtest("as the user, cn has gh's login for every repo"):
         assert machine.succeed("cat /tmp/cn-auth") == "gho_stand_in none\n", machine.succeed("cat /tmp/cn-auth")
@@ -135,6 +138,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("rm /tmp/cn-calls")
         machine.succeed("systemctl start burrow-ledger.service")
         assert calls() == ["sync sam/a sam/b kim/c"], calls()
+        machine.succeed("journalctl --sync")
         machine.succeed("journalctl -u burrow-ledger.service | grep -F 'syncing 3 repos in one cn sync'")
 
     with subtest("as the machine's own App, cn asks for each repo's token, and never has the user's login"):
@@ -211,6 +215,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("rm /tmp/cn-calls")
         machine.fail("systemctl start burrow-ledger.service")
         assert calls() == ["sync sam/a sam/b kim/c"], calls()
+        machine.succeed("journalctl --sync")
         machine.succeed("journalctl -u burrow-ledger.service | grep -F \"couldn't sync sam/b: sam/b went wrong\"")
         machine.fail("test -e /var/lib/burrow/ledger/wake.json")
 
@@ -218,6 +223,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("rm /tmp/cn-outcomes /tmp/cn-calls && touch /tmp/gh-fail-sam")
         machine.fail("systemctl start burrow-ledger.service")
         assert calls() == ["sync kim/c"], calls()
+        machine.succeed("journalctl --sync")
         machine.succeed("journalctl -u burrow-ledger.service | grep -F \"couldn't list sam's repos\"")
   '';
 }

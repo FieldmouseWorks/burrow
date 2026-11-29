@@ -38,7 +38,7 @@ and conformance harness:
 - [modules/agents/engines.nix](../modules/agents/engines.nix) —
   the `burrow.agents.engines` schema (how each engine gets its own microVM
   image, systemd `agent.credential`, and filtered egress proxy).
-- [checks/agents.nix](../checks/agents.nix) — how `lib.engineConformance` tests
+- [proofs/agents.nix](../proofs/agents.nix) — how `lib.engineConformance` tests
   an engine plugin inside its sandbox.
 
 ## 1. Implement the plugin crate (`crates/burrow-engine-<name>`)
@@ -98,9 +98,9 @@ Copy the structure of [modules/engines/antigravity.nix](../modules/engines/antig
 - Register the module in [flake.nix](../flake.nix) (`moduleFiles`, `names`, and
   its standalone evaluation check in `standalone-<name>`).
 
-## 3. Add the conformance check (`checks/agents.nix`)
+## 3. Add the conformance check (`proofs/agents.nix`)
 
-Wire a `conformance-<name>` entry in [checks/agents.nix](../checks/agents.nix)
+Wire a `conformance-<name>` entry in [proofs/agents.nix](../proofs/agents.nix)
 using `self.lib.engineConformance` with a stand-in CLI binary and placeholder
 config (never real credentials or real model IDs). This boots a microVM and
 proves both `cn plugin check` and capability isolation for your plugin.
@@ -114,11 +114,14 @@ In your machine flake (for example `remi`):
    secret file's presence so secretless builds stay green.
 3. Set `burrow.engines.<name>` (`enable`, `package`, `credentialFile`,
    `hosts`) without hard-coding model names in tracked files.
-4. Once `proj settings` accepts the new engine name (see the current routing
-   support status in [README.md](../README.md#bringing-your-own-engine)), configure
-   per-engine model/effort offers and per-role routing live through
-   `proj settings` and save a named setup (`proj engines save NAME`,
-   `proj engines use NAME`; see [docs/settings.md](settings.md) and
+4. Configure per-engine model/effort offers and per-role routing live through
+   `proj settings` — or install a pinned Nix-built package or verified release
+   artifact directly through the owner-authenticated settings write door
+   (`settings plugin install` / `update` / `remove`, publishing validated
+   `describe` models, efforts, and capabilities into role and per-job schema
+   choices after sandboxed `cn plugin check`) — and save a named setup
+   (`proj engines save NAME`, `proj engines use NAME`; see
+   [docs/settings.md](settings.md#pinned-engine-plugins) and
    [docs/settings-reference.md](settings-reference.md)).
 
 ## 5. Verify before opening a PR
@@ -130,7 +133,7 @@ cargo fmt --manifest-path crates/Cargo.toml --all -- --check
 cargo clippy --manifest-path crates/Cargo.toml -p burrow-engine-<name> --all-targets -- -D warnings
 cargo test --manifest-path crates/Cargo.toml -p burrow-engine-<name>
 nix build --no-link .#checks.x86_64-linux.standalone-<name>
-nix build --no-link .#checks.x86_64-linux.agents   # includes conformance-<name>; needs /dev/kvm
+nix build --no-link .#legacyPackages.x86_64-linux.proofs.agents   # includes conformance-<name>; needs /dev/kvm
 nix build --no-link .#checks.x86_64-linux.guidance
 ```
 
@@ -149,7 +152,8 @@ nix build --no-link .#checks.x86_64-linux.guidance
   parsing, and refusal heuristics inside `crates/burrow-engine-<name>`, never
   in `burrow-proj`, `burrow-settings`, or Conary.
 - **Current rollout status.** See
-  [README.md](../README.md#bringing-your-own-engine) for which engines `proj`
-  routes today; moving `burrow-judge`, live plugin installation (`#668`), and
-  PR review (currently Codex) onto the same swappable plugin contract is in
-  progress.
+  [README.md](../README.md#bringing-your-own-engine) for current engine
+  rollout status; live pinned plugin installation and removal live in the
+  settings authority ([docs/settings.md](settings.md#pinned-engine-plugins),
+  [docs/settings-reference.md](settings-reference.md)), while dashboard
+  presentation (`#669`) and swappable PR review plugins remain in progress.

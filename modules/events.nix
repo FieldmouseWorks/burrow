@@ -2,9 +2,8 @@
 # calls for within seconds (crates/burrow-events). Nothing here runs on a timer
 # but the hourly catch-up, for what no event reports.
 #
-# GitHub posts each repo's events to https://HOST/PATH (the steward keeps
-# every repo's hook, and its App's own for a repo just made, burrow-upkeep's
-# hook.rs); nginx passes them to burrow-events,
+# GitHub posts each repo's events to https://HOST/PATH (each repo's hook,
+# and autoland's App's own for a repo just made, burrow-upkeep's hook.rs); nginx passes them to burrow-events,
 # which checks each one's signature and starts the pass of every handler that
 # takes that event, for that repo. Things on this machine kick a handler on
 # the local port (`curl -d '' http://127.0.0.1:KICKPORT/kick/HANDLER/OWNER/REPO`),
@@ -360,10 +359,12 @@ in
       message = "burrow.events.handlers.${name}: issueNumbers tells a pass over one repo its issues, so it needs perRepo.";
     }) told;
 
-    # The repos' hooks are the steward's to keep (burrow-upkeep's hook.rs).
+    # The repos' hooks are burrow-upkeep's to keep (hook.rs), with
+    # autoland's App: the steward's passes kept them, and upkeep's own pass
+    # will (burrow#1303).
     warnings = lib.optional (!(lib.attrByPath [ "burrow" "autoland" "enable" ] false config)) ''
-      burrow.events is on without burrow.autoland, which keeps each repo's
-      webhook: GitHub's events won't reach this machine, so its passes come
+      burrow.events is on without burrow.autoland, whose App each repo's
+      webhook is kept with: GitHub's events won't reach this machine, so its passes come
       from local kicks, their own wake-ups and the hourly catch-up.
     '';
 

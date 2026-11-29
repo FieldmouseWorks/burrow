@@ -1,0 +1,43 @@
+{
+  "body": "<!-- conary-review-receipt:v1 {\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\"} -->\n\n**Review** of 0123456: 6 findings. Fix or answer each, then resolve its thread.",
+  "comments": [
+    {
+      "body": "[P1] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.",
+      "line": 11,
+      "path": "src/a.rs",
+      "side": "RIGHT"
+    },
+    {
+      "body": "[P2] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.",
+      "line": 10,
+      "path": "src/a.rs",
+      "side": "RIGHT"
+    },
+    {
+      "body": "[P0] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.\n\n(About `src/a.rs` line 29.)",
+      "line": 30,
+      "path": "src/a.rs",
+      "side": "RIGHT"
+    },
+    {
+      "body": "[P1] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.\n\n(About `old.rs` line 2.)",
+      "line": 1,
+      "path": "old.rs",
+      "side": "LEFT"
+    },
+    {
+      "body": "[P2] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.\n\n(About `src/b.rs` line 4, where the PR has no line a thread can go on.)",
+      "line": 10,
+      "path": "src/a.rs",
+      "side": "RIGHT"
+    },
+    {
+      "body": "[P2] A title\n\nWhat's wrong.\n\n**A complete fix covers:** Every caller.\n\n(About `logo.png`, where the PR has no line a thread can go on.)",
+      "line": 10,
+      "path": "src/a.rs",
+      "side": "RIGHT"
+    }
+  ],
+  "commit_id": "0123456789abcdef0123456789abcdef01234567",
+  "event": "COMMENT"
+}

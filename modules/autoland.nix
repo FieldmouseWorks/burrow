@@ -1,22 +1,25 @@
-# autoland: every PR in every repo you own goes from ready to merged on its
-# own, once a reviewer has nothing left to say (autoland/steward.py).
+# autoland: what Conary's landing flow (conaryd, autoland/landing.nix) lands
+# each repo with: the App it acts as, the repos' settings rendered into each
+# flow configuration (autoland/shadow.nix), the plugins and producers that
+# fix, judge and prove (autoland/{fix,judge,proof}.nix), the owner's review
+# door (autoland/review-ask.nix), the stage labels (autoland/labels.nix), and
+# burrow-upkeep's config, whose `token --bare` is the App's token for conaryd
+# and `cn`.
 #
 #   ready -> Codex reviews it, through its GitHub connector (the ChatGPT
 #            Codex Connector, on the owner's ChatGPT account, every push;
 #            a late one is asked for as the owner: askAsOwner)
-#         -> Claude fixes or answers every finding
+#         -> a fix job fixes or answers every finding
 #         -> it finds nothing in the head's own change, CI green on the head
-#         -> (R2 by Conary's class policy, no CI: a Claude job judges it)
+#         -> (R2 by Conary's class policy, no CI: a judge decides)
 #         -> `review-settled` status -> merged at that head -> branch deleted
 #            (a repo with `train` on: into its merge train instead, which
 #            lands it once CI passes it merged onto trunk with the PRs ahead
-#            of it; autoland/train.py)
+#            of it)
 #
-# A draft is work in progress: nothing happens to it until it's ready. The
-# owner only sees what needs them, in one issue: what a judge job couldn't
-# decide, outside contributions. What's stuck goes to a Claude job, through
-# proj's inbox. It also keeps every
-# repo's settings at the baseline (docs/repo-baseline.md), new repos included.
+# A repo conaryd isn't given (burrow.landing.conaryd and its live setting)
+# is landed by nobody. The steward that landed them before conaryd, and its
+# upkeep passes, are gone (FieldmouseWorks/burrow#1310).
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -25,36 +28,20 @@ let
   inherit (config.burrow.github) machineApp;
   account = config.users.users.${user};
   inherit (lib) mkOption types;
-  # Where a repo's pass is kicked: by the steward when it books one.
-  stewardKick = "${config.burrow.events.kick}/autoland";
-  # burrow-upkeep, what keeps up each repo besides its PRs.
+  # burrow-upkeep: the App's token, and each repo's upkeep as a library.
   burrowUpkeep = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-upkeep;
-  # burrow-brief, the briefs' policy text, which the steward's tasks read.
-  burrowBrief = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-brief;
-  # burrow-proof, what runs a proof that's a command (a repo's proofRuns).
-  burrowProof = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-proof;
-
-  # The baseline and what it links to, so the links resolve: the list is
-  # autoland/baseline-docs.json, which burrow-workflows' baseline_docs tests.
-  baselineDocs = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions
-      (map (path: ../. + "/${path}") (lib.importJSON ./autoland/baseline-docs.json));
-  };
 
   # Who Renovate is (updates/renovate-identity.nix): the App it acts as, or
   # null for the user. The email it commits as, when it has one of its own:
-  # any other author on a Renovate branch is a Claude fix (steward.py).
-  # Without one, Renovate commits as the user, like the fixes, and nothing
-  # tells them apart.
+  # any other author on a Renovate branch is someone editing it (the flow's
+  # renovate_email). Without one, Renovate commits as the user, like the
+  # fixes, and nothing tells them apart.
   renovateApp = config.burrow.updates.renovate.actor;
   renovateAuthor = config.burrow.updates.renovate.gitAuthor;
   renovateMatch = if renovateAuthor == null then null else builtins.match ".*<([^>]*)>.*" renovateAuthor;
 
-  # renovate-sweep runs here: its verdicts on majors count, and its pass is
-  # what a stalled wait on it kicks.
+  # renovate-sweep runs here: its verdicts on majors count.
   sweeping = (config.burrow.updates.enable or false) && (config.burrow.updates.renovate.enable or false);
-  watchdog = config.burrow.watchdog.enable or false;
   ledger = config.burrow.ledger;
   # The repos whose PRs land through their merge train.
   trains = lib.attrNames (lib.filterAttrs (_: r: r.train or false) cfg.repos);
@@ -62,98 +49,49 @@ let
   both = lib.concatLists (lib.mapAttrsToList (repo: rc: map (c: "${repo}'s ${c}")
     (lib.filter (c: lib.elem (lib.toLower c) (map lib.toLower (lib.attrNames (rc.proofBuilds or { }))))
       (lib.attrNames (rc.proofRuns or { })))) cfg.repos);
-  # Every setting a repo in `repos` may have: the steward's defaults, and the
-  # settings read only where they're set (branch cleanup and proof limits).
+  # Every setting a repo in `repos` may have: the defaults, and the settings
+  # read only where they're set (branch cleanup and proof limits).
   known = lib.attrNames settings.defaults ++ [ "keepBranches" "proofSlots" "proofTimeoutMinutes" "proofToolsRef" ];
   # "REPO".SETTING, for each setting a repo has that isn't one of those.
   unknown = lib.concatLists (lib.mapAttrsToList (repo: rc: map (k: "\"${repo}\".${k}")
     (lib.filter (k: !lib.elem k known) (lib.attrNames rc))) cfg.repos);
 
   # The title Renovate gives each repo's dashboard (its
-  # dependencyDashboardTitle default): the issue burrow-upkeep reads, and the
-  # one whose events start a pass.
+  # dependencyDashboardTitle default): the issue burrow-upkeep reads.
   dashboardTitle = "Dependency Dashboard";
+  # What the flow configurations (autoland/shadow.nix) and burrow-upkeep's
+  # config are rendered from.
   settings = {
     renovateEmail = if renovateMatch == null then null else lib.head renovateMatch;
     # The address Dependabot commits as, on every repo: a commit by anyone
-    # else on its branch is someone editing it (touches.py, autoland/shadow.nix).
+    # else on its branch is someone editing it (autoland/shadow.nix).
     dependabotEmail = "49699333+dependabot[bot]@users.noreply.github.com";
-    inherit (cfg) owners exclude context rulesets baselineJobs baselinePerPass;
+    inherit (cfg) context rulesets;
     app = { inherit (cfg.app) id slug; };
     inherit (cfg) authors;
-    # The bots whose PRs and comments are the steward's authors' too, by
-    # their Apps' slugs: GraphQL's logins for them, REST's without "[bot]".
-    # The machinery's App posts and pushes the steward's Claude jobs' work,
+    # The bots whose PRs and comments are the authors' too, by their Apps'
+    # slugs: GraphQL's logins for them, REST's without "[bot]". The
+    # machinery's App posts and pushes the pipeline's Claude jobs' work,
     # and Renovate's App, when it's another, opens its PRs.
     bots = lib.unique ([ "dependabot" "renovate" ] ++ lib.optional (machineApp != null) machineApp.slug
       ++ lib.optional (renovateApp != null) renovateApp.slug);
-    machinery = if machineApp == null then null else machineApp.name;
     # Its login as GitHub's record of a branch's pushes gives it, which
-    # tells a fix job's own push from anyone else's (claims.py).
+    # tells a fix job's own push from anyone else's (the flow's job_login).
     machineryLogin = if machineApp == null then null else "${machineApp.slug}[bot]";
     stateDir = "${stateDir}/autoland";
-    # The key renovate-sweep seals its verdicts on majors with (seal.py),
-    # when it runs here; without it, none counts.
+    # The key renovate-sweep seals its verdicts on majors with, when it
+    # runs here; without it, none counts.
     majorKey = if sweeping then "${stateDir}/renovate-sweep/verdict.key" else null;
-    # The longest a Renovate run goes on, when it runs here: how long after a
-    # refresh request a run may still act on it, which the steward's jobs and
-    # the watchdog's deadline have to outlast.
-    renovateRun = if sweeping then config.systemd.services.renovate.serviceConfig.TimeoutStartSec else null;
     projectsDir = config.burrow.projectsDir;
-    # proj's record of its jobs, which repos.py reads for a remade repo's.
-    inherit (config.burrow.proj) jobsDir;
-    settings = { inherit (config.burrow.settings) command; config = config.burrow.settings.file; };
     proj = "${config.burrow.tools.proj}/bin/proj";
     jobTimeout = cfg.jobTimeoutMinutes;
-    jobIdle = cfg.jobIdleMinutes;
-    # A proof build's (proofs.py): how long it may take, and the
-    # machine-wide heavy slots it takes one of, where the machine has them.
-    proofTimeout = cfg.proofTimeoutMinutes;
-    heavy = if config.burrow.cpu.enable then "${config.burrow.tools.heavy}/bin/heavy" else null;
-    # A proof run's (proofs.start_run, crates/burrow-proof): what starts,
-    # runs and ends it, the shell its command runs in, the git that makes
-    # its worktrees, and where they go, out of projectsDir and its servers.
-    proofRun = "${burrowProof}/bin/burrow-proof";
-    # The owner's door, and its record (reviewers.py), or null.
-    askAsOwner = cfg.askAsOwner.door;
+    # The shell a proofRuns command runs in.
     bash = "${pkgs.bash}/bin/bash";
-    git = "${pkgs.git}/bin/git";
-    runsDir = "${config.burrow.scratchDir}/proofs";
     owner = config.burrow.owner;
     labels = { inherit (cfg.labels) hold owner first batch waiting; };
-    notify = {
-      inherit (config.burrow.notify) repo assignee;
-      label = config.burrow.notify.label;
-    };
-    # What the pipeline is stuck on goes to proj's inbox, as an issue in
-    # notify.repo with its label, for a Claude job to take (repos.py publish),
-    # when the inbox will: notify.repo cloned in projectsDir, and the
-    # steward's App one of inbox.authors (it is: see below). Otherwise it's
-    # the owner's. It has unstickLabel too, so that job never waits in proj's
-    # line, which may be what's stuck. `command` is how the steward has the
-    # inbox forget a remade repo's issues (repos.py reset).
-    inbox = {
-      inherit (config.burrow.proj.inbox) enable labels unstickLabel authors;
-      postingAccountId = cfg.app.accountId;
-      command = if config.burrow.proj.inbox.enable then lib.getExe config.burrow.tools.proj-inbox else null;
-    };
     # Whose login Renovate runs as: its App's bot (burrow.updates.renovate.app),
     # else the user (null: one of `authors`). Its PRs and dashboards are by it.
     renovate = if renovateApp == null then null else renovateApp.login;
-    # What keeps up each repo's labels and settings, and its Renovate
-    # dashboard and flaky tests when they're on (crates/burrow-upkeep),
-    # with its config.
-    upkeep = [ "${burrowUpkeep}/bin/burrow-upkeep" "${upkeepConfig}" ];
-    # The fix job's and the judge's policy text (crates/burrow-brief), which
-    # the steward's tasks (autoland/tasks.py) hold no copy of.
-    brief = [ "${burrowBrief}/bin/burrow-brief" ];
-    # What every open PR waits on, for the stall watchdog (autoland/waits.py),
-    # and what it took past a Claude job, for the stuck issue.
-    watch = if watchdog then {
-      kick = "${config.burrow.events.kick}/watchdog";
-      escalated = "${config.burrow.watchdog.dir}/escalated.json";
-      renovateSweep = sweeping;
-    } else null;
     defaults = {
       inherit (cfg) rounds;
       handoffAfter = cfg.handoffAfterMinutes;
@@ -179,37 +117,15 @@ let
     # The merge train's status, which a repo's baseline requires while its
     # train is on and gives up once it's off, the ledger on or not.
     trainContext = ledger.trainContext;
-    # Conary's `cn` (autoland/train.py), on the ledger's own log: each PR's
-    # class (burrow.ledger.policy), and the merge train, whose ops are
-    # ledger ops. Its token command is the steward's own.
-    conary = {
-      cn = "${ledger.package}/bin/cn";
-      inherit (ledger) env;
-    };
-    # The ledger's writer `cn`, which undoes the merge that turned a default
-    # branch red when its job, or the steward, names it (autoland/repos.py's
-    # undo_red).
-    undo = lib.getExe ledger.writer;
-    repos = cfg.repos;
-    inherit (cfg) pipelineRepos leadRepos;
-    kick = stewardKick;
-    continuationKick = "${config.burrow.events.kick}/autoland-continue";
-    # What a proof would build, and whether it's built (proofs.py).
-    nix = "${config.nix.package}/bin";
-    baselineTask = ''
-      REPO is new, and doesn't meet the baseline every repo of ${config.burrow.owner}'s keeps yet. Read
-      ${baselineDocs}/docs/repo-baseline.md and bring this repo up to its "Files" section: open one PR, ready for review (not a draft), that adds
-      what's missing (CI that builds and runs the tests through the repo's flake, AGENTS.md with the house blocks and the shared
-      "Code Review Rules" section, CLAUDE.md, README, .gitignore, LICENSE if it's public) and changes
-      nothing else. For a private repo, every CI job, including the house workflow, must use the
-      machine's runner rather than billed hosted runners.${lib.optionalString (config.burrow.dispatch.fresh.enable or false) " Set the shared workflow's runner input to ${config.burrow.dispatch.fresh.label}, and install-nix to false; dispatch discovers private repos and registers isolated one-job runners automatically."}
-      ${lib.optionalString (!(config.burrow.dispatch.fresh.enable or false)) "If no machine runner is available, open an issue identifying the missing runner before leaving CI queued."}
-      Don't ask for a review or merge it: the steward does that.
-    '';
   };
+  # Conary's token command, wherever it runs as the App (conaryd and the
+  # train's `cn`): burrow-upkeep's `token --bare`, which mints
+  # the App's token for the repo Conary adds last, with the App's key
+  # (systemd's credential app-key, which each of those units is given).
+  tokenCommand = "${burrowUpkeep}/bin/burrow-upkeep ${upkeepConfig} token --bare";
 
-  # burrow-upkeep's (crates/burrow-upkeep/src/config.rs): the steward's own
-  # settings it shares, a repo's settings, and its branch watch and two
+  # burrow-upkeep's (crates/burrow-upkeep/src/config.rs): the settings it
+  # shares with the flow, a repo's settings, and its branch watch and two
   # parts, each null when it's off.
   upkeepConfig = pkgs.writeText "burrow-upkeep.json" (builtins.toJSON {
     inherit (settings) stateDir owner proj projectsDir authors bots app jobTimeout renovate;
@@ -222,8 +138,6 @@ let
       inherit (config.burrow.events) url;
       events = config.burrow.events.hookEvents;
     };
-    # Where the steward's mirrors fetch each repo from (mirror.rs).
-    git = "https://github.com";
     # Renovate's dashboards, and where a job that ticks a box on one kicks
     # Renovate to read it.
     dashboard = if cfg.dashboard.enable then {
@@ -237,7 +151,7 @@ let
     # Quarantined flaky tests, each to a Claude job: the issues titled
     # `flaky: TEST` (docs/flaky-tests.md).
     flaky = if cfg.flaky.enable then { jobTimeout = cfg.flaky.jobTimeoutMinutes; } else null;
-    # What each repo's labels say and its rules require: the steward's
+    # What each repo's labels say and its rules require: the flow's
     # status and the train's, from its App alone, and each repo's own
     # directPush, ruleset and train over the defaults.
     settle = {
@@ -255,50 +169,13 @@ let
       train = "conary/*";
     } else null;
   });
-  configFile = pkgs.writeText "autoland.json" (builtins.toJSON settings);
-  # steward.py and every module beside it, linted as they're built: all of
-  # them, so a new one can't be left behind.
-  stewardSrc = pkgs.runCommand "autoland-steward-src"
-    { nativeBuildInputs = [ pkgs.python3Packages.flake8 ]; } ''
-    mkdir $out
-    cp ${./autoland}/*.py $out/
-    flake8 --ignore E501,W503 $out
-  '';
-  # Each of them imported from the package, with this machine's settings, as
-  # part of the system's build: an import that doesn't resolve there (a
-  # module the package lacks) fails the build, not every pass once it's live.
-  # Each one is, so none can be left out.
-  stewardImports = pkgs.runCommand "autoland-steward-imports" { } ''
-    cd ${stewardSrc}
-    AUTOLAND_CONFIG=${configFile} ${pkgs.python3}/bin/python3 -I -c '
-    import importlib, pathlib, sys
-    sys.path.insert(0, ".")
-    for p in sorted(pathlib.Path(".").glob("*.py")):
-        importlib.import_module(p.stem)
-    '
-    touch $out
-  '';
-  # What a pass runs: what talks to GitHub, unpacks its tarballs and starts
-  # Claude jobs. gh and git are the machine's (github.nix): a pass's own
-  # calls pass the steward's token in GH_TOKEN, which they use as given, and
-  # the rest (`status`, a project's clone) go as the caller, its App's socket
-  # in a job's env too.
-  stewardTools = [ config.burrow.tools.gh config.programs.git.package pkgs.gnutar pkgs.coreutils config.burrow.tools.proj ];
-  # The command, with this machine's config, so `autoland-steward status`
-  # works from any shell, not only in the service. A pass gets its tools
-  # however it's started: by its units, or by hand or a Claude job
-  # (`autoland-steward kick OWNER/REPO`) with a PATH of its own.
-  steward = pkgs.writeShellScriptBin "autoland-steward" ''
-    export AUTOLAND_CONFIG=''${AUTOLAND_CONFIG:-${configFile}}
-    export PATH="${lib.makeBinPath stewardTools}''${PATH:+:$PATH}"
-    exec ${pkgs.python3}/bin/python3 -E -s ${stewardSrc}/steward.py "$@"
-  '';
   # The hooks' secret and the App's key, which burrow-upkeep reads (hook.rs,
-  # token.rs), and the steward's token.
+  # token.rs), and so Conary's token command (tokenCommand).
   credentials = [ "webhook:${config.burrow.events.secretFile}" "app-key:${cfg.app.keyFile}" ];
-  # Conary's flow beside each pass of a shadowed repo (autoland/shadow.nix).
+  # Each shadowed repo's flow configuration, its renderer and the flow's
+  # seal keys (autoland/shadow.nix).
   shadow = import ./autoland/shadow.nix {
-    inherit lib pkgs cfg settings ledger steward credentials config;
+    inherit lib pkgs cfg settings ledger config;
     flowFiles = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-flow-files;
   };
 in
@@ -310,6 +187,7 @@ in
     (import ./autoland/proof.nix inputs)
     (import ./updates/renovate-identity.nix inputs)
     ./autoland/labels.nix
+    ./autoland/red-fix.nix
     (import ./autoland/review-ask.nix inputs)
     (import ./autoland/landing.nix inputs)
     { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
@@ -324,8 +202,7 @@ in
   ];
 
   options.burrow.autoland = {
-    enable = lib.mkEnableOption "autoland, the PR steward for every repo you own";
-    configFile = lib.mkOption { type = lib.types.path; readOnly = true; internal = true; default = "/etc/burrow/autoland.json"; description = "The current steward config, read at proof restoration without a store dependency cycle."; };
+    enable = lib.mkEnableOption "autoland, what Conary's landing flow lands every repo you own with";
 
     owners = mkOption {
       type = types.listOf types.str;
@@ -419,15 +296,6 @@ in
         place first, and proj puts their pipeline jobs (the steward's Claude
         jobs, proj-inbox's issues) first in its line. A lead repo is
         pipeline work whether or not `pipelineRepos` lists it.
-      '';
-    };
-
-    dryRun = mkOption {
-      type = types.bool;
-      default = false;
-      description = ''
-        Only log what each pass would do (`autoland-steward status`), changing
-        nothing on GitHub: for a first look at a new machine's repos.
       '';
     };
 
@@ -654,13 +522,10 @@ in
       default = [ ];
       example = [ "sam/homelab" ];
       description = ''
-        Repos (OWNER/NAME) whose steward passes Conary's landing flow
-        shadows: after each pass of one, `cn flow compare` decides each of
-        its open PRs as the flow would, writing nothing, and logs those
-        decisions beside the steward's labels and status, in the journal of
-        `autoland-shadow@OWNER-NAME` (autoland/shadow.nix). Read-only: for
-        checking the flow against the steward before a repo switches over.
-        Needs a burrow.ledger.package whose `cn` has `flow compare`.
+        Repos (OWNER/NAME) that get a flow configuration of their own,
+        rendered from their settings here (autoland/shadow.nix): the one
+        conaryd lands each with. A repo in burrow.landing.conaryd must be
+        one of them.
       '';
     };
 
@@ -684,7 +549,7 @@ in
       internal = true;
       default = {
         inherit credentials;
-        token = "${steward}/bin/autoland-steward token";
+        token = tokenCommand;
         config = shadow.liveFile;
         inherit (shadow) needs judgeKey render base file;
       };
@@ -783,8 +648,8 @@ in
         splits a red one to find the PR that broke it. An R2 PR
         (burrow.ledger.policy) rides alone, landing only while the default branch is
         still the base its CI ran on. CI on the PRs themselves is optional:
-        with none, a reviewed PR goes straight in. It needs burrow.ledger,
-        isn't directPush, and has no proofJobs, proofBuilds or proofRuns yet), trainSize (the
+        with none, a reviewed PR goes straight in. It needs burrow.ledger
+        and isn't directPush. A proof runs on each PR's head before it joins), trainSize (the
         most PRs a candidate holds, 8), trainRequire (checks the train's CI
         waits for even before they report, when more than one workflow
         runs there), trainNegative (the check run of the repo's CI that runs
@@ -806,12 +671,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    system.checks = [ stewardImports ];
     # GitHub's contexts ignore case, and so does a check's match here.
     warnings = lib.concatLists (lib.mapAttrsToList (repo: rc: let
       names = kind: map lib.toLower (lib.attrNames (rc.${kind} or { }));
       shadowed = kind: does: map
-        (c: "burrow.autoland.repos.\"${repo}\".proofJobs.${c} is never used: ${c} is in its ${kind}, so the steward ${does} it itself.")
+        (c: "burrow.autoland.repos.\"${repo}\".proofJobs.${c} is never used: ${c} is in its ${kind}, so the flow's proof plugin ${does} it itself.")
         (lib.filter (c: lib.elem (lib.toLower c) (names kind)) (lib.attrNames (rc.proofJobs or { })));
     in shadowed "proofBuilds" "builds" ++ shadowed "proofRuns" "runs") cfg.repos);
     assertions = [{
@@ -831,15 +695,11 @@ in
       assertion = ledger.enable;
       message = "burrow.autoland needs burrow.ledger: each PR's class comes from Conary's policy (burrow.ledger.policy).";
     } {
-      # A proof runs on a PR's head; the train's evidence is its candidates'.
-      assertion = lib.all (r: lib.all (kind: (cfg.repos.${r}.${kind} or { }) == { }) [ "proofJobs" "proofBuilds" "proofRuns" ]) trains;
-      message = "burrow.autoland: a repo with its train on can't have proofJobs, proofBuilds or proofRuns yet.";
-    } {
       # A check is a build or a run, never both: GitHub's contexts ignore case.
       assertion = both == [ ];
       message = "burrow.autoland: a check can't be in both a repo's proofBuilds and its proofRuns: ${lib.concatStringsSep ", " both}.";
     } {
-      # One the steward doesn't read does nothing, without a word: a typo, or
+      # One nothing reads does nothing, without a word: a typo, or
       # a setting a machine takes up before its burrow has it, which drops
       # whatever it replaces (a check's proof) until the burrow catches up.
       assertion = unknown == [ ];
@@ -858,108 +718,34 @@ in
     burrow.proj.enable = true;
     burrow.notify.enable = true;
     # What the pipeline is stuck on goes to the inbox as an issue the App
-    # opens (repos.py publish).
+    # opens.
     burrow.proj.inbox.authors = [ { login = "${cfg.app.slug}[bot]"; id = cfg.app.accountId; } ];
 
-    environment.etc."burrow/autoland.json".source = configFile;
-    environment.systemPackages = [ steward ];
-
-    # Every PR's pass comes from what happens to it (burrow.events): a push, a
-    # review, a comment or CI finishing on it starts its repo's pass
-    # (autoland@OWNER-REPO), and so does a Claude job's turn ending. A pass
-    # that waits on time (a new head's settle delay, a review that hasn't
-    # come) books its repo's next one in
-    # wake.json.
-    # The full pass (settings, new repos) is burrow-events' catch-up, when it
-    # starts and hourly.
-    burrow.events.handlers.autoland = {
-      # The PR itself (opened, ready, labels, retargeted), pushes, reviews and
-      # their threads, comments (a judge's verdict), CI finishing, commit
-      # statuses (a proof's verdict), and the repo itself: made (the App's
-      # own webhook sends that, burrow-upkeep's hook.rs), renamed, archived.
-      events = [ "push" "pull_request" "pull_request_review" "pull_request_review_comment"
-        "pull_request_review_thread" "issue_comment" "check_suite" "status" "repository" ]
-        ++ lib.optional (cfg.dashboard.enable || cfg.flaky.enable) "issues";
-      # Of the issues, only Renovate's dashboard and flaky tests'
-      # (burrow-upkeep's; the flaky tool's test.rs has the title).
-      issueTitles = lib.optional cfg.dashboard.enable dashboardTitle
-        ++ lib.optional cfg.flaky.enable "flaky: *";
-      unit = "autoland";
-      wake = "${stateDir}/autoland/wake.json";
-      # Its own status tells it nothing (a job awaiting the PR does want it),
-      # nor do its own stage labels, which it puts on with that status.
-      ownStatuses = [ cfg.context ];
-      ownLabels = lib.mapAttrsToList (_: l: l.name) cfg.labels.waiting;
-    };
-    burrow.events.handlers.autoland-continue = {
-      events = [ ];
-      unit = "autoland-continue";
-      wake = "${stateDir}/autoland/continue.json";
-      # A continuation carries on a pass that yielded, sharing its lock: it
-      # and the steward's passes go in the order they fell due, neither
-      # beside the other's, so it waits only for passes booked ahead of it,
-      # and a kick, event or wake-up for at most one slice.
-      yieldTo = "autoland";
-    };
-    systemd.services = lib.genAttrs [ "autoland" "autoland@" "autoland-continue" "autoland-continue@" ] (name: {
-      description = if name == "autoland"
-        then "autoland: settle and merge every PR, keep every repo at the baseline"
-        else "autoland: settle and merge the PRs of %I";
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
-      path = stewardTools;
-      serviceConfig = {
-        Type = "oneshot";
-        User = user;
-        ExecStart = "${steward}/bin/autoland-steward"
-          + (if cfg.dryRun then " status"
-            else if lib.hasPrefix "autoland-continue" name then " continue" + lib.optionalString (lib.hasSuffix "@" name) " %I"
-            else lib.optionalString (name == "autoland@") " kick %I");
-        TimeoutStartSec = "20min";
-        Nice = 10;
-        LoadCredential = credentials;
-      };
-      # Conary's flow beside a shadowed repo's pass, once it's done.
-      unitConfig.OnSuccess = lib.optionals (lib.hasSuffix "@" name) shadow.onSuccess;
-    }) // lib.optionalAttrs (cfg.shadow != [ ]) { "autoland-shadow@" = shadow.service; }
-      // shadow.keys.services // shadow.renderer.services;
+    systemd.services = shadow.keys.services // shadow.renderer.services;
     systemd.paths = shadow.renderer.paths // shadow.keys.paths;
     users = shadow.renderer.users;
-    # The steward's state, and its clones of the repos, which are its alone.
-    # What the retired review service kept (its queue, answers, sessions and
-    # snapshots) is removed.
+    # burrow-upkeep's state. What the retired review service kept (its
+    # queue, answers, sessions and snapshots) is removed.
     systemd.tmpfiles.settings.burrow = let
       dir = mode: group: { d = { inherit mode user group; }; };
     in {
       "${stateDir}/autoland" = dir "0755" account.group;
-      # The worktrees proof runs check out (crates/burrow-proof).
-      ${settings.runsDir} = dir "0755" account.group;
-      "${stateDir}/autoland/git" = dir "0700" account.group;
       "${stateDir}/autoland/review".R = { };
       "/var/cache/autoland".R = { };
     } // shadow.renderer.tmpfiles;
 
-    burrow.watchdog.sources.autoland = {
-      file = "${settings.stateDir}/watch.json";
-      about = "The PR steward (autoland)";
-      look = "Its status on the PR says what it waits on; `autoland-steward status`, `journalctl -u autoland` and its state in ${settings.stateDir} say why.";
-      kick = "autoland";
-      # It writes on every pass, and has a full one at least hourly.
-      staleMinutes = 120;
-    };
-
-    burrow.claude.machineMd = lib.mkOrder 1050 ''
+    burrow.claude.referenceMd = lib.mkOrder 1050 ''
       ## Pull requests
 
-      Every repo of ${lib.concatStringsSep ", " cfg.owners} merges its PRs on its own, through the
-      steward (`autoland`, on every change to a PR). Open PRs ready for review, never as drafts (a
-      draft is left alone until it's ready), then leave them be:
+      The repos `settings show` says conaryd lands merge their PRs on their own, through Conary's
+      landing flow (conaryd, on every change to a PR); a repo it doesn't land, nothing lands. Open PRs
+      ready for review, never as drafts (a draft is left alone until it's ready), then leave them be:
 
       - Codex reviews every push through its GitHub connector
         (chatgpt-codex-connector[bot]): findings come as review threads, and a
         summary comment says which commit it reviewed. Fix or answer every finding
         (reply on the thread, push the fix) and resolve the thread; a push gets a new
-        review. With none, ${if cfg.askAsOwner.repos == [ ] then "the steward can't ask for one: the connector takes that ask from no App" else "in ${lib.concatStringsSep ", " cfg.askAsOwner.repos} the steward asks for one as ${config.burrow.owner} (the bare `@codex review`, once a head), since the connector takes that ask from no App. It posts it through burrow-review-ask, its one door that acts as ${config.burrow.owner}, and the only thing it ever does as them"}; a review that still doesn't come goes to ${config.burrow.owner}'s digest.
+        review. With none, ${if cfg.askAsOwner.repos == [ ] then "the flow can't ask for one: the connector takes that ask from no App" else "in ${lib.concatStringsSep ", " cfg.askAsOwner.repos} the flow asks for one as ${config.burrow.owner} (the bare `@codex review`, once a head), since the connector takes that ask from no App. It posts it through burrow-review-ask, its one door that acts as ${config.burrow.owner}, and the only thing it ever does as them"}.
       - Once it finds nothing on the head, every thread is
         resolved and CI is green on the head, it posts `${cfg.context}` and merges it, `.github/` changes included; the
         branch goes too.${lib.optionalString (trains != [ ]) ''
@@ -968,31 +754,24 @@ in
           the PRs ahead of it (`cn train show OWNER/REPO` says where it is). A `${ledger.trainContext}`
           failure on its head means it broke that merge alone: a Claude job fixes it.''}
       - A settled PR that touches a one-way path (secrets, CODEOWNERS), or
-        a repo with no CI, gets a Claude job that judges it: it lands what a revert or a
+        a repo with no CI, gets a judge: it lands what a revert or a
         follow-up can undo, and sends ${config.burrow.owner} only what can't be undone or is theirs to decide.
-        The judge doesn't merge: the steward lands the PR on its verdict. Outside a
-        steward job, in a repo the steward lands, a Claude session may merge such a PR
-        itself (squash, delete the branch) once it has made that call.
-      - In a repo conaryd lands, or one on its way to or from it (`settings show` says
-        which), only conaryd merges: no session, person or Renovate merges a PR there, whatever
-        else here says may.
+        The judge doesn't merge: the flow lands the PR on its verdict.
+      - In a repo conaryd lands, only conaryd merges: no session, person or Renovate merges a PR there,
+        whatever else here says may.
       - ${config.burrow.owner}'s standing authority: merges, GitHub settings changes and cleanup
         are pre-approved. Take the judgment call first; only a genuine one-way door
-        you can't decide waits for them, labelled `${cfg.labels.owner}` and listed in one issue
-        (so are outside contributions). A PR past ${toString cfg.rounds} review rounds isn't theirs:
+        you can't decide waits for them, labelled `${cfg.labels.owner}`. A PR past ${toString cfg.rounds} review rounds isn't theirs:
         its last findings are fixed or answered, and a judge decides.
-        `${cfg.labels.hold}` keeps the steward off a PR while it waits on something else (another
-        PR, a deploy); one waiting on ${config.burrow.owner}'s OK gets `${cfg.labels.owner}` instead, which
-        lists it for them.${lib.optionalString watchdog " A hold still on after ${toString cfg.holdStallAfterMinutes} minutes gets a Claude job's look."}
-        The steward's own labels (${lib.concatMapStringsSep ", " (x: "`${x.name}`") (lib.attrValues cfg.labels.waiting)})
+        `${cfg.labels.hold}` keeps the flow off a PR while it waits on something else (another
+        PR, a deploy); one waiting on ${config.burrow.owner}'s OK gets `${cfg.labels.owner}` instead.
+        The flow's own labels (${lib.concatMapStringsSep ", " (x: "`${x.name}`") (lib.attrValues cfg.labels.waiting)})
         say which stage of the pipeline a PR is at, one at a time, as its status does: leave them to it.
-      - A PR in a repo whose automated work is paused waits with it. To have one land
-        anyway, hand it to the steward with `settings land OWNER/REPO#N HEAD` (its full
-        head commit): it lands that head once, on every check above, and the rest of the
-        repo stays paused. Never merge it yourself or have anyone else do it instead.
-      - `autoland-steward status` shows where every open PR stands, changing nothing.
-      - Every repo, new ones too, is kept at the baseline in burrow's
-        docs/repo-baseline.md.
+      - A PR in a repo whose automated work is paused waits with it: `settings allow OWNER/REPO`
+        lets its PRs land again where conaryd lands the repo. Never merge one yourself or have
+        anyone else do it instead.
+      - `cn flow status OWNER/REPO --config ${cfg.flowConfigs}/owner/repo.json` (lowercased) shows where
+        each open PR of a repo conaryd lands stands, changing nothing.
     '';
   };
 }

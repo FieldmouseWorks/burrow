@@ -6,7 +6,7 @@
 #     switch with the dead man's switch, health-check, confirm, push to main.
 #     Breakage reverts itself and goes to a Claude job.
 #   - Renovate: dependency PRs for every repo you own, merged on green CI
-#     where the steward lands (docs/landing.md);
+#     where conaryd doesn't land (docs/landing.md);
 #     renovate-sweep gives the stuck ones to a Claude job. A repo's push to
 #     its default branch, or its Renovate PRs moving or finishing CI, start
 #     both for that repo (burrow.events); all of them go hourly, for the
@@ -281,7 +281,8 @@ let
     };
   };
   # What reads lock-age's refusal for age in Renovate's comment
-  # (autoland/lock_wait.py, the steward's too), linted as it's built.
+  # (autoland/lock_wait.py), linted as it's built. It stays, in place,
+  # until burrow#1309 ports it to Rust.
   lockWaitSrc = pkgs.runCommand "lock-wait-src" { nativeBuildInputs = [ pkgs.python3Packages.flake8 ]; } ''
     mkdir $out
     cp ${./autoland/lock_wait.py} $out/lock_wait.py
@@ -290,10 +291,11 @@ let
   lockWait = pkgs.writeShellScriptBin "lock-wait" ''
     exec ${pkgs.python3}/bin/python3 -I ${lockWaitSrc}/lock_wait.py "$@"
   '';
-  # Who lands each repo (autoland/landing.nix), read at each run of
-  # renovate-run and renovate-sweep. None without autoland, where nothing
-  # hands landing over.
+  # Who lands each repo and its flow configs (autoland/{landing,shadow}.nix);
+  # none without autoland.
   landingRecord = if autoland.enable or false then lib.attrByPath [ "burrow" "landing" "record" ] null config else null;
+  flowConfigs = if autoland.enable or false then autoland.flowConfigs or null else null;
+  flowRender = lib.optionals (autoland.enable or false) (autoland.flow.render or [ ]);
   # renovate-run (crates/burrow-renovate), with its config built in.
   renovateWake = "${cfg.renovate.dir}/wake.json";
   renovateRunConfig = pkgs.writeText "renovate-run.json" (builtins.toJSON {
@@ -308,7 +310,7 @@ let
       inherit (cfg.renovate) owners;
       ghToken = "${tools.gh-token}/bin/gh-token";
     };
-    # Renovate merges only where the steward lands.
+    # Renovate merges only where conaryd doesn't land.
     landing = landingRecord;
     # A full run as the user leaves out the repos it may not merge in.
     inherit (renovateSettings) autodiscoverFilter;
@@ -332,11 +334,11 @@ let
     projects = config.burrow.projectsDir;
     owner = config.burrow.owner;
     settled = vars.SETTLED;
-    # The steward's list of its repos (who lands each, its proofs); none
-    # without it.
-    steward = if config.burrow.autoland.enable or false then "${stateDir}/autoland/repos.json" else null;
-    # A major's verdicts are sealed as conaryd reads them where it lands.
+    # Nothing writes the steward's repos.json now it's gone (burrow#1310):
+    # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
+    steward = null;
     landing = landingRecord;
+    flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.
     app = if machineApp == null then null else { inherit (machineApp) name; bot = machineApp.slug; };
@@ -620,7 +622,7 @@ in
         readOnly = true;
         default = "${cfg.renovate.dir}/run.lock";
         defaultText = lib.literalExpression ''"''${config.burrow.updates.renovate.dir}/run.lock"'';
-        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-renovate): burrow-landing hands a repo the steward lands over only while none holds it.";
+        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-renovate): burrow-landing gives a repo conaryd doesn't hold, where Renovate merges, to conaryd only while none holds it.";
       };
       settings = lib.mkOption {
         type = lib.types.attrs;
@@ -750,8 +752,8 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "${updateTool}/bin/${update}";
-          # A tree that fails a VM test is a verdict (crates/burrow-update's VERDICT),
-          # kept as the unit's success: burrow-events would retry a failed
+          # A tree whose VM test or activation failed is a verdict (crates/burrow-update's
+          # VERDICT), kept as the unit's success: burrow-events would retry a failed
           # unit on the same trees, and burrow-units hand it to a second job.
           SuccessExitStatus = "3";
           # The run keeps its own limit, and is killed (SIGKILL) past it:
@@ -777,7 +779,7 @@ in
         ${config.burrow.scratchDir}.d = { mode = "0755"; inherit user; group = account.group; };
       };
 
-      burrow.claude.machineMd = lib.mkOrder 950 (''
+      burrow.claude.referenceMd = lib.mkOrder 950 (''
         ## Updates
 
         ${config.networking.hostName} keeps itself current; nobody runs updates by hand.
@@ -790,8 +792,8 @@ in
         - `${update} status` says what the last run did. When ${config.burrow.owner} asks how
           updates are going, start there${lib.optionalString (vars.BOOT != "") ", plus `${vars.BOOT} status`"}.
       '' + lib.optionalString rcfg.enable ''
-        - Renovate opens dependency PRs in every repo, and merges them where the
-          steward lands (where conaryd does, conaryd lands them); renovate-sweep
+        - Renovate opens dependency PRs in every repo, and merges them where
+          conaryd doesn't land (where it does, conaryd lands them); renovate-sweep
           hands the stuck ones to Claude jobs.
       '' + lib.optionalString cfg.advisories.enable ''
         - advisory-watch hands new CVEs to Claude jobs. Jobs from it show up in
@@ -936,8 +938,10 @@ in
         };
       }) // lib.genAttrs [ "renovate-sweep" "renovate-sweep@" ] (name: {
         description = "Hand stuck Renovate PRs to a Claude job${lib.optionalString (name == "renovate-sweep@") " (%I)"}";
-        # The full one sees what the full Renovate pass left.
-        after = lib.optional (name == "renovate-sweep") "renovate.service";
+        # The full one sees what the full Renovate pass left; both read the
+        # flow's live configs for repos conaryd lands.
+        after = lib.optional (name == "renovate-sweep") "renovate.service" ++ flowRender;
+        wants = flowRender;
         serviceConfig = {
           Type = "oneshot";
           User = user;

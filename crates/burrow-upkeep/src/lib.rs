@@ -1,34 +1,27 @@
-//! What the autoland steward keeps up in each repo besides its PRs: its
-//! labels and settings (settle.rs) and its webhook (hook.rs), the branches
-//! nothing needs any more (branches.rs), Renovate's dashboard (dashboard.rs)
-//! and the flaky tests' quarantine (flaky.rs); what Codex's GitHub
-//! connector said of a PR's head (verdict.rs); the steward's mirror of each
-//! repo (mirror.rs); and for its Claude jobs that settle a PR (claims.rs),
-//! their answers, posted only once the PR's head is their push (answer.rs);
-//! and a PR's commits, read whole for who made them (commits.rs); and its
-//! CI verdict and cancelled workflow recovery (ci.rs, ci_runs.rs). A
-//! pass of the steward's runs
-//! `settle`, then `branches` once it has seen to the repo's PRs, then
-//! `watch`, on each repo it sees to, with the App's token for the repo's
-//! owner in GH_TOKEN, which `token` (token.rs) mints the pass. A full pass
+//! What's kept up in each repo besides its PRs: its labels and settings
+//! (settle.rs) and its webhook (hook.rs), the branches nothing needs any
+//! more (branches.rs), Renovate's dashboard (dashboard.rs) and the flaky
+//! tests' quarantine (flaky.rs); what Codex's GitHub connector said of a
+//! PR's head (verdict.rs); and its CI verdict and cancelled workflow
+//! recovery (ci.rs, ci_runs.rs). The steward's passes ran them, and are
+//! gone (burrow#1310); upkeep's own pass (burrow#1303) runs `settle`, then
+//! `branches` once it has seen to the repo's PRs, then `watch`, on each repo
+//! it sees to, with the App's token for the repo's owner in GH_TOKEN, which
+//! `token` (token.rs) mints. A full pass
 //! ends with `hooks`, which mints its own, for each owner it's about. The
 //! pass acts on what `branches` and `watch` say (pass::Out): it lists
 //! what's stuck, books the repo's next pass, and starts the Claude jobs
 //! `watch` asks for, each under its key. Nothing is told back: a part's
 //! next look finds its job by that key (`proj find`).
 
-pub mod answer;
 pub mod branches;
 pub mod ci;
 mod ci_runs;
 mod ci_unstarted;
-pub mod claims;
-pub mod commits;
 pub mod config;
 pub mod dashboard;
 pub mod flaky;
 pub mod hook;
-pub mod mirror;
 pub mod pass;
 pub mod settle;
 #[cfg(test)]
