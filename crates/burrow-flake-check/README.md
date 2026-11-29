@@ -290,3 +290,30 @@ fails softly (`degraded/gate-reuse`).
 
 Nothing on a machine runs this, so it has no NixOS option: a caller turns
 it on with the workflow's two inputs.
+
+## Planning a run
+
+`burrow-flake-check plan` (`src/planner/`) is a pure function of a flake tree
+and the store (the local store and an optional configured build store), usable
+without GitHub or workflow YAML:
+
+- Evaluates every flake output once under `eval-apart` isolation and
+  `memory.rs` memory budgeting, recording per-output (`outputs[].eval_ms`,
+  `checks[].eval_ms`) and total `plan` evaluation time (`timing.eval_ms`,
+  `timing.discovery_ms`, `timing.store_query_ms`) separately from build time
+  and runner queue wait.
+- Queries the local store, the configured build store (`--build-store` /
+  `BUILDS_SUBSTITUTER` / `BUILDS`), and active substituters to classify every
+  check as `cached` (with `cache_source` and optional `built_by` run metadata
+  when store provenance is present), `build` (with its exact `cold_drvs`), or
+  `skipped`.
+- Extracts shared cold derivations (`shared_cold`, needed by more than one
+  check and held by no store) in topological order for the plan job to build
+  and upload before any leg starts, and excludes them from all per-leg work.
+- Shares out remaining checks across `min(leg_derivations_to_build, max_legs)`
+  legs using cost-weighted LPT bin-packing (configurable via `--max-legs` or
+  `BURROW_MAX_LEGS`, including large caps such as 32–40+; 0 legs when nothing
+  needs building, 1 leg for a single changed check, disjoint across all legs).
+- Emits canonical sorted-key JSON (`burrow-flake-plan/v1`, to `--out` or
+  stdout) and its SHA-256 plan digest (`--digest-out` or summary output) so
+  downstream legs and join can verify derivations and tree identity.

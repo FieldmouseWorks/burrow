@@ -139,6 +139,19 @@ const FLOOR: i128 = 1 << 30;
 /// How often the watch reads the room left. An evaluation grows by tens of
 /// megabytes a second, well inside [`FLOOR`] between two reads.
 const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Route memory-budget diagnostics to stderr when stdout carries structured
+/// data (such as `burrow-flake-check plan`'s canonical JSON).
+static LOG_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn log_to_stderr(enabled: bool) {
+    LOG_TO_STDERR.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+fn note(msg: impl std::fmt::Display) {
+    if LOG_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("{msg}");
+    } else {
+        println!("{msg}");
+    }
+}
 /// How many evaluations side by side `free` and `cores` give: a core and
 /// [`RESERVE`] each, and always one.
 fn fits(free: i128, cores: usize) -> usize {
@@ -175,7 +188,9 @@ pub fn side() -> Side {
             fits(free, cores)
         }
         Err(e) => {
-            println!("this job's memory limit is unknown ({e}): one evaluation at a time");
+            note(format_args!(
+                "this job's memory limit is unknown ({e}): one evaluation at a time"
+            ));
             1
         }
     })
@@ -242,16 +257,16 @@ impl Watch {
         if r.child.lock().unwrap().kill().is_ok() {
             r.stopped = true;
             self.stopped.lock().unwrap().push((r.task, r.what.clone()));
-            println!(
+            note(format_args!(
                 "{}G free, under {}G, with {} side by side: stopped {} ({}G), to run again alone once the rest have",
                 room >> 30,
                 FLOOR >> 30,
                 held.len(),
                 r.what,
                 held[i] >> 30
-            );
+            ));
             if let Some(n) = side.fewer() {
-                println!("{n} side by side from here on");
+                note(format_args!("{n} side by side from here on"));
             }
         }
     }
@@ -397,7 +412,7 @@ fn within<T: Sync, R: Send>(
         done.store(true, Ordering::SeqCst);
     });
     for (i, what) in watch.stopped.into_inner().unwrap() {
-        println!("running {what} again, alone");
+        note(format_args!("running {what} again, alone"));
         *results[i].lock().unwrap() = Some(f(&items[i], &Slot::alone()));
     }
     results
