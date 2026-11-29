@@ -18,12 +18,15 @@
 //!   once the work has a verdict it's kept, signed for the commit it ran
 //!   on alone, and published. Work abandoned or ended with no verdict
 //!   withdraws it (its run `cancelled`), and signs nothing.
-//! - A `prepare` readies a `Build` recipe's inputs (in the worker's unit
-//!   too, in a heavy slot) and posts nothing.
+//! - A `prepare` readies a `Build` recipe's inputs but its VM tests (in
+//!   the worker's unit too, in a heavy slot, one a repo at a time, in the
+//!   order they're asked) and posts nothing. It always answers ready: one
+//!   that failed leaves the verdict to the proof, which runs the VM tests.
 //!
 //! Every request runs new work: nothing here is cached, so another commit
 //! with the same tree runs again, and is signed for itself.
 use crate::plugin::{Bench, Config, ENGINE};
+use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::{Api, call};
 use burrow_producer::publish;
@@ -36,13 +39,13 @@ use conary_core::plugin::{
 };
 use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A GitHub to ask, new for each request.
@@ -56,23 +59,10 @@ pub struct Producer {
     records: Records,
     /// Per-repository lock serializing bare-mirror access (`fetch` and `lay`).
     mirrors: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Repositories currently running a `Build` preparation unit (at most one
-    /// per repository so concurrent prepares never flood heavy slots or units).
-    prepares: (Mutex<HashSet<String>>, Condvar),
-}
-
-struct PrepareSlot<'a> {
-    producer: &'a Producer,
-    repo: String,
-}
-
-impl Drop for PrepareSlot<'_> {
-    fn drop(&mut self) {
-        let (lock, ready) = &self.producer.prepares;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        busy.remove(&self.repo);
-        ready.notify_all();
-    }
+    /// Each repository's turn to run a `Build` preparation unit: one at a
+    /// time, so concurrent prepares never flood heavy slots or units, in the
+    /// order they're asked for.
+    prepares: Turns,
 }
 
 impl Producer {
@@ -99,7 +89,7 @@ impl Producer {
             signer,
             records,
             mirrors: Mutex::new(HashMap::new()),
-            prepares: (Mutex::new(HashSet::new()), Condvar::new()),
+            prepares: Turns::default(),
         })
     }
 
@@ -111,27 +101,12 @@ impl Producer {
             .clone()
     }
 
-    fn prepare_slot(&self, repo: &str, work: &Work) -> Result<PrepareSlot<'_>, String> {
-        let key = repo.to_lowercase();
-        let (lock, ready) = &self.prepares;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while busy.contains(&key) {
-            if work.abandoned() {
-                return Err("the request was abandoned".into());
-            }
-            let (guard, _) = ready
-                .wait_timeout(busy, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner());
-            busy = guard;
-        }
-        if work.abandoned() {
-            return Err("the request was abandoned".into());
-        }
-        busy.insert(key.clone());
-        Ok(PrepareSlot {
-            producer: self,
-            repo: key,
-        })
+    /// The repo's turn to prepare a build: one at a time, in the order
+    /// they're asked for, or none once the request is abandoned.
+    fn prepare_slot(&self, repo: &str, work: &Work) -> Result<Turn<'_>, String> {
+        self.prepares
+            .take(&repo.to_lowercase(), || work.abandoned())
+            .ok_or_else(|| "the request was abandoned".into())
     }
 
     /// At startup: stop every run a restart left and clear every run's
@@ -361,17 +336,17 @@ impl Producer {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
                 log,
-                ..
-            }) => Ok((true, log)),
+                said,
+            }) => Ok((true, log, said)),
             Ok(Ran {
                 ended: Ended::Exited(FAILED),
                 log,
-                ..
-            }) => Ok((false, log)),
+                said,
+            }) => Ok((false, log, said)),
             Ok(ran) => Err(ran.broke(name)),
             Err(why) => Err(format!("{name}: {why}")),
         };
-        let (passed, log) = match passed {
+        let (passed, log, said) = match passed {
             Ok(got) => got,
             Err(why) => {
                 publish::withdraw(api, &self.records, &mut record)?;
@@ -395,17 +370,22 @@ impl Producer {
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
-            why: if passed {
-                format!("{name} ran here on {head} and passed")
-            } else {
-                format!("{name} ran here on {head} and failed")
+            // A fail says why in its worker's own last word: what failed
+            // to build or evaluate, or the command's exit.
+            why: match (passed, said) {
+                (true, _) => format!("{name} ran here on {head} and passed"),
+                (false, Some(said)) => format!("{name} ran here on {head} and failed: {said}"),
+                (false, None) => format!("{name} ran here on {head} and failed"),
             },
         })
     }
 
     /// Whether the checks' inputs are ready, and whether proving them needs
-    /// a slot: a `Build` recipe's readied in the worker's unit, a `Run`
-    /// recipe's ready once the commit is fetched, and always needing one.
+    /// a slot: a `Build` recipe's readied in the worker's unit (everything
+    /// it's built from but VM tests, [`crate::inputs`]), a `Run` recipe's
+    /// ready once the commit is fetched, and always needing one. Always
+    /// ready: a prepare that failed needs the slot, and the proof says
+    /// whether the PR or the machine failed.
     fn prepare(
         &self,
         repo: &str,
@@ -442,7 +422,13 @@ impl Producer {
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
-                _ => return Ok(not_ready(ran.broke(name))),
+                // A prepare that fails is ready all the same: the proof
+                // decides, with a verdict if the PR's at fault, and none
+                // if the machine is. Asking again would only fail again.
+                _ => {
+                    slot = true;
+                    why.push(format!("{}; the proof decides", ran.broke(name)));
+                }
             }
         }
         Ok(Answer::Prepare {
@@ -513,14 +499,6 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
     } else {
         line
     })
-}
-
-fn not_ready(why: String) -> Answer {
-    Answer::Prepare {
-        ready: false,
-        slot: false,
-        why,
-    }
 }
 
 /// OWNER/REPO, as GitHub names them.

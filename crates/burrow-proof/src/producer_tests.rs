@@ -589,8 +589,14 @@ fn a_worker_that_broke_says_why_in_the_reason_and_names_no_path_of_the_machines(
     let got = r
         .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
         .unwrap();
-    assert_eq!(got["ready"], false, "{got}");
+    // Ready all the same: the proof decides (burrow#1603).
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
     let why = got["why"].as_str().unwrap();
+    assert!(why.ends_with("; the proof decides"), "{why}");
     assert!(why.contains("exit 2"), "{why}");
     assert!(why.contains(&line), "{why}");
     assert!(!why.contains(&state) && !why.contains("/runs/"), "{why}");
@@ -644,6 +650,28 @@ fn what_a_command_says_is_logged_whole_and_only_its_end_kept() {
 }
 
 #[test]
+fn a_proof_that_failed_says_why_in_its_result() {
+    let r = rig();
+    r.units.0.lock().unwrap().printed = format!(
+        "burrow-proof: agents on {REPO} at {head}\n\
+         burrow-proof: its evaluation failed: nix exit status: 1: error: flake '{head}' does not provide attribute 'x'\n",
+        head = r.head,
+    );
+    r.script(&[Ended::Exited(FAILED)]);
+    let got = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    let result = &got["results"][0];
+    assert_eq!(result["verdict"], "fail", "{got}");
+    let why = result["why"].as_str().unwrap();
+    assert!(
+        why.contains("and failed: its evaluation failed:")
+            && why.contains("does not provide attribute 'x'"),
+        "{why}"
+    );
+}
+
+#[test]
 fn a_reason_from_a_worker_is_one_bounded_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
@@ -680,11 +708,18 @@ fn a_prepare_posts_no_check_run() {
         (json!(true), json!(true)),
         "{got}"
     );
+    // A prepare whose unit was killed is ready too, needing the slot: the
+    // proof decides, never a prepare asked again and again.
     r.script(&[Ended::Broke("killed".into())]);
     let got = r
         .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
         .unwrap();
-    assert_eq!(got["ready"], false, "{got}");
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
+    assert!(got["why"].as_str().unwrap().contains("killed"), "{got}");
     // A Run recipe's prepare starts no unit: there's nothing to build.
     assert!(
         r.started()
@@ -1158,3 +1193,6 @@ fn a_failed_commands_reason_is_its_last_error_line() {
     assert_eq!(work::last_error("no such file\n\n"), Some("no such file"));
     assert_eq!(work::last_error(""), None);
 }
+
+#[path = "work_tests.rs"]
+mod work_tests;

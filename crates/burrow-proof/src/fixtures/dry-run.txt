@@ -1,0 +1,6 @@
+these 5 derivations will be built:
+  /nix/store/vbgi8zvc4j6hh759vv3psys0j29wg95i-pkg.drv
+  /nix/store/5gwv8cajrw9xcrfccgr6xy7nhnfmq7zc-vm.drv
+  /nix/store/gml93q759raq29mypzqcgang2axcii6c-sa.drv
+  /nix/store/swhfp08vrplrcnamknkaqzqfz2hiph8h-plain2.drv
+  /nix/store/02140hkmdbfnvrrnibrvjs6f8qa9crx5-top.drv

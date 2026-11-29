@@ -109,6 +109,11 @@ let
       lib.hasInfix "/bin/burrow-proof-plugin plugin /etc/burrow/autoland-proof-plugin.json" (plain plugins.proof.plugin.text)
       && plain "${on.environment.etc."burrow/autoland-proof-plugin.json".source}"
         == plain (lib.last (lib.splitString " " on.systemd.services.autoland-proof.serviceConfig.ExecStart));
+    # A proof's build holds one heavy slot with nixJobs derivations at
+    # once (3 unless the flake sets it), which heavy divides its threads
+    # among (crates/burrow-proof, work.rs `hold`).
+    proofNixJobs = on.burrow.cpu.enable
+      && lib.take 4 plugins.proof.config.heavy == [ "${on.burrow.tools.heavy}/bin/heavy" "--nix-jobs" "3" "--" ];
     offNoProducers = producers off "sam/homelab" == null;
     plainNoProducers = producers on "sam/plain" == null;
     # Bare has evidence, and its proof producer no check there.

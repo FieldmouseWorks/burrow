@@ -43,6 +43,7 @@ again at their next decision.
 | `autoland.jobTimeoutMinutes` | integer | 1 or more | `60` | no | autoland | `burrow.autoland.jobTimeoutMinutes` in the flake | How long each turn of a steward's Claude job may run. |
 | `autoland.jobIdleMinutes` | integer | 1 or more | `20` | no | autoland | `burrow.autoland.jobIdleMinutes` in the flake | How long such a turn may say nothing before it's stuck and stopped. |
 | `autoland.proofTimeoutMinutes` | integer | 1 or more | `180` | no | autoland | `burrow.autoland.proofTimeoutMinutes` in the flake | How long a proof build or run the steward does itself may take. |
+| `autoland.plugins.proof.nixJobs` | integer | 1 or more | `3` | no | autoland | `burrow.autoland.plugins.proof.nixJobs` in the flake | How many derivations a proof's build has Nix build at once in its heavy slot (the VM tests it runs, side by side), each with its part of the slot's threads; 1 is one at a time. |
 | `autoland.baselinePerPass` | integer | 1 or more | `2` | no | autoland | `burrow.autoland.baselinePerPass` in the flake | The most baseline jobs one pass starts. |
 | `autoland.askAsOwner.repos` | list of repository | each `OWNER/NAME` | `[]` | no | autoland | `burrow.autoland.askAsOwner.repos` in the flake | Repos where the steward asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-review-ask). |
 | `autoland.askAsOwner.perDay` | integer | 1 or more | `20` | no | autoland | `burrow.autoland.askAsOwner.perDay` in the flake | The most review asks that door posts in any 24 hours. |

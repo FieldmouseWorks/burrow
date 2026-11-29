@@ -13,7 +13,7 @@ use burrow_proof::fence::Cgroups;
 use burrow_proof::plugin::Config;
 use burrow_proof::run::run;
 use burrow_proof::start::start;
-use burrow_proof::work::{BROKE, note, work};
+use burrow_proof::work::{BROKE, hold, note, slot, work};
 
 const USAGE: &str = "usage:
   burrow-proof start DIR        start the run DIR/build.json says, in its unit
@@ -60,6 +60,12 @@ fn main() -> ExitCode {
                 }
             };
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // A build holds one heavy slot from its first nix call to
+                // its end: itself again, in the slot.
+                let in_slot = std::env::var_os("HEAVY_SLOT").is_some_and(|s| !s.is_empty());
+                if let Some(heavy) = slot(cfg.bench(), id, in_slot) {
+                    return Ok(hold(cfg.bench(), id, &heavy, &exe()?, Path::new(config)));
+                }
                 let mut fences = Cgroups::own(exe()?)?;
                 Ok(work(cfg.bench(), id, &mut fences))
             }))

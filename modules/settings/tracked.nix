@@ -41,6 +41,7 @@ lib.genAttrs [
   "autoland.jobTimeoutMinutes"
   "autoland.jobIdleMinutes"
   "autoland.proofTimeoutMinutes"
+  "autoland.plugins.proof.nixJobs"
   "autoland.baselinePerPass"
   "autoland.askAsOwner.repos"
   "autoland.askAsOwner.perDay"
