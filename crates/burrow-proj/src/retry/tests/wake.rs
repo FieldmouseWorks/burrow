@@ -108,8 +108,10 @@ fn the_watcher_waiting_on_a_lock_holds_up_no_turn_that_takes_it() {
     let took = turn.join().unwrap() - freed;
     // The wait takes the lock and lets go of it at once, so the turn gets
     // it as it would with no wait queued: in a few milliseconds, though a
-    // loaded runner can delay any waiter by tens. A wait that held it for
-    // any time at all would show as a look's second, or a timer's two.
+    // loaded runner delays any waiter by tens, a turn with no wait queued
+    // too. What this guards against is a wait that held the lock, which
+    // would show as seconds (a look's launch, a timer's two): don't tighten
+    // it towards the milliseconds, where load alone fails it.
     assert!(
         took < Duration::from_millis(500),
         "the turn took its lock {took:?} after it freed"
