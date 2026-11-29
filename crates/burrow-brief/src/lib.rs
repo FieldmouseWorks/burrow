@@ -1,8 +1,8 @@
 //! The briefs' policy text, in one place (Conary's `docs/m6-plugins.md`,
 //! B1): what a fix job must fix and may answer, and what a judge lands,
-//! sends to the owner and counts as failing. The steward's tasks
-//! (modules/autoland/tasks.py) read the fix job's and the judge's text
-//! through the CLI ([`texts`]). No caller holds a copy. Codex reviews
+//! sends to the owner and counts as failing. burrow-fix and burrow-judge
+//! link it; the CLI gives the same texts ([`texts`]). No caller holds a
+//! copy. Codex reviews
 //! through its GitHub connector, which reads the repo's AGENTS.md itself.
 
 /// What a fix job must fix, and a judge counts as failing when a fix job

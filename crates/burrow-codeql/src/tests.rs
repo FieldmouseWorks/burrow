@@ -82,7 +82,7 @@ fn a_pr_scans_the_languages_it_touches() {
             BURROW,
             &[
                 ".github/workflows/flake.yml",
-                "modules/autoland/step.py",
+                "tools/step.py",
                 "Cargo.lock"
             ]
         ),

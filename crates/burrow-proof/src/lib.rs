@@ -1,8 +1,8 @@
 //! A proof check that's a command and nothing more (a repo's `proofRuns`),
-//! run by the autoland steward with no Claude job. The steward's pass
-//! (modules/autoland/proofs.py, `start_run`) makes the run's folder, its
-//! state dir's `builds/ID`, writes what the run is there (`build.json`,
-//! [`Record`]) and has `burrow-proof start DIR` start its unit
+//! run with no Claude job. The steward's pass started these, and is gone
+//! (burrow#1310): now only checks/proof-run.nix and tests/proof-run.nix
+//! make a run's folder, write what the run is there (`build.json`,
+//! [`Record`]) and have `burrow-proof start DIR` start its unit
 //! ([`start`]), a transient one of the machine user's own:
 //!
 //! - `burrow-proof run DIR` is the unit's own process ([`run`]): each
