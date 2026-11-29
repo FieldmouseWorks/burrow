@@ -317,6 +317,7 @@ in
     (import ./autoland/proof.nix inputs)
     (import ./updates/renovate-identity.nix inputs)
     ./autoland/labels.nix
+    ./autoland/red-fix.nix
     (import ./autoland/review-ask.nix inputs)
     (import ./autoland/landing.nix inputs)
     { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
@@ -955,7 +956,7 @@ in
       staleMinutes = 120;
     };
 
-    burrow.claude.machineMd = lib.mkOrder 1050 ''
+    burrow.claude.referenceMd = lib.mkOrder 1050 ''
       ## Pull requests
 
       Every repo of ${lib.concatStringsSep ", " cfg.owners} merges its PRs on its own, through the

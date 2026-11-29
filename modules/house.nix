@@ -110,7 +110,7 @@ in
       };
     });
 
-    burrow.claude.machineMd = lib.mkOrder 1060 ''
+    burrow.claude.referenceMd = lib.mkOrder 1060 ''
       ## The house blocks
 
       The house blocks in every repo's AGENTS.md (the house rules, the Pull
