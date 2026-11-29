@@ -105,14 +105,21 @@ pub fn pin(dir: &Path) -> rustix::io::Result<Option<(Pinned, Vec<Pinned>)>> {
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let entries = pin_in(&fd)?;
+    let mut entries = Vec::new();
+    for_each_pinned(&fd, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
     Ok(Some((Pinned { name: None, fd }, entries)))
 }
 
-/// Each entry of the directory open (to read) at `fd`, pinned without
-/// following a link. An entry gone since it was listed is left out.
-fn pin_in(fd: &OwnedFd) -> rustix::io::Result<Vec<Pinned>> {
-    let mut entries = Vec::new();
+/// Visit each entry of the directory open (to read) at `fd`, pinned one at a
+/// time without following a link, so open descriptors stay bounded regardless
+/// of directory size. An entry gone since it was listed is skipped.
+fn for_each_pinned(
+    fd: &OwnedFd,
+    mut f: impl FnMut(Pinned) -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
     for entry in fs::Dir::read_from(fd)? {
         let name = entry?.file_name().to_owned();
         if matches!(name.to_bytes(), b"." | b"..") {
@@ -120,35 +127,53 @@ fn pin_in(fd: &OwnedFd) -> rustix::io::Result<Vec<Pinned>> {
         }
         let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         match fs::openat(fd, name.as_c_str(), flags, Mode::empty()) {
-            Ok(entry) => entries.push(Pinned {
+            Ok(entry) => f(Pinned {
                 name: Some(name),
                 fd: entry,
-            }),
+            })?,
             Err(Errno::NOENT) => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
-/// The entries of the directory `dir` pins, each pinned as the ledger's
-/// are: through `dir`'s own descriptor, so never by a name twice.
-fn pin_entries(dir: &Pinned) -> rustix::io::Result<Vec<Pinned>> {
+/// Visit each entry of the directory `dir` pins, one at a time through
+/// `dir`'s own descriptor, never by a name twice.
+fn for_each_entry(
+    dir: &Pinned,
+    f: impl FnMut(Pinned) -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    pin_in(&fs::openat(&dir.fd, c".", flags, Mode::empty())?)
+    for_each_pinned(&fs::openat(&dir.fd, c".", flags, Mode::empty())?, f)
 }
 
 /// Set the ledger's access in `dir`, saying what failed through `say`.
 /// Whether anything did: an entry that fails doesn't stop the rest.
 pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
-    match pin(dir) {
-        Ok(None) => false,
-        Ok(Some((dir, entries))) => apply(access, &dir, &entries, say),
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match fs::open(dir, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return false,
         Err(e) => {
             say(format!("{}: {e}", dir.display()));
-            true
+            return true;
         }
+    };
+    let root = Pinned { name: None, fd };
+    let mut failed = settle(access, &root, In::Ledger, ".", say);
+    if let Err(e) = for_each_pinned(&root.fd, |entry| {
+        let name = entry
+            .name
+            .as_deref()
+            .map_or(".".into(), CStr::to_string_lossy);
+        failed |= settle(access, &entry, In::Ledger, &name, say);
+        Ok(())
+    }) {
+        say(format!("{}: {e}", dir.display()));
+        failed = true;
     }
+    failed
 }
 
 /// [`set`], on what [`pin`] holds.
@@ -262,13 +287,14 @@ fn one(
         // What it holds, each as an entry of the ledger's is.
         What::SharedDir => {
             let mut failed = false;
-            for e in pin_entries(p)? {
+            for_each_entry(p, |e| {
                 let each = format!(
                     "{name}/{}",
                     e.name.as_deref().map_or("".into(), CStr::to_string_lossy)
                 );
                 failed |= settle(access, &e, In::Shared, &each, say);
-            }
+                Ok(())
+            })?;
             return Ok(failed);
         }
         _ => {}
@@ -321,13 +347,12 @@ fn stripped(mode: u32, acl: &Acl) -> u32 {
 /// No ACL on any regular file in the directory `dir`, each pinned as the
 /// ledger's entries are, and no permission bit outside `limit`.
 fn strip_entries(dir: &Pinned, limit: u32) -> rustix::io::Result<()> {
-    for file in pin_entries(dir)? {
+    for_each_entry(dir, |file| {
         if FileType::from_raw_mode(file.stat()?.st_mode) != FileType::RegularFile {
-            continue;
+            return Ok(());
         }
-        unacl(&file, read(&file.proc(), ACCESS)?.as_ref(), limit)?;
-    }
-    Ok(())
+        unacl(&file, read(&file.proc(), ACCESS)?.as_ref(), limit)
+    })
 }
 
 /// Which of the ledger's entries an inode is.

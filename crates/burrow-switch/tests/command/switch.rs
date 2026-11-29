@@ -60,14 +60,16 @@ fn a_switch_arms_the_revert_then_activates_with_a_deadline() {
     // Through sudo, with its window.
     let sudo = m.fake("sudo");
     assert!(
-        sudo.ends_with(&format!(" __through-sudo 10min --toplevel {two}\n")),
+        sudo.lines()
+            .next()
+            .is_some_and(|l| l.ends_with(&format!(" __through-sudo 10min --toplevel {two}"))),
         "{sudo}"
     );
     assert_eq!(
         m.fake("systemd-run"),
         format!(
             "--unit=box-revert --on-active=10min --timer-property=AccuracySec=1s --property=Type=oneshot --property=ManagedOOMPreference=omit --setenv=PATH={path} {me} --revert-to {one}\n\
-             --unit=box-switch-activate --property=ManagedOOMPreference=omit --collect --wait --pipe --quiet --property=RuntimeMaxSec=450000000us --property=TimeoutStopSec=5s --property=ExecStopPost={me} --activation-stopped {two} {two}/bin/switch-to-configuration test\n"
+             --unit=box-switch-activate --property=ManagedOOMPreference=omit --collect --wait --pipe --quiet --property=RuntimeMaxSec=450000000us --property=TimeoutStopSec=5s --property=ExecStopPost={me} --activation-stopped {two} {me} --activate {two}\n"
         )
     );
     assert_eq!(m.fake("switch-to-configuration"), "two test\n");
@@ -282,12 +284,34 @@ fn an_activation_with_errors_or_past_its_deadline_isnt_kept() {
     assert_eq!(
         said(&m.switch(&["--toplevel", &two])),
         refused(
-            1,
+            5,
             "activation reported errors; it will revert in 10min unless you run box-confirm\n"
         )
     );
     // Still pending: the revert takes it back on schedule.
     assert_eq!(m.state("pending"), Some(format!("{two}\n")));
+    // Locked by another switch-to-configuration: transient (exit 1, not ACTIVATION).
+    let m = Machine::new(false);
+    m.set("exit-two", "11");
+    assert_eq!(
+        said(&m.switch(&["--toplevel", &two])),
+        refused(
+            1,
+            "activation reported errors; it will revert in 10min unless you run box-confirm\n"
+        )
+    );
+    // Transient activation unit couldn't start: switch-to-configuration never
+    // ran, so exit 1 (retryable) rather than ACTIVATION (5).
+    let m = Machine::new(false);
+    m.set("fail-run-box-switch-activate", "");
+    assert_eq!(
+        said(&m.switch(&["--toplevel", &two])),
+        refused(
+            1,
+            "activation reported errors; it will revert in 10min unless you run box-confirm\n"
+        )
+    );
+    assert_eq!(m.fake("switch-to-configuration"), "");
     // Killed at its deadline, and the revert started.
     let m = Machine::new(false);
     let one = m.sys("one");
@@ -295,7 +319,7 @@ fn an_activation_with_errors_or_past_its_deadline_isnt_kept() {
     assert_eq!(
         said(&m.switch(&["--toplevel", &two])),
         refused(
-            1,
+            5,
             &format!(
                 "not kept: activating took too long for a 10min window, so it reverts to {one}\n"
             )

@@ -97,3 +97,37 @@ fn passing_first_time_counts_up_and_failing_starts_again() {
     fs::write(m.cfg.state.join("clean-vm"), "garbled\n").unwrap();
     assert_eq!(clean(&m.cfg, "vm", true), Ok(1));
 }
+
+#[test]
+fn a_tree_that_failed_activation_is_remembered_until_main_or_inputs_change() {
+    let m = Machine::new();
+    let memo = memo(&m);
+    let main = m.head();
+    assert!(!memo.activation_failed(&main));
+    memo.failed_activation(&main).unwrap();
+    assert!(memo.activation_failed(&main));
+    // Recording the same pair twice does not duplicate the entry.
+    memo.failed_activation(&main).unwrap();
+    let raw = fs::read_to_string(m.cfg.state.join("activation-failed")).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    // A new commit with the same tree on the same main (a fresh bump commit
+    // with unchanged inputs) is still remembered.
+    m.work(&["commit", "-q", "--allow-empty", "-m", "same tree"]);
+    assert!(memo.activation_failed(&main));
+    // A new main commit is not remembered, even with the same tree.
+    let new_main = m.head();
+    assert_ne!(new_main, main);
+    assert!(!memo.activation_failed(&new_main));
+    // An input change (different tree on the same main) is not remembered.
+    m.commit("flake.lock", "v2");
+    assert!(!memo.activation_failed(&main));
+    // Going back to the failed tree on the same main is still remembered,
+    // except under --force.
+    m.commit("flake.lock", "v1");
+    assert!(memo.activation_failed(&main));
+    let forced = Memo {
+        cfg: &m.cfg,
+        force: true,
+    };
+    assert!(!forced.activation_failed(&main));
+}

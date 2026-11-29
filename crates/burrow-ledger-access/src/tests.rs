@@ -765,3 +765,99 @@ fn a_private_train_stays_private_and_is_said() {
     // With no controller there's no one it keeps out.
     assert_eq!(said(&dir, None), (false, vec![]));
 }
+
+fn run_under_nofile_limit(test_name: &str, env_var: &str, dir: &Path, ignored: bool) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_name, "--test-threads=1", "--nocapture"]);
+    if ignored {
+        cmd.arg("--ignored");
+    }
+    let out = cmd.env(env_var, dir).output().unwrap();
+    assert!(
+        out.status.success(),
+        "child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn lower_nofile(limit: u64) {
+    let mut rlim = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rlim.current = Some(rlim.current.map_or(limit, |c| c.min(limit)));
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, rlim).unwrap();
+}
+
+#[test]
+fn large_directories_stay_under_nofile_limit() {
+    const DIR_ENV: &str = "BURROW_LEDGER_ACCESS_NOFILE_DIR";
+    const LIMIT: u64 = 64;
+    const ENTRIES: usize = 128;
+    if let Ok(dir) = std::env::var(DIR_ENV) {
+        lower_nofile(LIMIT);
+        let (failed, lines) = said(Path::new(&dir), None);
+        assert!(!failed, "{lines:?}");
+        assert!(lines.is_empty(), "{lines:?}");
+        return;
+    }
+    let (_root, dir, _) = ledger();
+    burrow_test::permissions(dir.join("etags"), 0o700);
+    std::fs::create_dir(dir.join("train")).unwrap();
+    for i in 0..ENTRIES {
+        std::fs::write(dir.join(format!("extra-{i}")), "").unwrap();
+        let etag = dir.join(format!("etags/h{i}"));
+        std::fs::write(&etag, "etag").unwrap();
+        burrow_test::permissions(&etag, 0o644);
+        std::fs::write(dir.join(format!("train/r{i}.lock")), "").unwrap();
+    }
+    run_under_nofile_limit(
+        "tests::large_directories_stay_under_nofile_limit",
+        DIR_ENV,
+        &dir,
+        false,
+    );
+    for i in 0..ENTRIES {
+        assert_eq!(mode(&dir.join(format!("etags/h{i}"))), 0o600);
+    }
+}
+
+#[test]
+#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
+fn large_directories_with_controller_stay_under_nofile_limit() {
+    const DIR_ENV: &str = "BURROW_LEDGER_ACCESS_NOFILE_ACL_DIR";
+    const LIMIT: u64 = 64;
+    const ENTRIES: usize = 128;
+    if let Ok(dir) = std::env::var(DIR_ENV) {
+        lower_nofile(LIMIT);
+        let (failed, lines) = said(Path::new(&dir), Some(ME()));
+        assert!(!failed, "{lines:?}");
+        assert!(lines.is_empty(), "{lines:?}");
+        return;
+    }
+    let (_root, dir, _) = ledger();
+    run(&dir, Some(ME()));
+    std::fs::remove_dir(dir.join("etags")).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(dir.join("etags"))
+        .unwrap();
+    std::fs::create_dir(dir.join("train")).unwrap();
+    for i in 0..ENTRIES {
+        std::fs::write(dir.join(format!("extra-{i}")), "").unwrap();
+        std::fs::write(dir.join(format!("etags/h{i}")), "etag").unwrap();
+        std::fs::write(dir.join(format!("train/r{i}.lock")), "").unwrap();
+    }
+    run_under_nofile_limit(
+        "tests::large_directories_with_controller_stay_under_nofile_limit",
+        DIR_ENV,
+        &dir,
+        true,
+    );
+    for i in 0..ENTRIES {
+        let etag = dir.join(format!("etags/h{i}"));
+        assert_eq!(acl(&etag, ACCESS), None);
+        assert_eq!(mode(&etag), 0o600);
+        let lock = acl(&dir.join(format!("train/r{i}.lock")), ACCESS)
+            .expect("each train lock gets the controller's access");
+        assert!(entries(&lock).contains(&(USER, ME(), 6)));
+    }
+}

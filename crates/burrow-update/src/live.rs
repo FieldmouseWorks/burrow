@@ -6,12 +6,22 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use burrow_switch::switch::{DOWNGRADE, PENDING};
+use burrow_switch::switch::{ACTIVATION, DOWNGRADE, PENDING};
 
 use crate::Broke;
 use crate::dispatch::{open, settled};
 use crate::run::{End, Run, Step, name};
 use crate::status::Outcome;
+
+/// How taking back a switch (`HOST-switch --abort`) went.
+enum Back {
+    /// Reverted cleanly (or nothing was pending).
+    Reverted,
+    /// Another switch replaced this one, and stays.
+    Replaced,
+    /// The abort itself failed; the dead man's switch reverts it.
+    Failed,
+}
 
 /// How long the health check waits for the box to settle after a switch,
 /// in seconds.
@@ -179,26 +189,71 @@ impl Run<'_> {
                 );
                 Err(e)
             }
-            _ => {
-                let back = if self.back(log) {
-                    "reverted"
-                } else {
-                    "a switch since replaced it, and stays"
-                };
-                let e = self.end(Outcome::Failed, &format!("activation failed; {back}"));
-                self.dispatch(
-                    "activation",
-                    &format!(
-                        "{}: switching to {} ({what}) failed during activation; {back}. The output is {}; journalctl has the rest. Fix it. {}",
-                        cfg.update,
-                        self.new,
-                        log.display(),
-                        self.rules
-                    ),
-                );
-                Err(e)
-            }
+            Some(c) if c == i32::from(ACTIVATION) => Err(self.on_activation_failed(log, what)),
+            _ => Err(self.on_switch_failed(log, what)),
         }
+    }
+
+    fn on_activation_failed(&mut self, log: &Path, what: &str) -> End {
+        let cfg = self.cfg;
+        let (back, e) = match self.back(log) {
+            Back::Reverted => {
+                if let Err(Broke(why)) = self.memo.failed_activation(&self.main) {
+                    eprintln!("{}: {why}", cfg.update);
+                }
+                ("reverted", self.verdict("activation failed; reverted"))
+            }
+            Back::Replaced => {
+                let back = "a switch since replaced it, and stays";
+                (
+                    back,
+                    self.end(Outcome::Failed, &format!("activation failed; {back}")),
+                )
+            }
+            Back::Failed => {
+                let back = "abort failed; it reverts by itself";
+                (
+                    back,
+                    self.end(Outcome::Failed, &format!("activation failed; {back}")),
+                )
+            }
+        };
+        self.dispatch(
+            "activation",
+            &format!(
+                "{}: switching to {} ({what}) failed during activation; {back}. The output is {}; journalctl has the rest. Fix it. {}",
+                cfg.update,
+                self.new,
+                log.display(),
+                self.rules
+            ),
+        );
+        e
+    }
+
+    fn on_switch_failed(&mut self, log: &Path, what: &str) -> End {
+        // Failed before activation (for example, the revert wouldn't
+        // arm, or switch-to-configuration was locked) or exited
+        // unexpectedly: take back anything pending without blaming the
+        // tree, so a transient switch error is retried.
+        let cfg = self.cfg;
+        let back = match self.back(log) {
+            Back::Reverted => "reverted",
+            Back::Replaced => "a switch since replaced it, and stays",
+            Back::Failed => "abort failed; it reverts by itself",
+        };
+        let e = self.end(Outcome::Failed, &format!("switch failed; {back}"));
+        self.dispatch(
+            "switch",
+            &format!(
+                "{}: switching to {} ({what}) failed before activation completed; {back}. The output is {}; journalctl has the rest. Fix it. {}",
+                cfg.update,
+                self.new,
+                log.display(),
+                self.rules
+            ),
+        );
+        e
     }
 
     fn verify_health(&mut self, before: &Path, log: &Path, what: &str) -> Step {
@@ -226,7 +281,7 @@ impl Run<'_> {
             return Ok(());
         }
         let bad = said;
-        if !self.back(log) {
+        if matches!(self.back(log), Back::Replaced) {
             // What it measured was partly that one's: nothing to say
             // about its own.
             return Err(self.replaced());
@@ -260,16 +315,18 @@ impl Run<'_> {
     }
 
     /// Its own switch taken back, saying so in its log: whatever that says,
-    /// the dead man's switch reverts it in the end. False when another
-    /// replaced it (a hand switch in its health settle, say): that one is
-    /// someone's, mid-change, and stays.
-    fn back(&self, log: &Path) -> bool {
+    /// the dead man's switch reverts it in the end.
+    fn back(&self, log: &Path) -> Back {
         let mut c = Command::new(&self.cfg.tools.switch);
         c.args(["--abort", &self.new]).stdin(Stdio::null());
         if let Ok((out, err)) = to(log, true) {
             c.stdout(out).stderr(err);
         }
-        c.status().ok().and_then(|s| s.code()) != Some(i32::from(PENDING))
+        match c.status().ok().and_then(|s| s.code()) {
+            Some(0) => Back::Reverted,
+            Some(c) if c == i32::from(PENDING) => Back::Replaced,
+            _ => Back::Failed,
+        }
     }
 
     /// Its switch replaced by another before it was kept: the run holds,
