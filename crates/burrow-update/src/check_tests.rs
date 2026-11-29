@@ -218,6 +218,27 @@ fn a_vm_test_killed_is_no_failure() {
 }
 
 #[test]
+fn a_success_it_cant_account_for_is_no_pass() {
+    // Its slot's word ends well without saying its derivation, so it never
+    // heard an answer: nothing it knows of was built.
+    let mut m = Machine::new();
+    let main = m.main();
+    let log = m.path("check-agents.log");
+    for heavy in [Some(bin().join("heavy")), None] {
+        m.cfg.heavy = heavy;
+        fs::write(m.home("vm-test-silent"), "").unwrap();
+        assert_eq!(
+            tested(&m.cfg, false, "agents", &main, &main, &log),
+            Tested {
+                check: Check::Fail,
+                drv: None
+            }
+        );
+    }
+    assert_eq!(builds(&m), 0);
+}
+
+#[test]
 fn a_tree_that_doesnt_evaluate_fails_with_nothing_built() {
     let m = Machine::new();
     let main = m.main();

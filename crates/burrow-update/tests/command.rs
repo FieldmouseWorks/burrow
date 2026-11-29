@@ -350,7 +350,12 @@ fn vm_test_builds_its_derivation_only_while_main_is_where_it_was_and_when_told()
             .spawn()
             .unwrap();
         use std::io::Write as _;
-        let _ = writeln!(c.stdin.take().unwrap(), "{answer}");
+        // No answer at all: its stdin closed with nothing on it.
+        let mut to = c.stdin.take().unwrap();
+        if answer != "<closed>" {
+            let _ = writeln!(to, "{answer}");
+        }
+        drop(to);
         c.wait_with_output().unwrap()
     };
     // Still main: it says its slot and its derivation, then builds it, as
@@ -379,6 +384,19 @@ fn vm_test_builds_its_derivation_only_while_main_is_where_it_was_and_when_told()
         said(&out),
         (Some(0), format!("in a slot\ndrv {drv}\n"), String::new())
     );
+    // No answer, or one that's neither: an error, below a kill's 129, and
+    // nothing built.
+    for answer in ["<closed>", "maybe", ""] {
+        let out = word(&main, answer);
+        let (code, stdout, stderr) = said(&out);
+        assert_eq!(code, Some(3), "{answer:?}: {stderr}");
+        assert_eq!(stdout, format!("in a slot\ndrv {drv}\n"), "{answer:?}");
+        assert!(
+            stderr.contains("nothing built, and no pass"),
+            "{answer:?}: {stderr}"
+        );
+        assert!(!stderr.contains("built build"), "{answer:?}: {stderr}");
+    }
     // Its evaluation killed: it says so.
     fs::write(d.join("eval-dies"), "").unwrap();
     let out = word(&main, "build");
