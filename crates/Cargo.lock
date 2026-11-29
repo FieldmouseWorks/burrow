@@ -955,6 +955,7 @@ dependencies = [
  "burrow-test",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

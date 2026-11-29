@@ -60,22 +60,26 @@ fn a_clean_look_is_the_state_comment_alone() {
     golden("clean-state.md", &plan.state);
 }
 
+/// The golden findings case's answer and the PR's files: what `cn`'s
+/// readback (tests/readback) plans from too.
+fn golden_case() -> (Answer, Vec<File>) {
+    let answer = answer::read(include_str!("../tests/golden/findings-answer.json")).unwrap();
+    let pages: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/golden/findings-files.json")).unwrap();
+    (answer, crate::files::read(&[pages]).unwrap())
+}
+
+#[test]
+fn the_golden_case_is_the_files_the_other_cases_use() {
+    let (answer, files) = golden_case();
+    assert_eq!(files, self::files());
+    assert_eq!(answer.findings.len(), 7);
+}
+
 #[test]
 fn findings_are_one_review_with_the_receipt_then_the_state() {
-    let plan = plan(
-        HEAD,
-        &answer(vec![
-            finding("src/a.rs", Some(11), Severity::P1),
-            finding("src/a.rs", None, Severity::P2),
-            finding("src/a.rs", Some(29), Severity::P0),
-            finding("old.rs", Some(2), Severity::P1),
-            finding("src/b.rs", Some(4), Severity::P2),
-            finding("logo.png", None, Severity::P2),
-            finding("src/a.rs", Some(12), Severity::P3),
-        ]),
-        &files(),
-    )
-    .unwrap();
+    let (answer, files) = golden_case();
+    let plan = plan(HEAD, &answer, &files).unwrap();
     assert!(plan.blocks);
     let review = plan.review.unwrap();
     assert_eq!(review["commit_id"], HEAD);
