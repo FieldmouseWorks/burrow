@@ -27,7 +27,12 @@ fn unescape(s: &str) -> String {
     s.replace("\\040", " ").replace("\\011", "\t")
 }
 fn room() -> Result<i128> {
-    let mut free = field(&read(Path::new("/proc/meminfo"))?, "MemAvailable:")? * 1024;
+    // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
+    // tests, which give the machine's free memory rather than read it.
+    let meminfo = env::var_os("MEMINFO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/proc/meminfo".into());
+    let mut free = field(&read(&meminfo)?, "MemAvailable:")? * 1024;
     let proc = env::var_os("CGROUP_PROC")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/proc/self".into());
@@ -179,24 +184,30 @@ impl Side {
             .map(|n| n - 1)
     }
 }
-/// How many evaluations a run in a heavy slot has side by side at most,
-/// however much is free. A slot is a share of a machine that other runs
-/// share too (other slots' gates, runners' negatives, proofs, the system's
-/// update), and the room free when a gate starts is room their evaluations,
-/// and its own, have yet to grow into: on a 62G machine with two slots, one
-/// gate there started eight, which grew to 30G beside others' 23G, and the
-/// system's guard killed the update (#1681). One of a gate's plan has
-/// reached 6G, one of a whole check 8 to 10G, so two a slot keep two slots'
-/// gates near 40G at worst. A stopgap: #1681's machine-wide count replaces it.
-const SLOT: usize = 2;
-/// What a run's heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs,
-/// a number or `all`) allows side by side: [`SLOT`] in one, none outside, a
-/// runner's job alone on its machine.
-fn slot(slot: Option<&OsStr>) -> Option<usize> {
-    slot.filter(|s| !s.is_empty()).map(|_| SLOT)
+/// How many evaluations a run that shares its machine has side by side at
+/// most, however much is free. Other runs share it too (slots' gates,
+/// runners' jobs, proofs, the system's update), and the room free when a run
+/// starts is room their evaluations, and its own, have yet to grow into: on
+/// a 62G machine with two slots, one gate there started eight, which grew to
+/// 30G beside others' 23G, and the system's guard killed the update; a
+/// self-hosted runner's job there, sized as if alone, reached 48G (#1681).
+/// One of a gate's plan has reached 6G, one of a whole check 8 to 10G, so
+/// two keep a run near 20G at worst. A stopgap: #1681's bound replaces it.
+const SHARED: usize = 2;
+/// What a run that shares its machine allows side by side: [`SHARED`] for a
+/// run in a heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs, a
+/// number or `all`) or a self-hosted runner's job (`RUNNER_ENVIRONMENT`,
+/// which the Actions runner sets for each job: `self-hosted` on a machine's
+/// own runners). None for any other, such as a job on GitHub's own runners
+/// (`github-hosted`), which has its machine to itself.
+fn shared(slot: Option<&OsStr>, runner: Option<&OsStr>) -> Option<usize> {
+    let slotted = slot.is_some_and(|s| !s.is_empty());
+    let self_hosted = runner.is_some_and(|r| r == "self-hosted");
+    (slotted || self_hosted).then_some(SHARED)
 }
-/// What `free` and `cores` give, within what the run's heavy slot gives.
-fn sized(free: Result<i128>, cores: usize, slot: Option<usize>) -> usize {
+/// What `free` and `cores` give, within what a run that shares its machine
+/// may have.
+fn sized(free: Result<i128>, cores: usize, shared: Option<usize>) -> usize {
     let fit = match free {
         Ok(free) => fits(free, cores),
         Err(e) => {
@@ -206,7 +217,7 @@ fn sized(free: Result<i128>, cores: usize, slot: Option<usize>) -> usize {
             1
         }
     };
-    slot.map_or(fit, |n| fit.min(n))
+    shared.map_or(fit, |n| fit.min(n))
 }
 pub fn side() -> Side {
     let cores = string(cmd("nproc", &[]))
@@ -216,7 +227,10 @@ pub fn side() -> Side {
     Side::new(sized(
         room(),
         cores,
-        slot(env::var_os("HEAVY_SLOT").as_deref()),
+        shared(
+            env::var_os("HEAVY_SLOT").as_deref(),
+            env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+        ),
     ))
 }
 /// What the watch reads: the room left, and what a process holds.
@@ -471,20 +485,26 @@ mod tests {
         assert_eq!(fits(-G, 4), 1);
         assert_eq!(fits(100 * G, 0), 1);
     }
-    /// In a heavy slot, no more side by side than [`SLOT`], however much is
-    /// free: the 62G, 12-thread machine of #1681 started eight there.
-    /// Outside one, what memory and cores give, as before.
+    /// In a heavy slot or on a self-hosted runner, no more side by side
+    /// than [`SHARED`], however much is free: the 62G, 12-thread machine of
+    /// #1681 started eight in a slot, and a runner's job there reached 48G.
+    /// On GitHub's own runners, or with neither, what memory and cores give.
     #[test]
-    fn a_slot_runs_no_more_than_its_share_whatever_is_free() {
+    fn a_run_sharing_its_machine_runs_no_more_than_its_share() {
         let os = |s: &'static str| Some(OsStr::new(s));
-        assert_eq!(slot(None), None);
-        assert_eq!(slot(os("")), None);
-        assert_eq!(slot(os("1")), Some(SLOT));
-        assert_eq!(slot(os("all")), Some(SLOT));
-        assert_eq!(sized(Ok(60 * G), 12, slot(os("1"))), 2);
+        assert_eq!(shared(None, None), None);
+        assert_eq!(shared(os(""), None), None);
+        assert_eq!(shared(os("1"), None), Some(SHARED));
+        assert_eq!(shared(os("all"), None), Some(SHARED));
+        assert_eq!(shared(None, os("self-hosted")), Some(SHARED));
+        assert_eq!(shared(None, os("github-hosted")), None);
+        assert_eq!(shared(None, os("")), None);
+        assert_eq!(shared(os("1"), os("github-hosted")), Some(SHARED));
+        assert_eq!(sized(Ok(60 * G), 12, shared(None, os("self-hosted"))), 2);
+        assert_eq!(sized(Ok(60 * G), 12, shared(os("1"), None)), 2);
         assert_eq!(sized(Ok(60 * G), 12, None), 12);
-        assert_eq!(sized(Ok(6 * G), 12, slot(os("1"))), 1);
-        assert_eq!(sized(Err(err("unknown")), 12, slot(os("1"))), 1);
+        assert_eq!(sized(Ok(6 * G), 12, shared(os("1"), None)), 1);
+        assert_eq!(sized(Err(err("unknown")), 12, shared(os("1"), None)), 1);
     }
     /// Each stop leaves one fewer side by side, down to one and no lower.
     #[test]
