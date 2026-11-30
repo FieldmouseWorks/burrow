@@ -23,6 +23,21 @@ use crate::pass::{Account, Reading, Reset};
 
 mod refresh_lock;
 
+/// Install the `SIGTERM` handler so unit stop settles `.oauth_refresh.lock`.
+pub fn install_stop_handler() -> Result<(), String> {
+    refresh_lock::install_stop_handler()
+}
+
+/// Whether `SIGTERM` has asked this pass to stop.
+pub fn stopping() -> bool {
+    refresh_lock::stopping()
+}
+
+/// Wait until any active Claude Code login refresh lock has cleared.
+pub fn settle_refresh_lock() {
+    refresh_lock::settle_on(refresh_lock::folder().as_deref());
+}
+
 /// How long Claude Code has to answer, or to show the next screen.
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the debug log is looked at while waiting on it.
@@ -61,6 +76,9 @@ impl Account for ClaudeCode {
     }
 
     fn reset(&mut self, keep: &mut dyn FnMut() -> Result<(), String>) -> Reset {
+        if refresh_lock::stopping() {
+            return Reset::NotPressed("interrupted by SIGTERM".to_owned());
+        }
         let tmux = Tmux {
             bin: self.tmux.clone(),
         };
@@ -357,22 +375,36 @@ fn ask_usage(
                 }
             });
         }
+        let started = Instant::now();
         let answer = sent.and_then(|_| {
-            rx.recv_timeout(timeout).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => format!(
-                    "Claude Code didn't answer get_usage in {}s",
-                    timeout.as_secs()
-                ),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    "Claude Code exited before it answered get_usage".to_owned()
+            loop {
+                if refresh_lock::stopping() {
+                    return Err("interrupted by SIGTERM".to_owned());
                 }
-            })
+                let Some(left) = timeout
+                    .checked_sub(started.elapsed())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(format!(
+                        "Claude Code didn't answer get_usage in {}s",
+                        timeout.as_secs()
+                    ));
+                };
+                match rx.recv_timeout(left.min(refresh_lock::STOP_POLL)) {
+                    Ok(v) => break Ok(v),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Claude Code exited before it answered get_usage".to_owned());
+                    }
+                }
+            }
         });
         if let Some(log) = log
             && answer.as_ref().is_ok_and(|a| unfetched(&a["response"]))
         {
             let answered = Instant::now();
             while answered.elapsed() < LOGGED
+                && !refresh_lock::stopping()
                 && endpoint_failure(&String::from_utf8_lossy(
                     &std::fs::read(log).unwrap_or_default(),
                 ))
@@ -913,11 +945,20 @@ impl Tmux {
         let start = Instant::now();
         let mut last = String::new();
         while start.elapsed() < TIMEOUT {
+            if refresh_lock::stopping() {
+                return Err("interrupted by SIGTERM".to_owned());
+            }
             last = self.screen()?;
             if let Some(t) = seen(&last) {
                 return Ok(t);
             }
-            thread::sleep(POLL);
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < POLL {
+                if refresh_lock::stopping() {
+                    return Err("interrupted by SIGTERM".to_owned());
+                }
+                thread::sleep(refresh_lock::STOP_POLL);
+            }
         }
         let tail: Vec<&str> = last
             .lines()
@@ -930,12 +971,14 @@ impl Tmux {
         ))
     }
 
-    /// Ends its Claude Code (tmux hangs up on it; no SIGKILL), and waits
-    /// while the login's refresh lock is still held: the pass ending then
-    /// would leave it to the unit's stop to kill mid-refresh (#1699).
+    /// Waits for any live login refresh lock, ends its Claude Code (tmux hangs
+    /// up on it; no SIGKILL), and settles the lock again before returning so the
+    /// unit never stops mid-refresh (#1699).
     fn kill(&self) {
+        let folder = refresh_lock::folder();
+        refresh_lock::settle_on(folder.as_deref());
         let _ = self.run(&["kill-server"]);
-        refresh_lock::settle_on(refresh_lock::folder().as_deref());
+        refresh_lock::settle_on(folder.as_deref());
     }
 }
 

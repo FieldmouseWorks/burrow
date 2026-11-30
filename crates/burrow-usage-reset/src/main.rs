@@ -44,6 +44,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
+    burrow_usage_reset::claude::install_stop_handler()?;
     let path = env::var_os("USAGE_RESET_CONFIG").ok_or("USAGE_RESET_CONFIG isn't set")?;
     let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
     let cfg: Config =
@@ -89,6 +90,10 @@ fn run() -> Result<(), String> {
         now,
         &local_time(now),
     );
+    if burrow_usage_reset::claude::stopping() {
+        burrow_usage_reset::claude::settle_refresh_lock();
+        return Err("stopped by SIGTERM".to_owned());
+    }
 
     save(&state_file, &outcome.state)?;
     write(

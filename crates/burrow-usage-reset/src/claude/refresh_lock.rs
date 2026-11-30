@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
@@ -26,6 +28,29 @@ const STALE: Duration = Duration::from_secs(60);
 pub const LONGEST: Duration = Duration::from_secs(75);
 /// How often the lock is looked at while it's held.
 const POLL: Duration = Duration::from_millis(100);
+/// Poll slice when waiting on Claude Code or tmux so `SIGTERM` is noticed quickly.
+pub const STOP_POLL: Duration = POLL;
+
+static STOPPING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+/// Install the `SIGTERM` handler once so a unit stop sets `stopping()` instead
+/// of letting the default signal disposition terminate `burrow-usage-reset`
+/// while `.oauth_refresh.lock` may still be held.
+pub fn install_stop_handler() -> Result<(), String> {
+    if STOPPING.get().is_some() {
+        return Ok(());
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag))
+        .map_err(|e| format!("SIGTERM: {e}"))?;
+    let _ = STOPPING.set(flag);
+    Ok(())
+}
+
+/// Whether the process has received `SIGTERM`.
+pub fn stopping() -> bool {
+    STOPPING.get().is_some_and(|f| f.load(Ordering::SeqCst))
+}
 
 /// Claude Code's own folder, where it keeps the lock: `CLAUDE_CONFIG_DIR`,
 /// else `~/.claude`. None when neither is set.

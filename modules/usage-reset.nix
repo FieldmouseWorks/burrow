@@ -83,7 +83,12 @@ in
         # timeout, while waiting out a live .oauth_refresh.lock must not be cut
         # short by systemd SIGKILLing Claude mid-refresh (restartIfChanged =
         # false via burrow.events keeps switches from waiting on a running pass).
+        # On unit stop or host shutdown, send SIGTERM only to the main process so
+        # burrow-usage-reset can wait for .oauth_refresh.lock to clear before
+        # ending Claude Code, with bounded TimeoutStopSec for burrow.switch.
         TimeoutStartSec = "infinity";
+        KillMode = "mixed";
+        TimeoutStopSec = "3min";
       };
     };
     systemd.tmpfiles.settings.burrow = {
