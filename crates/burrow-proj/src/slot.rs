@@ -380,24 +380,49 @@ fn automation_paused(_cfg: &Config, job: &Job) -> bool {
     crate::policy::denied(job)
 }
 
+fn refresh_unstick(job: &Job, unstuck: &mut bool) -> io::Result<bool> {
+    match crate::record::unstuck_checked(job) {
+        Ok(true) => {
+            *unstuck = true;
+            Ok(true)
+        }
+        Ok(false) => Ok(*unstuck),
+        Err(_) if *unstuck => Ok(true),
+        Err(e) => Err(io::Error::other(format!(
+            "couldn't read the job's schedule: {e}"
+        ))),
+    }
+}
+
 pub fn take_engine(
     cfg: &Config,
     id: &str,
     n: &str,
     given: Class,
     may_hand_over: bool,
+    engine: &str,
+) -> io::Result<File> {
+    take_engine_with_unstick(cfg, id, n, given, may_hand_over, engine, false)
+}
+
+pub(crate) fn take_engine_with_unstick(
+    cfg: &Config,
+    id: &str,
+    n: &str,
+    given: Class,
+    may_hand_over: bool,
     _engine: &str,
+    known_unstick: bool,
 ) -> io::Result<File> {
     crate::waits::rewatch_later(cfg, id);
     // One shared line across engine plugins: per-engine holds gate each run
     // independently via `usage::login::run_of`.
-    take(cfg, id, n, given, may_hand_over)
+    take_with_unstick(cfg, id, n, given, may_hand_over, known_unstick)
 }
 
 /// Wait in line for a slot, then hold it: the slot is this process's until
 /// the file returned is closed, or the process ends. With `may_hand_over`, a
 /// switch meanwhile hands the wait to the deployed proj ([`successor`]).
-#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn take(
     cfg: &Config,
     id: &str,
@@ -405,11 +430,24 @@ pub fn take(
     given: Class,
     may_hand_over: bool,
 ) -> io::Result<File> {
+    take_with_unstick(cfg, id, n, given, may_hand_over, false)
+}
+
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+pub fn take_with_unstick(
+    cfg: &Config,
+    id: &str,
+    n: &str,
+    given: Class,
+    may_hand_over: bool,
+    known_unstick: bool,
+) -> io::Result<File> {
     let queue = cfg.jobs.join(".queue");
     let slots = cfg.jobs.join(".slots");
     fs::create_dir_all(&queue)?;
     fs::create_dir_all(&slots)?;
     let job = Job::new(cfg, id);
+    let mut unstuck = known_unstick;
     // This turn says it has its slot only under its job's lock ([`took_slot`]),
     // so proj withdraw may stop it while it waits. On a proj from before that,
     // it can't be, never having said so: until it hands over to this one, or
@@ -443,7 +481,7 @@ pub fn take(
         usage::metered(cfg);
         let spent = usage::login::out_for(cfg, &run).is_some();
         // Made --unstick while it waits (proj unstick): it goes now, look or not.
-        if !paused && crate::record::unstuck(&job) {
+        if !paused && refresh_unstick(&job, &mut unstuck)? {
             // Leaving the line needs no census lock: stale looks retain the
             // cap conservatively, and the emergency path must never wait on it.
             if fs::remove_file(queue.join(&me)).is_ok() {
@@ -505,7 +543,7 @@ pub fn take(
             me = to;
         }
         if spent {
-            if !crate::record::unstuck(&job) && !publish(cfg, &queue, &me, original)? {
+            if !refresh_unstick(&job, &mut unstuck)? && !publish(cfg, &queue, &me, original)? {
                 drop(lk);
                 sleep(Duration::from_secs(2));
                 continue;

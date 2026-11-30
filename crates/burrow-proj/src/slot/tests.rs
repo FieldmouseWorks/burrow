@@ -940,6 +940,45 @@ fn a_slot_stays_with_what_its_turn_left() {
     }
 }
 
+#[test]
+fn a_job_with_known_unstick_keeps_the_unstick_slot_when_its_schedule_is_unreadable() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = crate::job::Job::new(&cfg, "u");
+    fs::create_dir_all(jobs.join("u")).unwrap();
+    fs::write(jobs.join("u/project"), "/src/web\n").unwrap();
+    admission::bind_fixture(&jobs, 1);
+    crate::ask::ensure(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+
+    let _slot = super::take_with_unstick(&cfg, "u", "1", Class::Normal, false, true).unwrap();
+    assert_eq!(
+        fs::read_to_string(jobs.join("u/1.slot")).unwrap(),
+        "unstick\n"
+    );
+}
+
+#[test]
+fn an_unreadable_schedule_without_known_unstick_fails_slot_admission() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = crate::job::Job::new(&cfg, "j");
+    fs::create_dir_all(jobs.join("j")).unwrap();
+    fs::write(jobs.join("j/project"), "/src/web\n").unwrap();
+    admission::bind_fixture(&jobs, 1);
+    crate::ask::ensure(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+
+    let err = super::take_with_unstick(&cfg, "j", "1", Class::Normal, false, false).unwrap_err();
+    assert!(
+        err.to_string().contains("couldn't read the job's schedule"),
+        "{err}"
+    );
+    assert!(!jobs.join("j/1.slot").exists());
+}
+
 mod reset;
 mod usage;
 

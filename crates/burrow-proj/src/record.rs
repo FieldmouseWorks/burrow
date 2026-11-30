@@ -32,7 +32,7 @@ pub(crate) use marks::{
     Unread, await_checked, await_text, await_written, awaiting, checkpoint, deadline, end,
     end_checked, end_said_at, ended_down, ended_marked, has_await, has_outcome, has_slot,
     left_open, mark, mark_turn, outcome_checked, outcome_said, published_unstick, slot, slot_taken,
-    stopped, sync_unstick, transferring, unstuck,
+    stopped, sync_unstick, transferring, unstuck, unstuck_checked,
 };
 
 /// Where a job stands.

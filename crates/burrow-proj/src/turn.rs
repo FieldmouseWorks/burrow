@@ -394,7 +394,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     // Both initial waits and retained retries follow the deployed scheduler.
     // A retry checkpoint makes that handover resume this turn in place.
     let take = |hand_over: bool, engine: &str| {
-        slot::take_engine(cfg, id, &n, given, hand_over, engine)
+        slot::take_engine_with_unstick(cfg, id, &n, given, hand_over, engine, schedule.unstick)
             .map_err(|e| Fail::new(1, format!("proj: {e}")))
     };
     let mut held = Some(take(true, &choice.engine)?);

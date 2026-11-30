@@ -290,9 +290,15 @@ pub(crate) fn checkpoint(job: &Job, n: &str) -> io::Result<Vec<u8>> {
     crate::state_reads::bytes(&job.turn_marker(n, TurnMarker::RetryMigration))
 }
 
+/// Whether it was made to run --unstick (from the host-protected schedule),
+/// returning an error when the protected schedule cannot be read.
+pub(crate) fn unstuck_checked(job: &Job) -> Result<bool, String> {
+    crate::job::Schedule::peek(job).map(|s| s.unstick)
+}
+
 /// Whether it was made to run --unstick (from the host-protected schedule).
 pub(crate) fn unstuck(job: &Job) -> bool {
-    crate::job::Schedule::peek(job).is_ok_and(|s| s.unstick)
+    unstuck_checked(job).unwrap_or(false)
 }
 
 /// Whether the published `unstick` marker in `job.dir` is present as a regular
