@@ -121,7 +121,11 @@ mod tests {
                 text,
                 &list(&["burrow-settings-door", "burrow-sett", "burrow-door"])
             ),
-            Ok(list(&["burrow-settings-door", "burrow-sett", "burrow-door"]))
+            Ok(list(&[
+                "burrow-settings-door",
+                "burrow-sett",
+                "burrow-door"
+            ]))
         );
         assert!(named(text).unwrap().contains("burrow-settings"));
     }

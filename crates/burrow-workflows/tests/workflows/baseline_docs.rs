@@ -121,10 +121,7 @@ fn stray_links(bundle: &[String]) -> Vec<String> {
 #[test]
 fn the_baselines_links_land_in_its_bundle() {
     let bundle = bundle();
-    assert!(
-        bundle.iter().any(|e| e == ROOT),
-        "{bundle:?}"
-    );
+    assert!(bundle.iter().any(|e| e == ROOT), "{bundle:?}");
     assert_eq!(stray_links(&bundle), Vec::<String>::new());
     // Each doc but the canon is there because a link reaches it: left
     // out, that link is found.
