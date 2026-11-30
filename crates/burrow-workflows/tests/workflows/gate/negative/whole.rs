@@ -85,3 +85,33 @@ fn one_evaluation_a_tree_finds_what_apart_does() {
         throws.out
     );
 }
+
+#[test]
+fn low_memory_skips_the_whole_evaluation_and_evaluates_apart() {
+    let r = Repo::new();
+    let real = r.pr(
+        "real",
+        &[("lib.txt", Some("2\n")), ("tests/want.txt", Some("2\n"))],
+    );
+    let meminfo = r.g.s.mkdtemp().join("meminfo");
+    crate::harness::write(&meminfo, "MemAvailable:    2097152 kB\n");
+    let low = r.run_with(
+        &real,
+        "",
+        &[
+            ("BUILD_FAIL_TEXT", WANTS_2),
+            ("MEMINFO", meminfo.to_str().unwrap()),
+        ],
+    );
+    let apart = r.run_with(&real, "", &[("BUILD_FAIL_TEXT", WANTS_2), APART]);
+    assert_eq!(low.code, 0, "{}", low.out);
+    assert!(
+        low.out.contains("under 4G reserve")
+            && low
+                .out
+                .contains("the checks didn't evaluate in one go in base"),
+        "{}",
+        low.out
+    );
+    assert_eq!(found(&low), found(&apart), "{}\n{}", low.out, apart.out);
+}

@@ -11,7 +11,8 @@
 //!   the tree hasn't got: that check alone;
 //! - an evaluation that fails as a whole (an error `tryEval` can't catch,
 //!   such as an abort, a missing attribute or a type error; a kill, a limit,
-//!   running out of memory), or whose answer can't be read: every check.
+//!   running out of memory, or memory admission / watch in [`memory::guarded`]),
+//!   or whose answer can't be read: every check.
 use super::*;
 use std::time::Instant;
 /// The Nix function that gives each of `names`' derivation in `system`'s
@@ -53,7 +54,10 @@ pub(super) fn drvs(system: &str, tree: &Path, names: &[String]) -> Vec<Option<St
         ],
     );
     c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, names)]);
-    let got = match output(c) {
+    let got = match memory::guarded(
+        c,
+        &format!("all {} checks' evaluation in {at}", names.len()),
+    ) {
         Ok(o) if o.status.success() => read(&o.stdout, names.len()),
         Ok(o) => {
             println!(

@@ -209,6 +209,12 @@ impl Repo {
             let _ = fs::remove_file(g.s.join(&format!("nix.log{suffix}")));
         }
         let temp = g.s.mkdtemp();
+        let meminfo = (!more.iter().any(|(k, _)| *k == "MEMINFO")).then(|| {
+            let p = temp.join("meminfo");
+            write(&p, "MemAvailable:   16777216 kB\n");
+            p
+        });
+        let proc = (!more.iter().any(|(k, _)| *k == "CGROUP_PROC")).then(|| g.s.mkdtemp());
         let wf = workflow(".github/workflows/flake-check.yml");
         let job = &wf["jobs"]["negative"];
         let path = |p: &Path| p.to_str().unwrap().to_owned();
@@ -225,6 +231,8 @@ impl Repo {
                 ("PATHS_ONLY".into(), paths_only.into()),
             ]
             .into_iter()
+            .chain(meminfo.as_deref().map(|p| ("MEMINFO".into(), path(p))))
+            .chain(proc.as_deref().map(|p| ("CGROUP_PROC".into(), path(p))))
             .chain(more.iter().map(|(k, v)| ((*k).into(), (*v).into())))
             .collect()
         };
