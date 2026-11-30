@@ -19,9 +19,10 @@ pub const LOCK: &str = ".oauth_refresh.lock";
 /// Untouched this long, Claude Code takes the lock as abandoned, and so
 /// does this.
 const STALE: Duration = Duration::from_secs(60);
-/// The longest a stop waits on the lock: past its stale time, one still
-/// being touched is held by something alive, and what's stopped is left
-/// running rather than killed.
+/// Report threshold when waiting on the lock: past its stale time, one still
+/// being touched is held by something alive, so `stop_until_safe` and
+/// `settle_until_free` report once here and keep waiting until the lock clears
+/// (aligned with `TimeoutStartSec = "infinity"` in `modules/usage-reset.nix`).
 pub const LONGEST: Duration = Duration::from_secs(75);
 /// How often the lock is looked at while it's held.
 const POLL: Duration = Duration::from_millis(100);

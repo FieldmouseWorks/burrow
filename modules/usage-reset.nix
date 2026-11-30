@@ -79,10 +79,11 @@ in
         # the pass still runs and says so if it meets the question.
         ExecStartPre = "-${utils.escapeSystemdExecArgs [ (lib.getExe config.burrow.tools.claude-trust) "${dir}/claude" ]}";
         ExecStart = "${package}/bin/${name}";
-        # Past the longest pass its own waits allow (a minute for each of
-        # Claude Code's screens): one cut off after its yes is settled by the
-        # next, never pressed again.
-        TimeoutStartSec = "15min";
+        # Each Claude Code query and reset screen keeps its own internal
+        # timeout, while waiting out a live .oauth_refresh.lock must not be cut
+        # short by systemd SIGKILLing Claude mid-refresh (restartIfChanged =
+        # false via burrow.events keeps switches from waiting on a running pass).
+        TimeoutStartSec = "infinity";
       };
     };
     systemd.tmpfiles.settings.burrow = {
