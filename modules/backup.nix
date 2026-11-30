@@ -229,13 +229,14 @@ in
     };
 
     pipelineFile = mkOption {
-      type = types.str;
-      default = "${config.burrow.stateDir}/settings/pipeline.json";
-      defaultText = literalExpression ''"''${config.burrow.stateDir}/settings/pipeline.json"'';
+      type = types.nullOr types.str;
+      default = null;
       description = ''
-        Path to the persisted pipeline level file (`pipeline.json`). Backup
-        failures spawn a `proj` Claude job only when this file reads as `jobs`;
-        missing, unreadable, malformed or lower levels fall back to notify-only.
+        Optional path to the persisted pipeline level file (`pipeline.json`).
+        When set, backup failures spawn a `proj` Claude job only when this
+        file reads as `jobs`; missing, unreadable, malformed or lower levels
+        fall back to notify-only. When `null`, failures follow `burrow.proj`
+        directly until the pipeline switch configures this option.
       '';
     };
   };

@@ -51,29 +51,84 @@ fn status_with_grace(
     }
 }
 
+fn recv_output(
+    rx: &mpsc::Receiver<io::Result<Vec<u8>>>,
+    deadline: Instant,
+    stream: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res
+            .map(Some)
+            .map_err(|e| format!("reading child {stream}: {e}")),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(format!("{stream} reader panicked")),
+    }
+}
+
+fn terminate_pipes(
+    group: Pid,
+    grace: Duration,
+    rxs: &[&mpsc::Receiver<io::Result<Vec<u8>>>],
+    out_reader: thread::JoinHandle<()>,
+    err_reader: thread::JoinHandle<()>,
+) {
+    let _ = kill_process_group(group, Signal::TERM);
+    let grace_deadline = Instant::now() + grace;
+    for rx in rxs {
+        let _ = rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+    }
+    let _ = kill_process_group(group, Signal::KILL);
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+}
+
 fn output_with_grace(
     cmd: &mut Command,
     timeout: Duration,
     grace: Duration,
 ) -> Result<Output, String> {
     let mut child = spawn_group(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let group = Pid::from_child(&child);
     let stdout = child.stdout.take().ok_or("missing child stdout")?;
     let stderr = child.stderr.take().ok_or("missing child stderr")?;
-    let out_reader = thread::spawn(move || read_all(stdout));
-    let err_reader = thread::spawn(move || read_all(stderr));
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    let out_reader = thread::spawn(move || {
+        let _ = out_tx.send(read_all(stdout));
+    });
+    let err_reader = thread::spawn(move || {
+        let _ = err_tx.send(read_all(stderr));
+    });
 
     let deadline = Instant::now() + timeout;
     let waited = wait_until(&mut child, deadline);
     match waited {
         Ok(Some(status)) => {
-            let stdout = out_reader
-                .join()
-                .map_err(|_| "stdout reader panicked".to_owned())?
-                .map_err(|e| format!("reading child stdout: {e}"))?;
-            let stderr = err_reader
-                .join()
-                .map_err(|_| "stderr reader panicked".to_owned())?
-                .map_err(|e| format!("reading child stderr: {e}"))?;
+            let stdout = match recv_output(&out_rx, deadline, "stdout") {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    terminate_pipes(group, grace, &[&out_rx, &err_rx], out_reader, err_reader);
+                    return Err(timed_out(timeout));
+                }
+                Err(e) => {
+                    terminate_pipes(group, grace, &[&err_rx], out_reader, err_reader);
+                    return Err(e);
+                }
+            };
+            let stderr = match recv_output(&err_rx, deadline, "stderr") {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    terminate_pipes(group, grace, &[&err_rx], out_reader, err_reader);
+                    return Err(timed_out(timeout));
+                }
+                Err(e) => {
+                    terminate_pipes(group, grace, &[], out_reader, err_reader);
+                    return Err(e);
+                }
+            };
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             Ok(Output {
                 status,
                 stdout,
@@ -293,5 +348,30 @@ mod tests {
                 assert!(wait_gone(&pid), "{mode}: grandchild {pid} still alive");
             }
         }
+    }
+
+    #[test]
+    fn output_times_out_when_orphaned_descendant_keeps_pipes_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        let script = format!("sleep 60 & echo $! > {}; printf hi", pid_file.display());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]).stdin(Stdio::null());
+        let start = Instant::now();
+        let err = output_with_grace(
+            &mut cmd,
+            Duration::from_millis(150),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(!pid.trim().is_empty());
+        assert!(wait_gone(&pid), "orphan grandchild {pid} still alive");
     }
 }

@@ -104,10 +104,10 @@ pub struct Config {
     /// mount, unshare and runuser), and what they run (rclone, mount.zfs):
     /// ahead of the PATH it was given.
     pub path: String,
-    /// Path to the persisted pipeline level file (`pipeline.json`, canon §2).
-    /// Failures spawn a `proj` Claude job only when this file reads as `jobs`;
-    /// unset, missing, unreadable, malformed or lower levels fall back to
-    /// notify-only.
+    /// Optional path to the persisted pipeline level file (`pipeline.json`,
+    /// canon §2). When set, failures spawn a `proj` Claude job only when this
+    /// file reads as `jobs` (missing, unreadable, malformed, or lower levels
+    /// fall back to notify-only); when unset, failures follow `proj` directly.
     #[serde(default)]
     pub pipeline_file: Option<PathBuf>,
     /// Timeout in seconds for restic metadata commands.
@@ -132,12 +132,14 @@ impl Config {
             .collect()
     }
 
-    /// Whether failures may spawn a `proj` Claude job: only when
-    /// `pipeline_file` is set and reads as `jobs` (fail-closed to notify-only).
+    /// Whether failures may spawn a `proj` Claude job: when `pipeline_file` is
+    /// configured, only if it reads as `jobs` (fail-closed to notify-only on
+    /// missing, unreadable, malformed, or lower levels); when unset, failures
+    /// follow `proj` directly until the pipeline switch configures it.
     pub fn jobs_allowed(&self) -> bool {
         self.pipeline_file
             .as_deref()
-            .is_some_and(|path| PipelineLevel::read_file(path) >= PipelineLevel::Jobs)
+            .is_none_or(|path| PipelineLevel::read_file(path) >= PipelineLevel::Jobs)
     }
 
     pub fn command_timeout(&self) -> Duration {
@@ -196,8 +198,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pipeline.json");
         let mut cfg = super::for_tests(dir.path());
-        // Unset fails closed (notify-only).
-        assert!(!cfg.jobs_allowed());
+        // Unset follows `proj` directly until the pipeline switch configures it.
+        assert!(cfg.jobs_allowed());
 
         // Configured but missing -> fail-closed (Off -> notify-only).
         cfg.pipeline_file = Some(file.clone());
