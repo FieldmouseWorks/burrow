@@ -40,18 +40,38 @@ pub(crate) fn held(cfg: &Config, job: &Job) -> Option<i64> {
     admission_reset(cfg, job).filter(|t| *t > now())
 }
 pub(crate) fn admission_reset(cfg: &Config, job: &Job) -> Option<i64> {
-    let request = crate::job::Request::peek(job).ok()?;
-    let schedule = crate::job::Schedule::peek(job).ok()?;
+    let request = match crate::job::Request::peek(job) {
+        Ok(request) => request,
+        Err(_) => {
+            // An unreadable protected request cannot establish its App or repo:
+            // fail closed against any active GitHub quota meter.
+            return meters(cfg)
+                .into_iter()
+                .filter_map(|m| m.deadline())
+                .max()
+                .map(|t| t as i64);
+        }
+    };
     let app = crate::turn::github_app(request.app)?;
-    let repo = schedule
-        .link
-        .as_deref()
-        .and_then(|link| crate::github::target(link).map(|(r, _)| r))
-        .unwrap_or_else(|| crate::pick::github_repo(cfg, &request.project));
-    let owner = repo.split('/').next()?;
+    let owner = match crate::job::Schedule::peek(job) {
+        Ok(schedule) => {
+            let repo = schedule
+                .link
+                .as_deref()
+                .and_then(|link| crate::github::target(link).map(|(r, _)| r))
+                .unwrap_or_else(|| crate::pick::github_repo(cfg, &request.project));
+            Some(repo.split('/').next()?.to_owned())
+        }
+        Err(_) => None,
+    };
     meters(cfg)
         .into_iter()
-        .filter(|m| m.app == app && m.owner.eq_ignore_ascii_case(owner))
+        .filter(|m| {
+            m.app == app
+                && owner
+                    .as_deref()
+                    .is_none_or(|o| m.owner.eq_ignore_ascii_case(o))
+        })
         .filter_map(|m| m.deadline())
         .max()
         .map(|t| t as i64)
@@ -689,6 +709,47 @@ esac
         request.save(&job).unwrap();
         assert!(held(&cfg, &job).is_none());
         assert_eq!(meters(&cfg).len(), 2);
+    }
+
+    #[test]
+    fn unreadable_schedule_or_request_fails_closed_against_active_github_meters() {
+        let (d, cfg) = fixture();
+        let mut m = Meter::new("workers", "Sam", now() as u64);
+        m.budget(&json!({"resources":{"core":{"remaining":0,"reset":now()+1000}}}));
+        m.record(cfg.github_meters.as_ref().unwrap()).unwrap();
+
+        let job = Job::new(&cfg, "job");
+        fs::create_dir_all(&job.dir).unwrap();
+        let request = crate::job::Request {
+            project: d.path().to_string_lossy().into_owned(),
+            app: Some("workers".into()),
+            ..Default::default()
+        };
+        request.save(&job).unwrap();
+        let schedule = crate::job::Schedule {
+            link: Some("https://github.com/Sam/r/issues/1".into()),
+            ..Default::default()
+        };
+        schedule.save(&job).unwrap();
+        assert!(held(&cfg, &job).is_some());
+
+        // Corrupting protected schedule must still fail closed on admission.
+        fs::write(crate::ask::host_path(&job, "schedule"), b"{corrupt").unwrap();
+        assert!(held(&cfg, &job).is_some());
+
+        // Restoring schedule and corrupting protected request must also fail closed.
+        schedule.save(&job).unwrap();
+        fs::write(crate::ask::host_path(&job, "request"), b"{corrupt").unwrap();
+        assert!(held(&cfg, &job).is_some());
+
+        // With no active hold in any meter, unreadable records do not synthesize a hold.
+        for entry in fs::read_dir(cfg.github_meters.as_ref().unwrap()).unwrap() {
+            let _ = fs::remove_file(entry.unwrap().path());
+        }
+        let mut clear = Meter::new("workers", "Sam", now() as u64);
+        clear.budget(&json!({"resources":{"core":{"remaining":5000,"reset":now()+1000}}}));
+        clear.record(cfg.github_meters.as_ref().unwrap()).unwrap();
+        assert!(held(&cfg, &job).is_none());
     }
 }
 
