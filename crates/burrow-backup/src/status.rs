@@ -1,23 +1,32 @@
 //! `HOST-backup status` and `HOST-backup check-age`: where the backups stand.
 
 use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Stdio;
 
 use crate::pass::{Last, stale};
 use crate::{Config, Run, child, read, stamp};
 
+/// State files created only after at least one backup pass completed and wrote
+/// `last.json`. If any of these exist while `last.json` is missing, `last.json`
+/// was lost rather than awaiting first bootstrap.
+const PRIOR_BACKUP_MARKERS: [&str; 5] = ["last", "maintained", "check-next", "damaged", "problems"];
+
 /// Health check: verifies the newest successful backup recorded in
-/// `state/last.json` is within `stale_after` hours of `now`. Reads state
-/// directly without taking the backup lock so a hung pass cannot block it.
+/// `state/last.json` is within `stale_after` hours of `now`. Before the first
+/// successful backup completes, returns `Ok(())` when `last.json` is absent
+/// and neither `failed-since` nor any prior backup marker exists, so enabling
+/// `burrow.backup` on a fresh host does not fail `HOST-update`'s compare while
+/// awaiting the first pass. Reads state directly without taking the backup lock
+/// so a hung pass cannot block it.
 pub fn check_age(cfg: &Config, now: i64) -> Result<(), String> {
     let path = cfg.state.join("last.json");
-    let bytes = fs::read(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!("{}: no successful backup recorded yet", path.display())
-        } else {
-            format!("{}: {e}", path.display())
-        }
-    })?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return check_missing_last(cfg, &path),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let last: Last =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if last.epoch <= 0 {
@@ -37,6 +46,46 @@ pub fn check_age(cfg: &Config, now: i64) -> Result<(), String> {
             (age_secs % 3600) / 60,
             cfg.stale_after
         ));
+    }
+    Ok(())
+}
+
+fn check_missing_last(cfg: &Config, last_json: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(last_json) {
+        Ok(_) => {
+            return Err(format!(
+                "{}: dangling symlink or unreadable",
+                last_json.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", last_json.display())),
+    }
+    if let Some(since) = read(&cfg.state.join("failed-since"))? {
+        let trimmed = since.trim();
+        let detail = if trimmed.is_empty() {
+            "backup failing".to_owned()
+        } else {
+            let shown = trimmed.parse().map_or_else(|_| trimmed.to_owned(), stamp);
+            format!("failing since {shown}")
+        };
+        return Err(format!(
+            "{}: no successful backup recorded yet ({detail})",
+            last_json.display()
+        ));
+    }
+    for marker in PRIOR_BACKUP_MARKERS {
+        let p = cfg.state.join(marker);
+        match fs::symlink_metadata(&p) {
+            Ok(_) => {
+                return Err(format!(
+                    "{}: missing although prior backup state ({marker}) exists",
+                    last_json.display()
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
     }
     Ok(())
 }
@@ -131,14 +180,67 @@ mod tests {
     }
 
     #[test]
-    fn check_age_catches_missing_corrupt_and_stale_backups() {
+    fn check_age_bootstraps_before_first_backup_and_fails_on_missing_state_errors() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::config::for_tests(dir.path());
         let now = 1_700_000_000;
 
-        // Missing last.json fails.
+        // Nonexistent state directory and empty state directory both bootstrap.
+        let missing_cfg = crate::config::for_tests(&dir.path().join("not-created-yet"));
+        assert_eq!(check_age(&missing_cfg, now), Ok(()));
+        assert_eq!(check_age(&cfg, now), Ok(()));
+
+        // Initial backup in flight (rclone setup + restic cache created, no failure/prior markers).
+        fs::write(dir.path().join("rclone.conf"), "[offsite]\n").unwrap();
+        fs::write(dir.path().join("rclone.seed"), "deadbeef  -\n").unwrap();
+        fs::create_dir(dir.path().join("cache")).unwrap();
+        assert_eq!(check_age(&cfg, now), Ok(()));
+
+        // A failed initial pass records failed-since and fails check-age.
+        fs::write(dir.path().join("failed-since"), format!("{now}\n")).unwrap();
         let err = check_age(&cfg, now).unwrap_err();
         assert!(err.contains("no successful backup recorded yet"), "{err}");
+        assert!(err.contains("failing since"), "{err}");
+
+        // Empty failed-since still fails.
+        fs::write(dir.path().join("failed-since"), "").unwrap();
+        let err = check_age(&cfg, now).unwrap_err();
+        assert!(err.contains("backup failing"), "{err}");
+
+        // Unreadable/directory failed-since fails closed.
+        fs::remove_file(dir.path().join("failed-since")).unwrap();
+        fs::create_dir(dir.path().join("failed-since")).unwrap();
+        assert!(check_age(&cfg, now).is_err());
+        fs::remove_dir(dir.path().join("failed-since")).unwrap();
+
+        // Missing last.json alongside any prior backup marker fails closed.
+        for marker in PRIOR_BACKUP_MARKERS {
+            let p = dir.path().join(marker);
+            fs::write(&p, "").unwrap();
+            let err = check_age(&cfg, now).unwrap_err();
+            assert!(err.contains("missing although prior backup state"), "{err}");
+            fs::remove_file(&p).unwrap();
+        }
+
+        // Dangling symlink at last.json fails closed.
+        let link = dir.path().join("last.json");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &link).unwrap();
+        let err = check_age(&cfg, now).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        fs::remove_file(&link).unwrap();
+
+        // State path pointing to a regular file fails closed (ENOTDIR).
+        let file_state = dir.path().join("not-a-dir");
+        fs::write(&file_state, "").unwrap();
+        let file_cfg = crate::config::for_tests(&file_state);
+        assert!(check_age(&file_cfg, now).is_err());
+    }
+
+    #[test]
+    fn check_age_catches_corrupt_and_stale_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::for_tests(dir.path());
+        let now = 1_700_000_000;
 
         // Corrupt last.json fails closed.
         fs::write(dir.path().join("last.json"), "{broken").unwrap();
@@ -148,9 +250,12 @@ mod tests {
         write_last(dir.path(), 0);
         assert!(check_age(&cfg, now).is_err());
 
-        // Fresh backup (1s before staleAfter = 6h) passes.
+        // Fresh backup (1s before staleAfter = 6h) passes, even if a later transient failure occurred.
         write_last(dir.path(), now - 6 * 3600 + 1);
         assert_eq!(check_age(&cfg, now), Ok(()));
+        fs::write(dir.path().join("failed-since"), format!("{now}\n")).unwrap();
+        assert_eq!(check_age(&cfg, now), Ok(()));
+        fs::remove_file(dir.path().join("failed-since")).unwrap();
 
         // Clock slightly behind last backup still passes.
         write_last(dir.path(), now + 30);

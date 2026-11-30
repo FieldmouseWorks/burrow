@@ -284,6 +284,8 @@ in
       };
     };
 
+    # Passes before the first backup completes or fails so enabling backup on
+    # a host without state/backup/last.json does not fail HOST-update's compare.
     burrow.updates.health.backup-age = "${backup}/bin/${name} check-age";
 
     burrow.claude.referenceMd = lib.mkOrder 1150 ''

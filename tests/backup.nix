@@ -104,7 +104,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("no snapshot to back up fails the pass and tells the owner"):
         machine.succeed("systemctl cat machine-backup.service | grep -qxF 'TimeoutStartSec=32400s'")
-        machine.fail("machine-backup check-age")
+        # Before the first pass runs or fails, check-age stays bootstrappable
+        # so enabling burrow.backup does not trip HOST-update's health compare.
+        machine.succeed("machine-backup check-age")
         # Snapshots of the datasets one by one, each under its own name, as
         # sanoid's recursive = true takes them, are none to back up.
         for i, d in enumerate(datasets):
@@ -113,6 +115,8 @@ pkgs.testers.runNixOSTest {
         machine.fail("systemctl start machine-backup")
         machine.succeed("journalctl -u machine-backup | grep 'that all of .* have under one name'")
         told_owner(n)
+        # Once a pass fails without any recorded backup, check-age fails.
+        machine.fail("machine-backup check-age")
         for i, d in enumerate(datasets):
             machine.succeed(f"zfs destroy {d}@snap-0{i}")
 
