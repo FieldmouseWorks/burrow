@@ -4,10 +4,11 @@
 //! never duplicate. The repo's own test holds its tree to this
 //! (tests/canon.rs); here is what counts as named.
 //!
-//! A crate is named when `### Crate map` (from its heading to the next `### `
-//! or `## ` heading) has its exact name in backticks. A name elsewhere in the
-//! canon — including §1's subsystem summary table or `### Forbidden to
-//! duplicate` — or one that only contains it (`burrow-settings-door` for
+//! A crate is named when §1's `### Crate map` subsection (within `## 1.`
+//! and from `### Crate map` to the next `### `, `## `, or `# ` heading) has its
+//! exact name in backticks. A name elsewhere in the canon — including §1's
+//! subsystem summary table or `### Forbidden to duplicate`, or a `### Crate
+//! map` outside §1 — or one that only contains it (`burrow-settings-door` for
 //! `burrow-settings`), doesn't count.
 
 use std::collections::BTreeSet;
@@ -20,23 +21,34 @@ use regex::Regex;
 /// The canon, from the repo's root.
 pub const CANON: &str = "docs/CANON.md";
 
-/// How the crate map's subsection heading starts.
+/// How section 1's heading starts.
+pub const SECTION: &str = "## 1.";
+
+/// The crate map's exact subsection heading inside section 1.
 pub const MAP: &str = "### Crate map";
 
-/// The names the crate map subsection of `canon` gives in backticks, or why it
-/// has no crate map.
+/// The names section 1's crate map subsection of `canon` gives in backticks,
+/// or why it has no crate map.
 pub fn named(canon: &str) -> Result<BTreeSet<String>, String> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"`([A-Za-z0-9][A-Za-z0-9_-]*)`").expect("the name pattern compiles")
     });
-    let mut lines = canon.lines().skip_while(|l| !l.starts_with(MAP));
-    if lines.next().is_none() {
+    let mut section = canon.lines().skip_while(|l| !l.starts_with(SECTION));
+    if section.next().is_none() {
         return Err(format!(
-            "{CANON} has no crate map: no heading starting '{MAP}'"
+            "{CANON} has no crate map: no section starting '{SECTION}'"
+        ));
+    }
+    let mut map = section
+        .take_while(|l| !l.starts_with("## ") && !l.starts_with("# "))
+        .skip_while(|l| l.trim_end() != MAP);
+    if map.next().is_none() {
+        return Err(format!(
+            "{CANON} has no crate map: no '{MAP}' heading in '{SECTION}'"
         ));
     }
     let mut names = BTreeSet::new();
-    for line in lines.take_while(|l| !l.starts_with("## ") && !l.starts_with("### ")) {
+    for line in map.take_while(|l| !l.starts_with("### ")) {
         names.extend(NAME.captures_iter(line).map(|c| c[1].to_owned()));
     }
     Ok(names)
@@ -135,7 +147,8 @@ mod tests {
     fn a_name_must_match_whole() {
         // `burrow-settings` is named; neither a longer name nor a part of
         // one counts, nor the bare word outside backticks.
-        let text = "### Crate map\n\n`burrow-settings` and burrow-door, plain\n";
+        let text =
+            "## 1. System map\n\n### Crate map\n\n`burrow-settings` and burrow-door, plain\n";
         assert_eq!(
             unregistered(
                 text,
@@ -152,14 +165,25 @@ mod tests {
 
     #[test]
     fn it_fails_closed() {
-        assert!(
-            unregistered(
-                "# Canon\n\n## 1. System map\n\nNo crate map subsection here.\n",
-                &list(&["x"])
-            )
-            .unwrap_err()
-            .contains("no crate map")
-        );
+        for bad in [
+            // 1. No ## 1. at all (even if ### Crate map exists at top level).
+            "# Canon\n\n### Crate map\n\n`x`\n",
+            // 2. ## 1. present with no ### Crate map.
+            "# Canon\n\n## 1. System map\n\nNo crate map subsection here.\n",
+            // 3. ### Crate map appears only before ## 1.
+            "# Canon\n\n### Crate map\n\n`x`\n\n## 1. System map\n\n## 2. Invariants\n",
+            // 4. ### Crate map moved out of §1 into ## 2.
+            "# Canon\n\n## 1. System map\n\n## 2. Invariants\n\n### Crate map\n\n`x`\n",
+            // 5. Prefix lookalike in ## 1. does not match.
+            "# Canon\n\n## 1. System map\n\n### Crate map notes\n\n`x`\n",
+        ] {
+            assert!(
+                unregistered(bad, &list(&["x"]))
+                    .unwrap_err()
+                    .contains("no crate map"),
+                "expected no crate map error for:\n{bad}"
+            );
+        }
         assert!(unregistered(CANON, &[]).is_err());
     }
 
