@@ -356,16 +356,15 @@ fn preexisting_old_retries_are_fenced_and_transferred_without_losing_the_turn() 
     .unwrap();
     for i in 0..5 {
         start(&mut r, &format!("w{i}"), "old", "/ordinary");
-        until(|| queued_count(&r.cfg) == i + 1);
+        until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == i + 1);
     }
-    until(|| queued_count(&r.cfg) == 5);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 5);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     let stream = fs::read(r.cfg.jobs.join("w0/1.jsonl")).unwrap();
     let queued: Vec<_> = fs::read_dir(r.cfg.jobs.join(".queue"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|name| !name.to_string_lossy().starts_with('.'))
         .collect();
     legacy_reset(&r);
     pass(&r.cfg).unwrap();
@@ -392,15 +391,6 @@ fn preexisting_old_retries_are_fenced_and_transferred_without_losing_the_turn() 
             .iter()
             .any(|n| r.cfg.jobs.join(".queue").join(n).exists())
     );
-}
-
-/// Published queue entries (ignoring hidden `.name.new` staging files).
-fn queued_count(cfg: &Config) -> usize {
-    fs::read_dir(cfg.jobs.join(".queue"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .count()
 }
 
 fn took(cfg: &Config) -> usize {
@@ -454,7 +444,7 @@ fn unmodified_legacy_retry_loop_reproduces_the_five_turn_reset_burst() {
     for i in 0..5 {
         start(&mut r, &format!("w{i}"), "old", "/ordinary");
     }
-    until(|| queued_count(&r.cfg) == 5);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 5);
     usage::back(&r.cfg, None);
     until(|| took(&r.cfg) == 5);
     assert_eq!(r.cfg.usage_trickle, 2);
@@ -477,7 +467,7 @@ fn transfer_checkpoint_survives_failed_launch_and_preserves_paused_deadline() {
     )
     .unwrap();
     start(&mut r, "retry", "old", "/ordinary");
-    until(|| queued_count(&r.cfg) == 1);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 1);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     let launcher = fs::read(&r.cfg.tools.systemd_run).unwrap();
@@ -529,7 +519,7 @@ fn existing_holders_count_toward_the_transferred_retry_cap() {
     for i in 0..4 {
         start(&mut r, &format!("w{i}"), "old", "/ordinary");
     }
-    until(|| queued_count(&r.cfg) == 4);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 4);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     native_waits(&r);
@@ -592,7 +582,7 @@ fn transferred_pipeline_retries_keep_both_reserved_shares_ahead_of_lead_backlog(
             fs::write(r.cfg.jobs.join(id).join("pipeline"), "").unwrap();
         }
     }
-    until(|| queued_count(&r.cfg) == 6);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 6);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     native_waits(&r);
@@ -626,7 +616,7 @@ fn deployment_barrier_leaves_the_emergency_pool_independent() {
     ] {
         start(&mut r, id, mode, "/ordinary");
     }
-    until(|| queued_count(&r.cfg) >= 3);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() >= 3);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     native_waits(&r);
@@ -754,7 +744,7 @@ fn failed_checkpoint_write_keeps_the_old_turn_alive_behind_the_barrier() {
     )
     .unwrap();
     start(&mut r, "retry", "old", "/ordinary");
-    until(|| queued_count(&r.cfg) == 1);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 1);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     let job = Job::new(&r.cfg, "retry");
@@ -782,7 +772,7 @@ fn transferred_retries_trickle_at_natural_expiry_too() {
     for i in 0..5 {
         start(&mut r, &format!("w{i}"), "old", "/ordinary");
     }
-    until(|| queued_count(&r.cfg) == 5);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 5);
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();
     barrier.lock().unwrap();
     native_waits(&r);
@@ -816,8 +806,7 @@ fn new_retry_publishes_one_saved_place_under_the_usage_transaction_lock() {
     sleep(Duration::from_millis(100));
     assert_eq!(fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count(), 0);
     drop(transaction);
-    until(|| queued_count(&r.cfg) == 1);
-    assert_eq!(fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count(), 1);
+    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 1);
     assert_eq!(
         crate::mtime_nanos(&r.cfg.jobs.join(".queue").join(&state.name)),
         Some(state.waited)
