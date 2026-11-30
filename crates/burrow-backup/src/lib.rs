@@ -94,12 +94,12 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The environment restic runs with, its state in `state` and its password
-/// in `password`.
-pub fn restic_env(cfg: &Config, state: &Path, password: &Path) -> Vec<(&'static str, OsString)> {
+/// The environment restic runs with, its state in `state` and its
+/// `RESTIC_PASSWORD_FILE` path in `file`.
+pub fn restic_env(cfg: &Config, state: &Path, file: &Path) -> Vec<(&'static str, OsString)> {
     let mut env = vec![
         ("RESTIC_REPOSITORY", OsString::from(&cfg.repository)),
-        ("RESTIC_PASSWORD_FILE", password.into()),
+        ("RESTIC_PASSWORD_FILE", file.into()),
         ("RESTIC_CACHE_DIR", state.join("cache").into()),
         ("RESTIC_PACK_SIZE", cfg.pack_size.to_string().into()),
         ("RESTIC_COMPRESSION", "auto".into()),
