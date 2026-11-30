@@ -32,6 +32,8 @@ let
     import inputs.nixpkgs {
       inherit system;
       config.allowUnfree = true;
+      # Given, so nixpkgs never looks for the evaluating user's own.
+      overlays = [ ];
     });
 in
 { config, lib, pkgs, ... }:
