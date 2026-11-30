@@ -1,7 +1,7 @@
 //! Starting a handler's passes as they come due.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,10 +86,31 @@ fn tell(name: &str, h: &Handler, pass: &Pass, scope: &Scope) -> Option<PathBuf> 
     }
 }
 
+fn told_unit_active(h: &Handler, file_name: &OsStr, units: &impl Units) -> bool {
+    if !h.per_repo {
+        return false;
+    }
+    let Some(name) = file_name.to_str() else {
+        return false;
+    };
+    [Some(name), name.strip_suffix(".new")]
+        .into_iter()
+        .flatten()
+        .filter(|instance| !instance.is_empty())
+        .any(|instance| {
+            matches!(
+                units
+                    .state(&format!("{}@{instance}.service", h.unit))
+                    .as_str(),
+                "activating" | "active"
+            )
+        })
+}
+
 /// Remove what each told handler's passes were told (`tell`), skipping
 /// passes that are still actively running so an in-flight unit never sees
 /// its scope file removed underneath it.
-pub fn forget_told(handlers: &Handlers, lines: &Lines) -> bool {
+pub fn forget_told(handlers: &Handlers, lines: &Lines, units: &impl Units) -> bool {
     let mut all = true;
     for (name, h) in handlers.iter() {
         let Some(dir) = &h.issue_dir else { continue };
@@ -114,7 +135,8 @@ pub fn forget_told(handlers: &Handlers, lines: &Lines) -> bool {
             }
         };
         for entry in entries.flatten() {
-            if keep.contains(&entry.file_name()) {
+            let file_name = entry.file_name();
+            if keep.contains(&file_name) || told_unit_active(h, &file_name, units) {
                 continue;
             }
             if entry.file_type().is_ok_and(|t| t.is_file())
@@ -248,6 +270,9 @@ pub fn serve(
         line.wakes(&booked(wake));
     }
     loop {
+        if once && line.closed() {
+            return;
+        }
         closed(line);
         if once && yields.held(line.since(now())) {
             return;
@@ -277,9 +302,23 @@ pub fn serve(
             // One already running (from before this service started, say)
             // began before this pass was due, and asking for it again only
             // waits for that one: so it runs again once that one is done.
+            // Track this wait as active so a concurrent stop drains it and
+            // does not delete any told scope file underneath it.
+            let Some(waiting) = line.start(&pass) else {
+                line.untake(&pass);
+                for (pass, _) in ready.by_ref() {
+                    line.untake(&pass);
+                }
+                if once {
+                    return;
+                }
+                closed(line);
+                unreachable!();
+            };
             if units.state(&unit) == "activating" {
                 units.start(&unit);
             }
+            drop(waiting);
             // Yielding is at every pass's start: the line it yields to may
             // have got work due before this pass while the one before ran
             // (or one yielding to it started a pass). What hasn't started
@@ -293,6 +332,17 @@ pub fn serve(
                 refresh();
                 break;
             }
+            let Some(active) = line.start(&pass) else {
+                line.untake(&pass);
+                for (pass, _) in ready.by_ref() {
+                    line.untake(&pass);
+                }
+                if once {
+                    return;
+                }
+                closed(line);
+                unreachable!();
+            };
             match &scope {
                 Scope::All => eprintln!("{name}: {pass}"),
                 Scope::Issues(ns) => {
@@ -300,14 +350,6 @@ pub fn serve(
                     eprintln!("{name}: {pass} {}", ns.join(" "));
                 }
             }
-            let Some(active) = line.start(&pass) else {
-                line.untake(&pass);
-                for (pass, _) in ready.by_ref() {
-                    line.untake(&pass);
-                }
-                closed(line);
-                unreachable!();
-            };
             let told = tell(name, h, &pass, &scope);
             let ok = units.start(&unit);
             if let Some(f) = told {

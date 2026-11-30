@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::outbox::Outbox;
-use crate::passes::forget_told;
+use crate::passes::{Systemctl, Units, forget_told};
 use crate::routes::{Handlers, Lines};
 use crate::taken::Taken;
 
@@ -30,6 +30,12 @@ pub struct Service {
 
 /// Wind `service` down, within `within` all told: whether all of it was.
 pub fn wind_down(service: &Service, within: Duration) -> bool {
+    wind_down_with(service, within, &Systemctl)
+}
+
+/// Wind `service` down using `units` to check whether any told units are
+/// still active or activating before cleaning up their issue lists.
+pub fn wind_down_with(service: &Service, within: Duration, units: &impl Units) -> bool {
     let by = Instant::now() + within;
     // Nothing new first, then wait on what's under way.
     for taken in &service.listeners {
@@ -62,7 +68,7 @@ pub fn wind_down(service: &Service, within: Duration) -> bool {
             all = false;
         }
     }
-    forget_told(&service.handlers, &service.lines) && all
+    forget_told(&service.handlers, &service.lines, units) && all
 }
 
 #[cfg(test)]
@@ -70,6 +76,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -77,12 +84,24 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Service, wind_down};
+    use super::{Service, wind_down_with};
     use crate::handler::Handler;
     use crate::http::{self, tests::post};
     use crate::line::{Line, Pass};
     use crate::routes::{Handlers, Lines};
     use crate::taken::Taken;
+
+    struct InactiveUnits;
+
+    impl crate::passes::Units for InactiveUnits {
+        fn state(&self, _unit: &str) -> String {
+            "inactive".into()
+        }
+
+        fn start(&self, _unit: &str) -> bool {
+            true
+        }
+    }
 
     // A request under way when the stop comes is answered before the stop
     // is done; one after it isn't taken at all; no pass starts; and the
@@ -126,7 +145,9 @@ mod tests {
             handlers,
             lines: lines.clone(),
         };
-        let stopping = thread::spawn(move || wind_down(&service, Duration::from_secs(10)));
+        let stopping = thread::spawn(move || {
+            wind_down_with(&service, Duration::from_secs(10), &InactiveUnits)
+        });
         thread::sleep(Duration::from_millis(200));
         assert!(
             !stopping.is_finished(),
@@ -179,7 +200,11 @@ mod tests {
             lines: Arc::default(),
         };
         let start = Instant::now();
-        assert!(!wind_down(&service, Duration::from_millis(300)));
+        assert!(!wind_down_with(
+            &service,
+            Duration::from_millis(300),
+            &InactiveUnits
+        ));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -253,7 +278,9 @@ mod tests {
             handlers,
             lines,
         };
-        let stopping = thread::spawn(move || wind_down(&service, Duration::from_secs(10)));
+        let stopping = thread::spawn(move || {
+            wind_down_with(&service, Duration::from_secs(10), &InactiveUnits)
+        });
         thread::sleep(Duration::from_millis(200));
         assert!(
             !stopping.is_finished(),
@@ -313,7 +340,11 @@ mod tests {
             handlers,
             lines,
         };
-        assert!(!wind_down(&service, Duration::from_millis(200)));
+        assert!(!wind_down_with(
+            &service,
+            Duration::from_millis(200),
+            &InactiveUnits
+        ));
         assert!(
             !told.join("stale").exists(),
             "stale scope file should be removed"
@@ -324,5 +355,209 @@ mod tests {
         serving.join().unwrap();
         assert_eq!(seen.lock().unwrap().as_deref(), Some("7\n"));
         assert!(!told.join("sam-r").exists());
+    }
+
+    struct ActivatingUnit {
+        active_unit: String,
+        activating: AtomicBool,
+        starts: AtomicUsize,
+        dir: std::path::PathBuf,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        seen: Mutex<Option<String>>,
+    }
+
+    impl crate::passes::Units for ActivatingUnit {
+        fn state(&self, unit: &str) -> String {
+            if unit == self.active_unit && self.activating.load(Ordering::SeqCst) {
+                "activating".into()
+            } else {
+                "inactive".into()
+            }
+        }
+
+        fn start(&self, unit: &str) -> bool {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv();
+            let instance = unit
+                .trim_start_matches("proj-inbox@")
+                .trim_end_matches(".service");
+            *self.seen.lock().unwrap() = std::fs::read_to_string(self.dir.join(instance)).ok();
+            self.activating.store(false, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn a_stop_waits_for_an_already_activating_told_pass_before_forgetting() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("inbox");
+        std::fs::create_dir(&told).unwrap();
+        std::fs::write(told.join("sam-r"), "7\n").unwrap();
+        let handler: Handler = serde_json::from_value(
+            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+        )
+        .unwrap();
+        let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".to_owned(), Line::new(0.0))]));
+        lines["inbox"].issue(Pass::repo("sam/r"), 9, -100.0);
+
+        let (entered, inside) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        let units = Arc::new(ActivatingUnit {
+            active_unit: "proj-inbox@sam-r.service".into(),
+            activating: AtomicBool::new(true),
+            starts: AtomicUsize::new(0),
+            dir: told.clone(),
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(release),
+            seen: Mutex::new(None),
+        });
+        let serving = {
+            let (handlers, lines, units) = (handlers.clone(), lines.clone(), units.clone());
+            thread::spawn(move || {
+                crate::passes::serve(
+                    "inbox",
+                    &handlers["inbox"],
+                    &lines["inbox"],
+                    &crate::passes::Yields::default(),
+                    &*units,
+                    true,
+                    || {},
+                );
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let service = Service {
+            listeners: Vec::new(),
+            outbox: None,
+            handlers,
+            lines,
+        };
+        let stopping = {
+            let units = units.clone();
+            thread::spawn(move || wind_down_with(&service, Duration::from_secs(10), &*units))
+        };
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !stopping.is_finished(),
+            "it stopped while an already-activating unit was still being awaited"
+        );
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
+
+        go.send(()).unwrap();
+        assert!(stopping.join().unwrap());
+        serving.join().unwrap();
+        assert_eq!(units.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(units.seen.lock().unwrap().as_deref(), Some("7\n"));
+        assert_eq!(std::fs::read_dir(&told).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_stop_timeout_during_activating_wait_keeps_scope_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("inbox");
+        std::fs::create_dir(&told).unwrap();
+        std::fs::write(told.join("sam-r"), "7\n").unwrap();
+        std::fs::write(told.join("stale"), "99\n").unwrap();
+        let handler: Handler = serde_json::from_value(
+            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+        )
+        .unwrap();
+        let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".to_owned(), Line::new(0.0))]));
+        lines["inbox"].issue(Pass::repo("sam/r"), 9, -100.0);
+
+        let (entered, inside) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        let units = Arc::new(ActivatingUnit {
+            active_unit: "proj-inbox@sam-r.service".into(),
+            activating: AtomicBool::new(true),
+            starts: AtomicUsize::new(0),
+            dir: told.clone(),
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(release),
+            seen: Mutex::new(None),
+        });
+        let serving = {
+            let (handlers, lines, units) = (handlers.clone(), lines.clone(), units.clone());
+            thread::spawn(move || {
+                crate::passes::serve(
+                    "inbox",
+                    &handlers["inbox"],
+                    &lines["inbox"],
+                    &crate::passes::Yields::default(),
+                    &*units,
+                    true,
+                    || {},
+                );
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let service = Service {
+            listeners: Vec::new(),
+            outbox: None,
+            handlers,
+            lines,
+        };
+        assert!(!wind_down_with(
+            &service,
+            Duration::from_millis(200),
+            &*units
+        ));
+        assert!(
+            !told.join("stale").exists(),
+            "stale scope file should be removed"
+        );
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
+
+        go.send(()).unwrap();
+        serving.join().unwrap();
+        assert_eq!(units.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(units.seen.lock().unwrap().as_deref(), Some("7\n"));
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
+    }
+
+    #[test]
+    fn forget_told_keeps_scope_file_for_untracked_activating_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("inbox");
+        std::fs::create_dir(&told).unwrap();
+        std::fs::write(told.join("sam-r"), "7\n").unwrap();
+        std::fs::write(told.join("stale"), "99\n").unwrap();
+        let handler: Handler = serde_json::from_value(
+            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+        )
+        .unwrap();
+        let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".to_owned(), Line::new(0.0))]));
+
+        let (_go, release) = mpsc::channel::<()>();
+        let units = ActivatingUnit {
+            active_unit: "proj-inbox@sam-r.service".into(),
+            activating: AtomicBool::new(true),
+            starts: AtomicUsize::new(0),
+            dir: told.clone(),
+            entered: Mutex::new(None),
+            release: Mutex::new(release),
+            seen: Mutex::new(None),
+        };
+        let service = Service {
+            listeners: Vec::new(),
+            outbox: None,
+            handlers,
+            lines,
+        };
+        assert!(wind_down_with(&service, Duration::from_millis(200), &units));
+        assert!(
+            !told.join("stale").exists(),
+            "stale scope file should be removed"
+        );
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
     }
 }
