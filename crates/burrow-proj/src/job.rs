@@ -243,12 +243,20 @@ impl<'a> Job<'a> {
     /// holds, [`Job::holds`]. An error when either can't be read: the caller
     /// keeps the job, as one nothing can say of.
     pub fn lifecycle(&self) -> Result<(String, Vec<String>), String> {
-        if let Some(pruned) = crate::prune::gone(self.cfg, self.id) {
+        let pruned = || crate::prune::gone(self.cfg, self.id);
+        if let Some(pruned) = pruned() {
             return Ok((pruned.outcome, vec![]));
         }
-        let _held = self
-            .read_lock()
-            .map_err(|e| format!("{}: {e}", self.file(JobFile::Lock).display()))?;
+        // Pruned while this waited for the lock: its line says it.
+        let _held = match self.read_lock() {
+            Ok(held) => held,
+            Err(e) => {
+                return match pruned() {
+                    Some(pruned) => Ok((pruned.outcome, vec![])),
+                    None => Err(format!("{}: {e}", self.file(JobFile::Lock).display())),
+                };
+            }
+        };
         crate::record::derive(self).lifecycle()
     }
 
@@ -256,12 +264,16 @@ impl<'a> Job<'a> {
     /// read as [`Job::lifecycle`] is: what a run under its key with
     /// `--join` joins.
     pub fn at_work(&self) -> Result<bool, String> {
-        if crate::prune::gone(self.cfg, self.id).is_some() {
+        let pruned = || crate::prune::gone(self.cfg, self.id).is_some();
+        if pruned() {
             return Ok(false);
         }
-        let _held = self
-            .read_lock()
-            .map_err(|e| format!("{}: {e}", self.file(JobFile::Lock).display()))?;
+        // Pruned while this waited for the lock: an ended job.
+        let _held = match self.read_lock() {
+            Ok(held) => held,
+            Err(_) if pruned() => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", self.file(JobFile::Lock).display())),
+        };
         crate::record::derive(self).at_work(crate::now())
     }
 

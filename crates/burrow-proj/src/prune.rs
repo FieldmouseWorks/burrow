@@ -346,9 +346,19 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
     let store = Store::new(cfg);
     let mut report = Report::default();
     if !dry {
-        for root in [cfg.jobs.clone(), crate::ask::control_root(cfg)] {
-            finish(&root.join(ASIDE), &mut report);
+        // A pass that stopped partway left a job's folder set aside: its
+        // marker. Its scratch and control folder go first, then the marker.
+        if let Ok(entries) = fs::read_dir(cfg.jobs.join(ASIDE)) {
+            for e in entries.filter_map(Result::ok) {
+                let id = e.file_name().to_string_lossy().into_owned();
+                if !id.starts_with(STUCK)
+                    && let Err(e) = settle(cfg, &id)
+                {
+                    report.failed.push(format!("{id}: {e}"));
+                }
+            }
         }
+        finish(&crate::ask::control_root(cfg).join(ASIDE), &mut report);
     }
     let look = Look {
         cutoff,
@@ -356,7 +366,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
         now,
         up: crate::systemd::up(cfg, "proj-*.service")
             .ok_or("could not list the job units that are up")?,
-        inbox: inbox_jobs(cfg),
+        inbox: inbox_jobs(cfg)?,
     };
     let was = store.kept_back();
     let mut kept_back = BTreeMap::new();
@@ -468,20 +478,52 @@ fn prune(cfg: &Config, store: &Store, job: &Job, line: &Pruned, held: Held) -> i
     fs::create_dir_all(&aside)?;
     fs::rename(&job.dir, aside.join(job.id))?;
     drop(held);
-    crate::scratch::clear(cfg, job.id);
+    settle(cfg, job.id)
+}
+
+/// The rest of job `id`'s prune, once its folder is set aside: its scratch
+/// set aside for burrow-scratch, its control folder set aside and removed,
+/// and last its own folder, the marker that says there's more to do, so a
+/// pass that stops partway leaves it for the next to finish.
+fn settle(cfg: &Config, id: &str) -> io::Result<()> {
+    crate::scratch::clear(cfg, id);
     let root = crate::ask::control_root(cfg);
-    let control = root.join(job.id);
+    let control = root.join(id);
     let control_aside = root.join(ASIDE);
     if control.is_dir() {
         fs::create_dir_all(&control_aside)?;
-        fs::rename(&control, control_aside.join(job.id))?;
+        fs::rename(&control, control_aside.join(id))?;
     }
     let mut report = Report::default();
-    finish(&aside, &mut report);
     finish(&control_aside, &mut report);
+    let marker = cfg.jobs.join(ASIDE).join(id);
+    if let Err(err) = fs::remove_dir_all(&marker) {
+        report.failed.push(format!("{}: {err}", marker.display()));
+        let _ = fs::rename(&marker, cfg.jobs.join(ASIDE).join(format!("{STUCK}{id}")));
+    }
     match report.failed.first() {
         None => Ok(()),
         Some(e) => Err(io::Error::other(e.clone())),
+    }
+}
+
+/// What `folder` makes of job `id`'s folder, or, once it's pruned, what
+/// `line` makes of its kept line. A read that overlaps a prune can find the
+/// folder half gone; the line is written before the folder goes, so a look
+/// after the read that finds the folder gone takes the line instead.
+pub fn read_job<T>(
+    cfg: &Config,
+    id: &str,
+    folder: impl FnOnce() -> T,
+    line: impl FnOnce(Pruned) -> T,
+) -> T {
+    if let Some(pruned) = gone(cfg, id) {
+        return line(pruned);
+    }
+    let got = folder();
+    match gone(cfg, id) {
+        Some(pruned) => line(pruned),
+        None => got,
     }
 }
 
@@ -503,29 +545,37 @@ fn finish(aside: &Path, report: &mut Report) {
     }
 }
 
-/// The jobs an inbox record names (a `job` file anywhere in its state).
-fn inbox_jobs(cfg: &Config) -> BTreeSet<String> {
+/// The jobs an inbox record names (a `job` file anywhere in its state). Any
+/// of it that can't be read fails the pass, which prunes nothing then: what
+/// it couldn't read may name a job. An inbox with no state yet names none.
+fn inbox_jobs(cfg: &Config) -> Result<BTreeSet<String>, String> {
     let mut found = BTreeSet::new();
     let Some(inbox) = &cfg.inbox else {
-        return found;
+        return Ok(found);
     };
+    let fail = |p: &Path, e: io::Error| format!("the inbox's {}: {e}", p.display());
     let mut dirs = vec![inbox.state.clone()];
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir == inbox.state => continue,
+            Err(e) => return Err(fail(&dir, e)),
         };
-        for e in entries.filter_map(Result::ok) {
-            let Ok(kind) = e.file_type() else { continue };
+        for e in entries {
+            let e = e.map_err(|err| fail(&dir, err))?;
+            let kind = e.file_type().map_err(|err| fail(&e.path(), err))?;
             if kind.is_dir() {
                 dirs.push(e.path());
-            } else if e.file_name() == "job"
-                && let Some(id) = read(&e.path()).filter(|id| !id.is_empty())
-            {
-                found.insert(id);
+            } else if e.file_name() == "job" {
+                let id = fs::read_to_string(e.path()).map_err(|err| fail(&e.path(), err))?;
+                let id = id.trim();
+                if !id.is_empty() {
+                    found.insert(id.to_owned());
+                }
             }
         }
     }
-    found
+    Ok(found)
 }
 
 /// `proj pruned ID [--outcome WORD] [--link URL] [--note TEXT]`: job ID's

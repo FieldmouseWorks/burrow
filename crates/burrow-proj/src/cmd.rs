@@ -110,10 +110,8 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
         }
         Some("state") => {
             let id = arg(args, 1, "usage: proj state ID")?;
-            let state = match crate::prune::gone(cfg, id) {
-                Some(pruned) => pruned.outcome,
-                None => Job::new(cfg, id).state(),
-            };
+            let state =
+                crate::prune::read_job(cfg, id, || Job::new(cfg, id).state(), |p| p.outcome);
             put(&format!("{state}\n"));
             Ok(())
         }
@@ -145,23 +143,29 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
                 return Ok(());
             }
             let job = Job::new(cfg, id);
-            if let Some(pruned) = crate::prune::gone(cfg, id) {
-                put(&if json {
-                    format!("{}\n", pruned.why_json())
-                } else {
-                    view.plain(&pruned.says())
-                });
-                return Ok(());
-            }
-            if !job.dir.is_dir() {
-                return Err(Fail::new(1, format!("no job {id}")));
-            }
-            let record = crate::record::derive(&job);
-            put(&if json {
-                format!("{}\n", record.json(id))
-            } else {
-                view.plain(&record.why(id))
-            });
+            let said = crate::prune::read_job(
+                cfg,
+                id,
+                || {
+                    if !job.dir.is_dir() {
+                        return Err(Fail::new(1, format!("no job {id}")));
+                    }
+                    let record = crate::record::derive(&job);
+                    Ok(if json {
+                        format!("{}\n", record.json(id))
+                    } else {
+                        view.plain(&record.why(id))
+                    })
+                },
+                |pruned| {
+                    Ok(if json {
+                        format!("{}\n", pruned.why_json())
+                    } else {
+                        view.plain(&pruned.says())
+                    })
+                },
+            )?;
+            put(&said);
             Ok(())
         }
         Some("find") => {

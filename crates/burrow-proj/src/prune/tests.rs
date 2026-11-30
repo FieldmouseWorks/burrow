@@ -406,3 +406,100 @@ fn an_id_says_when_its_job_started() {
         assert!(started(bad).is_none(), "{bad}");
     }
 }
+
+/// Job `id`'s line written and its folder set aside: a pass stopped there.
+fn stopped_after_setting_aside(r: &Rig, id: &str) {
+    let job = Job::new(&r.cfg, id);
+    let record = crate::record::derive(&job);
+    let line = Pruned::of(&job, &record, now() - 19 * DAY, now());
+    let store = Store::new(&r.cfg);
+    store.append(&line, &store.lock().unwrap()).unwrap();
+    fs::create_dir_all(r.cfg.jobs.join(ASIDE)).unwrap();
+    fs::rename(&job.dir, r.cfg.jobs.join(ASIDE).join(id)).unwrap();
+}
+
+#[test]
+fn a_pass_stopped_after_setting_a_folder_aside_is_finished_whole() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    stopped_after_setting_aside(&r, &id);
+    pass_now(&r);
+    assert!(!r.cfg.jobs.join(ASIDE).join(&id).exists());
+    assert!(!control(&r, &id).exists(), "its control folder is left");
+    assert!(
+        !crate::scratch::dir(&r.cfg, &id).exists(),
+        "its scratch is left"
+    );
+    assert_eq!(kept(&r.cfg, &id).unwrap().outcome, "done");
+}
+
+#[test]
+fn an_inbox_that_cannot_be_read_prunes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let record = r.tmp.path().join("inbox/sam_web-9");
+    fs::create_dir_all(&record).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    let failed = pass(&r.cfg, false);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.unwrap_err().contains("sam_web-9"));
+    assert!(r.cfg.jobs.join(&id).is_dir());
+}
+
+#[test]
+fn a_read_that_overlaps_a_prune_takes_the_kept_line() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    let record = crate::record::derive(&job);
+    let store = Store::new(&r.cfg);
+    store
+        .append(
+            &Pruned::of(&job, &record, now() - 19 * DAY, now()),
+            &store.lock().unwrap(),
+        )
+        .unwrap();
+    // The folder goes while the read is at it: what it read is half gone.
+    let said = read_job(
+        &r.cfg,
+        &id,
+        || {
+            fs::rename(&job.dir, r.tmp.path().join("elsewhere")).unwrap();
+            job.state()
+        },
+        |line| line.outcome,
+    );
+    assert_eq!(said, "done");
+}
+
+#[test]
+fn a_lifecycle_waiting_on_a_job_pruned_meanwhile_answers_from_its_line() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    let held = job.lock().unwrap();
+    let asking = std::thread::spawn({
+        let cfg = r.cfg.clone();
+        let id = id.clone();
+        move || {
+            let job = Job::new(&cfg, &id);
+            (job.lifecycle(), job.at_work())
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let record = crate::record::derive(&job);
+    let store = Store::new(&r.cfg);
+    store
+        .append(
+            &Pruned::of(&job, &record, now() - 19 * DAY, now()),
+            &store.lock().unwrap(),
+        )
+        .unwrap();
+    fs::create_dir_all(r.cfg.jobs.join(ASIDE)).unwrap();
+    fs::rename(&job.dir, r.cfg.jobs.join(ASIDE).join(&id)).unwrap();
+    drop(held);
+    let (lifecycle, at_work) = asking.join().unwrap();
+    assert_eq!(lifecycle.unwrap(), ("done".to_owned(), vec![]));
+    assert!(!at_work.unwrap());
+}
