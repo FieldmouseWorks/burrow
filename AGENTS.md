@@ -1,31 +1,25 @@
 # burrow
 
-NixOS modules for a machine you run by talking to Claude. Where things live:
+NixOS modules for a machine you run by talking to an agent. Where things live:
 
-- [README](README.md): overview, architecture, quick start, and grouped module summary.
-- [docs/modules.md](docs/modules.md): detailed behavior and operational notes for each module.
+- [docs/CANON.md](docs/CANON.md): the spec. What owns what (five subsystems,
+  every crate's line in the crate map), the invariants, the pipeline switch,
+  the four loops, landing, proj, engines, the CI gate, flaky tests,
+  degradations, the repo baseline, and the phases. Read it before changing
+  how the pipeline works.
+- [README](README.md): overview, quick start, and grouped module summary.
+- [docs/modules.md](docs/modules.md): each module's behavior and operational notes.
 - [docs/front-door.md](docs/front-door.md): the doors into a machine (probe,
   engines, undo, inbox jobs) and how a chat thread uses them.
-- [docs/repo-baseline.md](docs/repo-baseline.md): the PR flow and what every
-  repo is held to.
-- [docs/gate-design.md](docs/gate-design.md): the CI gate's design (one build
-  store, one plan a run, the line with Conary) and its stages.
-- [docs/house-style.md](docs/house-style.md): what every repo shares (the
-  house blocks in [house/](house/), the flake gate, AGENTS.md).
-- [docs/flaky-tests.md](docs/flaky-tests.md): how a flaky test is retried,
-  fixed and held.
-- [docs/landing.md](docs/landing.md): who lands each repo (conaryd, or
-  nobody), the one setting that gives it and how a handover goes.
-- [docs/proj-design.md](docs/proj-design.md): proj's design (one record per
-  job and issue, waits that say what ends them, one pass) and its stages.
-- [docs/engines.md](docs/engines.md): modular engine and outside-service
-  boundaries, what still couples burrow to Claude Code, and how swappable
-  LLMs fit the active redesigns.
 - [docs/settings.md](docs/settings.md): the pipeline's options, their one
   schema (crates/burrow-settings) and `proj settings show`.
 - [docs/settings-reference.md](docs/settings-reference.md): every option's
   type, default and where it's kept, written from the schema; the one place
   the guidance states them (crates/burrow-guidance holds the rest to that).
+- [docs/house-style.md](docs/house-style.md): what every repo shares (the
+  house blocks in [house/](house/), the flake gate, the repo baseline).
+- [docs/adding-an-engine.md](docs/adding-an-engine.md): a new engine's plugin
+  crate and module.
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## House rules
@@ -76,6 +70,15 @@ door, read them with `proj settings show`, and link the
 [settings reference](docs/settings-reference.md) rather than restate a value or
 where one is kept.
 
+## Stopping the pipeline
+
+One switch, turned on in layers (`off` < `train` < `proofs` < `review` <
+`jobs`), is the canon's [pipeline switch](docs/CANON.md#the-pipeline-switch);
+every unit belongs to a layer or is essential. Until it lands (phase P1), a
+full stop is the three levers the canon lists there, units stopped by hand.
+Never raise a level, or restart a stopped pipeline unit, outside the phase
+whose exit gate it serves, and never by editing a unit around the switch.
+
 <!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## Pull requests
 
@@ -103,9 +106,14 @@ For reviewers, the review bot included. Flag as P1:
   skippable
 - a sandbox that reaches more than it's given: egress past the allowlist
   proxy, a GitHub token, or host paths beyond its clones
-- the steward merging what it shouldn't: a head whose own change its
-  reviewers didn't check, or a head CI didn't check, a one-way path, or a
-  PR with open threads
+- the flow or a plugin landing what it shouldn't: a head whose own change
+  its reviewers didn't check, or a head CI didn't check, a one-way path, or
+  a PR with open threads
+- a unit, timer or actor that keeps running or writing to GitHub below its
+  pipeline layer, or a level, pause or landing record that can't be read
+  and doesn't mean stop
+- a crate added without its line in the canon's crate map, or a rule given
+  an owner while its old copies stay
 - a secret a reviewer could read: anything committed outside sops's
   encryption (Codex's GitHub connector reads every path GitHub holds)
 - `HOST-update` going live or confirming without the VM tests and health

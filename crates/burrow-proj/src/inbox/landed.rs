@@ -1,5 +1,5 @@
 //! When a task list's child is done: a merged PR is tied to it
-//! (docs/task-planning.md), or an author recorded that its closure needed
+//! (docs/CANON.md#task-planning), or an author recorded that its closure needed
 //! none. Tied is a closing reference from any repo, a PR the child's own
 //! job awaited before it said `proj done`, the one its task names it to
 //! carry (`carries`, read from the parent's list), or one an author
@@ -737,7 +737,7 @@ impl Pass<'_> {
                         PAUSED.to_owned(),
                         format!("{repo}#{parent}'s task list is paused"),
                         format!(
-                            "{repo}#{parent} {CHANGED}, so its task list is paused and none of its children starts. It goes on once the parent is replanned from its new text, or its text is back as it was split; an author ends it without closing the parent with `proj plan end {repo}#{parent}` (docs/task-planning.md). The list and the work done on it are kept meanwhile. No replan starts while a live job's brief names the parent: `proj why {repo}#{parent}` names the job. A `Continued as` or `proj plan done` on a child is read once it goes on."
+                            "{repo}#{parent} {CHANGED}, so its task list is paused and none of its children starts. It goes on once the parent is replanned from its new text, or its text is back as it was split; an author ends it without closing the parent with `proj plan end {repo}#{parent}` (docs/CANON.md#task-planning). The list and the work done on it are kept meanwhile. No replan starts while a live job's brief names the parent: `proj why {repo}#{parent}` names the job. A `Continued as` or `proj plan done` on a child is read once it goes on."
                         ),
                     ),
                 };

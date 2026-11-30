@@ -111,7 +111,7 @@ bug. Anything else about a timeout can't tell (#1212).
 ## A check that flakes
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
-keeps the contract in [docs/flaky-tests.md](../../docs/flaky-tests.md#what-a-gate-does)
+keeps the contract in [docs/CANON.md](../../docs/CANON.md#what-a-gate-does)
 for its checks (`src/flaky.rs`); unset, it builds as it always did. After
 the build fails, a check whose own derivation is the one left to build (its
 `nix-store --realise --dry-run` names it alone) is built once more on its

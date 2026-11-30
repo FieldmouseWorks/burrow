@@ -1,6 +1,6 @@
 //! A job's record: where it stands, what it waits on and what ends that,
 //! since when, when it's overdue, what happens next, and how it got there
-//! (docs/proj-design.md, "One record per item"). [`derive`] is the one
+//! (docs/CANON.md, "proj's design"). [`derive`] is the one
 //! reading of the markers in a job's folder, its unit and its holds that
 //! says so, and every view is the record printed: `proj state`
 //! ([`Job::state`]), `proj lifecycle` and what a turn's end keeps

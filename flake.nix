@@ -108,9 +108,10 @@
       # (lock_wait.py), burrow-brief's that no other code holds its text, and
       # house-sync's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
-      # token server of their own with curl, and baseline_docs's the docs a
-      # new repo's baseline names (modules/autoland/baseline-docs.json) and
-      # their links, and burrow-test's build two checkouts with the repo's
+      # token server of their own with curl, burrow-house's the canon's crate
+      # map (docs/CANON.md), and baseline_docs's the docs those tests read
+      # (modules/autoland/baseline-docs.json) and their links, and
+      # burrow-test's build two checkouts with the repo's
       # .cargo. No test reads README.md, AGENTS.md, CLAUDE.md or any
       # other doc under docs/: they're the docs lane's (.github/workflows/flake.yml).
       # Their nix is the newest, as the hosted runners' install-nix is: the

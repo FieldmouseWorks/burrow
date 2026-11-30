@@ -423,7 +423,7 @@ fn a_gate_that_didnt_say_fail_attests_an_error() {
 }
 
 /// A pass whose flaky checks' report wasn't filed is an error: an
-/// unrecorded flake is one nobody fixes (docs/flaky-tests.md). Filed, or
+/// unrecorded flake is one nobody fixes (docs/CANON.md#flaky-tests). Filed, or
 /// with no flaky steps, it's a pass.
 #[test]
 fn a_pass_whose_flaky_report_wasnt_filed_attests_an_error() {

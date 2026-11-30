@@ -35,7 +35,6 @@ let
     # Standing authority: no auto-mode check.
     allow = [
       ''proj reply remi-20261114-041300-AbCd "Peter signed in to GitHub in remi's browser; carry on."''
-      "settings land FieldmouseWorks/wend#218 ${head}"
       "gh issue edit 1239 -R FieldmouseWorks/remi --remove-label needs-peter"
       "gh pr edit 218 -R FieldmouseWorks/wend --remove-label hold"
       "gh pr edit https://github.com/FieldmouseWorks/wend/pull/218 --remove-label hold --remove-label 'waiting: fix'"
@@ -53,6 +52,8 @@ let
       "settings allow FieldmouseWorks/wend"
       "settings pause FieldmouseWorks/remi"
       "settings landing FieldmouseWorks/wend#218 ${head}"
+      # The door refuses it since the steward went: no standing grant either.
+      "settings land FieldmouseWorks/wend#218 ${head}"
       "gh pr merge 218 -R FieldmouseWorks/wend --squash --delete-branch"
       "gh pr edit 218 -R FieldmouseWorks/wend --add-label hold"
       "gh pr edit 218 --title 'something else'"

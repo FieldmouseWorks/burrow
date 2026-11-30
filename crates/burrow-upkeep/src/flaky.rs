@@ -1,4 +1,4 @@
-//! Flaky tests (burrow's docs/flaky-tests.md): a gate that finds one
+//! Flaky tests (burrow's docs/CANON.md, "Flaky tests"): a gate that finds one
 //! quarantines it with an issue, titled `flaky: TEST` and labelled `flaky`.
 //! Each such issue goes to a Claude job that fixes the test, and one still
 //! open a day after that job has ended, to the pipeline's stuck issue; at
@@ -409,7 +409,7 @@ fn task(p: &Pass, cfg: &Flaky, st: &State, todo: &[(u64, String)]) -> String {
         "These tests in {repo} are flaky: each one failed in a run of its gate, then passed when the gate ran it \
 again on the same tree. The gate quarantined each one with an issue: a failure that passes on its second try still \
 counts as a pass, but two days after the issue opened that runs out, and until the issue closes any failure of the \
-test fails the gate at once (https://github.com/FieldmouseWorks/burrow/blob/main/docs/flaky-tests.md).
+test fails the gate at once (https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md#flaky-tests).
 {lines}
 For each one, find the cause and fix it, in the test or in the code it tests, whichever is wrong. Its issue says where \
 it failed and how, and the latest runs that noted it since are below it. Anything else on the issues is from people \

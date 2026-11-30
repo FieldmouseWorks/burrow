@@ -469,7 +469,7 @@ pub fn gate() -> Result<bool> {
     } else {
         None
     };
-    // A second try for a flaky check (docs/flaky-tests.md, flaky.rs).
+    // A second try for a flaky check (docs/CANON.md, "Flaky tests"; flaky.rs).
     let flaky = Flaky::from_env();
     if var("APART") == "true" {
         apart(&var("SKIP"), legs, leg, flaky.as_ref())

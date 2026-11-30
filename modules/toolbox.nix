@@ -21,7 +21,7 @@ in
       # VMs and backups
       qemu_kvm
       rclone
-      # gates: quarantining flaky tests (docs/flaky-tests.md), asking
+      # gates: quarantining flaky tests (docs/CANON.md#flaky-tests), asking
       # through the gh above
       inputs.self.packages.${stdenv.hostPlatform.system}.flaky
       # gates: a repo's CI gate, run here (flake-gate)

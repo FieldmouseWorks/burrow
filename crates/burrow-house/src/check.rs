@@ -280,6 +280,15 @@ fn found(out: &mut dyn Write, diff: &Diff, event: &Event) -> Result<(), String> 
     for file in &diff.timers {
         say(out, &format!("timers: {file:?}"))?;
     }
+    for file in &diff.unreasoned {
+        say(
+            out,
+            &format!(
+                "::warning title={reason}?::{file:?} adds a timer and no '{reason}' line: every timer will carry one (I4 in burrow's docs/CANON.md). A warning for now; it changes no status.",
+                reason = rules::TIMER_REASON
+            ),
+        )?;
+    }
     for file in &diff.models {
         say(out, &format!("models: {file:?}"))?;
     }

@@ -1,6 +1,6 @@
 //! An issue's record: where it stands with the inbox, what it waits on and
 //! what ends that, since when, when it's overdue, and what happens next
-//! (docs/proj-design.md, "One record per item"). [`Look::record`] is the one
+//! (docs/CANON.md, "proj's design"). [`Look::record`] is the one
 //! reading of what the inbox keeps of an issue (its record folder, its
 //! sorting record, the sorting waits, the task lists, the ready lists, the
 //! parked and retired marks) that says so, and every reader asks it: the

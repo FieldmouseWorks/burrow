@@ -75,7 +75,7 @@ in
               The engine's plugin: a package whose main program speaks
               Conary's plugin contract. It runs only in a sandbox of this
               engine, through burrow.agents.plugins.NAME, with the grants
-              below (docs/engines.md, "A plugin's sandbox").
+              below (docs/CANON.md, "A plugin's sandbox").
             '';
           };
           capabilities = mkOption {
@@ -86,7 +86,7 @@ in
               The job capabilities the owner approves for this engine's
               plugin, by name (crates/burrow-grants lists them). It is granted
               those of them its describe declares, and no others
-              (docs/engines.md, "A plugin's grants"). They narrow its
+              (docs/CANON.md, "A plugin's grants"). They narrow its
               plugin's sandbox; `agent new`'s are the same without them.
             '';
           };
@@ -98,7 +98,7 @@ in
               The MCP servers the owner approves for this engine's plugin, by
               their name in burrow.mcpServers. Its `mcp` capability reaches
               these and no others, and never one that has actsAsOwner set
-              (docs/engines.md, "A plugin's grants").
+              (docs/CANON.md, "A plugin's grants").
             '';
           };
         };

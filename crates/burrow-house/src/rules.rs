@@ -448,6 +448,10 @@ pub fn is_guide(path: &str) -> bool {
     path.rsplit('/').next() == Some("AGENTS.md")
 }
 
+/// What a Nix file says beside a timer it declares: why it's a timer, the
+/// option I4 (docs/CANON.md) makes every timer carry.
+pub const TIMER_REASON: &str = "timerReason";
+
 /// Whether a line sets up a timer: a systemd timer's keys, `startAt`, a
 /// systemd timer unit in Nix, a cron schedule.
 pub fn timer(line: &str) -> bool {

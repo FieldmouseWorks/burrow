@@ -176,8 +176,16 @@ fn quoted() {
         adds(&["startAt = \"daily\";"], &[], &[]),
     )])
     .run();
+    // The path's own `::warning::` never starts a line; the one warning
+    // is the timer reason's, with the path quoted inside it.
+    let warnings: Vec<&str> = o
+        .out
+        .lines()
+        .filter(|l| l.starts_with("::warning"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{}", o.out);
     assert!(
-        !o.out.lines().any(|l| l.starts_with("::warning")),
+        warnings[0].starts_with("::warning title=timerReason?::\"x\\n::warning::y.nix\""),
         "{}",
         o.out
     );
@@ -189,4 +197,36 @@ fn fork() {
     let mut c = case(adding("x.nix", "startAt = \"daily\";"));
     c.fork = Fork::Yes;
     fails(&c, "timers");
+}
+
+// A Nix file that adds a timer and no `timerReason` line gets a warning in
+// the log (I4): the verdict is the timers rule's alone, with or without it.
+#[test]
+fn a_timer_without_its_reason_warns() {
+    let warning = |o: &Outcome| {
+        o.out
+            .lines()
+            .filter(|l| l.starts_with("::warning title=timerReason?::"))
+            .count()
+    };
+    let timer = "    systemd.timers.x = {";
+    let reason = "    burrow.timerReason.x = \"a catch-up for a delivery that never came\";";
+    // Warned, and still failing only the timers rule without a body line.
+    let bare = case(adding("modules/x.nix", timer));
+    fails(&bare, "timers");
+    assert_eq!(warning(&bare.run()), 1);
+    // A body line passes the rule; the warning stays, as no reason is set.
+    let said = passes(&case(adding("modules/x.nix", timer)).body(REASON));
+    assert_eq!(warning(&said), 1, "{}", said.out);
+    // A reason beside it: no warning, and the rule is as before.
+    let both = case(vec![patched(
+        change("modified", "modules/x.nix", 2, 0),
+        adds(&[timer, reason], &["{"], &[]),
+    )]);
+    fails(&both, "timers");
+    assert_eq!(warning(&both.run()), 0);
+    // Not Nix: the rule only.
+    let cron = case(adding(".github/workflows/x.yml", "    - cron: '0 * * * *'"));
+    fails(&cron, "timers");
+    assert_eq!(warning(&cron.run()), 0);
 }

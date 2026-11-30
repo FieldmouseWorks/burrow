@@ -1,9 +1,11 @@
-//! The docs the steward's config carries (modules/autoland.nix's
-//! baselineDocs, listed in modules/autoland/baseline-docs.json): every
-//! machine's build reads them, so none of them may take burrow's docs lane,
-//! and the job that reads them follows their links, so those that point
-//! where the bundle carries files land in the bundle. Every other doc under
-//! docs/ takes the lane, and changing one rebuilds no machine.
+//! The docs the crates' tests read, listed in
+//! modules/autoland/baseline-docs.json and carried into their source by
+//! flake.nix: the canon (docs/CANON.md, whose crate map burrow-house holds
+//! every crate to), the settings reference, and the docs they link. A change
+//! to one must run those tests, so none of them may take burrow's docs lane,
+//! and a reader follows their links, so those that point where the bundle
+//! carries files land in the bundle. Every other doc under docs/ takes the
+//! lane, and changing one rebuilds nothing.
 
 use std::path::{Component, Path};
 
@@ -11,6 +13,10 @@ use regex::Regex;
 
 use crate::harness::{read, repo_file, workflow};
 use crate::lane::{CALLERS, Repo, files};
+
+/// The doc the bundle starts from: every other doc in it is one a link from
+/// the bundle reaches.
+const ROOT: &str = "docs/CANON.md";
 
 /// The bundle as the list has it: each entry a file or a directory, from the
 /// repo's root.
@@ -110,20 +116,17 @@ fn stray_links(bundle: &[String]) -> Vec<String> {
 }
 
 /// Each link from the bundle into docs/, house/, templates/ or lib/ lands in
-/// it, so the job that reads repo-baseline.md can follow it, and each doc in
-/// it is one such a link reaches.
+/// it, so a reader of the canon can follow it, and each doc in it is one
+/// such a link reaches.
 #[test]
 fn the_baselines_links_land_in_its_bundle() {
     let bundle = bundle();
-    assert!(
-        bundle.iter().any(|e| e == "docs/repo-baseline.md"),
-        "{bundle:?}"
-    );
+    assert!(bundle.iter().any(|e| e == ROOT), "{bundle:?}");
     assert_eq!(stray_links(&bundle), Vec::<String>::new());
-    // Each doc but the baseline is there because a link reaches it: left
+    // Each doc but the canon is there because a link reaches it: left
     // out, that link is found.
     for doc in bundle.iter().filter(|e| e.starts_with("docs/")) {
-        if doc == "docs/repo-baseline.md" {
+        if doc == ROOT {
             continue;
         }
         let short: Vec<String> = bundle.iter().filter(|e| *e != doc).cloned().collect();
@@ -166,18 +169,12 @@ fn the_baseline_never_takes_the_docs_lane() {
         }
         // Any other doc does: that's what the lane is for.
         assert!(
-            r.docs(docs, &files(&["docs/engines.md"])),
-            "docs-paths ({docs}) leaves docs/engines.md out of the docs lane"
+            r.docs(docs, &files(&["docs/modules.md"])),
+            "docs-paths ({docs}) leaves docs/modules.md out of the docs lane"
         );
         // One exclusion dropped, its doc takes the lane: the step reads them.
-        let loose = docs.replace("!docs/repo-baseline.md", "");
-        assert_ne!(
-            &loose, docs,
-            "docs-paths ({docs}) doesn't leave out docs/repo-baseline.md"
-        );
-        assert!(
-            r.docs(&loose, &files(&["docs/repo-baseline.md"])),
-            "{loose}"
-        );
+        let loose = docs.replace(&format!("!{ROOT}"), "");
+        assert_ne!(&loose, docs, "docs-paths ({docs}) doesn't leave out {ROOT}");
+        assert!(r.docs(&loose, &files(&[ROOT])), "{loose}");
     }
 }
