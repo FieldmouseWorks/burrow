@@ -405,9 +405,14 @@ mod tests {
 
         assert!(!crate::record::unstuck(&job));
         assert_eq!(project(&job), ordinary.to_string_lossy());
-        assert_eq!(Classes::default().class(&job, Class::Normal), Class::Normal);
         assert_eq!(
-            Classes::default().place(&format!("2-100-{id}"), &job),
+            Classes::default().class(&job, Class::Normal).unwrap(),
+            Class::Normal
+        );
+        assert_eq!(
+            Classes::default()
+                .place(&format!("2-100-{id}"), &job)
+                .unwrap(),
             (Class::Normal, format!("2-100-{id}"))
         );
         assert_eq!(demoted(&job), None);

@@ -979,6 +979,92 @@ fn an_unreadable_schedule_without_known_unstick_fails_slot_admission() {
     assert!(!jobs.join("j/1.slot").exists());
 }
 
+#[test]
+fn unreadable_pipeline_waiter_preserves_pipeline_reservation_in_look() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 3);
+    cfg.pipeline_slots = 1;
+    cfg.max_jobs_per_project = 2;
+    fs::create_dir_all(jobs.join("pipe")).unwrap();
+    fs::create_dir_all(jobs.join("ord")).unwrap();
+    fs::write(jobs.join("pipe/project"), "/src/pipe\n").unwrap();
+    fs::write(jobs.join("ord/project"), "/src/ord\n").unwrap();
+    admission::bind_fixture(&jobs, 3);
+
+    fs::create_dir_all(jobs.join(".slots")).unwrap();
+    fs::create_dir_all(jobs.join(".queue")).unwrap();
+    let slot1 = File::create(jobs.join(".slots/1")).unwrap();
+    slot1.try_lock().unwrap();
+    fs::write(jobs.join(".slots/1.who"), "normal\t/src/other\n").unwrap();
+
+    let pipe_kid = spawn_child(
+        "hold",
+        &jobs,
+        1,
+        &["_exec".into(), "pipe".into(), "1".into(), "normal".into()],
+    );
+    let pipe_pid = pipe_kid.0.id();
+    until("the pipeline waiter's command line", || {
+        fs::read(format!("/proc/{pipe_pid}/cmdline"))
+            .is_ok_and(|c| c.windows(5).any(|w| w == b"_exec"))
+    });
+    fs::write(jobs.join(".queue/0-100-pipe"), format!("{pipe_pid}\n")).unwrap();
+
+    let pipe_job = Job::new(&cfg, "pipe");
+    crate::ask::ensure(&pipe_job).unwrap();
+    fs::write(crate::ask::host_path(&pipe_job, "schedule"), "{not json").unwrap();
+
+    let ord_queue = jobs.join(".queue/2-200-ord");
+    fs::write(&ord_queue, format!("{}\n", std::process::id())).unwrap();
+
+    let ord_job = Job::new(&cfg, "ord");
+    let seen = super::look(&cfg, "2-200-ord", &ord_job, Class::Normal).unwrap();
+    assert!(
+        seen.line
+            .iter()
+            .any(|w| w.name == "0-100-pipe" && w.class == Class::Pipeline),
+        "{:?}",
+        seen.line
+    );
+    let picked = crate::pick::pick_budget(&cfg, &seen.slots, &seen.line, 1);
+    let selected: Vec<&str> = picked
+        .iter()
+        .map(|&(i, _)| seen.line[i].name.as_str())
+        .collect();
+    assert_eq!(selected, vec!["0-100-pipe"]);
+
+    fs::remove_file(jobs.join(".queue/0-100-pipe")).unwrap();
+    fs::create_dir_all(jobs.join("bad")).unwrap();
+    fs::write(jobs.join("bad/project"), "/src/bad\n").unwrap();
+    admission::bind_fixture(&jobs, 3);
+    let bad_kid = spawn_child(
+        "hold",
+        &jobs,
+        1,
+        &["_exec".into(), "bad".into(), "1".into(), "normal".into()],
+    );
+    let bad_pid = bad_kid.0.id();
+    until("the unreadable non-pipeline waiter's command line", || {
+        fs::read(format!("/proc/{bad_pid}/cmdline"))
+            .is_ok_and(|c| c.windows(5).any(|w| w == b"_exec"))
+    });
+    fs::write(jobs.join(".queue/2-100-bad"), format!("{bad_pid}\n")).unwrap();
+
+    let bad_job = Job::new(&cfg, "bad");
+    crate::ask::ensure(&bad_job).unwrap();
+    fs::write(crate::ask::host_path(&bad_job, "schedule"), "{not json").unwrap();
+
+    let err = match super::look(&cfg, "2-200-ord", &ord_job, Class::Normal) {
+        Err(e) => e,
+        Ok(_) => panic!("expected unreadable non-pipeline schedule to fail look"),
+    };
+    assert!(
+        err.to_string().contains("couldn't read job bad's schedule"),
+        "{err}"
+    );
+}
+
 mod reset;
 mod usage;
 

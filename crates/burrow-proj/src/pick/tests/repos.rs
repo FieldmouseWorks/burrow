@@ -15,11 +15,11 @@ fn job_at<'a>(cfg: &'a Config, dir: &'a Path) -> Job<'a> {
 }
 
 fn class(cfg: &Config, dir: &Path, given: Class) -> Class {
-    Classes::default().class(&job_at(cfg, dir), given)
+    Classes::default().class(&job_at(cfg, dir), given).unwrap()
 }
 
 fn place(cfg: &Config, name: &str, dir: &Path) -> (Class, String) {
-    Classes::default().place(name, &job_at(cfg, dir))
+    Classes::default().place(name, &job_at(cfg, dir)).unwrap()
 }
 
 /// Clones and jobs in a scratch dir.
@@ -309,4 +309,24 @@ fn the_flake() {
         cfg.flake = flake.into();
         cls(&cfg, &e, Class::Normal, Class::Steward);
     }
+}
+
+#[test]
+fn unreadable_schedule_or_request_returns_error_from_class_and_place() {
+    let t = Scratch::new();
+    let mut cfg = config();
+    cfg.jobs = t.path("jobs");
+    t.job("p", true, Some(&t.at("proj")));
+    let job = Job::new(&cfg, "p");
+    crate::ask::ensure(&job).unwrap();
+
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+    assert!(Classes::default().class(&job, Class::Normal).is_err());
+    assert!(Classes::default().place("0-100-p", &job).is_err());
+
+    fs::remove_file(crate::ask::host_path(&job, "schedule")).unwrap();
+    crate::job::Schedule::load(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "request"), "{not json").unwrap();
+    assert!(Classes::default().class(&job, Class::Normal).is_err());
+    assert!(Classes::default().place("0-100-p", &job).is_err());
 }

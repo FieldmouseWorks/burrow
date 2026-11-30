@@ -363,8 +363,17 @@ fn look(cfg: &Config, me: &str, job: &Job, own: Class) -> io::Result<Look> {
                 project: project(job),
             });
         } else {
+            let class = match classes.place(&name, &other) {
+                Ok((class, _)) => class,
+                Err(_) if name.starts_with("0-") => Class::Pipeline,
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "couldn't read job {fid}'s schedule: {e}"
+                    )));
+                }
+            };
             line.push(Waiter {
-                class: classes.place(&name, &other).0,
+                class,
                 project: project(&other),
                 name,
             });
@@ -560,7 +569,9 @@ pub fn take_with_unstick(
         }
         // Where it stands now, and in the journal if that changed while it
         // waits.
-        let (class, new) = Classes::default().place(&me, &job);
+        let (class, new) = Classes::default()
+            .place(&me, &job)
+            .map_err(|e| io::Error::other(format!("couldn't read the job's schedule: {e}")))?;
         if new != me {
             if fs::rename(queue.join(&me), queue.join(&new)).is_ok() {
                 eprintln!("proj: it goes as {} now", class.name());
@@ -727,7 +738,12 @@ pub fn line(cfg: &Config) -> Vec<Waiting> {
             continue;
         };
         let job = Job::new(cfg, fid);
-        let (class, _) = classes.place(name, &job);
+        let class = match classes.place(name, &job) {
+            Ok((class, _)) => class,
+            Err(_) if name.starts_with("0-") => Class::Pipeline,
+            Err(_) if name.starts_with("2-") => Class::Normal,
+            Err(_) => Class::First,
+        };
         rows.push(Waiting {
             job: fid.to_owned(),
             class: class.name().to_owned(),

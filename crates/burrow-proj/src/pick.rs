@@ -383,13 +383,13 @@ impl Classes {
     /// repo's project it's lead. Asked anew by each new Classes, so a job whose
     /// repo was taken off a list since is held to it too. Otherwise first or
     /// normal, as the turn was started (`given`).
-    pub fn class(&mut self, job: &Job, given: Class) -> Class {
-        if !Schedule::peek(job).is_ok_and(|s| s.pipeline) {
-            return given;
+    pub fn class(&mut self, job: &Job, given: Class) -> Result<Class, String> {
+        if !Schedule::peek(job)?.pipeline {
+            return Ok(given);
         }
-        let d = project(job);
+        let d = Request::peek(job)?.project;
         if let Some(&c) = self.0.get(&d) {
-            return c;
+            return Ok(c);
         }
         let cfg = job.cfg;
         let r = github_repo(cfg, &d);
@@ -401,7 +401,7 @@ impl Classes {
             Class::Steward
         };
         self.0.insert(d, c);
-        c
+        Ok(c)
     }
 
     /// A waiting turn's class now, and the name its place in line
@@ -411,13 +411,13 @@ impl Classes {
     /// past maxWait), and its class what that makes it now, so a job whose
     /// origin or list changed while it waits moves in line and is held to its
     /// project's cap as what it is now.
-    pub fn place(&mut self, name: &str, job: &Job) -> (Class, String) {
+    pub fn place(&mut self, name: &str, job: &Job) -> Result<(Class, String), String> {
         let given = if name.starts_with("2-") {
             Class::Normal
         } else {
             Class::First
         };
-        let c = self.class(job, given);
+        let c = self.class(job, given)?;
         let p = match c {
             Class::Lead | Class::Pipeline => 0,
             Class::Steward | Class::First => 1,
@@ -426,7 +426,7 @@ impl Classes {
         let mut chars = name.chars();
         chars.next();
         let rest = chars.as_str().strip_prefix('-').unwrap_or(name);
-        (c, format!("{p}-{rest}"))
+        Ok((c, format!("{p}-{rest}")))
     }
 }
 
