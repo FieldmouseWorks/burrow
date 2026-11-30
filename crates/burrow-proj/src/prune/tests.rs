@@ -503,3 +503,38 @@ fn a_lifecycle_waiting_on_a_job_pruned_meanwhile_answers_from_its_line() {
     assert_eq!(lifecycle.unwrap(), ("done".to_owned(), vec![]));
     assert!(!at_work.unwrap());
 }
+
+#[test]
+fn a_find_waiting_on_a_job_pruned_meanwhile_answers_its_id() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    fs::create_dir_all(r.cfg.jobs.join(".keys")).unwrap();
+    std::os::unix::fs::symlink(&id, r.cfg.jobs.join(".keys").join("fix+sam+web+8")).unwrap();
+    let held = Job::new(&r.cfg, &id).lock().unwrap();
+    let finding = std::thread::spawn({
+        let cfg = r.cfg.clone();
+        move || crate::cmd::find(&cfg, "fix/sam/web/8").map_err(|f| f.say)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    stopped_after_setting_aside(&r, &id);
+    drop(held);
+    assert_eq!(
+        finding.join().unwrap().unwrap().as_deref(),
+        Some(id.as_str())
+    );
+}
+
+#[test]
+fn a_pass_reads_a_months_lines_once() {
+    let r = rig();
+    let (one, two) = (ended(&r, 20, 19), ended(&r, 20, 19));
+    let store = Store::new(&r.cfg);
+    let mut seen = BTreeMap::new();
+    assert!(!store.passed(&one, &mut seen).unwrap());
+    // Written behind its back: what it read stands for the rest of the pass.
+    let job = Job::new(&r.cfg, &two);
+    let line = Pruned::of(&job, &crate::record::derive(&job), now() - 19 * DAY, now());
+    store.append(&line, &store.lock().unwrap()).unwrap();
+    assert!(!store.passed(&two, &mut seen).unwrap());
+    assert!(store.passed(&two, &mut BTreeMap::new()).unwrap());
+}

@@ -235,6 +235,29 @@ impl Store {
         f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())
     }
 
+    /// The ids a month's file has a pass's line for, read once a pass
+    /// (`seen`) and kept up as the pass writes: a pass over a month's
+    /// backlog reads its file once, not once a job.
+    fn passed(&self, id: &str, seen: &mut BTreeMap<String, BTreeSet<String>>) -> io::Result<bool> {
+        let Some((_, month)) = started(id) else {
+            return Ok(false);
+        };
+        if !seen.contains_key(&month) {
+            let ids = match fs::read_to_string(self.dir.join(format!("pruned-{month}.jsonl"))) {
+                Ok(text) => text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Pruned>(l).ok())
+                    .filter(|p| p.by == PASS)
+                    .map(|p| p.id)
+                    .collect(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+                Err(e) => return Err(e),
+            };
+            seen.insert(month.clone(), ids);
+        }
+        Ok(seen.get(&month).is_some_and(|ids| ids.contains(id)))
+    }
+
     fn kept_back(&self) -> BTreeMap<String, i64> {
         fs::read(self.dir.join(KEPT_BACK))
             .ok()
@@ -369,6 +392,8 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
         inbox: inbox_jobs(cfg)?,
     };
     let was = store.kept_back();
+    // The pass's lines, by month, read once a pass.
+    let mut seen = BTreeMap::new();
     let mut kept_back = BTreeMap::new();
     let mut ids: Vec<String> = fs::read_dir(&cfg.jobs)
         .map_err(|e| format!("{}: {e}", cfg.jobs.display()))?
@@ -417,7 +442,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
             }
             Verdict::Prune(line) => match held {
                 None => report.pruned += 1,
-                Some(held) => match prune(cfg, &store, &job, &line, held) {
+                Some(held) => match prune(cfg, &store, &mut seen, &job, &line, held) {
                     Ok(()) => report.pruned += 1,
                     Err(e) => report.failed.push(format!("{id}: {e}")),
                 },
@@ -467,11 +492,21 @@ fn judge(job: &Job, look: &Look) -> Verdict {
 /// ended without being over keeps for its next turn ([`crate::scratch::over`]),
 /// is set aside too, its worktrees taken off their repos, for burrow-scratch
 /// to remove: a pruned job has no next turn.
-fn prune(cfg: &Config, store: &Store, job: &Job, line: &Pruned, held: Held) -> io::Result<()> {
+fn prune(
+    cfg: &Config,
+    store: &Store,
+    seen: &mut BTreeMap<String, BTreeSet<String>>,
+    job: &Job,
+    line: &Pruned,
+    held: Held,
+) -> io::Result<()> {
     {
         let written = store.lock()?;
-        if store.latest(job.id)?.is_none_or(|l| l.by != PASS) {
+        if !store.passed(job.id, seen)? {
             store.append(line, &written)?;
+            if let Some((_, month)) = started(job.id) {
+                seen.entry(month).or_default().insert(job.id.to_owned());
+            }
         }
     }
     let aside = cfg.jobs.join(ASIDE);

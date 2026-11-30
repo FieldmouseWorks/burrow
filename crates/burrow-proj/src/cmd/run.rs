@@ -129,9 +129,12 @@ fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
     if crate::prune::gone(cfg, &id).is_some() {
         return Ok(Some(id));
     }
-    let _held = job
-        .lock()
-        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+    // Pruned while this waited for its lock: still the ended job it was.
+    let _held = match job.lock() {
+        Ok(held) => held,
+        Err(_) if crate::prune::gone(cfg, &id).is_some() => return Ok(Some(id)),
+        Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
+    };
     if job.turns().is_some() {
         return Ok(Some(id));
     }
