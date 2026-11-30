@@ -22,9 +22,14 @@ pub fn ns(run: &Run) -> PathBuf {
 }
 
 /// `cmd` in a namespace with the snapshot `name` mounted, and `bind` (the
-/// drill's directory) at ns/drill.
-pub fn command(run: &Run, name: &str, bind: Option<&Path>, cmd: &[OsString]) -> Command {
-    let mut c = run.command("unshare");
+/// drill's directory) at ns/drill, running in its own session.
+pub fn command(
+    run: &Run,
+    name: &str,
+    bind: Option<&Path>,
+    cmd: &[OsString],
+) -> crate::child::Command {
+    let mut c = run.detached("unshare");
     c.args(["--mount", "--propagation", "private", "--"])
         .args(run.itself())
         .args(["__in-snapshot", name]);

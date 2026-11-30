@@ -77,8 +77,28 @@ impl<'a> Run<'a> {
         c
     }
 
-    /// restic, on the repository, as the live box has it.
-    pub fn restic(&self) -> Command {
+    /// A bounded child program on its PATH, running in its own session via
+    /// `setsid` without a controlling terminal.
+    pub fn detached(&self, program: impl AsRef<OsStr>) -> child::Command {
+        let mut c = child::Command::new(program);
+        c.env("PATH", &self.path);
+        c
+    }
+
+    /// restic, on the repository, as the live box has it (session-isolated).
+    pub fn restic(&self) -> child::Command {
+        let mut c = self.detached("restic");
+        c.envs(restic_env(
+            self.cfg,
+            &self.cfg.state,
+            &self.cfg.password_file,
+        ));
+        c
+    }
+
+    /// restic, on the repository, attached to the caller's session/terminal
+    /// for interactive CLI invocations (`HOST-backup restic ...`).
+    pub fn restic_interactive(&self) -> Command {
         let mut c = self.command("restic");
         c.envs(restic_env(
             self.cfg,

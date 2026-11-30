@@ -1,19 +1,81 @@
-//! Bounded child execution: every restic/rclone subprocess runs in a process
-//! group of its own with an explicit timeout, so a hung remote never holds
-//! HOST-backup forever.
+//! Bounded child execution: every restic/rclone subprocess runs in a session
+//! of its own (via `setsid`) with an explicit timeout, so a hung remote never
+//! holds HOST-backup forever and restic's rclone foreground-group juggling
+//! never touches the caller's controlling terminal.
 
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
 
 /// Grace period after SIGTERM before SIGKILLing a timed-out process group.
 const GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
+const PGID_POLL: Duration = Duration::from_millis(5);
+
+/// A command configured to run bounded in its own session via `setsid --`.
+pub struct Command(std::process::Command);
+
+impl Command {
+    /// Constructs a new `Command` that launches `program` in a fresh session.
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
+        let mut cmd = std::process::Command::new("setsid");
+        cmd.arg("--").arg(program);
+        Self(cmd)
+    }
+
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.0.arg(arg);
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.0.args(args);
+        self
+    }
+
+    pub fn env<K, V>(&mut self, key: K, val: V) -> &mut Self
+    where
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.0.env(key, val);
+        self
+    }
+
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.0.envs(vars);
+        self
+    }
+
+    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.0.stdin(cfg);
+        self
+    }
+
+    pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.0.stdout(cfg);
+        self
+    }
+
+    pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.0.stderr(cfg);
+        self
+    }
+}
 
 /// Run `cmd` to completion within `timeout`, preserving its configured stdio.
 pub fn status(cmd: &mut Command, timeout: Duration) -> Result<ExitStatus, String> {
@@ -40,7 +102,7 @@ fn status_with_grace(
     timeout: Duration,
     grace: Duration,
 ) -> Result<ExitStatus, String> {
-    let mut child = spawn_group(cmd)?;
+    let mut child = spawn_session(cmd)?;
     let deadline = Instant::now() + timeout;
     match wait_until(&mut child, deadline)? {
         Some(status) => Ok(status),
@@ -88,7 +150,7 @@ fn output_with_grace(
     timeout: Duration,
     grace: Duration,
 ) -> Result<Output, String> {
-    let mut child = spawn_group(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let mut child = spawn_session(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let group = Pid::from_child(&child);
     let stdout = child.stdout.take().ok_or("missing child stdout")?;
     let stderr = child.stderr.take().ok_or("missing child stderr")?;
@@ -156,7 +218,7 @@ fn lines_with_grace(
     grace: Duration,
     mut on_line: impl FnMut(String),
 ) -> Result<ExitStatus, String> {
-    let mut child = spawn_group(cmd.stdout(Stdio::piped()))?;
+    let mut child = spawn_session(cmd.stdout(Stdio::piped()))?;
     let stdout = child.stdout.take().ok_or("missing child stdout")?;
     let (tx, rx) = mpsc::sync_channel::<io::Result<String>>(1024);
     let reader = thread::spawn(move || {
@@ -207,8 +269,11 @@ fn lines_with_grace(
     }
 }
 
-fn spawn_group(cmd: &mut Command) -> Result<Child, String> {
-    cmd.process_group(0).spawn().map_err(|e| e.to_string())
+fn spawn_session(cmd: &mut Command) -> Result<Child, String> {
+    // Do NOT call `.process_group(0)` here: if `getpgrp() == getpid()`,
+    // util-linux `setsid` forks and exits instead of calling `setsid()` in
+    // place, breaking PID/PGID tracking and exit-status waiting.
+    cmd.0.spawn().map_err(|e| e.to_string())
 }
 
 fn read_all(mut pipe: impl Read) -> io::Result<Vec<u8>> {
@@ -230,18 +295,51 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>
     }
 }
 
-/// Stop the entire process group cleanly (TERM, brief grace, then KILL) and
-/// reap the direct child so no restic/rclone descendant lingers.
+/// Stop the entire session's process group cleanly (wait until `setsid` puts
+/// the child in its own group, then TERM, brief grace, KILL) and reap the
+/// direct child so no restic/rclone descendant lingers.
 fn terminate_group(child: &mut Child, grace: Duration) {
-    let group = Pid::from_child(child);
-    let _ = kill_process_group(group, Signal::TERM);
+    let pid = Pid::from_child(child);
+    let pgid_deadline = Instant::now() + grace;
+    let mut in_own_group = false;
+    loop {
+        match getpgid(Some(pid)) {
+            Ok(pgid) if pgid == pid => {
+                in_own_group = true;
+                break;
+            }
+            Ok(_) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                    return;
+                }
+                let now = Instant::now();
+                if now >= pgid_deadline {
+                    break;
+                }
+                thread::sleep(PGID_POLL.min(pgid_deadline - now));
+            }
+            Err(_) => {
+                let _ = child.try_wait();
+                return;
+            }
+        }
+    }
+    if !in_own_group {
+        // Never signal the parent's process group if `setsid` has not run yet.
+        let _ = kill_process(pid, Signal::KILL);
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = child.wait();
+        return;
+    }
+    let _ = kill_process_group(pid, Signal::TERM);
     let grace_deadline = Instant::now() + grace;
     if matches!(wait_until(child, grace_deadline), Ok(Some(_))) {
         // Still clean up any lingering member of the group.
-        let _ = kill_process_group(group, Signal::KILL);
+        let _ = kill_process_group(pid, Signal::KILL);
         return;
     }
-    let _ = kill_process_group(group, Signal::KILL);
+    let _ = kill_process_group(pid, Signal::KILL);
     let _ = child.wait();
 }
 
@@ -373,5 +471,35 @@ mod tests {
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         assert!(!pid.trim().is_empty());
         assert!(wait_gone(&pid), "orphan grandchild {pid} still alive");
+    }
+
+    #[test]
+    fn children_run_in_own_session_without_controlling_terminal() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "cat /proc/$$/stat; (exec </dev/tty) 2>/dev/null && echo HAS_TTY || echo NO_TTY",
+        ])
+        .stdin(Stdio::null());
+        let out =
+            output_with_grace(&mut cmd, Duration::from_secs(5), Duration::from_millis(50)).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let stat = lines.next().expect("missing /proc/$$/stat line");
+        let close = stat.rfind(')').expect("malformed /proc/$$/stat");
+        let pid = stat[..close]
+            .split_whitespace()
+            .next()
+            .expect("missing pid");
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let pgrp = fields[2];
+        let session = fields[3];
+        let tty_nr = fields[4];
+        assert_eq!(pgrp, pid, "stat: {stat}");
+        assert_eq!(session, pid, "stat: {stat}");
+        assert_eq!(tty_nr, "0", "stat: {stat}");
+        assert!(stdout.contains("NO_TTY"), "{stdout}");
+        assert!(!stdout.contains("HAS_TTY"), "{stdout}");
     }
 }

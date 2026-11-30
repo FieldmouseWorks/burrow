@@ -149,15 +149,18 @@ fn dispatch(run: &Run, ask: Ask) -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
-                Ask::Restic(args) => {
-                    match run.restic().args(&args).stdin(Stdio::inherit()).status() {
-                        Ok(s) => ExitCode::from(exit_code(s).clamp(0, 255) as u8),
-                        Err(e) => {
-                            eprintln!("restic: {e}");
-                            ExitCode::FAILURE
-                        }
+                Ask::Restic(args) => match run
+                    .restic_interactive()
+                    .args(&args)
+                    .stdin(Stdio::inherit())
+                    .status()
+                {
+                    Ok(s) => ExitCode::from(exit_code(s).clamp(0, 255) as u8),
+                    Err(e) => {
+                        eprintln!("restic: {e}");
+                        ExitCode::FAILURE
                     }
-                }
+                },
                 _ => unreachable!("the pass and the namespace's own are above"),
             }
         }

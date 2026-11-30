@@ -382,6 +382,19 @@ mod tests {
         crate::lock(path).unwrap().1
     }
 
+    /// Another test thread running `fork()` before `execve()` can briefly
+    /// duplicate this thread's lock fd before `O_CLOEXEC` closes it; wait
+    /// briefly after `serially` drops the lock so concurrent forks settle.
+    fn wait_lock_free(path: &Path) -> bool {
+        (0..100).any(|_| {
+            if lock_is_free(path) {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+            false
+        })
+    }
+
     /// What `serially` reports with `cfg` and a `pass` that fails or not:
     /// each thing it said, and whether the lock was held as it said it.
     fn reported(
@@ -414,14 +427,14 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].0.contains("can't read rclone's config"), "{said:?}");
         assert!(said[0].1, "rclone's failure was reported unlocked");
-        assert!(lock_is_free(&lock), "let go after the report");
+        assert!(wait_lock_free(&lock), "let go after the report");
 
         // The pass fails.
         std::fs::write(state.join("secret.conf"), "[offsite]\n").unwrap();
         let (ok, said) = reported(&cfg, &lock, Err("the pass".to_owned()));
         assert!(!ok);
         assert_eq!(said, [("the pass".to_owned(), true)]);
-        assert!(lock_is_free(&lock));
+        assert!(wait_lock_free(&lock));
 
         // The state can't be made private: a file where it should be.
         let file = dir.path().join("a-file");
@@ -451,7 +464,7 @@ mod tests {
         );
         assert!(ok);
         assert!(held.get(), "the pass ran unlocked");
-        assert!(lock_is_free(&lock));
+        assert!(wait_lock_free(&lock));
     }
 
     #[test]
