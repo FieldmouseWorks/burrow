@@ -21,21 +21,10 @@ use crate::normalize::{
 };
 use crate::schema::Schema;
 
-/// Cross-engine credentials that must NEVER leak into the `antigravity` child,
-/// whether running in a sandbox or on the host.
-pub const CROSS_ENGINE_STRIPPED_ENV: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
-
-/// Environment variables that must NEVER leak into a sandboxed `antigravity`
-/// child (`host_mode = false`): GitHub tokens and other engines' credentials.
-pub const STRIPPED_ENV: &[&str] = &[
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_TOKEN_SOCKET",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-];
+// What never leaks into the `antigravity` child is burrow-process's one
+// scrub list: every Anthropic credential always, on the host too, and every
+// GitHub credential in a sandbox (`host_mode = false`).
+use burrow_process::scrub::{FORBIDDEN_ANTHROPIC_ENV, FORBIDDEN_GITHUB_ENV};
 
 /// Concrete parameters for one headless `antigravity` CLI invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -729,16 +718,10 @@ fn configure_command_env(
                     command.env("GIT_CONFIG_GLOBAL", xdg_gitconfig);
                 }
             }
-            if [
-                "GH_CONFIG_DIR",
-                "GH_TOKEN_SOCKET",
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_ENTERPRISE_TOKEN",
-                "GITHUB_ENTERPRISE_TOKEN",
-            ]
-            .iter()
-            .all(|key| std::env::var_os(key).filter(|v| !v.is_empty()).is_none())
+            if ["GH_CONFIG_DIR"]
+                .iter()
+                .chain(FORBIDDEN_GITHUB_ENV)
+                .all(|key| std::env::var_os(key).filter(|v| !v.is_empty()).is_none())
             {
                 let gh_config = xdg_config_home.join("gh");
                 if gh_config.is_dir() {
@@ -754,13 +737,13 @@ fn configure_command_env(
         }
     }
 
-    let stripped = if config.host_mode {
-        CROSS_ENGINE_STRIPPED_ENV
-    } else {
-        STRIPPED_ENV
-    };
-    for var in stripped {
+    for var in FORBIDDEN_ANTHROPIC_ENV {
         command.env_remove(var);
+    }
+    if !config.host_mode {
+        for var in FORBIDDEN_GITHUB_ENV {
+            command.env_remove(var);
+        }
     }
     command.env_remove(HOST_HOME_ENV);
     match config.credential_mode {

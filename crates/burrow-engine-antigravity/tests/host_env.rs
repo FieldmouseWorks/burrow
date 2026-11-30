@@ -260,3 +260,26 @@ fn non_host_mode_does_not_forward_gh_config_dir() {
 
     assert_eq!(env_value(&dumped, "GH_CONFIG_DIR"), None);
 }
+
+// On the host too, no Anthropic credential reaches the child: all six, not
+// only the two it once named. The host's own GitHub routing stays.
+#[test]
+fn host_mode_strips_every_anthropic_credential() {
+    let dir = TempDir::new().unwrap();
+    let anthropic = burrow_process::scrub::FORBIDDEN_ANTHROPIC_ENV;
+    let dumped = run_plugin_and_dump_env(dir.path(), true, |cmd| {
+        cmd.envs(anthropic.iter().map(|v| (v, "must_never_leak")))
+            .env("GH_TOKEN_SOCKET", "/run/gh-token/app.sock");
+    });
+    for leaked in anthropic {
+        assert_eq!(
+            env_value(&dumped, leaked),
+            None,
+            "{leaked} leaked:\n{dumped}"
+        );
+    }
+    assert_eq!(
+        env_value(&dumped, "GH_TOKEN_SOCKET"),
+        Some("/run/gh-token/app.sock")
+    );
+}

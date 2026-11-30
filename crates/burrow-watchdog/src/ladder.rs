@@ -28,7 +28,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         mut resting,
         withdraw,
         limit,
-    } = load(dir, "state.json");
+    } = load(dir, "state.json")?;
     // A hold #428's watchdog kept for itself: proj's, machine-wide, now.
     // Kept to hand over again if proj didn't take it.
     let limit = limit.filter(|&t| t > now).filter(|t| {
@@ -497,7 +497,7 @@ pub fn snooze(
     now: f64,
 ) -> Result<String, String> {
     let key = if key == "-" { "" } else { key };
-    let mut saved: State = load(&cfg.state_dir, "state.json");
+    let mut saved: State = load(&cfg.state_dir, "state.json")?;
     let hit: Vec<&mut Stall> = saved
         .stalls
         .values_mut()
@@ -536,8 +536,13 @@ pub fn snooze(
 /// What each source waits on and how far each stall has gone, changing
 /// nothing.
 pub fn status(cfg: &Config, now: f64) -> String {
-    let saved: State = load(&cfg.state_dir, "state.json");
     let mut out = Vec::new();
+    // Status changes nothing, so a state it can't read is said, and the
+    // watch files are still shown; a pass stops on it until it's fixed.
+    let saved: State = load(&cfg.state_dir, "state.json").unwrap_or_else(|e| {
+        out.push(format!("its state can't be read, so no pass runs: {e}"));
+        State::default()
+    });
     for (name, src) in &cfg.sources {
         let Some((at, items)) = watched(src) else {
             out.push(format!("{name}: no watch file yet"));

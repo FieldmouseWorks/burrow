@@ -21,6 +21,8 @@ use serde_json::Value;
 use crate::meter::Window;
 use crate::pass::{Account, Reading, Reset};
 
+mod refresh_lock;
+
 /// How long Claude Code has to answer, or to show the next screen.
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the debug log is looked at while waiting on it.
@@ -72,7 +74,13 @@ impl Account for ClaudeCode {
 /// shown to be fresh (read_fresh).
 pub fn read_usage(claude: &Path, dir: &Path) -> Result<Reading, String> {
     read_fresh(&mut copied_at, &mut crate::now, &mut || {
-        ask_usage(claude, dir, TIMEOUT, None)
+        ask_usage(
+            claude,
+            dir,
+            TIMEOUT,
+            None,
+            refresh_lock::folder().as_deref(),
+        )
     })
     .map_err(Unread::said)
 }
@@ -124,7 +132,13 @@ pub fn check_login(claude: &Path, dir: &Path) -> Result<(), Unshown> {
         &mut |left| {
             // Each asking's log on its own: an earlier one's says nothing.
             let _ = std::fs::remove_file(&log);
-            ask_usage(claude, dir, left, Some(&log))
+            ask_usage(
+                claude,
+                dir,
+                left,
+                Some(&log),
+                refresh_lock::folder().as_deref(),
+            )
         },
         &mut || String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned(),
     )
@@ -291,12 +305,14 @@ fn usage_statuses(log: &str) -> Vec<u16> {
 
 /// Claude Code's answer to `get_usage`, without the scan of local
 /// transcripts the meter has no use for. It makes no model call. With a
-/// LOG, Claude Code writes its debug log there.
+/// LOG, Claude Code writes its debug log there. Its own folder (FOLDER) is
+/// where it keeps its login's refresh lock, which it's never killed holding.
 fn ask_usage(
     claude: &Path,
     dir: &Path,
     timeout: Duration,
     log: Option<&Path>,
+    folder: Option<&Path>,
 ) -> Result<Value, String> {
     {
         let mut command = Command::new(claude);
@@ -365,8 +381,9 @@ fn ask_usage(
                 thread::sleep(LOG_POLL);
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        // Killed at once, before it writes its copy of the meter
+        // (read_fresh), unless it's refreshing the login then (#1699).
+        refresh_lock::stop_child(&mut child, folder);
         let answer = answer?;
         if answer["subtype"] != "success" {
             return Err(format!(
@@ -913,8 +930,12 @@ impl Tmux {
         ))
     }
 
+    /// Ends its Claude Code (tmux hangs up on it; no SIGKILL), and waits
+    /// while the login's refresh lock is still held: the pass ending then
+    /// would leave it to the unit's stop to kill mid-refresh (#1699).
     fn kill(&self) {
         let _ = self.run(&["kill-server"]);
+        refresh_lock::settle_on(refresh_lock::folder().as_deref());
     }
 }
 

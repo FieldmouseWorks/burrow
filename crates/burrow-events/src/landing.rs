@@ -464,6 +464,32 @@ mod tests {
         assert!(rounds(&p) - before < 3, "{} rounds", rounds(&p) - before);
     }
 
+    // A stop ends the forwarder at once, even in a wait for conaryd to
+    // come back, and what it held stays on disk for the next start to send.
+    #[test]
+    fn a_stop_ends_the_forwarder_and_keeps_what_it_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("owners.json");
+        hold(&record, "sam/r", Owner::Conaryd, None);
+        let closed = burrow_test::ClosedPort::new();
+        let p = setup(&record, Some(closed.port()));
+        assert_eq!(deliver(p.hooks), 202);
+        let forwarder = p.forwarder.as_ref().unwrap();
+        // Refused three times, it waits four seconds before the next.
+        assert!(soon(|| forwarder
+            .rounds
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 4));
+        let start = Instant::now();
+        assert!(forwarder.stop(Duration::from_secs(10)));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(p.held(), 1);
+    }
+
     // (h) A delivery for conaryd that can't be held is answered 502, so
     // GitHub's log shows it; one about a repo conaryd doesn't land is
     // still taken.

@@ -85,6 +85,45 @@ fn tell(name: &str, h: &Handler, pass: &Pass, scope: &Scope) -> Option<PathBuf> 
     }
 }
 
+/// Remove what each told handler's passes were told (`tell`): on a stop,
+/// so no file of an old list outlives the service that wrote it. A pass
+/// that finds none looks at everything. Whether every one went.
+pub fn forget_told(handlers: &Handlers) -> bool {
+    let mut all = true;
+    for (name, h) in handlers.iter() {
+        let Some(dir) = &h.issue_dir else { continue };
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("{name}: {}: {e}", dir.display());
+                all = false;
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && let Err(e) = fs::remove_file(entry.path())
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("{name}: {}: {e}", entry.path().display());
+                all = false;
+            }
+        }
+    }
+    all
+}
+
+/// A pass never starts on a closed line (the service stopping): its
+/// thread waits there for the process to end, as a listener's does.
+fn closed(line: &Line) {
+    if line.closed() {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 /// A completed unit may publish another handler's wakes. Notify every
 /// owning line directly, preserving the recorded deadlines. No HTTP kick
 /// can fail between the durable write and this notification; failed units
@@ -194,6 +233,7 @@ pub fn serve(
         line.wakes(&booked(wake));
     }
     loop {
+        closed(line);
         if once && yields.held(line.since(now())) {
             return;
         }
@@ -245,6 +285,7 @@ pub fn serve(
                     eprintln!("{name}: {pass} {}", ns.join(" "));
                 }
             }
+            closed(line);
             let told = tell(name, h, &pass, &scope);
             let ok = units.start(&unit);
             if let Some(f) = told {

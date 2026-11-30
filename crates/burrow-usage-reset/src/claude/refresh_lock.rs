@@ -1,0 +1,294 @@
+//! Claude Code's login refresh lock (#1699). While Claude Code refreshes
+//! the login it rotates its tokens, the old refresh token spent the moment
+//! the new one is issued, under a lock in its own folder: `.oauth_refresh.lock`,
+//! proper-lockfile's, a folder it makes there and touches every 5s while
+//! it holds it, and takes as abandoned once 60s untouched (Claude Code
+//! 2.1.330). Killed in that window, it can lose the new tokens with the old
+//! already spent, and the machine's login with them. So a Claude Code of
+//! ours is never sent SIGKILL while that lock is held.
+
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::{Duration, Instant, SystemTime};
+
+use rustix::process::{Pid, Signal, kill_process};
+
+/// The lock, in Claude Code's own folder.
+pub const LOCK: &str = ".oauth_refresh.lock";
+/// Untouched this long, Claude Code takes the lock as abandoned, and so
+/// does this.
+const STALE: Duration = Duration::from_secs(60);
+/// The longest a stop waits on the lock: past its stale time, one still
+/// being touched is held by something alive, and what's stopped is left
+/// running rather than killed.
+pub const LONGEST: Duration = Duration::from_secs(75);
+/// How often the lock is looked at while it's held.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Claude Code's own folder, where it keeps the lock: `CLAUDE_CONFIG_DIR`,
+/// else `~/.claude`. None when neither is set.
+pub fn folder() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+}
+
+/// Whether the lock in FOLDER is held at NOW: there, and touched within
+/// STALE. One that can't be looked at, or with no folder to look in, counts
+/// as held: what can't be shown free isn't.
+pub fn held(folder: Option<&Path>, now: SystemTime) -> bool {
+    let Some(folder) = folder else {
+        return true;
+    };
+    match std::fs::symlink_metadata(folder.join(LOCK)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(meta) => meta
+            .modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_none_or(|age| age < STALE),
+    }
+}
+
+/// How a stop ended.
+#[derive(Debug, PartialEq)]
+pub enum Stopped {
+    /// It exited on its own.
+    Exited,
+    /// Killed, with the lock free.
+    Killed,
+    /// Still holding the lock at LONGEST: left running, never killed.
+    Left,
+}
+
+/// What a stop does to the process it stops.
+pub trait Process {
+    fn exited(&mut self) -> bool;
+    /// SIGSTOP: frozen, it can't take the lock between a look and a kill.
+    fn pause(&mut self);
+    /// SIGCONT.
+    fn resume(&mut self);
+    /// SIGKILL.
+    fn kill(&mut self);
+}
+
+/// Kill PROCESS, never while the lock is held. It's frozen first, so it
+/// can't take the lock after it's looked at, and killed only if the lock is
+/// free. Held, it's let go on until the lock goes or it exits, up to
+/// LONGEST, past which it's left running.
+pub fn stop(
+    process: &mut dyn Process,
+    held: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+) -> Stopped {
+    loop {
+        if process.exited() {
+            return Stopped::Exited;
+        }
+        process.pause();
+        if !held() {
+            process.kill();
+            return Stopped::Killed;
+        }
+        process.resume();
+        if elapsed() >= LONGEST {
+            return Stopped::Left;
+        }
+        sleep(POLL);
+    }
+}
+
+/// Wait up to LONGEST for the lock to go: whether it did.
+pub fn settle(
+    held: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+) -> bool {
+    while held() {
+        if elapsed() >= LONGEST {
+            return false;
+        }
+        sleep(POLL);
+    }
+    true
+}
+
+impl Process for Child {
+    fn exited(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(Some(_)))
+    }
+    fn pause(&mut self) {
+        let _ = kill_process(Pid::from_child(self), Signal::STOP);
+    }
+    fn resume(&mut self) {
+        let _ = kill_process(Pid::from_child(self), Signal::CONT);
+    }
+    fn kill(&mut self) {
+        let _ = Child::kill(self);
+    }
+}
+
+/// [`stop`] CHILD, a Claude Code using the lock in FOLDER, on the clock,
+/// and reap it unless it's left running.
+pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
+    let start = Instant::now();
+    let stopped = stop(
+        child,
+        &mut || held(folder, SystemTime::now()),
+        &mut || start.elapsed(),
+        &mut std::thread::sleep,
+    );
+    match stopped {
+        Stopped::Left => eprintln!(
+            "Claude Code still holds its login's refresh lock after {}s: left to finish, not killed",
+            LONGEST.as_secs()
+        ),
+        Stopped::Exited | Stopped::Killed => {
+            let _ = child.wait();
+        }
+    }
+    stopped
+}
+
+/// [`settle`] on the lock in FOLDER, on the clock: after our tmux session's
+/// Claude Code is told to go, so the pass, and with it its unit, whose stop
+/// kills what's left, doesn't end while it's still refreshing.
+pub fn settle_on(folder: Option<&Path>) {
+    let start = Instant::now();
+    if !settle(
+        &mut || held(folder, SystemTime::now()),
+        &mut || start.elapsed(),
+        &mut std::thread::sleep,
+    ) {
+        eprintln!(
+            "Claude Code's login refresh lock is still held after {}s",
+            LONGEST.as_secs()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A process that writes down what's done to it, exiting when told,
+    /// and that fails the test if it's killed while the lock is held.
+    #[derive(Default)]
+    struct Fake {
+        done: Vec<&'static str>,
+        exits_after: Option<usize>,
+        looks: usize,
+        lock: Rc<Cell<bool>>,
+    }
+
+    impl Process for Fake {
+        fn exited(&mut self) -> bool {
+            self.looks += 1;
+            self.exits_after.is_some_and(|n| self.looks > n)
+        }
+        fn pause(&mut self) {
+            self.done.push("stop");
+        }
+        fn resume(&mut self) {
+            self.done.push("cont");
+        }
+        fn kill(&mut self) {
+            assert!(!self.lock.get(), "killed while the lock is held");
+            self.done.push("kill");
+        }
+    }
+
+    /// Stop FAKE with the lock held for its first HELD_FOR looks, on a
+    /// clock that moves by each sleep.
+    fn stopped(fake: &mut Fake, held_for: usize) -> Stopped {
+        let (looks, clock, lock) = (Cell::new(0), Cell::new(Duration::ZERO), fake.lock.clone());
+        stop(
+            fake,
+            &mut || {
+                looks.set(looks.get() + 1);
+                lock.set(looks.get() <= held_for);
+                lock.get()
+            },
+            &mut || clock.get(),
+            &mut |d| clock.set(clock.get() + d),
+        )
+    }
+
+    #[test]
+    fn free_it_is_frozen_then_killed() {
+        let mut fake = Fake::default();
+        assert_eq!(stopped(&mut fake, 0), Stopped::Killed);
+        assert_eq!(fake.done, ["stop", "kill"]);
+    }
+
+    // The bug: SIGKILL the moment the answer came, 106ms after it took the
+    // lock (remi, 2026-11-26). Held, it's let go on until the lock goes.
+    #[test]
+    fn held_it_is_never_killed_until_the_lock_goes() {
+        let mut fake = Fake::default();
+        assert_eq!(stopped(&mut fake, 3), Stopped::Killed);
+        assert_eq!(
+            fake.done,
+            [
+                "stop", "cont", "stop", "cont", "stop", "cont", "stop", "kill"
+            ]
+        );
+    }
+
+    #[test]
+    fn held_past_the_longest_wait_it_is_left_running() {
+        let mut fake = Fake::default();
+        assert_eq!(stopped(&mut fake, usize::MAX), Stopped::Left);
+        assert!(!fake.done.contains(&"kill"));
+        assert_eq!(fake.done.last(), Some(&"cont"));
+    }
+
+    #[test]
+    fn one_that_exits_while_held_is_never_killed() {
+        let mut fake = Fake {
+            exits_after: Some(2),
+            ..Fake::default()
+        };
+        assert_eq!(stopped(&mut fake, usize::MAX), Stopped::Exited);
+        assert_eq!(fake.done, ["stop", "cont", "stop", "cont"]);
+    }
+
+    #[test]
+    fn settling_waits_for_the_lock_within_the_longest_wait() {
+        let clock = Cell::new(Duration::ZERO);
+        let looks = Cell::new(0);
+        let mut held = || {
+            looks.set(looks.get() + 1);
+            looks.get() <= 2
+        };
+        assert!(settle(&mut held, &mut || clock.get(), &mut |d| clock
+            .set(clock.get() + d)));
+        assert_eq!(clock.get(), 2 * POLL);
+        clock.set(Duration::ZERO);
+        assert!(!settle(&mut || true, &mut || clock.get(), &mut |d| clock
+            .set(clock.get() + d)));
+        assert!(clock.get() >= LONGEST);
+    }
+
+    #[test]
+    fn the_lock_is_held_while_it_is_there_and_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        assert!(!held(Some(dir.path()), now));
+        std::fs::create_dir(dir.path().join(LOCK)).unwrap();
+        assert!(held(Some(dir.path()), now));
+        // Untouched past its stale time, it's abandoned.
+        assert!(!held(
+            Some(dir.path()),
+            now + STALE + Duration::from_secs(1)
+        ));
+        // From the future, or nowhere to look: held.
+        assert!(held(Some(dir.path()), now - Duration::from_secs(3600)));
+        assert!(held(None, now));
+    }
+}

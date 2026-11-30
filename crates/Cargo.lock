@@ -542,6 +542,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-door",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "serde",
@@ -595,6 +596,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-brief",
  "burrow-github",
+ "burrow-process",
  "burrow-producer",
  "burrow-settings",
  "burrow-test",
@@ -1032,6 +1034,7 @@ name = "burrow-units"
 version = "0.0.0"
 dependencies = [
  "burrow-events",
+ "burrow-process",
  "burrow-test",
  "burrow-watchdog",
  "serde",
@@ -1080,6 +1083,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-test",
  "jiff 1.0.3",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1091,6 +1095,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",

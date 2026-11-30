@@ -382,7 +382,10 @@ see [README.md](../README.md).
   It books its own next look, sooner the faster the week is going, and never
   more than 15 minutes on: no timer. Each pass also keeps Claude's meters,
   its five-hour session and week, for proj's usage holds. Each fresh reading replaces
-  `meters/ENGINE.json` and appends to `meters/log` in its state dir.
+  `meters/ENGINE.json` and appends to `meters/log` in its state dir. A Claude
+  Code of its own is never sent SIGKILL while it holds its login's refresh
+  lock (`.oauth_refresh.lock`, in its config folder): it's frozen, the lock
+  looked at, and let go on until the lock is free (#1699).
 
 ## Review and landing
 
@@ -513,7 +516,10 @@ see [README.md](../README.md).
   locally, and so does a switch that changes a handler's
   units. systemd holds the socket deliveries come in on, so one sent while
   burrow-events restarts waits for it, and one it had taken is answered
-  before it stops. The one timer is an hourly catch-up,
+  before it stops. It serves at most 16 connections a port at once (the
+  rest wait on the socket), and a stop also starts no more passes, stops
+  conaryd's forwarder between sends (what it holds stays on disk) and
+  removes the issue lists it told passes, then exits 0. The one timer is an hourly catch-up,
   for deliveries GitHub never resends and repos too new to have a hook.
 - **`watchdog`** (`burrow.watchdog`): `burrow-watchdog`: work that has stopped
   moving gets a look before anyone has to notice it. Each source keeps a file

@@ -146,7 +146,10 @@ fn what_destroys_files_is_snapshotted_first() {
             format!("pool/b@pre-{stamp}"),
             "one round, one name"
         );
-        assert!(stamp.len() == 15 && stamp.as_bytes()[8] == b'-', "{stamp}");
+        // When, to the second, and the process that took it.
+        let (when, pid) = stamp.rsplit_once('-').unwrap();
+        assert!(when.len() == 15 && when.as_bytes()[8] == b'-', "{stamp}");
+        assert_eq!(pid, std::process::id().to_string());
     }
 }
 
@@ -193,6 +196,53 @@ fn one_round_of_snapshots_per_burst() {
         .unwrap();
     b.check_at("rm d", at, now + Duration::from_secs(6));
     assert_eq!(b.snapshots().len(), 3, "a mark from the future held it off");
+}
+
+// Concurrent tool calls in one burst (one Claude running several Bash
+// commands at once) take one round between them, and none is asked about:
+// the mark's check and the round it vouches for are one step under the
+// lock beside it. Without it, each found the burst unsnapshotted and asked
+// zfs for the same names, and every one but the first failed with
+// "dataset already exists" and came back as a question.
+#[test]
+fn concurrent_calls_take_one_round_and_ask_nothing() {
+    let b = Box::new();
+    // A zfs that, as zfs does, refuses a snapshot name that's taken, and is
+    // slow enough that every call is in before the first round is done.
+    let zfs = b.dir.path().join("slow-zfs");
+    burrow_test::executable(
+        &zfs,
+        "#!/bin/sh
+d=${0%/*}
+shift
+sleep 0.3
+for s in \"$@\"; do
+  mkdir \"$d/taken-$(echo \"$s\" | tr / _)\" 2>/dev/null || { echo \"cannot create snapshot '$s': dataset already exists\" >&2; exit 1; }
+done
+echo snapshot \"$@\" >> \"$d/zfs.log\"
+",
+    );
+    let config = Config {
+        zfs,
+        ..b.config.clone()
+    };
+    let now = SystemTime::now();
+    let start = std::sync::Barrier::new(8);
+    let asked: Vec<Option<String>> = std::thread::scope(|s| {
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let (config, start, mark) = (&config, &start, b.mark());
+                s.spawn(move || {
+                    let guard = Guard { config, mark };
+                    start.wait();
+                    guard.check(&bash(&format!("rm f{i}"), Path::new("/")), now)
+                })
+            })
+            .collect();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert!(asked.iter().all(Option::is_none), "{asked:?}");
+    assert_eq!(b.snapshots().len(), 1, "{:?}", b.snapshots());
 }
 
 #[test]

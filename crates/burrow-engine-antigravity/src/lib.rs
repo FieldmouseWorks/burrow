@@ -19,7 +19,7 @@ pub mod normalize;
 pub mod plugin;
 pub mod schema;
 
-pub use cli::{Invocation, STRIPPED_ENV, build_args, run_invocation};
+pub use cli::{Invocation, build_args, run_invocation};
 pub use config::{
     Config, CredentialMode, DEFAULT_CREDENTIAL_HOME_PATH, EFFORTS, ENGINE, Effort, HOST_HOME_ENV,
     InputFormat, Mode, ModelSpec, OutputFormat, validate_credential_home_path,

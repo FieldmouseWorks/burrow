@@ -76,6 +76,8 @@ struct State {
     /// Passes taken and not yet done, each with what its take removed, so
     /// one that doesn't start goes back as it was.
     taken: HashMap<Pass, Took>,
+    /// The service is stopping: no pass starts from now on.
+    closed: bool,
 }
 
 /// What a take removed for one pass, and when the pass fell due.
@@ -309,6 +311,18 @@ impl Line {
     /// beside it would only find the lock held and come back every GAP.
     pub fn running(&self) -> bool {
         !self.lock().taken.is_empty()
+    }
+
+    /// Start no more passes: the service is stopping. Its wait ends now.
+    pub fn close(&self) {
+        let mut s = self.lock();
+        s.closed = true;
+        s.news = true;
+        self.cond.notify_all();
+    }
+
+    pub fn closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Hear news: two lines where one yields to the other hear each of the
