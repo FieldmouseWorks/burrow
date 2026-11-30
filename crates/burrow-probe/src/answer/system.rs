@@ -116,6 +116,15 @@ pub fn queue(m: &Machine) -> Result<String, String> {
         .map(|s| or_none(&s) + "\n")
 }
 
+/// `settings`: the policy in force, as `settings show` prints it. `show`
+/// reads the tracked document and the overlay and writes nothing.
+pub fn settings(m: &Machine) -> Result<String, String> {
+    let tool = m.cfg.settings.as_ref().ok_or("settings aren't on here")?;
+    let config = tool.config.to_string_lossy();
+    m.output(&tool.command, &[&config, "show"], false, &[])
+        .map(|s| or_none(&s) + "\n")
+}
+
 /// `why OWNER/REPO#N`: where the issue stands with proj's inbox, followed
 /// into its job, as `proj why` says it.
 pub fn why(m: &Machine, issue: &str) -> Result<String, String> {

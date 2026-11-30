@@ -25,6 +25,7 @@ fn config() -> Config {
         },
         state_dir: "/var/lib/burrow".into(),
         system_repo: None,
+        settings: None,
         proj: None,
         tools: Tools {
             git: "git".into(),
