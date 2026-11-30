@@ -11,7 +11,7 @@ use std::process::Stdio;
 use serde_json::Value;
 
 use crate::mounts::Mounts;
-use crate::{Run, backup_flags, listing, short, snapshot, tail, write, zfs};
+use crate::{Run, backup_flags, child, listing, short, snapshot, tail, write, zfs};
 
 /// A backup in the repository: its ID and the snapshot it was read from.
 pub struct Backup {
@@ -21,21 +21,21 @@ pub struct Backup {
 
 /// The newest backup of this machine.
 pub fn latest(run: &Run) -> Option<Backup> {
-    let out = run
-        .restic()
-        .args([
-            "snapshots",
-            "--json",
-            "--latest",
-            "1",
-            "--host",
-            &run.cfg.host,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+    let out = child::output(
+        run.restic()
+            .args([
+                "snapshots",
+                "--json",
+                "--latest",
+                "1",
+                "--host",
+                &run.cfg.host,
+            ])
+            .stdin(Stdio::null()),
+        run.cfg.command_timeout(),
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
     let all: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
     // The last of the newest, as `sort_by(.time) | last` picks.
     let newest = all.iter().max_by(|a, b| time(a).cmp(time(b)))?;
@@ -115,19 +115,20 @@ pub fn forget_probe(run: &Run) -> Result<(), String> {
         return Ok(());
     };
     if is_probe_tag(&tag) {
-        let out = run
-            .restic()
-            .args([
-                "snapshots",
-                "--json",
-                "--host",
-                &format!("{}-drill", run.cfg.host),
-                "--tag",
-                &tag,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("restic: {e}"))?;
+        let out = child::output(
+            run.restic()
+                .args([
+                    "snapshots",
+                    "--json",
+                    "--host",
+                    &format!("{}-drill", run.cfg.host),
+                    "--tag",
+                    &tag,
+                ])
+                .stdin(Stdio::null()),
+            run.cfg.command_timeout(),
+        )
+        .map_err(|e| format!("restic snapshots: {e}"))?;
         if !out.status.success() {
             return Err(format!("restic snapshots failed ({})", out.status));
         }
@@ -135,14 +136,16 @@ pub fn forget_probe(run: &Run) -> Result<(), String> {
             serde_json::from_slice(&out.stdout).map_err(|e| format!("restic snapshots: {e}"))?;
         let ids: Vec<&str> = found.iter().filter_map(|s| s.get("id")?.as_str()).collect();
         if !ids.is_empty() {
-            let ok = run
-                .restic()
-                .args(["forget", "-q"])
-                .args(&ids)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = child::status(
+                run.restic()
+                    .args(["forget", "-q"])
+                    .args(&ids)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null()),
+                run.cfg.command_timeout(),
+            )
+            .map_err(|e| format!("restic forget: {e}"))?
+            .success();
             if !ok {
                 return Err("restic forget failed".to_owned());
             }
@@ -198,10 +201,10 @@ fn holds_all(run: &Run, b: &Backup, paths: &[String]) -> bool {
     );
     cmd.extend(backup_flags(cfg));
     cmd.extend(paths.iter().map(OsString::from));
-    let out = match snapshot::command(run, &b.name, None, &cmd)
-        .stdin(Stdio::null())
-        .output()
-    {
+    let out = match child::output(
+        snapshot::command(run, &b.name, None, &cmd).stdin(Stdio::null()),
+        cfg.transfer_timeout(),
+    ) {
         Ok(o) => o,
         Err(e) => {
             println!("drill: a fresh backup of {}: {e}", b.name);
@@ -290,21 +293,22 @@ fn restores(run: &Run, dir: &Path, b: &Backup, paths: &[String]) -> bool {
         println!("drill: {}: {e}", dir.display());
         return false;
     }
-    let restored = run
-        .restic()
-        .arg("restore")
-        .arg(&b.id)
-        .arg("--target")
-        .arg(dir.join("tree"))
-        .args(
-            paths
-                .iter()
-                .flat_map(|p| ["--include".to_owned(), include(p)]),
-        )
-        .arg("-q")
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let restored = child::status(
+        run.restic()
+            .arg("restore")
+            .arg(&b.id)
+            .arg("--target")
+            .arg(dir.join("tree"))
+            .args(
+                paths
+                    .iter()
+                    .flat_map(|p| ["--include".to_owned(), include(p)]),
+            )
+            .arg("-q")
+            .stdin(Stdio::null()),
+        run.cfg.transfer_timeout(),
+    )
+    .is_ok_and(|s| s.success());
     if !restored {
         println!("drill: restic restore {} failed", short(&b.id));
         return false;
@@ -313,10 +317,11 @@ fn restores(run: &Run, dir: &Path, b: &Backup, paths: &[String]) -> bool {
     cmd.push("__compare".into());
     cmd.push(snapshot::ns(run).join("drill").into());
     cmd.extend(paths.iter().map(OsString::from));
-    snapshot::command(run, &b.name, Some(dir), &cmd)
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    child::status(
+        snapshot::command(run, &b.name, Some(dir), &cmd).stdin(Stdio::null()),
+        run.cfg.transfer_timeout(),
+    )
+    .is_ok_and(|s| s.success())
 }
 
 /// A path as restic's `--include` takes it: its pattern characters as

@@ -10,9 +10,12 @@
 //!
 //! It runs as root; what it runs, it runs by path (`Config::tools`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
 use serde::Deserialize;
 
 pub mod boot;
@@ -54,6 +57,10 @@ pub struct Config {
     /// Other work a reboot must not interrupt (including activating oneshots).
     #[serde(default)]
     pub busy_units: Vec<String>,
+    /// Where `heavy` keeps its slot lock files (burrow.cpu.heavy.dir): any
+    /// held slot means a heavy run is underway and a trial boot waits.
+    #[serde(default)]
+    pub heavy_dir: Option<PathBuf>,
     pub tools: Tools,
 }
 
@@ -88,10 +95,54 @@ impl Config {
         units
     }
 
+    /// Whether any `heavy` slot lock file (`slotN` or `all`) in `heavy_dir`
+    /// is held by an active heavy run. Unset or absent `heavy_dir` is idle;
+    /// failed inspection fails closed (busy).
+    pub fn heavy_busy(&self) -> bool {
+        let Some(dir) = &self.heavy_dir else {
+            return false;
+        };
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !is_heavy_lock(name) {
+                continue;
+            }
+            let file = match File::open(entry.path()) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            match flock(&file, FlockOperation::NonBlockingLockShared) {
+                Ok(()) => {}
+                Err(Errno::WOULDBLOCK) | Err(_) => return true,
+            }
+        }
+        false
+    }
+
     pub fn read(path: &Path) -> Result<Config, String> {
         let text = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
+}
+
+/// Whether `name` is one of `heavy`'s lock files (`all` or `slot<digits>`).
+fn is_heavy_lock(name: &str) -> bool {
+    name == "all"
+        || name
+            .strip_prefix("slot")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Something a word needed broke: it stops there, says why and exits 1.
@@ -137,5 +188,48 @@ mod tests {
                 .contains("missing field `notify`")
         );
         assert!(Config::read(&dir.path().join("none.json")).is_err());
+    }
+
+    #[test]
+    fn heavy_busy_detects_any_held_slot_or_all_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let heavy = dir.path().join("heavy");
+        let path = dir.path().join("boot.json");
+        let config = serde_json::json!({
+            "boot": "box-boot", "host": "box", "state": "/var/lib/burrow",
+            "runState": "/run/box-boot", "switchState": "/run/box-switch", "user": "sam",
+            "booted": "/run/booted-system", "current": "/run/current-system",
+            "grubCfg": "/boot/grub/grub.cfg", "grubDirs": ["/boot"],
+            "heavyDir": heavy,
+            "tools": {"sudo": "/s", "grubEditenv": "/g", "systemctl": "/c", "notify": "/n", "logger": "/l"},
+        });
+        fs::write(&path, config.to_string()).unwrap();
+        let mut cfg = Config::read(&path).unwrap();
+        // Missing dir is idle.
+        assert!(!cfg.heavy_busy());
+        fs::create_dir_all(&heavy).unwrap();
+        for name in ["slot1", "slot2", "all", "unrelated"] {
+            fs::write(heavy.join(name), "").unwrap();
+        }
+        assert!(!cfg.heavy_busy());
+
+        // Holding an unrelated file does not make it busy.
+        let other = File::open(heavy.join("unrelated")).unwrap();
+        flock(&other, FlockOperation::LockExclusive).unwrap();
+        assert!(!cfg.heavy_busy());
+        drop(other);
+
+        // Holding any slot or the `all` turn makes it busy until released.
+        for name in ["slot1", "slot2", "all"] {
+            let held = File::open(heavy.join(name)).unwrap();
+            flock(&held, FlockOperation::LockExclusive).unwrap();
+            assert!(cfg.heavy_busy(), "{name} held");
+            drop(held);
+            assert!(!cfg.heavy_busy(), "{name} released");
+        }
+
+        // Unset heavyDir is always idle.
+        cfg.heavy_dir = None;
+        assert!(!cfg.heavy_busy());
     }
 }

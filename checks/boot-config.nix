@@ -22,7 +22,14 @@ let
       { burrow.dispatch.runners.ci = { repo = "sam/homelab"; labels = [ "self-hosted" ]; }; }
     ];
   };
+  withCpu = machine.extendModules {
+    modules = [
+      self.nixosModules.cpu
+      { burrow.cpu.enable = true; }
+    ];
+  };
   changedWatch = withRunner.config.systemd.services.burrow-boot-trial-watch;
+  cpuTrial = withCpu.config.systemd.services.burrow-boot-trial;
   inherit (nixpkgs) lib;
   names = [
     "burrow-boot-check.service"
@@ -56,6 +63,7 @@ assert watch.serviceConfig.Restart == "always";
 # Switches must restart the listener when its captured work patterns change.
 assert watch.restartIfChanged && changedWatch.restartIfChanged;
 assert watch.serviceConfig.ExecStart != changedWatch.serviceConfig.ExecStart;
+assert trial.serviceConfig.ExecStart != cpuTrial.serviceConfig.ExecStart;
 assert path.pathConfig.Unit == "burrow-boot-trial.service";
 assert builtins.elem "/run/burrow-switch" path.pathConfig.PathChanged;
 assert timer.timerConfig.OnCalendar == "*-*-* 05:15:00";

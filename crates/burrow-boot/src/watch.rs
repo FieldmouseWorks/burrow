@@ -149,6 +149,7 @@ mod tests {
             user: vec!["proj-*.service".into(), "autoland-proof-*.service".into()],
             system: vec![
                 "box-update.service".into(),
+                "box-backup.service".into(),
                 "autoland*.service".into(),
                 "microvm@*.service".into(),
             ],
@@ -165,6 +166,7 @@ mod tests {
             r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","USER_UNIT":"autoland-proof-x.service","_SYSTEMD_UNIT":"user@1001.service","_SYSTEMD_USER_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"7ad2d189f7e94e70a38c781354912448","UNIT":"autoland@a-b.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"d9b373ed55a64feb8242e02dbe79a49c","UNIT":"box-update.service","_SYSTEMD_UNIT":"init.scope"}"#,
+            r#"{"MESSAGE_ID":"7ad2d189f7e94e70a38c781354912448","UNIT":"box-backup.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"be02cf6855d2428ba40df7e9d022f03d","UNIT":"microvm@web.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"7ad2d189f7e94e70a38c781354912448","UNIT":"fresh-runner@7-0.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE":"2026-11-08 19:49:27Z: Job check completed with result: Succeeded","_SYSTEMD_UNIT":"ci-runner.service"}"#,

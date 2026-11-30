@@ -1,12 +1,11 @@
 //! What a backup holds, from `restic ls --json`: the entries at or under
 //! some paths, by name, or with everything restic keeps of each.
 
-use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
 use serde_json::Value;
 
-use crate::Run;
+use crate::{Run, child};
 
 /// Whether `path` is at or under any of `paths`.
 pub fn under(path: &str, paths: &[String]) -> bool {
@@ -59,19 +58,12 @@ fn nodes(
     paths: &[String],
     each: impl Fn(&Value, &str) -> String,
 ) -> Result<Vec<String>, String> {
-    let mut child = run
-        .restic()
-        .args(["ls", "--json", id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("restic: {e}"))?;
-    let out = child.stdout.take().ok_or("restic ls: no stdout")?;
     let mut found = Vec::new();
     let mut bad = None;
-    for line in BufReader::new(out).lines() {
-        let line = line.map_err(|e| format!("restic ls: {e}"))?;
-        match serde_json::from_str::<Value>(&line) {
+    let status = child::lines(
+        run.restic().args(["ls", "--json", id]).stdin(Stdio::null()),
+        run.cfg.command_timeout(),
+        |line| match serde_json::from_str::<Value>(&line) {
             Ok(v) => {
                 if v.get("message_type").and_then(Value::as_str) == Some("node")
                     && let Some(p) = v.get("path").and_then(Value::as_str)
@@ -80,10 +72,12 @@ fn nodes(
                     found.push(each(&v, p));
                 }
             }
-            Err(e) => bad = bad.or(Some(format!("restic ls gave a line that isn't JSON ({e})"))),
-        }
-    }
-    let status = child.wait().map_err(|e| format!("restic: {e}"))?;
+            Err(e) => {
+                bad.get_or_insert_with(|| format!("restic ls gave a line that isn't JSON ({e})"));
+            }
+        },
+    )
+    .map_err(|e| format!("restic ls {id}: {e}"))?;
     if !status.success() {
         return Err(format!("restic ls {id} failed ({status})"));
     }

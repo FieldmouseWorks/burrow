@@ -11,7 +11,7 @@ use std::io;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
-use crate::{Run, age, drill, read, touch, write};
+use crate::{Run, age, child, drill, read, touch, write};
 
 /// How long the day's upkeep holds: under a day, so a daily backstop that
 /// runs a little early still does it.
@@ -28,14 +28,16 @@ pub fn maintain(run: &Run) -> Result<(), String> {
         return Ok(());
     }
     let mut problems = Vec::new();
-    let pruned = run
-        .restic()
-        .args(["forget", "--host", &cfg.host])
-        .args(cfg.keep_args())
-        .args(["--prune", "-q"])
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let pruned = child::status(
+        run.restic()
+            .args(["forget", "--host", &cfg.host])
+            .args(cfg.keep_args())
+            .args(["--prune", "-q"])
+            .stdin(Stdio::null()),
+        cfg.transfer_timeout(),
+    )
+    .map_err(|e| format!("restic forget --prune: {e}"))?
+    .success();
     if !pruned {
         problems.push("restic forget --prune failed".to_owned());
     }
@@ -45,13 +47,15 @@ pub fn maintain(run: &Run) -> Result<(), String> {
     specs.insert(format!("{part}/{}", cfg.verify_days));
     let mut still = String::new();
     for spec in &specs {
-        let whole = run
-            .restic()
-            .args(["check", "-q", &format!("--read-data-subset={spec}")])
-            .stdin(Stdio::null())
-            .stdout(io::stderr())
-            .status()
-            .is_ok_and(|s| s.success());
+        let whole = child::status(
+            run.restic()
+                .args(["check", "-q", &format!("--read-data-subset={spec}")])
+                .stdin(Stdio::null())
+                .stdout(io::stderr()),
+            cfg.transfer_timeout(),
+        )
+        .map_err(|e| format!("restic check of part {spec}: {e}"))?
+        .success();
         if !whole {
             still.push_str(&format!("{spec}\n"));
             problems.push(format!(

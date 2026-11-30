@@ -103,6 +103,8 @@ pkgs.testers.runNixOSTest {
     )
 
     with subtest("no snapshot to back up fails the pass and tells the owner"):
+        machine.succeed("systemctl cat machine-backup.service | grep -qxF 'TimeoutStartSec=2h'")
+        machine.fail("machine-backup check-age")
         # Snapshots of the datasets one by one, each under its own name, as
         # sanoid's recursive = true takes them, are none to back up.
         for i, d in enumerate(datasets):
@@ -135,6 +137,7 @@ pkgs.testers.runNixOSTest {
         told_owner(n, "close")
         # The day's upkeep ran, drill included.
         machine.succeed("test -e /var/lib/burrow/backup/maintained")
+        machine.succeed("machine-backup check-age")
         journal = machine.succeed("journalctl -u machine-backup")
         for want in ["holds all of snap-1", "drill: /data/dev/src/proj is what the snapshot had", "drill: /srv/keep it is what", "drill: /data/with space is what"]:
             assert want in journal, (want, journal)
@@ -289,6 +292,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a snapshot older than staleAfter fails the pass"):
         machine.succeed("date -s '+7 hours'")
+        machine.fail("machine-backup check-age")
         machine.fail("systemctl start machine-backup")
         machine.succeed("journalctl -u machine-backup | grep 'is more than 6 hours old'")
   '';

@@ -22,6 +22,7 @@
 //! password file: without it the repository is noise, so its owner keeps a
 //! copy off the box. modules/backup.nix builds the config in.
 
+pub mod child;
 pub mod compare;
 pub mod config;
 pub mod drill;
@@ -108,6 +109,8 @@ pub fn restic_env(cfg: &Config, state: &Path, password: &Path) -> Vec<(&'static 
     ];
     if cfg.rclone_config_file.is_some() {
         env.push(("RCLONE_CONFIG", state.join("rclone.conf").into()));
+        env.push(("RCLONE_CONTIMEOUT", "60s".into()));
+        env.push(("RCLONE_TIMEOUT", "5m".into()));
     }
     env
 }

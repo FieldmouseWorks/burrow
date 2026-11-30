@@ -14,6 +14,7 @@ use burrow_backup::{Config, Run, compare, drill, exit_code, pass, snapshot, stat
 enum Ask {
     Pass,
     Status,
+    CheckAge,
     Drill(Vec<String>),
     Restic(Vec<OsString>),
     /// What it runs itself as, in a snapshot's namespace.
@@ -29,6 +30,7 @@ fn ask(words: &[OsString], cfg: &Config) -> Option<Ask> {
     Some(match first {
         "run" if rest.is_empty() => Ask::Pass,
         "status" if rest.is_empty() => Ask::Status,
+        "check-age" if rest.is_empty() => Ask::CheckAge,
         "drill" if rest.is_empty() => Ask::Drill(cfg.drill.clone()),
         "drill" => Ask::Drill(
             rest.iter()
@@ -48,7 +50,9 @@ fn ask(words: &[OsString], cfg: &Config) -> Option<Ask> {
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let Some((config, words)) = args.split_first() else {
-        eprintln!("usage: burrow-backup CONFIG [status | drill [PATH...] | restic ARGS...]");
+        eprintln!(
+            "usage: burrow-backup CONFIG [status | check-age | drill [PATH...] | restic ARGS...]"
+        );
         return ExitCode::from(2);
     };
     let cfg = match Config::read(Path::new(config)) {
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
     };
     let Some(ask) = ask(words, &cfg) else {
         eprintln!(
-            "usage: {} [status | drill [PATH...] | restic ARGS...]",
+            "usage: {} [status | check-age | drill [PATH...] | restic ARGS...]",
             cfg.name
         );
         return ExitCode::from(2);
@@ -85,9 +89,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    dispatch(&run, ask)
+}
+
+fn dispatch(run: &Run, ask: Ask) -> ExitCode {
     match ask {
         Ask::InSnapshot(args) => {
-            eprintln!("{}", snapshot::enter(&run, &args));
+            eprintln!("{}", snapshot::enter(run, &args));
             ExitCode::FAILURE
         }
         Ask::Compare(base, paths) => match compare::compare(&base, Path::new(""), &paths) {
@@ -106,15 +114,22 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ask::CheckAge => match status::check_age(run.cfg, burrow_backup::now()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Ask::Pass => {
-            if pass::automatic(&run) {
+            if pass::automatic(run) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
         ask => {
-            let _lock = match ready(&run, matches!(ask, Ask::Status)) {
+            let _lock = match ready(run, matches!(ask, Ask::Status)) {
                 Ok(Some(lock)) => lock,
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(e) => {
@@ -124,11 +139,11 @@ fn main() -> ExitCode {
             };
             match ask {
                 Ask::Status => {
-                    status::repository(&run);
+                    status::repository(run);
                     ExitCode::SUCCESS
                 }
                 Ask::Drill(paths) => {
-                    if drill::drill(&run, &paths) {
+                    if drill::drill(run, &paths) {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE

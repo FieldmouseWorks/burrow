@@ -46,6 +46,7 @@ in
 {
   imports = [
     (import ./common.nix inputs)
+    ./updates/health-options.nix
     { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
   ];
 
@@ -216,6 +217,7 @@ in
       startLimitIntervalSec = 0;
       serviceConfig = {
         Type = "oneshot";
+        TimeoutStartSec = "2h";
         ExecStart = "${backup}/bin/${name}";
         Nice = 10;
         IOSchedulingClass = "idle";
@@ -230,6 +232,8 @@ in
         RandomizedDelaySec = "30m";
       };
     };
+
+    burrow.updates.health.backup-age = "${backup}/bin/${name} check-age";
 
     burrow.claude.referenceMd = lib.mkOrder 1150 ''
       ## Off-site backups
