@@ -35,10 +35,13 @@ let
     path = lib.makeBinPath (with pkgs; [ restic rclone util-linux config.boot.zfs.package ]);
   });
 
+  # Full daily pass budget: 6 transfer-timeout commands (backup, forget --prune,
+  # check --read-data-subset, drill probe backup, restore, compare) plus up to
+  # 10 metadata commands (unlock, cat config, init, latest, probe snapshots/forget
+  # before/after, two ls listings).
   effectiveTimeoutStartSec =
     if cfg.timeoutStartSec != null then cfg.timeoutStartSec
-    else if cfg.transferTimeoutSecs <= 3600 then "2h"
-    else "${toString (cfg.transferTimeoutSecs + cfg.commandTimeoutSecs + 1800)}s";
+    else "${toString (6 * cfg.transferTimeoutSecs + 10 * cfg.commandTimeoutSecs)}s";
 
   backup = pkgs.runCommand name {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
@@ -218,8 +221,9 @@ in
       default = null;
       description = ''
         Optional systemd `TimeoutStartSec` override for `${name}.service`.
-        When `null`, defaults to `"2h"` for `transferTimeoutSecs <= 3600`, or
-        scales automatically above raised `transferTimeoutSecs`.
+        When `null`, defaults to `"${toString (6 * cfg.transferTimeoutSecs + 10 * cfg.commandTimeoutSecs)}s"`
+        (`6 * transferTimeoutSecs + 10 * commandTimeoutSecs`, i.e., `"27600s"`
+        at default timeouts) to cover a full daily pass.
       '';
     };
 
