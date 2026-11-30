@@ -71,15 +71,17 @@ impl Rigged {
 }
 
 /// nix-store as a store where `top`'s output isn't built and a dry run
-/// says what nix 2.34 said of the fixture's derivations; what it realises
-/// goes to `realised`.
-fn store(dir: &Path) -> String {
+/// says what nix 2.34 said of the fixture's derivations, with `padding`
+/// lines of no derivation's between its header and them (a NixOS test's
+/// plan runs to far more than is kept of a command's errors); what it
+/// realises goes to `realised`.
+fn store(dir: &Path, padding: usize) -> String {
     let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
     format!(
         "case \"$1\" in\n\
          --query) echo /nix/store/x-top ;;\n\
          --check-validity) echo /nix/store/x-top ;;\n\
-         --realise) if [ \"$2\" = --dry-run ]; then cat '{dry}' >&2; else shift; printf '%s\\n' \"$@\" > '{out}'; fi ;;\n\
+         --realise) if [ \"$2\" = --dry-run ]; then {{ head -n 1 '{dry}'; yes '  padding, no derivation of the plan' | head -n {padding}; tail -n +2 '{dry}'; }} >&2; else shift; printf '%s\\n' \"$@\" > '{out}'; fi ;;\n\
          esac",
         dry = fixtures.join("dry-run.txt").display(),
         out = dir.join("realised").display(),
@@ -88,13 +90,24 @@ fn store(dir: &Path) -> String {
 
 #[test]
 fn prepare_builds_its_inputs_but_no_vm_test() {
+    prepares_with_a_plan_padded_by(0);
+}
+
+#[test]
+fn a_dry_runs_whole_plan_is_read_however_long() {
+    // 3000 lines of padding: some 110 KiB, past the 64 KiB of a command's
+    // errors kept, so its header is read or nothing is built ahead.
+    prepares_with_a_plan_padded_by(3000);
+}
+
+fn prepares_with_a_plan_padded_by(padding: usize) {
     let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
     let nix = format!(
         "case \"$*\" in\n*' eval '*) echo {TOP} ;;\n*'derivation show'*) cat '{}' ;;\nesac",
         fixtures.join("derivation-show.json").display()
     );
     let dir = tempfile::tempdir().unwrap();
-    let b = Rigged::new(Mode::Prepare, &nix, &store(dir.path()));
+    let b = Rigged::new(Mode::Prepare, &nix, &store(dir.path(), padding));
     let (code, log) = b.work();
     assert_eq!(code, FAILED, "ready, with the proof needing a slot: {log}");
     let realised = std::fs::read_to_string(dir.path().join("realised")).unwrap();

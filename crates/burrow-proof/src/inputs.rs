@@ -13,21 +13,35 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The `requiredSystemFeatures` that make a derivation a VM's.
 pub const VM_FEATURES: [&str; 2] = ["kvm", "nixos-test"];
 
-/// The derivations a dry run (`nix-store --realise --dry-run`) said it
-/// would build, from what it printed.
-pub fn pending(dry_run: &str) -> BTreeSet<String> {
-    let mut pending = BTreeSet::new();
-    let mut building = false;
-    for line in dry_run.lines().map(str::trim) {
+/// What a dry run (`nix-store --realise --dry-run`) says it would build,
+/// read a line at a time as it says it: a NixOS test's plan is far longer
+/// than anything worth keeping whole, and its header comes first.
+#[derive(Debug, Default)]
+pub struct Plan {
+    building: bool,
+    pub pending: BTreeSet<String>,
+}
+
+impl Plan {
+    pub fn line(&mut self, line: &str) {
+        let line = line.trim();
         if line.contains("will be built:") {
-            building = true;
+            self.building = true;
         } else if line.contains("will be fetched") || line.contains("don't know how to build") {
-            building = false;
-        } else if building && line.starts_with('/') && line.ends_with(".drv") {
-            pending.insert(line.to_owned());
+            self.building = false;
+        } else if self.building && line.starts_with('/') && line.ends_with(".drv") {
+            self.pending.insert(line.to_owned());
         }
     }
-    pending
+}
+
+/// The derivations a dry run said it would build, from all it printed.
+pub fn pending(dry_run: &str) -> BTreeSet<String> {
+    let mut plan = Plan::default();
+    for line in dry_run.lines() {
+        plan.line(line);
+    }
+    plan.pending
 }
 
 /// Each derivation's entry in what `nix derivation show` printed, by its

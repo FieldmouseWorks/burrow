@@ -27,9 +27,9 @@ use crate::plugin::Bench;
 use crate::verdict;
 use conary_github::flow::Recipe;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
@@ -490,17 +490,7 @@ fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
 /// ([`crate::inputs`]), as a dry run and the store's own description of
 /// each say.
 fn ahead(cfg: &Worker, drv: &str, log: &File) -> Result<Vec<String>, String> {
-    let mut c = nix(cfg, "nix-store");
-    c.args([
-        "--realise",
-        "--dry-run",
-        "--option",
-        "substitute",
-        "false",
-        drv,
-    ]);
-    let (_, said) = output(c, log).map_err(|f| f.why)?;
-    let pending = inputs::pending(&said);
+    let pending = dry_run(cfg, drv, log)?;
     let store = Path::new(drv)
         .parent()
         .and_then(Path::to_str)
@@ -519,6 +509,47 @@ fn ahead(cfg: &Worker, drv: &str, log: &File) -> Result<Vec<String>, String> {
         shown.extend(inputs::entries(&read(c, log)?, store)?);
     }
     inputs::select(&[drv.to_owned()], &pending, &shown, store)
+}
+
+/// What a dry run of `drv` says it would build, read a line at a time as
+/// it says it (to `log` as well), however long its plan: never only the
+/// end of it, which [`output`] keeps.
+fn dry_run(cfg: &Worker, drv: &str, log: &File) -> Result<BTreeSet<String>, String> {
+    let mut c = nix(cfg, "nix-store");
+    c.args([
+        "--realise",
+        "--dry-run",
+        "--option",
+        "substitute",
+        "false",
+        drv,
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let failed = |e: std::io::Error| format!("nix-store: {e}");
+    let mut child = c.spawn().map_err(failed)?;
+    let mut plan = inputs::Plan::default();
+    let mut error = None;
+    if let Some(said) = child.stderr.take() {
+        let mut to = log.try_clone().map_err(failed)?;
+        for line in BufReader::new(said).split(b'\n') {
+            let Ok(line) = line else { break };
+            let _ = to.write_all(&line).and_then(|()| to.write_all(b"\n"));
+            let text = String::from_utf8_lossy(&line);
+            plan.line(&text);
+            if text.trim_start().starts_with("error:") {
+                error = Some(text.trim().to_owned());
+            }
+        }
+    }
+    let status = child.wait().map_err(failed)?;
+    if !status.success() {
+        return Err(match error {
+            Some(line) => format!("nix-store {status}: {line}"),
+            None => format!("nix-store {status}"),
+        });
+    }
+    Ok(plan.pending)
 }
 
 /// Derivations a `nix derivation show` is asked for at once, well under

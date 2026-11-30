@@ -94,14 +94,19 @@ impl Strikes {
     }
 
     /// `key`'s count: none, for one never counted or that doesn't read.
+    /// A count no run has touched in [`KEEP`] is gone, as it's read.
     pub fn count(&self, key: &str) -> Count {
-        fs::read(self.path(key))
+        let path = self.path(key);
+        if stale(&path) {
+            let _ = fs::remove_file(&path);
+            return Count::default();
+        }
+        fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
 
-    /// Why `key`'s build isn't run again, once it has had its [`LIMIT`].
     /// A run of `key`'s build let in, or why not: it has had its [`LIMIT`]
     /// of runs with no verdict, those still going counted as such.
     pub fn admit(&self, key: &str, head: &str) -> Result<Admitted<'_>, String> {
@@ -164,17 +169,23 @@ impl Strikes {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let now = SystemTime::now();
         for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEEP));
-            if old {
+            if stale(&entry.path()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
+}
+
+/// Whether the count at `path` is one no run has touched in [`KEEP`].
+fn stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .is_ok_and(|age| age > KEEP)
+        })
 }
 
 #[cfg(test)]
@@ -203,6 +214,26 @@ mod tests {
         assert!(strikes.admit("k", "abc").is_err());
         strikes.clear("k");
         assert_eq!(strikes.count("k"), Count::default());
+    }
+
+    #[test]
+    fn a_count_untouched_for_its_keep_is_gone_as_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+        for _ in 0..LIMIT {
+            strikes.add("k", None);
+        }
+        assert!(strikes.admit("k", "abc").is_err());
+        let old = SystemTime::now() - KEEP - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("k"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // Asked again after its keep, with nothing else counted since.
+        assert!(strikes.admit("k", "abc").is_ok());
+        assert!(!dir.path().join("k").exists());
     }
 
     #[test]
