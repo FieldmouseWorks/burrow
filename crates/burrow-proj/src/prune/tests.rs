@@ -32,6 +32,7 @@ exit 0
     let mut value = example();
     value["jobs"] = json!(root.join("jobs"));
     value["hostState"] = json!(root.join("control"));
+    value["scratch"] = json!(root.join("scratch"));
     value["inbox"]["state"] = json!(root.join("inbox"));
     value["settings"]["overlay"] = json!(root.join("overlay.json"));
     value["tools"]["systemctl"] = json!(systemctl);
@@ -69,6 +70,8 @@ fn ended(r: &Rig, started: i64, ended: i64) -> String {
     )
     .unwrap();
     fs::create_dir_all(job.dir.join("engine-home/deep")).unwrap();
+    // Kept for a next turn, as a job that ended without being over keeps it.
+    fs::create_dir_all(crate::scratch::dir(&r.cfg, &id).join("wt")).unwrap();
     fs::write(job.dir.join("engine-home/deep/big"), "bytes").unwrap();
     crate::ask::ensure(&job).unwrap();
     let end = now() - ended * DAY;
@@ -111,7 +114,26 @@ fn an_ended_job_past_the_age_is_pruned_and_one_inside_it_kept() {
         Some("https://github.com/sam/web/issues/7")
     );
     assert_eq!(line.by, PASS);
+    assert!(
+        !crate::scratch::dir(&r.cfg, &old).exists(),
+        "its scratch is set aside"
+    );
+    let set_aside: Vec<_> = fs::read_dir(r.cfg.scratch.join("jobs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        set_aside
+            .iter()
+            .any(|n| n.contains(&old) && n.starts_with('.')),
+        "{set_aside:?}"
+    );
     for id in [&recent, &young] {
+        assert!(
+            crate::scratch::dir(&r.cfg, id).is_dir(),
+            "{id}'s scratch went"
+        );
         assert!(r.cfg.jobs.join(id).is_dir());
         assert!(control(&r, id).is_dir());
     }

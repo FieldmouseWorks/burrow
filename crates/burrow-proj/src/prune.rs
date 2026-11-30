@@ -453,7 +453,10 @@ fn judge(job: &Job, look: &Look) -> Verdict {
 /// Writes `line` (unless an earlier pass already did, and crashed before
 /// the folder went), then sets the job's folder aside under its lock
 /// (`held`), then its control folder, and removes both. Whoever waited on the
-/// lock finds the folder gone ([`Job::lock`]).
+/// lock finds the folder gone ([`Job::lock`]). Its scratch, which a job that
+/// ended without being over keeps for its next turn ([`crate::scratch::over`]),
+/// is set aside too, its worktrees taken off their repos, for burrow-scratch
+/// to remove: a pruned job has no next turn.
 fn prune(cfg: &Config, store: &Store, job: &Job, line: &Pruned, held: Held) -> io::Result<()> {
     {
         let written = store.lock()?;
@@ -465,6 +468,7 @@ fn prune(cfg: &Config, store: &Store, job: &Job, line: &Pruned, held: Held) -> i
     fs::create_dir_all(&aside)?;
     fs::rename(&job.dir, aside.join(job.id))?;
     drop(held);
+    crate::scratch::clear(cfg, job.id);
     let root = crate::ask::control_root(cfg);
     let control = root.join(job.id);
     let control_aside = root.join(ASIDE);
