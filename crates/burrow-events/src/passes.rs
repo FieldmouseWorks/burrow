@@ -1,6 +1,7 @@
 //! Starting a handler's passes as they come due.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -85,13 +86,24 @@ fn tell(name: &str, h: &Handler, pass: &Pass, scope: &Scope) -> Option<PathBuf> 
     }
 }
 
-/// Remove what each told handler's passes were told (`tell`): on a stop,
-/// so no file of an old list outlives the service that wrote it. A pass
-/// that finds none looks at everything. Whether every one went.
-pub fn forget_told(handlers: &Handlers) -> bool {
+/// Remove what each told handler's passes were told (`tell`), skipping
+/// passes that are still actively running so an in-flight unit never sees
+/// its scope file removed underneath it.
+pub fn forget_told(handlers: &Handlers, lines: &Lines) -> bool {
     let mut all = true;
     for (name, h) in handlers.iter() {
         let Some(dir) = &h.issue_dir else { continue };
+        let keep: HashSet<OsString> = lines
+            .get(name)
+            .map(|line| {
+                line.active()
+                    .iter()
+                    .filter_map(|p| h.issue_file(p))
+                    .flat_map(|f| [f.clone(), f.with_extension("new")])
+                    .filter_map(|f| f.file_name().map(OsString::from))
+                    .collect()
+            })
+            .unwrap_or_default();
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -102,6 +114,9 @@ pub fn forget_told(handlers: &Handlers) -> bool {
             }
         };
         for entry in entries.flatten() {
+            if keep.contains(&entry.file_name()) {
+                continue;
+            }
             if entry.file_type().is_ok_and(|t| t.is_file())
                 && let Err(e) = fs::remove_file(entry.path())
                 && e.kind() != io::ErrorKind::NotFound
@@ -285,12 +300,20 @@ pub fn serve(
                     eprintln!("{name}: {pass} {}", ns.join(" "));
                 }
             }
-            closed(line);
+            let Some(active) = line.start(&pass) else {
+                line.untake(&pass);
+                for (pass, _) in ready.by_ref() {
+                    line.untake(&pass);
+                }
+                closed(line);
+                unreachable!();
+            };
             let told = tell(name, h, &pass, &scope);
             let ok = units.start(&unit);
             if let Some(f) = told {
                 let _ = fs::remove_file(f);
             }
+            drop(active);
             if let Some(again) = line.done(&pass, ok, now()) {
                 eprintln!(
                     "{name}: {pass} failed; again in {}s",

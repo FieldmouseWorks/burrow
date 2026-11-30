@@ -1,9 +1,11 @@
 //! A stop (SIGTERM: a switch, a new secret) winds the service down rather
 //! than end it mid-work: its listeners take no more and answer what they
 //! took, its lines start no more passes, conaryd's forwarder stops between
-//! sends (what it holds is on disk, for the next process to send), and the
-//! issue lists its passes were told are removed. Then the process exits 0,
-//! and what comes meanwhile waits on systemd's socket for the next one.
+//! sends (what it holds is on disk, for the next process to send), active
+//! told passes are drained up to the deadline, and any leftover issue lists
+//! are removed without disturbing a pass that is still running. Then the
+//! process exits 0, and what comes meanwhile waits on systemd's socket for
+//! the next one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,7 +51,18 @@ pub fn wind_down(service: &Service, within: Duration) -> bool {
         eprintln!("burrow-events: stopping mid-send to conaryd; it's held for the next start");
         all = false;
     }
-    forget_told(&service.handlers) && all
+    for (name, h) in service.handlers.iter() {
+        if h.issue_dir.is_none() {
+            continue;
+        }
+        if let Some(line) = service.lines.get(name)
+            && !line.drain(by)
+        {
+            eprintln!("burrow-events: stopping with a pass of {name} still running");
+            all = false;
+        }
+    }
+    forget_told(&service.handlers, &service.lines) && all
 }
 
 #[cfg(test)]
@@ -168,5 +181,148 @@ mod tests {
         let start = Instant::now();
         assert!(!wind_down(&service, Duration::from_millis(300)));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    struct SlowUnit {
+        dir: std::path::PathBuf,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        seen: Arc<Mutex<Option<String>>>,
+    }
+
+    impl crate::passes::Units for SlowUnit {
+        fn state(&self, _unit: &str) -> String {
+            "inactive".into()
+        }
+
+        fn start(&self, unit: &str) -> bool {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv();
+            let instance = unit
+                .trim_start_matches("proj-inbox@")
+                .trim_end_matches(".service");
+            *self.seen.lock().unwrap() = std::fs::read_to_string(self.dir.join(instance)).ok();
+            true
+        }
+    }
+
+    #[test]
+    fn a_stop_waits_for_an_active_told_pass_before_forgetting() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("inbox");
+        std::fs::create_dir(&told).unwrap();
+        std::fs::write(told.join("stale"), "99\n").unwrap();
+        let handler: Handler = serde_json::from_value(
+            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+        )
+        .unwrap();
+        let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".to_owned(), Line::new(0.0))]));
+        lines["inbox"].issue(Pass::repo("sam/r"), 7, -100.0);
+
+        let (entered, inside) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        let seen = Arc::new(Mutex::new(None));
+        let units = SlowUnit {
+            dir: told.clone(),
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(release),
+            seen: seen.clone(),
+        };
+        let serving = {
+            let (handlers, lines) = (handlers.clone(), lines.clone());
+            thread::spawn(move || {
+                crate::passes::serve(
+                    "inbox",
+                    &handlers["inbox"],
+                    &lines["inbox"],
+                    &crate::passes::Yields::default(),
+                    &units,
+                    true,
+                    || {},
+                );
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let service = Service {
+            listeners: Vec::new(),
+            outbox: None,
+            handlers,
+            lines,
+        };
+        let stopping = thread::spawn(move || wind_down(&service, Duration::from_secs(10)));
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !stopping.is_finished(),
+            "it stopped while an active told pass was still running"
+        );
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
+
+        go.send(()).unwrap();
+        assert!(stopping.join().unwrap());
+        serving.join().unwrap();
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("7\n"));
+        assert_eq!(std::fs::read_dir(&told).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_stop_timeout_keeps_an_active_told_pass_scope_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("inbox");
+        std::fs::create_dir(&told).unwrap();
+        std::fs::write(told.join("stale"), "99\n").unwrap();
+        let handler: Handler = serde_json::from_value(
+            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+        )
+        .unwrap();
+        let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".to_owned(), Line::new(0.0))]));
+        lines["inbox"].issue(Pass::repo("sam/r"), 7, -100.0);
+
+        let (entered, inside) = mpsc::channel();
+        let (go, release) = mpsc::channel::<()>();
+        let seen = Arc::new(Mutex::new(None));
+        let units = SlowUnit {
+            dir: told.clone(),
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(release),
+            seen: seen.clone(),
+        };
+        let serving = {
+            let (handlers, lines) = (handlers.clone(), lines.clone());
+            thread::spawn(move || {
+                crate::passes::serve(
+                    "inbox",
+                    &handlers["inbox"],
+                    &lines["inbox"],
+                    &crate::passes::Yields::default(),
+                    &units,
+                    true,
+                    || {},
+                );
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let service = Service {
+            listeners: Vec::new(),
+            outbox: None,
+            handlers,
+            lines,
+        };
+        assert!(!wind_down(&service, Duration::from_millis(200)));
+        assert!(
+            !told.join("stale").exists(),
+            "stale scope file should be removed"
+        );
+        assert_eq!(std::fs::read_to_string(told.join("sam-r")).unwrap(), "7\n");
+
+        go.send(()).unwrap();
+        serving.join().unwrap();
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("7\n"));
+        assert!(!told.join("sam-r").exists());
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -76,8 +76,25 @@ struct State {
     /// Passes taken and not yet done, each with what its take removed, so
     /// one that doesn't start goes back as it was.
     taken: HashMap<Pass, Took>,
+    /// Passes actively starting or running their unit.
+    active: BTreeSet<Pass>,
     /// The service is stopping: no pass starts from now on.
     closed: bool,
+}
+
+/// A pass actively starting or running its unit; dropping it marks the pass
+/// no longer active and wakes any stop draining the line.
+pub struct Active<'a> {
+    line: &'a Line,
+    pass: Pass,
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let mut s = self.line.lock();
+        s.active.remove(&self.pass);
+        self.line.cond.notify_all();
+    }
 }
 
 /// What a take removed for one pass, and when the pass fell due.
@@ -323,6 +340,37 @@ impl Line {
 
     pub fn closed(&self) -> bool {
         self.lock().closed
+    }
+
+    /// Record `pass` as actively starting/running its unit, unless closed.
+    pub fn start(&self, pass: &Pass) -> Option<Active<'_>> {
+        let mut s = self.lock();
+        if s.closed {
+            return None;
+        }
+        s.active.insert(pass.clone());
+        Some(Active {
+            line: self,
+            pass: pass.clone(),
+        })
+    }
+
+    /// Wait until `by` for all active passes on this line to end.
+    pub fn drain(&self, by: Instant) -> bool {
+        let s = self.lock();
+        let s = self
+            .cond
+            .wait_timeout_while(s, by.saturating_duration_since(Instant::now()), |s| {
+                !s.active.is_empty()
+            })
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        s.active.is_empty()
+    }
+
+    /// Passes currently starting or running their units.
+    pub fn active(&self) -> BTreeSet<Pass> {
+        self.lock().active.clone()
     }
 
     /// Hear news: two lines where one yields to the other hear each of the

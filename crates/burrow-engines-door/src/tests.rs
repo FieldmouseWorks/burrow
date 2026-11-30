@@ -256,7 +256,7 @@ fn reply_receipt_write_failure_and_an_intervening_cli_do_not_repeat_back() {
     // is there. Root writes there anyway, so this can't be shown as root.
     let receipt = state.join(format!("1-{hash}.json"));
     fs::write(state.join("settings.lock"), "").unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+    burrow_test::permissions(&state, 0o555);
     if fs::File::create(state.join("probe")).is_ok() {
         eprintln!("skipped: a read-only folder doesn't stop this user's writes");
         return;
@@ -266,7 +266,7 @@ fn reply_receipt_write_failure_and_an_intervening_cli_do_not_repeat_back() {
     assert!(!receipt.exists());
     assert_eq!(work(&cfg), ONE);
     set(&cfg, "engines use three");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    burrow_test::permissions(&state, 0o755);
     pass(&mut gh, &cfg).unwrap();
     // Kept whole and private, and nothing else of its write is left.
     let mode = fs::metadata(&receipt).unwrap().permissions().mode();
