@@ -22,7 +22,7 @@ let
     inherit name;
     host = config.networking.hostName;
     state = "${config.burrow.stateDir}/backup";
-    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs;
+    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs pipelineFile;
     excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
     scratch = config.burrow.scratchDir;
     proj = if tools ? proj then "${tools.proj}/bin/proj" else null;
@@ -220,6 +220,17 @@ in
         Optional systemd `TimeoutStartSec` override for `${name}.service`.
         When `null`, defaults to `"2h"` for `transferTimeoutSecs <= 3600`, or
         scales automatically above raised `transferTimeoutSecs`.
+      '';
+    };
+
+    pipelineFile = mkOption {
+      type = types.str;
+      default = "${config.burrow.stateDir}/settings/pipeline.json";
+      defaultText = literalExpression ''"''${config.burrow.stateDir}/settings/pipeline.json"'';
+      description = ''
+        Path to the persisted pipeline level file (`pipeline.json`). Backup
+        failures spawn a `proj` Claude job only when this file reads as `jobs`;
+        missing, unreadable, malformed or lower levels fall back to notify-only.
       '';
     };
   };

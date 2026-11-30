@@ -45,8 +45,9 @@ impl PipelineLevel {
         }
     }
 
-    /// Reads the persisted level from `pipeline.json` (`{"level": "..."}`).
-    /// Missing, unreadable, malformed or unknown values fail closed to `Off`.
+    /// Reads the persisted level from `pipeline.json` (`{"layer": "..."}` or
+    /// `{"level": "..."}`). Missing, unreadable, malformed or unknown values
+    /// fail closed to `Off`.
     pub fn read_file(path: &Path) -> Self {
         let Ok(bytes) = fs::read(path) else {
             return Self::Off;
@@ -55,7 +56,8 @@ impl PipelineLevel {
             return Self::Off;
         };
         value
-            .get("level")
+            .get("layer")
+            .or_else(|| value.get("level"))
             .and_then(Value::as_str)
             .and_then(Self::parse)
             .unwrap_or(Self::Off)
@@ -102,10 +104,10 @@ pub struct Config {
     /// mount, unshare and runuser), and what they run (rclone, mount.zfs):
     /// ahead of the PATH it was given.
     pub path: String,
-    /// Optional path to the persisted pipeline level file (`pipeline.json`,
-    /// canon §2). When set, failures spawn a `proj` Claude job only at level
-    /// `jobs`; missing, unreadable, malformed or lower levels fall back to
-    /// notify-only. When unset, existing `proj` behavior applies.
+    /// Path to the persisted pipeline level file (`pipeline.json`, canon §2).
+    /// Failures spawn a `proj` Claude job only when this file reads as `jobs`;
+    /// unset, missing, unreadable, malformed or lower levels fall back to
+    /// notify-only.
     #[serde(default)]
     pub pipeline_file: Option<PathBuf>,
     /// Timeout in seconds for restic metadata commands.
@@ -130,14 +132,12 @@ impl Config {
             .collect()
     }
 
-    /// Whether failures may spawn a `proj` Claude job: always true when no
-    /// `pipeline_file` is configured; otherwise only when the file reads as
-    /// `jobs` (fail-closed to notify-only).
+    /// Whether failures may spawn a `proj` Claude job: only when
+    /// `pipeline_file` is set and reads as `jobs` (fail-closed to notify-only).
     pub fn jobs_allowed(&self) -> bool {
-        match &self.pipeline_file {
-            None => true,
-            Some(path) => PipelineLevel::read_file(path) >= PipelineLevel::Jobs,
-        }
+        self.pipeline_file
+            .as_deref()
+            .is_some_and(|path| PipelineLevel::read_file(path) >= PipelineLevel::Jobs)
     }
 
     pub fn command_timeout(&self) -> Duration {
@@ -196,8 +196,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pipeline.json");
         let mut cfg = super::for_tests(dir.path());
-        // Unset preserves existing behavior.
-        assert!(cfg.jobs_allowed());
+        // Unset fails closed (notify-only).
+        assert!(!cfg.jobs_allowed());
 
         // Configured but missing -> fail-closed (Off -> notify-only).
         cfg.pipeline_file = Some(file.clone());
@@ -210,8 +210,11 @@ mod tests {
             "{not json",
             "{}",
             r#"{"level":123}"#,
+            r#"{"layer":123}"#,
             r#"{"level":"unknown"}"#,
+            r#"{"layer":"unknown"}"#,
             r#"{"level":"JOBS"}"#,
+            r#"{"layer":"bad","level":"jobs"}"#,
         ] {
             fs::write(&file, bad).unwrap();
             assert_eq!(PipelineLevel::read_file(&file), PipelineLevel::Off, "{bad}");
@@ -228,12 +231,24 @@ mod tests {
             fs::write(&file, format!(r#"{{"level":"{raw}","actor":"sam"}}"#)).unwrap();
             assert_eq!(PipelineLevel::read_file(&file), expected, "{raw}");
             assert!(!cfg.jobs_allowed(), "{raw}");
+            fs::write(&file, format!(r#"{{"layer":"{raw}","actor":"sam"}}"#)).unwrap();
+            assert_eq!(PipelineLevel::read_file(&file), expected, "{raw}");
+            assert!(!cfg.jobs_allowed(), "{raw}");
         }
 
-        // Layer `jobs` -> allows spawning a proj Claude job.
-        fs::write(&file, r#"{"level":"jobs","actor":"sam","reason":"ready"}"#).unwrap();
-        assert_eq!(PipelineLevel::read_file(&file), PipelineLevel::Jobs);
-        assert!(cfg.jobs_allowed());
+        // Layer `jobs` -> allows spawning a proj Claude job (both `"layer"` and `"level"`).
+        for doc in [
+            r#"{"layer":"jobs","actor":"sam","reason":"ready"}"#,
+            r#"{"level":"jobs","actor":"sam","reason":"ready"}"#,
+        ] {
+            fs::write(&file, doc).unwrap();
+            assert_eq!(
+                PipelineLevel::read_file(&file),
+                PipelineLevel::Jobs,
+                "{doc}"
+            );
+            assert!(cfg.jobs_allowed(), "{doc}");
+        }
     }
 
     #[test]
@@ -245,6 +260,7 @@ mod tests {
         let cfg = super::for_tests(dir.path());
         assert_eq!(cfg.command_timeout(), Duration::from_secs(600));
         assert_eq!(cfg.transfer_timeout(), Duration::from_secs(3600));
+        assert_eq!(cfg.pipeline_file, None);
 
         let text = serde_json::json!({
             "name": "box-backup",
@@ -270,12 +286,17 @@ mod tests {
             "sudo": "/run/wrappers/bin/sudo",
             "path": "/nix/store/x-restic/bin",
             "commandTimeoutSecs": 900,
-            "transferTimeoutSecs": 14400
+            "transferTimeoutSecs": 14400,
+            "pipelineFile": "/var/lib/burrow/settings/pipeline.json"
         })
         .to_string();
         fs::write(&path, text).unwrap();
         let overridden = Config::read(&path).unwrap();
         assert_eq!(overridden.command_timeout(), Duration::from_secs(900));
         assert_eq!(overridden.transfer_timeout(), Duration::from_secs(14400));
+        assert_eq!(
+            overridden.pipeline_file,
+            Some(PathBuf::from("/var/lib/burrow/settings/pipeline.json"))
+        );
     }
 }
