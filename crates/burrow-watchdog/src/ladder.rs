@@ -599,3 +599,87 @@ pub fn status(cfg: &Config, now: f64) -> String {
     }
     out.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::config::{Config, Source};
+    use crate::world::World;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct CountingWorld(Cell<usize>);
+
+    impl World for CountingWorld {
+        fn proj(&self, _args: &[&str]) -> (bool, String) {
+            self.0.set(self.0.get() + 1);
+            (true, String::new())
+        }
+
+        fn kick(&self, _path: &str) {
+            self.0.set(self.0.get() + 1);
+        }
+
+        fn notify(&self, _args: &[&str]) -> Option<i32> {
+            self.0.set(self.0.get() + 1);
+            Some(0)
+        }
+    }
+
+    #[test]
+    fn run_fails_closed_when_state_dir_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = dir.path().join("steward.json");
+        let now = 1_800_000_000.0;
+        fs::write(
+            &watch,
+            serde_json::json!({
+                "at": now,
+                "items": {
+                    "sam/r#7": {
+                        "what": "PR #7",
+                        "link": null,
+                        "phase": "waiting for CI",
+                        "since": now - 7200.0,
+                        "due": now - 60.0,
+                        "kick": null
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            settings: None,
+            state_dir: dir.path().join("missing-state"),
+            sources: BTreeMap::from([(
+                "autoland".into(),
+                Source {
+                    file: watch,
+                    about: "the PR steward".into(),
+                    look: "journalctl -u autoland.".into(),
+                    kick: Some("autoland".into()),
+                    stale: None,
+                },
+            )]),
+            proj: PathBuf::from("/nonexistent/proj"),
+            project: "homelab".into(),
+            job_timeout: 60,
+            job_idle: 20,
+            app: None,
+            kick: "http://127.0.0.1:0/kick".into(),
+            escalate_after: 7200.0,
+            steward_kick: Some("autoland".into()),
+            labels: None,
+            notify: String::new(),
+            owner: "Sam".into(),
+            host: "box".into(),
+        };
+        let world = CountingWorld(Cell::new(0));
+        let err = run(&cfg, &world, now).unwrap_err();
+        assert!(err.contains("missing-state"), "{err}");
+        assert_eq!(world.0.get(), 0, "no side effects should occur");
+    }
+}

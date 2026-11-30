@@ -73,15 +73,25 @@ pub struct Stall {
     pub told: Option<f64>,
 }
 
-/// A file of the state directory: `T::default()` only when it's missing.
-/// One that's there but can't be read or parsed is an error, never a fresh
-/// start: that would forget every stall's progress, snooze and job, and
-/// take each step again from the bottom.
+/// A file of the state directory: `T::default()` only when the directory
+/// exists and the file itself is absent. A missing, unreadable, or non-dir
+/// state directory, or a file that's there (including a dangling symlink) and
+/// can't be read or parsed, is an error, never a fresh start: that would
+/// forget every stall's progress, snooze and job, and take each step again
+/// from the bottom.
 pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
     let path = dir.join(name);
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::symlink_metadata(&path) {
+            Ok(_) => Err(format!("{}: {e}", path.display())),
+            Err(meta_err) if meta_err.kind() == ErrorKind::NotFound => match fs::metadata(dir) {
+                Ok(meta) if meta.is_dir() => Ok(T::default()),
+                Ok(_) => Err(format!("{}: not a directory", dir.display())),
+                Err(dir_err) => Err(format!("{}: {dir_err}", dir.display())),
+            },
+            Err(meta_err) => Err(format!("{}: {meta_err}", path.display())),
+        },
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -173,6 +183,45 @@ mod tests {
         fs::remove_file(dir.path().join("state.json")).unwrap();
         fs::create_dir(dir.path().join("state.json")).unwrap();
         assert!(load::<State>(dir.path(), "state.json").is_err());
+    }
+
+    #[test]
+    fn load_distinguishes_missing_state_dir_from_fresh_record() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("missing");
+        let err = load::<State>(&missing, "state.json").unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+
+        let not_dir = dir.path().join("not-dir");
+        fs::write(&not_dir, "x").unwrap();
+        let err = load::<State>(&not_dir, "state.json").unwrap_err();
+        assert!(err.contains("not-dir"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dangling_dir = dir.path().join("dangling-dir");
+            symlink(dir.path().join("nowhere"), &dangling_dir).unwrap();
+            assert!(load::<State>(&dangling_dir, "state.json").is_err());
+
+            let empty_dir = dir.path().join("empty-dir");
+            fs::create_dir(&empty_dir).unwrap();
+            symlink(
+                dir.path().join("nowhere-file"),
+                empty_dir.join("state.json"),
+            )
+            .unwrap();
+            assert!(load::<State>(&empty_dir, "state.json").is_err());
+
+            let real_dir = dir.path().join("real-dir");
+            fs::create_dir(&real_dir).unwrap();
+            let linked_dir = dir.path().join("linked-dir");
+            symlink(&real_dir, &linked_dir).unwrap();
+            let fresh: State = load(&linked_dir, "state.json").unwrap();
+            assert!(fresh.stalls.is_empty());
+        }
     }
 
     // A save lands whole and synced, under a staging name of its own: no
