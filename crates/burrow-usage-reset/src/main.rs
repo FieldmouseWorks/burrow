@@ -105,6 +105,7 @@ fn run() -> Result<(), String> {
     for notice in outcome.notices {
         tell(&cfg.notify, notice);
     }
+    burrow_usage_reset::notify::ready();
     Ok(())
 }
 

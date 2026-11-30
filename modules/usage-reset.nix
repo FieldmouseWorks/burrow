@@ -70,7 +70,7 @@ in
       wants = [ "network-online.target" ];
       environment.USAGE_RESET_CONFIG = "${configFile}";
       serviceConfig = {
-        Type = "oneshot";
+        Type = "notify";
         # Claude Code's login, and its config, are the user's.
         User = user;
         # Claude Code asks whether to trust a folder on its first start
@@ -80,17 +80,18 @@ in
         ExecStartPre = "-${utils.escapeSystemdExecArgs [ (lib.getExe config.burrow.tools.claude-trust) "${dir}/claude" ]}";
         ExecStart = "${package}/bin/${name}";
         # Each Claude Code query and reset screen keeps its own internal
-        # timeout, while waiting out a live .oauth_refresh.lock must not be cut
-        # short by systemd SIGKILLing Claude mid-refresh (restartIfChanged =
-        # false via burrow.events keeps switches from waiting on a running pass).
-        # On unit stop or host shutdown, send SIGTERM only to the main process so
-        # burrow-usage-reset can wait for .oauth_refresh.lock to clear before
-        # ending Claude Code, keeping TimeoutStopSec finite for burrow.switch
-        # while extending it over NOTIFY_SOCKET if a refresh outlasts 3 minutes.
+        # timeout, while Type=notify keeps systemctl start synchronous until
+        # burrow-usage-reset finishes its pass and sends READY=1 (+ BARRIER=1)
+        # before exiting 0 (restartIfChanged = false via burrow.events keeps
+        # switches from waiting on a running pass). On unit stop or host
+        # shutdown, KillMode = "mixed" sends SIGTERM only to the main process
+        # so it can wait for .oauth_refresh.lock to clear before ending Claude
+        # Code, keeping TimeoutStopSec finite for burrow.switch while
+        # EXTEND_TIMEOUT_USEC extends it if a refresh outlasts 3 minutes.
+        NotifyAccess = "main";
         TimeoutStartSec = "infinity";
         KillMode = "mixed";
         TimeoutStopSec = "3min";
-        NotifyAccess = "main";
       };
     };
     systemd.tmpfiles.settings.burrow = {

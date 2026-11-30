@@ -14,6 +14,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
+#[cfg(target_os = "linux")]
+use rustix::process::getpid;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
 /// The lock, in Claude Code's own folder.
@@ -34,34 +36,6 @@ pub const STOP_POLL: Duration = POLL;
 const EXTEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often `EXTEND_TIMEOUT_USEC` is resent while waiting out `.oauth_refresh.lock`.
 const EXTEND_INTERVAL: Duration = Duration::from_secs(30);
-
-#[cfg(target_os = "linux")]
-fn extend_stop_timeout() {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::net::{SocketAddr, UnixDatagram};
-
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|p| !p.is_empty()) else {
-        return;
-    };
-    let bytes = path.as_bytes();
-    let address = if let Some(name) = bytes.strip_prefix(b"@") {
-        SocketAddr::from_abstract_name(name)
-    } else {
-        SocketAddr::from_pathname(std::ffi::OsStr::from_bytes(bytes))
-    };
-    let Ok(address) = address else {
-        return;
-    };
-    let Ok(socket) = UnixDatagram::unbound() else {
-        return;
-    };
-    let msg = format!("EXTEND_TIMEOUT_USEC={}", EXTEND_TIMEOUT.as_micros());
-    let _ = socket.send_to_addr(msg.as_bytes(), &address);
-}
-
-#[cfg(not(target_os = "linux"))]
-fn extend_stop_timeout() {}
 
 struct Extender<'a> {
     last: Option<Duration>,
@@ -326,6 +300,7 @@ impl Process for Child {
 /// the clock, and reap it before returning.
 pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
     let start = Instant::now();
+    let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
     let stopped = stop_until_safe(
         child,
         &mut || held(folder, SystemTime::now()),
@@ -337,7 +312,7 @@ pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
                 LONGEST.as_secs()
             )
         },
-        &mut extend_stop_timeout,
+        &mut extend,
     );
     match stopped {
         Stopped::Exited | Stopped::Killed => {
@@ -353,6 +328,7 @@ pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
 /// whose stop kills what's left, doesn't end while it's still refreshing.
 pub fn settle_on(folder: Option<&Path>) {
     let start = Instant::now();
+    let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
     settle_until_free(
         &mut || held(folder, SystemTime::now()),
         &mut || start.elapsed(),
@@ -363,8 +339,221 @@ pub fn settle_on(folder: Option<&Path>) {
                 LONGEST.as_secs()
             )
         },
-        &mut extend_stop_timeout,
+        &mut extend,
     );
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat(text: &str) -> Option<(char, i32)> {
+    let rparen = text.rfind(')')?;
+    let after = text.get(rparen + 1..)?.trim_start();
+    let mut fields = after.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    Some((state, pgrp))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_proc {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant, SystemTime};
+
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+    use super::{EXTEND_TIMEOUT, LONGEST, Pause, Process, held, parse_proc_stat, stop_until_safe};
+
+    fn proc_stat_raw(who: &str) -> Option<(char, i32)> {
+        let text = fs::read_to_string(format!("/proc/{who}/stat")).ok()?;
+        parse_proc_stat(&text)
+    }
+
+    fn proc_stat(pid: Pid) -> Option<(char, i32)> {
+        proc_stat_raw(&pid.as_raw_nonzero().to_string())
+    }
+
+    fn is_live_state(state: char) -> bool {
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+
+    fn group_pids(pgrp: i32) -> Vec<Pid> {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut pids = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(raw) = name.parse::<i32>() else {
+                continue;
+            };
+            let Some(pid) = Pid::from_raw(raw) else {
+                continue;
+            };
+            if proc_stat(pid).is_some_and(|(s, pg)| is_live_state(s) && pg == pgrp) {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable_by_key(|p| p.as_raw_nonzero().get());
+        pids
+    }
+
+    fn threads_all_stopped(pid: Pid) -> bool {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", pid.as_raw_nonzero())) else {
+            return true;
+        };
+        for task in tasks.flatten() {
+            let Ok(text) = fs::read_to_string(task.path().join("stat")) else {
+                continue;
+            };
+            if let Some((state, _)) = parse_proc_stat(&text)
+                && !matches!(state, 'T' | 't' | 'Z' | 'X' | 'x')
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    struct ExternalProcess {
+        pid: Pid,
+        group: Option<Pid>,
+    }
+
+    impl ExternalProcess {
+        fn new(pid: Pid) -> Self {
+            let self_pgrp = proc_stat_raw("self").map(|(_, pg)| pg);
+            let group = proc_stat(pid).and_then(|(_, pg)| {
+                (pg == pid.as_raw_nonzero().get() && Some(pg) != self_pgrp).then_some(pid)
+            });
+            Self { pid, group }
+        }
+
+        fn signal(&self, sig: Signal) -> Result<(), Errno> {
+            if let Some(group) = self.group {
+                kill_process_group(group, sig)
+            } else {
+                kill_process(self.pid, sig)
+            }
+        }
+
+        fn live_pids(&self) -> Vec<Pid> {
+            if let Some(group) = self.group {
+                group_pids(group.as_raw_nonzero().get())
+            } else if proc_stat(self.pid).is_some_and(|(s, _)| is_live_state(s)) {
+                vec![self.pid]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    impl Process for ExternalProcess {
+        fn exited(&mut self) -> bool {
+            self.live_pids().is_empty()
+        }
+
+        fn pause(&mut self) -> Pause {
+            match self.signal(Signal::STOP) {
+                Ok(()) => {}
+                Err(Errno::SRCH) => return Pause::Exited,
+                Err(_) => return Pause::Failed,
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut verified: Vec<Pid> = Vec::new();
+            loop {
+                let pids = self.live_pids();
+                if pids.is_empty() {
+                    return Pause::Exited;
+                }
+                if self.group.is_some() && pids != verified {
+                    let _ = self.signal(Signal::STOP);
+                }
+                if pids.iter().all(|&p| threads_all_stopped(p)) {
+                    if self.group.is_none() || (pids == verified && !pids.is_empty()) {
+                        return Pause::Stopped;
+                    }
+                    verified = pids;
+                } else {
+                    verified.clear();
+                }
+                if Instant::now() >= deadline {
+                    self.resume();
+                    return Pause::Failed;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn resume(&mut self) {
+            let _ = self.signal(Signal::CONT);
+        }
+
+        fn kill(&mut self) {
+            let _ = self.signal(Signal::KILL);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.exited() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    pub(super) fn stop_external(pid: Pid, folder: Option<&Path>) {
+        let start = Instant::now();
+        let mut proc = ExternalProcess::new(pid);
+        let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
+        let _ = stop_until_safe(
+            &mut proc,
+            &mut || held(folder, SystemTime::now()),
+            &mut || start.elapsed(),
+            &mut std::thread::sleep,
+            &mut || {
+                eprintln!(
+                    "Claude Code still holds its login's refresh lock after {}s: waiting for it to clear before killing tmux",
+                    LONGEST.as_secs()
+                )
+            },
+            &mut extend,
+        );
+    }
+}
+
+/// Freeze each tmux pane process (or its own process group) and confirm
+/// `.oauth_refresh.lock` is free before sending `SIGKILL`, so `tmux kill-server`
+/// never cuts off a live login refresh (#1699).
+pub fn stop_pane_pids(pane_pids_output: &str, folder: Option<&Path>) {
+    #[cfg(target_os = "linux")]
+    {
+        let self_pid = getpid();
+        let mut seen = Vec::new();
+        for line in pane_pids_output.lines() {
+            let Ok(raw) = line.trim().parse::<i32>() else {
+                continue;
+            };
+            let Some(pid) = Pid::from_raw(raw) else {
+                continue;
+            };
+            if pid == self_pid || seen.contains(&pid) {
+                continue;
+            }
+            seen.push(pid);
+        }
+        if seen.is_empty() {
+            settle_on(folder);
+            return;
+        }
+        for pid in seen {
+            linux_proc::stop_external(pid, folder);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pane_pids_output;
+        settle_on(folder);
+    }
 }
 
 #[cfg(test)]
@@ -573,5 +762,75 @@ mod tests {
             .unwrap();
         assert_eq!(stop_child(&mut child, Some(dir.path())), Stopped::Killed);
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat("42 (claude (code) v2) T 10 42 42 0 -1 0"),
+            Some(('T', 42))
+        );
+        assert_eq!(
+            parse_proc_stat("99 (worker thread) S 1 88 88 0 -1 0"),
+            Some(('S', 88))
+        );
+        assert_eq!(parse_proc_stat("bad"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_pane_pids_waits_for_held_lock_then_freezes_and_kills() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let lock = d.join(LOCK);
+        let ready = d.join("ready");
+        let release = d.join("release");
+        let refreshed = d.join("refreshed");
+
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!(
+                    "mkdir -p '{}' && touch '{}' && while [ ! -e '{}' ]; do sleep 0.05; done && rmdir '{}' && touch '{}' && exec sleep 30",
+                    lock.display(),
+                    ready.display(),
+                    release.display(),
+                    lock.display(),
+                    refreshed.display(),
+                ),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let pid_line = format!("{}\n", child.id());
+        let folder = d.to_path_buf();
+        let stopper = std::thread::spawn(move || {
+            stop_pane_pids(&pid_line, Some(&folder));
+        });
+
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "pane process was killed while .oauth_refresh.lock was held"
+        );
+        assert!(lock.exists());
+        assert!(!refreshed.exists());
+
+        std::fs::write(&release, b"go\n").unwrap();
+        stopper.join().unwrap();
+
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(refreshed.exists());
+        assert!(!lock.exists());
     }
 }

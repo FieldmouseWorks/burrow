@@ -971,14 +971,16 @@ impl Tmux {
         ))
     }
 
-    /// Waits for any live login refresh lock, ends its Claude Code (tmux hangs
-    /// up on it; no SIGKILL), and settles the lock again before returning so the
-    /// unit never stops mid-refresh (#1699).
+    /// Freezes each pane process, confirms `.oauth_refresh.lock` is free before
+    /// terminating it, and then shuts down the tmux server (#1699).
     fn kill(&self) {
         let folder = refresh_lock::folder();
-        refresh_lock::settle_on(folder.as_deref());
+        if let Ok(out) = self.run(&["list-panes", "-a", "-F", "#{pane_pid}"]) {
+            refresh_lock::stop_pane_pids(&out, folder.as_deref());
+        } else {
+            refresh_lock::settle_on(folder.as_deref());
+        }
         let _ = self.run(&["kill-server"]);
-        refresh_lock::settle_on(folder.as_deref());
     }
 }
 
