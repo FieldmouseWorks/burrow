@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant, SystemTime};
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
 /// The lock, in Claude Code's own folder.
 pub const LOCK: &str = ".oauth_refresh.lock";
@@ -63,45 +64,90 @@ pub enum Stopped {
     Left,
 }
 
+/// Outcome of pausing the child with `SIGSTOP` before checking the lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// Kernel confirmed the child is stopped (`waitpid(..., UNTRACED)`).
+    Stopped,
+    /// Child already exited (or was reaped).
+    Exited,
+    /// Could not confirm the child stopped; do not kill.
+    Failed,
+}
+
 /// What a stop does to the process it stops.
 pub trait Process {
     fn exited(&mut self) -> bool;
-    /// SIGSTOP: frozen, it can't take the lock between a look and a kill.
-    fn pause(&mut self);
-    /// SIGCONT.
+    /// `SIGSTOP` and confirm stopped: frozen, it can't take the lock between
+    /// a look and a kill.
+    fn pause(&mut self) -> Pause;
+    /// `SIGCONT`.
     fn resume(&mut self);
-    /// SIGKILL.
+    /// `SIGKILL`.
     fn kill(&mut self);
 }
 
-/// Kill PROCESS, never while the lock is held. It's frozen first, so it
+/// Kill `process`, never while the lock is held. It's frozen first, so it
 /// can't take the lock after it's looked at, and killed only if the lock is
 /// free. Held, it's let go on until the lock goes or it exits, up to
-/// LONGEST, past which it's left running.
+/// `LONGEST`, past which it's left running (`Stopped::Left`).
 pub fn stop(
     process: &mut dyn Process,
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
     sleep: &mut dyn FnMut(Duration),
 ) -> Stopped {
+    stop_limit(process, held, &mut || elapsed() >= LONGEST, sleep)
+}
+
+fn stop_limit(
+    process: &mut dyn Process,
+    held: &mut dyn FnMut() -> bool,
+    timed_out: &mut dyn FnMut() -> bool,
+    sleep: &mut dyn FnMut(Duration),
+) -> Stopped {
     loop {
         if process.exited() {
             return Stopped::Exited;
         }
-        process.pause();
-        if !held() {
-            process.kill();
-            return Stopped::Killed;
+        match process.pause() {
+            Pause::Exited => return Stopped::Exited,
+            Pause::Stopped => {
+                if !held() {
+                    process.kill();
+                    return Stopped::Killed;
+                }
+                process.resume();
+            }
+            Pause::Failed => {}
         }
-        process.resume();
-        if elapsed() >= LONGEST {
+        if timed_out() {
             return Stopped::Left;
         }
         sleep(POLL);
     }
 }
 
-/// Wait up to LONGEST for the lock to go: whether it did.
+/// Stop `process` without returning while it is still running inside the unit:
+/// try up to `LONGEST`, report once via `on_bound` if the lock outlasts that
+/// bound, and keep waiting until the lock clears or `process` exits.
+fn stop_until_safe(
+    process: &mut dyn Process,
+    held: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+    on_bound: &mut dyn FnMut(),
+) -> Stopped {
+    match stop(process, held, elapsed, sleep) {
+        Stopped::Left => {
+            on_bound();
+            stop_limit(process, held, &mut || false, sleep)
+        }
+        done => done,
+    }
+}
+
+/// Wait up to `LONGEST` for the lock to go: whether it did.
 pub fn settle(
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
@@ -116,12 +162,43 @@ pub fn settle(
     true
 }
 
+/// Wait until the lock clears, reporting once via `on_bound` if it outlasts
+/// `LONGEST`, so the unit never finishes while the refresh is still running.
+fn settle_until_free(
+    held: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+    on_bound: &mut dyn FnMut(),
+) {
+    if !settle(held, elapsed, sleep) {
+        on_bound();
+        while held() {
+            sleep(POLL);
+        }
+    }
+}
+
 impl Process for Child {
     fn exited(&mut self) -> bool {
         matches!(self.try_wait(), Ok(Some(_)))
     }
-    fn pause(&mut self) {
-        let _ = kill_process(Pid::from_child(self), Signal::STOP);
+    fn pause(&mut self) -> Pause {
+        let pid = Pid::from_child(self);
+        match kill_process(pid, Signal::STOP) {
+            Ok(()) => {}
+            Err(Errno::SRCH) => return Pause::Exited,
+            Err(_) => return Pause::Failed,
+        }
+        loop {
+            match waitpid(Some(pid), WaitOptions::UNTRACED) {
+                Ok(Some((_, status))) if status.stopped() => return Pause::Stopped,
+                Ok(Some((_, _))) => return Pause::Exited,
+                Ok(None) => return Pause::Failed,
+                Err(Errno::INTR) => continue,
+                Err(Errno::CHILD) => return Pause::Exited,
+                Err(_) => return Pause::Failed,
+            }
+        }
     }
     fn resume(&mut self) {
         let _ = kill_process(Pid::from_child(self), Signal::CONT);
@@ -131,43 +208,47 @@ impl Process for Child {
     }
 }
 
-/// [`stop`] CHILD, a Claude Code using the lock in FOLDER, on the clock,
-/// and reap it unless it's left running.
+/// [`stop_until_safe`] `child`, a Claude Code using the lock in `folder`, on
+/// the clock, and reap it before returning.
 pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
     let start = Instant::now();
-    let stopped = stop(
+    let stopped = stop_until_safe(
         child,
         &mut || held(folder, SystemTime::now()),
         &mut || start.elapsed(),
         &mut std::thread::sleep,
+        &mut || {
+            eprintln!(
+                "Claude Code still holds its login's refresh lock after {}s: waiting for it to clear before finishing",
+                LONGEST.as_secs()
+            )
+        },
     );
     match stopped {
-        Stopped::Left => eprintln!(
-            "Claude Code still holds its login's refresh lock after {}s: left to finish, not killed",
-            LONGEST.as_secs()
-        ),
         Stopped::Exited | Stopped::Killed => {
             let _ = child.wait();
         }
+        Stopped::Left => unreachable!("stop_until_safe only returns exited or killed"),
     }
     stopped
 }
 
-/// [`settle`] on the lock in FOLDER, on the clock: after our tmux session's
-/// Claude Code is told to go, so the pass, and with it its unit, whose stop
-/// kills what's left, doesn't end while it's still refreshing.
+/// [`settle_until_free`] on the lock in `folder`, on the clock: after our tmux
+/// session's Claude Code is told to go, so the pass, and with it its unit,
+/// whose stop kills what's left, doesn't end while it's still refreshing.
 pub fn settle_on(folder: Option<&Path>) {
     let start = Instant::now();
-    if !settle(
+    settle_until_free(
         &mut || held(folder, SystemTime::now()),
         &mut || start.elapsed(),
         &mut std::thread::sleep,
-    ) {
-        eprintln!(
-            "Claude Code's login refresh lock is still held after {}s",
-            LONGEST.as_secs()
-        );
-    }
+        &mut || {
+            eprintln!(
+                "Claude Code's login refresh lock is still held after {}s: waiting for it to clear",
+                LONGEST.as_secs()
+            )
+        },
+    );
 }
 
 #[cfg(test)]
@@ -182,6 +263,7 @@ mod tests {
     struct Fake {
         done: Vec<&'static str>,
         exits_after: Option<usize>,
+        pause_fails: bool,
         looks: usize,
         lock: Rc<Cell<bool>>,
     }
@@ -191,8 +273,13 @@ mod tests {
             self.looks += 1;
             self.exits_after.is_some_and(|n| self.looks > n)
         }
-        fn pause(&mut self) {
+        fn pause(&mut self) -> Pause {
+            if self.pause_fails {
+                self.done.push("stop-failed");
+                return Pause::Failed;
+            }
             self.done.push("stop");
+            Pause::Stopped
         }
         fn resume(&mut self) {
             self.done.push("cont");
@@ -290,5 +377,59 @@ mod tests {
         // From the future, or nowhere to look: held.
         assert!(held(Some(dir.path()), now - Duration::from_secs(3600)));
         assert!(held(None, now));
+    }
+
+    #[test]
+    fn pause_failure_never_kills_child() {
+        let mut fake = Fake {
+            pause_fails: true,
+            ..Fake::default()
+        };
+        let clock = Cell::new(Duration::ZERO);
+        let got = stop(&mut fake, &mut || false, &mut || clock.get(), &mut |d| {
+            clock.set(clock.get() + d)
+        });
+        assert_eq!(got, Stopped::Left);
+        assert!(!fake.done.contains(&"kill"));
+        assert!(!fake.done.contains(&"stop"));
+    }
+
+    #[test]
+    fn stop_until_safe_waits_past_longest_until_lock_clears() {
+        let mut fake = Fake::default();
+        let clock = Cell::new(Duration::ZERO);
+        let looks = Cell::new(0);
+        let lock = fake.lock.clone();
+        let bound_calls = Cell::new(0);
+        let got = stop_until_safe(
+            &mut fake,
+            &mut || {
+                looks.set(looks.get() + 1);
+                // Stay held past LONGEST (75s -> 750 * 100ms), then clear.
+                lock.set(clock.get() <= LONGEST + POLL);
+                lock.get()
+            },
+            &mut || clock.get(),
+            &mut |d| clock.set(clock.get() + d),
+            &mut || bound_calls.set(bound_calls.get() + 1),
+        );
+        assert_eq!(got, Stopped::Killed);
+        assert_eq!(bound_calls.get(), 1);
+        assert!(clock.get() > LONGEST);
+        assert_eq!(fake.done.last(), Some(&"kill"));
+    }
+
+    #[test]
+    fn stop_child_confirms_real_process_stopped_and_kills_when_lock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(stop_child(&mut child, Some(dir.path())), Stopped::Killed);
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
