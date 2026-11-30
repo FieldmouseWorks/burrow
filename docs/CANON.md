@@ -46,6 +46,41 @@ level gates every layer. Across repos the order is Conary, then burrow, then
 the machine's flake: nothing in burrow links `conary_github::flow`, and
 Conary names no machine.
 
+### Three repositories, one seam
+
+- **A machine's flake** holds what is that machine's alone: hardware, disk
+  layout, secrets, ahead-of-channel patches, its repos and its settings. It
+  imports burrow and sets burrow's options; nothing generic lives there.
+- **burrow** holds the reusable modules: the safety net (undo, switch,
+  backup, ops, heartbeat, notify), the job runner and its sandboxes (proj,
+  agents, toolbox, probe, dashboard, browser, settings), Conary's deployment
+  on NixOS and the host-backed plugins that implement its contract (fix,
+  judge, proof, the engines), and the house sync.
+- **Conary** holds the ledger, the landing flow, the train, undo and
+  attestation, distro-agnostic and usable on any Linux without Nix or
+  burrow.
+
+The seam runs one way, burrow to Conary, over Conary's published surfaces
+only: the `conary-plugin` contract crate, `cn`, conaryd's socket and MCP
+reads, and its published schemas. burrow links nothing internal to the flow
+(`conary_github::flow`), and Conary has no build or CI dependency on burrow.
+
+After the steward (burrow#1310), what survives of each duplicate it left:
+
+- **Landing:** conaryd is the one landing controller. The landing record's
+  live half (who holds each repo, conaryd's events file) stays; its
+  handover half for the steward goes in P1.
+- **PR events:** one intake on the machine. burrow-events receives every
+  delivery and passes a held repo's to conaryd as GitHub signed it, deciding
+  nothing about it; conaryd is the only reader of PR events for the repos it
+  holds.
+- **Stopping:** the pause switches converge on one level and one typed
+  settings source (§2; burrow#1215, burrow#655).
+- **Flow plugins** stay in burrow, as proj-backed implementations of
+  Conary's published contract.
+- **proj** stays burrow's job-runner core behind a separable crate boundary
+  (burrow#974).
+
 ### Crate map
 
 Every crate in `crates/` has its line here (I8): which target crate it is or
@@ -350,11 +385,13 @@ owners; the design gives each one:
    but not moving, a wait that can't end, or overdue.
 
 Where it stands: stage 0 (local before remote), stage 1 (one record and
-`proj why`), stage 2 (`Wait`) and the engine half of stage 8 (every role
-through the plugin contract, burrow#745) have landed. Stage 4, one
-event-woken pass, and the slice of stage 6 that deletes the retry transfer
-are P2 work (burrow#974), done directly with no shadow period; stages 5, 7
-and the rest of 8 come after P3d. The deploy protocol for the process line
+`proj why`) and the engine half of stage 8 (every role through the plugin
+contract, burrow#745) have landed, and the `Wait` type of stage 2 exists.
+Making every path that parks, queues or awaits build one (burrow#972), one
+stall rule (burrow#971), stage 4's one event-woken pass and the slice of
+stage 6 that deletes the retry transfer are P2 work (burrow#974), done
+directly with no shadow period; stages 5, 7 and the rest of 8 come after
+P3d. The deploy protocol for the process line
 that stage 6 removes is the crate's own
 ([DEPLOY-COMPAT.md](../crates/burrow-proj/DEPLOY-COMPAT.md)).
 
