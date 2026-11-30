@@ -22,7 +22,7 @@ let
     inherit name;
     host = config.networking.hostName;
     state = "${config.burrow.stateDir}/backup";
-    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter;
+    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs;
     excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
     scratch = config.burrow.scratchDir;
     proj = if tools ? proj then "${tools.proj}/bin/proj" else null;
@@ -34,6 +34,11 @@ let
     # mount.zfs.
     path = lib.makeBinPath (with pkgs; [ restic rclone util-linux config.boot.zfs.package ]);
   });
+
+  effectiveTimeoutStartSec =
+    if cfg.timeoutStartSec != null then cfg.timeoutStartSec
+    else if cfg.transferTimeoutSecs <= 3600 then "2h"
+    else "${toString (cfg.transferTimeoutSecs + cfg.commandTimeoutSecs + 1800)}s";
 
   backup = pkgs.runCommand name {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
@@ -188,6 +193,35 @@ in
       default = 64;
       description = "restic's pack size in MiB: bigger means fewer files on the remote.";
     };
+
+    commandTimeoutSecs = mkOption {
+      type = types.ints.positive;
+      default = 600;
+      description = ''
+        Timeout in seconds for restic metadata commands (`unlock`, `cat config`,
+        `init`, `snapshots`, `ls`, `stats`, probe `forget`).
+      '';
+    };
+
+    transferTimeoutSecs = mkOption {
+      type = types.ints.positive;
+      default = 3600;
+      description = ''
+        Timeout in seconds for restic data transfer/maintenance commands
+        (`backup`, `forget --prune`, `check --read-data-subset`, `restore`).
+        Raise for large initial backups or slow links.
+      '';
+    };
+
+    timeoutStartSec = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Optional systemd `TimeoutStartSec` override for `${name}.service`.
+        When `null`, defaults to `"2h"` for `transferTimeoutSecs <= 3600`, or
+        scales automatically above raised `transferTimeoutSecs`.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -217,7 +251,7 @@ in
       startLimitIntervalSec = 0;
       serviceConfig = {
         Type = "oneshot";
-        TimeoutStartSec = "2h";
+        TimeoutStartSec = effectiveTimeoutStartSec;
         ExecStart = "${backup}/bin/${name}";
         Nice = 10;
         IOSchedulingClass = "idle";

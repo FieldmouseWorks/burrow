@@ -235,4 +235,47 @@ mod tests {
         assert_eq!(PipelineLevel::read_file(&file), PipelineLevel::Jobs);
         assert!(cfg.jobs_allowed());
     }
+
+    #[test]
+    fn timeout_overrides_deserialize_from_module_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.json");
+
+        // Defaults when Nix option defaults (or omitted fields) are used.
+        let cfg = super::for_tests(dir.path());
+        assert_eq!(cfg.command_timeout(), Duration::from_secs(600));
+        assert_eq!(cfg.transfer_timeout(), Duration::from_secs(3600));
+
+        let text = serde_json::json!({
+            "name": "box-backup",
+            "host": "box",
+            "state": dir.path(),
+            "repository": "rclone:offsite:backups/box",
+            "passwordFile": "/run/secrets/backup-password",
+            "rcloneConfigFile": dir.path().join("secret.conf"),
+            "snapshots": "autosnap_*_hourly",
+            "datasets": ["rpool/safe/data"],
+            "excludeFile": "/nix/store/x-exclude",
+            "drill": ["/data/dev/src/box"],
+            "keep": {"hourly": 48, "daily": 30},
+            "verifyDays": 30,
+            "packSize": 64,
+            "staleAfter": 6,
+            "scratch": "/data/scratch",
+            "proj": "/nix/store/x-proj/bin/proj",
+            "project": "box",
+            "owner": "Sam",
+            "notify": "/nix/store/x-notify/bin/box-notify",
+            "user": "dev",
+            "sudo": "/run/wrappers/bin/sudo",
+            "path": "/nix/store/x-restic/bin",
+            "commandTimeoutSecs": 900,
+            "transferTimeoutSecs": 14400
+        })
+        .to_string();
+        fs::write(&path, text).unwrap();
+        let overridden = Config::read(&path).unwrap();
+        assert_eq!(overridden.command_timeout(), Duration::from_secs(900));
+        assert_eq!(overridden.transfer_timeout(), Duration::from_secs(14400));
+    }
 }

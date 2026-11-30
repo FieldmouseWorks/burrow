@@ -66,14 +66,14 @@ fn mount_all(run: &Run, args: &[OsString]) -> Result<Command, String> {
     for d in ["state", "tmp", "drill"] {
         dir(&ns.join(d))?;
     }
-    let password = ns.join("password");
-    File::create(&password).map_err(|e| format!("{}: {e}", password.display()))?;
+    let mount_target = ns.join("password");
+    File::create(&mount_target).map_err(|e| format!("{}: {e}", mount_target.display()))?;
     let tmp = std::env::var_os("TMPDIR")
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "/tmp".into());
     bind_mount(run, &cfg.state, &ns.join("state"))?;
     bind_mount(run, Path::new(&tmp), &ns.join("tmp"))?;
-    bind_mount(run, &cfg.password_file, &password)?;
+    bind_mount(run, &cfg.password_file, &mount_target)?;
     if let Some(d) = bind {
         bind_mount(run, Path::new(d), &ns.join("drill"))?;
     }
@@ -87,7 +87,7 @@ fn mount_all(run: &Run, args: &[OsString]) -> Result<Command, String> {
     }
     let mut c = run.command(program);
     c.args(cmd_args)
-        .envs(restic_env(cfg, &ns.join("state"), &password))
+        .envs(restic_env(cfg, &ns.join("state"), &mount_target))
         .env("TMPDIR", ns.join("tmp"));
     Ok(c)
 }
