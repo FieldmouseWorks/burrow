@@ -115,6 +115,15 @@ An issue's record is the same shape with the inbox's stages (unseen and why,
 sorting, planned, ready, working, answered, closed). An issue the inbox
 never enrolled has a record that says so and why, never nothing.
 
+A job pruned once it has been over for `proj.pruneAfterDays`
+(`crates/burrow-proj/src/prune.rs`) keeps its record as one line of
+`jobs/.pruned/pruned-YYYY-MM.jsonl`: its stage is its outcome, with nothing held,
+and `proj state`, `lifecycle`, `find`, `why` and `log` print that line as
+they'd print the record. From then on the line is the job's record. A
+correction (`proj pruned ID ...`) is a later line for the same id, saying
+who wrote it and when, and supersedes it. While the job's folder is there,
+the folder is the record.
+
 ### 2. A wait is a type that says what ends it
 
 `Wait` is closed: one variant per thing that can end a wait, and no path

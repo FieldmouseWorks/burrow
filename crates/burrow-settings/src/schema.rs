@@ -146,6 +146,7 @@ const REPOS: Kind = Kind::List(&Kind::Repo);
 const LANDING_OWNER: Kind = Kind::OneOf(&["conaryd"]);
 const MINUTES: Kind = Kind::Count { min: 1 };
 const SLOTS: Kind = Kind::Count { min: 1 };
+const DAYS: Kind = Kind::Count { min: 1 };
 const ENGINE: Kind = Kind::Engine;
 const DRAIN: Kind = Kind::Maybe(&ENGINE);
 const MAYBE_TEXT: Kind = Kind::Maybe(&Kind::Text);
@@ -439,6 +440,13 @@ pub static SETTINGS: &[Setting] = &[
         Is("2"),
         "proj",
         "How many Claude turns run at once while the line from a usage hold drains after its reset.",
+    ),
+    flake(
+        "proj.pruneAfterDays",
+        &DAYS,
+        Is("14"),
+        "proj",
+        "How long after a job ends its folders are kept. Past it, a job that holds nothing open and no inbox record names is pruned (proj _prune, at each turn's end): one line of jobs/.pruned keeps what it was, and it reads as the ended job it was. Never one with a turn in an API credit's cycle.",
     ),
     flake(
         "proj.usage.paid",

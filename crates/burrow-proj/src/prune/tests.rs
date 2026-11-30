@@ -1,0 +1,386 @@
+use super::*;
+use crate::config::tests::example;
+use serde_json::json;
+
+struct Rig {
+    tmp: tempfile::TempDir,
+    cfg: Config,
+}
+
+/// proj's folders in a temporary one, and a systemctl that says a unit is
+/// up when `up` lists it.
+fn rig() -> Rig {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let systemctl = root.join("systemctl");
+    burrow_test::executable(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+up='{up}'
+for a in "$@"; do last=$a; done
+for a in "$@"; do case "$a" in
+ list-units) [ -f "$up" ] && sed 's/$/ loaded active running x/' "$up"; exit 0 ;;
+ is-active) [ -f "$up" ] && grep -qxF "$last" "$up"; exit $? ;;
+ show) exit 0 ;;
+esac; done
+exit 0
+"#,
+            up = root.join("up").display()
+        ),
+    );
+    let mut value = example();
+    value["jobs"] = json!(root.join("jobs"));
+    value["hostState"] = json!(root.join("control"));
+    value["inbox"]["state"] = json!(root.join("inbox"));
+    value["settings"]["overlay"] = json!(root.join("overlay.json"));
+    value["tools"]["systemctl"] = json!(systemctl);
+    for d in ["jobs", "control", "inbox"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    Rig {
+        cfg: serde_json::from_value(value).unwrap(),
+        tmp,
+    }
+}
+
+static TAGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A job started `started` days ago whose one turn ended `done`, its
+/// history saying so, `ended` days ago.
+fn ended(r: &Rig, started: i64, ended: i64) -> String {
+    let at = now() - started * DAY;
+    let when = jiff::Timestamp::from_second(at)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string();
+    let n = TAGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("web-{when}-T{n:03}");
+    let job = Job::new(&r.cfg, &id);
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.dir.join("turns"), "1\n").unwrap();
+    fs::write(job.dir.join("1.outcome"), "done\n").unwrap();
+    fs::write(job.dir.join("1.jsonl"), "{}\n").unwrap();
+    fs::write(job.dir.join("project"), "web\n").unwrap();
+    fs::write(
+        job.dir.join("link"),
+        "https://github.com/sam/web/issues/7\n",
+    )
+    .unwrap();
+    fs::create_dir_all(job.dir.join("engine-home/deep")).unwrap();
+    fs::write(job.dir.join("engine-home/deep/big"), "bytes").unwrap();
+    crate::ask::ensure(&job).unwrap();
+    let end = now() - ended * DAY;
+    fs::write(
+        crate::ask::host_path(&job, "history"),
+        format!(
+            "{}\t\tqueued\tturn 1 started\n{end}\tqueued\tdone\tits turn ended\n",
+            at
+        ),
+    )
+    .unwrap();
+    id
+}
+
+fn control(r: &Rig, id: &str) -> PathBuf {
+    crate::ask::control_root(&r.cfg).join(id)
+}
+
+fn pass_now(r: &Rig) -> Report {
+    let report = pass(&r.cfg, false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    report
+}
+
+#[test]
+fn an_ended_job_past_the_age_is_pruned_and_one_inside_it_kept() {
+    let r = rig();
+    let old = ended(&r, 20, 19);
+    let recent = ended(&r, 20, 5);
+    let young = ended(&r, 2, 1);
+    let report = pass_now(&r);
+    assert_eq!(report.pruned, 1);
+    assert!(!r.cfg.jobs.join(&old).exists());
+    assert!(!control(&r, &old).exists(), "the control folder follows");
+    assert_eq!(fs::read_dir(r.cfg.jobs.join(ASIDE)).unwrap().count(), 0);
+    let line = kept(&r.cfg, &old).unwrap();
+    assert_eq!(line.outcome, "done");
+    assert_eq!(
+        line.link.as_deref(),
+        Some("https://github.com/sam/web/issues/7")
+    );
+    assert_eq!(line.by, PASS);
+    for id in [&recent, &young] {
+        assert!(r.cfg.jobs.join(id).is_dir());
+        assert!(control(&r, id).is_dir());
+    }
+    assert_eq!(report.kept.get(&Why::Recent), Some(&1));
+}
+
+#[test]
+fn a_job_at_work_or_held_is_kept_whatever_its_age() {
+    let r = rig();
+    let running = ended(&r, 40, 30);
+    fs::write(
+        r.tmp.path().join("up"),
+        format!("{}\n", Job::new(&r.cfg, &running).unit()),
+    )
+    .unwrap();
+    let awaiting = ended(&r, 40, 30);
+    fs::write(
+        Job::new(&r.cfg, &awaiting).dir.join("await"),
+        "sam/web#8\t100\t\n",
+    )
+    .unwrap();
+    let parked = ended(&r, 40, 30);
+    fs::write(
+        crate::policy::path(&Job::new(&r.cfg, &parked), "park"),
+        "{}",
+    )
+    .unwrap();
+    let watched = ended(&r, 40, 30);
+    fs::create_dir_all(r.cfg.jobs.join(".waits-held")).unwrap();
+    fs::write(r.cfg.jobs.join(".waits-held").join(&watched), "").unwrap();
+    let named = ended(&r, 40, 30);
+    fs::create_dir_all(r.tmp.path().join("inbox/sam_web-7")).unwrap();
+    fs::write(
+        r.tmp.path().join("inbox/sam_web-7/job"),
+        format!("{named}\n"),
+    )
+    .unwrap();
+    let report = pass_now(&r);
+    assert_eq!(report.pruned, 0, "{report:?}");
+    for id in [&running, &awaiting, &parked, &watched, &named] {
+        assert!(r.cfg.jobs.join(id).is_dir(), "{id} went");
+        assert!(kept(&r.cfg, id).is_none());
+    }
+}
+
+#[test]
+fn a_kept_back_job_is_not_read_again_until_it_is_due() {
+    let r = rig();
+    let awaiting = ended(&r, 40, 30);
+    fs::write(
+        Job::new(&r.cfg, &awaiting).dir.join("await"),
+        "sam/web#8\t100\t\n",
+    )
+    .unwrap();
+    ended(&r, 40, 3);
+    let first = pass_now(&r);
+    assert_eq!(first.kept.values().sum::<usize>(), 2);
+    let again = pass_now(&r);
+    assert_eq!((again.not_due, again.kept.len()), (2, 0), "{again:?}");
+}
+
+#[test]
+fn a_pruned_job_reads_as_the_ended_job_it_was_by_id_and_by_key() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    fs::create_dir_all(r.cfg.jobs.join(".keys")).unwrap();
+    std::os::unix::fs::symlink(&id, r.cfg.jobs.join(".keys").join("fix+sam+web+7")).unwrap();
+    let before = (
+        job.lifecycle().unwrap(),
+        job.state(),
+        job.at_work().unwrap(),
+    );
+    let stage = crate::record::derive(&job).json(&id)["stage"].clone();
+    pass_now(&r);
+    assert!(!job.dir.exists());
+    let after = (
+        job.lifecycle().unwrap(),
+        gone(&r.cfg, &id).unwrap().outcome,
+        job.at_work().unwrap(),
+    );
+    assert_eq!(before, after);
+    assert_eq!(gone(&r.cfg, &id).unwrap().why_json()["stage"], stage);
+    assert_eq!(
+        crate::cmd::find(&r.cfg, "fix/sam/web/7")
+            .unwrap()
+            .as_deref(),
+        Some(id.as_str())
+    );
+    assert!(
+        r.cfg
+            .jobs
+            .join(".keys/fix+sam+web+7")
+            .symlink_metadata()
+            .is_ok(),
+        "its key stays"
+    );
+}
+
+#[test]
+fn a_reply_to_a_pruned_job_refuses_and_puts_back_nothing() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    pass_now(&r);
+    let said = crate::cmd::reply(&r.cfg, &id, "one more thing", false, None).unwrap_err();
+    let said = said.say.unwrap_or_default();
+    assert!(
+        said.contains("pruned on") && said.contains("issues/7"),
+        "{said}"
+    );
+    for stop in ["stop", "withdraw"] {
+        let _ = crate::cmd::dispatch(&r.cfg, &[stop.into(), id.clone()]);
+    }
+    assert!(!r.cfg.jobs.join(&id).exists());
+    assert!(!control(&r, &id).exists());
+}
+
+#[test]
+fn a_waiter_on_the_lock_finds_the_job_pruned() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    let held = job.lock().unwrap();
+    let waiter = std::thread::spawn({
+        let cfg = r.cfg.clone();
+        let id = id.clone();
+        move || Job::new(&cfg, &id).lock().map(drop)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    fs::rename(&job.dir, r.tmp.path().join("elsewhere")).unwrap();
+    drop(held);
+    let err = waiter.join().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!job.dir.exists(), "nothing put it back");
+}
+
+#[test]
+fn a_busy_job_is_left_for_the_next_pass_without_waiting() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let held = Job::new(&r.cfg, &id).lock().unwrap();
+    let report = pass_now(&r);
+    assert_eq!((report.busy, report.pruned), (1, 0));
+    drop(held);
+    assert_eq!(pass_now(&r).pruned, 1);
+}
+
+#[test]
+fn a_crash_after_the_line_leaves_the_folder_read_and_writes_no_second_line() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    let record = crate::record::derive(&job);
+    let line = Pruned::of(&job, &record, now() - 19 * DAY, now());
+    let store = Store::new(&r.cfg);
+    store.append(&line, &store.lock().unwrap()).unwrap();
+    // The folder is there, so it's what's read.
+    assert!(gone(&r.cfg, &id).is_none());
+    assert_eq!(job.lifecycle().unwrap().0, "done");
+    assert_eq!(pass_now(&r).pruned, 1);
+    let lines = fs::read_to_string(
+        r.cfg
+            .jobs
+            .join(DIR)
+            .join(format!("pruned-{}.jsonl", started(&id).unwrap().1)),
+    )
+    .unwrap();
+    assert_eq!(lines.lines().filter(|l| l.contains(&id)).count(), 1);
+}
+
+#[test]
+fn what_was_set_aside_is_removed_by_the_next_pass() {
+    let r = rig();
+    let aside = r.cfg.jobs.join(ASIDE).join("web-20250101-000000-left");
+    fs::create_dir_all(aside.join("engine-home")).unwrap();
+    let control_aside = control(&r, ASIDE).join("web-20250101-000000-left");
+    fs::create_dir_all(&control_aside).unwrap();
+    pass_now(&r);
+    assert!(!aside.exists() && !control_aside.exists());
+}
+
+#[test]
+fn a_correction_is_a_line_of_its_own_that_supersedes() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    pass_now(&r);
+    let said = command(
+        &r.cfg,
+        &[
+            id.clone(),
+            "--outcome".into(),
+            "failed".into(),
+            "--note".into(),
+            "Its PR was reverted.".into(),
+        ],
+    )
+    .unwrap();
+    assert!(said.contains("\"by\":\"proj pruned\""), "{said}");
+    let line = kept(&r.cfg, &id).unwrap();
+    assert_eq!(
+        (line.outcome.as_str(), line.by.as_str()),
+        ("failed", CORRECTION)
+    );
+    assert_eq!(Job::new(&r.cfg, &id).lifecycle().unwrap().0, "failed");
+    assert!(
+        command(
+            &r.cfg,
+            &[
+                "web-20250101-000000-none".into(),
+                "--note".into(),
+                "x".into()
+            ]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_job_with_a_turn_in_the_credit_cycle_is_kept() {
+    let r = rig();
+    let day = |ago: i64| {
+        jiff::Timestamp::from_second(now() - ago * DAY)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%d")
+            .to_string()
+    };
+    fs::write(
+        r.tmp.path().join("overlay.credit.json"),
+        format!(
+            r#"{{"credit":{{"budgetUsd":100,"renews":"{}","monthlyUsd":100,"reserveUsd":0,"since":{}}}}}"#,
+            day(25),
+            now() - 30 * DAY
+        ),
+    )
+    .unwrap();
+    let in_cycle = ended(&r, 22, 20);
+    let before = ended(&r, 40, 27);
+    let report = pass_now(&r);
+    assert!(r.cfg.jobs.join(&in_cycle).is_dir(), "{report:?}");
+    assert!(!r.cfg.jobs.join(&before).exists());
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let report = pass(&r.cfg, true).unwrap();
+    assert_eq!(report.pruned, 1);
+    assert!(r.cfg.jobs.join(&id).is_dir());
+    assert!(!r.cfg.jobs.join(DIR).exists());
+}
+
+#[test]
+fn an_empty_jobs_folder_with_no_record_yet_is_a_pass() {
+    let r = rig();
+    assert_eq!(pass_now(&r).pruned, 0);
+}
+
+#[test]
+fn an_id_says_when_its_job_started() {
+    assert!(started("web-20261101-015927-K1Wt").is_some_and(|(_, m)| m == "2026-11"));
+    assert!(started("my-app-20261101-015927-K1Wt").is_some());
+    for bad in [
+        "20261101-015927-K1Wt",
+        "web-2026110-015927-K1Wt",
+        "web-20261101-015927-K1",
+        "web",
+    ] {
+        assert!(started(bad).is_none(), "{bad}");
+    }
+}

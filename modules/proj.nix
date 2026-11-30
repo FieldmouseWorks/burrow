@@ -194,6 +194,7 @@ let
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
     usagePaid = cfg.usage.paid;
     usageTrickle = cfg.usageTrickle;
+    pruneAfterDays = cfg.pruneAfterDays;
     inherit oldConfig;
     # A path, not the file: the flake's values include ones that run proj
     # (a repo's proofRuns), so proj's config can't hold them.
@@ -361,6 +362,20 @@ in
         says queued), so a launcher can hand over as much work as it likes.
         Each headless Claude holds a few GB. One more, run `--unstick` (the
         stuck issue's, `inbox.unstickLabel`), has a slot of its own besides.
+      '';
+    };
+    pruneAfterDays = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 14;
+      description = ''
+        Days after a job ends that its folder, and its control folder, are
+        kept. Past them, an ended job that holds nothing open (no question,
+        await, transfer or usage reset), that the stall watchdog doesn't
+        hold and no inbox record names, is pruned at the next turn's end
+        (proj-prune): a line of jobs/.pruned keeps its outcome, link and
+        last turn, and `proj lifecycle`, `state`, `find`, `why` and `log`
+        answer from it as for the ended job it was. A job with a turn in an
+        API credit's current cycle is kept, as its meter counts it.
       '';
     };
     usageTrickle = lib.mkOption {
@@ -703,6 +718,17 @@ in
           TimeoutStartSec = "infinity";
         };
       };
+      # A finished job's folders, once they've aged out (prune.rs).
+      proj-prune = {
+        description = "Prune proj jobs that ended more than ${toString cfg.pruneAfterDays} days ago";
+        serviceConfig = {
+          Type = "oneshot";
+          User = user;
+          ExecStart = "${proj}/bin/proj _prune";
+          Nice = 19;
+          IOSchedulingClass = "idle";
+        };
+      };
       burrow-settings-reconcile = {
         description = "Vacate and restore repository work from live settings";
         restartIfChanged = false;
@@ -724,6 +750,14 @@ in
     # that started them.
     users.users.${user}.linger = lib.mkDefault true;
 
+    # A finished job's folders, once they've aged out (prune.rs): kicked at
+    # each turn's end (proj _ended), and by the events catch-up.
+    burrow.events.handlers.proj-prune = {
+      events = [ ];
+      repos = [ ];
+      perRepo = false;
+      unit = "proj-prune";
+    };
     # Jobs that ended their turn waiting on GitHub (proj await) get the next
     # one when what they wait on changes, so waiting holds no slot. A PR's or
     # issue's events start the look at its repo (proj-watch@OWNER-REPO), and so

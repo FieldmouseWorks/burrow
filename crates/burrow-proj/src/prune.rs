@@ -1,0 +1,570 @@
+//! A finished job's folders, pruned once it has been over for
+//! `proj.pruneAfterDays` (burrow#1692): its folder in the jobs folder and
+//! its control folder both go, and what's worth keeping stays as one line
+//! of the kept record (`.pruned/pruned-YYYY-MM.jsonl`, by the month in its
+//! id: named so the retry watcher's queue arm, which takes any name that
+//! starts with a digit and holds a dash, doesn't wake on each line).
+//! A pruned job reads as the ended job it was, by id and by key: `proj
+//! lifecycle`, `state`, `find`, `why` and `log` answer from its line, and its
+//! key's link stays. While its folder is there, the folder is what's read.
+//!
+//! A job is pruned only when it's ended and holds nothing open (its record's
+//! [`crate::record::Record::at_work`]), its unit isn't up, the watchdog
+//! doesn't hold it, no inbox record names it, and its own record says it
+//! ended before the cutoff (`now - pruneAfterDays`, and never after the
+//! start of an API credit's cycle, whose meter counts every turn in it).
+//! Nothing that can't be dated by its id is ever pruned.
+//!
+//! The pass (`proj _prune`, run by proj-prune at each turn's end and the
+//! events catch-up) tries each candidate's lock and leaves a busy one for
+//! the next pass, so no turn waits for it. A job it kept back is looked at
+//! again only once that could change (`kept-back.json`): when it would be
+//! old enough, or in an hour for one still at work.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::held::Held;
+use crate::job::Job;
+use crate::record::JobFile;
+use crate::{now, read};
+
+/// The kept record's folder, in the jobs folder.
+pub(crate) const DIR: &str = ".pruned";
+/// Where a folder goes on its way out, in the jobs folder and the control
+/// root: every walker of either skips a name with a dot.
+const ASIDE: &str = ".pruning";
+/// A folder that couldn't be removed, left in [`ASIDE`] for a person.
+const STUCK: &str = ".stuck-";
+/// Which jobs the last pass kept back, and when each is worth a look again.
+const KEPT_BACK: &str = "kept-back.json";
+/// Who the pass's own lines are by.
+const PASS: &str = "proj _prune";
+/// Who a correction's are by.
+pub(crate) const CORRECTION: &str = "proj pruned";
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+
+/// What's kept of a pruned job: one line of the kept record. A later line
+/// for the same id supersedes an earlier one ([`kept`]), so a correction is
+/// a line of its own, saying who wrote it and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pruned {
+    pub id: String,
+    pub project: Option<String>,
+    pub role: Option<String>,
+    /// The issue or PR it worked on.
+    pub link: Option<String>,
+    /// Its latest turn.
+    pub turn: Option<String>,
+    /// How that turn ended: what `proj state` said of it.
+    pub outcome: String,
+    /// When it started, as its id says.
+    pub started: Option<i64>,
+    /// When it ended, as its own record said.
+    pub ended: i64,
+    /// When its folders went.
+    pub pruned: i64,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub session: Option<String>,
+    /// Who wrote this line: the pass, or a correction.
+    pub by: String,
+    /// When this line was written.
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Pruned {
+    fn of(job: &Job, record: &crate::record::Record, ended: i64, now: i64) -> Self {
+        let json = record.json(job.id);
+        let turn = |k: &str| {
+            json["turn"][k]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| json["turn"][k].as_u64().map(|n| n.to_string()))
+        };
+        Self {
+            id: job.id.to_owned(),
+            project: read(&job.file(JobFile::Project)),
+            role: read(&job.file(JobFile::Role)),
+            link: read(&job.file(JobFile::Link)),
+            turn: turn("n").or_else(|| job.turns()),
+            outcome: json["stage"].as_str().unwrap_or("failed").to_owned(),
+            started: started(job.id).map(|(t, _)| t),
+            ended,
+            pruned: now,
+            engine: turn("engine"),
+            model: turn("model"),
+            effort: turn("effort"),
+            session: turn("session"),
+            by: PASS.into(),
+            at: now,
+            note: None,
+        }
+    }
+
+    /// What `proj log` and `proj why` say of it.
+    pub fn says(&self) -> String {
+        let mut out = format!(
+            "{} ended {} on {} and was pruned on {}.",
+            self.id,
+            self.outcome,
+            day(self.ended),
+            day(self.pruned)
+        );
+        if let Some(link) = &self.link {
+            out.push_str(&format!(" It worked on {link}."));
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" {note}"));
+        }
+        if self.by != PASS {
+            out.push_str(&format!(" (Corrected by {} on {}.)", self.by, day(self.at)));
+        }
+        out.push('\n');
+        out
+    }
+
+    /// `proj why --json`'s shape, as its readers read a record: the stage,
+    /// no deadline, no ends, the latest turn, and the line itself.
+    pub fn why_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "stage": self.outcome,
+            "wait": [],
+            "overdue_at": null,
+            "ends": [],
+            "turn": self.turn.as_ref().map(|n| serde_json::json!({
+                "n": n.parse::<u64>().ok(), "engine": self.engine, "model": self.model,
+                "effort": self.effort, "session": self.session,
+            })),
+            "pruned": self,
+        })
+    }
+}
+
+/// A day and time, in UTC.
+fn day(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| at.to_string())
+}
+
+/// When job `id` started, by its id (`NAME-YYYYMMDD-HHMMSS-TAG`, local
+/// time), and its month (`YYYY-MM`), the kept record's file for it. None for
+/// an id that doesn't say: such a job is never pruned.
+pub(crate) fn started(id: &str) -> Option<(i64, String)> {
+    let mut parts = id.rsplitn(4, '-');
+    let tag = parts.next()?;
+    let time = parts.next()?;
+    let date = parts.next()?;
+    parts.next().filter(|name| !name.is_empty())?;
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if tag.len() != 4 || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if !digits(date, 8) || !digits(time, 6) {
+        return None;
+    }
+    let at = jiff::tz::TimeZone::system()
+        .to_timestamp(
+            jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", format!("{date}-{time}")).ok()?,
+        )
+        .ok()?
+        .as_second();
+    Some((at, format!("{}-{}", &date[..4], &date[4..6])))
+}
+
+/// The kept record: a file a month of JSON lines, and its lock, which the
+/// pass and a correction take to write.
+struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    fn new(cfg: &Config) -> Self {
+        Self {
+            dir: cfg.jobs.join(DIR),
+        }
+    }
+
+    fn lock(&self) -> io::Result<Held> {
+        fs::create_dir_all(&self.dir)?;
+        Held::lock(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(".lock"))?,
+        )
+    }
+
+    /// Job `id`'s latest line, if it has one.
+    fn latest(&self, id: &str) -> io::Result<Option<Pruned>> {
+        let Some((_, month)) = started(id) else {
+            return Ok(None);
+        };
+        let text = match fs::read_to_string(self.dir.join(format!("pruned-{month}.jsonl"))) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // The latest line for it wins: read from the end.
+        Ok(text
+            .lines()
+            .rev()
+            .filter_map(|l| serde_json::from_str::<Pruned>(l).ok())
+            .find(|p| p.id == id))
+    }
+
+    /// Adds `line`, under the store's lock (`_held`).
+    fn append(&self, line: &Pruned, _held: &Held) -> io::Result<()> {
+        let (_, month) = started(&line.id)
+            .ok_or_else(|| io::Error::other(format!("{}: no date in its id", line.id)))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(format!("pruned-{month}.jsonl")))?;
+        f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())
+    }
+
+    fn kept_back(&self) -> BTreeMap<String, i64> {
+        fs::read(self.dir.join(KEPT_BACK))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn keep_back(&self, kept: &BTreeMap<String, i64>) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        crate::swap(&self.dir.join(KEPT_BACK), &serde_json::to_string(kept)?)
+    }
+}
+
+/// Job `id`'s kept line, when it's been pruned: what reads it once its
+/// folder is gone. Never asked while its folder is there, which wins.
+pub fn kept(cfg: &Config, id: &str) -> Option<Pruned> {
+    Store::new(cfg).latest(id).ok().flatten()
+}
+
+/// Whether job `id` has been pruned: its folder gone and its line there.
+pub fn gone(cfg: &Config, id: &str) -> Option<Pruned> {
+    if Job::new(cfg, id).dir.is_dir() {
+        None
+    } else {
+        kept(cfg, id)
+    }
+}
+
+/// Why the pass kept a job back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Why {
+    /// Its unit is up.
+    Up,
+    /// The stall watchdog has it (`.waits` or `.waits-held`).
+    Watched,
+    /// An inbox record names it.
+    Inbox,
+    /// It's parked, queued or running, or holds something open.
+    AtWork,
+    /// Its record couldn't be read.
+    Unread,
+    /// Nothing says when it ended.
+    NoEnd,
+    /// It ended too recently.
+    Recent,
+}
+
+enum Verdict {
+    Prune(Box<Pruned>),
+    /// Kept, and not worth another look before then.
+    Keep(Why, i64),
+}
+
+/// What a pass found and did.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub pruned: usize,
+    /// Kept back this pass, by why.
+    pub kept: BTreeMap<Why, usize>,
+    /// Kept back by an earlier pass and not yet worth another look.
+    pub not_due: usize,
+    /// Its lock busy: left for the next pass.
+    pub busy: usize,
+    /// Jobs younger than the cutoff, or with no date in their id.
+    pub young: usize,
+    pub failed: Vec<String>,
+}
+
+impl Report {
+    pub fn says(&self) -> String {
+        let kept: Vec<String> = self
+            .kept
+            .iter()
+            .map(|(w, n)| format!("{w:?} {n}"))
+            .collect();
+        format!(
+            "pruned {}, kept {} ({}), not due {}, busy {}, young {}, failed {}\n",
+            self.pruned,
+            self.kept.values().sum::<usize>(),
+            kept.join(", "),
+            self.not_due,
+            self.busy,
+            self.young,
+            self.failed.len()
+        )
+    }
+}
+
+/// What a pass looks at each candidate with, read once.
+struct Look {
+    cutoff: i64,
+    age: i64,
+    now: i64,
+    up: std::collections::HashSet<String>,
+    inbox: BTreeSet<String>,
+}
+
+/// One pass: prunes what has aged out. `dry` only says what it would do:
+/// it takes no lock and writes nothing of its own.
+pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
+    let now = now();
+    let age = i64::from(cfg.prune_after_days) * DAY;
+    let mut cutoff = now - age;
+    if let Some(settings) = &cfg.settings
+        && let Some(credit) = settings.credit()?
+    {
+        cutoff = cutoff.min(credit.cycle(now)?.start);
+    }
+    let store = Store::new(cfg);
+    let mut report = Report::default();
+    if !dry {
+        for root in [cfg.jobs.clone(), crate::ask::control_root(cfg)] {
+            finish(&root.join(ASIDE), &mut report);
+        }
+    }
+    let look = Look {
+        cutoff,
+        age,
+        now,
+        up: crate::systemd::up(cfg, "proj-*.service")
+            .ok_or("could not list the job units that are up")?,
+        inbox: inbox_jobs(cfg),
+    };
+    let was = store.kept_back();
+    let mut kept_back = BTreeMap::new();
+    let mut ids: Vec<String> = fs::read_dir(&cfg.jobs)
+        .map_err(|e| format!("{}: {e}", cfg.jobs.display()))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    ids.sort();
+    for id in ids {
+        if started(&id).is_none_or(|(at, _)| at > cutoff) {
+            report.young += 1;
+            continue;
+        }
+        if let Some(&due) = was.get(&id)
+            && due > now
+        {
+            kept_back.insert(id, due);
+            report.not_due += 1;
+            continue;
+        }
+        let job = Job::new(cfg, &id);
+        let held = if dry {
+            None
+        } else {
+            let lock = match job.try_lock_existing() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => job.try_lock(),
+                lock => lock,
+            };
+            match lock {
+                Ok(Some(held)) => Some(held),
+                Ok(None) => {
+                    report.busy += 1;
+                    continue;
+                }
+                Err(e) => {
+                    report.failed.push(format!("{id}: {e}"));
+                    continue;
+                }
+            }
+        };
+        match judge(&job, &look) {
+            Verdict::Keep(why, due) => {
+                *report.kept.entry(why).or_default() += 1;
+                kept_back.insert(id, due);
+            }
+            Verdict::Prune(line) => match held {
+                None => report.pruned += 1,
+                Some(held) => match prune(cfg, &store, &job, &line, held) {
+                    Ok(()) => report.pruned += 1,
+                    Err(e) => report.failed.push(format!("{id}: {e}")),
+                },
+            },
+        }
+    }
+    if !dry {
+        store.keep_back(&kept_back).map_err(|e| e.to_string())?;
+    }
+    Ok(report)
+}
+
+/// Whether `job` is pruned now, or kept back and till when. Only reads.
+fn judge(job: &Job, look: &Look) -> Verdict {
+    let soon = look.now + HOUR;
+    if look.up.contains(&job.unit()) {
+        return Verdict::Keep(Why::Up, soon);
+    }
+    let watched = [".waits", ".waits-held"]
+        .iter()
+        .any(|d| job.cfg.jobs.join(d).join(job.id).exists());
+    if watched {
+        return Verdict::Keep(Why::Watched, soon);
+    }
+    if look.inbox.contains(job.id) {
+        return Verdict::Keep(Why::Inbox, soon);
+    }
+    let record = crate::record::derive(job);
+    match record.at_work(look.now) {
+        Err(_) => return Verdict::Keep(Why::Unread, look.now + DAY),
+        Ok(true) => return Verdict::Keep(Why::AtWork, soon),
+        Ok(false) => (),
+    }
+    let Some(ended) = crate::record::end_recorded(job) else {
+        return Verdict::Keep(Why::NoEnd, look.now + DAY);
+    };
+    if ended > look.cutoff {
+        return Verdict::Keep(Why::Recent, (ended + look.age).max(soon));
+    }
+    Verdict::Prune(Box::new(Pruned::of(job, &record, ended, look.now)))
+}
+
+/// Writes `line` (unless an earlier pass already did, and crashed before
+/// the folder went), then sets the job's folder aside under its lock
+/// (`held`), then its control folder, and removes both. Whoever waited on the
+/// lock finds the folder gone ([`Job::lock`]).
+fn prune(cfg: &Config, store: &Store, job: &Job, line: &Pruned, held: Held) -> io::Result<()> {
+    {
+        let written = store.lock()?;
+        if store.latest(job.id)?.is_none_or(|l| l.by != PASS) {
+            store.append(line, &written)?;
+        }
+    }
+    let aside = cfg.jobs.join(ASIDE);
+    fs::create_dir_all(&aside)?;
+    fs::rename(&job.dir, aside.join(job.id))?;
+    drop(held);
+    let root = crate::ask::control_root(cfg);
+    let control = root.join(job.id);
+    let control_aside = root.join(ASIDE);
+    if control.is_dir() {
+        fs::create_dir_all(&control_aside)?;
+        fs::rename(&control, control_aside.join(job.id))?;
+    }
+    let mut report = Report::default();
+    finish(&aside, &mut report);
+    finish(&control_aside, &mut report);
+    match report.failed.first() {
+        None => Ok(()),
+        Some(e) => Err(io::Error::other(e.clone())),
+    }
+}
+
+/// Removes what's set aside in `aside`. One that can't be removed is left
+/// there, renamed [`STUCK`], and not tried again.
+fn finish(aside: &Path, report: &mut Report) {
+    let Ok(entries) = fs::read_dir(aside) else {
+        return;
+    };
+    for e in entries.filter_map(Result::ok) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(STUCK) {
+            continue;
+        }
+        if let Err(err) = fs::remove_dir_all(e.path()) {
+            report.failed.push(format!("{}: {err}", e.path().display()));
+            let _ = fs::rename(e.path(), aside.join(format!("{STUCK}{name}")));
+        }
+    }
+}
+
+/// The jobs an inbox record names (a `job` file anywhere in its state).
+fn inbox_jobs(cfg: &Config) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Some(inbox) = &cfg.inbox else {
+        return found;
+    };
+    let mut dirs = vec![inbox.state.clone()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.filter_map(Result::ok) {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                dirs.push(e.path());
+            } else if e.file_name() == "job"
+                && let Some(id) = read(&e.path()).filter(|id| !id.is_empty())
+            {
+                found.insert(id);
+            }
+        }
+    }
+    found
+}
+
+/// `proj pruned ID [--outcome WORD] [--link URL] [--note TEXT]`: job ID's
+/// kept line, or a correction of it, written as a line of its own under the
+/// store's lock, by [`CORRECTION`], now.
+pub fn command(cfg: &Config, args: &[String]) -> Result<String, String> {
+    let usage = "usage: proj pruned ID [--outcome WORD] [--link URL] [--note TEXT]";
+    let id = args.first().ok_or(usage)?;
+    let store = Store::new(cfg);
+    let mut changes = args[1..].chunks(2);
+    if args.len() == 1 {
+        return match store.latest(id).map_err(|e| e.to_string())? {
+            Some(line) => Ok(format!(
+                "{}\n",
+                serde_json::to_string(&line).map_err(|e| e.to_string())?
+            )),
+            None => Err(format!("{id} has no kept line")),
+        };
+    }
+    let written = store.lock().map_err(|e| e.to_string())?;
+    let mut line = store
+        .latest(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{id} has no kept line to correct"))?;
+    for pair in changes.by_ref() {
+        let [flag, value] = pair else {
+            return Err(usage.into());
+        };
+        match flag.as_str() {
+            "--outcome" => line.outcome = value.clone(),
+            "--link" => line.link = Some(value.clone()),
+            "--note" => line.note = Some(value.clone()),
+            _ => return Err(usage.into()),
+        }
+    }
+    line.by = CORRECTION.into();
+    line.at = now();
+    store.append(&line, &written).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string(&line).map_err(|e| e.to_string())?
+    ))
+}
+
+#[cfg(test)]
+mod tests;
