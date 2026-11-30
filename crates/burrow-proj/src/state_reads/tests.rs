@@ -369,3 +369,45 @@ fn confined_writes_and_remove_any_clear_obstructing_directories_without_followin
         "untouched\n"
     );
 }
+
+#[test]
+fn confined_restoration_clears_unreadable_nested_directory_obstructions() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+
+    let protected = p.join("protected-host-dir");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("keep"), "untouched\n").unwrap();
+
+    let dir = p.join("job");
+    fs::create_dir(&dir).unwrap();
+
+    let timeout = dir.join("timeout");
+    fs::create_dir_all(timeout.join("nested")).unwrap();
+    fs::write(timeout.join("nested/junk"), "noise").unwrap();
+    symlink(&protected, timeout.join("escape")).unwrap();
+    burrow_test::permissions(timeout.join("nested"), 0o000);
+    burrow_test::permissions(&timeout, 0o000);
+
+    crate::state_reads::write_public_replacing_dir(&timeout, "30m\n").unwrap();
+    assert!(timeout.is_file() && !timeout.is_dir());
+    assert_eq!(fs::read_to_string(&timeout).unwrap(), "30m\n");
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+
+    let idle = dir.join("idle");
+    fs::create_dir_all(idle.join("nested")).unwrap();
+    fs::write(idle.join("nested/file"), "junk").unwrap();
+    symlink(&protected, idle.join("escape")).unwrap();
+    burrow_test::permissions(idle.join("nested"), 0o000);
+    burrow_test::permissions(&idle, 0o000);
+
+    crate::state_reads::remove_any(&idle).unwrap();
+    assert!(idle.symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+}

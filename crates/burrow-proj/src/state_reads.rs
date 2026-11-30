@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
@@ -118,6 +119,38 @@ fn stage_in(
     }
 }
 
+fn open_dir_for_removal(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+    let child = match fs::openat2(dir, name, flags, Mode::empty(), resolve) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::ACCESS) => {
+            let pinned = match fs::openat2(
+                dir,
+                name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                resolve,
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let proc_fd = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+            fs::chmod(&proc_fd, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+            File::from(fs::open(
+                &proc_fd,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let _ = fs::fchmod(&child, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+    Ok(Some(child))
+}
+
 fn remove_entry_in(dir: &File, name: &OsStr, depth: usize) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::other("directory obstruction nesting too deep"));
@@ -132,14 +165,9 @@ fn remove_entry_in(dir: &File, name: &OsStr, depth: usize) -> io::Result<()> {
         Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    let child = File::from(fs::openat2(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-    )?);
-    let _ = fs::fchmod(&child, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+    let Some(child) = open_dir_for_removal(dir, name)? else {
+        return Ok(());
+    };
     let mut entries: Vec<OsString> = Vec::new();
     let mut buf = [MaybeUninit::uninit(); 4096];
     let mut raw = RawDir::new(&child, &mut buf);
