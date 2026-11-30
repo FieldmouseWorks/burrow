@@ -4,11 +4,12 @@
 //! `git clean`, `git reset --hard` and the like into instant undo instead
 //! of a question.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -37,6 +38,16 @@ static DESTROYS: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Seconds that one round of snapshots covers.
 const BURST: u64 = 5;
+/// Poll interval while waiting for a sibling guard's snapshot lock.
+const LOCK_POLL: Duration = Duration::from_millis(25);
+
+fn lock_wait(ask_after_seconds: u64) -> Duration {
+    match ask_after_seconds {
+        0 => Duration::ZERO,
+        1 => Duration::from_millis(500),
+        n => Duration::from_secs(n - 1),
+    }
+}
 
 pub fn destroys(cmd: &str) -> bool {
     any_line(&DESTROYS, cmd)
@@ -47,15 +58,25 @@ pub fn destroys(cmd: &str) -> bool {
 /// was, this burst); the question when it couldn't be, since then there'd
 /// be no undo.
 ///
-/// Concurrent tool calls take the lock beside the mark first, so the check
-/// of the mark and the round it vouches for are one step: a second call in
-/// the burst waits for the first's round and then finds it taken, rather
-/// than ask zfs for the same names again and fail. Guards that don't share
+/// Concurrent tool calls take the lock beside the mark first (bounded within
+/// `ask_after_seconds` so a wedged snapshot asks rather than hangs), so the
+/// check of the mark and the round it vouches for are one step: a second call
+/// in the burst waits for the first's round and then finds it taken, rather
+/// than ask zfs for the same names again and fail. If waiting on the lock
+/// times out or errors, this fails closed and asks. Guards that don't share
 /// a mark (another runtime directory) never share a name either: the name
-/// carries this process's id, unique among those running. A lock that
-/// can't be taken holds nothing off: the round is still taken.
+/// carries this process's id, unique among those running. When the lock file
+/// itself cannot be opened (its folder unwritable, say), no lock is held and
+/// the snapshot is still attempted.
 pub fn snapshot(config: &Config, mark: &Path, now: SystemTime) -> Option<String> {
-    let _held = lock(mark);
+    let _held = match lock(mark, lock_wait(config.ask_after_seconds)) {
+        Ok(held) => held,
+        Err(why) => {
+            return Some(format!(
+                "Couldn't take the undo snapshot first ({why}), so this would have no undo."
+            ));
+        }
+    };
     let (zfs, datasets) = (&config.zfs, &config.snapshot_datasets);
     if !due(mark, now) {
         return None;
@@ -100,17 +121,34 @@ pub fn snapshot(config: &Config, mark: &Path, now: SystemTime) -> Option<String>
     None
 }
 
-/// The lock beside MARK, held until it's dropped; None when it can't be
-/// had (its folder unwritable, say), which holds nothing off.
-fn lock(mark: &Path) -> Option<File> {
+/// The lock beside MARK, held until it's dropped. Waits up to `wait` when
+/// contended and errors (failing closed in `snapshot`) on timeout or locking
+/// failure. Returns `Ok(None)` if the lock file cannot be opened at all.
+fn lock(mark: &Path, wait: Duration) -> Result<Option<File>, String> {
     let path = mark.with_extension("lock");
-    File::options()
+    let Ok(file) = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-        .and_then(|f| f.lock().map(|()| f))
-        .ok()
+    else {
+        return Ok(None);
+    };
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                let elapsed = start.elapsed();
+                if elapsed >= wait {
+                    return Err("timed out waiting for another undo snapshot to finish".to_owned());
+                }
+                std::thread::sleep(LOCK_POLL.min(wait.saturating_sub(elapsed)));
+            }
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(format!("snapshot lock: {e}")),
+        }
+    }
 }
 
 /// Whether this burst has had no snapshot yet: none was ever marked, or the

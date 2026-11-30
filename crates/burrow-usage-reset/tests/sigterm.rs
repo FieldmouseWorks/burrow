@@ -1,4 +1,6 @@
 use std::fs;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -6,10 +8,17 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::json;
 
-#[test]
-fn sigterm_waits_for_refresh_lock_before_exiting() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
+struct Fixture {
+    config_dir: PathBuf,
+    lock: PathBuf,
+    ready: PathBuf,
+    release: PathBuf,
+    refreshed: PathBuf,
+    notify_log: PathBuf,
+    cfg: PathBuf,
+}
+
+fn setup(d: &Path) -> Fixture {
     let config_dir = d.join("claude-config");
     let state_dir = d.join("state");
     let meters_dir = d.join("meters");
@@ -63,36 +72,69 @@ fn sigterm_waits_for_refresh_lock_before_exiting() {
     )
     .unwrap();
 
+    Fixture {
+        config_dir,
+        lock,
+        ready,
+        release,
+        refreshed,
+        notify_log,
+        cfg,
+    }
+}
+
+#[test]
+fn sigterm_waits_for_refresh_lock_before_exiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let f = setup(d);
+
+    let notify_sock_path = d.join("notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_sock_path).unwrap();
+    notify_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
     let mut child = Command::new(burrow_test::program!("burrow-usage-reset"))
-        .env("USAGE_RESET_CONFIG", &cfg)
-        .env("CLAUDE_CONFIG_DIR", &config_dir)
+        .env("USAGE_RESET_CONFIG", &f.cfg)
+        .env("CLAUDE_CONFIG_DIR", &f.config_dir)
+        .env("NOTIFY_SOCKET", &notify_sock_path)
         .spawn()
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !ready.exists() {
+    while !f.ready.exists() {
         assert!(
             Instant::now() < deadline,
             "fake claude never signaled readiness"
         );
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(lock.exists());
+    assert!(f.lock.exists());
 
     // Deliver SIGTERM only to the main burrow-usage-reset process (matching
     // systemd KillMode = "mixed").
     let pid = Pid::from_child(&child);
     kill_process(pid, Signal::TERM).unwrap();
 
+    let mut buf = [0u8; 256];
+    let n = notify_sock
+        .recv(&mut buf)
+        .expect("burrow-usage-reset did not send EXTEND_TIMEOUT_USEC while waiting on lock");
+    assert_eq!(
+        std::str::from_utf8(&buf[..n]).unwrap(),
+        "EXTEND_TIMEOUT_USEC=120000000"
+    );
+
     thread::sleep(Duration::from_millis(400));
     assert!(
         child.try_wait().unwrap().is_none(),
         "burrow-usage-reset exited while .oauth_refresh.lock was held"
     );
-    assert!(lock.exists());
-    assert!(!refreshed.exists());
+    assert!(f.lock.exists());
+    assert!(!f.refreshed.exists());
 
-    fs::write(&release, b"go\n").unwrap();
+    fs::write(&f.release, b"go\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -106,12 +148,12 @@ fn sigterm_waits_for_refresh_lock_before_exiting() {
     };
     assert!(!status.success());
     assert!(
-        refreshed.exists(),
+        f.refreshed.exists(),
         "claude child was interrupted mid-refresh"
     );
-    assert!(!lock.exists());
+    assert!(!f.lock.exists());
     assert!(
-        !notify_log.exists(),
+        !f.notify_log.exists(),
         "graceful SIGTERM shutdown should not send a failure notice"
     );
 }

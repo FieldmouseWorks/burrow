@@ -970,3 +970,47 @@ fn the_undo_comes_before_the_question() {
         )
     );
 }
+
+#[test]
+fn contended_snapshot_lock_times_out_and_asks() {
+    let b = Box::new();
+    let lock_file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(b.mark().with_extension("lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let config = Config {
+        ask_after_seconds: 1,
+        ..b.config.clone()
+    };
+    let guard = Guard {
+        config: &config,
+        mark: b.mark(),
+    };
+    let start = Instant::now();
+    let asked = guard
+        .check(&bash("rm -rf x", Path::new("/")), SystemTime::now())
+        .expect("contended snapshot lock must fail closed and ask");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "lock wait exceeded bound: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        asked.contains(
+            "Couldn't take the undo snapshot first (timed out waiting for another undo snapshot to finish)"
+        ),
+        "{asked}"
+    );
+    assert!(b.snapshots().is_empty(), "{:?}", b.snapshots());
+
+    drop(lock_file);
+    assert_eq!(
+        guard.check(&bash("rm -rf x", Path::new("/")), SystemTime::now()),
+        None
+    );
+    assert_eq!(b.snapshots().len(), 1, "{:?}", b.snapshots());
+}

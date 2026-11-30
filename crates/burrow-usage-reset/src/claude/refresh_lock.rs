@@ -30,6 +30,56 @@ pub const LONGEST: Duration = Duration::from_secs(75);
 const POLL: Duration = Duration::from_millis(100);
 /// Poll slice when waiting on Claude Code or tmux so `SIGTERM` is noticed quickly.
 pub const STOP_POLL: Duration = POLL;
+/// Stop-timeout extension asked of systemd while waiting for a live refresh lock.
+const EXTEND_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often `EXTEND_TIMEOUT_USEC` is resent while waiting out `.oauth_refresh.lock`.
+const EXTEND_INTERVAL: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+fn extend_stop_timeout() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let bytes = path.as_bytes();
+    let address = if let Some(name) = bytes.strip_prefix(b"@") {
+        SocketAddr::from_abstract_name(name)
+    } else {
+        SocketAddr::from_pathname(std::ffi::OsStr::from_bytes(bytes))
+    };
+    let Ok(address) = address else {
+        return;
+    };
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return;
+    };
+    let msg = format!("EXTEND_TIMEOUT_USEC={}", EXTEND_TIMEOUT.as_micros());
+    let _ = socket.send_to_addr(msg.as_bytes(), &address);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn extend_stop_timeout() {}
+
+struct Extender<'a> {
+    last: Option<Duration>,
+    notify: &'a mut dyn FnMut(),
+}
+
+impl Extender<'_> {
+    fn beat(&mut self, elapsed: Duration) {
+        let due = match self.last {
+            None => true,
+            Some(prev) => elapsed.saturating_sub(prev) >= EXTEND_INTERVAL,
+        };
+        if due {
+            (self.notify)();
+            self.last = Some(elapsed);
+        }
+    }
+}
 
 static STOPPING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -117,20 +167,28 @@ pub trait Process {
 /// can't take the lock after it's looked at, and killed only if the lock is
 /// free. Held, it's let go on until the lock goes or it exits, up to
 /// `LONGEST`, past which it's left running (`Stopped::Left`).
+#[cfg(test)]
 pub fn stop(
     process: &mut dyn Process,
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
     sleep: &mut dyn FnMut(Duration),
 ) -> Stopped {
-    stop_limit(process, held, &mut || elapsed() >= LONGEST, sleep)
+    let mut noop = || {};
+    let mut extender = Extender {
+        last: None,
+        notify: &mut noop,
+    };
+    stop_limit(process, held, elapsed, Some(LONGEST), sleep, &mut extender)
 }
 
 fn stop_limit(
     process: &mut dyn Process,
     held: &mut dyn FnMut() -> bool,
-    timed_out: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    limit: Option<Duration>,
     sleep: &mut dyn FnMut(Duration),
+    extender: &mut Extender<'_>,
 ) -> Stopped {
     loop {
         if process.exited() {
@@ -147,60 +205,90 @@ fn stop_limit(
             }
             Pause::Failed => {}
         }
-        if timed_out() {
+        let now = elapsed();
+        if limit.is_some_and(|bound| now >= bound) {
             return Stopped::Left;
         }
+        extender.beat(now);
         sleep(POLL);
     }
 }
 
 /// Stop `process` without returning while it is still running inside the unit:
 /// try up to `LONGEST`, report once via `on_bound` if the lock outlasts that
-/// bound, and keep waiting until the lock clears or `process` exits.
+/// bound, extend systemd's stop timeout periodically while waiting, and wait
+/// until the lock clears or `process` exits.
 fn stop_until_safe(
     process: &mut dyn Process,
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
     sleep: &mut dyn FnMut(Duration),
     on_bound: &mut dyn FnMut(),
+    extend: &mut dyn FnMut(),
 ) -> Stopped {
-    match stop(process, held, elapsed, sleep) {
+    let mut extender = Extender {
+        last: None,
+        notify: extend,
+    };
+    match stop_limit(process, held, elapsed, Some(LONGEST), sleep, &mut extender) {
         Stopped::Left => {
             on_bound();
-            stop_limit(process, held, &mut || false, sleep)
+            stop_limit(process, held, elapsed, None, sleep, &mut extender)
         }
         done => done,
     }
 }
 
-/// Wait up to `LONGEST` for the lock to go: whether it did.
-pub fn settle(
+fn settle_limit(
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
+    limit: Option<Duration>,
     sleep: &mut dyn FnMut(Duration),
+    extender: &mut Extender<'_>,
 ) -> bool {
     while held() {
-        if elapsed() >= LONGEST {
+        let now = elapsed();
+        if limit.is_some_and(|bound| now >= bound) {
             return false;
         }
+        extender.beat(now);
         sleep(POLL);
     }
     true
 }
 
+/// Wait up to `LONGEST` for the lock to go: whether it did.
+#[cfg(test)]
+pub fn settle(
+    held: &mut dyn FnMut() -> bool,
+    elapsed: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+) -> bool {
+    let mut noop = || {};
+    let mut extender = Extender {
+        last: None,
+        notify: &mut noop,
+    };
+    settle_limit(held, elapsed, Some(LONGEST), sleep, &mut extender)
+}
+
 /// Wait until the lock clears, reporting once via `on_bound` if it outlasts
-/// `LONGEST`, so the unit never finishes while the refresh is still running.
+/// `LONGEST` and extending systemd's stop timeout while waiting, so the unit
+/// never finishes or is SIGKILLed while the refresh is still running.
 fn settle_until_free(
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
     sleep: &mut dyn FnMut(Duration),
     on_bound: &mut dyn FnMut(),
+    extend: &mut dyn FnMut(),
 ) {
-    if !settle(held, elapsed, sleep) {
+    let mut extender = Extender {
+        last: None,
+        notify: extend,
+    };
+    if !settle_limit(held, elapsed, Some(LONGEST), sleep, &mut extender) {
         on_bound();
-        while held() {
-            sleep(POLL);
-        }
+        let _ = settle_limit(held, elapsed, None, sleep, &mut extender);
     }
 }
 
@@ -249,6 +337,7 @@ pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
                 LONGEST.as_secs()
             )
         },
+        &mut extend_stop_timeout,
     );
     match stopped {
         Stopped::Exited | Stopped::Killed => {
@@ -274,6 +363,7 @@ pub fn settle_on(folder: Option<&Path>) {
                 LONGEST.as_secs()
             )
         },
+        &mut extend_stop_timeout,
     );
 }
 
@@ -424,25 +514,51 @@ mod tests {
     fn stop_until_safe_waits_past_longest_until_lock_clears() {
         let mut fake = Fake::default();
         let clock = Cell::new(Duration::ZERO);
-        let looks = Cell::new(0);
         let lock = fake.lock.clone();
         let bound_calls = Cell::new(0);
+        let mut extend_times = Vec::new();
+        let hold_for = Duration::from_secs(240);
         let got = stop_until_safe(
             &mut fake,
             &mut || {
-                looks.set(looks.get() + 1);
-                // Stay held past LONGEST (75s -> 750 * 100ms), then clear.
-                lock.set(clock.get() <= LONGEST + POLL);
+                // Stay held past TimeoutStopSec = 3min, then clear.
+                lock.set(clock.get() < hold_for);
                 lock.get()
             },
             &mut || clock.get(),
             &mut |d| clock.set(clock.get() + d),
             &mut || bound_calls.set(bound_calls.get() + 1),
+            &mut || extend_times.push(clock.get()),
         );
         assert_eq!(got, Stopped::Killed);
         assert_eq!(bound_calls.get(), 1);
-        assert!(clock.get() > LONGEST);
+        assert!(clock.get() >= hold_for);
+        assert_eq!(
+            extend_times,
+            (0..8).map(|i| EXTEND_INTERVAL * i).collect::<Vec<_>>()
+        );
         assert_eq!(fake.done.last(), Some(&"kill"));
+    }
+
+    #[test]
+    fn settle_until_free_extends_stop_timeout_past_three_minutes() {
+        let clock = Cell::new(Duration::ZERO);
+        let bound_calls = Cell::new(0);
+        let mut extend_times = Vec::new();
+        let hold_for = Duration::from_secs(240);
+        settle_until_free(
+            &mut || clock.get() < hold_for,
+            &mut || clock.get(),
+            &mut |d| clock.set(clock.get() + d),
+            &mut || bound_calls.set(bound_calls.get() + 1),
+            &mut || extend_times.push(clock.get()),
+        );
+        assert_eq!(bound_calls.get(), 1);
+        assert!(clock.get() >= hold_for);
+        assert_eq!(
+            extend_times,
+            (0..8).map(|i| EXTEND_INTERVAL * i).collect::<Vec<_>>()
+        );
     }
 
     #[test]
