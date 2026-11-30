@@ -458,6 +458,95 @@ fn within<T: Sync, R: Send>(
         .map(|m| m.into_inner().unwrap().unwrap())
         .collect()
 }
+/// Run a single memory-heavy command under admission (`room() >= RESERVE`)
+/// and a runtime watch (`room() < FLOOR` stops it), so a bulk evaluation never
+/// starves the machine before falling back.
+pub fn guarded(c: Command, what: &str) -> Result<Output> {
+    guarded_within(&Gauge::machine(), c, what)
+}
+fn guarded_within(gauge: &Gauge, mut c: Command, what: &str) -> Result<Output> {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Done<'a>(&'a (Mutex<bool>, Condvar));
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    match (gauge.room)() {
+        Ok(free) if free < RESERVE => {
+            return Err(err(format!(
+                "{what}: {}G free, under {}G reserve",
+                free >> 30,
+                RESERVE >> 30
+            )));
+        }
+        Err(e) => return Err(err(format!("{what}: memory limit is unknown ({e})"))),
+        Ok(_) => {}
+    }
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let (mut out, mut errs) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let child = Arc::new(Mutex::new(child));
+    let done = (Mutex::new(false), Condvar::new());
+    let stopped = AtomicBool::new(false);
+    let read = |r: &mut dyn io::Read| {
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).map(|_| v)
+    };
+    let (stdout, stderr, status) = std::thread::scope(|s| -> Result<_> {
+        let _finish = Done(&done);
+        let e = s.spawn(|| read(&mut errs));
+        s.spawn(|| {
+            let mut guard = done.0.lock().unwrap();
+            loop {
+                let (g, _) = done.1.wait_timeout_while(guard, POLL, |d| !*d).unwrap();
+                if *g {
+                    break;
+                }
+                drop(g);
+                if let Ok(r) = (gauge.room)()
+                    && r < FLOOR
+                {
+                    if child.lock().unwrap().kill().is_ok() {
+                        stopped.store(true, Ordering::SeqCst);
+                        note(format_args!(
+                            "{}G free, under {}G: stopped {what}",
+                            r >> 30,
+                            FLOOR >> 30
+                        ));
+                    }
+                    break;
+                }
+                guard = done.0.lock().unwrap();
+            }
+        });
+        let stdout = read(&mut out);
+        let stderr = e.join().unwrap();
+        let status = loop {
+            if let Some(status) = child.lock().unwrap().try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        Ok((stdout, stderr, status))
+    })?;
+    if stopped.load(Ordering::SeqCst) {
+        return Err(err(format!(
+            "{what} was stopped: the job ran short of memory"
+        )));
+    }
+    Ok(Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +752,58 @@ mod tests {
         let o = Slot::alone()
             .output(cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]), "it")
             .unwrap();
+        assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
+        assert_eq!(o.status.code(), Some(3));
+    }
+    #[test]
+    fn guarded_refuses_when_room_is_under_reserve_or_unknown() {
+        let sentinel = std::env::temp_dir().join(format!("guarded-refuse-{}", std::process::id()));
+        let _ = fs::remove_file(&sentinel);
+        let short = Gauge {
+            room: Box::new(|| Ok(RESERVE - G)),
+            held: Box::new(|_| 0),
+        };
+        let e = guarded_within(&short, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("reserve"), "{e}");
+        assert!(!sentinel.exists());
+        let unknown = Gauge {
+            room: Box::new(|| Err(err("no cgroup"))),
+            held: Box::new(|_| 0),
+        };
+        let e = guarded_within(&unknown, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("memory limit is unknown"), "{e}");
+        assert!(!sentinel.exists());
+    }
+    #[test]
+    fn guarded_stops_a_running_command_below_floor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(RESERVE)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 0),
+        };
+        let e =
+            guarded_within(&gauge, cmd("sleep", &["10"]), "a slow whole evaluation").unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+    }
+    #[test]
+    fn guarded_runs_normally_with_enough_room() {
+        let gauge = Gauge {
+            room: Box::new(|| Ok(RESERVE + G)),
+            held: Box::new(|_| 0),
+        };
+        let o = guarded_within(
+            &gauge,
+            cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]),
+            "bulk eval",
+        )
+        .unwrap();
         assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
         assert_eq!(o.status.code(), Some(3));
     }

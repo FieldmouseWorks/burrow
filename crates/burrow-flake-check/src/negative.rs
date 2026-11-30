@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod classify;
 #[path = "removal.rs"]
 mod removal;
+#[path = "whole.rs"]
+mod whole;
 use removal::{Change, Names};
 // Go's and Rust's sibling files (`foo_test.go`, `foo_tests.rs`) use the
 // suffix pattern globally; other suffix-named tests count when they live
@@ -542,20 +544,7 @@ pub fn negative() -> Result<bool> {
     names.dedup();
     fs::create_dir(work.join("roots"))?;
     let side = memory::side();
-    // Every check on the base, then every check on the negative tree: a
-    // check's two weigh the same, so side by side a big one would be twice.
-    let tasks: Vec<_> = ["base", "negative"]
-        .into_iter()
-        .flat_map(|at| names.iter().enumerate().map(move |(i, name)| (i, name, at)))
-        .collect();
-    let evals = memory::parallel(&tasks, &side, |(i, name, at), slot| {
-        n.evaluate_in(
-            slot,
-            &work.join(at),
-            &nix_string(name),
-            &format!("{i}.{at}"),
-        )
-    });
+    let evals = whole::evaluations(&n, &names, &side)?;
     let mut targets = Vec::new();
     let mut caught = false;
     // Without the names nothing passed there, so only a catch counts.
@@ -898,6 +887,10 @@ mod tests {
     #[test]
     fn parse_test_files_preserves_null_and_rejects_bad_paths() {
         assert!(parse_test_files(&serde_json::Value::Null).is_none());
+        assert_eq!(
+            parse_test_files(&serde_json::json!([])).unwrap().unwrap(),
+            Vec::<String>::new()
+        );
         assert_eq!(
             parse_test_files(&serde_json::json!(["tests/**", "foo/bar.rs"]))
                 .unwrap()
