@@ -7,7 +7,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use burrow_usage_reset::claude::{Unshown, check_login};
+use burrow_usage_reset::claude::{Unshown, check_login, install_stop_handler};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -15,6 +15,10 @@ fn main() -> ExitCode {
         eprintln!("usage: burrow-claude-login CLAUDE USER");
         return ExitCode::from(2);
     };
+    if let Err(e) = install_stop_handler() {
+        eprintln!("burrow-claude-login: {e}");
+        return ExitCode::FAILURE;
+    }
     let user = user.to_string_lossy();
     // A folder of its own, so Claude Code's project state lands nowhere shared:
     // created exclusively and private (0700), so nobody else's directory is

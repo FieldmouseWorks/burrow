@@ -1,14 +1,16 @@
 use std::fs;
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::json;
 
 struct Fixture {
+    claude: PathBuf,
     config_dir: PathBuf,
     lock: PathBuf,
     ready: PathBuf,
@@ -73,6 +75,7 @@ fn setup(d: &Path) -> Fixture {
     .unwrap();
 
     Fixture {
+        claude,
         config_dir,
         lock,
         ready,
@@ -80,6 +83,13 @@ fn setup(d: &Path) -> Fixture {
         refreshed,
         notify_log,
         cfg,
+    }
+}
+
+fn wait_until(deadline: Instant, mut cond: impl FnMut() -> bool, what: &str) {
+    while !cond() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -156,4 +166,53 @@ fn sigterm_waits_for_refresh_lock_before_exiting() {
         !f.notify_log.exists(),
         "graceful SIGTERM shutdown should not send a failure notice"
     );
+}
+
+#[test]
+fn claude_login_group_sigterm_waits_for_refresh_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = setup(dir.path());
+
+    let mut child = Command::new(burrow_test::program!("burrow-claude-login"))
+        .arg(&f.claude)
+        .arg("dev")
+        .env("CLAUDE_CONFIG_DIR", &f.config_dir)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+
+    wait_until(
+        Instant::now() + Duration::from_secs(5),
+        || f.ready.exists(),
+        "fake claude never signaled readiness",
+    );
+    assert!(f.lock.exists());
+
+    kill_process_group(Pid::from_child(&child), Signal::TERM).unwrap();
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "burrow-claude-login exited while .oauth_refresh.lock was held"
+    );
+    assert!(f.lock.exists());
+    assert!(!f.refreshed.exists());
+
+    fs::write(&f.release, b"go\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "burrow-claude-login did not exit after lock cleared"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    assert!(
+        f.refreshed.exists(),
+        "claude child was interrupted mid-refresh"
+    );
+    assert!(!f.lock.exists());
 }

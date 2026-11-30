@@ -10,6 +10,7 @@
 //! Claude Code has its last word on it.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -143,10 +144,16 @@ pub fn check_login(claude: &Path, dir: &Path) -> Result<(), Unshown> {
     let log = logs.path().join("claude.log");
     login_within(
         LOGIN_BUDGET,
-        &mut copied_at,
+        &mut || {
+            if refresh_lock::stopping() {
+                Err("interrupted by SIGTERM".to_owned())
+            } else {
+                copied_at()
+            }
+        },
         &mut crate::now,
         &mut || start.elapsed(),
-        &mut thread::sleep,
+        &mut refresh_lock::sleep_until_stopped,
         &mut |left| {
             // Each asking's log on its own: an earlier one's says nothing.
             let _ = std::fs::remove_file(&log);
@@ -352,6 +359,7 @@ fn ask_usage(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("{}: {e}", claude.display()))?;
         let request = r#"{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}"#;

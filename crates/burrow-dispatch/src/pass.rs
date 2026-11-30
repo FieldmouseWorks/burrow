@@ -245,16 +245,22 @@ pub fn status(cfg: &Config, world: &dyn World, now: f64) -> String {
         };
     }
     let dir = &cfg.state_dir;
-    let st: State = match load(dir, "state.json") {
-        Ok(st) => st,
-        Err(e) => return format!("its state can't be read, so no pass runs: {e}"),
-    };
+    let mut state_err = None;
+    let st: State = load(dir, "state.json").unwrap_or_else(|e| {
+        state_err = Some(format!("its state can't be read, so no pass runs: {e}"));
+        State::default()
+    });
     let was = watch::read(&dir.join("watch.json"))
         .map(|(_, items)| items)
         .unwrap_or_default();
     let snap = snapshot::take(cfg, world);
     let d = decide(cfg, &snap, &st, &was, now);
-    render(cfg, &snap, &st, &d, true)
+    let body = render(cfg, &snap, &st, &d, state_err.is_none());
+    match state_err {
+        Some(err) if body.is_empty() => err,
+        Some(err) => format!("{err}\n{body}"),
+        None => body,
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -960,5 +966,22 @@ pub(crate) mod tests {
                  https://github.com/sam/r/actions/runs/{next} checks fceda93, which came after it"
             )
         );
+    }
+
+    #[test]
+    fn status_shows_snapshot_when_state_dir_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-state");
+        let mut cfg = config(&missing);
+        if let Some(d) = cfg.deploy.as_mut() {
+            d.held.insert(
+                "sam/pin".into(),
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+            );
+        }
+        let report = super::status(&cfg, &Fake::default(), 1_793_293_200.0);
+        assert!(report.contains("its state can't be read, so no pass runs:"));
+        assert!(report.contains("sam/pin: held at eeeeeee by the flake's own rev"));
+        assert!(!report.contains("would "), "{report}");
     }
 }

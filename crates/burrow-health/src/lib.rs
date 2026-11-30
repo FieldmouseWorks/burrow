@@ -33,11 +33,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use serde::Deserialize;
@@ -69,6 +70,11 @@ pub struct Config {
     /// By check: seconds it may run instead, for one that waits on purpose.
     #[serde(default)]
     pub check_timeouts: BTreeMap<String, u64>,
+    /// By check: path to a lock whose fresh mtime (< 60s) defers timeout
+    /// termination (`SIGTERM` and `SIGKILL`) so an in-progress refresh can
+    /// finish (e.g. Claude Code's `.oauth_refresh.lock` for `claude-login`).
+    #[serde(default)]
+    pub check_settle_locks: BTreeMap<String, PathBuf>,
     /// Seconds a compare waits before each look, to let restarts and
     /// reconnects settle.
     pub settle: u64,
@@ -265,9 +271,11 @@ pub fn report(cfg: &Config) -> Vec<Line> {
 
 /// The report and bounded stderr from failed checks, run once per look.
 pub fn report_details(cfg: &Config) -> (Vec<Line>, Vec<(String, String)>) {
-    let (mut lines, mut details) = checks(&cfg.dir, |name| {
-        Duration::from_secs(*cfg.check_timeouts.get(name).unwrap_or(&cfg.check_timeout))
-    });
+    let (mut lines, mut details) = checks(
+        &cfg.dir,
+        |name| Duration::from_secs(*cfg.check_timeouts.get(name).unwrap_or(&cfg.check_timeout)),
+        |name| cfg.check_settle_locks.get(name).map(PathBuf::as_path),
+    );
     for name in &cfg.required {
         if !lines.iter().any(|l| l.check() == Some(name)) {
             let key = format!("{CHECK}{name}");
@@ -284,8 +292,12 @@ pub fn report_details(cfg: &Config) -> (Vec<Line>, Vec<(String, String)>) {
 }
 
 /// Every executable in `dir` but its dotfiles, in name order, as a check
-/// that passes or fails, each given WITHIN its name to run.
-fn checks(dir: &Path, within: impl Fn(&str) -> Duration) -> (Vec<Line>, Vec<(String, String)>) {
+/// that passes or fails, each given WITHIN (and optional SETTLE_LOCK) to run.
+fn checks<'a>(
+    dir: &Path,
+    within: impl Fn(&str) -> Duration,
+    settle_lock: impl Fn(&str) -> Option<&'a Path>,
+) -> (Vec<Line>, Vec<(String, String)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
@@ -302,7 +314,7 @@ fn checks(dir: &Path, within: impl Fn(&str) -> Duration) -> (Vec<Line>, Vec<(Str
         .map(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let key = format!("{CHECK}{name}");
-            let (passed, text) = run_check(&path, within(&name));
+            let (passed, text) = run_check_with_lock(&path, within(&name), settle_lock(&name));
             if !passed && !text.is_empty() {
                 details.push((key.clone(), text));
             }
@@ -354,6 +366,8 @@ fn failed_units(cfg: &Config, users: bool) -> Vec<Line> {
 /// whatever is left of it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
+/// Same 60s staleness threshold Claude Code uses for `.oauth_refresh.lock`.
+const REFRESH_LOCK_STALE: Duration = Duration::from_secs(60);
 
 /// Whether the check at `path` exits 0 within `within`. It runs with
 /// nothing on stdin and captures bounded diagnostics, in a process group of its
@@ -365,6 +379,74 @@ pub fn passes(path: &Path, within: Duration) -> bool {
 }
 
 fn run_check(path: &Path, within: Duration) -> (bool, String) {
+    run_check_with_lock(path, within, None)
+}
+
+fn lock_fresh(path: &Path, now: SystemTime) -> bool {
+    match fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => false,
+        Err(_) => true,
+        Ok(meta) => meta
+            .modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_none_or(|age| age < REFRESH_LOCK_STALE),
+    }
+}
+
+fn wait_while_locked(
+    child: &Child,
+    settle_lock: Option<&Path>,
+    grace: Duration,
+    diagnostic: &mut Diagnostic,
+) -> bool {
+    let Some(lock) = settle_lock else {
+        return false;
+    };
+    if !lock_fresh(lock, SystemTime::now()) {
+        return false;
+    }
+    let mut deadline = Instant::now().checked_add(grace);
+    loop {
+        if exits(child, POLL, diagnostic) {
+            return true;
+        }
+        if lock_fresh(lock, SystemTime::now()) {
+            deadline = Instant::now().checked_add(grace);
+            continue;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+    }
+}
+
+fn wait_after_term(
+    child: &Child,
+    grace: Duration,
+    settle_lock: Option<&Path>,
+    diagnostic: &mut Diagnostic,
+) -> bool {
+    let mut deadline = Instant::now().checked_add(grace);
+    loop {
+        if exits(child, POLL, diagnostic) {
+            return true;
+        }
+        if settle_lock.is_some_and(|lock| lock_fresh(lock, SystemTime::now())) {
+            deadline = Instant::now().checked_add(grace);
+            continue;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+    }
+}
+
+fn run_check_with_lock(
+    path: &Path,
+    within: Duration,
+    settle_lock: Option<&Path>,
+) -> (bool, String) {
     let Ok(mut child) = Command::new(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -383,13 +465,16 @@ fn run_check(path: &Path, within: Duration) -> (bool, String) {
         }
     };
     let finished = exits(&child, within, &mut diagnostic);
-    if !finished {
+    if !finished && !wait_while_locked(&child, settle_lock, GRACE, &mut diagnostic) {
         // Until it's waited for, the check's process ID, and so its group's,
-        // can't be anyone else's.
+        // can't be anyone else's. Defer both SIGTERM and SIGKILL while a fresh
+        // settle lock is present so wrappers such as runuser don't kill their
+        // child before it finishes refreshing.
         let group = Pid::from_child(&child);
         let _ = rustix::process::kill_process_group(group, Signal::TERM);
-        exits(&child, GRACE, &mut diagnostic);
-        let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        if !wait_after_term(&child, GRACE, settle_lock, &mut diagnostic) {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
     }
     let status = child.wait();
     diagnostic.drain();

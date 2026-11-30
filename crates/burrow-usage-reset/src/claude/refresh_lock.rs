@@ -76,6 +76,19 @@ pub fn stopping() -> bool {
     STOPPING.get().is_some_and(|f| f.load(Ordering::SeqCst))
 }
 
+/// Sleep up to `duration` in `STOP_POLL` slices, returning early if `SIGTERM`
+/// arrived.
+pub fn sleep_until_stopped(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stopping() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(STOP_POLL));
+    }
+}
+
 /// Claude Code's own folder, where it keeps the lock: `CLAUDE_CONFIG_DIR`,
 /// else `~/.claude`. None when neither is set.
 pub fn folder() -> Option<PathBuf> {
