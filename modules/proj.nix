@@ -676,7 +676,7 @@ in
     burrow.tools.proj = proj;
     systemd.paths.burrow-settings-reconcile = {
       wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay "/run/current-system" ];
+      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay ];
     };
     systemd.timers.burrow-settings-reconcile = {
       wantedBy = [ "timers.target" ];
@@ -705,6 +705,11 @@ in
       };
       burrow-settings-reconcile = {
         description = "Vacate and restore repository work from live settings";
+        # Run at boot and on each switch once multi-user.target starts (after
+        # systemd has reloaded and user managers have finished re-executing),
+        # rather than from a path watch on /run/current-system that fires mid-switch.
+        wantedBy = [ "multi-user.target" ];
+        after = [ "linger-users.service" ];
         restartIfChanged = false;
         serviceConfig = policyService // {
           User = user;

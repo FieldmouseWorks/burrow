@@ -106,7 +106,7 @@ fn legacy_adoption_requires_kernel_census_waiting_not_sandbox_artifacts() {
     )
     .unwrap();
     start(&mut r, "legacy", "old", "/ordinary");
-    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 1);
+    until(|| queued_count(&r.cfg) == 1);
     let job = Job::new(&r.cfg, "legacy");
     fs::remove_file(job.turn("1", "execution")).unwrap();
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();

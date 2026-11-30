@@ -52,9 +52,9 @@ pub fn render(manifest: &Manifest) -> Result<usize, String> {
     let roles_file = settings.roles_file();
     for _ in 0..TRIES {
         let before = fs::read(&roles_file).ok();
-        let written = render_once(manifest, &settings)?;
+        let result = render_once(manifest, &settings);
         if fs::read(&roles_file).ok() == before {
-            return Ok(written);
+            return result;
         }
     }
     Err(format!(

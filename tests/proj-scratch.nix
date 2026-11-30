@@ -28,11 +28,18 @@ import ./proj/test.nix { inherit self pkgs; } "proj-scratch" ''
       assert machine.succeed("systemctl show -P Result proj-scratch-sweep.path").strip() == "success"
 
   def settled():
-      # The sweep and the notices after it both done.
+      # The sweep and the notices after it both done, with no queued start
+      # waiting between them and neither unit failed (e.g. start-limit-hit).
       machine.wait_until_succeeds(
-          "! systemctl is-active proj-scratch-sweep.service proj-scratch-stuck.service | grep -Eqx 'active|activating|deactivating|reloading'",
+          "! systemctl is-active proj-scratch-sweep.service proj-scratch-stuck.service | grep -Eqx 'active|activating|deactivating|reloading' "
+          "&& ! systemctl list-jobs --no-legend proj-scratch-sweep.service proj-scratch-stuck.service | grep -q .",
           timeout=60,
       )
+      for unit in ["proj-scratch-sweep.service", "proj-scratch-stuck.service"]:
+          assert machine.succeed(f"systemctl show -P Result {unit}").strip() == "success", (
+              unit,
+              machine.execute(f"systemctl status --no-pager {unit}")[1],
+          )
 
   def notices(word):
       return int(machine.succeed(f"grep -c '^{word} scratch-stuck-[.]stuck-m-' /tmp/notices || true").strip() or 0)
