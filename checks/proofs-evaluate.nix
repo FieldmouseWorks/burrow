@@ -17,7 +17,7 @@
 let
   inherit (pkgs) lib;
   proof = self.legacyPackages.${system}.proofs.agents;
-  hosts = map (entry: entry.path.config.nodes.host) proof.entries;
+  hosts = map (test: test.config.nodes.host) (lib.attrValues proof.entries);
   guests = lib.concatMap (host: lib.attrValues host.burrow.agents.guests) hosts;
   ownSet = guest: !guest.options.nixpkgs.pkgs.isDefined || guest.config.nixpkgs.overlays != [ ];
   counted = {
