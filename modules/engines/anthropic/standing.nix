@@ -13,9 +13,6 @@
 [
   # Pass news (a sign-in, a ruling) to a parked job.
   "proj reply *"
-  # Hand one PR in a paused repo to the steward, which merges it on its own
-  # checks (docs/settings.md, "Handing one PR to the steward").
-  "settings land *"
   # Take a label off an issue or PR.
   "gh issue edit * --remove-label *"
   "gh pr edit * --remove-label *"
