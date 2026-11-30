@@ -864,8 +864,6 @@ fn a_switch_told_unless_pending_leaves_a_pending_one_be() {
 
 #[test]
 fn an_early_state_error_after_stopping_the_timer_rearms_the_earlier_revert() {
-    use std::os::unix::fs::PermissionsExt;
-
     let arm = |m: &Machine| {
         format!(
             "--unit=box-revert --on-active=10min --timer-property=AccuracySec=1s --property=Type=oneshot --property=ManagedOOMPreference=omit --setenv=PATH={} {} --revert-to {}\n",
@@ -898,8 +896,7 @@ fn an_early_state_error_after_stopping_the_timer_rearms_the_earlier_revert() {
                 fs::create_dir(m.path("state/prev")).unwrap();
             }
             "write-pending-readonly" => {
-                fs::set_permissions(m.path("state/pending"), fs::Permissions::from_mode(0o444))
-                    .unwrap();
+                burrow_test::permissions(m.path("state/pending"), 0o444);
             }
             _ => unreachable!(),
         }
@@ -932,8 +929,7 @@ fn an_early_state_error_after_stopping_the_timer_rearms_the_earlier_revert() {
             assert_eq!(m.state("prev"), Some(format!("{one}\n")), "{case}");
         }
         if case == "write-pending-readonly" {
-            fs::set_permissions(m.path("state/pending"), fs::Permissions::from_mode(0o644))
-                .unwrap();
+            burrow_test::permissions(m.path("state/pending"), 0o644);
         }
     }
 }
