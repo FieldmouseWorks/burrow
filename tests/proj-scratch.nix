@@ -73,6 +73,8 @@ import ./proj/test.nix { inherit self pkgs; } "proj-scratch" ''
       assert machine.succeed(f"cat {J}/.stuck-m/mnt/f /srv/held/f") == "kept\nkept\n"
       settled()
       assert notices("ensure") == 1, machine.succeed("cat /tmp/notices")
+      # proj-scratch-stuck is wanted by every sweep, so it must have no start limit.
+      assert machine.succeed("systemctl show -P StartLimitIntervalUSec proj-scratch-stuck.service").strip() == "0"
       # A job's end after another's, more of them than a unit's default
       # start limit lets through: each still goes, the stuck one is tried
       # again each time and hears nothing more, and the unit keeps watching.
