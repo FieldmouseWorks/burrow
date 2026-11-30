@@ -6,7 +6,7 @@
 #     switch with the dead man's switch, health-check, confirm, push to main.
 #     Breakage reverts itself and goes to a Claude job.
 #   - Renovate: dependency PRs for every repo you own, merged on green CI
-#     where conaryd doesn't land (docs/landing.md);
+#     where conaryd doesn't land (docs/CANON.md, "Landing ownership");
 #     renovate-sweep gives the stuck ones to a Claude job. A repo's push to
 #     its default branch, or its Renovate PRs moving or finishing CI, start
 #     both for that repo (burrow.events); all of them go hourly, for the

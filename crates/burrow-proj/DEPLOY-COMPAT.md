@@ -1,7 +1,7 @@
 # Usage records and turns across a deploy
 
 The shared usage record (`proj.usageHolds`'s file, named in the
-[settings reference](settings-reference.md)) now stores per-engine holds in v2
+[settings reference](../../docs/settings-reference.md)) now stores per-engine holds in v2
 JSON (`{"version": 2, "holds": {...}}`) alongside per-engine `.usage-holds.released`
 and `.usage-holds.admission` maps. Under the shared `jobs/.usage.lock`, writes
 mirror any `claude` or global `*` hold, or an active `claude-api` owner pause,

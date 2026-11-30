@@ -181,7 +181,7 @@ in
       description = ''
         By engine, the executable to give a Conary plugin runner: it takes no
         arguments and runs that engine's plugin in the sandbox, with its
-        grants (docs/engines.md, "A plugin's sandbox").
+        grants (docs/CANON.md, "A plugin's sandbox").
       '';
     };
 

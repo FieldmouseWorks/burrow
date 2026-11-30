@@ -20,8 +20,9 @@ implementations.
 Read these before writing code; they define the exact wire types, Nix surface,
 and conformance harness:
 
-- [docs/engines.md](engines.md) — capability grants, sandbox isolation rules,
-  and conformance contract (`cn plugin check` + capability probe).
+- [The canon's engines and plugins](CANON.md#engines-and-plugins) — capability
+  grants, sandbox isolation rules, and conformance contract (`cn plugin check`
+  + capability probe).
 - [crates/burrow-example-plugin/src/lib.rs](../crates/burrow-example-plugin/src/lib.rs) —
   minimal `conary-plugin v5` plugin showing the bare `describe` and `job`
   request/response contract.
@@ -76,7 +77,8 @@ response:
   (`usage`, nested `refusal`, and `error` events carrying `engine`, optional
   `session`, and normalized usage/refusal payloads) so callers can record
   accounting and refusal reasons without provider-specific parsing in core
-  crates (live `proj` consumption of these diagnostics lands with
+  crates: `proj` consumes them live
+  ([`engine/plugin.rs`](../crates/burrow-proj/src/engine/plugin.rs), since
   [#745](https://github.com/FieldmouseWorks/burrow/issues/745)).
 
 ## 2. Add the NixOS module (`modules/engines/<name>.nix`)
@@ -147,7 +149,7 @@ nix build --no-link .#checks.x86_64-linux.guidance
   provider's API hosts on the engine's own `proxyPort`.
 - **Never grant forbidden capabilities.** A plugin is never granted `github`,
   `environment`, settings-store writes, plugin installation, or `actsAsOwner`
-  MCP servers ([docs/engines.md](engines.md#a-plugins-grants)).
+  MCP servers ([a plugin's grants](CANON.md#a-plugins-grants)).
 - **No provider logic in core crates.** Keep provider-specific flags, stream
   parsing, and refusal heuristics inside `crates/burrow-engine-<name>`, never
   in `burrow-proj`, `burrow-settings`, or Conary.
@@ -155,5 +157,6 @@ nix build --no-link .#checks.x86_64-linux.guidance
   [README.md](../README.md#bringing-your-own-engine) for current engine
   rollout status; live pinned plugin installation and removal live in the
   settings authority ([docs/settings.md](settings.md#pinned-engine-plugins),
-  [docs/settings-reference.md](settings-reference.md)), while dashboard
-  presentation (`#669`) and swappable PR review plugins remain in progress.
+  [docs/settings-reference.md](settings-reference.md)). PR review already
+  runs through the same plugin contract (the machine reviewer, on a repo set
+  to it); dashboard presentation (`#669`) remains in progress.

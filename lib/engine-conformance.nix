@@ -1,6 +1,6 @@
 # An engine plugin's conformance check: a VM test that runs the plugin in
 # its engine's sandbox, as burrow.agents.engines would on a machine, and
-# holds it to Conary's contract and to what it declares. docs/engines.md,
+# holds it to Conary's contract and to what it declares. docs/CANON.md, "Engines and plugins",
 # "A plugin's conformance check", says what it checks.
 #
 #   self.lib.engineConformance {

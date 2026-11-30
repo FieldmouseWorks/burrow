@@ -1,7 +1,7 @@
 //! The job contract's capabilities, and which of them an engine plugin is
 //! granted: those its describe declares and its engine's owner-approved list
 //! (`burrow.agents.engines.NAME.capabilities`) names, and the MCP servers
-//! behind its `mcp` (mcp.rs). docs/engines.md, "A plugin's grants", states
+//! behind its `mcp` (mcp.rs). docs/CANON.md, "A plugin's grants", states
 //! the rule.
 //!
 //! A grant names a capability and carries none of the host's paths or

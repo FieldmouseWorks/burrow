@@ -11,7 +11,7 @@
 # ones the record gives it. Everything that could land reads the record:
 # burrow-events (the deliveries of conaryd's repos go on to conaryd),
 # conaryd (its events file) and Renovate (which merges only where conaryd
-# doesn't hold the repo). Its README and docs/landing.md say how a handover
+# doesn't hold the repo). Its README and docs/CANON.md ("Landing ownership") say how a handover
 # goes.
 inputs:
 { config, lib, pkgs, ... }:
