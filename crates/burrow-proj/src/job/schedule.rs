@@ -596,4 +596,49 @@ mod tests {
         assert!(job.path("idle").symlink_metadata().is_err());
         assert!(job.path("pipeline").symlink_metadata().is_err());
     }
+
+    #[test]
+    fn finish_propagates_unreadable_schedule_instead_of_dropping_kicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sink = KickSink::start();
+        let desc = describe_claude();
+        let ok = ok_claude("turn 1 done");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nreq=$(cat)\nif printf '%s' \"$req\" | grep -q '\"kind\":\"describe\"'; then\n  printf '%s\\n' '{desc}'\n  exit 0\nfi\nprintf '%s\\n' '{ok}'\n"
+        );
+        let cfg = test_cfg(root, &sink.url, &script);
+        let ordinary = cfg.projects.join("ordinary");
+        git_clone(&ordinary, "https://github.com/sam/ordinary.git");
+
+        let new = crate::cmd::New {
+            engine: Some("claude".into()),
+            app: Some("workers".into()),
+            kicks: vec!["original-kick".into()],
+            local_work: true,
+            ..Default::default()
+        };
+        let id = crate::cmd::start_job(&cfg, &new, "ordinary", "turn 1").unwrap();
+        let job = Job::new(&cfg, &id);
+        Schedule::load(&job).unwrap();
+
+        // Corrupt the protected schedule record while the published `kick` copy remains intact.
+        assert_eq!(read(&job.path("kick")).as_deref(), Some("original-kick"));
+        fs::write(crate::ask::host_path(&job, "schedule"), b"{corrupt").unwrap();
+
+        let err = crate::cmd::finish(&cfg, &id).unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(
+            err.say
+                .as_deref()
+                .is_some_and(|s| s.contains("couldn't read the job's schedule")),
+            "{:?}",
+            err.say
+        );
+        let seen = sink.finish();
+        assert!(
+            seen.iter().all(|k| !k.contains("original-kick")),
+            "{seen:?}"
+        );
+    }
 }

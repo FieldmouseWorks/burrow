@@ -362,12 +362,18 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
         if let Some(inbox) = &cfg.inbox {
             crate::inbox::record::undrain(&inbox.state, job.id);
         }
-        let kicks = crate::job::Schedule::peek(job)
-            .map(|s| s.kick)
-            .unwrap_or_default();
-        crate::job::kick(cfg, kicks);
+        let schedule_err = match crate::job::Schedule::peek(job) {
+            Ok(s) => {
+                crate::job::kick(cfg, s.kick);
+                None
+            }
+            Err(e) => Some(e),
+        };
         crate::job::kick(cfg, vec!["autoland".into()]);
         crate::scratch::clear(cfg, job.id);
+        if let Some(e) = schedule_err {
+            return Err(format!("couldn't read the job's schedule: {e}"));
+        }
     } else {
         let prompt = format!(
             "No answer by {time}. Take your reversible recommended answer now: {}\n\nCarry out that default and say on the issue that you took it because the question timed out. Do not ask the same question again.",

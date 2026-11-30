@@ -202,13 +202,15 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             let job = Job::new(cfg, &id);
             if !job.file(JobFile::InboxIssue).exists()
                 || !cfg.inbox.as_ref().is_some_and(|i| i.planning)
-                || crate::job::Schedule::peek(&job)
-                    .ok()
-                    .and_then(|s| s.link)
-                    .as_deref()
-                    .and_then(target)
-                    .is_none()
             {
+                return Err(Fail::new(
+                    2,
+                    "split needs an inbox issue with planning enabled",
+                ));
+            }
+            let schedule = crate::job::Schedule::peek(&job)
+                .map_err(|e| Fail::new(1, format!("couldn't read the job's schedule: {e}")))?;
+            if schedule.link.as_deref().and_then(target).is_none() {
                 return Err(Fail::new(
                     2,
                     "split needs an inbox issue with planning enabled",
@@ -828,9 +830,14 @@ pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
     crate::inbox::settle::ended(cfg, id);
     crate::policy::wake(cfg);
     rewatch(cfg, &[id]);
-    let mut names = crate::job::Schedule::peek(&job)
-        .map(|s| s.kick)
-        .unwrap_or_default();
+    let mut names = Vec::new();
+    let schedule_err = match crate::job::Schedule::peek(&job) {
+        Ok(s) => {
+            names.extend(s.kick);
+            None
+        }
+        Err(e) => Some(e),
+    };
     if !matches!(crate::ask::load(&job), Ok(None)) || crate::ask::host_path(&job, "label").exists()
     {
         names.extend(["proj-watch".into(), "autoland".into()]);
@@ -860,13 +867,18 @@ pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
     }
     // A resume may own the lock while waiting for this oneshot to finish.
     // The watcher kick above retains reconciliation when it cannot run here.
-    let Some(_held) = job
+    if let Some(_held) = job
         .try_lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
-    else {
-        return Ok(());
-    };
-    crate::question::notify(cfg, &job).map_err(|e| Fail::new(1, e))?;
+    {
+        crate::question::notify(cfg, &job).map_err(|e| Fail::new(1, e))?;
+    }
+    if let Some(e) = schedule_err {
+        return Err(Fail::new(
+            1,
+            format!("couldn't read the job's schedule: {e}"),
+        ));
+    }
     Ok(())
 }
 
