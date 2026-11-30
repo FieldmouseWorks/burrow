@@ -1,8 +1,10 @@
 //! GitHub quota holds and durable declarations. A rate limit is a scheduler
 //! deadline; neither the engine nor the owner needs a correction turn for it.
+#[cfg(test)]
+use crate::read;
 use crate::record::{JobFile, Marker, TurnFile, TurnMarker, Unread};
 use crate::state_reads::write as swap;
-use crate::{config::Config, job::Job, now, read};
+use crate::{config::Config, job::Job, now};
 use burrow_github::quota::Meter;
 use std::{collections::BTreeMap, fs};
 pub(crate) const LIMIT: &str = "github-limit";
@@ -39,9 +41,12 @@ pub(crate) fn held(cfg: &Config, job: &Job) -> Option<i64> {
 }
 pub(crate) fn admission_reset(cfg: &Config, job: &Job) -> Option<i64> {
     let request = crate::job::Request::peek(job).ok()?;
+    let schedule = crate::job::Schedule::peek(job).ok()?;
     let app = crate::turn::github_app(request.app)?;
-    let repo = read(&job.file(JobFile::Link))
-        .and_then(|link| crate::github::target(&link).map(|(r, _)| r))
+    let repo = schedule
+        .link
+        .as_deref()
+        .and_then(|link| crate::github::target(link).map(|(r, _)| r))
         .unwrap_or_else(|| crate::pick::github_repo(cfg, &request.project));
     let owner = repo.split('/').next()?;
     meters(cfg)
@@ -449,7 +454,7 @@ pub(crate) fn replay(cfg: &Config, job: &Job) -> Result<Option<i64>, RecoveryErr
     let mut kept = captured_text;
     kept = join_records(&kept, &waits);
     publish(job, &kept)?;
-    fs::remove_file(job.file(JobFile::GithubPending))
+    crate::state_reads::remove(job.file(JobFile::GithubPending))
         .map_err(|e| crate::io_fail(&job.file(JobFile::GithubPending), e))?;
     // Awaited now, whatever comes of this.
     crate::first::mark_all(cfg, job, &found);

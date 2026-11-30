@@ -179,9 +179,9 @@ fn unstick_slot(cfg: &Config, id: &str, n: &str) -> io::Result<Option<File>> {
         return Ok(None);
     }
     let slot = held(slot)?;
-    fs::write(
+    crate::state_reads::write_public(
         slots.join("unstick.who"),
-        format!("unstick\t{}\n", project(&job.dir)),
+        format!("unstick\t{}\n", project(&job)),
     )?;
     took_slot(&job, n, "unstick", "unstick")?;
     Ok(Some(slot))
@@ -270,7 +270,7 @@ fn note_next(slots: &Path, names: &[String]) -> io::Result<()> {
         note.push_str(name);
     }
     note.push('\n');
-    fs::write(slots.join(".next"), note)
+    crate::state_reads::write_public(slots.join(".next"), note)
 }
 
 /// What a look sees: every slot, whether any is taken, and the line.
@@ -280,10 +280,10 @@ struct Look {
     line: Vec<Waiter>,
 }
 
-/// A look, for the waiter named `me`, of job `dir`, class `own`, under the
+/// A look, for the waiter named `me`, of `job`, class `own`, under the
 /// lock: the slots, then the line, once the places of turns that are gone are
 /// cleared.
-fn look(cfg: &Config, me: &str, dir: &Path, own: Class) -> io::Result<Look> {
+fn look(cfg: &Config, me: &str, job: &Job, own: Class) -> io::Result<Look> {
     let queue = cfg.jobs.join(".queue");
     let dirs = cfg.jobs.join(".slots");
     let mut classes = Classes::default();
@@ -360,13 +360,12 @@ fn look(cfg: &Config, me: &str, dir: &Path, own: Class) -> io::Result<Look> {
             line.push(Waiter {
                 name,
                 class: own,
-                project: project(dir),
+                project: project(job),
             });
         } else {
-            let dir = cfg.jobs.join(fid);
             line.push(Waiter {
-                class: classes.place(cfg, &name, &dir).0,
-                project: project(&dir),
+                class: classes.place(&name, &other).0,
+                project: project(&other),
                 name,
             });
         }
@@ -523,7 +522,7 @@ pub fn take(
         }
         // Where it stands now, and in the journal if that changed while it
         // waits.
-        let (class, new) = Classes::default().place(cfg, &me, &job.dir);
+        let (class, new) = Classes::default().place(&me, &job);
         if new != me {
             if fs::rename(queue.join(&me), queue.join(&new)).is_ok() {
                 eprintln!("proj: it goes as {} now", class.name());
@@ -557,7 +556,7 @@ pub fn take(
             sleep(Duration::from_secs(2));
             continue;
         }
-        let mut seen = look(cfg, &me, &job.dir, class)?;
+        let mut seen = look(cfg, &me, &job, class)?;
         // Only the turns whose engine isn't held take what's free.
         seen.line
             .retain(|w| !store.holds_run(&usage::login::run_of(cfg, job_of(&w.name)), at));
@@ -601,16 +600,16 @@ pub fn take(
             let slot = File::create(slots.join(n_slot.to_string()))?;
             if slot.try_lock().is_ok() {
                 let slot = held(slot)?;
-                fs::write(
+                crate::state_reads::write_public(
                     slots.join(format!("{n_slot}.who")),
-                    format!("{}\t{}\n", class.name(), project(&job.dir)),
+                    format!("{}\t{}\n", class.name(), project(&job)),
                 )?;
                 // The note named this one: the next to go needn't wait it
                 // out, and any others it named find theirs in the next look.
-                fs::write(slots.join(".next"), "")?;
+                crate::state_reads::write_public(slots.join(".next"), "")?;
                 let _ = fs::remove_file(queue.join(&me));
                 drop(lk);
-                fs::write(job.turn_file(n, TurnFile::QueueOrder), &me)?;
+                crate::state_reads::write(job.turn_file(n, TurnFile::QueueOrder), &me)?;
                 took_slot(&job, n, &n_slot.to_string(), class.name())?;
                 return Ok(slot);
             }
@@ -642,13 +641,13 @@ fn publish(cfg: &Config, queue: &Path, me: &str, original: Option<i64>) -> io::R
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         };
-        let tmp = queue.join(format!(".{me}.new"));
-        fs::write(&tmp, format!("{}\n", process::id()))?;
         let arrived = original.unwrap_or_else(now_nanos);
-        File::open(&tmp)?.set_times(
-            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_nanos(arrived.max(0) as u64)),
+        let modified = UNIX_EPOCH + Duration::from_nanos(arrived.max(0) as u64);
+        crate::state_reads::write_public_at(
+            queue.join(me),
+            format!("{}\n", process::id()),
+            modified,
         )?;
-        fs::rename(&tmp, queue.join(me))?;
     }
     crate::policy::accepted(&Job::new(cfg, job_of(me))).map_err(io::Error::other)?;
     // Only a new place is news: a poll that finds it there changes nothing.
@@ -689,12 +688,12 @@ pub fn line(cfg: &Config) -> Vec<Waiting> {
         let Some(made) = mtime(&queue.join(name)) else {
             continue;
         };
-        let dir = cfg.jobs.join(fid);
-        let (class, _) = classes.place(cfg, name, &dir);
+        let job = Job::new(cfg, fid);
+        let (class, _) = classes.place(name, &job);
         rows.push(Waiting {
             job: fid.to_owned(),
             class: class.name().to_owned(),
-            project: project(&dir),
+            project: project(&job),
             since: made,
             wait: at - made,
         });

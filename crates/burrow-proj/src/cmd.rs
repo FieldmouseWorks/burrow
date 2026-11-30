@@ -12,9 +12,9 @@ use crate::host_jobs::View;
 use crate::job::{Job, awaits, kick};
 use crate::record::{JobFile, Marker, TurnFile, TurnMarker};
 use crate::snapshot::{self, Snapshot};
-use crate::turn::{exec, lines};
+use crate::turn::exec;
 use crate::waits::rewatch;
-use crate::{Fail, io_fail, now, read, scratch, slot, systemd, usage, watch};
+use crate::{Fail, io_fail, now, scratch, slot, systemd, usage, watch};
 
 mod run;
 mod starter;
@@ -202,7 +202,9 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             let job = Job::new(cfg, &id);
             if !job.file(JobFile::InboxIssue).exists()
                 || !cfg.inbox.as_ref().is_some_and(|i| i.planning)
-                || read(&job.file(JobFile::Link))
+                || crate::job::Schedule::peek(&job)
+                    .ok()
+                    .and_then(|s| s.link)
                     .as_deref()
                     .and_then(target)
                     .is_none()
@@ -486,13 +488,13 @@ pub fn halt(cfg: &Config, job: &Job, withdraw: bool) -> Result<(), Fail> {
     // the turn is known to be over: one that ended on its own between the
     // look and the stop is stopped all the same, and one systemd can't be
     // asked about may still be running.
-    let _ = crate::record::mark(job, Marker::Await).remove_file();
+    let _ = crate::record::mark(job, Marker::Await).remove();
     for f in [JobFile::AwaitNext, JobFile::GithubPending] {
-        let _ = fs::remove_file(job.file(f));
+        let _ = crate::state_reads::remove(job.file(f));
     }
     if rc != 0 && !systemd::gone(cfg, &unit) {
         if let Some(n) = &n {
-            let _ = crate::record::mark_turn(job, n, TurnMarker::Stopped).remove_file();
+            let _ = crate::record::mark_turn(job, n, TurnMarker::Stopped).remove();
         }
         rewatch(cfg, &[id]);
         return Err(Fail::new(
@@ -550,8 +552,7 @@ pub fn unstick(cfg: &Config, id: &str) -> Result<(), Fail> {
     if !job.dir.is_dir() {
         return Err(Fail::new(1, format!("no job {id}")));
     }
-    let unstick = crate::record::mark(&job, Marker::Unstick);
-    unstick.write("").map_err(|e| unstick.fail(e))?;
+    crate::job::Schedule::set_unstick(&job).map_err(|e| Fail::new(1, e))?;
     rewatch(cfg, &[id]);
     Ok(())
 }
@@ -675,7 +676,7 @@ pub(crate) fn record_wait(
     crate::state_reads::write(&next, crate::github_quota::captured(job)?)
         .map_err(|e| io_fail(&next, e))?;
     crate::ask::declare(job, "await").map_err(|e| Fail::new(1, e))?;
-    let _ = fs::remove_file(job.file(JobFile::GithubPending));
+    let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
     // Awaited now, whatever comes of this.
     crate::first::mark_all(cfg, job, &found);
     put(&format!(
@@ -748,10 +749,10 @@ fn ends(cfg: &Config, how: &str, args: &[String]) -> Result<(), Fail> {
 
 /// Record the declaration and return the instruction the engine receives.
 fn declare_end(job: &Job, how: &str) -> Result<&'static str, Fail> {
-    let _ = fs::remove_file(job.file(JobFile::AwaitNext));
+    let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
     crate::ask::declare(job, how).map_err(|e| Fail::new(1, e))?;
     if how == "done" {
-        let _ = fs::remove_file(job.file(JobFile::OpenQuestion));
+        let _ = crate::state_reads::remove(job.file(JobFile::OpenQuestion));
     }
     Ok(
         if how == "ask" && job.file(JobFile::OpenQuestion).exists() {
@@ -827,7 +828,9 @@ pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
     crate::inbox::settle::ended(cfg, id);
     crate::policy::wake(cfg);
     rewatch(cfg, &[id]);
-    let mut names = lines(&job.file(JobFile::Kick));
+    let mut names = crate::job::Schedule::peek(&job)
+        .map(|s| s.kick)
+        .unwrap_or_default();
     if !matches!(crate::ask::load(&job), Ok(None)) || crate::ask::host_path(&job, "label").exists()
     {
         names.extend(["proj-watch".into(), "autoland".into()]);

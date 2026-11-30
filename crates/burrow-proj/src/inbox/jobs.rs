@@ -264,7 +264,7 @@ impl Pass<'_> {
                         self.retry(repo);
                         continue;
                     }
-                    fs::write(
+                    crate::state_reads::write(
                         job.file(JobFile::PlanningHold),
                         "finishing the task split\n",
                     )
@@ -289,16 +289,25 @@ impl Pass<'_> {
                         continue;
                     }
                     // Intent still bars admission if we crash before the rename.
-                    match fs::remove_file(job.file(JobFile::PlanningHold)) {
+                    match crate::state_reads::remove(job.file(JobFile::PlanningHold)) {
                         Ok(()) => (),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                         Err(e) => return Err(io_fail(&job.file(JobFile::PlanningHold), e)),
                     }
-                    fs::rename(
-                        job.turn_file(&split_turn, TurnFile::Split),
-                        job.turn_file(&split_turn, TurnFile::SplitInvalid),
+                    let split = job.turn_file(&split_turn, TurnFile::Split);
+                    let invalid_split = job.turn_file(&split_turn, TurnFile::SplitInvalid);
+                    crate::state_reads::rename_in_dir(
+                        &job.dir,
+                        split
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default(),
+                        invalid_split
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default(),
                     )
-                    .map_err(|e| io_fail(&job.turn_file(&split_turn, TurnFile::Split), e))?;
+                    .map_err(|e| io_fail(&split, e))?;
                     self.retry(repo);
                     continue;
                 }
@@ -348,16 +357,25 @@ impl Pass<'_> {
                         let _held = job
                             .lock()
                             .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
-                        match fs::remove_file(job.file(JobFile::PlanningHold)) {
+                        match crate::state_reads::remove(job.file(JobFile::PlanningHold)) {
                             Ok(()) => (),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                             Err(e) => return Err(io_fail(&job.file(JobFile::PlanningHold), e)),
                         }
-                        fs::rename(
-                            job.turn_file(&split_turn, TurnFile::Split),
-                            job.turn_file(&split_turn, TurnFile::SplitInvalid),
+                        let split = job.turn_file(&split_turn, TurnFile::Split);
+                        let invalid_split = job.turn_file(&split_turn, TurnFile::SplitInvalid);
+                        crate::state_reads::rename_in_dir(
+                            &job.dir,
+                            split
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or_default(),
+                            invalid_split
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or_default(),
                         )
-                        .map_err(|e| io_fail(&job.turn_file(&split_turn, TurnFile::Split), e))?;
+                        .map_err(|e| io_fail(&split, e))?;
                     }
                     self.retire_record(repo, n, &id, &d)?;
                     continue;
