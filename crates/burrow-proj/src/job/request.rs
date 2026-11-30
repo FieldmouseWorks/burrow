@@ -198,12 +198,12 @@ impl Request {
             match value {
                 Some(value) => {
                     if read(&path).as_deref() != Some(value.trim_end_matches('\n')) {
-                        crate::state_reads::write_public(&path, value)?;
+                        crate::state_reads::write_public_replacing_dir(&path, value)?;
                     }
                 }
                 None => {
                     if path.symlink_metadata().is_ok() {
-                        match crate::state_reads::remove(&path) {
+                        match crate::state_reads::remove_any(&path) {
                             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                             _ => {}
                         }

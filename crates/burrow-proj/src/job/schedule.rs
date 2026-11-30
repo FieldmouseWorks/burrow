@@ -156,12 +156,12 @@ impl Schedule {
             match value {
                 Some(value) => {
                     if read(&path).as_deref() != Some(value.trim_end_matches('\n')) {
-                        crate::state_reads::write_public(&path, value)?;
+                        crate::state_reads::write_public_replacing_dir(&path, value)?;
                     }
                 }
                 None => {
                     if path.symlink_metadata().is_ok() {
-                        match crate::state_reads::remove(&path) {
+                        match crate::state_reads::remove_any(&path) {
                             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                             _ => {}
                         }
@@ -559,5 +559,41 @@ mod tests {
         fs::write(job.path("unstick"), "").unwrap();
         fs::write(job.path("timeout"), "99h\n").unwrap();
         assert_eq!(Schedule::load(&job).unwrap(), adopted);
+    }
+
+    #[test]
+    fn restore_replaces_directory_obstructions_on_configured_and_unset_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = serde_json::from_value(example()).unwrap();
+        cfg.jobs = dir.path().join("jobs");
+        let job = Job::new(&cfg, "dir-obstruct");
+        fs::create_dir_all(&job.dir).unwrap();
+
+        let schedule = Schedule {
+            unstick: true,
+            pipeline: false,
+            timeout: Some("20m".into()),
+            idle: None,
+            kick: vec!["watch".into()],
+            link: None,
+        };
+        schedule.save(&job).unwrap();
+
+        // Replace configured files (`timeout`, `unstick`) and unset files
+        // (`idle`, `pipeline`) with non-empty directories.
+        for name in ["timeout", "unstick", "idle", "pipeline"] {
+            let p = job.path(name);
+            let _ = fs::remove_file(&p);
+            fs::create_dir_all(p.join("sub")).unwrap();
+            fs::write(p.join("sub/decoy"), "bad").unwrap();
+        }
+
+        let restored = Schedule::restore(&job).unwrap();
+        assert_eq!(restored, schedule);
+        assert!(job.path("timeout").is_file());
+        assert_eq!(read(&job.path("timeout")).as_deref(), Some("20m"));
+        assert!(job.path("unstick").is_file());
+        assert!(job.path("idle").symlink_metadata().is_err());
+        assert!(job.path("pipeline").symlink_metadata().is_err());
     }
 }

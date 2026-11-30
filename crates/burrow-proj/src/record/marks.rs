@@ -39,11 +39,6 @@ impl Mark {
         crate::state_reads::write(&self.0, text)
     }
 
-    /// Written whole through the confined public writer (`state_reads::write_public`).
-    pub(crate) fn write_public(&self, text: impl AsRef<[u8]>) -> io::Result<()> {
-        crate::state_reads::write_public(&self.0, text)
-    }
-
     /// Swapped in through the confined atomic writer ([`crate::swap`]).
     pub(crate) fn swap(&self, text: &str) -> io::Result<()> {
         crate::swap(&self.0, text)
@@ -309,13 +304,12 @@ pub(crate) fn published_unstick(job: &Job) -> bool {
 /// Put the published `unstick` copy in `job.dir` back to match the schedule.
 pub(crate) fn sync_unstick(job: &Job, set: bool) -> io::Result<()> {
     let path = job.marker(Marker::Unstick);
-    let m = mark(job, Marker::Unstick);
     if set {
         if crate::state_reads::open(&path).is_err() {
-            m.write_public("")?;
+            crate::state_reads::write_public_replacing_dir(&path, "")?;
         }
     } else if path.symlink_metadata().is_ok() {
-        match m.remove() {
+        match crate::state_reads::remove_any(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }

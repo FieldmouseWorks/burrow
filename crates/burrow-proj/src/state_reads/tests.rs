@@ -322,3 +322,50 @@ fn one_way_timeout_never_follows_symlinks_planted_in_job_dir() {
             .contains("keep existing state")
     );
 }
+
+#[test]
+fn confined_writes_and_remove_any_clear_obstructing_directories_without_following_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+
+    let protected = p.join("protected-host-dir");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("keep"), "untouched\n").unwrap();
+
+    let dir = p.join("job");
+    fs::create_dir(&dir).unwrap();
+
+    // Obstruct target with a non-empty directory containing both a regular file
+    // and a symlink pointing outside into `protected`.
+    let timeout = dir.join("timeout");
+    fs::create_dir_all(timeout.join("nested")).unwrap();
+    fs::write(timeout.join("nested/junk"), "noise").unwrap();
+    symlink(&protected, timeout.join("escape")).unwrap();
+
+    // Default atomic writers refuse to delete an obstructing directory.
+    assert!(crate::state_reads::write_public(&timeout, "30m\n").is_err());
+    assert!(timeout.is_dir());
+
+    // Published-file restoration explicitly clears directory obstructions safely.
+    crate::state_reads::write_public_replacing_dir(&timeout, "30m\n").unwrap();
+    assert!(timeout.is_file() && !timeout.is_dir());
+    assert_eq!(fs::read_to_string(&timeout).unwrap(), "30m\n");
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+
+    // Same for remove_any: clears an obstructing directory without entering
+    // symlinks inside it.
+    let idle = dir.join("idle");
+    fs::create_dir_all(idle.join("sub")).unwrap();
+    fs::write(idle.join("sub/file"), "junk").unwrap();
+    symlink(&protected, idle.join("escape")).unwrap();
+
+    crate::state_reads::remove_any(&idle).unwrap();
+    assert!(idle.symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+}

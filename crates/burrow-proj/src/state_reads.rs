@@ -6,15 +6,17 @@
 //! with `O_EXCL | O_NOFOLLOW`, writes and `sync_all`s its contents, renames
 //! it into place with `renameat`, and `sync_all`s the parent directory.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RawDir, ResolveFlags};
 
 pub use burrow_process::state_reads::{
     Dir, append, bytes, copy, directory, open, prefix, remove, remove_durable,
@@ -116,15 +118,76 @@ fn stage_in(
     }
 }
 
+fn remove_entry_in(dir: &File, name: &OsStr, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("directory obstruction nesting too deep"));
+    }
+    match fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) => {}
+        Err(e) => return Err(e.into()),
+    }
+    match fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let child = File::from(fs::openat2(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )?);
+    let _ = fs::fchmod(&child, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+    let mut entries: Vec<OsString> = Vec::new();
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut raw = RawDir::new(&child, &mut buf);
+    while let Some(entry) = raw.next() {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes != b"." && bytes != b".." {
+            entries.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+    }
+    for entry in &entries {
+        remove_entry_in(&child, entry, depth + 1)?;
+    }
+    drop(child);
+    match fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Remove a file, symlink, or obstructing directory beneath a pinned parent
+/// directory without following symlinks on either the parent or destination.
+pub fn remove_any(path: impl AsRef<Path>) -> io::Result<()> {
+    let (dir, name) = open_parent(path.as_ref())?;
+    remove_entry_in(&dir, name, 0)?;
+    dir.sync_all()
+}
+
 fn replace_inner(
     path: &Path,
     bytes: &[u8],
     public: bool,
     modified: Option<SystemTime>,
+    clear_dir: bool,
 ) -> io::Result<()> {
     let (dir, name) = open_parent(path)?;
     let tmp = stage_in(&dir, bytes, public, modified)?;
-    if let Err(e) = fs::renameat(&dir, &tmp, &dir, name) {
+    let renamed = match fs::renameat(&dir, &tmp, &dir, name) {
+        Err(rustix::io::Errno::ISDIR) if clear_dir => {
+            if let Err(e) = remove_entry_in(&dir, name, 0) {
+                let _ = fs::unlinkat(&dir, &tmp, AtFlags::empty());
+                return Err(e);
+            }
+            fs::renameat(&dir, &tmp, &dir, name)
+        }
+        other => other,
+    };
+    if let Err(e) = renamed {
         let _ = fs::unlinkat(&dir, &tmp, AtFlags::empty());
         return Err(e.into());
     }
@@ -134,13 +197,22 @@ fn replace_inner(
 /// Atomically replace a private record (mode `0600`) beneath a pinned parent
 /// directory without following symlinks on either the parent or destination.
 pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    replace_inner(path.as_ref(), bytes.as_ref(), false, None)
+    replace_inner(path.as_ref(), bytes.as_ref(), false, None, false)
 }
 
 /// Atomically publish a deliberately public record (mode `0644`) beneath a
 /// pinned parent directory without following symlinks.
 pub fn write_public(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    replace_inner(path.as_ref(), bytes.as_ref(), true, None)
+    replace_inner(path.as_ref(), bytes.as_ref(), true, None, false)
+}
+
+/// Atomically publish a deliberately public record (mode `0644`), replacing any
+/// obstructing directory subtree safely inside the pinned parent directory.
+pub fn write_public_replacing_dir(
+    path: impl AsRef<Path>,
+    bytes: impl AsRef<[u8]>,
+) -> io::Result<()> {
+    replace_inner(path.as_ref(), bytes.as_ref(), true, None, true)
 }
 
 /// Atomically publish a public record with a specific modification timestamp
@@ -150,7 +222,7 @@ pub fn write_public_at(
     bytes: impl AsRef<[u8]>,
     modified: SystemTime,
 ) -> io::Result<()> {
-    replace_inner(path.as_ref(), bytes.as_ref(), true, Some(modified))
+    replace_inner(path.as_ref(), bytes.as_ref(), true, Some(modified), false)
 }
 
 /// Create `path` atomically only if it does not yet exist, returning `Ok(true)`
