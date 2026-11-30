@@ -103,7 +103,7 @@ pkgs.testers.runNixOSTest {
     )
 
     with subtest("no snapshot to back up fails the pass and tells the owner"):
-        machine.succeed("systemctl cat machine-backup.service | grep -qxF 'TimeoutStartSec=27600s'")
+        machine.succeed("systemctl cat machine-backup.service | grep -qxF 'TimeoutStartSec=32400s'")
         machine.fail("machine-backup check-age")
         # Snapshots of the datasets one by one, each under its own name, as
         # sanoid's recursive = true takes them, are none to back up.
