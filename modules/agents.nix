@@ -52,7 +52,10 @@ let
     modules = [
       (import ./agents/guest.nix inputs)
       {
+        _file = "burrow:agents-shared-guest-pkgs";
         nixpkgs.pkgs = guestPkgs.${system};
+      }
+      {
         nixpkgs.hostPlatform = system;
         time.timeZone = config.time.timeZone;
         burrow.user = user;

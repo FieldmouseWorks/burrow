@@ -11,8 +11,8 @@
 # it evaluates (each test's host and the guests its sandboxes are built
 # from) and the package sets they make. The hosts take the flake's pkgs and
 # every guest the set they share (modules/agents.nix); a system whose
-# nixpkgs module makes its own set, or a guest with an overlay of its own,
-# adds one. A host's nixpkgs.overlays says nothing here: runNixOSTest gives
+# nixpkgs module makes its own set (including via `mkForce`), or a guest with an
+# overlay of its own, adds one. A host's nixpkgs.overlays says nothing here: runNixOSTest gives
 # its nodes the flake's pkgs read-only (node.pkgsReadOnly), which refuses
 # an overlay of the node's own and reports that set's (nixpkgs' own lib
 # overlay) as the node's. A test that turns read-only off makes its host a
@@ -25,7 +25,9 @@ let
   tests = lib.attrValues proof.entries;
   hosts = map (test: test.config.nodes.host) tests;
   guests = lib.concatMap (host: lib.attrValues host.burrow.agents.guests) hosts;
-  ownSet = guest: !guest.options.nixpkgs.pkgs.isDefined || guest.config.nixpkgs.overlays != [ ];
+  ownSet = guest:
+    guest.options.nixpkgs.pkgs.files != [ "burrow:agents-shared-guest-pkgs" ]
+    || guest.config.nixpkgs.overlays != [ ];
   counted = {
     systems = lib.length hosts + lib.length guests;
     packageSets = 2
