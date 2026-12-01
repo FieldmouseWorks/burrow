@@ -135,6 +135,10 @@ impl Producer {
             )
         });
         for path in paths {
+            let run_id = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let interrupted = fs::read(path.join(SPEC))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
@@ -145,7 +149,7 @@ impl Producer {
                     (key, last)
                 });
             if let Some((key, last)) = interrupted {
-                self.strikes.add(&key, Some(&last))?;
+                self.strikes.record_run(&key, &run_id, Some(&last))?;
             }
             fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -394,7 +398,11 @@ impl Producer {
                 said,
             }) => Ok((false, log, said)),
             Ok(ran) => {
-                if self.strikes.add(&key, ran.said.as_deref()).is_ok() {
+                if self
+                    .strikes
+                    .record_run(&key, &id, ran.said.as_deref())
+                    .is_ok()
+                {
                     self.remove_run(&id);
                 }
                 Err(ran.broke(name))
@@ -403,7 +411,7 @@ impl Producer {
             // wait that ran out): no verdict, counted, unless the request
             // went.
             Err(why) => {
-                if work.abandoned() || self.strikes.add(&key, Some(&why)).is_ok() {
+                if work.abandoned() || self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
                     self.remove_run(&id);
                 }
                 Err(format!("{name}: {why}"))
@@ -428,20 +436,20 @@ impl Producer {
         // A verdict that isn't delivered is none to the flow, which asks
         // again: counted, as a run with no verdict is.
         if let Err(why) = self.records.keep(&mut record, proof) {
-            if self.strikes.add(&key, Some(&why)).is_ok() {
+            if self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
                 self.remove_run(&id);
             }
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
         if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
-            if self.strikes.add(&key, Some(&why)).is_ok() {
+            if self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
                 self.remove_run(&id);
             }
             return Err(why);
         }
-        self.strikes.clear(&key);
         self.remove_run(&id);
+        self.strikes.clear(&key);
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -524,7 +532,11 @@ impl Producer {
                 // decides, with a verdict if the PR's at fault, and none
                 // if the machine is. Asking again would only fail again.
                 Ok(ran) => {
-                    if self.strikes.add(&key, ran.said.as_deref()).is_ok() {
+                    if self
+                        .strikes
+                        .record_run(&key, &id, ran.said.as_deref())
+                        .is_ok()
+                    {
                         self.remove_run(&id);
                     }
                     slot = true;
@@ -537,7 +549,7 @@ impl Producer {
                 // A run that never got as far as an end is no verdict
                 // either: ready all the same, and counted.
                 Err(err) => {
-                    if self.strikes.add(&key, Some(&err)).is_ok() {
+                    if self.strikes.record_run(&key, &id, Some(&err)).is_ok() {
                         self.remove_run(&id);
                     }
                     slot = true;

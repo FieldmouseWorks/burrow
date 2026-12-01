@@ -1648,5 +1648,78 @@ fn prepare_evidence_is_retained_on_strike_failure_and_cleaned_when_saved() {
     );
 }
 
+#[test]
+fn reconcile_is_idempotent_when_an_already_counted_run_folder_survives() {
+    let r = rig();
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    r.units.0.lock().unwrap().printed = "burrow-proof: oom during eval\n".into();
+    r.script(&[Ended::Exited(BROKE)]);
+
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    let saved = strikes::Strikes::open(&r.cfg.state.join("broke"))
+        .unwrap()
+        .count(&key);
+    assert_eq!(saved.runs, 1);
+    assert_eq!(saved.last.as_deref(), Some("oom during eval"));
+    assert_eq!(saved.ids.len(), 1, "{saved:?}");
+    let counted_id = saved.ids[0].clone();
+
+    let spec = Spec {
+        mode: Mode::Proof,
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: "agents".into(),
+        recipe,
+    };
+
+    // Repeated crashes between saving the strike and deleting `runs/<id>` (or
+    // failed cleanups) never double-count the same run id.
+    for _ in 0..2 {
+        let leftover = r.cfg.run(&counted_id);
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(
+            leftover.join(crate::LOG),
+            "burrow-proof: restarted after crash\n",
+        )
+        .unwrap();
+
+        let shared = r.github.clone();
+        let restarted = Producer::new(
+            r.cfg.clone(),
+            Box::new(move || Box::new(shared.clone())),
+            Box::new(r.units.clone()),
+            Signer::for_tests(PRODUCER, SECRET),
+        )
+        .unwrap();
+        assert_eq!(restarted.reconcile().unwrap(), 0);
+        assert!(!leftover.exists());
+
+        let after = strikes::Strikes::open(&r.cfg.state.join("broke"))
+            .unwrap()
+            .count(&key);
+        assert_eq!(after.runs, 1);
+        assert_eq!(after.last.as_deref(), Some("oom during eval"));
+        assert_eq!(after.ids, vec![counted_id.clone()]);
+    }
+
+    // Two of the three runs remain available on the head.
+    r.script(&vec![Ended::Exited(BROKE); (strikes::LIMIT - 1) as usize]);
+    for _ in 1..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(
+        why.contains("3 runs on") && why.contains("isn't run again"),
+        "{why}"
+    );
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

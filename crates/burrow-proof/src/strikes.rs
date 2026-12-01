@@ -30,6 +30,10 @@ const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 pub struct Count {
     pub runs: u32,
     pub last: Option<String>,
+    /// Run ids already counted in `runs`, so crash recovery or repeated
+    /// reconciliation of the same run folder never double-counts a strike.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
 }
 
 #[derive(Default)]
@@ -167,6 +171,17 @@ impl Strikes {
     /// key remains fail-closed via `unrecorded` in-process, while callers retain
     /// run evidence on disk so `reconcile` can recount after a restart).
     pub fn add(&self, key: &str, said: Option<&str>) -> Result<(), String> {
+        self.record(key, None, said)
+    }
+
+    /// Idempotently records one run `run_id` of `key` with no verdict. If
+    /// `run_id` was already persisted in `Count.ids`, succeeds without
+    /// incrementing `runs` or overwriting `last`.
+    pub fn record_run(&self, key: &str, run_id: &str, said: Option<&str>) -> Result<(), String> {
+        self.record(key, (!run_id.is_empty()).then_some(run_id), said)
+    }
+
+    fn record(&self, key: &str, run_id: Option<&str>, said: Option<&str>) -> Result<(), String> {
         let mut state = self.lock();
         let prev = match self.read_count(key) {
             Ok(prev) => prev,
@@ -180,9 +195,21 @@ impl Strikes {
                 return Err(e);
             }
         };
+        if let Some(id) = run_id
+            && prev.ids.iter().any(|seen| seen == id)
+        {
+            state.unrecorded.remove(key);
+            self.prune();
+            return Ok(());
+        }
+        let mut ids = prev.ids;
+        if let Some(id) = run_id {
+            ids.push(id.to_owned());
+        }
         let count = Count {
             runs: prev.runs.saturating_add(1),
             last: said.map(str::to_owned),
+            ids,
         };
         let path = self.path(key);
         let kept = serde_json::to_vec(&count)
@@ -380,5 +407,48 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("bad")).unwrap(), b"{corrupt");
         let why = strikes.admit("bad", "abcdef123456").err().unwrap();
         assert!(why.contains("wasn't saved"), "{why}");
+    }
+
+    #[test]
+    fn recording_the_same_run_id_twice_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+
+        strikes.record_run("k", "run-1", Some("first")).unwrap();
+        strikes.record_run("k", "run-1", Some("duplicate")).unwrap();
+        assert_eq!(
+            strikes.count("k"),
+            Count {
+                runs: 1,
+                last: Some("first".into()),
+                ids: vec!["run-1".into()],
+            }
+        );
+
+        strikes.record_run("k", "run-2", Some("second")).unwrap();
+        assert_eq!(
+            strikes.count("k"),
+            Count {
+                runs: 2,
+                last: Some("second".into()),
+                ids: vec!["run-1".into(), "run-2".into()],
+            }
+        );
+
+        // Legacy strike files without `ids` deserialize cleanly and still
+        // deduplicate subsequent recorded run ids.
+        fs::write(dir.path().join("legacy"), br#"{"runs":1,"last":"old"}"#).unwrap();
+        strikes.record_run("legacy", "run-3", Some("new")).unwrap();
+        strikes
+            .record_run("legacy", "run-3", Some("duplicate"))
+            .unwrap();
+        assert_eq!(
+            strikes.count("legacy"),
+            Count {
+                runs: 2,
+                last: Some("new".into()),
+                ids: vec!["run-3".into()],
+            }
+        );
     }
 }
