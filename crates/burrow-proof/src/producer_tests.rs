@@ -986,8 +986,19 @@ fn startup_stops_what_a_restart_left_and_withdraws_unfinished_runs() {
     let r = rig();
     r.units.0.lock().unwrap().loaded = vec!["abc".into()];
     // Its folder, and another whose unit a stop already ended.
+    let spec_bytes = serde_json::to_vec(&Spec {
+        mode: Mode::Proof,
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: "agents".into(),
+        recipe: Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into()),
+    })
+    .unwrap();
     std::fs::create_dir_all(r.cfg.run("abc")).unwrap();
+    std::fs::write(r.cfg.run("abc").join(SPEC), &spec_bytes).unwrap();
     std::fs::create_dir_all(r.cfg.run("def").join("repo.git")).unwrap();
+    std::fs::write(r.cfg.run("def").join(SPEC), &spec_bytes).unwrap();
     // A proof whose check run a crash left in progress, with no result.
     let records = Records::open(&r.cfg.state.join("records")).unwrap();
     let mut record = records
@@ -2697,6 +2708,52 @@ fn reconcile_preserves_later_strike_when_committed_patch_fails_under_broke_error
     let after = strikes::Strikes::open(&broke_dir).unwrap().count(&key);
     assert_eq!(after.runs, 1);
     assert_eq!(after.ids, vec![id_b]);
+}
+
+#[test]
+fn reconcile_fails_closed_on_orphan_runs_without_spec_and_counts_staged_spec() {
+    let r = rig();
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    let spec_bytes = serde_json::to_vec(&Spec {
+        mode: Mode::Proof,
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: "agents".into(),
+        recipe,
+    })
+    .unwrap();
+
+    // 1. Orphan run directory without `spec.json` fails closed and stays on disk.
+    let orphan = r.cfg.run("orphan-no-spec");
+    std::fs::create_dir_all(&orphan).unwrap();
+    let err = r.producer.reconcile().unwrap_err();
+    assert!(err.contains(SPEC), "{err}");
+    assert!(orphan.exists());
+
+    // Once its spec is present, reconcile removes it and records the strike.
+    std::fs::write(orphan.join(SPEC), &spec_bytes).unwrap();
+    assert_eq!(r.producer.reconcile().unwrap(), 0);
+    assert!(!orphan.exists());
+    let strikes = strikes::Strikes::open(&r.cfg.state.join("broke")).unwrap();
+    assert_eq!(strikes.count(&key).runs, 1);
+    assert_eq!(strikes.count(&key).ids, vec!["orphan-no-spec"]);
+
+    // 2. Incomplete `.staging` directory without `spec.json` also fails closed.
+    let staged = r.cfg.state.join("runs").join(".staged-empty.staging");
+    std::fs::create_dir_all(&staged).unwrap();
+    let err = r.producer.reconcile().unwrap_err();
+    assert!(err.contains(SPEC), "{err}");
+    assert!(staged.exists());
+
+    // Once its spec is present, reconcile strips the `.staging` wrapper for `run_id`.
+    std::fs::write(staged.join(SPEC), &spec_bytes).unwrap();
+    assert_eq!(r.producer.reconcile().unwrap(), 0);
+    assert!(!staged.exists());
+    let after = strikes.count(&key);
+    assert_eq!(after.runs, 2);
+    assert_eq!(after.ids, vec!["orphan-no-spec", "staged-empty"]);
 }
 
 #[path = "work_tests.rs"]

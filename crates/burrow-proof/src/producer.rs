@@ -134,19 +134,22 @@ impl Producer {
                 }
                 paths.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
                 for path in paths {
+                    let spec = read_spec_required(&path)?;
+                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
                     if run_record_published(&path, is_published)? {
-                        let spec = read_spec_required(&path)?;
-                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
                         self.strikes.clear(&key)?;
-                    } else if let Some(spec) = read_spec_optional(&path)? {
-                        let run_id = path
+                    } else {
+                        let raw_name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                        let run_id = raw_name
+                            .strip_prefix('.')
+                            .and_then(|n| n.strip_suffix(".staging"))
+                            .unwrap_or(&raw_name);
                         let last = said(&path.join(crate::LOG), &self.cfg.state)
                             .unwrap_or_else(|| "interrupted by producer restart".into());
-                        self.strikes.record_run(&key, &run_id, Some(&last))?;
+                        self.strikes.record_run(&key, run_id, Some(&last))?;
                     }
                     fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
@@ -756,18 +759,6 @@ fn read_spec_required(run_dir: &Path) -> Result<Spec, String> {
     serde_json::from_slice::<Spec>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read_spec_optional(run_dir: &Path) -> Result<Option<Spec>, String> {
-    let path = run_dir.join(SPEC);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    serde_json::from_slice::<Spec>(&bytes)
-        .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
 /// OWNER/REPO, as GitHub names them.
 fn named(repo: &str) -> bool {
     let mut parts = repo.split('/');
@@ -791,33 +782,38 @@ fn id(s: &str) -> bool {
 /// one repo it reads. Only the producer writes the folder itself.
 pub fn lay(cfg: Bench, mirror: &Path, id: &str, spec: &Spec) -> Result<(), String> {
     let dir = cfg.run(id);
+    let runs = dir
+        .parent()
+        .ok_or_else(|| format!("{}: missing parent directory", dir.display()))?;
+    let staging_dir = runs.join(format!(".{id}.staging"));
     let at = |e: std::io::Error, path: &Path| format!("{}: {e}", path.display());
     fs::DirBuilder::new()
         .mode(0o750)
-        .create(&dir)
-        .map_err(|e| at(e, &dir))?;
-    let path = dir.join(SPEC);
-    let staging = dir.join(format!(".{SPEC}.tmp"));
+        .create(&staging_dir)
+        .map_err(|e| at(e, &staging_dir))?;
     let spec_bytes = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
-    {
+    let spec_path = staging_dir.join(SPEC);
+    let staged = (|| -> Result<(), String> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&staging)
-            .map_err(|e| at(e, &staging))?;
+            .open(&spec_path)
+            .map_err(|e| at(e, &spec_path))?;
         file.set_permissions(fs::Permissions::from_mode(0o640))
             .and_then(|()| file.write_all(&spec_bytes))
             .and_then(|()| file.sync_all())
-            .map_err(|e| at(e, &staging))?;
-    }
-    fs::rename(&staging, &path).map_err(|e| at(e, &path))?;
-    fs::File::open(&dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| at(e, &dir))?;
-    if let Some(runs) = dir.parent() {
+            .map_err(|e| at(e, &spec_path))?;
+        fs::File::open(&staging_dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| at(e, &staging_dir))?;
+        fs::rename(&staging_dir, &dir).map_err(|e| at(e, &dir))?;
         fs::File::open(runs)
             .and_then(|d| d.sync_all())
-            .map_err(|e| at(e, runs))?;
+            .map_err(|e| at(e, runs))
+    })();
+    if let Err(why) = staged {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(why);
     }
     let log = cfg.log(id);
     fs::write(&log, b"")
