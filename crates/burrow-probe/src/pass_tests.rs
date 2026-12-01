@@ -945,3 +945,114 @@ fn paginated_required_usage_is_scrubbed_before_splitting_and_fenced_safely() {
 
 #[path = "pass_secret_tests.rs"]
 mod secret_tests;
+
+/// `settings show` as a test has it say: what the machine runs for
+/// `settings`, and the arguments it was given.
+struct Show {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    asked: std::cell::RefCell<Vec<(String, Vec<String>, bool)>>,
+}
+
+impl crate::answer::Run for Show {
+    fn run(
+        &self,
+        program: &std::path::Path,
+        args: &[&str],
+        user: bool,
+        _uid: u32,
+    ) -> Result<crate::answer::Ran, String> {
+        self.asked.borrow_mut().push((
+            program.display().to_string(),
+            args.iter().map(|a| a.to_string()).collect(),
+            user,
+        ));
+        Ok(crate::answer::Ran {
+            code: Some(self.code),
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+        })
+    }
+}
+
+/// An author's issue asking `settings`, answered by the machine as it
+/// answers it, with `show` standing in for burrow-settings: the comment
+/// posted.
+fn settings_comment(show: &Show) -> String {
+    let mut gh = github(true, json!([issue(9, "sam", "probe", json!("settings\n"))]));
+    let mut cfg = config();
+    cfg.settings = Some(crate::SettingsTool {
+        command: "/run/current-system/sw/bin/burrow-settings".into(),
+        config: "/etc/burrow/settings.json".into(),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let machine = crate::answer::Machine {
+        cfg: &cfg,
+        root: root.path().to_path_buf(),
+        now: 1_793_500_000,
+        uid: 1001,
+        run: show,
+    };
+    let done = pass(
+        &mut gh,
+        &cfg,
+        &mut |q| machine.answer(q),
+        "2026-11-01 14:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(done.answered, [9]);
+    let asked = show.asked.borrow();
+    assert_eq!(
+        *asked,
+        [(
+            "/run/current-system/sw/bin/burrow-settings".to_string(),
+            vec!["/etc/burrow/settings.json".to_string(), "show".to_string()],
+            false
+        )],
+        "settings runs `show` alone, outside the user manager"
+    );
+    let posted = bodies(&gh);
+    assert_eq!(posted.len(), 1);
+    posted[0].clone()
+}
+
+#[test]
+fn settings_is_answered_with_settings_show_scrubbed() {
+    let secret = format!("gh{}_{}", "p", "Zz9".repeat(12));
+    let show = Show {
+        code: 0,
+        stdout: format!(
+            "Automated work: allow list\nallowed: o/a\npaused: o/r (left by {secret})\n"
+        ),
+        stderr: String::new(),
+        asked: Default::default(),
+    };
+    let body = settings_comment(&show);
+    assert!(
+        body.contains("**`settings`**\n\n```text\nAutomated work: allow list\nallowed: o/a\npaused: o/r (left by [redacted])\n```"),
+        "{body}"
+    );
+    assert!(!body.contains(&secret), "{body}");
+}
+
+#[test]
+fn a_failed_settings_show_says_why_scrubbed() {
+    let secret = format!("gh{}_{}", "p", "Zz9".repeat(12));
+    let show = Show {
+        code: 2,
+        stdout: format!("half an answer with {secret}\n"),
+        stderr: format!("can't read the overlay: token {secret} refused\n"),
+        asked: Default::default(),
+    };
+    let body = settings_comment(&show);
+    assert!(
+        body.contains(
+            "No answer: burrow-settings exited 2: can't read the overlay: token [redacted] refused"
+        ),
+        "{body}"
+    );
+    // What it printed before failing isn't an answer, and isn't posted.
+    assert!(!body.contains("half an answer"), "{body}");
+    assert!(!body.contains(&secret), "{body}");
+}
