@@ -1,0 +1,432 @@
+//! Controlled reservation directory validation, locking, and durable state writes.
+
+use std::{
+    env,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use super::MemoryState;
+
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub(super) enum Backend {
+    Dir(PathBuf),
+    Memory(Mutex<MemoryState>),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProcessCreds {
+    pub(super) euid: u32,
+    pub(super) egid: u32,
+    pub(super) groups: Vec<u32>,
+}
+
+impl ProcessCreds {
+    pub(super) fn in_group(&self, gid: u32) -> bool {
+        gid == self.egid || self.groups.contains(&gid)
+    }
+}
+
+pub(super) fn parse_proc_status_creds(text: &str) -> Option<ProcessCreds> {
+    let mut euid = None;
+    let mut egid = None;
+    let mut groups = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            euid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            groups = Some(
+                rest.split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<Vec<u32>, _>>()
+                    .ok()?,
+            );
+        }
+    }
+    Some(ProcessCreds {
+        euid: euid?,
+        egid: egid?,
+        groups: groups.unwrap_or_default(),
+    })
+}
+
+pub(super) fn current_creds() -> Option<ProcessCreds> {
+    let text = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_creds(&text)
+}
+
+/// Whether `/proc` hides processes owned by other UIDs (`ProtectProc=invisible`
+/// or `hidepid`), detected by probing `/proc/1/stat` readability.
+pub(super) fn proc_hides_other_users() -> bool {
+    fs::read_to_string("/proc/1/stat").is_err()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirInfo {
+    pub(super) gid: u32,
+    pub(super) group_shared: bool,
+}
+
+fn file_mode(group_shared: bool) -> u32 {
+    if group_shared { 0o660 } else { 0o600 }
+}
+
+pub(super) fn check_dir_policy(
+    owner: u32,
+    gid: u32,
+    mode: u32,
+    is_dir: bool,
+    creds: &ProcessCreds,
+) -> io::Result<DirInfo> {
+    if !is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "evaluation reservation directory is not a real directory",
+        ));
+    }
+    if (mode & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "evaluation reservation directory has unsafe world-writable mode {:#o}",
+                mode & 0o7777
+            ),
+        ));
+    }
+    if owner == creds.euid {
+        return Ok(DirInfo {
+            gid,
+            group_shared: (mode & 0o020) != 0,
+        });
+    }
+    if owner == 0 {
+        if (mode & 0o020) != 0 && creds.in_group(gid) {
+            return Ok(DirInfo {
+                gid,
+                group_shared: true,
+            });
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "root-owned evaluation reservation directory is not writable by this user's group",
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "evaluation reservation directory is owned by uid {owner}, expected {} or 0",
+            creds.euid
+        ),
+    ))
+}
+
+fn validate_safe_dir(dir: &Path, creds: &ProcessCreds) -> io::Result<DirInfo> {
+    let meta = fs::symlink_metadata(dir)?;
+    check_dir_policy(
+        meta.uid(),
+        meta.gid(),
+        meta.mode() & 0o7777,
+        meta.file_type().is_dir(),
+        creds,
+    )
+}
+
+fn ensure_private_dir(dir: &Path, creds: &ProcessCreds) -> io::Result<DirInfo> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    validate_safe_dir(dir, creds)
+}
+
+fn verify_regular_file_meta(
+    meta: &fs::Metadata,
+    info: &DirInfo,
+    creds: &ProcessCreds,
+) -> io::Result<()> {
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reservation state file is not a regular file",
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if (mode & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("reservation state file has unsafe mode {mode:#o}"),
+        ));
+    }
+    let owner = meta.uid();
+    let owner_ok = owner == creds.euid
+        || owner == 0
+        || (info.group_shared && meta.gid() == info.gid && creds.in_group(info.gid));
+    if !owner_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("reservation state file has untrusted owner uid {owner}"),
+        ));
+    }
+    Ok(())
+}
+
+fn open_lock_file(dir: &Path, info: &DirInfo, creds: &ProcessCreds) -> io::Result<File> {
+    let lock = dir.join(".lock");
+    let mode = file_mode(info.group_shared);
+    for _ in 0..4 {
+        match fs::symlink_metadata(&lock) {
+            Ok(meta) => {
+                verify_regular_file_meta(&meta, info, creds)?;
+                let file = match OpenOptions::new().read(true).write(true).open(&lock) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let fmeta = file.metadata()?;
+                verify_regular_file_meta(&fmeta, info, creds)?;
+                let lmeta = fs::symlink_metadata(&lock)?;
+                if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                    continue;
+                }
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(&lock)
+                {
+                    Ok(f) => {
+                        f.set_permissions(fs::Permissions::from_mode(mode))?;
+                        let fmeta = f.metadata()?;
+                        verify_regular_file_meta(&fmeta, info, creds)?;
+                        let lmeta = fs::symlink_metadata(&lock)?;
+                        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                            continue;
+                        }
+                        return Ok(f);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "evaluation reservation lock file changed concurrently",
+    ))
+}
+
+fn try_existing_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
+    let info = validate_safe_dir(dir, creds).ok()?;
+    open_lock_file(dir, &info, creds).ok()?;
+    Some(dir.to_path_buf())
+}
+
+fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
+    let info = ensure_private_dir(dir, creds).ok()?;
+    open_lock_file(dir, &info, creds).ok()?;
+    Some(dir.to_path_buf())
+}
+
+/// Resolves the machine-wide directory backend for evaluation leases and
+/// learned peaks.
+///
+/// Uses `BURROW_EVAL_STATE_DIR` when explicitly set. When tests mock memory
+/// via `MEMINFO`/`CGROUP_PROC` without setting `BURROW_EVAL_STATE_DIR`, state
+/// is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests never
+/// pollute each other or the host. On real hosts, requires either a host-
+/// provisioned controlled `/var/lib/burrow-eval` directory or a private
+/// per-user directory (failing closed rather than creating world-writable
+/// `/tmp` directories).
+pub(super) fn resolve_backend() -> Backend {
+    if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
+        return Backend::Dir(PathBuf::from(dir));
+    }
+    if env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some() {
+        return match env::var_os("RUNNER_TEMP").filter(|v| !v.is_empty()) {
+            Some(t) => Backend::Dir(PathBuf::from(t).join("eval-state")),
+            None => Backend::Memory(Mutex::new(MemoryState::default())),
+        };
+    }
+    let Some(creds) = current_creds() else {
+        return Backend::Unavailable(
+            "cannot read current process credentials for evaluation reservation state".into(),
+        );
+    };
+    let var_lib = PathBuf::from("/var/lib/burrow-eval");
+    let found = if creds.euid == 0 {
+        try_private_dir(&var_lib, &creds)
+    } else {
+        try_existing_dir(&var_lib, &creds)
+    }
+    .or_else(|| {
+        env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|h| h.is_dir())
+            .and_then(|h| try_private_dir(&h.join(".local/state/burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        let dir = env::temp_dir().join(format!("burrow-eval-{}", creds.euid));
+        try_private_dir(&dir, &creds)
+    });
+    match found {
+        Some(dir) => Backend::Dir(dir),
+        None => Backend::Unavailable(
+            "no safe writable evaluation reservation directory is available".into(),
+        ),
+    }
+}
+
+/// Atomically and durably replace `path` with `bytes` using restrictive
+/// ownership permissions matching `path`'s parent directory, syncing both
+/// the staged file and its parent directory so a crash never leaves a
+/// half-written record.
+pub fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::symlink_metadata(dir)?;
+    let mode = file_mode((parent_meta.mode() & 0o020) != 0);
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    let (tmp_path, mut file) = loop {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".state-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} must not be a symlink", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    File::open(dir)?.sync_all()
+}
+
+pub(super) fn read_json_file<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> io::Result<T> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} must be a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    }
+    let bytes = fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub(super) fn acquire_flock(dir: &Path, timeout: Duration) -> io::Result<File> {
+    let creds = current_creds().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot read current process credentials from /proc/self/status",
+        )
+    })?;
+    let info = ensure_private_dir(dir, &creds)?;
+    let mut file = open_lock_file(dir, &info, &creds)?;
+    let lock = dir.join(".lock");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        crate::lock::lock_exclusive(&file, remaining)?;
+        let info = validate_safe_dir(dir, &creds)?;
+        let fmeta = file.metadata()?;
+        verify_regular_file_meta(&fmeta, &info, &creds)?;
+        match fs::symlink_metadata(&lock) {
+            Ok(lmeta)
+                if lmeta.file_type().is_file()
+                    && lmeta.dev() == fmeta.dev()
+                    && lmeta.ino() == fmeta.ino() =>
+            {
+                return Ok(file);
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out verifying evaluation reservation lock inode",
+                    ));
+                }
+                file = open_lock_file(dir, &info, &creds)?;
+            }
+        }
+    }
+}

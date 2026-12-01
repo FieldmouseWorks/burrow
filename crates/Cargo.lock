@@ -385,6 +385,7 @@ name = "burrow-agent"
 version = "0.0.0"
 dependencies = [
  "burrow-grants",
+ "burrow-process",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
@@ -612,6 +613,7 @@ dependencies = [
 name = "burrow-flake-check"
 version = "0.0.0"
 dependencies = [
+ "burrow-process",
  "burrow-test",
  "serde",
  "serde_json",
@@ -838,6 +840,9 @@ name = "burrow-process"
 version = "0.0.0"
 dependencies = [
  "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

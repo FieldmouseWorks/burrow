@@ -6,11 +6,12 @@
 //! each) can never overshoot configured host RAM.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::{self, Sandbox};
@@ -18,6 +19,9 @@ use crate::{Agent, Config, durable_write};
 
 /// Env var overriding `/proc/meminfo` in unit tests.
 const MEMINFO_ENV: &str = "BURROW_AGENT_MEMINFO";
+
+/// Maximum wait for the host-wide VM admission lock before failing closed.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(1);
 
@@ -110,26 +114,25 @@ fn lease_alive(rec: &LeaseRecord) -> bool {
     matches!(process_start_ticks(rec.pid), Some(ticks) if rec.start_ticks == 0 || ticks == rec.start_ticks)
 }
 
-fn open_vm_lock(root: &Path) -> Result<File, String> {
+fn open_vm_lock_timeout(root: &Path, timeout: Duration) -> Result<File, String> {
     fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let lock = root.join(".vm-lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)
-        .map_err(|e| format!("{}: {e}", lock.display()))?;
-    flock(&file, FlockOperation::LockExclusive).map_err(|e| format!("{}: {e}", lock.display()))?;
-    Ok(file)
+    burrow_process::lock::open_exclusive(&lock, timeout)
+        .map_err(|e| format!("{}: {e}", lock.display()))
 }
 
-fn load_leases(root: &Path) -> LeaseFile {
+fn open_vm_lock(root: &Path) -> Result<File, String> {
+    open_vm_lock_timeout(root, LOCK_TIMEOUT)
+}
+
+fn load_leases(root: &Path) -> Result<LeaseFile, String> {
     let path = root.join(".vm-leases.json");
-    let Ok(bytes) = fs::read(&path) else {
-        return LeaseFile::default();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LeaseFile::default()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn save_leases(root: &Path, file: &LeaseFile) -> Result<(), String> {
@@ -140,7 +143,7 @@ fn save_leases(root: &Path, file: &LeaseFile) -> Result<(), String> {
 
 fn remove_lease(root: &Path, id: &str) -> Result<(), String> {
     let _lock = open_vm_lock(root)?;
-    let mut file = load_leases(root);
+    let mut file = load_leases(root)?;
     let before = file.leases.len();
     file.leases.retain(|l| l.id != id && lease_alive(l));
     if file.leases.len() != before {
@@ -206,14 +209,18 @@ fn check_fits(cfg: &Config, active_vms: usize, active_mib: u64, budget: u64) -> 
 /// Pre-checks whether one more microVM fits inside the host's budget without
 /// acquiring a lease (used before creating a ZFS clone).
 pub fn check(agent: &Agent, unit: Option<&str>) -> Result<(), String> {
+    check_with_timeout(agent, unit, LOCK_TIMEOUT)
+}
+
+fn check_with_timeout(agent: &Agent, unit: Option<&str>, timeout: Duration) -> Result<(), String> {
     let cfg = agent.cfg;
     if let Some(u) = unit
         && agent.quietly("systemctl", &["-q", "is-active", u])
     {
         return Ok(());
     }
-    let _lock = open_vm_lock(&cfg.root)?;
-    let mut leases = load_leases(&cfg.root);
+    let _lock = open_vm_lock_timeout(&cfg.root, timeout)?;
+    let mut leases = load_leases(&cfg.root)?;
     let before = leases.leases.len();
     leases.leases.retain(lease_alive);
     if leases.leases.len() != before {
@@ -227,6 +234,14 @@ pub fn check(agent: &Agent, unit: Option<&str>) -> Result<(), String> {
 /// Admits one microVM under the host-wide lock and returns an RAII lease.
 /// If `unit` is already active, returns a no-op lease without counting it twice.
 pub fn acquire(agent: &Agent, unit: Option<&str>) -> Result<VmLease, String> {
+    acquire_with_timeout(agent, unit, LOCK_TIMEOUT)
+}
+
+fn acquire_with_timeout(
+    agent: &Agent,
+    unit: Option<&str>,
+    timeout: Duration,
+) -> Result<VmLease, String> {
     let cfg = agent.cfg;
     if let Some(u) = unit
         && agent.quietly("systemctl", &["-q", "is-active", u])
@@ -236,8 +251,8 @@ pub fn acquire(agent: &Agent, unit: Option<&str>) -> Result<VmLease, String> {
             id: None,
         });
     }
-    let _lock = open_vm_lock(&cfg.root)?;
-    let mut leases = load_leases(&cfg.root);
+    let _lock = open_vm_lock_timeout(&cfg.root, timeout)?;
+    let mut leases = load_leases(&cfg.root)?;
     leases.leases.retain(lease_alive);
     let budget = budget_mib(cfg, host_mem_total_mib())?;
     let (active_vms, active_mib) = count_active(agent, &leases, unit);
@@ -359,5 +374,72 @@ mod tests {
         assert!(err.contains("1 active (8192 MiB)"), "{err}");
         // Re-starting already-active web-1 is allowed (no double count).
         assert!(acquire(&agent, Some("microvm@web-1.service")).is_ok());
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_lease_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.memory = 8192;
+        cfg.max_memory = Some(16_384);
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+
+        fs::create_dir_all(&cfg.root).unwrap();
+        let lease_path = cfg.root.join(".vm-leases.json");
+        fs::write(&lease_path, b"{not valid json").unwrap();
+
+        let err = check(&agent, None).expect_err("corrupt leases must fail check");
+        assert!(err.contains(".vm-leases.json"), "{err}");
+        let err = acquire(&agent, None)
+            .err()
+            .expect("corrupt leases must fail acquire");
+        assert!(err.contains(".vm-leases.json"), "{err}");
+
+        // Non-NotFound read error (e.g. a directory at .vm-leases.json) also fails closed.
+        fs::remove_file(&lease_path).unwrap();
+        fs::create_dir(&lease_path).unwrap();
+        let err = check(&agent, None).expect_err("unreadable leases must fail check");
+        assert!(err.contains(".vm-leases.json"), "{err}");
+        let err = acquire(&agent, None)
+            .err()
+            .expect("unreadable leases must fail acquire");
+        assert!(err.contains(".vm-leases.json"), "{err}");
+
+        // Missing file still admits cleanly.
+        fs::remove_dir(&lease_path).unwrap();
+        assert!(check(&agent, None).is_ok());
+    }
+
+    #[test]
+    fn vm_admission_lock_wait_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.memory = 8192;
+        cfg.max_memory = Some(16_384);
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+
+        fs::create_dir_all(&cfg.root).unwrap();
+        let lock_path = cfg.root.join(".vm-lock");
+        let held = burrow_process::lock::open_exclusive(&lock_path, Duration::from_secs(1))
+            .expect("hold vm lock");
+
+        let started = std::time::Instant::now();
+        let err = check_with_timeout(&agent, None, Duration::from_millis(80))
+            .expect_err("contended check must time out");
+        assert!(err.contains(".vm-lock"), "{err}");
+        let err = acquire_with_timeout(&agent, None, Duration::from_millis(80))
+            .err()
+            .expect("contended acquire must time out");
+        assert!(err.contains(".vm-lock"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "elapsed: {:?}",
+            started.elapsed()
+        );
+
+        drop(held);
+        let lease = acquire_with_timeout(&agent, None, Duration::from_millis(80))
+            .expect("succeeds once lock is released");
+        drop(lease);
     }
 }

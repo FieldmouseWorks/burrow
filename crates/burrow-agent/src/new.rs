@@ -1,7 +1,7 @@
 //! `agent new`: a fresh sandbox for a project, on a clone of the data
 //! dataset as of now, for free until something changes.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -367,14 +367,7 @@ fn claude_settings(host_home: &Path) -> Result<serde_json::Value, String> {
 /// atomically under an exclusive flock so a crash never corrupts `.counter`.
 fn next_number(root: &Path) -> Result<u32, String> {
     let lock = root.join(".lock");
-    let held = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)
-        .map_err(|e| format!("{}: {e}", lock.display()))?;
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive)
+    let _held = burrow_process::lock::open_exclusive(&lock, std::time::Duration::from_secs(30))
         .map_err(|e| format!("{}: {e}", lock.display()))?;
     let counter = root.join(".counter");
     let last = match fs::read_to_string(&counter) {

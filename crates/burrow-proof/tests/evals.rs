@@ -418,3 +418,142 @@ fn eval_with_heavy_omits_runtime_max_sec_and_times_out_in_work() {
     assert_eq!(said["state"], "timed out", "{said}");
     assert_eq!(said["failed"], true, "{said}");
 }
+
+fn setup_leased_eval_fixture(
+    tmp: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (mirror, _tip, pr7, _pr8) = make_mirror(tmp);
+    let state_dir = tmp.join("eval-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let meminfo = tmp.join("meminfo");
+    let kb_10g: u64 = 10 << 20;
+    fs::write(
+        &meminfo,
+        format!("MemTotal: {kb_10g} kB\nMemAvailable: {kb_10g} kB\n"),
+    )
+    .unwrap();
+
+    let out_path = "/nix/store/llllllllllllllllllllllllllllllll-proof-leased";
+    let nix = tmp.join("nix");
+    fs::create_dir_all(&nix).unwrap();
+    let seen_leases = tmp.join("seen-leases.json");
+    write_exec(
+        &nix.join("nix"),
+        &format!(
+            "#!/bin/sh\ncp '{leases}' '{seen}'\necho \"$*\" >> '{log}'\nprintf '%s' '{out_path}.drv'\n",
+            leases = state_dir.join("leases.json").display(),
+            seen = seen_leases.display(),
+            log = tmp.join("nix.log").display(),
+        ),
+    );
+    write_exec(
+        &nix.join("nix-store"),
+        &format!("#!/bin/sh\nprintf '%s\\n' '{out_path}'\n"),
+    );
+
+    let dir = tmp.join("leased-eval");
+    fs::create_dir_all(&dir).unwrap();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    let rec = EvalRecord {
+        repo: "sam/r".into(),
+        number: 7,
+        head: pr7,
+        kind: EvalKind::Outputs,
+        mirror,
+        attrs,
+        base: None,
+        tip: None,
+        unit: "autoland-proof-eval-leased.service".into(),
+        timeout: 1,
+        nix,
+        git: which("git"),
+        heavy: None,
+        kick: None,
+        eval: true,
+    };
+    fs::write(dir.join("build.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    (state_dir, meminfo, seen_leases, dir)
+}
+
+#[test]
+fn eval_work_registers_lease_in_shared_pool_and_waits_when_budget_is_full() {
+    use burrow_process::eval_reserve::{Admit, FLOOR, Pool};
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let (state_dir, meminfo, seen_leases, dir) = setup_leased_eval_fixture(tmp.path());
+
+    let exe = burrow_test::program!("burrow-proof");
+    // 1. With room available, `eval-work` holds an active shared lease during
+    // `nix eval` and releases it before exiting.
+    let ok_out = Command::new(exe)
+        .args(["eval-work", dir.to_str().unwrap()])
+        .env("BURROW_EVAL_STATE_DIR", &state_dir)
+        .env("MEMINFO", &meminfo)
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "eval-work failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let during: Value = serde_json::from_slice(&fs::read(&seen_leases).unwrap()).unwrap();
+    assert!(
+        during["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["key"].as_str() == Some("proof:sam/r:agents")),
+        "expected active proof lease during nix eval, got: {during}"
+    );
+    let after: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("leases.json")).unwrap()).unwrap();
+    assert!(
+        after["leases"].as_array().unwrap().is_empty(),
+        "expected proof lease released after exit, got: {after}"
+    );
+    let peaks: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("peaks.json")).unwrap()).unwrap();
+    assert!(
+        peaks["peaks"]["proof:sam/r:agents"]["max"]
+            .as_i64()
+            .is_some(),
+        "expected learned peak entry in peaks.json, got: {peaks}"
+    );
+
+    // 2. When another pool fills the 10 GiB machine (6 GiB + 4 GiB > 8 GiB
+    // usable), `eval-work` blocks cleanly instead of running alongside and
+    // fails closed at its deadline without invoking nix.
+    fs::remove_file(tmp.path().join("nix.log")).unwrap();
+    let blocker = Pool::in_dir(state_dir.clone(), "other-gate:apart".into());
+    blocker.record_peak(6i128 << 30);
+    let room = Ok(10i128 << 30);
+    let _held = blocker
+        .try_acquire(&Admit {
+            room: &room,
+            headroom: FLOOR,
+            busy_local: 0,
+            side_cap: 1,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        })
+        .unwrap()
+        .unwrap();
+    let blocked_out = Command::new(exe)
+        .args(["eval-work", dir.to_str().unwrap()])
+        .env("BURROW_EVAL_STATE_DIR", &state_dir)
+        .env("MEMINFO", &meminfo)
+        .output()
+        .unwrap();
+    assert!(!blocked_out.status.success());
+    assert!(
+        !tmp.path().join("nix.log").exists(),
+        "nix eval must not run while machine capacity is full"
+    );
+}

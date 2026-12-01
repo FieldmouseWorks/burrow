@@ -193,7 +193,19 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
 
 /// What `command` printed, its errors going to `log`, or why it failed:
 /// how it exited, and the line of its errors that says why.
-pub(crate) fn read(mut command: Command, log: &File) -> Result<String, String> {
+pub(crate) fn read(command: Command, log: &File) -> Result<String, String> {
+    read_with_lease(command, log, None)
+}
+
+fn read_with_lease(
+    mut command: Command,
+    log: &File,
+    lease: Option<&burrow_process::eval_reserve::LeaseGuard>,
+) -> Result<String, String> {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()
@@ -205,17 +217,57 @@ pub(crate) fn read(mut command: Command, log: &File) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
+    let pid = child.id();
     // Its errors go to the log as it says them, and only their end is
     // kept: a PR's flake may say any amount.
     let errors = child.stderr.take();
     let to = log.try_clone().map_err(failed)?;
-    let said = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
-    let mut printed = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut printed).map_err(failed)?;
+    let err_thread = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
+    let done = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(Mutex::new(
+        burrow_process::eval_reserve::read_tree_rss_bytes(pid),
+    ));
+    let (stdout_res, said, wait_res) = std::thread::scope(|scope| {
+        let tracker = lease.map(|l| {
+            let done = done.clone();
+            let peak = peak.clone();
+            scope.spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
+                    {
+                        let mut p = peak.lock().unwrap();
+                        *p = (*p).max(h);
+                    }
+                    l.update_actual(h);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+        });
+        let mut printed = Vec::new();
+        let stdout_res = if let Some(mut out) = child.stdout.take() {
+            out.read_to_end(&mut printed).map(|_| printed)
+        } else {
+            Ok(printed)
+        };
+        let wait_res = child.wait();
+        done.store(true, Ordering::Release);
+        if let Some(t) = tracker {
+            let _ = t.join();
+        }
+        let said = err_thread.join().unwrap_or_default();
+        (stdout_res, said, wait_res)
+    });
+    let peak_bytes = *peak.lock().unwrap();
+    let printed = stdout_res.map_err(failed);
+    let status = wait_res.map_err(failed);
+    let succeeded = printed.is_ok() && status.as_ref().is_ok_and(|s| s.success());
+    if let Some(l) = lease
+        && (succeeded || peak_bytes > burrow_process::eval_reserve::RESERVE)
+    {
+        l.record_peak(peak_bytes);
     }
-    let status = child.wait().map_err(failed)?;
-    let said = said.join().unwrap_or_default();
+    let printed = printed?;
+    let status = status?;
     if !status.success() {
         return Err(match last_error(&said) {
             Some(line) => format!("{program} {status}: {line}"),
@@ -277,6 +329,45 @@ fn derivation(
     attr: &str,
     log: &File,
 ) -> Result<String, String> {
+    let pool = burrow_process::eval_reserve::Pool::machine_for_key(format!(
+        "proof:{}:{}",
+        spec.repo, spec.check
+    ));
+    let cap = burrow_process::eval_reserve::host_room_and_capacity()
+        .ok()
+        .and_then(|(_, c)| c);
+    let headroom = burrow_process::eval_reserve::watch_floor(cap, true);
+    derivation_in(
+        cfg.bench,
+        &cfg.home,
+        spec,
+        mirror,
+        attr,
+        log,
+        &pool,
+        || burrow_process::eval_reserve::host_room_and_capacity().map(|(r, _)| r),
+        headroom,
+        burrow_process::eval_reserve::max_wait(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derivation_in(
+    bench: Bench<'_>,
+    home: &Path,
+    spec: &Spec,
+    mirror: &Path,
+    attr: &str,
+    log: &File,
+    pool: &burrow_process::eval_reserve::Pool,
+    room_fn: impl Fn() -> Result<i128, String>,
+    headroom: i128,
+    wait: std::time::Duration,
+) -> Result<String, String> {
+    let cfg = Worker {
+        bench,
+        home: home.to_path_buf(),
+    };
     let at = mirror
         .to_str()
         .filter(|p| p.bytes().all(crate::plain))
@@ -294,7 +385,7 @@ fn derivation(
     );
     let url = format!("{flake}#{attr}.drvPath");
     let argv = [
-        nix_program(cfg, "nix").to_string_lossy().into_owned(),
+        nix_program(&cfg, "nix").to_string_lossy().into_owned(),
         "--extra-experimental-features".into(),
         "nix-command flakes".into(),
         "eval".into(),
@@ -311,9 +402,15 @@ fn derivation(
         "--no-update-lock-file".into(),
         url,
     ];
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lease = pool
+        .acquire_blocking(room_fn, headroom, &stop, wait)
+        .map_err(|e| format!("eval reservation failed: {e}"))?;
     // Named in what it says by its commit, not the run's folder: why it
     // failed is the producer's to pass on (producer.rs).
-    let drv = read(heavy(cfg, &argv), log).map_err(|why| why.replace(&flake, &spec.head))?;
+    let drv = read_with_lease(heavy(&cfg, &argv), log, lease.as_ref())
+        .map_err(|why| why.replace(&flake, &spec.head))?;
+    drop(lease);
     if !drv.starts_with('/') || !drv.ends_with(".drv") {
         return Err(format!("{attr} evaluated to {drv:?}, not a derivation"));
     }

@@ -341,6 +341,42 @@ fn eval_merged(ctx: &WorkCtx<'_>) -> Result<EvalRan, String> {
     eval_derivations(ctx, &ref_name, &rev)
 }
 
+fn acquire_eval_lease(
+    ctx: &WorkCtx<'_>,
+    check: &str,
+) -> Result<burrow_process::eval_reserve::LeaseGuard, String> {
+    let key = format!("proof:{}:{check}", ctx.rec.repo);
+    let pool = burrow_process::eval_reserve::Pool::machine_for_key(key);
+    let (_, cap) = burrow_process::eval_reserve::host_room_and_capacity().unwrap_or((0, None));
+    let headroom = burrow_process::eval_reserve::watch_floor(cap, true);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+    match pool.acquire_blocking(
+        || burrow_process::eval_reserve::host_room_and_capacity().map(|(r, _)| r),
+        headroom,
+        &stop,
+        remaining,
+    ) {
+        Ok(Some(lease)) => Ok(lease),
+        Ok(None) => Err("eval reservation stopped".into()),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::TimedOut && Instant::now() >= ctx.deadline {
+                let _ = fs::write(ctx.dir.join(TIMED_OUT), b"");
+                note(
+                    ctx.log,
+                    &format!("eval timed out after {}s", ctx.rec.timeout),
+                );
+                return Err(format!("timed out after {}s", ctx.rec.timeout));
+            }
+            note(
+                ctx.log,
+                &format!("eval reservation failed for {check}: {e}"),
+            );
+            Err(format!("eval reservation for {check}: {e}"))
+        }
+    }
+}
+
 fn eval_derivations(ctx: &WorkCtx<'_>, ref_name: &str, rev: &str) -> Result<EvalRan, String> {
     let rec = ctx.rec;
     let mirror = rec
@@ -351,7 +387,8 @@ fn eval_derivations(ctx: &WorkCtx<'_>, ref_name: &str, rev: &str) -> Result<Eval
     let mut drvs = BTreeMap::new();
     for (check, attr) in &rec.attrs {
         let target = format!("{url}#{attr}.drvPath");
-        let drv = run_nix(
+        let lease = acquire_eval_lease(ctx, check)?;
+        let drv = run_nix_leased(
             ctx,
             "nix",
             &[
@@ -368,6 +405,7 @@ fn eval_derivations(ctx: &WorkCtx<'_>, ref_name: &str, rev: &str) -> Result<Eval
                 "--no-update-lock-file",
                 &target,
             ],
+            &lease,
         )?;
         drvs.insert(check.clone(), drv);
     }
@@ -408,10 +446,7 @@ fn git_stdout(ctx: &WorkCtx<'_>, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn run_nix(ctx: &WorkCtx<'_>, tool: &str, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new(ctx.rec.nix.join(tool));
-    cmd.args(args);
-    let out = run_cmd_deadline(ctx, &mut cmd, tool)?;
+fn finish_nix_output(ctx: &WorkCtx<'_>, tool: &str, out: Output) -> Result<String, String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         note(ctx.log, &format!("{tool} failed: {}", err.trim()));
@@ -420,9 +455,57 @@ fn run_nix(ctx: &WorkCtx<'_>, tool: &str, args: &[&str]) -> Result<String, Strin
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn run_nix(ctx: &WorkCtx<'_>, tool: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(ctx.rec.nix.join(tool));
+    cmd.args(args);
+    let out = run_cmd_deadline(ctx, &mut cmd, tool)?;
+    finish_nix_output(ctx, tool, out)
+}
+
+fn run_nix_leased(
+    ctx: &WorkCtx<'_>,
+    tool: &str,
+    args: &[&str],
+    lease: &burrow_process::eval_reserve::LeaseGuard,
+) -> Result<String, String> {
+    let mut cmd = Command::new(ctx.rec.nix.join(tool));
+    cmd.args(args);
+    let mut peak: i128 = 0;
+    let outcome = (|| -> Result<String, String> {
+        let out = run_cmd_deadline_observed(
+            ctx,
+            &mut cmd,
+            tool,
+            Some(&mut |pid| {
+                let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
+                peak = peak.max(h);
+                lease.update_actual(h);
+            }),
+        )?;
+        finish_nix_output(ctx, tool, out)
+    })();
+    if outcome.is_ok() || peak > burrow_process::eval_reserve::RESERVE {
+        lease.record_peak(peak);
+    }
+    outcome
+}
+
 fn run_cmd_deadline(ctx: &WorkCtx<'_>, cmd: &mut Command, label: &str) -> Result<Output, String> {
+    run_cmd_deadline_observed(ctx, cmd, label, None)
+}
+
+fn run_cmd_deadline_observed(
+    ctx: &WorkCtx<'_>,
+    cmd: &mut Command,
+    label: &str,
+    on_tick: Option<&mut dyn FnMut(u32)>,
+) -> Result<Output, String> {
     const MAX_OUTPUT: usize = 4 * 1024 * 1024;
-    match burrow_process::output(cmd, None, ctx.deadline, MAX_OUTPUT) {
+    let res = match on_tick {
+        Some(cb) => burrow_process::output_observed(cmd, None, ctx.deadline, MAX_OUTPUT, cb),
+        None => burrow_process::output(cmd, None, ctx.deadline, MAX_OUTPUT),
+    };
+    match res {
         Ok(out) => Ok(out),
         Err(why) => {
             if Instant::now() >= ctx.deadline || why.contains("time limit") {

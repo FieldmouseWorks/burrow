@@ -380,6 +380,60 @@ impl Watch {
         }
     }
 }
+struct SoloWatch<'a> {
+    gauge: Option<&'a Gauge>,
+    lease: Option<Arc<LeaseGuard>>,
+    child: Arc<Mutex<std::process::Child>>,
+    pid: u32,
+    what: String,
+    peak: Arc<Mutex<i128>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SoloWatch<'_> {
+    fn run(self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        while !self.done.load(SeqCst) {
+            if let Some(g) = self.gauge {
+                let h = (g.held)(self.pid);
+                let peak_now = {
+                    let mut p = self.peak.lock().unwrap();
+                    *p = (*p).max(h);
+                    *p
+                };
+                if let Some(l) = &self.lease {
+                    l.update_actual(h);
+                }
+                if let Ok(r) = (g.room)()
+                    && r < g.floor
+                    && self
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.has_other_active_leases())
+                    && self.child.lock().unwrap().kill().is_ok()
+                {
+                    self.stopped.store(true, SeqCst);
+                    if peak_now > RESERVE
+                        && let Some(l) = &self.lease
+                    {
+                        l.record_peak(peak_now);
+                    }
+                    note(format_args!(
+                        "{}G free, under {}G while another evaluation is active: stopped {} ({}G)",
+                        r >> 30,
+                        g.floor >> 30,
+                        self.what,
+                        h >> 30
+                    ));
+                    break;
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
 /// The task one worker runs, for what it runs under the watch.
 pub struct Slot<'a> {
     task: usize,
@@ -442,33 +496,26 @@ impl<'a> Slot<'a> {
         }
         let solo_peak = Arc::new(Mutex::new(initial));
         let solo_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let solo_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let read = |r: &mut dyn io::Read| {
             let mut v = Vec::new();
             r.read_to_end(&mut v).map(|_| v)
         };
         let (stdout, stderr) = std::thread::scope(|s| {
             let e = s.spawn(|| read(&mut errs));
-            let tracker = if self.watch.is_none() {
-                let gauge = self.gauge;
-                let lease = self.lease.clone();
-                let solo_peak = solo_peak.clone();
-                let solo_done = solo_done.clone();
-                Some(s.spawn(move || {
-                    while !solo_done.load(std::sync::atomic::Ordering::SeqCst) {
-                        if let Some(g) = gauge {
-                            let h = (g.held)(pid);
-                            let mut p = solo_peak.lock().unwrap();
-                            *p = (*p).max(h);
-                            if let Some(l) = &lease {
-                                l.update_actual(h);
-                            }
-                        }
-                        std::thread::sleep(POLL);
-                    }
-                }))
-            } else {
-                None
-            };
+            let tracker = self.watch.is_none().then(|| {
+                let watch = SoloWatch {
+                    gauge: self.gauge,
+                    lease: self.lease.clone(),
+                    child: child.clone(),
+                    pid,
+                    what: what.to_owned(),
+                    peak: solo_peak.clone(),
+                    done: solo_done.clone(),
+                    stopped: solo_stopped.clone(),
+                };
+                s.spawn(move || watch.run())
+            });
             let out_res = read(&mut out);
             let err_res = e.join().unwrap();
             solo_done.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -489,7 +536,10 @@ impl<'a> Slot<'a> {
             let r = running.remove(i);
             (r.stopped, r.peak)
         } else {
-            (false, *solo_peak.lock().unwrap())
+            (
+                solo_stopped.load(std::sync::atomic::Ordering::SeqCst),
+                *solo_peak.lock().unwrap(),
+            )
         };
         self.record_observed(peak);
         if stopped {
@@ -683,13 +733,45 @@ fn within_until_with<T: Sync, R: Send>(
     if let Some(e) = admit_err.into_inner().unwrap() {
         return Err(e);
     }
-    for (i, what) in watch.stopped.into_inner().unwrap() {
-        if stop.load(Ordering::Acquire) {
+    retry_stopped(
+        gauge,
+        pool,
+        items,
+        stop,
+        max_wait,
+        watch.stopped.into_inner().unwrap(),
+        &results,
+        &f,
+    )?;
+    Ok(results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retry_stopped<T: Sync, R: Send>(
+    gauge: &Gauge,
+    pool: &Pool,
+    items: &[T],
+    stop: &std::sync::atomic::AtomicBool,
+    max_wait: Duration,
+    stopped: Vec<(usize, String)>,
+    results: &[Mutex<Option<R>>],
+    f: &(impl Fn(&T, &Slot) -> R + Sync),
+) -> Result<()> {
+    for (i, what) in stopped {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
         note(format_args!("running {what} again, alone"));
         let Some(lease) = pool
-            .acquire_solo(stop, max_wait)
+            .acquire_blocking(
+                || (gauge.room)().map_err(|e| e.to_string()),
+                gauge.floor,
+                stop,
+                max_wait,
+            )
             .map_err(|e| err(format!("evaluation memory reservation failed: {e}")))?
         else {
             break;
@@ -700,10 +782,7 @@ fn within_until_with<T: Sync, R: Send>(
         lease.record_peak(slot.peak());
         *results[i].lock().unwrap() = Some(r);
     }
-    Ok(results
-        .into_iter()
-        .map(|m| m.into_inner().unwrap())
-        .collect())
+    Ok(())
 }
 /// Run a single memory-heavy command under reservation admission and a runtime
 /// watch (`room() < floor` stops it), so a bulk evaluation never starves the
@@ -1279,5 +1358,146 @@ mod tests {
             "{err}"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn retry_waits_for_other_pools_capacity_before_running() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(state.path().to_path_buf(), "gate-a:apart".into());
+        let pool_b = Pool::in_dir(state.path().to_path_buf(), "gate-b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(8 * G);
+
+        let keeper_flag = state.path().join("keeper-running");
+        let victim_stopped_flag = state.path().join("victim-stopped");
+        let pressure = Arc::new(AtomicBool::new(false));
+        let victim_first = Arc::new(AtomicBool::new(true));
+        let victim_lease_dropped = Arc::new(AtomicBool::new(false));
+        let b_released_at = Arc::new(Mutex::new(None::<Instant>));
+        let retry_started_at = Arc::new(Mutex::new(None::<Instant>));
+        let holder_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        let pressure_r = pressure.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if pressure_r.load(Ordering::SeqCst) {
+                    Ok(FLOOR - G / 2)
+                } else {
+                    Ok(13 * G)
+                }
+            }),
+            held: Box::new(|pid| {
+                let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let line = String::from_utf8_lossy(&line);
+                if line.contains("keeper-running") {
+                    4 * G
+                } else {
+                    5 * G
+                }
+            }),
+            floor: FLOOR,
+        };
+
+        let items = ["keeper", "victim"];
+        let results = within_with_pool(
+            &gauge,
+            &pool_a,
+            &items,
+            &Side::new(2),
+            Duration::from_secs(10),
+            |what, slot| {
+                if *what == "keeper" {
+                    let script = format!(
+                        "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done",
+                        s(&keeper_flag),
+                        s(&victim_stopped_flag)
+                    );
+                    let o = slot.output(cmd("sh", &["-c", &script]), "keeper").unwrap();
+                    assert!(o.status.success());
+                    // Wait until victim's stopped attempt finishes returning
+                    // before acquiring Pool B's 8G lease alongside keeper.
+                    let wait = Instant::now() + Duration::from_secs(5);
+                    while !victim_lease_dropped.load(Ordering::SeqCst) && Instant::now() < wait {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let stop_b = AtomicBool::new(false);
+                    let lease_b = pool_b
+                        .acquire_blocking(|| Ok(16 * G), FLOOR, &stop_b, Duration::from_secs(5))
+                        .unwrap()
+                        .expect("pool B fits once victim dropped");
+                    let rel = b_released_at.clone();
+                    let handle = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        *rel.lock().unwrap() = Some(Instant::now());
+                        drop(lease_b);
+                    });
+                    *holder_thread.lock().unwrap() = Some(handle);
+                    return true;
+                }
+                if !victim_first.swap(false, Ordering::SeqCst) {
+                    *retry_started_at.lock().unwrap() = Some(Instant::now());
+                    let o = slot.output(cmd("sleep", &["0.05"]), "retried").unwrap();
+                    return o.status.success();
+                }
+                // Wait until keeper is in `watch.running[0]` so Watch selects
+                // `victim` (`running[1]`) when pressure drops below `FLOOR`.
+                let wait = Instant::now() + Duration::from_secs(5);
+                while !keeper_flag.exists() && Instant::now() < wait {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                pressure.store(true, Ordering::SeqCst);
+                let o = slot.output(cmd("sleep", &["5"]), "victim");
+                pressure.store(false, Ordering::SeqCst);
+                let _ = fs::write(&victim_stopped_flag, b"");
+                victim_lease_dropped.store(true, Ordering::SeqCst);
+                o.is_ok()
+            },
+        )
+        .unwrap();
+        if let Some(h) = holder_thread.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+        assert_eq!(results, vec![true, true]);
+        let released = b_released_at.lock().unwrap().expect("pool B ran");
+        let retried = retry_started_at.lock().unwrap().expect("retry ran");
+        assert!(
+            retried >= released,
+            "retry ran at {retried:?} before Pool B released at {released:?}"
+        );
+    }
+    #[test]
+    fn solo_slot_stops_below_floor_when_other_lease_is_active_but_runs_when_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(state.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(state.path().to_path_buf(), "b:apart".into());
+        let roomy = Ok(16 * G);
+        let req = Admit {
+            room: &roomy,
+            headroom: FLOOR,
+            busy_local: 0,
+            side_cap: 2,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        };
+        let lease_a = Arc::new(pool_a.try_acquire(&req).unwrap().unwrap());
+        let lease_b = pool_b.try_acquire(&req).unwrap().unwrap();
+        let tight = Gauge {
+            room: Box::new(|| Ok(FLOOR - G / 2)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let e = Slot::solo(lease_a, &tight)
+            .output(cmd("sleep", &["10"]), "solo eval")
+            .unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+
+        drop(lease_b);
+        let lease_a2 = Arc::new(pool_a.try_acquire(&req).unwrap().unwrap());
+        let o = Slot::solo(lease_a2, &tight)
+            .output(cmd("sh", &["-c", "sleep 0.3; echo alone-ok"]), "solo eval")
+            .unwrap();
+        assert_eq!(o.stdout, b"alone-ok\n");
     }
 }

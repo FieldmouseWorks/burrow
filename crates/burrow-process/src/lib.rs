@@ -1,7 +1,9 @@
-//! Bounded child transport, fences and confined process-state reads.
+//! Bounded child transport, locks, fences and confined process-state reads.
 pub mod durable;
+pub mod eval_reserve;
 pub mod fence;
 pub mod lifecycle;
+pub mod lock;
 pub mod scrub;
 pub mod state_reads;
 use rustix::{
@@ -89,6 +91,27 @@ pub fn output_unless(
     stream_unless(command, input, Some(until), max, stop, &mut |_| {}).map_err(|e| e.reason)
 }
 
+/// Like [`output`], invoking `on_tick(child_pid)` on the first poll and every
+/// 200ms while waiting for the child's pipes and exit.
+pub fn output_observed(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    until: Instant,
+    max: usize,
+    on_tick: &mut dyn FnMut(u32),
+) -> Result<Output, String> {
+    stream_observed(
+        command,
+        input,
+        Some(until),
+        max,
+        &|| false,
+        &mut |_| {},
+        Some(on_tick),
+    )
+    .map_err(|e| e.reason)
+}
+
 fn flush_stdout_lines(out: &[u8], emitted: &mut usize, on_stdout_line: &mut dyn FnMut(&str)) {
     while let Some(rel) = out[*emitted..].iter().position(|&b| b == b'\n') {
         let end = *emitted + rel;
@@ -99,6 +122,35 @@ fn flush_stdout_lines(out: &[u8], emitted: &mut usize, on_stdout_line: &mut dyn 
         on_stdout_line(&line);
         *emitted = end + 1;
     }
+}
+
+fn drain_stdin(
+    stdin: &mut Option<std::process::ChildStdin>,
+    input: &mut &[u8],
+) -> Result<(), String> {
+    let Some(pipe) = stdin.as_mut() else {
+        return Ok(());
+    };
+    let mut done = input.is_empty();
+    if !done {
+        match pipe.write(input) {
+            Ok(n) => {
+                *input = &input[n..];
+                done = input.is_empty();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => done = true,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if done {
+        *stdin = None;
+    }
+    Ok(())
 }
 
 /// Like [`output_unless`], but with an optional deadline (`None` means no
@@ -113,6 +165,19 @@ pub fn stream_unless(
     stop: &dyn Fn() -> bool,
     on_stdout_line: &mut dyn FnMut(&str),
 ) -> Result<Output, OutputError> {
+    stream_observed(command, input, until, max, stop, on_stdout_line, None)
+}
+
+fn stream_observed(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    until: Option<Instant>,
+    max: usize,
+    stop: &dyn Fn() -> bool,
+    on_stdout_line: &mut dyn FnMut(&str),
+    mut on_tick: Option<&mut dyn FnMut(u32)>,
+) -> Result<Output, OutputError> {
+    const TICK: Duration = Duration::from_millis(200);
     if until.is_some_and(|u| Instant::now() >= u) {
         return Err(OutputError {
             reason: "command exceeded its time limit".into(),
@@ -135,8 +200,10 @@ pub fn stream_unless(
             stdout: Vec::new(),
             stderr: Vec::new(),
         })?;
+    let child_pid = child.id();
     let pid = Pid::from_child(&child);
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut last_tick: Option<Instant> = None;
     let result = (|| -> Result<Output, String> {
         let mut stdin = child.stdin.take();
         if let Some(pipe) = &stdin {
@@ -156,29 +223,13 @@ pub fn stream_unless(
             if stop() {
                 return Err("command was stopped".into());
             }
-            if let Some(pipe) = &mut stdin {
-                let mut done = input.is_empty();
-                if !done {
-                    match pipe.write(input) {
-                        Ok(n) => {
-                            input = &input[n..];
-                            done = input.is_empty();
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                            done = true;
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                if done {
-                    stdin = None;
-                }
+            if last_tick.is_none_or(|t| t.elapsed() >= TICK)
+                && let Some(cb) = on_tick.as_deref_mut()
+            {
+                cb(child_pid);
+                last_tick = Some(Instant::now());
             }
+            drain_stdin(&mut stdin, &mut input)?;
             if !out_done {
                 out_done = read(&mut stdout, &mut out, max)?;
                 flush_stdout_lines(&out, &mut emitted, on_stdout_line);
