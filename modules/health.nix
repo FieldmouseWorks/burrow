@@ -5,8 +5,8 @@
 # watches the host the same way either way and a switch's target always has
 # the runner and checks the updater compares with.
 #
-# Its own checks are the host's: the nix daemon, the user's manager, DNS,
-# GitHub, and sshd, tailscale and ZFS where the machine has them. Modules
+# Its own checks are the host's: the nix daemon, DNS, GitHub, and the
+# user's manager, sshd, tailscale and ZFS where the machine has them. Modules
 # add theirs to burrow.updates.health (updates/health-options.nix holds the
 # contract); HOST-update adds the update pipeline's.
 inputs:
@@ -92,10 +92,12 @@ in
 
     burrow.updates.health = lib.mapAttrs (_: lib.mkDefault) ({
       nix-daemon = "systemctl -q is-active nix-daemon.socket";
-      # By the uid the user has when it runs: NixOS needn't be told one.
-      user-manager = "systemctl -q is-active \"user@$(id -u ${lib.escapeShellArg user}).service\"";
       dns = "getent hosts github.com";
       github = "curl -fsS -o /dev/null --max-time 15 https://github.com";
+    } // lib.optionalAttrs ((account.linger or null) == true) {
+      # Up with no one logged in only while the user lingers (proj has it).
+      # By the uid the user has when it runs: NixOS needn't be told one.
+      user-manager = "systemctl -q is-active \"user@$(id -u ${lib.escapeShellArg user}).service\"";
     } // lib.optionalAttrs config.services.openssh.enable {
       sshd = "systemctl -q is-active sshd.service";
     } // lib.optionalAttrs config.services.tailscale.enable {

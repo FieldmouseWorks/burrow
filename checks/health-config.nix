@@ -16,13 +16,15 @@ let
     }];
   }).config;
   # No update pipeline and no proj, with what its checks would watch still
-  # on: only the host's checks are left.
+  # on: only the host's checks are left. The user lingers of its own accord
+  # (proj, off here, would have it), so its manager is checked.
   host = (self.nixosConfigurations.example.extendModules {
-    modules = [{
+    modules = [({ config, ... }: {
       burrow.updates.enable = lib.mkForce false;
       burrow.proj.enable = lib.mkForce false;
       services.openssh.enable = true;
-    }];
+      users.users.${config.burrow.user}.linger = true;
+    })];
   }).config;
   essential = [ "nix-daemon" "user-manager" "dns" "github" "sshd" "zfs" ];
   updateOnly = [ "proj-config" "events" "claude" "claude-login" ];
