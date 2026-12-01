@@ -69,28 +69,50 @@ fn each_derivation_apart() {
     );
 }
 
-/// A failing check fails it.
 /// The outputs are evaluated side by side, as many at once as the step says
-/// it takes (a core each while each has 2G of the memory free to it), and no
-/// more.
+/// it takes, and no more: an unseen flake probes its first output alone to
+/// learn its peak (#1681), and once learned runs all outputs side by side.
 #[test]
 fn outputs_are_evaluated_side_by_side() {
     let g = Gate::new();
-    let r = g.run(
-        &g.flake(EVERY),
+    let flake = g.flake(EVERY);
+    let state = g.s.join("eval-state");
+    fs::create_dir_all(&state).unwrap();
+    let env = [
+        ("EVAL_OVERLAP", "1"),
+        ("BURROW_EVAL_STATE_DIR", state.to_str().unwrap()),
+        ("BURROW_EVAL_KEY", "outputs-side-by-side"),
+    ];
+    let cold = g.run(
+        &flake,
         Run {
             skip: "vm",
-            env: &[("EVAL_OVERLAP", "1")],
+            env: &env,
             ..Run::default()
         },
     );
-    assert_eq!(r.code, 0, "{}", r.out);
-    // Each evaluation held a second, so those started together overlapped.
-    let most = super::lines(&g.s.join("nix.log.overlap"))
+    assert_eq!(cold.code, 0, "{}", cold.out);
+    let cold_most = super::lines(&g.s.join("nix.log.overlap"))
         .iter()
         .map(|n| n.trim().parse::<usize>().unwrap())
         .max();
-    assert_eq!(most, Some(side(&r.out).min(6)), "{}", r.out);
+    assert_eq!(cold_most, Some(side(&cold.out).min(5)), "{}", cold.out);
+
+    // Second run on the same learned key runs all outputs side by side.
+    let warm = g.run(
+        &flake,
+        Run {
+            skip: "vm",
+            env: &env,
+            ..Run::default()
+        },
+    );
+    assert_eq!(warm.code, 0, "{}", warm.out);
+    let warm_most = super::lines(&g.s.join("nix.log.overlap"))
+        .iter()
+        .map(|n| n.trim().parse::<usize>().unwrap())
+        .max();
+    assert_eq!(warm_most, Some(side(&warm.out).min(6)), "{}", warm.out);
 }
 
 /// In a heavy slot (HEAVY_SLOT set), as a job's local run is, or on a
@@ -152,6 +174,115 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
     // GitHub's own runners stay uncapped: as many as memory and cores give.
     let (hosted, _, out2) = run(&[("RUNNER_ENVIRONMENT", "github-hosted")]);
     assert_eq!(hosted, alone, "{out}\n{out2}");
+}
+
+fn track_overlap_nix(
+    g: &Gate,
+    active_dir: &std::path::Path,
+    overlap_log: &std::path::Path,
+) -> String {
+    let wrap = g.s.join("track");
+    fs::create_dir_all(&wrap).unwrap();
+    crate::harness::executable(
+        &wrap.join("nix"),
+        &format!(
+            r#"if [ "$1" = eval ]; then
+  case "$*" in *"; entry = "*)
+    t="{active}/$$.$RANDOM"
+    : > "$t"
+    n=$(ls -1 "{active}" | wc -l | tr -d ' ')
+    echo "$n" >> "{log}"
+    sleep 0.6
+    rm -f "$t"
+    ;;
+  esac
+fi
+exec "{real}" "$@"
+"#,
+            active = active_dir.display(),
+            log = overlap_log.display(),
+            real = g.s.join("bin/nix").display()
+        ),
+    );
+    format!("{}:{}", wrap.display(), g.s.path_var())
+}
+
+/// Two concurrent gate processes sharing one `BURROW_EVAL_STATE_DIR` draw from
+/// one machine reservation count and together never exceed what fits (#1681).
+#[test]
+fn two_concurrent_gates_share_one_reservation_dir() {
+    let shared = tempfile::tempdir().unwrap();
+    let state = shared.path().join("eval-state");
+    fs::create_dir_all(&state).unwrap();
+    let peak_6g: i128 = 6i128 << 30;
+    fs::write(
+        state.join("peaks.json"),
+        serde_json::json!({
+            "peaks": {
+                "shared-gate:apart": { "recent": [peak_6g], "max": peak_6g, "updated_ms": 1 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 18 GiB machine with 6 GiB expected peak and 2 GiB headroom: at most 2
+    // evaluations fit across the whole machine ((18 - 2) / 6 = 2).
+    let meminfo = shared.path().join("meminfo");
+    let kb_18g: u64 = 18 << 20;
+    fs::write(
+        &meminfo,
+        format!("MemTotal: {kb_18g} kB\nMemAvailable: {kb_18g} kB\n"),
+    )
+    .unwrap();
+    let proc = shared.path().join("proc");
+    let active_dir = shared.path().join("active");
+    fs::create_dir_all(&proc).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    let overlap_log = shared.path().join("combined.overlap");
+
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let (f1, f2) = (g1.flake(EVERY), g2.flake(EVERY));
+    let (p1, p2) = (
+        track_overlap_nix(&g1, &active_dir, &overlap_log),
+        track_overlap_nix(&g2, &active_dir, &overlap_log),
+    );
+
+    let (r1, r2) = std::thread::scope(|s| {
+        let state_s = state.to_str().unwrap();
+        let mem_s = meminfo.to_str().unwrap();
+        let proc_s = proc.to_str().unwrap();
+        let run_one = |g: Gate, f: std::path::PathBuf, p: String| {
+            let env = [
+                ("PATH", p.as_str()),
+                ("BURROW_EVAL_STATE_DIR", state_s),
+                ("BURROW_EVAL_KEY", "shared-gate"),
+                ("MEMINFO", mem_s),
+                ("CGROUP_PROC", proc_s),
+            ];
+            g.run(
+                &f,
+                Run {
+                    skip: "vm",
+                    env: &env,
+                    ..Run::default()
+                },
+            )
+        };
+        let h1 = s.spawn(move || run_one(g1, f1, p1));
+        let h2 = s.spawn(move || run_one(g2, f2, p2));
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_eq!(r1.code, 0, "{}", r1.out);
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    let most = super::lines(&overlap_log)
+        .iter()
+        .map(|n| n.trim().parse::<usize>().unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        most <= 2,
+        "two concurrent gates ran {most} evaluations at once on an 18 GiB machine at 6 GiB/eval"
+    );
 }
 
 /// What the machine has free in [`under`]'s runs, as MEMINFO gives it: so
