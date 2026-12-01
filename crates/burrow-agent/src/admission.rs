@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::{self, Sandbox};
 use crate::{Agent, Config, durable_write};
 
 /// Env var overriding `/proc/meminfo` in unit tests.
@@ -205,7 +204,7 @@ fn unit_state(agent: &Agent, unit: &str) -> Result<UnitState, String> {
     }
 }
 
-fn list_sandboxes(cfg: &Config) -> Result<Vec<Sandbox>, String> {
+fn list_sandbox_units(cfg: &Config) -> Result<Vec<String>, String> {
     let entries = match fs::read_dir(&cfg.root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -214,16 +213,24 @@ fn list_sandboxes(cfg: &Config) -> Result<Vec<Sandbox>, String> {
     let mut ids = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", cfg.root.display()))?;
-        if let Some(id) = entry.file_name().to_str()
-            && !id.starts_with('.')
-        {
-            ids.push(id.to_owned());
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if id.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => ids.push(id),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
     ids.sort();
     Ok(ids
-        .iter()
-        .filter_map(|id| Sandbox::find(cfg, id).ok())
+        .into_iter()
+        .map(|id| format!("microvm@{id}.service"))
         .collect())
 }
 
@@ -248,14 +255,7 @@ fn count_active(
         count += 1;
         reserved_mib = reserved_mib.saturating_add(l.memory_mib);
     }
-    for sb in list_sandboxes(cfg)? {
-        let plugin_marker = sb.file(sandbox::PLUGIN);
-        match fs::symlink_metadata(&plugin_marker) {
-            Ok(_) => continue,
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", plugin_marker.display())),
-        }
-        let unit = sb.unit();
+    for unit in list_sandbox_units(cfg)? {
         if skip_unit == Some(unit.as_str()) || seen_units.contains(&unit) {
             continue;
         }
@@ -360,6 +360,7 @@ fn acquire_with_timeout(
 mod tests {
     use super::*;
     use crate::new::tests::config;
+    use crate::sandbox;
 
     #[test]
     fn budget_caps_62g_host_below_unguarded_16x8g_and_fits_6g_vm_test() {
@@ -612,5 +613,47 @@ mod tests {
         no_systemd.path = std::ffi::OsString::from(&bin);
         let err = check(&no_systemd, None).expect_err("exec error must fail check");
         assert!(err.contains("cannot query systemd state"), "{err}");
+    }
+
+    #[test]
+    fn active_unit_counts_even_with_plugin_marker_or_missing_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        burrow_test::executable(
+            bin.join("systemctl"),
+            "#!/bin/sh\n\
+             [ \"$1\" = show ] && [ \"$2\" = -p ] && [ \"$3\" = ActiveState ] && [ \"$4\" = --value ] && [ \"$5\" = -- ] || exit 2\n\
+             if [ \"$6\" = microvm@web-1.service ]; then\n  printf 'active\\n'\nelse\n  printf 'inactive\\n'\nfi\n",
+        );
+        let mut cfg = config(dir.path());
+        cfg.path = bin.display().to_string();
+        cfg.memory = 8192;
+        cfg.max_memory = Some(8192);
+        let sb_dir = cfg.root.join("web-1");
+        fs::create_dir_all(&sb_dir).unwrap();
+        fs::write(sb_dir.join(sandbox::PROJECT), "web\n").unwrap();
+        fs::write(sb_dir.join(sandbox::PLUGIN), "spoofed\n").unwrap();
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+
+        let err = acquire(&agent, None)
+            .err()
+            .expect("active unit with plugin marker must still count");
+        assert!(err.contains("1 active (8192 MiB)"), "{err}");
+
+        // Removing `project` also cannot hide an active unit under cfg.root.
+        fs::remove_file(sb_dir.join(sandbox::PROJECT)).unwrap();
+        let err = acquire(&agent, None)
+            .err()
+            .expect("active unit without project file must still count");
+        assert!(err.contains("1 active (8192 MiB)"), "{err}");
+
+        // An inactive plugin clone directory is not double-counted when budget fits 2 VMs.
+        let plugin_dir = cfg.root.join("plugin-1");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join(sandbox::PLUGIN), "real-plugin\n").unwrap();
+        cfg.max_memory = Some(16_384);
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        drop(acquire(&agent, None).expect("inactive plugin clone must not block 2nd slot"));
     }
 }
