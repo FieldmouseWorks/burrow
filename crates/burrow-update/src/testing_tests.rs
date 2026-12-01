@@ -228,6 +228,11 @@ exec "$@"
             (
                 "burrow-update",
                 r#"#!/bin/sh
+if [ "$1" = in-slot ]; then
+  shift
+  echo "in a slot"
+  exec nix "$@"
+fi
 [ "$1" = vm-test ] && [ $# = 4 ] || exit 9
 work=$2 main=$3 ref=$4
 echo "in a slot"

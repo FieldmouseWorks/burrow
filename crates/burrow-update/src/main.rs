@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use burrow_update::check::{VM_TEST, vm_test};
 use burrow_update::limit::WORK_LIMIT;
+use burrow_update::running::{IN_SLOT_RUN, in_slot_run};
 use burrow_update::{Config, is_commit, run, status};
 
 /// The word a HOST-update that isn't root starts again with, through sudo.
@@ -57,6 +58,9 @@ fn parse(words: &[String]) -> Option<(bool, Word)> {
 fn main() -> ExitCode {
     // As the user, in a heavy slot: never through sudo, and no config.
     let raw: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|w| w == IN_SLOT_RUN) {
+        return ExitCode::from(in_slot_run(&raw[1..]));
+    }
     if raw.first().is_some_and(|w| w == VM_TEST) {
         return match &raw[1..] {
             [work, main, reference]

@@ -42,7 +42,7 @@ mod live;
 mod memo;
 mod push;
 pub mod run;
-mod running;
+pub mod running;
 pub mod status;
 mod train;
 mod vm_checks;
