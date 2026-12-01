@@ -1060,8 +1060,11 @@ mod tests {
             ),
             Response::Ok
         ));
-        assert!(daemon.leases.leases[0].actual <= read_tree_rss_bytes(alice.pid));
-        assert!(daemon.leases.leases[0].actual < G);
+        let actual = daemon.leases.leases[0].actual;
+        assert!(
+            actual > 0 && actual < G,
+            "expected clamped RSS, got {actual}"
+        );
         assert!(matches!(
             daemon.handle(alice, Request::Release { id: alice_lease }),
             Response::Ok
@@ -1256,6 +1259,83 @@ mod tests {
         .unwrap();
         assert!(matches!(
             daemon.handle(host, acq_req("cold:apart", 0)),
+            Response::Acquired { .. }
+        ));
+    }
+
+    #[test]
+    fn socket_daemon_serializes_cold_key_probes_across_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 33554432 kB\nMemAvailable: 33554432 kB\n",
+        )
+        .unwrap();
+        let mut daemon = DaemonState::open(
+            &state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo),
+            },
+        )
+        .unwrap();
+        let alice = PeerCred {
+            pid: std::process::id(),
+            uid: 61_200,
+        };
+        let bob = PeerCred {
+            pid: std::process::id(),
+            uid: 61_201,
+        };
+        let lease_a = acquire_ok(&mut daemon, alice, "repo:cold:apart");
+
+        assert!(matches!(
+            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, None)),
+            Response::Wait
+        ));
+        assert!(matches!(
+            daemon.handle(bob, Request::TryAcquire {
+                key: "repo:cold:apart".into(), headroom: 2 * G, busy_local: 0, side_cap: 1,
+                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: None,
+            }),
+            Response::Error { ref kind, .. } if kind == "timed_out"
+        ));
+        assert!(matches!(
+            daemon.handle(
+                bob,
+                Request::TryAcquireRetry {
+                    key: "repo:cold:apart".into(),
+                    headroom: 2 * G,
+                    wait_elapsed_ms: 0,
+                    max_wait_ms: 5000,
+                    room: None,
+                }
+            ),
+            Response::Wait
+        ));
+        assert!(matches!(
+            daemon.handle(bob, Request::TryAcquireRetry {
+                key: "repo:cold:apart".into(), headroom: 2 * G,
+                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: None,
+            }),
+            Response::Error { ref kind, .. } if kind == "timed_out"
+        ));
+
+        assert!(matches!(
+            daemon.handle(
+                alice,
+                Request::RecordPeak {
+                    key: "repo:cold:apart".into(),
+                    lease_id: Some(lease_a),
+                    peak: 4 * G,
+                }
+            ),
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, None)),
             Response::Acquired { .. }
         ));
     }

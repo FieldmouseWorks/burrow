@@ -329,8 +329,9 @@ pub(super) fn admit_decision(
     let is_unseen = learned.is_none();
     let expected = learned.unwrap_or(RESERVE);
     let machine_active = leases.leases.len();
+    let same_key_active = leases.leases.iter().any(|l| l.key == key);
     let unspent = other_unspent(leases);
-    let can_admit = if is_unseen && busy_local > 0 {
+    let can_admit = if is_unseen && (busy_local > 0 || same_key_active) {
         false
     } else if !require_room_when_empty && busy_local == 0 && machine_active == 0 {
         true
@@ -362,10 +363,15 @@ pub(super) fn retry_admit_decision(
     max_wait: Duration,
     require_room_when_empty: bool,
 ) -> io::Result<Option<i128>> {
-    let expected = peaks.expected(key).unwrap_or(RESERVE);
+    let learned = peaks.expected(key);
+    let is_unseen = learned.is_none();
+    let expected = learned.unwrap_or(RESERVE);
     let machine_active = leases.leases.len();
+    let same_key_active = leases.leases.iter().any(|l| l.key == key);
     let unspent = other_unspent(leases);
-    let can_admit = if !require_room_when_empty && machine_active == 0 {
+    let can_admit = if is_unseen && same_key_active {
+        false
+    } else if !require_room_when_empty && machine_active == 0 {
         true
     } else if let Ok(r) = room {
         *r - unspent - expected >= headroom
@@ -1600,5 +1606,76 @@ Groups:\t100 997 998
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn cold_key_probes_serialize_across_independent_pools_until_peak_learned() {
+        fn req(room: &Result<i128, String>, elapsed: Duration) -> Admit<'_> {
+            Admit {
+                room,
+                headroom: 2 * G,
+                busy_local: 0,
+                side_cap: 2,
+                wait_elapsed: elapsed,
+                max_wait: Duration::from_secs(5),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gate1 = Pool::in_dir(dir.path().to_path_buf(), "repo:cold:apart".into());
+        let gate2 = Pool::in_dir(dir.path().to_path_buf(), "repo:cold:apart".into());
+        let other = Pool::in_dir(dir.path().to_path_buf(), "repo:other:apart".into());
+
+        let roomy = Ok(32 * G);
+        let lease1 = gate1
+            .try_acquire(&req(&roomy, Duration::ZERO))
+            .unwrap()
+            .unwrap();
+        assert!(
+            gate2
+                .try_acquire(&req(&roomy, Duration::ZERO))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            gate2
+                .try_acquire(&req(&roomy, Duration::from_secs(5)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(
+            gate2
+                .try_acquire_retry(&req(&roomy, Duration::ZERO))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            gate2
+                .try_acquire_retry(&req(&roomy, Duration::from_secs(5)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(
+            other
+                .try_acquire(&req(&roomy, Duration::ZERO))
+                .unwrap()
+                .unwrap(),
+        );
+
+        lease1.record_peak(6 * G);
+        let tight = Ok(10 * G);
+        assert!(
+            gate2
+                .try_acquire(&req(&tight, Duration::ZERO))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            gate2
+                .try_acquire(&req(&roomy, Duration::ZERO))
+                .unwrap()
+                .is_some()
+        );
     }
 }
