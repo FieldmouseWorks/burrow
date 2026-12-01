@@ -371,6 +371,12 @@ fn update_and_runner_work_postpone_until_the_completion_retry() {
             "box-update.service loaded activating start x\n",
         ),
         (
+            "busyUnits",
+            "box-backup.service",
+            "backup",
+            "box-backup.service loaded activating start x\n",
+        ),
+        (
             "runners",
             "ci-runner.service",
             "runners",
@@ -594,4 +600,37 @@ fn a_check_reboot_also_blocks_a_concurrent_trial_until_the_next_boot() {
     m.boots("one");
     assert_eq!(said(&m.run(&["trial"])), ok(""));
     assert!(m.fake("systemctl").ends_with("reboot\n"));
+}
+
+#[test]
+fn a_held_heavy_slot_postpones_a_trial_until_released_or_forced() {
+    for lock_name in ["slot1", "all"] {
+        let m = queued();
+        let heavy = m.path("heavy");
+        fs::create_dir_all(&heavy).unwrap();
+        fs::write(heavy.join("slot1"), "").unwrap();
+        fs::write(heavy.join("slot2"), "").unwrap();
+        fs::write(heavy.join("all"), "").unwrap();
+        let path = m.path("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["heavyDir"] = serde_json::json!(heavy);
+        fs::write(&path, config.to_string()).unwrap();
+
+        let held = File::open(heavy.join(lock_name)).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        for words in [&["trial"][..], &["trial", "--deadline"]] {
+            assert_eq!(
+                said(&m.run(words)),
+                ok("work running; trial postponed\n"),
+                "{lock_name} {words:?}"
+            );
+        }
+        assert!(!m.fake("systemctl").contains("reboot"), "{lock_name}");
+        assert_eq!(m.state("boot-trying"), None, "{lock_name}");
+
+        drop(held);
+        assert_eq!(said(&m.run(&["trial"])), ok(""), "{lock_name}");
+        assert!(m.fake("systemctl").ends_with("reboot\n"), "{lock_name}");
+    }
 }

@@ -272,12 +272,6 @@ impl<'a> Boot<'a> {
         let booted = canonical(&cfg.booted)?;
         let trying = self.read(TRYING)?;
         let mut ok = true;
-        // GRUB clears next_entry itself; make sure, so a missed clear never
-        // loops.
-        let cleared = self
-            .editenv(&["unset".as_ref(), "next_entry".as_ref()])
-            .and_then(|()| remove(&self.file(TRYING)));
-        noted(&mut ok, &cfg.boot, cleared);
         let mut passed = false;
         if let Some(trying) = &trying {
             // What an earlier check made of it, if one did.
@@ -287,7 +281,9 @@ impl<'a> Boot<'a> {
             };
             if proven {
                 // It passed: what's left of it boots a proven system.
+                self.clear_trying(&mut ok);
             } else if failed {
+                self.clear_trying(&mut ok);
                 if booted == *trying {
                     self.journal(
                         "err",
@@ -305,6 +301,8 @@ impl<'a> Boot<'a> {
                     return Ok(if ok { 0 } else { 1 });
                 }
             }
+        } else {
+            self.clear_trying(&mut ok);
         }
         // This kernel, initrd and command line work here.
         let bits = bits(&booted)?;
@@ -312,6 +310,7 @@ impl<'a> Boot<'a> {
             self.add(PROVEN, &bits)?;
         }
         if passed {
+            self.clear_trying(&mut ok);
             self.make_default(&booted)?;
             self.unqueue()?;
             self.journal(
@@ -328,6 +327,15 @@ impl<'a> Boot<'a> {
         Ok(if ok { 0 } else { 1 })
     }
 
+    /// GRUB clears next_entry itself; make sure, so a missed clear never
+    /// loops. Forget `boot-trying` only once every grubenv has let go.
+    fn clear_trying(&self, ok: &mut bool) {
+        let cleared = self
+            .editenv(&["unset".as_ref(), "next_entry".as_ref()])
+            .and_then(|()| remove(&self.file(TRYING)));
+        noted(ok, &self.cfg.boot, cleared);
+    }
+
     /// The trial of `trying` settled as `booted` came up: whether it
     /// passed. One that didn't is never tried again, and one without sshd
     /// is rebooted out of.
@@ -337,12 +345,16 @@ impl<'a> Boot<'a> {
         if came_up && self.sshd_active() {
             return Ok(true);
         }
+        // Record the verdict before forgetting the trial, so a crash
+        // between them cannot leave the failed kernel unrecorded and boot
+        // it once more.
         noted(
             ok,
             &cfg.boot,
             bits(trying).and_then(|b| self.add(FAILED, &b)),
         );
         noted(ok, &cfg.boot, self.unqueue());
+        self.clear_trying(ok);
         let (t, b) = (trying.display(), booted.display());
         if !came_up {
             self.journal(
@@ -415,7 +427,10 @@ impl<'a> Boot<'a> {
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| writeln!(f, "{bits}"))
+            .and_then(|mut f| {
+                writeln!(f, "{bits}")?;
+                f.sync_all()
+            })
             .map_err(|e| at(&path, e))
     }
 
@@ -452,6 +467,9 @@ impl<'a> Boot<'a> {
 
     /// All work a reboot would cut off. Failed inspection postpones too.
     fn busy(&self) -> bool {
+        if self.cfg.heavy_busy() {
+            return true;
+        }
         let list = |user: bool, patterns: &[String]| -> Option<String> {
             let mut cmd = Command::new(&self.cfg.tools.systemctl);
             if user {

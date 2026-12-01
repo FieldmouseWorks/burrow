@@ -31,10 +31,11 @@ let
   # is).
   bootTool = wrapped boot "burrow-boot" "burrow-boot" (pkgs.writeText "boot.json" (builtins.toJSON {
     inherit boot user switchState;
-    busyUnits = [ "${prefix}-update.service" "autoland*.service" ];
+    busyUnits = [ "${prefix}-update.service" "${prefix}-backup.service" "autoland*.service" ];
     runners = lib.mapAttrsToList (name: _: "github-runner-${name}.service") (config.services.github-runners or { })
       ++ lib.mapAttrsToList (name: _: "${name}.service") (config.burrow.dispatch.runners or { })
       ++ lib.optional (config.burrow.dispatch.fresh.enable or false) "${config.burrow.dispatch.fresh.template}*.service";
+    heavyDir = if config.burrow.cpu.enable or false then config.burrow.cpu.heavy.dir else null;
     host = config.networking.hostName;
     state = stateDir;
     runState = bootRunState;

@@ -22,7 +22,7 @@ let
     inherit name;
     host = config.networking.hostName;
     state = "${config.burrow.stateDir}/backup";
-    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter;
+    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs pipelineFile;
     excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
     scratch = config.burrow.scratchDir;
     proj = if tools ? proj then "${tools.proj}/bin/proj" else null;
@@ -35,6 +35,15 @@ let
     path = lib.makeBinPath (with pkgs; [ restic rclone util-linux config.boot.zfs.package ]);
   });
 
+  # Full daily pass budget: 7 transfer-timeout commands (backup, forget --prune,
+  # up to 2 check --read-data-subset runs [today + 1 prior damaged share], drill
+  # probe backup, restore, __compare) plus up to 12 metadata/overhead command
+  # budgets (unlock, cat config, init, drill latest, pre/post probe
+  # snapshots/forget, 3 ls listings, ZFS/notify overhead).
+  effectiveTimeoutStartSec =
+    if cfg.timeoutStartSec != null then cfg.timeoutStartSec
+    else "${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s";
+
   backup = pkgs.runCommand name {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = name;
@@ -46,6 +55,7 @@ in
 {
   imports = [
     (import ./common.nix inputs)
+    ./updates/health-options.nix
     { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
   ];
 
@@ -187,6 +197,48 @@ in
       default = 64;
       description = "restic's pack size in MiB: bigger means fewer files on the remote.";
     };
+
+    commandTimeoutSecs = mkOption {
+      type = types.ints.positive;
+      default = 600;
+      description = ''
+        Timeout in seconds for restic metadata commands (`unlock`, `cat config`,
+        `init`, `snapshots`, `ls`, `stats`, probe `forget`).
+      '';
+    };
+
+    transferTimeoutSecs = mkOption {
+      type = types.ints.positive;
+      default = 3600;
+      description = ''
+        Timeout in seconds for restic data transfer/maintenance commands
+        (`backup`, `forget --prune`, `check --read-data-subset`, `restore`).
+        Raise for large initial backups or slow links.
+      '';
+    };
+
+    timeoutStartSec = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Optional systemd `TimeoutStartSec` override for `${name}.service`.
+        When `null`, defaults to `"${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s"`
+        (`7 * transferTimeoutSecs + 12 * commandTimeoutSecs`, i.e., `"32400s"`
+        at default timeouts) to cover a full daily pass.
+      '';
+    };
+
+    pipelineFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Optional path to the persisted pipeline level file (`pipeline.json`).
+        When set, backup failures spawn a `proj` Claude job only when this
+        file reads as `jobs`; missing, unreadable, malformed or lower levels
+        fall back to notify-only. When `null`, failures follow `burrow.proj`
+        directly until the pipeline switch configures this option.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -216,6 +268,7 @@ in
       startLimitIntervalSec = 0;
       serviceConfig = {
         Type = "oneshot";
+        TimeoutStartSec = effectiveTimeoutStartSec;
         ExecStart = "${backup}/bin/${name}";
         Nice = 10;
         IOSchedulingClass = "idle";
@@ -230,6 +283,10 @@ in
         RandomizedDelaySec = "30m";
       };
     };
+
+    # Passes before the first backup completes or fails so enabling backup on
+    # a host without state/backup/last.json does not fail HOST-update's compare.
+    burrow.updates.health.backup-age = "${backup}/bin/${name} check-age";
 
     burrow.claude.referenceMd = lib.mkOrder 1150 ''
       ## Off-site backups
