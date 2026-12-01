@@ -12,7 +12,7 @@ use crate::test::{EXPIRES, LABEL, title};
 use burrow_github::{Api, Error, call};
 
 /// Where the rules are, for whoever reads an issue.
-const DOCS: &str = "https://github.com/FieldmouseWorks/burrow/blob/main/docs/flaky-tests.md";
+const DOCS: &str = "https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md#flaky-tests";
 /// How much of a failed try's output an issue shows: its end.
 const DETAIL_LINES: usize = 60;
 const DETAIL_BYTES: usize = 4000;
@@ -103,7 +103,7 @@ pub fn file(
              fails nothing and is noted here, as any flaky test's does; one that fails both tries fails the gate. \
              {days} days after this issue opened, the quarantine runs out: until the issue closes, any failure of \
              the test fails the gate at once, with no second try. How it works: [burrow's \
-             docs/flaky-tests.md]({DOCS}).{shown}"
+             docs/CANON.md#flaky-tests]({DOCS}).{shown}"
         );
         let r = call(
             api,
@@ -128,7 +128,7 @@ pub fn file(
 /// out unlabelled (GitHub drops a label it doesn't know rather than fail).
 fn label(api: &mut dyn Api, repo: &str) -> Result<(), Error> {
     let want = json!({"name": LABEL, "color": "d93f0b",
-                      "description": "A flaky test, quarantined while this is open (burrow's docs/flaky-tests.md)"});
+                      "description": "A flaky test, quarantined while this is open (burrow's docs/CANON.md, Flaky tests)"});
     match call(
         api,
         "POST",

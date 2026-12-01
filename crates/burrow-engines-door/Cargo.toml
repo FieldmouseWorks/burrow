@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 burrow-door = { path = "../burrow-door" }
 burrow-github = { path = "../burrow-github" }
+burrow-process = { path = "../burrow-process" }
 burrow-settings = { path = "../burrow-settings" }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,7 @@
 //! The MCP servers behind a plugin's `mcp` grant: of the machine's registry
 //! (`burrow.mcpServers`), those the owner approved for its engine
 //! (`burrow.agents.engines.NAME.mcpServers`), less any that acts as the
-//! owner. docs/engines.md, "A plugin's grants", states the rule.
+//! owner. docs/CANON.md, "A plugin's grants", states the rule.
 
 use crate::{Refusal, Why};
 use serde::Deserialize;

@@ -12,7 +12,7 @@
 # actions are pinned to commits (repos that allow only pinned actions need
 # that), and Renovate keeps the pins current.
 #
-# The machine's build store (docs/gate-design.md, stage 1) is named by the
+# The machine's build store (docs/CANON.md, "The CI gate", stage 1) is named by the
 # caller's repository or organization Actions variables BURROW_BUILDS_URL (a
 # substituter's URL; its door is URL/upload) and BURROW_BUILDS_PUBLIC_KEY,
 # never by an input: a PR's run takes its caller from the PR. With both
@@ -174,7 +174,7 @@ on:
       flaky:
         description: >-
           Give a check that fails one more try, and file one that then
-          passes as a `flaky:` issue (docs/flaky-tests.md): the flaky
+          passes as a `flaky:` issue (docs/CANON.md#flaky-tests): the flaky
           action's start step before each leg's gate and its file step
           after, built with the runner's cargo. Needs issues write, which a
           caller grants: a report it can't file fails the run.
@@ -314,7 +314,7 @@ jobs:
       hit: ${{ steps.lookup.outputs.hit }}
       run: ${{ steps.lookup.outputs.run }}
     steps:
-      # The build store (docs/gate-design.md, stage 1): probe it before Nix
+      # The build store (docs/CANON.md, "The CI gate", stage 1): probe it before Nix
       # starts so an unreachable store raises degraded/builds and the job
       # builds cold without stalling on dead retries. Never set global
       # fallback = true: a transient cache.nixos.org timeout would otherwise
@@ -540,7 +540,7 @@ jobs:
       # flake's own nixConfig out of every build, since the store gets what
       # this leg builds (builds.rs).
       # flaky: FLAKY_EXPIRED and FLAKY_REPORT for the gate, which gives a
-      # check that fails one more try (docs/flaky-tests.md), from this
+      # check that fails one more try (docs/CANON.md#flaky-tests), from this
       # workflow's own commit (the tools checkout).
       - id: flaky-start
         if: inputs.flaky && needs.reuse.outputs.hit != 'true'
@@ -562,10 +562,12 @@ jobs:
         run: bash "$TOOLS/gate.sh"
       # With legs, a leg's log goes to the gate job, which attests the legs
       # together: as an artifact named for the leg, with the log's digest, the
-      # commit it checked and the digest of the plan it took its share of
-      # (none if it stopped before it read one) and, last, how its gate
-      # failed if it said (src/verdict.rs), as the leg's own output,
-      # which GitHub keeps and nothing else in the run can write.
+      # commit it checked, the digest of the plan it took its share of
+      # (none if it stopped before it read one), the digest of the list of
+      # checks it evaluated, which the artifact carries beside the log (none
+      # if it didn't pass, so wrote none) and, last, how its gate failed if
+      # it said (src/verdict.rs), as the leg's own output, which GitHub
+      # keeps and nothing else in the run can write.
       - id: leg
         if: ${{ !cancelled() && steps.gate.outcome != 'skipped' && inputs.legs > 1 }}
         shell: bash
@@ -577,15 +579,19 @@ jobs:
           commit=$(git rev-parse 'HEAD^{commit}')
           plan=none
           if [ -f "$RUNNER_TEMP/plan.json" ]; then plan=$(sha256sum "$RUNNER_TEMP/plan.json" | cut -d' ' -f1); fi
+          checks=none
+          if [ -f "$RUNNER_TEMP/checks.json" ]; then checks=$(sha256sum "$RUNNER_TEMP/checks.json" | cut -d' ' -f1); fi
           said=
           if [ -f "$RUNNER_TEMP/gate-result" ]; then read -r said < "$RUNNER_TEMP/gate-result" || true; fi
-          echo "leg $LEG's log: $name, sha256 $sha, of commit $commit and plan $plan"
-          { echo "name=$name"; echo "leg-$LEG=$name $sha $commit $plan${said:+ $said}"; } >> "$GITHUB_OUTPUT"
+          echo "leg $LEG's log: $name, sha256 $sha, of commit $commit and plan $plan, checks $checks"
+          { echo "name=$name"; echo "leg-$LEG=$name $sha $commit $plan $checks${said:+ $said}"; } >> "$GITHUB_OUTPUT"
       - if: ${{ !cancelled() && steps.leg.outputs.name }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.leg.outputs.name }}
-          path: ${{ runner.temp }}/flake.log
+          path: |
+            ${{ runner.temp }}/flake.log
+            ${{ runner.temp }}/checks.json
       # flaky: what passed on its second try, filed. One it can't file fails
       # the leg's job, which the gate job reads, and a pass whose report
       # wasn't filed is signed an error (the subject step, next): an
@@ -632,7 +638,7 @@ jobs:
               *) result=error why="the gate ended without saying a check failed (the job's log has the last it said)" ;;
             esac
           elif [ "$FILED" = failure ]; then
-            result=error why="its flaky checks' report couldn't be filed (docs/flaky-tests.md)"
+            result=error why="its flaky checks' report couldn't be filed (docs/CANON.md#flaky-tests)"
           fi
           if [ "$result" = error ]; then
             printf '\nflake-check: error: %s\n' "$why" >> "$RUNNER_TEMP/flake.log" || echo "no room to log why: $why"
@@ -661,11 +667,20 @@ jobs:
           # gate-reuse: the gate this was (the identity step's), last.
           gate=null
           if [ -s "$RUNNER_TEMP/gate.json" ]; then gate=$(cat "$RUNNER_TEMP/gate.json"); fi
+          # The checks the gate evaluated, sorted bare names, where it
+          # passed and wrote them (src/gate.rs, #1691): a predicate without
+          # them doesn't say. Outside `gate`, so gate-reuse's key is the same.
+          checks=null
+          if [ -s "$RUNNER_TEMP/checks.json" ]; then
+            checks=$(jq -ce 'if type == "array" and all(type == "string") then sort else error("not a list of names") end' "$RUNNER_TEMP/checks.json")
+          fi
           jq -n --arg result "$result" --arg why "$why" --argjson revision "$revision" \
             --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg skip "$SKIP" \
             --arg sha256 "$(sha256sum "$RUNNER_TEMP/flake.log" | cut -d' ' -f1)" --arg artifact "$log" --argjson gate "$gate" \
+            --argjson checks "$checks" \
             '{$result, $revision, $tree, skipped: ($skip | split(" ") | map(select(. != ""))), log: {$sha256, $artifact}}
              + (if $why == "" then {} else {error: $why} end)
+             + (if $checks == null then {} else {$checks} end)
              + if $gate == null then {} else {$gate} end' \
             > "$dir/predicate.json"
           cat "$subject" "$dir/predicate.json"
@@ -701,7 +716,7 @@ jobs:
           subject-path: ${{ steps.subject.outputs.path }}
           predicate-type: https://github.com/FieldmouseWorks/Conary/blob/main/docs/ci-attestation.md#v1
           predicate-path: ${{ runner.temp }}/conary/predicate.json
-      # The build store (docs/gate-design.md, "One build store, written by
+      # The build store (docs/CANON.md, "One build store, written by
       # whoever may sign"): a leg whose gate ran, passed or failed, uploads
       # what it built (what burrow-keep picks: the paths of the job's own
       # store that no one signed) to the store the caller's Actions
@@ -864,8 +879,12 @@ jobs:
           failed=0 why='' check_failed=
           broke() { echo "$1"; failed=1; why=${why:-$1}; }
           plan=
+          # Every leg's checks, where every one passed and listed them,
+          # each list the one its leg wrote (src/gate.rs, #1691).
+          rm -f "$RUNNER_TEMP/checks.json"
+          lists=() unlisted=
           for ((k = 1; k <= LEGS; k++)); do
-            read -r name sha checked split said < <(jq -r --arg k "leg-$k" '.[$k] // ""' <<< "$OUTPUTS")
+            read -r name sha checked split listed said < <(jq -r --arg k "leg-$k" '.[$k] // ""' <<< "$OUTPUTS")
             if [ -z "$name" ]; then
               broke "leg $k of $LEGS left no log: it ended before its gate did"
             elif [[ ! $name =~ ^flake-log-leg-$k-[0-9a-f-]+$ ]] || [ ! -f "$RUNNER_TEMP/legs/$name/flake.log" ] \
@@ -880,6 +899,13 @@ jobs:
                 fail) check_failed=1 ;;
                 "error "?*) broke "leg $k of $LEGS: ${said#error }" ;;
               esac
+              if [ "$listed" = none ] || [ -z "$listed" ]; then
+                unlisted=1
+              elif [ "$(sha256sum < "$RUNNER_TEMP/legs/$name/checks.json" 2>/dev/null | cut -d' ' -f1)" != "$listed" ]; then
+                broke "leg $k of $LEGS: its checks here aren't the ones it listed, sha256 $listed"
+              else
+                lists+=("$RUNNER_TEMP/legs/$name/checks.json")
+              fi
               if [ "$split" = none ] || [ -z "$split" ]; then
                 broke "leg $k of $LEGS stopped before it read the plan"
               elif [ -z "$plan" ]; then
@@ -890,7 +916,12 @@ jobs:
             fi
           done
           echo "the legs: $RESULT"
-          if [ "$failed" = 0 ] && [ "$RESULT" = success ]; then exit 0; fi
+          if [ "$failed" = 0 ] && [ "$RESULT" = success ]; then
+            if [ -z "$unlisted" ]; then
+              jq -cs 'add | sort | unique' "${lists[@]}" > "$RUNNER_TEMP/checks.json"
+            fi
+            exit 0
+          fi
           said="error ${why:-the legs ended in $RESULT, and none said a check failed}"
           if [ -n "$check_failed" ]; then said=fail; fi
           echo "$said" > "$RUNNER_TEMP/gate-result"

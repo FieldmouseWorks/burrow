@@ -16,6 +16,7 @@ let
   boot = "${prefix}-boot";
 
   switchState = "/run/${prefix}-switch";
+  bootRunState = "/run/${prefix}-boot";
   system = pkgs.stdenv.hostPlatform.system;
   # A binary of one of burrow's crates, with its config built in.
   wrapped = name: crate: bin: conf: pkgs.runCommand name {
@@ -30,12 +31,14 @@ let
   # is).
   bootTool = wrapped boot "burrow-boot" "burrow-boot" (pkgs.writeText "boot.json" (builtins.toJSON {
     inherit boot user switchState;
-    busyUnits = [ "${prefix}-update.service" "autoland*.service" ];
+    busyUnits = [ "${prefix}-update.service" "${prefix}-backup.service" "autoland*.service" ];
     runners = lib.mapAttrsToList (name: _: "github-runner-${name}.service") (config.services.github-runners or { })
       ++ lib.mapAttrsToList (name: _: "${name}.service") (config.burrow.dispatch.runners or { })
       ++ lib.optional (config.burrow.dispatch.fresh.enable or false) "${config.burrow.dispatch.fresh.template}*.service";
+    heavyDir = if config.burrow.cpu.enable or false then config.burrow.cpu.heavy.dir else null;
     host = config.networking.hostName;
     state = stateDir;
+    runState = bootRunState;
     booted = "/run/booted-system";
     current = "/run/current-system";
     grubCfg = "/boot/grub/grub.cfg";
@@ -279,8 +282,11 @@ in
             repo = let
               lockPath = if cfg.flakeInputs ? self then cfg.flakeInputs.self.outPath + "/flake.lock" else null;
               lock = if lockPath != null && builtins.pathExists lockPath then builtins.fromJSON (builtins.readFile lockPath) else { };
-              node = lock.nodes.${lock.root or "root"}.inputs.${name} or null;
-              source = if builtins.isString node then lock.nodes.${node}.locked or { } else { };
+              # One that follows another's (the machine's nixpkgs taken
+              # from its module source's lock, say) is that one's repo.
+              node = import ../lib/lock-node.nix { inherit lib; } lock
+                (lock.nodes.${lock.root or "root"}.inputs.${name} or null);
+              source = if node != null then lock.nodes.${node}.locked or { } else { };
             in (import ../lib/locked-repo.nix { inherit lib; }) source;
           })
             (removeAttrs cfg.flakeInputs [ "self" ])

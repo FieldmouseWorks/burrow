@@ -1,5 +1,5 @@
 //! HOST-update as the machine runs it: burrow-update CONFIG [--force |
-//! status], and the word a VM test's heavy slot runs (unless-moved), with stand-ins for what it runs as root that keep how they were
+//! status], and the word a VM test's heavy slot runs (vm-test), with stand-ins for what it runs as root that keep how they were
 //! run in FAKE, a dir of the test's own. A run's own steps are the
 //! library's tests (run_tests.rs); these are its words, what it says, and
 //! its exits.
@@ -315,7 +315,7 @@ fn lands(other: &Path, message: &str) -> String {
 }
 
 #[test]
-fn unless_moved_runs_its_command_only_while_main_is_where_it_was() {
+fn vm_test_builds_its_derivation_only_while_main_is_where_it_was_and_when_told() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     git(d, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
@@ -324,25 +324,92 @@ fn unless_moved_runs_its_command_only_while_main_is_where_it_was() {
     let other = d.join("other");
     let main = lands(&other, "one");
     let work = d.join("work");
-    let word = |words: &[&str]| {
-        Command::new(program())
-            .arg("unless-moved")
+    // nix: an evaluation says the derivation (or dies, with eval-dies
+    // there), and a build says what it built and exits 3.
+    let bin = d.join("bin");
+    fs::create_dir(&bin).unwrap();
+    burrow_test::executable(
+        bin.join("nix"),
+        format!(
+            "#!/bin/sh\ncase $1 in\n  eval) [ ! -e {d}/eval-dies ] || kill -9 $$; [ \"$2 $3\" = \"--raw REF.drvPath\" ] || exit 9; printf {d}/x-test.drv ;;\n  build) echo \"built $*\"; exit 3 ;;\nesac\n",
+            d = d.display()
+        ),
+    );
+    let drv = d.join("x-test.drv").display().to_string();
+    fs::write(&drv, "").unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let word = |main: &str, answer: &str| {
+        let mut c = Command::new(program())
+            .args(["vm-test"])
             .arg(&work)
-            .args(words)
-            .output()
-            .unwrap()
+            .args([main, "REF"])
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        // No answer at all: its stdin closed with nothing on it.
+        let mut to = c.stdin.take().unwrap();
+        if answer != "<closed>" {
+            let _ = writeln!(to, "{answer}");
+        }
+        drop(to);
+        c.wait_with_output().unwrap()
     };
-    // Still main: the command runs, as itself (and its exit is its own),
-    // once it has said it's in its slot, and all it says goes to the log.
-    let out = word(&[&main, "--", "sh", "-c", "echo tested; exit 3"]);
+    // Still main: it says its slot and its derivation, then builds it, as
+    // itself (its exit is nix's), all it says going to the log.
+    let out = word(&main, "build");
     assert_eq!(
         said(&out),
-        (Some(3), "in a slot\n".into(), "tested\n".into())
+        (
+            Some(3),
+            format!("in a slot\ndrv {drv}\n"),
+            format!("built build --no-link -L --max-jobs 1 {drv}^*\n")
+        )
     );
+    // A derivation a garbage collection took since: the test, evaluated
+    // again.
+    fs::remove_file(&drv).unwrap();
+    let out = word(&main, "build");
+    assert_eq!(
+        said(&out).2,
+        "built build --no-link -L --max-jobs 1 REF\n".to_string()
+    );
+    fs::write(&drv, "").unwrap();
+    // Told to skip it: nothing built.
+    let out = word(&main, "skip");
+    assert_eq!(
+        said(&out),
+        (Some(0), format!("in a slot\ndrv {drv}\n"), String::new())
+    );
+    // No answer, or one that's neither: an error, below a kill's 129, and
+    // nothing built.
+    for answer in ["<closed>", "maybe", ""] {
+        let out = word(&main, answer);
+        let (code, stdout, stderr) = said(&out);
+        assert_eq!(code, Some(3), "{answer:?}: {stderr}");
+        assert_eq!(stdout, format!("in a slot\ndrv {drv}\n"), "{answer:?}");
+        assert!(
+            stderr.contains("nothing built, and no pass"),
+            "{answer:?}: {stderr}"
+        );
+        assert!(!stderr.contains("built build"), "{answer:?}: {stderr}");
+    }
+    // Its evaluation killed: it says so.
+    fs::write(d.join("eval-dies"), "").unwrap();
+    let out = word(&main, "build");
+    assert_eq!(
+        said(&out),
+        (Some(1), "in a slot\nkilled\n".into(), String::new())
+    );
+    fs::remove_file(d.join("eval-dies")).unwrap();
 
-    // main moved: nothing runs, and the clone has heard where it went.
+    // main moved: nothing evaluated or built, and the clone has heard
+    // where it went.
     let now = lands(&other, "two");
-    let out = word(&[&main, "--", "echo", "tested"]);
+    let out = word(&main, "build");
     assert_eq!(
         said(&out),
         (
@@ -353,8 +420,15 @@ fn unless_moved_runs_its_command_only_while_main_is_where_it_was() {
     );
     assert_eq!(git(&work, &["rev-parse", "refs/remotes/origin/main"]), now);
 
-    // Not a commit, or no command: a usage, and nothing run.
-    for words in [&["HEAD", "--", "true"][..], &[&now, "--"], &[&now, "true"]] {
-        assert_eq!(word(words).status.code(), Some(2), "{words:?}");
+    // Not a commit, or not its three words: a usage, and nothing run.
+    for words in [&["HEAD", "REF"][..], &[&now], &[&now, "REF", "more"]] {
+        let out = Command::new(program())
+            .arg("vm-test")
+            .arg(&work)
+            .args(words)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
     }
 }

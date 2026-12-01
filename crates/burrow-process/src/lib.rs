@@ -1,6 +1,8 @@
 //! Bounded child transport, fences and confined process-state reads.
+pub mod durable;
 pub mod fence;
 pub mod lifecycle;
+pub mod scrub;
 pub mod state_reads;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},

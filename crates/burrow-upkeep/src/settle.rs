@@ -1,4 +1,4 @@
-//! A repo's settings, kept at the baseline (docs/repo-baseline.md): the
+//! A repo's settings, kept at the baseline (docs/CANON.md, "The repo baseline"): the
 //! labels the steward and its jobs put on PRs, the repo's own settings, its
 //! `baseline` ruleset, and every rule of its that requires the steward's
 //! status, pinned to the steward's App. At most once a day, and at once
@@ -404,7 +404,7 @@ fn complete_baseline(cfg: &Settle, app: u64, rs: &mut Value, rules: Rules) -> Ve
 }
 
 /// Each of the repo's own branch rulesets, in line with the baseline: no
-/// up-to-date branches (docs/repo-baseline.md says why), and the steward's
+/// up-to-date branches (docs/CANON.md, "The repo baseline"), and the steward's
 /// status required from its App only; the baseline's own has all its rules
 /// (complete_baseline) and requires the train's too exactly while the
 /// repo's train is on. The listing names a ruleset without its rules, so

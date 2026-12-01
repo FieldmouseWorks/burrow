@@ -1,5 +1,5 @@
 # Flaky tests around a gate, as steps of a GitHub Actions job
-# (docs/flaky-tests.md):
+# (docs/CANON.md#flaky-tests):
 #
 #   permissions:
 #     issues: write

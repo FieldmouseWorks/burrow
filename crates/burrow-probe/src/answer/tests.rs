@@ -67,6 +67,7 @@ fn config(state: &Path) -> Config {
         },
         state_dir: state.to_path_buf(),
         system_repo: None,
+        settings: None,
         proj: Some(PathBuf::from("/run/current-system/sw/bin/proj")),
         tools: Tools {
             git: "git".into(),
@@ -822,3 +823,31 @@ fn usage_first_start_survives_slot_recreation_and_unknown_history_is_explicit() 
 
 #[path = "usage_tests.rs"]
 mod usage_tests;
+
+#[test]
+fn settings_prints_settings_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let fake = Fake::default().on(
+        "burrow-settings",
+        "/etc/tracked.json",
+        0,
+        "Automated work: allow list; allowed: o/a; paused: o/r\n",
+    );
+    let ask = |cfg: &Config| machine(cfg, dir.path(), &fake).answer(&Query::Settings);
+    assert_eq!(ask(&cfg), Err("settings aren't on here".into()));
+    assert!(fake.asked.borrow().is_empty(), "nothing runs without it");
+    cfg.settings = Some(crate::SettingsTool {
+        command: "/bin/burrow-settings".into(),
+        config: "/etc/tracked.json".into(),
+    });
+    assert_eq!(
+        ask(&cfg).unwrap(),
+        "Automated work: allow list; allowed: o/a; paused: o/r\n"
+    );
+    let asked = fake.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    // Its fixed words only, and as the system: `show` reads, never writes.
+    assert_eq!(asked[0].1, ["/etc/tracked.json", "show"].map(String::from));
+    assert!(!asked[0].2, "settings runs outside the user manager");
+}

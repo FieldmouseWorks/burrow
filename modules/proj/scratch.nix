@@ -83,6 +83,9 @@ in
 
     systemd.services.proj-scratch-stuck = {
       description = "The owner's notice for each finished job's scratch the sweep couldn't remove";
+      # Wanted by every sweep, which has no start limit: without this, a burst
+      # of finished jobs hits systemd's 5-in-10s start limit and drops notices.
+      startLimitIntervalSec = 0;
       serviceConfig = {
         Type = "oneshot";
         ExecStart = utils.escapeSystemdExecArgs (

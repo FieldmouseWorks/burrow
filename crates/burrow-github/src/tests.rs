@@ -628,3 +628,76 @@ fn runs_gh_under_its_via() {
     let r = gh.request("GET", "a", None, None).unwrap();
     assert_eq!(r.body, "/configured/gh api -i -X GET a|/configured/socket");
 }
+
+/// A Gh whose gh is `script`, run by sh in its place (as `under` does),
+/// with no deadline of its own.
+fn scripted(script: &str) -> Gh {
+    Gh {
+        via: ["/bin/sh", "-c", script, "gh"].map(OsString::from).to_vec(),
+        ..Default::default()
+    }
+}
+
+/// `gh_api_within` as every call has it, but with this timeout and cap.
+fn bounded(
+    gh: &Gh,
+    body: Option<&Value>,
+    timeout: Duration,
+    max: usize,
+) -> Result<Response, Failed> {
+    let bounds = transport::Bounds { timeout, max };
+    transport::gh_api_within(gh, "POST", "a", body, None, None, &bounds)
+}
+
+// A gh that writes a lot to both outputs before it reads its input: fed
+// while both are drained, a body bigger than a pipe holds can't deadlock
+// the call, deadline or none. (Written whole first, then waited on, it
+// did: gh blocked on a full stderr, this on gh's full stdin.)
+#[test]
+fn a_big_body_and_a_noisy_gh_dont_deadlock() {
+    let gh = scripted(
+        "printf 'HTTP/1.1 201 Created\\n\\n'; head -c 1000000 /dev/zero | tr '\\0' x; head -c 1000000 /dev/zero | tr '\\0' e >&2; wc -c >/dev/null",
+    );
+    let body = json!({"body": "y".repeat(4 << 20)});
+    let r = bounded(
+        &gh,
+        Some(&body),
+        Duration::from_secs(120),
+        transport::BOUNDS.max,
+    )
+    .unwrap();
+    assert_eq!((r.status, r.body.len()), (201, 1_000_000));
+}
+
+// With no deadline of its own, a call that hangs is still stopped, its
+// process group killed, and the failure is one worth asking again.
+#[test]
+fn a_call_with_no_deadline_still_has_one() {
+    let start = std::time::Instant::now();
+    let e = bounded(
+        &scripted("exec sleep 30"),
+        None,
+        Duration::from_millis(300),
+        1024,
+    )
+    .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(10), "{e:?}");
+    assert!(e.transient, "{e:?}");
+    assert!(e.why.contains("time limit"), "{e:?}");
+    // Past its caller's deadline, asking again won't help.
+    let bound = Gh {
+        until: Some(std::time::Instant::now() + Duration::from_millis(300)),
+        ..scripted("exec sleep 30")
+    };
+    let e = bounded(&bound, None, Duration::from_secs(60), 1024).unwrap_err();
+    assert!(!e.transient, "{e:?}");
+}
+
+// Its output is capped, deadline or none.
+#[test]
+fn a_call_with_no_deadline_is_capped() {
+    let gh = scripted("printf 'HTTP/1.1 200 OK\\n\\n'; head -c 100000 /dev/zero | tr '\\0' x");
+    let e = bounded(&gh, None, Duration::from_secs(60), 50_000).unwrap_err();
+    assert!(e.why.contains("exceeded 50000 bytes"), "{e:?}");
+    assert!(!e.transient, "{e:?}");
+}

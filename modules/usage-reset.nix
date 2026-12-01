@@ -70,7 +70,7 @@ in
       wants = [ "network-online.target" ];
       environment.USAGE_RESET_CONFIG = "${configFile}";
       serviceConfig = {
-        Type = "oneshot";
+        Type = "notify";
         # Claude Code's login, and its config, are the user's.
         User = user;
         # Claude Code asks whether to trust a folder on its first start
@@ -79,10 +79,19 @@ in
         # the pass still runs and says so if it meets the question.
         ExecStartPre = "-${utils.escapeSystemdExecArgs [ (lib.getExe config.burrow.tools.claude-trust) "${dir}/claude" ]}";
         ExecStart = "${package}/bin/${name}";
-        # Past the longest pass its own waits allow (a minute for each of
-        # Claude Code's screens): one cut off after its yes is settled by the
-        # next, never pressed again.
-        TimeoutStartSec = "15min";
+        # Each Claude Code query and reset screen keeps its own internal
+        # timeout, while Type=notify keeps systemctl start synchronous until
+        # burrow-usage-reset finishes its pass and sends READY=1 (+ BARRIER=1)
+        # before exiting 0 (restartIfChanged = false via burrow.events keeps
+        # switches from waiting on a running pass). On unit stop or host
+        # shutdown, KillMode = "mixed" sends SIGTERM only to the main process
+        # so it can wait for .oauth_refresh.lock to clear before ending Claude
+        # Code, keeping TimeoutStopSec finite for burrow.switch while
+        # EXTEND_TIMEOUT_USEC extends it if a refresh outlasts 3 minutes.
+        NotifyAccess = "main";
+        TimeoutStartSec = "infinity";
+        KillMode = "mixed";
+        TimeoutStopSec = "3min";
       };
     };
     systemd.tmpfiles.settings.burrow = {

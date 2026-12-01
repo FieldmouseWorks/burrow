@@ -73,7 +73,7 @@ pub enum Rewritten {
     Text(Vec<u8>),
 }
 
-/// The four common P1 lines hand-copied from `docs/repo-baseline.md` before
+/// The four common P1 lines hand-copied from the old repo-baseline doc before
 /// `house/review.md` became a house block.
 const COMMON_REVIEW_P1: [&[u8]; 4] = [
     b"- a change that makes a check pass without fixing the thing it checks",

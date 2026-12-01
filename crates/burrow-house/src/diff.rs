@@ -38,6 +38,9 @@ pub struct Diff {
     /// Files with a line the PR adds that sets up a timer, outside Markdown
     /// and comments. A file GitHub gives no patch for is read whole.
     pub timers: Vec<String>,
+    /// Nix files among `timers` where no line the PR adds says
+    /// `timerReason`: a warning, not a rule (I4 in docs/CANON.md).
+    pub unreasoned: Vec<String>,
     /// Files with a line the PR adds that names a model.
     pub models: Vec<String>,
 }
@@ -253,6 +256,9 @@ pub fn read(
         let markdown = lower.ends_with(".md") || lower.ends_with(".markdown");
         if !markdown && new.iter().any(|l| rules::timer(l) && !rules::comment(l)) {
             diff.timers.push(file.to_owned());
+            if lower.ends_with(".nix") && !new.iter().any(|l| l.contains(rules::TIMER_REASON)) {
+                diff.unreasoned.push(file.to_owned());
+            }
         }
         if new.iter().any(|l| rules::model(l)) {
             diff.models.push(file.to_owned());

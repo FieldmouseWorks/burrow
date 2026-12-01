@@ -253,7 +253,7 @@ fn a_hit_with_one_leg_builds_nothing() {
 /// each leg's gate, from the workflow's own commit, and its file step after
 /// it, before the result is signed. Never on a hit, which builds nothing,
 /// and never unless asked: a caller that grants no issues write is left as
-/// it was (docs/flaky-tests.md).
+/// it was (docs/CANON.md#flaky-tests).
 #[test]
 fn flaky_runs_around_the_gate_only_when_asked() {
     let wf = wf();

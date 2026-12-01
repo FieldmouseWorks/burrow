@@ -1,4 +1,4 @@
-# builds: the machine's build store (docs/gate-design.md, "One build store,
+# builds: the machine's build store (docs/CANON.md, "One build store,
 # written by whoever may sign"), a Nix binary cache nginx serves as files,
 # at https://HOST/PATH, signed with the machine's own key.
 #

@@ -542,6 +542,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-door",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "serde",
@@ -595,6 +596,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-brief",
  "burrow-github",
+ "burrow-process",
  "burrow-producer",
  "burrow-settings",
  "burrow-test",
@@ -1032,6 +1034,7 @@ name = "burrow-units"
 version = "0.0.0"
 dependencies = [
  "burrow-events",
+ "burrow-process",
  "burrow-test",
  "burrow-watchdog",
  "serde",
@@ -1080,8 +1083,10 @@ version = "0.0.0"
 dependencies = [
  "burrow-test",
  "jiff 1.0.3",
+ "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
 ]
 
@@ -1091,6 +1096,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
@@ -1475,9 +1481,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",

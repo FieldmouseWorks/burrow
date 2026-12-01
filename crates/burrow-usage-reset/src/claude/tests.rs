@@ -681,3 +681,38 @@ fn keys_of(notices: &[Notice]) -> Vec<&'static str> {
         })
         .collect()
 }
+
+// #1699: a Claude Code asked for the meter that's refreshing the login when
+// it answers is never killed holding the refresh lock. This one takes the
+// lock before it answers and lets it go a second later; it's killed only
+// after that, so what it did before letting go is done.
+#[test]
+fn asking_never_kills_claude_code_while_it_refreshes_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("claude-config");
+    std::fs::create_dir(&folder).unwrap();
+    let lock = folder.join(".oauth_refresh.lock");
+    let done = folder.join("refreshed");
+    let claude = dir.path().join("claude");
+    burrow_test::executable(
+        &claude,
+        format!(
+            "#!/bin/sh\nread -r request\nmkdir '{lock}'\nprintf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"request_id\":\"usage\",\"subtype\":\"success\",\"response\":{{}}}}}}'\nsleep 1\ntouch '{done}'\nrmdir '{lock}'\nexec sleep 30\n",
+            lock = lock.display(),
+            done = done.display(),
+        ),
+    );
+    let start = Instant::now();
+    let answer = ask_usage(
+        &claude,
+        dir.path(),
+        Duration::from_secs(10),
+        None,
+        Some(&folder),
+    );
+    assert!(answer.is_ok(), "{answer:?}");
+    assert!(done.exists(), "killed while it held the refresh lock");
+    assert!(!lock.exists());
+    // Killed once the lock was free, not left to run out its sleep.
+    assert!(start.elapsed() < Duration::from_secs(10));
+}

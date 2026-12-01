@@ -28,7 +28,10 @@ in
 {
   imports = [ self.nixosModules.default ./host.nix ];
   burrow = {
-    claude.enable = true;
+    # proj runs its jobs' `claude` from here whether or not burrow.claude
+    # is on. It's off: on, it would bring Anthropic's two engines and their
+    # four guests into every host here, and no test here starts them (a
+    # Claude conformance test declares its own).
     claude.package = caller;
     proj.enable = true;
     proj.gh = gh;

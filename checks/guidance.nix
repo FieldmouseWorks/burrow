@@ -9,7 +9,10 @@ let
     root = ../.;
     fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "md") ../.;
   };
-in pkgs.runCommand "guidance-check" { } ''
+in pkgs.runCommand "guidance-check" {
+  # It scans Markdown files across the repo and runs no tests.
+  passthru.testFiles = [ ];
+} ''
   ${self.packages.${system}.burrow-guidance}/bin/burrow-guidance ${markdown}
   touch $out
 ''

@@ -149,7 +149,7 @@ let
       renovateRuns = if config.burrow.updates.renovate.enable or false then "${config.burrow.updates.renovate.dir}/runs" else null;
     } else null;
     # Quarantined flaky tests, each to a Claude job: the issues titled
-    # `flaky: TEST` (docs/flaky-tests.md).
+    # `flaky: TEST` (docs/CANON.md#flaky-tests).
     flaky = if cfg.flaky.enable then { jobTimeout = cfg.flaky.jobTimeoutMinutes; } else null;
     # What each repo's labels say and its rules require: the flow's
     # status and the train's, from its App alone, and each repo's own
@@ -220,8 +220,7 @@ in
           one of `owners` for all their repos. It needs read and write on
           administration, actions (to run a workflow run again), contents,
           issues, pull requests, commit statuses, webhooks and workflows,
-          and read on checks
-          (docs/repo-baseline.md). Everything the steward does on GitHub,
+          and read on checks. Everything the steward does on GitHub,
           it does as the App, never as the machine user's own login, which
           its Claude jobs and every Claude session share: so only the App
           can post its `context` status or its reviewers' reviews.
@@ -433,8 +432,9 @@ in
         Delete branches whose tip is already in the default branch or is a
         closed PR's head (no open PR, and an hour at that tip). Other
         unmerged ones with no commit for 3 days (not a bot's) are kept at
-        refs/archive/BRANCH/SHA, then deleted (docs/repo-baseline.md says how
-        to restore one). A push to a branch, a PR of its closing, the
+        refs/archive/BRANCH/SHA, then deleted (`gh api
+        repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA`
+        restores one). A push to a branch, a PR of its closing, the
         default branch moving or that wait ending starts the look.
       '';
     };
@@ -478,7 +478,7 @@ in
       default = true;
       description = ''
         Send each repo's quarantined flaky tests (open issues titled `flaky:
-        TEST`, labelled `flaky`, that its gate files: docs/flaky-tests.md) to a
+        TEST`, labelled `flaky`, that its gate files: docs/CANON.md#flaky-tests) to a
         Claude job that fixes them, and one still open a day after that job to
         the stuck issue (crates/burrow-upkeep).
       '';

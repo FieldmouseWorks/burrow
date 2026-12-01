@@ -60,6 +60,10 @@ in pkgs.testers.runNixOSTest {
     def dev(cmd):
         return machine.succeed("runuser -u dev -- bash -lc " + shlex.quote(cmd)).strip()
     with subtest("a busy policy reader does not hold either service startup"):
+        # Reconcile runs on switch via multi-user.target, not a /run/current-system path watch.
+        paths = machine.succeed("systemctl show -P Paths burrow-settings-reconcile.path")
+        assert "/run/current-system" not in paths, paths
+        assert "multi-user.target" in machine.succeed("systemctl show -P WantedBy burrow-settings-reconcile.service").split()
         machine.succeed("systemctl stop burrow-settings-reconcile.timer burrow-settings-reconcile.path burrow-settings-reconcile.service")
         dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop proj-policy.service")
         machine.succeed("install -d -o dev -g dev /data/dev/jobs")

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::job::Job;
-use crate::record::{JobFile, TurnFile};
+use crate::job::{Job, Schedule};
+use crate::record::TurnFile;
 
 /// How long one PR's look and label may take.
 const BUDGET: Duration = Duration::from_secs(15);
@@ -28,7 +28,7 @@ const BUDGET: Duration = Duration::from_secs(15);
 /// normal turn the line promoted after it waited past maxWait: that one is
 /// first for its slot only, not for what it lands.
 pub(crate) fn carried(job: &Job) -> bool {
-    if job.file(JobFile::Pipeline).exists() || crate::record::unstuck(job) {
+    if Schedule::peek(job).is_ok_and(|s| s.pipeline || s.unstick) {
         return true;
     }
     let last = job.turns().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);

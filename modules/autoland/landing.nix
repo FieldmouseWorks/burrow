@@ -11,7 +11,7 @@
 # ones the record gives it. Everything that could land reads the record:
 # burrow-events (the deliveries of conaryd's repos go on to conaryd),
 # conaryd (its events file) and Renovate (which merges only where conaryd
-# doesn't hold the repo). Its README and docs/landing.md say how a handover
+# doesn't hold the repo). Its README and docs/CANON.md ("Landing ownership") say how a handover
 # goes.
 inputs:
 { config, lib, pkgs, ... }:
@@ -246,6 +246,13 @@ in
           environment = ledger.env // ledger.flow.env // {
             CONARY_SOCKET = socket;
             CONARY_EVENTS_CONFIG = events;
+            # Each pass reads the whole ledger on a thread of its own, and
+            # glibc gives each thread an arena it keeps: three hours after a
+            # restart, with no pass running, 2.2G of the daemon's 2.4 to 2.7G
+            # sat in 37 arenas of 64M or more (#1681). Two arenas cap that,
+            # and show whether the memory was only the allocator's. It can
+            # go once Conary#699 reads the ledger forward instead.
+            MALLOC_ARENA_MAX = "2";
           };
           serviceConfig = {
             User = ledger.flow.user;

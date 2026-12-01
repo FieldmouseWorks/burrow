@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde::{Deserialize, Serialize};
@@ -17,8 +19,49 @@ use serde::{Deserialize, Serialize};
 mod authority;
 pub(crate) use authority::Identity;
 
+use crate::held::Held;
 use crate::record::{TurnFile, TurnMarker};
 use crate::{config::Config, engine, job::Job, now_nanos, read, swap, systemd, turn};
+
+/// How long a transfer that no file event can bring back waits for the next
+/// look: a turn's launch is two seconds from its last, and what else holds
+/// one up (see [`Later::at`]) is looked at again as often.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// The most locks the watcher waits on at once, each on a thread of its
+/// own: one a transfer held up by its job's lock, and the usage lock, so a
+/// handful at most. Past it, what's held up is looked at again on [`RETRY`].
+const WAITERS: usize = 32;
+
+/// A lock a look found held, whose freeing brings the next look.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Busy {
+    /// The lock of a job with a transfer to make.
+    Job(String),
+    /// The usage lock, under which a look first repairs usage admission.
+    Usage,
+}
+
+/// What a look left for later, and so what brings the next one.
+#[derive(Debug, Default)]
+struct Later {
+    /// Locks someone else held, whose freeing is what's waited for
+    /// ([`wait_for_lock`]): a lock file's own close can't say it, as every
+    /// look's probe closes it too.
+    locked: Vec<Busy>,
+    /// When to look again for a transfer held up by what no file event says:
+    /// a launch two seconds from its last, a unit still ending, a failed
+    /// prepare or launch, the census held, or an old parent not yet seen
+    /// waiting.
+    at: Option<Instant>,
+}
+
+impl Later {
+    fn retry_in(&mut self, wait: Duration) {
+        let at = Instant::now() + wait;
+        self.at = Some(self.at.map_or(at, |was| was.min(at)));
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Checkpoint {
@@ -157,7 +200,9 @@ impl Checkpoint {
 }
 
 fn census(job: &Job) -> io::Result<Option<fs::File>> {
-    if crate::record::unstuck(job) {
+    if crate::record::unstuck_checked(job)
+        .map_err(|e| io::Error::other(format!("couldn't read the job's schedule: {e}")))?
+    {
         return Ok(None);
     }
     let file = fs::File::create(job.cfg.jobs.join(".slots/.admission-lock"))?;
@@ -288,20 +333,20 @@ fn checkpoint(cfg: &Config, job: &Job, n: &str, pid: u32, first: bool) -> io::Re
 /// barrier; the system service owns it for the entire deployment, including
 /// this consumer's restarts. A health check verifies its unit is active.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
-pub fn pass(cfg: &Config) -> io::Result<()> {
+fn look(cfg: &Config) -> io::Result<Later> {
     // Repair the intermediate generation's serialized admission field before
     // replacing parents: still-running old writers must be able to record a
     // refusal while the rest of the transfer is in progress. A busy usage
     // lock defers this repair without blocking progress in independent pools.
     let release_error = crate::usage::admission_cutoff(cfg).err();
-    let mut busy = false;
+    let mut later = Later::default();
     for (pid, id, first) in parents(cfg)? {
         let job = Job::new(cfg, &id);
         if !job.dir.is_dir() || systemd::show(cfg, &job.unit(), "MainPID") != pid.to_string() {
             continue;
         }
         let Some(_lock) = job.try_lock()? else {
-            busy = true;
+            later.locked.push(Busy::Job(id.clone()));
             continue;
         };
         let Some(n) = job.turns() else { continue };
@@ -323,7 +368,7 @@ pub fn pass(cfg: &Config) -> io::Result<()> {
             continue;
         }
         if Checkpoint::load(&job, &n)?.is_none() && !authority::legacy_waiting(cfg, pid)? {
-            busy = true;
+            later.retry_in(RETRY);
             continue;
         }
         crate::ask::ensure(&job).map_err(io::Error::other)?;
@@ -333,7 +378,7 @@ pub fn pass(cfg: &Config) -> io::Result<()> {
             let _census = match census(&job) {
                 Ok(held) => held,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    busy = true;
+                    later.retry_in(RETRY);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -362,24 +407,24 @@ pub fn pass(cfg: &Config) -> io::Result<()> {
             continue;
         }
         let job = Job::new(cfg, &id);
-        // A folder with no lock is locked only for a checkpoint of its latest
-        // turn (kept in the control root, not the folder), the one thing
-        // below that acts on it: one being removed, whose own deletes wake
-        // this pass, gets no lock file put back into it.
+        // A checkpoint of its latest turn (kept in the control root, not the
+        // folder) is the one thing below that acts on a job, so a job with
+        // none isn't locked: whoever holds its lock holds up nothing here, and
+        // a folder being removed, whose own deletes wake this look, gets no
+        // lock file put back into it. A checkpoint written after this read
+        // wakes the watcher by its own rename (N.retry-migration). It is read
+        // again under the lock, which says what any other error is.
+        let Some(n) = job.turns() else { continue };
+        if matches!(crate::record::checkpoint(&job, &n), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
         let lock = match job.try_lock_existing() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let pending = job
-                    .turns()
-                    .is_some_and(|n| crate::record::transferring(&job, &n));
-                if !pending {
-                    continue;
-                }
-                job.try_lock()?
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => job.try_lock()?,
             held => held?,
         };
         let Some(_lock) = lock else {
-            busy = true;
+            later.locked.push(Busy::Job(id.clone()));
             continue;
         };
         // One locked snapshot owns cancellation, turn identity and launch.
@@ -421,16 +466,16 @@ pub fn pass(cfg: &Config) -> io::Result<()> {
         systemd::reset_failed(cfg, &job.unit());
         // A unit still ending is deferred, without holding up other pools.
         if systemd::show(cfg, &job.unit(), "LoadState") == "loaded" || job.end_pending() {
-            busy = true;
+            later.retry_in(RETRY);
             continue;
         }
         let attempt = job.turn_file(&n, TurnFile::RetryAttempt);
-        if read(&attempt)
-            .and_then(|s| s.parse::<i64>().ok())
-            .is_some_and(|at| now_nanos() - at < 2_000_000_000)
-        {
-            busy = true;
-            continue;
+        if let Some(at) = read(&attempt).and_then(|s| s.parse::<i64>().ok()) {
+            let since = Duration::from_nanos(u64::try_from(now_nanos() - at).unwrap_or(0));
+            if since < RETRY {
+                later.retry_in(RETRY - since);
+                continue;
+            }
         }
         // Publish the rate limit before every launch, including startups that
         // cannot write an outcome. A crash cannot bypass the next delay.
@@ -444,47 +489,56 @@ pub fn pass(cfg: &Config) -> io::Result<()> {
         };
         if let Err(error) = prepare() {
             eprintln!("proj: couldn't prepare retained retry {id}: {error}");
-            busy = true;
+            later.retry_in(RETRY);
             continue;
         }
         if !turn::launch(cfg, &job, state.first) {
-            busy = true;
+            later.retry_in(RETRY);
             continue;
         }
     }
-    if let Some(error) = release_error {
-        return Err(error);
+    match release_error {
+        // The usage lock busy: its repair waits for the look that comes
+        // when that lock frees.
+        Some(error) if error.kind() == io::ErrorKind::WouldBlock => later.locked.push(Busy::Usage),
+        Some(error) => return Err(error),
+        None => (),
     }
-    if busy {
-        // The consumer retries this deferred pass explicitly. No lock file
-        // events (including our own opens/closes) can create a scan loop.
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "retry transfer job lock busy",
-        ));
-    }
-    Ok(())
+    Ok(later)
 }
 
-/// Watch both new job directories and each turn's slot removal. A scan after
+/// Watch both new job directories and each turn's slot removal. A look after
 /// installing watches closes the creation race; overflow also causes a full
-/// rescan. No polling timer is needed for post-deploy refusals.
+/// rescan. Between looks it waits for what the last one left (see [`Later`]):
+/// a file event, a lock freeing, or the time a held-up transfer is due. With
+/// nothing left and nothing changing, it doesn't look.
 pub fn watch(cfg: &Config) -> io::Result<()> {
+    watch_with(cfg, look)
+}
+
+fn watch_with(cfg: &Config, mut look: impl FnMut(&Config) -> io::Result<Later>) -> io::Result<()> {
     fs::create_dir_all(cfg.jobs.join(".queue"))?;
     fs::create_dir_all(cfg.jobs.join(".slots"))?;
     fs::create_dir_all(crate::ask::control_root(cfg))?;
-    let fd = inotify::init(CreateFlags::CLOEXEC)?;
+    let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC)?);
+    // Every wake comes here: a relevant event, or a lock a look waited on
+    // freeing. Kept until read, so none is lost to a look in progress.
+    let (wake, woken) = mpsc::channel();
+    let flags =
+        WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::DELETE | WatchFlags::CLOSE_WRITE;
     let mut watched = HashSet::new();
-    let mut buf = [MaybeUninit::uninit(); 16384];
+    let mut roots = vec![];
+    for root in [cfg.jobs.clone(), crate::ask::control_root(cfg)] {
+        roots.push(inotify::add_watch(&*fd, &root, flags)?);
+        watched.insert(root);
+    }
+    events(Arc::clone(&fd), cfg.jobs.clone(), roots, wake.clone());
+    let waiting = Arc::new(Mutex::new(HashSet::new()));
     loop {
-        for path in [cfg.jobs.clone(), crate::ask::control_root(cfg)]
-            .into_iter()
-            .chain(
-                fs::read_dir(&cfg.jobs)?
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir()),
-            )
+        for path in fs::read_dir(&cfg.jobs)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
             .chain(
                 fs::read_dir(crate::ask::control_root(cfg))?
                     .filter_map(Result::ok)
@@ -493,43 +547,115 @@ pub fn watch(cfg: &Config) -> io::Result<()> {
             )
         {
             if watched.insert(path.clone()) {
-                inotify::add_watch(
-                    &fd,
-                    &path,
-                    WatchFlags::CREATE
-                        | WatchFlags::MOVED_TO
-                        | WatchFlags::DELETE
-                        | WatchFlags::CLOSE_WRITE,
-                )?;
+                inotify::add_watch(&*fd, &path, flags)?;
             }
         }
-        match pass(cfg) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // Contention is deferred work, not a failed deployment unit.
-                // Retry explicitly after releasing every per-job lock.
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-            Err(e) => return Err(e),
+        // What woke this look, and whatever came since, is this look's to
+        // see: taken before it looks, never after, so what comes while it
+        // looks stays queued and ends the next wait at once.
+        while let Ok(woke) = woken.try_recv() {
+            woke?;
         }
-        let mut events = inotify::Reader::new(&fd, &mut buf);
-        loop {
-            let event = events.next()?;
-            let relevant = event.file_name().is_none_or(|name| {
-                let name = name.to_string_lossy();
-                name.ends_with(".slot")
-                    || name.ends_with(".withdrawable")
-                    || name.ends_with(".retry-migration")
-                    || name.ends_with(".retry-wake")
-                    || (name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('-'))
-                    || cfg.jobs.join(name.as_ref()).is_dir()
-            });
-            if relevant {
-                break;
+        let mut later = look(cfg)?;
+        for busy in later.locked.split_off(0) {
+            if !wait_for_lock(cfg, busy, &waiting, &wake) {
+                later.retry_in(RETRY);
             }
         }
+        let woke = match later.at {
+            None => woken.recv().map_err(io::Error::other)?,
+            Some(at) => match woken.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(woke) => woke,
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                Err(e) => Err(io::Error::other(e)),
+            },
+        };
+        woke?;
     }
+}
+
+/// Reads the watch's events on a thread of its own, waking the watcher for
+/// each one a look could act on; an error ends the watcher. `roots` are the
+/// watches on the jobs folder and the control root, where a job's own
+/// folders are made.
+fn events(fd: Arc<OwnedFd>, jobs: PathBuf, roots: Vec<i32>, wake: mpsc::Sender<io::Result<()>>) {
+    std::thread::spawn(move || {
+        let mut buf = [MaybeUninit::uninit(); 16384];
+        let mut events = inotify::Reader::new(&*fd, &mut buf);
+        loop {
+            let relevant = match events.next() {
+                Ok(event) => event.file_name().is_none_or(|name| {
+                    let name = name.to_string_lossy();
+                    name.ends_with(".slot")
+                        || name.ends_with(".withdrawable")
+                        || name.ends_with(".retry-migration")
+                        || name.ends_with(".retry-wake")
+                        || (name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('-'))
+                        // A job's folder, or its control folder, made: in a
+                        // root, not a file named for a job elsewhere, as
+                        // .waits-held/ID is, written for every job afresh
+                        // by each watch pass (waits.rs).
+                        || (roots.contains(&event.wd()) && jobs.join(name.as_ref()).is_dir())
+                }),
+                Err(e) => {
+                    let _ = wake.send(Err(e.into()));
+                    return;
+                }
+            };
+            if relevant && wake.send(Ok(())).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Waits on a thread of its own for a lock a look found held, and wakes the
+/// watcher once it frees. False when it can't, for a timed look instead:
+/// its lock file gone or not to be opened, or [`WAITERS`] waiting already.
+/// One a lock, as one is enough.
+///
+/// The wait is exclusive, as a look's lock is: a shared one would end while
+/// readers still held it, and the look find it busy again at once. It holds
+/// the lock for no time at all, letting go as soon as it has it, so a turn
+/// that wants it too waits for its holder, never for this. It opens the lock
+/// file only if it's there, as a look does, and ends when that file's lock
+/// is let go, the folder still there or not.
+fn wait_for_lock(
+    cfg: &Config,
+    busy: Busy,
+    waiting: &Arc<Mutex<HashSet<Busy>>>,
+    wake: &mpsc::Sender<io::Result<()>>,
+) -> bool {
+    let mut locks = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    if locks.contains(&busy) {
+        return true;
+    }
+    if locks.len() >= WAITERS {
+        return false;
+    }
+    let file = match &busy {
+        Busy::Job(id) => Job::new(cfg, id).existing_lock_file(),
+        Busy::Usage => fs::OpenOptions::new()
+            .append(true)
+            .open(cfg.jobs.join(".usage.lock")),
+    };
+    let Ok(file) = file else {
+        return false;
+    };
+    locks.insert(busy.clone());
+    let (waiting, wake) = (Arc::clone(waiting), wake.clone());
+    std::thread::spawn(move || {
+        if Held::lock(file).is_err() {
+            // A wait that failed: the next look comes on the timer instead.
+            std::thread::sleep(RETRY);
+        }
+        waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&busy);
+        let _ = wake.send(Ok(()));
+    });
+    true
 }
 
 #[cfg(test)]

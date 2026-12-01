@@ -29,14 +29,19 @@
       # a key, so importing one twice (say, on its own and via default) is
       # harmless, and its file, so what it defines says where it came from
       # (in an error, and to update-origin) rather than nixpkgs' flake.nix.
+      # Each file is given the inputs once, so what a module binds outside
+      # its function (the agents' guest package set) is one per evaluation
+      # of this flake, however many machines import it.
       moduleFiles = {
         anthropic = "engines/anthropic.nix";
         antigravity = "engines/antigravity.nix";
       };
-      module = name: let file = moduleFiles.${name} or "${name}.nix"; in {
-        _file = toString ./modules/${file};
+      fileOf = name: moduleFiles.${name} or "${name}.nix";
+      applied = nixpkgs.lib.genAttrs names (name: import ./modules/${fileOf name} inputs);
+      module = name: {
+        _file = toString ./modules/${fileOf name};
         key = "burrow/${name}";
-        imports = [ (import ./modules/${file} inputs) ];
+        imports = [ applied.${name} ];
       };
       # The ledger's machines take Conary at the rev burrow's crates link
       # (packages.conary); burrow's checks build theirs with a stand-in for
@@ -108,9 +113,10 @@
       # (lock_wait.py), burrow-brief's that no other code holds its text, and
       # house-sync's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
-      # token server of their own with curl, and baseline_docs's the docs a
-      # new repo's baseline names (modules/autoland/baseline-docs.json) and
-      # their links, and burrow-test's build two checkouts with the repo's
+      # token server of their own with curl, burrow-house's the canon's crate
+      # map (docs/CANON.md), and baseline_docs's the docs those tests read
+      # (modules/autoland/baseline-docs.json) and their links, and
+      # burrow-test's build two checkouts with the repo's
       # .cargo. No test reads README.md, AGENTS.md, CLAUDE.md or any
       # other doc under docs/: they're the docs lane's (.github/workflows/flake.yml).
       # Their nix is the newest, as the hosted runners' install-nix is: the

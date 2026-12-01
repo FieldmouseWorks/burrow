@@ -37,9 +37,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod request;
+mod schedule;
 mod start;
 
 pub(crate) use request::Request;
+pub(crate) use schedule::Schedule;
 #[cfg(test)]
 mod locking_tests;
 
@@ -146,7 +148,7 @@ impl<'a> Job<'a> {
             return Ok(());
         }
         let root = self.file(JobFile::Unstarted);
-        fs::create_dir_all(&root)?;
+        crate::state_reads::directory(&root)?;
         let attempt = tempfile::Builder::new()
             .prefix("attempt-")
             .tempdir_in(root)?
@@ -190,7 +192,13 @@ impl<'a> Job<'a> {
     /// `NotFound` when the job has none, or its folder is going: the caller
     /// says whether such a job has anything for it.
     pub(crate) fn try_lock_existing(&self) -> io::Result<Option<Held>> {
-        Held::try_lock(crate::state_reads::Dir::open(&self.dir)?.append_file("lock")?)
+        Held::try_lock(self.existing_lock_file()?)
+    }
+
+    /// Its lock file, only if it has one, for the same reason: what
+    /// [`Job::try_lock_existing`] locks.
+    pub(crate) fn existing_lock_file(&self) -> io::Result<File> {
+        crate::state_reads::Dir::open(&self.dir)?.append_file("lock")
     }
 
     /// [`Job::read_lock`], unless a turn is starting or being stopped right

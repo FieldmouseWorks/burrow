@@ -4,6 +4,7 @@
 //! is watched while they do: a new one starts only with [`RESERVE`] free,
 //! and below [`FLOOR`] the biggest but the eldest is stopped, to run again alone.
 use super::*;
+use std::ffi::OsStr;
 fn read(p: &Path) -> Result<String> {
     Ok(fs::read_to_string(p)?)
 }
@@ -26,7 +27,12 @@ fn unescape(s: &str) -> String {
     s.replace("\\040", " ").replace("\\011", "\t")
 }
 fn room() -> Result<i128> {
-    let mut free = field(&read(Path::new("/proc/meminfo"))?, "MemAvailable:")? * 1024;
+    // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
+    // tests, which give the machine's free memory rather than read it.
+    let meminfo = env::var_os("MEMINFO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/proc/meminfo".into());
+    let mut free = field(&read(&meminfo)?, "MemAvailable:")? * 1024;
     let proc = env::var_os("CGROUP_PROC")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/proc/self".into());
@@ -178,22 +184,54 @@ impl Side {
             .map(|n| n - 1)
     }
 }
-pub fn side() -> Side {
-    Side::new(match room() {
-        Ok(free) => {
-            let cores = string(cmd("nproc", &[]))
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            fits(free, cores)
-        }
+/// How many evaluations a run that shares its machine has side by side at
+/// most, however much is free. Other runs share it too (slots' gates,
+/// runners' jobs, proofs, the system's update), and the room free when a run
+/// starts is room their evaluations, and its own, have yet to grow into: on
+/// a 62G machine with two slots, one gate there started eight, which grew to
+/// 30G beside others' 23G, and the system's guard killed the update; a
+/// self-hosted runner's job there, sized as if alone, reached 48G (#1681).
+/// One of a gate's plan has reached 6G, one of a whole check 8 to 10G, so
+/// two keep a run near 20G at worst. A stopgap: #1681's bound replaces it.
+const SHARED: usize = 2;
+/// What a run that shares its machine allows side by side: [`SHARED`] for a
+/// run in a heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs, a
+/// number or `all`) or a self-hosted runner's job (`RUNNER_ENVIRONMENT`,
+/// which the Actions runner sets for each job: `self-hosted` on a machine's
+/// own runners). None for any other, such as a job on GitHub's own runners
+/// (`github-hosted`), which has its machine to itself.
+fn shared(slot: Option<&OsStr>, runner: Option<&OsStr>) -> Option<usize> {
+    let slotted = slot.is_some_and(|s| !s.is_empty());
+    let self_hosted = runner.is_some_and(|r| r == "self-hosted");
+    (slotted || self_hosted).then_some(SHARED)
+}
+/// What `free` and `cores` give, within what a run that shares its machine
+/// may have.
+fn sized(free: Result<i128>, cores: usize, shared: Option<usize>) -> usize {
+    let fit = match free {
+        Ok(free) => fits(free, cores),
         Err(e) => {
             note(format_args!(
                 "this job's memory limit is unknown ({e}): one evaluation at a time"
             ));
             1
         }
-    })
+    };
+    shared.map_or(fit, |n| fit.min(n))
+}
+pub fn side() -> Side {
+    let cores = string(cmd("nproc", &[]))
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    Side::new(sized(
+        room(),
+        cores,
+        shared(
+            env::var_os("HEAVY_SLOT").as_deref(),
+            env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+        ),
+    ))
 }
 /// What the watch reads: the room left, and what a process holds.
 pub struct Gauge {
@@ -347,12 +385,35 @@ pub fn parallel<T: Sync, R: Send>(
 ) -> Vec<R> {
     within(&Gauge::machine(), items, side, f)
 }
+/// Like [`parallel`], but stops admitting or retrying remaining items once
+/// `stop` becomes `true`. Unstarted items return `None`.
+pub fn parallel_until<T: Sync, R: Send>(
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Vec<Option<R>> {
+    within_until(&Gauge::machine(), items, side, stop, f)
+}
 fn within<T: Sync, R: Send>(
     gauge: &Gauge,
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Vec<R> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    within_until(gauge, items, side, &stop, f)
+        .into_iter()
+        .map(|r| r.expect("unstoppable run produces every item"))
+        .collect()
+}
+fn within_until<T: Sync, R: Send>(
+    gauge: &Gauge,
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Vec<Option<R>> {
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -368,10 +429,18 @@ fn within<T: Sync, R: Send>(
             .map(|_| {
                 scope.spawn(|| {
                     loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         // One worker at a time looks and takes its place, so
                         // only one takes the start an idle job allows.
                         let turn = admit.lock().unwrap();
+                        let mut aborted = false;
                         loop {
+                            if stop.load(Ordering::Acquire) {
+                                aborted = true;
+                                break;
+                            }
                             let busy = busy.load(Ordering::SeqCst);
                             let idle = busy == 0;
                             let full = busy >= side.get();
@@ -380,6 +449,10 @@ fn within<T: Sync, R: Send>(
                                 break;
                             }
                             std::thread::sleep(POLL);
+                        }
+                        if aborted || stop.load(Ordering::Acquire) {
+                            drop(turn);
+                            break;
                         }
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= items.len() {
@@ -412,13 +485,105 @@ fn within<T: Sync, R: Send>(
         done.store(true, Ordering::SeqCst);
     });
     for (i, what) in watch.stopped.into_inner().unwrap() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         note(format_args!("running {what} again, alone"));
         *results[i].lock().unwrap() = Some(f(&items[i], &Slot::alone()));
     }
     results
         .into_iter()
-        .map(|m| m.into_inner().unwrap().unwrap())
+        .map(|m| m.into_inner().unwrap())
         .collect()
+}
+/// Run a single memory-heavy command under admission (`room() >= RESERVE`)
+/// and a runtime watch (`room() < FLOOR` stops it), so a bulk evaluation never
+/// starves the machine before falling back.
+pub fn guarded(c: Command, what: &str) -> Result<Output> {
+    guarded_within(&Gauge::machine(), c, what)
+}
+fn guarded_within(gauge: &Gauge, mut c: Command, what: &str) -> Result<Output> {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Done<'a>(&'a (Mutex<bool>, Condvar));
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    match (gauge.room)() {
+        Ok(free) if free < RESERVE => {
+            return Err(err(format!(
+                "{what}: {}G free, under {}G reserve",
+                free >> 30,
+                RESERVE >> 30
+            )));
+        }
+        Err(e) => return Err(err(format!("{what}: memory limit is unknown ({e})"))),
+        Ok(_) => {}
+    }
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let (mut out, mut errs) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let child = Arc::new(Mutex::new(child));
+    let done = (Mutex::new(false), Condvar::new());
+    let stopped = AtomicBool::new(false);
+    let read = |r: &mut dyn io::Read| {
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).map(|_| v)
+    };
+    let (stdout, stderr, status) = std::thread::scope(|s| -> Result<_> {
+        let _finish = Done(&done);
+        let e = s.spawn(|| read(&mut errs));
+        s.spawn(|| {
+            let mut guard = done.0.lock().unwrap();
+            loop {
+                let (g, _) = done.1.wait_timeout_while(guard, POLL, |d| !*d).unwrap();
+                if *g {
+                    break;
+                }
+                drop(g);
+                if let Ok(r) = (gauge.room)()
+                    && r < FLOOR
+                {
+                    if child.lock().unwrap().kill().is_ok() {
+                        stopped.store(true, Ordering::SeqCst);
+                        note(format_args!(
+                            "{}G free, under {}G: stopped {what}",
+                            r >> 30,
+                            FLOOR >> 30
+                        ));
+                    }
+                    break;
+                }
+                guard = done.0.lock().unwrap();
+            }
+        });
+        let stdout = read(&mut out);
+        let stderr = e.join().unwrap();
+        let status = loop {
+            if let Some(status) = child.lock().unwrap().try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        Ok((stdout, stderr, status))
+    })?;
+    if stopped.load(Ordering::SeqCst) {
+        return Err(err(format!(
+            "{what} was stopped: the job ran short of memory"
+        )));
+    }
+    Ok(Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -446,6 +611,27 @@ mod tests {
         assert_eq!(fits(0, 4), 1);
         assert_eq!(fits(-G, 4), 1);
         assert_eq!(fits(100 * G, 0), 1);
+    }
+    /// In a heavy slot or on a self-hosted runner, no more side by side
+    /// than [`SHARED`], however much is free: the 62G, 12-thread machine of
+    /// #1681 started eight in a slot, and a runner's job there reached 48G.
+    /// On GitHub's own runners, or with neither, what memory and cores give.
+    #[test]
+    fn a_run_sharing_its_machine_runs_no_more_than_its_share() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        assert_eq!(shared(None, None), None);
+        assert_eq!(shared(os(""), None), None);
+        assert_eq!(shared(os("1"), None), Some(SHARED));
+        assert_eq!(shared(os("all"), None), Some(SHARED));
+        assert_eq!(shared(None, os("self-hosted")), Some(SHARED));
+        assert_eq!(shared(None, os("github-hosted")), None);
+        assert_eq!(shared(None, os("")), None);
+        assert_eq!(shared(os("1"), os("github-hosted")), Some(SHARED));
+        assert_eq!(sized(Ok(60 * G), 12, shared(None, os("self-hosted"))), 2);
+        assert_eq!(sized(Ok(60 * G), 12, shared(os("1"), None)), 2);
+        assert_eq!(sized(Ok(60 * G), 12, None), 12);
+        assert_eq!(sized(Ok(6 * G), 12, shared(os("1"), None)), 1);
+        assert_eq!(sized(Err(err("unknown")), 12, shared(os("1"), None)), 1);
     }
     /// Each stop leaves one fewer side by side, down to one and no lower.
     #[test]
@@ -606,5 +792,71 @@ mod tests {
             .unwrap();
         assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
         assert_eq!(o.status.code(), Some(3));
+    }
+    #[test]
+    fn guarded_refuses_when_room_is_under_reserve_or_unknown() {
+        let sentinel = std::env::temp_dir().join(format!("guarded-refuse-{}", std::process::id()));
+        let _ = fs::remove_file(&sentinel);
+        let short = Gauge {
+            room: Box::new(|| Ok(RESERVE - G)),
+            held: Box::new(|_| 0),
+        };
+        let e = guarded_within(&short, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("reserve"), "{e}");
+        assert!(!sentinel.exists());
+        let unknown = Gauge {
+            room: Box::new(|| Err(err("no cgroup"))),
+            held: Box::new(|_| 0),
+        };
+        let e = guarded_within(&unknown, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("memory limit is unknown"), "{e}");
+        assert!(!sentinel.exists());
+    }
+    #[test]
+    fn guarded_stops_a_running_command_below_floor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(RESERVE)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 0),
+        };
+        let e =
+            guarded_within(&gauge, cmd("sleep", &["10"]), "a slow whole evaluation").unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+    }
+    #[test]
+    fn guarded_runs_normally_with_enough_room() {
+        let gauge = Gauge {
+            room: Box::new(|| Ok(RESERVE + G)),
+            held: Box::new(|_| 0),
+        };
+        let o = guarded_within(
+            &gauge,
+            cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]),
+            "bulk eval",
+        )
+        .unwrap();
+        assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
+        assert_eq!(o.status.code(), Some(3));
+    }
+    #[test]
+    fn parallel_until_stops_claiming_new_items_once_stop_is_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let items = [0usize, 1, 2, 3, 4];
+        let side = Side::new(1);
+        let stop = AtomicBool::new(false);
+        let ran = parallel_until(&items, &side, &stop, |item, _| {
+            if *item == 0 {
+                stop.store(true, Ordering::Release);
+            }
+            *item
+        });
+        assert_eq!(ran, vec![Some(0), None, None, None, None]);
     }
 }

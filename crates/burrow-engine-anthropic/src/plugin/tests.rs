@@ -112,8 +112,14 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
         ("GH_TOKEN", "ghp_secret".into()),
         ("GITHUB_TOKEN", "ghs_secret".into()),
         ("GH_TOKEN_SOCKET", "/run/gh.sock".into()),
-        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret".into()),
+        ("GH_ENTERPRISE_TOKEN", "ghe_secret".into()),
+        ("GITHUB_ENTERPRISE_TOKEN", "ghe_secret".into()),
         ("ANTHROPIC_API_KEY", "api-secret".into()),
+        ("ANTHROPIC_AUTH_TOKEN", "auth-secret".into()),
+        ("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "3".into()),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret".into()),
+        ("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh-secret".into()),
+        ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "4".into()),
         ("UNRELATED_SECRET", "do-not-forward".into()),
         (
             "PROJ_CAPABILITIES",
@@ -131,7 +137,11 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
                     "args": ["-", "UNIX-CONNECT:/run/agent/mcp-0.sock"],
                     "env": {
                         "KEEP": "yes",
-                        "GH_TOKEN": "must-be-stripped"
+                        "GH_TOKEN": "must-be-stripped",
+                        "GITHUB_TOKEN": "must-be-stripped",
+                        "GH_TOKEN_SOCKET": "must-be-stripped",
+                        "GH_ENTERPRISE_TOKEN": "must-be-stripped",
+                        "GITHUB_ENTERPRISE_TOKEN": "must-be-stripped"
                     }
                 }
             })
@@ -161,22 +171,20 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
         Some("1")
     );
     // Ungranted capabilities and forbidden variables are absent.
-    for absent in [
-        "PROJ_HOST_JOBS_SOCKET",
-        "HTTP_PROXY",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN_SOCKET",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "UNRELATED_SECRET",
-    ] {
-        assert!(!grants.env.contains_key(absent), "{absent} leaked");
+    let scrubbed = burrow_process::scrub::FORBIDDEN_GITHUB_ENV
+        .iter()
+        .chain(burrow_process::scrub::FORBIDDEN_ANTHROPIC_ENV);
+    for absent in ["PROJ_HOST_JOBS_SOCKET", "HTTP_PROXY", "UNRELATED_SECRET"]
+        .iter()
+        .chain(scrubbed)
+    {
+        assert!(!grants.env.contains_key(*absent), "{absent} leaked");
     }
     let notes = grants.servers.get("notes").expect("mcp server");
     assert_eq!(notes.command, "/bin/socat");
     assert_eq!(notes.env.get("KEEP").map(String::as_str), Some("yes"));
-    assert!(!notes.env.contains_key("GH_TOKEN"));
+    // Every GitHub credential, GITHUB_ENTERPRISE_TOKEN too.
+    assert_eq!(notes.env.keys().collect::<Vec<_>>(), ["KEEP"]);
     // `github` and `environment` are never retained in PROJ_CAPABILITIES.
     let caps: Vec<String> = serde_json::from_str(&grants.env["PROJ_CAPABILITIES"]).unwrap();
     assert!(!caps.contains(&"github".to_owned()));

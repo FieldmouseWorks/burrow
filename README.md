@@ -16,6 +16,8 @@ doors, and pluggable agent engines (`anthropic`, `antigravity`, or any
 [Conary](https://github.com/FieldmouseWorks/Conary) `conary-plugin v5` plugin).
 
 MIT licensed. Status: in daily use on one machine; options may still move.
+What owns what, the rules that never bend, and the phased plan that turns
+the automation on one layer at a time are [the canon](docs/CANON.md).
 
 ## Why
 
@@ -98,8 +100,8 @@ operational notes, see [docs/modules.md](docs/modules.md).
 
 | Module | Option | What it does |
 | --- | --- | --- |
-| [`proj`](modules/proj.nix) | `burrow.proj` | Headless job scheduler, GitHub issue inbox, triage/drain, task planning, live engine setups, and per-engine usage/quota holds ([proj-design](docs/proj-design.md), [task-planning](docs/task-planning.md)). |
-| [`agents`](modules/agents.nix) | `burrow.agents` | Per-engine QEMU microVMs (`microvm.nix`) on ZFS clones with filtered egress proxies, capability-enforced plugin sandboxes, and confined `agent fetch` ([engines](docs/engines.md)). |
+| [`proj`](modules/proj.nix) | `burrow.proj` | Headless job scheduler, GitHub issue inbox, triage/drain, task planning, live engine setups, and per-engine usage/quota holds ([proj's design](docs/CANON.md#projs-design), [task planning](docs/CANON.md#task-planning)). |
+| [`agents`](modules/agents.nix) | `burrow.agents` | Per-engine QEMU microVMs (`microvm.nix`) on ZFS clones with filtered egress proxies, capability-enforced plugin sandboxes, and confined `agent fetch` ([engines and plugins](docs/CANON.md#engines-and-plugins)). |
 | [`probe`](modules/probe.nix) | `burrow.probe` | Agent-free, scrubbed, read-only machine queries via private GitHub issues or CLI ([front-door](docs/front-door.md)). |
 | [`dashboard`](modules/dashboard.nix) | `burrow.dashboard` | Passkey-authenticated web app (installable PWA) over `tailscale serve` for live machine and queue status. |
 | [`browser`](modules/browser.nix) | `burrow.browser` | Persistent signed-in Chromium exposed to agents via Playwright MCP and to you over tailnet noVNC, isolated by user and nftables. |
@@ -114,12 +116,12 @@ operational notes, see [docs/modules.md](docs/modules.md).
 
 | Module | Option | What it does |
 | --- | --- | --- |
-| [`autoland`](modules/autoland.nix) | `burrow.autoland` | What Conary's landing flow lands every repo with: its App, each repo's flow configuration, its plugins (`fix`, `job`, `proof`, `judge`) and labels ([repo-baseline](docs/repo-baseline.md), [landing](docs/landing.md)). |
+| [`autoland`](modules/autoland.nix) | `burrow.autoland` | What Conary's landing flow lands every repo with: its App, each repo's flow configuration, its plugins (`fix`, `job`, `proof`, `judge`) and labels ([landing ownership](docs/CANON.md#landing-ownership), [the PR flow](docs/CANON.md#31-pr-landing-and-two-pass-review)). |
 | [`ledger`](modules/ledger.nix) | `burrow.ledger` | Conary PR provenance ledger (`cn why`, `cn verify`), read-only MCP daemon, `undo` issue door, gate-reuse server, and isolated flow controller user. |
 | [`events`](modules/events.nix) | `burrow.events` | Socket-activated GitHub webhook receiver and local event dispatcher that starts passes in seconds. |
-| [`watchdog`](modules/watchdog.nix) | `burrow.watchdog` | Deadline-driven stall detector for PRs, jobs, failed systemd units, core dumps, and soft CI degradations ([degradations](docs/degradations.md)). |
+| [`watchdog`](modules/watchdog.nix) | `burrow.watchdog` | Deadline-driven stall detector for PRs, jobs, failed systemd units, core dumps, and soft CI degradations ([degradations](docs/CANON.md#degradations)). |
 | [`dispatch`](modules/dispatch.nix) | `burrow.dispatch` | Self-hosted GitHub Actions runner supervision, single-job JIT fresh runners, stale run cancellation, and deploy-lag tracking. |
-| [`builds`](modules/builds.nix) | `burrow.builds` | Signed Nix binary cache served by nginx and writable only by OIDC-attested CI jobs ([gate-design](docs/gate-design.md)). |
+| [`builds`](modules/builds.nix) | `burrow.builds` | Signed Nix binary cache served by nginx and writable only by OIDC-attested CI jobs ([the CI gate](docs/CANON.md#the-ci-gate)). |
 
 ### Upkeep and alerts
 
@@ -133,10 +135,10 @@ operational notes, see [docs/modules.md](docs/modules.md).
 
 ```nix
 {
-  inputs.burrow = {
-    url = "git+https://github.com/FieldmouseWorks/burrow";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
+  inputs.burrow.url = "git+https://github.com/FieldmouseWorks/burrow";
+  # The nixpkgs burrow's lock pins, which its own checks ran on: the machine
+  # builds what burrow was proved with, and a bump of burrow brings it.
+  inputs.nixpkgs.follows = "burrow/nixpkgs";
 
   outputs = { nixpkgs, burrow, ... }@inputs: {
     nixosConfigurations.mybox = nixpkgs.lib.nixosSystem {
@@ -183,8 +185,8 @@ machine enabling every module.
 
 In a real machine flake you will also wire your own secrets (e.g. via
 `sops-nix`), engine credentials, GitHub Apps (`burrow.github.machinery` and
-`burrow.autoland.app`; see
-[docs/repo-baseline.md](docs/repo-baseline.md#the-stewards-github-app)),
+`burrow.autoland.app`, whose option description lists the permissions the
+flow's App needs),
 optional MCP servers (`burrow.mcpServers`), and persistence for
 `burrow.stateDir` if `/` is ephemeral.
 
@@ -203,21 +205,22 @@ so the machine isn't tied to one vendor or CLI:
   `lib.engineConformance` verifies any plugin inside its microVM sandbox
   against its declared capabilities.
 - **In progress:** dashboard presentation for installed plugins and pickers
-  ([#669](https://github.com/FieldmouseWorks/burrow/issues/669)) and swappable
-  PR review plugins.
+  ([#669](https://github.com/FieldmouseWorks/burrow/issues/669)). PR review
+  already runs through the same contract (the machine reviewer, per repo);
+  it replaces the review connector everywhere in the canon's phase P3c.
 - **Add an engine:** follow [docs/adding-an-engine.md](docs/adding-an-engine.md)
-  (built on [docs/engines.md](docs/engines.md),
+  (built on [the canon's engines and plugins](docs/CANON.md#engines-and-plugins),
   [crates/burrow-example-plugin](crates/burrow-example-plugin), and
   [modules/engines/antigravity.nix](modules/engines/antigravity.nix)) — laid out
   so you can point an agent at this repo to build and verify a new provider.
 
 ## Documentation
 
+- **The spec:** [docs/CANON.md](docs/CANON.md): subsystems and crate map, invariants and the pipeline switch, the four loops, landing, proj, engines, the CI gate, flaky tests, degradations, the repo baseline, and the phases
 - **Using the box:** [docs/front-door.md](docs/front-door.md) (probes, jobs, triage/drain, undo, engines door) · [docs/modules.md](docs/modules.md) (detailed module reference)
 - **Configuration:** [docs/settings.md](docs/settings.md) · [docs/settings-reference.md](docs/settings-reference.md) (generated from schema)
-- **Engines & plugins:** [docs/engines.md](docs/engines.md) · [docs/adding-an-engine.md](docs/adding-an-engine.md)
-- **Landing & CI:** [docs/repo-baseline.md](docs/repo-baseline.md) · [docs/landing.md](docs/landing.md) · [docs/gate-design.md](docs/gate-design.md) · [docs/flaky-tests.md](docs/flaky-tests.md) · [docs/degradations.md](docs/degradations.md) · [docs/house-style.md](docs/house-style.md)
-- **Job scheduler:** [docs/proj-design.md](docs/proj-design.md) · [docs/proj-deploy.md](docs/proj-deploy.md) · [docs/task-planning.md](docs/task-planning.md)
+- **Engines:** [docs/adding-an-engine.md](docs/adding-an-engine.md)
+- **Every repo:** [docs/house-style.md](docs/house-style.md) (house blocks, the flake gate, the repo baseline)
 
 ## Checks
 

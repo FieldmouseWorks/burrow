@@ -76,7 +76,8 @@ proj usage back
 ```
 
 `landing` gives the repo's PRs to conaryd to land; a repo it isn't given
-is landed by nobody ([landing.md](landing.md) owns the subject).
+is landed by nobody ([the canon's landing ownership](CANON.md#landing-ownership)
+owns the subject).
 
 Pipeline scope intersects the effective allow list with `pipelineRepos`
 (including `leadRepos`). It expires at the deadline, or
@@ -91,8 +92,8 @@ enable `burrow.settings.door` and set its `repo` and authorized `authors`.
 An issue with its configured label (default `settings`) takes one command
 line from above, omitting the `settings` prefix. Use `pipeline TIMESTAMP`
 and `back` for scoped mode. The separate `burrow-settings-door` unit checks
-these requests independently of the inbox, steward, CI, updater and event
-dispatcher. It authenticates the opener and every editor through the shared
+these requests independently of the inbox, the flow, CI, the updater and
+the event dispatcher. It authenticates the opener and every editor through the shared
 issue door. Repeated deliveries cannot replay an old allow over a newer
 host pause. It polls independently so it remains reachable during a
 pipeline outage; no paid agent handles these requests.
@@ -166,7 +167,9 @@ its `burrow.run` marker, so a retry after midnight or a renewal is that
 day's and that cycle's spend.
 The probe's `usage` answer shows it, and proj admits every `claude-api` run
 (a turn's first and each retry) through the same function, under one lock
-for the machine ([`engine/api.rs`](../crates/burrow-proj/src/engine/api.rs)):
+for the machine (the `claude-api` engine's plugin,
+[`api.rs`](../crates/burrow-engine-anthropic/src/api.rs), with proj's side in
+[`engine/credit.rs`](../crates/burrow-proj/src/engine/credit.rs)):
 the run is given the room left (above the reserve, and of today's allowance,
 whichever is less) as its `--max-budget-usd`, and its `burrow.run` marker
 records that budget before the lock goes. Until its cost is recorded, the
@@ -201,9 +204,10 @@ proj engines [save NAME [--replace] | use NAME | use back]
 A role key is `ROLE`, `ROLE@OWNER/REPO`, `*` (every role) or
 `*@OWNER/REPO`; the closest one wins: a named role over `*`, a repo's key
 over the bare one, the repo matched case-insensitively. The engines are
-`claude`, on the subscription's login, and `claude-api`, the same Claude
-Code on the API credit (`proj.apiCredit` above). A steward judge follows
-its role like any other.
+those with a plugin: `claude`, on the subscription's login, `claude-api`,
+the same Claude Code on the API credit (`proj.apiCredit` above), and any
+other engine the machine enables (its plugins, [below](#pinned-engine-plugins)).
+The flow's judge and reviewer follow their roles like any other.
 
 A route is an ordered chain: `claude over 95 claude-api` runs the role on
 the subscription, and on the credit once the subscription is short. Each

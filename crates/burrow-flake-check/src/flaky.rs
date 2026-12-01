@@ -1,4 +1,4 @@
-//! The gate's side of docs/flaky-tests.md ("What a gate does"): with
+//! The gate's side of docs/CANON.md ("What a gate does"): with
 //! `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, a check whose
 //! own build failed is built once more on its own. A pass is reported and
 //! counts as one; a second failure, a check whose quarantine has run out, or
@@ -40,7 +40,7 @@ impl Flaky {
     }
 }
 
-/// Whether a check's name can name a test (docs/flaky-tests.md): ASCII
+/// Whether a check's name can name a test (docs/CANON.md#flaky-tests): ASCII
 /// letters, digits and `_ . : / @ + = - [ ]`, starting with a letter, a
 /// digit or `_`, at most 200 bytes. The flaky tool refuses a report with any
 /// other, which would fail a run that passed.
@@ -101,9 +101,9 @@ pub fn build(flaky: Option<&Flaky>, checks: &[Check], nix: &mut dyn Nix) -> Resu
         let why_not = match c.name.as_deref() {
             _ if pending != [drv] => Some("a derivation it needs failed to build"),
             None => Some("the gate doesn't know its name"),
-            Some(n) if !valid(n) => Some("its name can't name a test (docs/flaky-tests.md)"),
+            Some(n) if !valid(n) => Some("its name can't name a test (docs/CANON.md#flaky-tests)"),
             Some(n) if flaky.expired.iter().any(|x| x == n) => {
-                Some("its quarantine has run out (docs/flaky-tests.md)")
+                Some("its quarantine has run out (docs/CANON.md#flaky-tests)")
             }
             Some(n) => {
                 again.push((n, &c.target));

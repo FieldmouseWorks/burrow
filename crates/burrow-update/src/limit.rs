@@ -63,29 +63,38 @@ impl Limit {
     }
 
     /// Waits until `said`, a VM test's stdout through heavy, says it's in
-    /// its slot or ends without one, and gives that time back.
-    pub(crate) fn wait(&self, said: impl Read + Send + 'static) {
+    /// its slot or ends without one, and gives that time back: the rest of
+    /// what it says, when it got its slot.
+    pub(crate) fn wait<R: Read + Send + 'static>(&self, said: R) -> Option<BufReader<R>> {
         let since = Instant::now();
         let left = self.left(since);
         let (done, slot) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(said).lines() {
-                if line.map_or(true, |l| l == IN_SLOT) {
-                    break;
+            let mut said = BufReader::new(said);
+            let mut line = String::new();
+            let rest = loop {
+                line.clear();
+                match said.read_line(&mut line) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(_) if line.trim_end_matches('\n') == IN_SLOT => break Some(said),
+                    Ok(_) => {}
                 }
-            }
-            let _ = done.send(());
+            };
+            let _ = done.send(rest);
         });
         // Set again before half of what's left is gone, so in time.
         let beat = left.map_or(BEAT, |left| (left / 2).clamp(SHORTEST, BEAT));
-        loop {
+        let rest = loop {
             self.end_in(left);
-            if slot.recv_timeout(beat) != Err(RecvTimeoutError::Timeout) {
-                break;
+            match slot.recv_timeout(beat) {
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(rest) => break rest,
+                Err(RecvTimeoutError::Disconnected) => break None,
             }
-        }
+        };
         self.waited.set(self.waited.get() + since.elapsed());
         self.end_in(self.left(Instant::now()));
+        rest
     }
 
     /// What's left to work in at `now`, outside a wait.

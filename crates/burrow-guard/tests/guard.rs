@@ -146,7 +146,10 @@ fn what_destroys_files_is_snapshotted_first() {
             format!("pool/b@pre-{stamp}"),
             "one round, one name"
         );
-        assert!(stamp.len() == 15 && stamp.as_bytes()[8] == b'-', "{stamp}");
+        // When, to the second, and the process that took it.
+        let (when, pid) = stamp.rsplit_once('-').unwrap();
+        assert!(when.len() == 15 && when.as_bytes()[8] == b'-', "{stamp}");
+        assert_eq!(pid, std::process::id().to_string());
     }
 }
 
@@ -193,6 +196,53 @@ fn one_round_of_snapshots_per_burst() {
         .unwrap();
     b.check_at("rm d", at, now + Duration::from_secs(6));
     assert_eq!(b.snapshots().len(), 3, "a mark from the future held it off");
+}
+
+// Concurrent tool calls in one burst (one Claude running several Bash
+// commands at once) take one round between them, and none is asked about:
+// the mark's check and the round it vouches for are one step under the
+// lock beside it. Without it, each found the burst unsnapshotted and asked
+// zfs for the same names, and every one but the first failed with
+// "dataset already exists" and came back as a question.
+#[test]
+fn concurrent_calls_take_one_round_and_ask_nothing() {
+    let b = Box::new();
+    // A zfs that, as zfs does, refuses a snapshot name that's taken, and is
+    // slow enough that every call is in before the first round is done.
+    let zfs = b.dir.path().join("slow-zfs");
+    burrow_test::executable(
+        &zfs,
+        "#!/bin/sh
+d=${0%/*}
+shift
+sleep 0.3
+for s in \"$@\"; do
+  mkdir \"$d/taken-$(echo \"$s\" | tr / _)\" 2>/dev/null || { echo \"cannot create snapshot '$s': dataset already exists\" >&2; exit 1; }
+done
+echo snapshot \"$@\" >> \"$d/zfs.log\"
+",
+    );
+    let config = Config {
+        zfs,
+        ..b.config.clone()
+    };
+    let now = SystemTime::now();
+    let start = std::sync::Barrier::new(8);
+    let asked: Vec<Option<String>> = std::thread::scope(|s| {
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let (config, start, mark) = (&config, &start, b.mark());
+                s.spawn(move || {
+                    let guard = Guard { config, mark };
+                    start.wait();
+                    guard.check(&bash(&format!("rm f{i}"), Path::new("/")), now)
+                })
+            })
+            .collect();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert!(asked.iter().all(Option::is_none), "{asked:?}");
+    assert_eq!(b.snapshots().len(), 1, "{:?}", b.snapshots());
 }
 
 #[test]
@@ -919,4 +969,48 @@ fn the_undo_comes_before_the_question() {
             "Force-push or delete of 'main' {SHARED} Changes UEFI boot entries (R2: a bad one can stop the box booting)."
         )
     );
+}
+
+#[test]
+fn contended_snapshot_lock_times_out_and_asks() {
+    let b = Box::new();
+    let lock_file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(b.mark().with_extension("lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let config = Config {
+        ask_after_seconds: 1,
+        ..b.config.clone()
+    };
+    let guard = Guard {
+        config: &config,
+        mark: b.mark(),
+    };
+    let start = Instant::now();
+    let asked = guard
+        .check(&bash("rm -rf x", Path::new("/")), SystemTime::now())
+        .expect("contended snapshot lock must fail closed and ask");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "lock wait exceeded bound: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        asked.contains(
+            "Couldn't take the undo snapshot first (timed out waiting for another undo snapshot to finish)"
+        ),
+        "{asked}"
+    );
+    assert!(b.snapshots().is_empty(), "{:?}", b.snapshots());
+
+    drop(lock_file);
+    assert_eq!(
+        guard.check(&bash("rm -rf x", Path::new("/")), SystemTime::now()),
+        None
+    );
+    assert_eq!(b.snapshots().len(), 1, "{:?}", b.snapshots());
 }

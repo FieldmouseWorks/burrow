@@ -1,4 +1,4 @@
-//! The build store in flake-check.yml (docs/gate-design.md, stage 1): with
+//! The build store in flake-check.yml (docs/CANON.md, "The CI gate", stage 1): with
 //! the caller's Actions variables naming a store (`BURROW_BUILDS_URL` and
 //! `BURROW_BUILDS_PUBLIC_KEY`), every job that installs Nix probes it
 //! (`soft/builds`, raising `degraded/builds` and building cold if

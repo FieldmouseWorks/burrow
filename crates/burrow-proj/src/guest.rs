@@ -55,12 +55,10 @@ pub fn declare(path: &Path, args: &[String]) -> Result<(), String> {
         }
         _ => return Err("usage: proj await URL... | proj ask --default TEXT [--one-way] | proj done | proj probe QUESTION...".into()),
     }
-    let next = path.with_extension("next");
-    fs::write(
-        &next,
+    crate::state_reads::write(
+        path,
         serde_json::to_vec(&declaration).map_err(|e| e.to_string())?,
     )
-    .and_then(|()| fs::rename(next, path))
     .map_err(|e| e.to_string())?;
     println!("Noted. End your turn now. The host registers GitHub waits when this run ends.");
     Ok(())
@@ -128,7 +126,7 @@ fn register(cfg: &Config, job: &Job, bytes: &[u8], until: Instant) -> Result<(),
                         .ok_or(crate::ask::USAGE)?,
                 )?;
             }
-            let _ = fs::remove_file(job.file(JobFile::AwaitNext));
+            let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
             crate::ask::declare(job, &declaration.end)
         }
         "await" if !declaration.targets.is_empty() => {
