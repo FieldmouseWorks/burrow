@@ -165,7 +165,7 @@ inputs:
             '';
           };
 
-          evalReserve.enable = lib.mkEnableOption "shared /var/lib/burrow-eval reservation pool across host users, fresh runners, and proof workers" // {
+          evalReserve.enable = lib.mkEnableOption "trusted machine-wide evaluation reservation service (/run/burrow-eval/reserve.sock)" // {
             internal = true;
           };
         };
@@ -186,15 +186,41 @@ inputs:
         # machine without that account (one that runs only burrow.ops, say)
         # has no folder to make.
         config.systemd.tmpfiles.rules = lib.optional (config.users.users ? ${config.burrow.user})
-          "d ${config.burrow.projectsDir} 0755 ${config.burrow.user} ${config.users.users.${config.burrow.user}.group} -"
-          ++ lib.optional config.burrow.evalReserve.enable "d /var/lib/burrow-eval 2770 root burrow-eval -";
+          "d ${config.burrow.projectsDir} 0755 ${config.burrow.user} ${config.users.users.${config.burrow.user}.group} -";
+
+        config.users.users = lib.mkIf config.burrow.evalReserve.enable {
+          burrow-eval = {
+            isSystemUser = true;
+            group = "burrow-eval";
+          };
+        };
 
         config.users.groups = lib.mkIf config.burrow.evalReserve.enable {
           burrow-eval = { };
         };
 
-        config.users.users = lib.mkIf config.burrow.evalReserve.enable {
-          ${config.burrow.user}.extraGroups = [ "burrow-eval" ];
+        config.systemd.services.burrow-eval-reserve = lib.mkIf config.burrow.evalReserve.enable {
+          description = "Trusted machine-wide Nix evaluation memory reservation coordinator";
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "notify";
+            User = "burrow-eval";
+            Group = "burrow-eval";
+            RuntimeDirectory = "burrow-eval";
+            RuntimeDirectoryMode = "0755";
+            StateDirectory = "burrow-eval";
+            StateDirectoryMode = "0700";
+            ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-process}/bin/burrow-eval-reserve /run/burrow-eval/reserve.sock /var/lib/burrow-eval";
+            Restart = "always";
+            RestartSec = "1s";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateDevices = true;
+            PrivateNetwork = true;
+            UMask = "0077";
+          };
         };
 
         # gh, for the modules that call it and the users who run it

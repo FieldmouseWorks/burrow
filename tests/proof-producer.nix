@@ -212,6 +212,10 @@ pkgs.testers.runNixOSTest {
             "! test -e ${state}/records",
             f"! touch {folder('c2')}/forged",
             "! cat /run/credentials/autoland-proof.service/proof-key",
+            "! test -r /var/lib/burrow-eval",
+            "! test -w /var/lib/burrow-eval",
+            "test -S /run/burrow-eval/reserve.sock",
+            "! rm -f /run/burrow-eval/reserve.sock",
             f"test -r {folder('c2')}/repo.git/HEAD",
         ])]}) == 0, printed("c2")
         stop("c2")

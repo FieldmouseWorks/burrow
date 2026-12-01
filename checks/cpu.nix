@@ -16,9 +16,12 @@ let
     true)).success;
 in
 assert exampleCfg.burrow.evalReserve.enable;
+assert exampleCfg.users.users ? burrow-eval;
 assert exampleCfg.users.groups ? burrow-eval;
-assert builtins.elem "burrow-eval" exampleCfg.users.users.dev.extraGroups;
-assert builtins.elem "d /var/lib/burrow-eval 2770 root burrow-eval -" exampleCfg.systemd.tmpfiles.rules;
+assert !(builtins.elem "burrow-eval" exampleCfg.users.users.dev.extraGroups);
+assert exampleCfg.systemd.services ? burrow-eval-reserve;
+assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.StateDirectoryMode == "0700";
+assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.RuntimeDirectoryMode == "0755";
 pkgs.runCommand "cpu-check" { } ''
   [ ${toString weight} = 400 ] || { echo "ci.slice weight ${toString weight}"; exit 1; }
   ${pkgs.lib.optionalString nested "echo 'a nested gate slice (nix-builds) was taken'; exit 1"}

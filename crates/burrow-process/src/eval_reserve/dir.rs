@@ -21,6 +21,7 @@ static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(super) enum Backend {
     Dir(PathBuf),
+    Socket(PathBuf),
     Memory(Mutex<MemoryState>),
     Unavailable(String),
 }
@@ -245,7 +246,7 @@ fn open_lock_file(dir: &Path, info: &DirInfo, creds: &ProcessCreds) -> io::Resul
 const DYNAMIC_UID_MIN: u32 = 61_184;
 const DYNAMIC_UID_MAX: u32 = 65_519;
 
-fn is_dynamic_uid(euid: u32) -> bool {
+pub(super) fn is_dynamic_uid(euid: u32) -> bool {
     (DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&euid)
 }
 
@@ -259,51 +260,28 @@ pub(super) fn requires_shared_machine_dir(
         || runner_env.is_some_and(|v| v == "self-hosted")
 }
 
-fn open_existing_shared_dir(dir: &Path, creds: &ProcessCreds) -> Result<PathBuf, String> {
-    let info = validate_safe_dir(dir, creds).map_err(|e| format!("{}: {e}", dir.display()))?;
-    open_lock_file(dir, &info, creds).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir.to_path_buf())
-}
-
 fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
     let info = ensure_private_dir(dir, creds).ok()?;
     open_lock_file(dir, &info, creds).ok()?;
     Some(dir.to_path_buf())
 }
 
-pub(super) fn resolve_machine_dir(
-    shared_dir: &Path,
+pub(super) fn resolve_machine_backend(
+    socket_path: &Path,
     creds: &ProcessCreds,
     heavy_slot: Option<&OsStr>,
     runner_env: Option<&OsStr>,
     private_fallbacks: &[PathBuf],
 ) -> Backend {
-    if creds.euid == 0 {
-        return match fs::symlink_metadata(shared_dir) {
-            Ok(_) => match open_existing_shared_dir(shared_dir, creds) {
-                Ok(dir) => Backend::Dir(dir),
-                Err(why) => Backend::Unavailable(why),
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match try_private_dir(shared_dir, creds) {
-                    Some(dir) => Backend::Dir(dir),
-                    None => Backend::Unavailable(format!(
-                        "{}: cannot create or lock shared evaluation reservation directory",
-                        shared_dir.display()
-                    )),
-                }
+    match fs::symlink_metadata(socket_path) {
+        Ok(_) => match super::daemon::validate_socket_path(socket_path) {
+            Ok(()) => return Backend::Socket(socket_path.to_path_buf()),
+            Err(why) => {
+                return Backend::Unavailable(format!("{}: {why}", socket_path.display()));
             }
-            Err(e) => Backend::Unavailable(format!("{}: {e}", shared_dir.display())),
-        };
-    }
-
-    match fs::symlink_metadata(shared_dir) {
-        Ok(_) => match open_existing_shared_dir(shared_dir, creds) {
-            Ok(dir) => return Backend::Dir(dir),
-            Err(why) => return Backend::Unavailable(why),
         },
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            return Backend::Unavailable(format!("{}: {e}", shared_dir.display()));
+            return Backend::Unavailable(format!("{}: {e}", socket_path.display()));
         }
         Err(_) => {}
     }
@@ -311,7 +289,7 @@ pub(super) fn resolve_machine_dir(
     if requires_shared_machine_dir(creds.euid, heavy_slot, runner_env) {
         return Backend::Unavailable(format!(
             "{} is absent on a shared or dynamic-user host; refusing isolated per-user fallback",
-            shared_dir.display()
+            socket_path.display()
         ));
     }
 
@@ -326,17 +304,19 @@ pub(super) fn resolve_machine_dir(
     }
 }
 
-/// Resolves the machine-wide directory backend for evaluation leases and
-/// learned peaks.
+/// Resolves the machine-wide backend for evaluation leases and learned peaks.
 ///
-/// Uses `BURROW_EVAL_STATE_DIR` when explicitly set. When tests mock memory
-/// via `MEMINFO`/`CGROUP_PROC` without setting `BURROW_EVAL_STATE_DIR`, state
-/// is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests never
-/// pollute each other or the host. On shared or dynamic-user hosts, requires
-/// the host-provisioned `/var/lib/burrow-eval` directory and fails closed if
-/// absent or inaccessible. On dedicated single-user hosts without
-/// `/var/lib/burrow-eval`, uses a private per-user directory.
+/// Uses `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` when explicitly set.
+/// When tests mock memory via `MEMINFO`/`CGROUP_PROC` without setting either,
+/// state is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests
+/// never pollute each other or the host. On shared or dynamic-user hosts,
+/// requires the trusted coordinator socket `/run/burrow-eval/reserve.sock` and
+/// fails closed if absent or invalid. On dedicated single-user hosts without
+/// the coordinator socket, uses a private per-user directory.
 pub(super) fn resolve_backend() -> Backend {
+    if let Some(sock) = env::var_os("BURROW_EVAL_SOCKET").filter(|v| !v.is_empty()) {
+        return Backend::Socket(PathBuf::from(sock));
+    }
     if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
         return Backend::Dir(PathBuf::from(dir));
     }
@@ -366,8 +346,8 @@ pub(super) fn resolve_backend() -> Backend {
         fallbacks.push(h.join(".local/state/burrow-eval"));
     }
     fallbacks.push(env::temp_dir().join(format!("burrow-eval-{}", creds.euid)));
-    resolve_machine_dir(
-        Path::new("/var/lib/burrow-eval"),
+    resolve_machine_backend(
+        Path::new(super::DEFAULT_SOCKET),
         &creds,
         env::var_os("HEAVY_SLOT").as_deref(),
         env::var_os("RUNNER_ENVIRONMENT").as_deref(),

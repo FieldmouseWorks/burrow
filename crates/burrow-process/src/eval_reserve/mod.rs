@@ -9,8 +9,10 @@
 //! and start-time checks, and every wait is bounded so an unreadable or
 //! locked state directory fails closed.
 
+mod daemon;
 mod dir;
 
+pub use daemon::{DEFAULT_SOCKET, serve};
 pub use dir::durable_write;
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +48,7 @@ const MAX_LEASE_AGE_MS: u64 = 4 * 3600 * 1000;
 /// Default upper bound on waiting for machine-wide reservations.
 const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Minimum RSS delta (positive or negative) before rewriting `leases.json`.
-const ACTUAL_UPDATE_STEP: i128 = 64 << 20;
+pub(super) const ACTUAL_UPDATE_STEP: i128 = 64 << 20;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,16 +90,21 @@ fn proc_field_kb(text: &str, key: &str) -> Option<i128> {
     })
 }
 
+/// Host `MemAvailable` and `MemTotal` in bytes from `meminfo`.
+pub(super) fn host_room_and_capacity_from(meminfo: &Path) -> Result<(i128, Option<i128>), String> {
+    let text = fs::read_to_string(meminfo).map_err(|e| format!("{}: {e}", meminfo.display()))?;
+    let free = proc_field_kb(&text, "MemAvailable:")
+        .ok_or_else(|| format!("{}: missing MemAvailable:", meminfo.display()))?;
+    let cap = proc_field_kb(&text, "MemTotal:");
+    Ok((free, cap))
+}
+
 /// Host `MemAvailable` and `MemTotal` in bytes (respecting `MEMINFO` in tests).
 pub fn host_room_and_capacity() -> Result<(i128, Option<i128>), String> {
     let meminfo = env::var_os("MEMINFO")
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("/proc/meminfo"), PathBuf::from);
-    let text = fs::read_to_string(&meminfo).map_err(|e| format!("{}: {e}", meminfo.display()))?;
-    let free = proc_field_kb(&text, "MemAvailable:")
-        .ok_or_else(|| format!("{}: missing MemAvailable:", meminfo.display()))?;
-    let cap = proc_field_kb(&text, "MemTotal:");
-    Ok((free, cap))
+    host_room_and_capacity_from(&meminfo)
 }
 
 /// Current RSS (`VmRSS:`) in bytes for `pid`, or `0` if unavailable.
@@ -257,32 +264,36 @@ pub struct LeaseRecord {
     pub expected: i128,
     pub actual: i128,
     pub created_ms: u64,
+    #[serde(default)]
+    pub observed_peak: i128,
+    #[serde(default)]
+    pub peak_recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct LeaseFile {
-    leases: Vec<LeaseRecord>,
+pub(super) struct LeaseFile {
+    pub(super) leases: Vec<LeaseRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PeakEntry {
-    recent: Vec<i128>,
-    max: i128,
-    updated_ms: u64,
+pub(super) struct PeakEntry {
+    pub(super) recent: Vec<i128>,
+    pub(super) max: i128,
+    pub(super) updated_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PeakFile {
-    peaks: BTreeMap<String, PeakEntry>,
+pub(super) struct PeakFile {
+    pub(super) peaks: BTreeMap<String, PeakEntry>,
 }
 
 impl PeakFile {
-    fn expected(&self, key: &str) -> Option<i128> {
+    pub(super) fn expected(&self, key: &str) -> Option<i128> {
         let entry = self.peaks.get(key)?;
         (!entry.recent.is_empty()).then(|| entry.max.max(RESERVE))
     }
 
-    fn record(&mut self, key: &str, peak: i128, now: u64) {
+    pub(super) fn record(&mut self, key: &str, peak: i128, now: u64) {
         let entry = self.peaks.entry(key.to_owned()).or_default();
         entry.recent.push(peak.max(RESERVE));
         if entry.recent.len() > PEAK_WINDOW {
@@ -292,6 +303,119 @@ impl PeakFile {
         entry.max = entry.recent.iter().copied().max().unwrap_or(RESERVE);
         entry.updated_ms = now;
     }
+}
+
+pub(super) fn other_unspent(leases: &LeaseFile) -> i128 {
+    leases
+        .leases
+        .iter()
+        .map(|l| (l.expected - l.actual).max(0))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_decision(
+    leases: &LeaseFile,
+    peaks: &PeakFile,
+    key: &str,
+    room: &Result<i128, String>,
+    headroom: i128,
+    busy_local: usize,
+    wait_elapsed: Duration,
+    max_wait: Duration,
+) -> io::Result<Option<i128>> {
+    let learned = peaks.expected(key);
+    let is_unseen = learned.is_none();
+    let expected = learned.unwrap_or(RESERVE);
+    let machine_active = leases.leases.len();
+    let unspent = other_unspent(leases);
+    let can_admit = if is_unseen {
+        if busy_local > 0 {
+            false
+        } else if machine_active == 0 {
+            true
+        } else if let Ok(r) = room {
+            *r - unspent - expected >= headroom
+        } else {
+            false
+        }
+    } else if busy_local == 0 && machine_active == 0 {
+        true
+    } else if let Ok(r) = room {
+        *r - unspent - expected >= headroom
+    } else {
+        false
+    };
+    if !can_admit {
+        if busy_local == 0 && wait_elapsed >= max_wait {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for machine-wide evaluation memory capacity",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(expected))
+}
+
+pub(super) fn retry_admit_decision(
+    leases: &LeaseFile,
+    peaks: &PeakFile,
+    key: &str,
+    room: &Result<i128, String>,
+    headroom: i128,
+    wait_elapsed: Duration,
+    max_wait: Duration,
+) -> io::Result<Option<i128>> {
+    let expected = peaks.expected(key).unwrap_or(RESERVE);
+    let machine_active = leases.leases.len();
+    let unspent = other_unspent(leases);
+    let can_admit = if machine_active == 0 {
+        true
+    } else if let Ok(r) = room {
+        *r - unspent - expected >= headroom
+    } else {
+        false
+    };
+    if !can_admit {
+        if wait_elapsed >= max_wait {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for machine-wide evaluation memory capacity",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(expected))
+}
+
+pub(super) fn guarded_admit_decision(
+    leases: &LeaseFile,
+    peaks: &PeakFile,
+    key: &str,
+    room: Result<i128, String>,
+    headroom: i128,
+    what: &str,
+) -> Result<i128, String> {
+    let free = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
+    let expected = peaks.expected(key).unwrap_or(RESERVE);
+    let unspent = other_unspent(leases);
+    let available = free - unspent;
+    if available < expected {
+        return Err(format!(
+            "{what}: {}G free, under {}G reserve",
+            available >> 30,
+            expected >> 30
+        ));
+    }
+    if !leases.leases.is_empty() && available - expected < headroom {
+        return Err(format!(
+            "{what}: {}G free after reservations, under {}G reserve",
+            (available - expected) >> 30,
+            expected >> 30
+        ));
+    }
+    Ok(expected)
 }
 
 #[derive(Debug, Default)]
@@ -327,13 +451,25 @@ impl LeaseGuard {
     }
 
     pub fn record_peak(&self, peak: i128) {
-        self.pool.record_peak(peak);
+        self.pool.record_peak_for_lease(&self.id, peak);
     }
 
     /// Returns `true` if any other live lease is currently active in the
     /// machine-wide reservation state (or conservatively `true` if state cannot
     /// be read).
     pub fn has_other_active_leases(&self) -> bool {
+        if let Backend::Socket(sock) = &*self.pool.backend {
+            return match daemon::send_request(
+                sock,
+                &daemon::Request::HasOtherActive {
+                    id: self.id.clone(),
+                },
+                LOCK_TIMEOUT,
+            ) {
+                Ok(daemon::Response::Bool { value }) => value,
+                _ => true,
+            };
+        }
         self.pool
             .with_state(false, |leases, _| {
                 Ok(leases.leases.iter().any(|l| l.id != self.id))
@@ -377,6 +513,13 @@ impl Pool {
         }
     }
 
+    pub fn at_socket(socket: PathBuf, key: String) -> Self {
+        Pool {
+            key,
+            backend: Arc::new(Backend::Socket(socket)),
+        }
+    }
+
     pub fn ephemeral(key: String) -> Self {
         Pool {
             key,
@@ -385,8 +528,44 @@ impl Pool {
     }
 
     pub fn expected(&self) -> Option<i128> {
+        if let Backend::Socket(sock) = &*self.backend {
+            return match daemon::send_request(
+                sock,
+                &daemon::Request::Expected {
+                    key: self.key.clone(),
+                },
+                LOCK_TIMEOUT,
+            ) {
+                Ok(daemon::Response::Expected { expected }) => expected,
+                _ => None,
+            };
+        }
         self.with_state(false, |_, peaks| Ok(peaks.expected(&self.key)))
             .unwrap_or(None)
+    }
+
+    fn acquire_via_socket(
+        &self,
+        sock: &Path,
+        req: &daemon::Request,
+    ) -> io::Result<Option<LeaseGuard>> {
+        match daemon::send_request(sock, req, LOCK_TIMEOUT)? {
+            daemon::Response::Acquired { id } => Ok(Some(LeaseGuard {
+                pool: self.clone(),
+                id,
+                last_actual: Mutex::new(0),
+            })),
+            daemon::Response::Wait => Ok(None),
+            daemon::Response::Refused { message } => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            }
+            daemon::Response::Error { kind, message } => {
+                Err(io::Error::new(daemon::parse_error_kind(&kind), message))
+            }
+            other => Err(io::Error::other(format!(
+                "unexpected coordinator reply: {other:?}"
+            ))),
+        }
     }
 
     /// Tries to reserve memory for one new evaluation under the machine-wide
@@ -395,6 +574,20 @@ impl Pool {
     pub fn try_acquire(&self, req: &Admit<'_>) -> io::Result<Option<LeaseGuard>> {
         if req.busy_local >= req.side_cap && req.busy_local > 0 {
             return Ok(None);
+        }
+        if let Backend::Socket(sock) = &*self.backend {
+            return self.acquire_via_socket(
+                sock,
+                &daemon::Request::TryAcquire {
+                    key: self.key.clone(),
+                    headroom: req.headroom,
+                    busy_local: req.busy_local,
+                    side_cap: req.side_cap,
+                    wait_elapsed_ms: req.wait_elapsed.as_millis() as u64,
+                    max_wait_ms: req.max_wait.as_millis() as u64,
+                    room: req.room.as_ref().copied().ok(),
+                },
+            );
         }
         let pid = std::process::id();
         let start = process_start_ticks(pid).unwrap_or(0);
@@ -406,41 +599,19 @@ impl Pool {
                 .max(Duration::from_millis(50)),
         );
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
-            let learned = peaks.expected(&self.key);
-            let is_unseen = learned.is_none();
-            let expected = learned.unwrap_or(RESERVE);
-            let machine_active = leases.leases.len();
-            let other_unspent: i128 = leases
-                .leases
-                .iter()
-                .map(|l| (l.expected - l.actual).max(0))
-                .sum();
-            let can_admit = if is_unseen {
-                if req.busy_local > 0 {
-                    false
-                } else if machine_active == 0 {
-                    true
-                } else if let Ok(r) = req.room {
-                    *r - other_unspent - expected >= req.headroom
-                } else {
-                    false
-                }
-            } else if req.busy_local == 0 && machine_active == 0 {
-                true
-            } else if let Ok(r) = req.room {
-                *r - other_unspent - expected >= req.headroom
-            } else {
-                false
-            };
-            if !can_admit {
-                if req.busy_local == 0 && req.wait_elapsed >= req.max_wait {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for machine-wide evaluation memory capacity",
-                    ));
-                }
+            let Some(expected) = admit_decision(
+                leases,
+                peaks,
+                &self.key,
+                req.room,
+                req.headroom,
+                req.busy_local,
+                req.wait_elapsed,
+                req.max_wait,
+            )?
+            else {
                 return Ok(None);
-            }
+            };
             let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
             leases.leases.push(LeaseRecord {
                 id: id.clone(),
@@ -451,6 +622,8 @@ impl Pool {
                 expected,
                 actual: 0,
                 created_ms: now,
+                observed_peak: 0,
+                peak_recorded: false,
             });
             Ok(Some(id))
         })?;
@@ -467,6 +640,18 @@ impl Pool {
     /// unconditionally when `machine_active == 0` (truly alone on the host).
     /// Fails closed with [`io::ErrorKind::TimedOut`] at `req.max_wait`.
     pub fn try_acquire_retry(&self, req: &Admit<'_>) -> io::Result<Option<LeaseGuard>> {
+        if let Backend::Socket(sock) = &*self.backend {
+            return self.acquire_via_socket(
+                sock,
+                &daemon::Request::TryAcquireRetry {
+                    key: self.key.clone(),
+                    headroom: req.headroom,
+                    wait_elapsed_ms: req.wait_elapsed.as_millis() as u64,
+                    max_wait_ms: req.max_wait.as_millis() as u64,
+                    room: req.room.as_ref().copied().ok(),
+                },
+            );
+        }
         let pid = std::process::id();
         let start = process_start_ticks(pid).unwrap_or(0);
         let owner_uid = current_creds().map(|c| c.euid);
@@ -477,29 +662,18 @@ impl Pool {
                 .max(Duration::from_millis(50)),
         );
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
-            let expected = peaks.expected(&self.key).unwrap_or(RESERVE);
-            let machine_active = leases.leases.len();
-            let other_unspent: i128 = leases
-                .leases
-                .iter()
-                .map(|l| (l.expected - l.actual).max(0))
-                .sum();
-            let can_admit = if machine_active == 0 {
-                true
-            } else if let Ok(r) = req.room {
-                *r - other_unspent - expected >= req.headroom
-            } else {
-                false
-            };
-            if !can_admit {
-                if req.wait_elapsed >= req.max_wait {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for machine-wide evaluation memory capacity",
-                    ));
-                }
+            let Some(expected) = retry_admit_decision(
+                leases,
+                peaks,
+                &self.key,
+                req.room,
+                req.headroom,
+                req.wait_elapsed,
+                req.max_wait,
+            )?
+            else {
                 return Ok(None);
-            }
+            };
             let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
             leases.leases.push(LeaseRecord {
                 id: id.clone(),
@@ -510,6 +684,8 @@ impl Pool {
                 expected,
                 actual: 0,
                 created_ms: now,
+                observed_peak: 0,
+                peak_recorded: false,
             });
             Ok(Some(id))
         })?;
@@ -574,33 +750,45 @@ impl Pool {
         headroom: i128,
         what: &str,
     ) -> Result<LeaseGuard, String> {
-        let free = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
+        if let Backend::Socket(sock) = &*self.backend {
+            let client_room = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
+            return match daemon::send_request(
+                sock,
+                &daemon::Request::TryAcquireGuarded {
+                    key: self.key.clone(),
+                    headroom,
+                    what: what.to_owned(),
+                    room: Some(client_room),
+                },
+                LOCK_TIMEOUT,
+            ) {
+                Ok(daemon::Response::Acquired { id }) => Ok(LeaseGuard {
+                    pool: self.clone(),
+                    id,
+                    last_actual: Mutex::new(0),
+                }),
+                Ok(daemon::Response::Refused { message }) => Err(message),
+                Ok(daemon::Response::Error { message, .. }) => Err(format!(
+                    "{what}: evaluation reservation state unavailable ({message}); cannot verify reserve"
+                )),
+                Ok(other) => Err(format!(
+                    "{what}: evaluation reservation state unavailable (unexpected reply: {other:?}); cannot verify reserve"
+                )),
+                Err(e) => Err(format!(
+                    "{what}: evaluation reservation state unavailable ({e}); cannot verify reserve"
+                )),
+            };
+        }
         let pid = std::process::id();
         let start = process_start_ticks(pid).unwrap_or(0);
         let owner_uid = current_creds().map(|c| c.euid);
         let now = now_ms();
         let res = self.with_state(true, |leases, peaks| {
-            let expected = peaks.expected(&self.key).unwrap_or(RESERVE);
-            let other_unspent: i128 = leases
-                .leases
-                .iter()
-                .map(|l| (l.expected - l.actual).max(0))
-                .sum();
-            let available = free - other_unspent;
-            if available < expected {
-                return Ok(Err(format!(
-                    "{what}: {}G free, under {}G reserve",
-                    available >> 30,
-                    expected >> 30
-                )));
-            }
-            if !leases.leases.is_empty() && available - expected < headroom {
-                return Ok(Err(format!(
-                    "{what}: {}G free after reservations, under {}G reserve",
-                    (available - expected) >> 30,
-                    expected >> 30
-                )));
-            }
+            let expected =
+                match guarded_admit_decision(leases, peaks, &self.key, room, headroom, what) {
+                    Ok(expected) => expected,
+                    Err(msg) => return Ok(Err(msg)),
+                };
             let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
             leases.leases.push(LeaseRecord {
                 id: id.clone(),
@@ -611,6 +799,8 @@ impl Pool {
                 expected,
                 actual: 0,
                 created_ms: now,
+                observed_peak: 0,
+                peak_recorded: false,
             });
             Ok(Ok(id))
         });
@@ -628,6 +818,17 @@ impl Pool {
     }
 
     pub fn update_actual(&self, id: &str, held: i128) {
+        if let Backend::Socket(sock) = &*self.backend {
+            let _ = daemon::send_request(
+                sock,
+                &daemon::Request::UpdateActual {
+                    id: id.to_owned(),
+                    held,
+                },
+                LOCK_TIMEOUT,
+            );
+            return;
+        }
         let _ = self.with_state(true, |leases, _| {
             if let Some(l) = leases.leases.iter_mut().find(|l| l.id == id) {
                 l.actual = held;
@@ -640,6 +841,18 @@ impl Pool {
     }
 
     pub fn record_peak(&self, peak: i128) {
+        if let Backend::Socket(sock) = &*self.backend {
+            let _ = daemon::send_request(
+                sock,
+                &daemon::Request::RecordPeak {
+                    key: self.key.clone(),
+                    lease_id: None,
+                    peak,
+                },
+                LOCK_TIMEOUT,
+            );
+            return;
+        }
         let now = now_ms();
         let _ = self.with_state(true, |_, peaks| {
             peaks.record(&self.key, peak, now);
@@ -647,7 +860,31 @@ impl Pool {
         });
     }
 
+    fn record_peak_for_lease(&self, id: &str, peak: i128) {
+        if let Backend::Socket(sock) = &*self.backend {
+            let _ = daemon::send_request(
+                sock,
+                &daemon::Request::RecordPeak {
+                    key: self.key.clone(),
+                    lease_id: Some(id.to_owned()),
+                    peak,
+                },
+                LOCK_TIMEOUT,
+            );
+            return;
+        }
+        self.record_peak(peak);
+    }
+
     fn release(&self, id: &str) {
+        if let Backend::Socket(sock) = &*self.backend {
+            let _ = daemon::send_request(
+                sock,
+                &daemon::Request::Release { id: id.to_owned() },
+                LOCK_TIMEOUT,
+            );
+            return;
+        }
         let _ = self.with_state(true, |leases, _| {
             leases.leases.retain(|l| l.id != id);
             Ok(())
@@ -675,6 +912,9 @@ impl Pool {
             Backend::Unavailable(msg) => {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, msg.clone()))
             }
+            Backend::Socket(_) => Err(io::Error::other(
+                "socket backend must be dispatched directly before with_state_timeout",
+            )),
             Backend::Memory(m) => {
                 let mut guard = m.lock().unwrap();
                 prune_dead(&mut guard.leases, my_uid, hidepid, now);
@@ -728,7 +968,7 @@ fn prune_dead(leases: &mut LeaseFile, my_uid: Option<u32>, hidepid: bool, now: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dir::{ProcessCreds, check_dir_policy, parse_proc_status_creds, resolve_machine_dir};
+    use dir::{ProcessCreds, check_dir_policy, parse_proc_status_creds, resolve_machine_backend};
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -778,6 +1018,8 @@ mod tests {
                 expected: 8 * G,
                 actual: 0,
                 created_ms: now_ms(),
+                observed_peak: 0,
+                peak_recorded: false,
             }],
         };
         durable_write(&leases_path, &serde_json::to_vec(&stale).unwrap()).unwrap();
@@ -1195,32 +1437,28 @@ Groups:\t100 997 998
     }
 
     #[test]
-    fn resolve_machine_dir_enforces_shared_pool_on_dynamic_and_shared_hosts() {
+    fn resolve_machine_backend_enforces_shared_socket_on_dynamic_and_shared_hosts() {
         use std::ffi::OsStr;
+        use std::os::unix::net::UnixListener;
 
         let tmp = tempfile::tempdir().unwrap();
-        let absent_shared = tmp.path().join("absent-shared");
+        let absent_socket = tmp.path().join("absent/reserve.sock");
         let fallback = tmp.path().join("fallback-user");
         let creds_dyn1 = ProcessCreds {
             euid: 61_200,
             egid: 61_200,
-            groups: vec![997],
-        };
-        let creds_dyn2 = ProcessCreds {
-            euid: 61_201,
-            egid: 61_201,
-            groups: vec![997],
+            groups: vec![61_200],
         };
         let creds_user = current_creds().unwrap();
 
-        // Shared/dynamic identities must fail closed when shared_dir is absent.
+        // Shared/dynamic identities must fail closed when coordinator socket is absent.
         for (creds, slot, runner) in [
             (&creds_dyn1, None, None),
             (&creds_user, Some(OsStr::new("1")), None),
             (&creds_user, None, Some(OsStr::new("self-hosted"))),
         ] {
-            let b = resolve_machine_dir(
-                &absent_shared,
+            let b = resolve_machine_backend(
+                &absent_socket,
                 creds,
                 slot,
                 runner,
@@ -1234,12 +1472,32 @@ Groups:\t100 997 998
             assert!(!fallback.exists());
         }
 
-        // Unsafe existing shared_dir must also fail closed without fallback.
-        let unsafe_shared = tmp.path().join("unsafe-shared");
-        fs::create_dir(&unsafe_shared).unwrap();
-        fs::set_permissions(&unsafe_shared, fs::Permissions::from_mode(0o777)).unwrap();
-        let b = resolve_machine_dir(
-            &unsafe_shared,
+        // Valid coordinator socket resolves to Backend::Socket across dynamic and host UIDs.
+        let run_dir = tmp.path().join("run-ok");
+        fs::create_dir(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = run_dir.join("reserve.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        for (creds, slot, runner) in [
+            (&creds_dyn1, None, None),
+            (&creds_user, Some(OsStr::new("1")), None),
+            (&creds_user, None, Some(OsStr::new("self-hosted"))),
+        ] {
+            let b = resolve_machine_backend(
+                &sock,
+                creds,
+                slot,
+                runner,
+                std::slice::from_ref(&fallback),
+            );
+            assert!(matches!(b, Backend::Socket(ref p) if p == &sock), "{b:?}");
+        }
+
+        // Regular non-socket file or world-writable socket parent fails closed without fallback.
+        let fake_sock = tmp.path().join("regular-not-sock");
+        fs::write(&fake_sock, b"not-a-socket").unwrap();
+        let b = resolve_machine_backend(
+            &fake_sock,
             &creds_user,
             None,
             None,
@@ -1248,16 +1506,9 @@ Groups:\t100 997 998
         assert!(matches!(b, Backend::Unavailable(_)), "{b:?}");
         assert!(!fallback.exists());
 
-        // Distinct dynamic UIDs in group 997 both share root:997 mode 2770.
-        for creds in [&creds_dyn1, &creds_dyn2] {
-            let info = check_dir_policy(0, 997, 0o2770, true, creds).unwrap();
-            assert_eq!(info.gid, 997);
-            assert!(info.group_shared);
-        }
-
         // Dedicated single-user host (e.g. github-hosted) uses private fallback.
-        let dedicated = resolve_machine_dir(
-            &absent_shared,
+        let dedicated = resolve_machine_backend(
+            &absent_socket,
             &creds_user,
             None,
             Some(OsStr::new("github-hosted")),

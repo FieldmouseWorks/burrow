@@ -150,8 +150,8 @@ in
 
     systemd.services.${template} = {
       description = "GitHub Actions runner %i, started fresh for one job";
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" "burrow-eval-reserve.service" ];
+      wants = [ "network-online.target" "burrow-eval-reserve.service" ];
       # A switch never cuts a job short; the next one starts from the new
       # unit.
       restartIfChanged = false;
@@ -198,8 +198,6 @@ in
         ProtectHome = true;
         InaccessiblePaths = [ "-/data" ];
         PrivateTmp = true;
-        SupplementaryGroups = [ "burrow-eval" ];
-        ReadWritePaths = [ "-/var/lib/burrow-eval" ];
       };
     };
 

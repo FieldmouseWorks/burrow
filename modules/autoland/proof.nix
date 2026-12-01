@@ -208,7 +208,8 @@ in
       # Its producer, which alone reads how it ended: a run outliving it
       # is no one's.
       bindsTo = [ "autoland-proof.service" ];
-      after = [ "autoland-proof.service" ];
+      after = [ "autoland-proof.service" "burrow-eval-reserve.service" ];
+      wants = [ "burrow-eval-reserve.service" ];
       # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.
@@ -235,10 +236,9 @@ in
         DynamicUser = true;
         User = "proof-%i";
         ProtectProc = "invisible";
-        SupplementaryGroups = [ producer "burrow-eval" ];
+        SupplementaryGroups = [ producer ];
         TemporaryFileSystem = "${state}:ro";
         BindPaths = [ "${state}/runs/%i" ];
-        ReadWritePaths = [ "-/var/lib/burrow-eval" ];
         ExecStart = "${package}/bin/burrow-proof work ${configFile} %i";
         TimeoutStartSec = cfg.timeoutMinutes * 60;
         # Its cgroup is the run's to fence its command in.

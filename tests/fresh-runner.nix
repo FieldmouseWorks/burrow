@@ -39,6 +39,10 @@ let
     for other in /var/lib/private/burrow-fresh-runner/*/left; do
       [ "$other" = "$RUNNER_ROOT/left" ] || [ ! -r "$other" ]
     done
+    [ ! -r /var/lib/burrow-eval ]
+    [ ! -w /var/lib/burrow-eval ]
+    [ -S /run/burrow-eval/reserve.sock ]
+    ! rm -f /run/burrow-eval/reserve.sock 2>/dev/null
     echo checked >"$RUNNER_ROOT/checked"
     case $1 in
       1-*) exit 0 ;;
