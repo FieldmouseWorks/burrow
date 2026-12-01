@@ -43,8 +43,13 @@ const UNSHARED_FLOOR_CAP: i128 = 6 << 30;
 const PEAK_WINDOW: usize = 16;
 /// Maximum time to wait for the reservation directory flock before failing closed.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum lease age before pruning as stale even if a PID somehow survived.
+/// Fallback age limit when a lease's owner process start time cannot be
+/// verified via `/proc/<pid>/stat` (legacy `owner_start == 0` or `hidepid`).
 const MAX_LEASE_AGE_MS: u64 = 4 * 3600 * 1000;
+/// Periodic heartbeat interval for refreshing a live lease's timestamp even
+/// when RSS stays steady (protecting long-running leases under `hidepid`).
+pub(super) const HEARTBEAT_INTERVAL_MS: u64 = 30 * 60 * 1000;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_INTERVAL_MS);
 /// Default upper bound on waiting for machine-wide reservations.
 const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Minimum RSS delta (positive or negative) before rewriting `leases.json`.
@@ -175,12 +180,11 @@ fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
 }
 
 fn lease_alive(record: &LeaseRecord, my_uid: Option<u32>, hidepid: bool, now: u64) -> bool {
-    if now.saturating_sub(record.created_ms) > MAX_LEASE_AGE_MS {
-        return false;
-    }
+    let within_age = now.saturating_sub(record.created_ms) <= MAX_LEASE_AGE_MS;
     match process_start_ticks(record.owner_pid) {
-        Some(start) => record.owner_start == 0 || start == record.owner_start,
-        None => hidepid && my_uid.is_some() && record.owner_uid != my_uid,
+        Some(start) if record.owner_start != 0 => start == record.owner_start,
+        Some(_) => within_age,
+        None => within_age && hidepid && my_uid.is_some() && record.owner_uid != my_uid,
     }
 }
 
@@ -439,16 +443,24 @@ pub struct Pool {
 pub struct LeaseGuard {
     pool: Pool,
     id: String,
-    last_actual: Mutex<i128>,
+    last_actual: Mutex<(i128, Instant)>,
 }
 
 impl LeaseGuard {
+    fn new(pool: Pool, id: String) -> Self {
+        Self {
+            pool,
+            id,
+            last_actual: Mutex::new((0, Instant::now())),
+        }
+    }
+
     pub fn update_actual(&self, held: i128) {
         let mut last = self.last_actual.lock().unwrap();
-        if (held - *last).abs() < ACTUAL_UPDATE_STEP {
+        if (held - last.0).abs() < ACTUAL_UPDATE_STEP && last.1.elapsed() < HEARTBEAT_INTERVAL {
             return;
         }
-        *last = held;
+        *last = (held, Instant::now());
         drop(last);
         self.pool.update_actual(&self.id, held);
     }
@@ -558,11 +570,7 @@ impl Pool {
         req: &daemon::Request,
     ) -> io::Result<Option<LeaseGuard>> {
         match daemon::send_request(sock, req, LOCK_TIMEOUT)? {
-            daemon::Response::Acquired { id } => Ok(Some(LeaseGuard {
-                pool: self.clone(),
-                id,
-                last_actual: Mutex::new(0),
-            })),
+            daemon::Response::Acquired { id } => Ok(Some(LeaseGuard::new(self.clone(), id))),
             daemon::Response::Wait => Ok(None),
             daemon::Response::Refused { message } => {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
@@ -636,11 +644,7 @@ impl Pool {
             });
             Ok(Some(id))
         })?;
-        Ok(acquired.map(|id| LeaseGuard {
-            pool: self.clone(),
-            id,
-            last_actual: Mutex::new(0),
-        }))
+        Ok(acquired.map(|id| LeaseGuard::new(self.clone(), id)))
     }
 
     /// Capacity-checked admission for a solo/retry or standalone evaluation
@@ -700,11 +704,7 @@ impl Pool {
             });
             Ok(Some(id))
         })?;
-        Ok(acquired.map(|id| LeaseGuard {
-            pool: self.clone(),
-            id,
-            last_actual: Mutex::new(0),
-        }))
+        Ok(acquired.map(|id| LeaseGuard::new(self.clone(), id)))
     }
 
     /// Waits for machine-wide capacity via [`Self::try_acquire_retry`] up to
@@ -773,11 +773,7 @@ impl Pool {
                 },
                 LOCK_TIMEOUT,
             ) {
-                Ok(daemon::Response::Acquired { id }) => Ok(LeaseGuard {
-                    pool: self.clone(),
-                    id,
-                    last_actual: Mutex::new(0),
-                }),
+                Ok(daemon::Response::Acquired { id }) => Ok(LeaseGuard::new(self.clone(), id)),
                 Ok(daemon::Response::Refused { message }) => Err(message),
                 Ok(daemon::Response::Error { message, .. }) => Err(format!(
                     "{what}: evaluation reservation state unavailable ({message}); cannot verify reserve"
@@ -823,11 +819,7 @@ impl Pool {
             Ok(Ok(id))
         });
         match res {
-            Ok(Ok(id)) => Ok(LeaseGuard {
-                pool: self.clone(),
-                id,
-                last_actual: Mutex::new(0),
-            }),
+            Ok(Ok(id)) => Ok(LeaseGuard::new(self.clone(), id)),
             Ok(Err(msg)) => Err(msg),
             Err(e) => Err(format!(
                 "{what}: evaluation reservation state unavailable ({e}); cannot verify reserve"
@@ -847,12 +839,14 @@ impl Pool {
             );
             return;
         }
+        let now = now_ms();
         let _ = self.with_state(true, |leases, _| {
             if let Some(l) = leases.leases.iter_mut().find(|l| l.id == id) {
                 l.actual = held;
                 if held > l.expected {
                     l.expected = held;
                 }
+                l.created_ms = now;
             }
             Ok(())
         });
@@ -1677,5 +1671,85 @@ Groups:\t100 997 998
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn live_owner_lease_survives_past_max_age_while_legacy_and_hidepid_age_out() {
+        let pid = std::process::id();
+        let start = process_start_ticks(pid).unwrap();
+        let my_uid = current_creds().map(|c| c.euid);
+        let now = now_ms();
+        let expired = now.saturating_sub(MAX_LEASE_AGE_MS + 60_000);
+        let rec = |owner_pid, owner_start, owner_uid, created_ms| LeaseRecord {
+            id: "l1".into(),
+            owner_pid,
+            owner_start,
+            owner_uid,
+            key: "k".into(),
+            expected: 6 * G,
+            actual: 0,
+            created_ms,
+            observed_peak: 0,
+            peak_recorded: false,
+        };
+
+        let live_old = rec(pid, start, my_uid, expired);
+        assert!(lease_alive(&live_old, my_uid, false, now));
+        assert!(lease_alive(&live_old, my_uid, true, now));
+        assert!(!lease_alive(
+            &rec(pid, start.wrapping_add(1), my_uid, now),
+            my_uid,
+            false,
+            now
+        ));
+
+        assert!(lease_alive(&rec(pid, 0, my_uid, now), my_uid, false, now));
+        assert!(!lease_alive(
+            &rec(pid, 0, my_uid, expired),
+            my_uid,
+            false,
+            now
+        ));
+
+        let other_uid = my_uid.map(|u| u.saturating_add(1));
+        assert!(lease_alive(
+            &rec(u32::MAX / 2, 123, other_uid, now),
+            my_uid,
+            true,
+            now
+        ));
+        assert!(!lease_alive(
+            &rec(u32::MAX / 2, 123, other_uid, expired),
+            my_uid,
+            true,
+            now
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let leases_path = dir.path().join("leases.json");
+        durable_write(
+            &leases_path,
+            &serde_json::to_vec(&LeaseFile {
+                leases: vec![live_old],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let p2 = Pool::in_dir(dir.path().to_path_buf(), "other".into());
+        let room = Ok(10 * G);
+        assert!(
+            p2.try_acquire(&Admit {
+                room: &room,
+                headroom: 2 * G,
+                busy_local: 0,
+                side_cap: 2,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(60),
+            })
+            .unwrap()
+            .is_none()
+        );
+        let kept: LeaseFile = read_json_file(&leases_path).unwrap();
+        assert_eq!(kept.leases.len(), 1);
     }
 }

@@ -19,7 +19,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ACTUAL_UPDATE_STEP, FLOOR, LeaseFile, LeaseRecord, NEXT_SEQ, PeakFile, RESERVE, admit_decision,
+    ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LeaseFile, LeaseRecord, NEXT_SEQ, PeakFile,
+    RESERVE, admit_decision,
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
     durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms,
     process_start_ticks, prune_dead, read_tree_rss_bytes, retry_admit_decision, watch_floor,
@@ -215,7 +216,7 @@ impl DaemonState {
                 what,
                 room,
             } => self.handle_try_acquire_guarded(peer, &key, headroom, &what, room, now),
-            Request::UpdateActual { id, held } => self.handle_update_actual(peer, &id, held),
+            Request::UpdateActual { id, held } => self.handle_update_actual(peer, &id, held, now),
             Request::RecordPeak {
                 key,
                 lease_id,
@@ -415,7 +416,7 @@ impl DaemonState {
         }
     }
 
-    fn handle_update_actual(&mut self, peer: PeerCred, id: &str, held: i128) -> Response {
+    fn handle_update_actual(&mut self, peer: PeerCred, id: &str, held: i128, now: u64) -> Response {
         let Some(pos) = self.leases.leases.iter().position(|l| l.id == id) else {
             return err_response("permission_denied", "unknown evaluation lease");
         };
@@ -431,6 +432,7 @@ impl DaemonState {
         let prev_actual = self.leases.leases[pos].actual;
         let prev_expected = self.leases.leases[pos].expected;
         let prev_observed = self.leases.leases[pos].observed_peak;
+        let prev_created = self.leases.leases[pos].created_ms;
         {
             let lease = &mut self.leases.leases[pos];
             lease.actual = clamped;
@@ -440,15 +442,23 @@ impl DaemonState {
             if clamped > lease.expected {
                 lease.expected = clamped;
             }
+            if clamped != prev_actual
+                || lease.expected != prev_expected
+                || now.saturating_sub(prev_created) >= HEARTBEAT_INTERVAL_MS
+            {
+                lease.created_ms = now;
+            }
         }
         let changed = self.leases.leases[pos].actual != prev_actual
             || self.leases.leases[pos].expected != prev_expected
-            || self.leases.leases[pos].observed_peak != prev_observed;
+            || self.leases.leases[pos].observed_peak != prev_observed
+            || self.leases.leases[pos].created_ms != prev_created;
         if changed && let Err(e) = self.save_leases() {
             let lease = &mut self.leases.leases[pos];
             lease.actual = prev_actual;
             lease.expected = prev_expected;
             lease.observed_peak = prev_observed;
+            lease.created_ms = prev_created;
             return io_err_response(&e);
         }
         Response::Ok
@@ -1338,5 +1348,49 @@ mod tests {
             daemon.handle(bob, try_req("repo:cold:apart", 2 * G, None)),
             Response::Acquired { .. }
         ));
+    }
+
+    #[test]
+    fn update_actual_refreshes_lease_age_after_heartbeat_interval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 33554432 kB\nMemAvailable: 33554432 kB\n",
+        )
+        .unwrap();
+        let mut daemon = DaemonState::open(
+            &state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo),
+            },
+        )
+        .unwrap();
+        let peer = PeerCred {
+            pid: std::process::id(),
+            uid: 61_205,
+        };
+        let lease_id = acquire_ok(&mut daemon, peer, "repo:long:apart");
+        let backdated = daemon.leases.leases[0]
+            .created_ms
+            .saturating_sub(HEARTBEAT_INTERVAL_MS + 1000);
+        daemon.leases.leases[0].created_ms = backdated;
+
+        assert!(matches!(
+            daemon.handle(
+                peer,
+                Request::UpdateActual {
+                    id: lease_id,
+                    held: 0,
+                }
+            ),
+            Response::Ok
+        ));
+        let refreshed = daemon.leases.leases[0].created_ms;
+        assert!(refreshed > backdated);
+        let disk: LeaseFile = read_json_file(&state.join("leases.json")).unwrap();
+        assert_eq!(disk.leases[0].created_ms, refreshed);
     }
 }
