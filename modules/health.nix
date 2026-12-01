@@ -14,7 +14,7 @@ inputs:
 let
   cfg = config.burrow.updates;
   inherit (config.burrow) prefix user;
-  account = config.users.users.${user};
+  account = config.users.users.${user} or null;
   system = pkgs.stdenv.hostPlatform.system;
   health = "${prefix}-health";
 
@@ -35,7 +35,7 @@ let
     checkTimeouts = lib.optionalAttrs (config.burrow.claude.enable or false) {
       claude-login = 150;
     };
-    checkSettleLocks = lib.optionalAttrs (config.burrow.claude.enable or false) {
+    checkSettleLocks = lib.optionalAttrs ((config.burrow.claude.enable or false) && account != null) {
       claude-login = "${account.home}/.claude/.oauth_refresh.lock";
     };
     settle = 20;
@@ -94,7 +94,7 @@ in
       nix-daemon = "systemctl -q is-active nix-daemon.socket";
       dns = "getent hosts github.com";
       github = "curl -fsS -o /dev/null --max-time 15 https://github.com";
-    } // lib.optionalAttrs ((account.linger or null) == true) {
+    } // lib.optionalAttrs (account != null && (account.linger or null) == true) {
       # Up with no one logged in only while the user lingers (proj has it).
       # By the uid the user has when it runs: NixOS needn't be told one.
       user-manager = "systemctl -q is-active \"user@$(id -u ${lib.escapeShellArg user}).service\"";
