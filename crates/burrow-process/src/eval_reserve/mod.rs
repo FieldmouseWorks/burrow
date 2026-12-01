@@ -469,6 +469,12 @@ impl LeaseGuard {
         self.pool.record_peak_for_lease(&self.id, peak);
     }
 
+    /// Returns `true` when this lease belongs to a shared-host pool rather
+    /// than a dedicated single-job pool.
+    pub fn is_shared(&self) -> bool {
+        self.pool.shared
+    }
+
     /// Returns `true` if any other live lease is currently active in the
     /// machine-wide reservation state (or conservatively `true` if state cannot
     /// be read).
