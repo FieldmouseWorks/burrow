@@ -1009,6 +1009,48 @@ fn startup_stops_what_a_restart_left_and_withdraws_unfinished_runs() {
 }
 
 #[test]
+fn reconciled_interrupted_runs_count_toward_the_strike_limit() {
+    let r = rig();
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    for i in 0..strikes::LIMIT {
+        let mode = if i % 2 == 0 {
+            Mode::Proof
+        } else {
+            Mode::Prepare
+        };
+        let run = r.cfg.run(&format!("interrupted-{i}"));
+        std::fs::create_dir_all(&run).unwrap();
+        let spec = Spec {
+            mode,
+            repo: REPO.into(),
+            head: r.head.clone(),
+            tree: r.tree.clone(),
+            check: "agents".into(),
+            recipe: recipe.clone(),
+        };
+        std::fs::write(run.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+        if i + 1 == strikes::LIMIT {
+            std::fs::write(run.join(crate::LOG), "burrow-proof: oom during eval\n").unwrap();
+        }
+    }
+    assert_eq!(r.producer.reconcile().unwrap(), 0);
+    for i in 0..strikes::LIMIT {
+        assert!(!r.cfg.run(&format!("interrupted-{i}")).exists());
+    }
+    let why = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(
+        why.contains(&format!("{} runs on", strikes::LIMIT))
+            && why.contains("gave no verdict")
+            && why.contains("oom during eval"),
+        "{why}"
+    );
+    assert!(r.started().is_empty());
+    assert_eq!(r.producer.reconcile().unwrap(), 0);
+}
+
+#[test]
 fn only_an_exit_systemd_kept_as_the_units_success_is_one() {
     let shown = |active: &str, sub: &str, result: &str, code: &str, status: &str| {
         ended(&format!(

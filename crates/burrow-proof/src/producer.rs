@@ -114,10 +114,11 @@ impl Producer {
             .ok_or_else(|| "the request was abandoned".into())
     }
 
-    /// At startup: stop every run a restart left and clear every run's
-    /// folder (their requests went with it), and finish what a crash left
-    /// of each record: a committed one published from what it holds, any
-    /// other withdrawn. How many records it finished.
+    /// At startup: stop every run a restart left, count interrupted runs whose
+    /// spec reads toward the head's strike limit, clear every run's folder
+    /// (their requests went with it), and finish what a crash left of each
+    /// record: a committed one published from what it holds, any other
+    /// withdrawn. How many records it finished.
     pub fn reconcile(&self) -> Result<usize, String> {
         for id in self.units.loaded()? {
             self.units.stop(&id)?;
@@ -125,7 +126,19 @@ impl Producer {
         let runs = self.cfg.state.join("runs");
         for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
             let path = entry.map_err(|e| e.to_string())?.path();
+            let interrupted = fs::read(path.join(SPEC))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
+                .map(|spec| {
+                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                    let last = said(&path.join(crate::LOG), &self.cfg.state)
+                        .unwrap_or_else(|| "interrupted by producer restart".into());
+                    (key, last)
+                });
             fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some((key, last)) = interrupted {
+                self.strikes.add(&key, Some(&last));
+            }
         }
         publish::reconcile::<Proof>(&mut *(self.github)(), &self.records, &self.signer)
     }
