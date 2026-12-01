@@ -271,7 +271,7 @@ mod tests {
 
     /// The last move's logged result.
     fn result(dir: &Path) -> String {
-        let st: State = load(dir, "state.json");
+        let st: State = load(dir, "state.json").unwrap();
         st.log.last().unwrap().result.clone()
     }
 
@@ -298,7 +298,7 @@ mod tests {
             *w.w.did.borrow(),
             ["stop ci.path", "stop ci", "kick watchdog"]
         );
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert!(st.restarts.is_empty());
         assert_eq!(
             (st.log[0].what.as_str(), st.log[0].result.as_str()),

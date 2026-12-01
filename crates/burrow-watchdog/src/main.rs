@@ -2,7 +2,6 @@
 //! arguments, or `status`, or `snooze SOURCE KEY MINUTES WHY`. WATCHDOG_CONFIG
 //! names its config.
 
-use std::fs::File;
 use std::process::ExitCode;
 
 use burrow_watchdog::config::Config;
@@ -40,10 +39,7 @@ fn command(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     // One at a time: a pass and a snooze each rewrite the state.
-    let path = cfg.state_dir.join("pass.lock");
-    let lock = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    lock.lock()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let _held = burrow_watchdog::state::lock(&cfg.state_dir)?;
     match snoozing {
         Some((source, key, minutes, why)) => {
             println!("{}", snooze(&cfg, source, key, minutes, why, now)?);

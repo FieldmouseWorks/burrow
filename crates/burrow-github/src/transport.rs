@@ -2,10 +2,9 @@ use super::{Api, Failed, MAX_RESPONSE_BYTES, Response};
 use serde_json::Value;
 use std::{
     ffi::OsString,
-    io::Write,
-    process::{Command, Stdio},
+    process::Command,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// gh api, with -i so the status and headers come back too: as the login
@@ -46,7 +45,7 @@ impl Api for Gh {
     fn pause(&mut self, secs: u64) {
         let wait = Duration::from_secs(secs);
         thread::sleep(self.until.map_or(wait, |u| {
-            wait.min(u.saturating_duration_since(std::time::Instant::now()))
+            wait.min(u.saturating_duration_since(Instant::now()))
         }));
     }
 
@@ -55,8 +54,25 @@ impl Api for Gh {
     }
 }
 
+/// What bounds one gh call: how long it runs when its Gh has no deadline
+/// of its own, and the most of each output it may write.
+pub(crate) struct Bounds {
+    pub timeout: Duration,
+    pub max: usize,
+}
+
+/// Every call's: two minutes, and MAX_RESPONSE_BYTES.
+pub(crate) const BOUNDS: Bounds = Bounds {
+    timeout: Duration::from_secs(120),
+    max: MAX_RESPONSE_BYTES,
+};
+
 /// `gh api -i` under gh's `via`, with its `token` when there is one, else
-/// as `owner`'s account when the call names none.
+/// as `owner`'s account when the call names none. Always bounded: by the
+/// Gh's deadline, else BOUNDS' timeout; each output capped at BOUNDS'
+/// max; and its body fed while both outputs are drained, so
+/// a gh that writes before it has read all of it can't deadlock the call
+/// ([`burrow_process::output`]).
 fn gh_api(
     gh: &Gh,
     method: &str,
@@ -64,6 +80,18 @@ fn gh_api(
     body: Option<&Value>,
     etag: Option<&str>,
     owner: Option<&str>,
+) -> Result<Response, Failed> {
+    gh_api_within(gh, method, path, body, etag, owner, &BOUNDS)
+}
+
+pub(crate) fn gh_api_within(
+    gh: &Gh,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    etag: Option<&str>,
+    owner: Option<&str>,
+    bounds: &Bounds,
 ) -> Result<Response, Failed> {
     let mut cmd = match gh.via.split_first() {
         Some((under, args)) => {
@@ -92,54 +120,22 @@ fn gh_api(
     if body.is_some() {
         cmd.args(["--input", "-"]);
     }
-    cmd.stdin(if body.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if let Some(until) = gh.until {
-        let input = body.map(Value::to_string);
-        let out = burrow_process::output(
-            &mut cmd,
-            input.as_deref().map(str::as_bytes),
-            until,
-            MAX_RESPONSE_BYTES,
-        )
-        .map_err(|why| Failed {
-            why,
-            transient: false,
-        })?;
-        return match parse(&String::from_utf8_lossy(&out.stdout)) {
-            Some(r) => Ok(r),
-            None => Failed::from_gh(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
-        };
-    }
-    let mut child = cmd.spawn().map_err(|e| Failed {
-        why: format!("gh: {e}"),
-        transient: false,
+    let input = body.map(Value::to_string);
+    let out = burrow_process::output(
+        &mut cmd,
+        input.as_deref().map(str::as_bytes),
+        gh.until.unwrap_or_else(|| Instant::now() + bounds.timeout),
+        bounds.max,
+    )
+    .map_err(|why| Failed {
+        // One call past its own time is worth asking again (`call`'s
+        // retries); past the caller's deadline, nothing is.
+        transient: gh.until.is_none() && why.contains("time limit"),
+        why: format!("gh: {why}"),
     })?;
-    if let Some(b) = body {
-        let mut stdin = child.stdin.take().expect("piped");
-        stdin
-            .write_all(b.to_string().as_bytes())
-            .map_err(|e| Failed {
-                why: format!("gh: {e}"),
-                transient: true,
-            })?;
-    }
-    let out = child.wait_with_output().map_err(|e| Failed {
-        why: format!("gh: {e}"),
-        transient: true,
-    })?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    match parse(&stdout) {
+    match parse(&String::from_utf8_lossy(&out.stdout)) {
         Some(r) => Ok(r),
-        None => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Failed::from_gh(err)
-        }
+        None => Failed::from_gh(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
     }
 }
 

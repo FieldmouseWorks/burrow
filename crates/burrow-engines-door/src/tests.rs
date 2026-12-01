@@ -2,6 +2,7 @@ use super::*;
 use burrow_github::fake::{Fake, ok};
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 fn github(author: &str, body: &str, editor: Option<&str>) -> Fake {
     let mut gh = Fake::default();
@@ -251,14 +252,30 @@ fn reply_receipt_write_failure_and_an_intervening_cli_do_not_repeat_back() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let blocked = state.join(format!("1-{hash}.next"));
-    fs::create_dir(&blocked).unwrap();
+    // The receipt can't be written: its folder is read-only once its lock
+    // is there. Root writes there anyway, so this can't be shown as root.
+    let receipt = state.join(format!("1-{hash}.json"));
+    fs::write(state.join("settings.lock"), "").unwrap();
+    burrow_test::permissions(&state, 0o555);
+    if fs::File::create(state.join("probe")).is_ok() {
+        eprintln!("skipped: a read-only folder doesn't stop this user's writes");
+        return;
+    }
     let mut gh = github("sam", "use back", None);
     assert!(pass(&mut gh, &cfg).is_err());
+    assert!(!receipt.exists());
     assert_eq!(work(&cfg), ONE);
     set(&cfg, "engines use three");
-    fs::remove_dir(blocked).unwrap();
+    burrow_test::permissions(&state, 0o755);
     pass(&mut gh, &cfg).unwrap();
+    // Kept whole and private, and nothing else of its write is left.
+    let mode = fs::metadata(&receipt).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(
+        fs::read_dir(&state)
+            .unwrap()
+            .all(|e| { !e.unwrap().file_name().to_string_lossy().starts_with('.') })
+    );
     assert_eq!(work(&cfg), "work work@sam/three");
 }
 

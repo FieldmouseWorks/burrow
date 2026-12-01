@@ -110,6 +110,9 @@ let
     checkTimeouts = lib.optionalAttrs (config.burrow.claude.enable or false) {
       claude-login = 150;
     };
+    checkSettleLocks = lib.optionalAttrs (config.burrow.claude.enable or false) {
+      claude-login = "${account.home}/.claude/.oauth_refresh.lock";
+    };
     settle = 20;
   });
   healthTool = pkgs.runCommand health {

@@ -834,3 +834,35 @@ fn a_readopted_stuck_job_keeps_the_followup_it_was_handed() {
     );
     assert_eq!(r.started().len(), 1, "a second stuck-role job started");
 }
+
+// A hold the broker kept on disk outlives a crash however it was cut short:
+// a staging file never renamed into place is no entry, and an entry left
+// empty (as a write that wasn't whole could leave it) is still its PR's
+// hold, by its name. After the restart, the PR's next request stops that
+// job before it starts its own, as any kept job's.
+#[test]
+fn a_hold_a_crash_cut_short_still_holds_after_a_restart() {
+    let r = rig();
+    let live = r.cfg.state.join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let job = format!("{}/1", stuck_key(REPO, 7));
+    std::fs::write(live.join(job.replace('/', "+")), "").unwrap();
+    std::fs::write(live.join(".state-cut"), "stuck/sam/elsewhere/9/1\n").unwrap();
+    r.runner.lock().unwrap().started.push((
+        REPO.into(),
+        job.clone(),
+        "before the crash".into(),
+        "stuck".into(),
+    ));
+    r.serve();
+    assert!(!live.join(".state-cut").exists());
+    r.github(&[HEAD]);
+    r.script(
+        "done",
+        json!({"pushed": null, "unable": null, "followup": 40, "summary": "answered"}),
+    );
+    call(&r.runner(), &r.log, handoff("round_limit", None)).unwrap();
+    assert_eq!(r.runner.lock().unwrap().stopped, ["job-1"]);
+    assert_eq!(r.started().len(), 2);
+    assert_eq!(count(&live), 0);
+}
