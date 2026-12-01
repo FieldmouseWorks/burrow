@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -152,9 +153,87 @@ fn remove_lease(root: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitState {
+    /// Running (`active`, `reloading`, `refreshing`).
+    Active,
+    /// Starting, stopping, or in maintenance (`activating`, `deactivating`,
+    /// `maintenance`): may still hold VM memory.
+    Transitioning,
+    /// Stopped (`inactive`, `failed`): definitely not holding VM memory.
+    Inactive,
+}
+
+impl UnitState {
+    fn occupies_memory(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+}
+
+/// Queries systemd for `unit`'s `ActiveState`, failing closed on exec errors,
+/// non-zero exit status (such as an unreachable systemd bus), or unexpected output.
+fn unit_state(agent: &Agent, unit: &str) -> Result<UnitState, String> {
+    let out = agent
+        .command("systemctl")
+        .args(["show", "-p", "ActiveState", "--value", "--", unit])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot query systemd state of {unit}: systemctl: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "cannot query systemd state of {unit}: systemctl show failed ({})",
+                out.status
+            )
+        } else {
+            format!(
+                "cannot query systemd state of {unit}: systemctl show failed ({}): {detail}",
+                out.status
+            )
+        });
+    }
+    let state = String::from_utf8_lossy(&out.stdout);
+    match state.trim() {
+        "active" | "reloading" | "refreshing" => Ok(UnitState::Active),
+        "activating" | "deactivating" | "maintenance" => Ok(UnitState::Transitioning),
+        "inactive" | "failed" => Ok(UnitState::Inactive),
+        other => Err(format!(
+            "cannot determine systemd state of {unit}: unexpected ActiveState {other:?}"
+        )),
+    }
+}
+
+fn list_sandboxes(cfg: &Config) -> Result<Vec<Sandbox>, String> {
+    let entries = match fs::read_dir(&cfg.root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", cfg.root.display())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", cfg.root.display()))?;
+        if let Some(id) = entry.file_name().to_str()
+            && !id.starts_with('.')
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids
+        .iter()
+        .filter_map(|id| Sandbox::find(cfg, id).ok())
+        .collect())
+}
+
 /// Counts active microVMs and their reserved MiB (both live leases and active
 /// `microvm@` systemd units, deduplicated by unit name and excluding `skip_unit`).
-fn count_active(agent: &Agent, leases: &LeaseFile, skip_unit: Option<&str>) -> (usize, u64) {
+fn count_active(
+    agent: &Agent,
+    leases: &LeaseFile,
+    skip_unit: Option<&str>,
+) -> Result<(usize, u64), String> {
     let cfg = agent.cfg;
     let mut count = 0usize;
     let mut reserved_mib = 0u64;
@@ -169,20 +248,23 @@ fn count_active(agent: &Agent, leases: &LeaseFile, skip_unit: Option<&str>) -> (
         count += 1;
         reserved_mib = reserved_mib.saturating_add(l.memory_mib);
     }
-    for sb in Sandbox::all(cfg) {
-        if sb.file(sandbox::PLUGIN).exists() {
-            continue;
+    for sb in list_sandboxes(cfg)? {
+        let plugin_marker = sb.file(sandbox::PLUGIN);
+        match fs::symlink_metadata(&plugin_marker) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", plugin_marker.display())),
         }
         let unit = sb.unit();
         if skip_unit == Some(unit.as_str()) || seen_units.contains(&unit) {
             continue;
         }
-        if agent.quietly("systemctl", &["-q", "is-active", &unit]) {
+        if unit_state(agent, &unit)?.occupies_memory() {
             count += 1;
             reserved_mib = reserved_mib.saturating_add(cfg.memory);
         }
     }
-    (count, reserved_mib)
+    Ok((count, reserved_mib))
 }
 
 fn check_fits(cfg: &Config, active_vms: usize, active_mib: u64, budget: u64) -> Result<(), String> {
@@ -215,7 +297,7 @@ pub fn check(agent: &Agent, unit: Option<&str>) -> Result<(), String> {
 fn check_with_timeout(agent: &Agent, unit: Option<&str>, timeout: Duration) -> Result<(), String> {
     let cfg = agent.cfg;
     if let Some(u) = unit
-        && agent.quietly("systemctl", &["-q", "is-active", u])
+        && unit_state(agent, u)? == UnitState::Active
     {
         return Ok(());
     }
@@ -227,7 +309,7 @@ fn check_with_timeout(agent: &Agent, unit: Option<&str>, timeout: Duration) -> R
         save_leases(&cfg.root, &leases)?;
     }
     let budget = budget_mib(cfg, host_mem_total_mib())?;
-    let (active_vms, active_mib) = count_active(agent, &leases, unit);
+    let (active_vms, active_mib) = count_active(agent, &leases, unit)?;
     check_fits(cfg, active_vms, active_mib, budget)
 }
 
@@ -244,7 +326,7 @@ fn acquire_with_timeout(
 ) -> Result<VmLease, String> {
     let cfg = agent.cfg;
     if let Some(u) = unit
-        && agent.quietly("systemctl", &["-q", "is-active", u])
+        && unit_state(agent, u)? == UnitState::Active
     {
         return Ok(VmLease {
             root: cfg.root.clone(),
@@ -255,7 +337,7 @@ fn acquire_with_timeout(
     let mut leases = load_leases(&cfg.root)?;
     leases.leases.retain(lease_alive);
     let budget = budget_mib(cfg, host_mem_total_mib())?;
-    let (active_vms, active_mib) = count_active(agent, &leases, unit);
+    let (active_vms, active_mib) = count_active(agent, &leases, unit)?;
     check_fits(cfg, active_vms, active_mib, budget)?;
     let pid = std::process::id();
     let start_ticks = process_start_ticks(pid).unwrap_or(0);
@@ -356,7 +438,9 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         burrow_test::executable(
             bin.join("systemctl"),
-            "#!/bin/sh\n[ \"$1\" = -q ] && [ \"$2\" = is-active ] && [ \"$3\" = microvm@web-1.service ]\n",
+            "#!/bin/sh\n\
+             [ \"$1\" = show ] && [ \"$2\" = -p ] && [ \"$3\" = ActiveState ] && [ \"$4\" = --value ] && [ \"$5\" = -- ] || exit 2\n\
+             if [ \"$6\" = microvm@web-1.service ]; then\n  printf 'active\\n'\nelse\n  printf 'inactive\\n'\nfi\n",
         );
         let mut cfg = config(dir.path());
         cfg.path = bin.display().to_string();
@@ -441,5 +525,92 @@ mod tests {
         let lease = acquire_with_timeout(&agent, None, Duration::from_millis(80))
             .expect("succeeds once lock is released");
         drop(lease);
+    }
+
+    #[test]
+    fn systemd_query_failures_and_transitioning_states_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let mut cfg = config(dir.path());
+        cfg.path = bin.display().to_string();
+        cfg.memory = 8192;
+        cfg.max_memory = Some(16_384);
+        for id in ["web-1", "web-2"] {
+            let sb = cfg.root.join(id);
+            fs::create_dir_all(&sb).unwrap();
+            fs::write(sb.join(sandbox::PROJECT), "web\n").unwrap();
+        }
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let systemctl = bin.join("systemctl");
+
+        // Subcase 1: systemctl bus/manager error (exit 1) must fail closed for both check & acquire.
+        burrow_test::executable(
+            &systemctl,
+            "#!/bin/sh\nprintf 'Failed to connect to system scope bus\\n' >&2\nexit 1\n",
+        );
+        for err in [
+            check(&agent, None).expect_err("bus error must fail check"),
+            acquire(&agent, None)
+                .err()
+                .expect("bus error must fail acquire"),
+            check(&agent, Some("microvm@web-1.service"))
+                .expect_err("bus error must fail unit check"),
+            acquire(&agent, Some("microvm@web-1.service"))
+                .err()
+                .expect("bus error must fail unit acquire"),
+        ] {
+            assert!(err.contains("systemctl show failed"), "{err}");
+            assert!(err.contains("Failed to connect"), "{err}");
+        }
+
+        // Subcase 2: unexpected stdout on exit 0 must fail closed instead of assuming inactive.
+        burrow_test::executable(&systemctl, "#!/bin/sh\nprintf 'unknown\\n'\n");
+        assert!(
+            check(&agent, None)
+                .expect_err("unknown state must fail check")
+                .contains("unexpected ActiveState")
+        );
+        assert!(
+            acquire(&agent, None)
+                .err()
+                .expect("unknown state must fail acquire")
+                .contains("unexpected ActiveState")
+        );
+
+        // Subcase 3: transitioning states (`activating` / `deactivating`) count against VM memory.
+        burrow_test::executable(
+            &systemctl,
+            "#!/bin/sh\n\
+             case \"$6\" in\n\
+               microvm@web-1.service) printf 'activating\\n' ;;\n\
+               microvm@web-2.service) printf 'deactivating\\n' ;;\n\
+               *) printf 'inactive\\n' ;;\n\
+             esac\n",
+        );
+        let err = acquire(&agent, None)
+            .err()
+            .expect("transitioning units must occupy memory budget");
+        assert!(err.contains("2 active (16384 MiB)"), "{err}");
+
+        // Subcase 4: stopped states (`inactive` / `failed`) do not block admission.
+        burrow_test::executable(
+            &systemctl,
+            "#!/bin/sh\n\
+             case \"$6\" in\n\
+               microvm@web-1.service) printf 'inactive\\n' ;;\n\
+               microvm@web-2.service) printf 'failed\\n' ;;\n\
+               *) printf 'inactive\\n' ;;\n\
+             esac\n",
+        );
+        check(&agent, None).unwrap();
+        drop(acquire(&agent, None).unwrap());
+
+        // Subcase 5: exec error (missing systemctl on PATH) must fail closed.
+        fs::remove_file(&systemctl).unwrap();
+        let mut no_systemd = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        no_systemd.path = std::ffi::OsString::from(&bin);
+        let err = check(&no_systemd, None).expect_err("exec error must fail check");
+        assert!(err.contains("cannot query systemd state"), "{err}");
     }
 }
