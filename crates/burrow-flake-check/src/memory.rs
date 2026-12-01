@@ -385,12 +385,35 @@ pub fn parallel<T: Sync, R: Send>(
 ) -> Vec<R> {
     within(&Gauge::machine(), items, side, f)
 }
+/// Like [`parallel`], but stops admitting or retrying remaining items once
+/// `stop` becomes `true`. Unstarted items return `None`.
+pub fn parallel_until<T: Sync, R: Send>(
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Vec<Option<R>> {
+    within_until(&Gauge::machine(), items, side, stop, f)
+}
 fn within<T: Sync, R: Send>(
     gauge: &Gauge,
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Vec<R> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    within_until(gauge, items, side, &stop, f)
+        .into_iter()
+        .map(|r| r.expect("unstoppable run produces every item"))
+        .collect()
+}
+fn within_until<T: Sync, R: Send>(
+    gauge: &Gauge,
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Vec<Option<R>> {
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -406,10 +429,18 @@ fn within<T: Sync, R: Send>(
             .map(|_| {
                 scope.spawn(|| {
                     loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         // One worker at a time looks and takes its place, so
                         // only one takes the start an idle job allows.
                         let turn = admit.lock().unwrap();
+                        let mut aborted = false;
                         loop {
+                            if stop.load(Ordering::Acquire) {
+                                aborted = true;
+                                break;
+                            }
                             let busy = busy.load(Ordering::SeqCst);
                             let idle = busy == 0;
                             let full = busy >= side.get();
@@ -418,6 +449,10 @@ fn within<T: Sync, R: Send>(
                                 break;
                             }
                             std::thread::sleep(POLL);
+                        }
+                        if aborted || stop.load(Ordering::Acquire) {
+                            drop(turn);
+                            break;
                         }
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= items.len() {
@@ -450,12 +485,15 @@ fn within<T: Sync, R: Send>(
         done.store(true, Ordering::SeqCst);
     });
     for (i, what) in watch.stopped.into_inner().unwrap() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         note(format_args!("running {what} again, alone"));
         *results[i].lock().unwrap() = Some(f(&items[i], &Slot::alone()));
     }
     results
         .into_iter()
-        .map(|m| m.into_inner().unwrap().unwrap())
+        .map(|m| m.into_inner().unwrap())
         .collect()
 }
 /// Run a single memory-heavy command under admission (`room() >= RESERVE`)
@@ -806,5 +844,19 @@ mod tests {
         .unwrap();
         assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
         assert_eq!(o.status.code(), Some(3));
+    }
+    #[test]
+    fn parallel_until_stops_claiming_new_items_once_stop_is_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let items = [0usize, 1, 2, 3, 4];
+        let side = Side::new(1);
+        let stop = AtomicBool::new(false);
+        let ran = parallel_until(&items, &side, &stop, |item, _| {
+            if *item == 0 {
+                stop.store(true, Ordering::Release);
+            }
+            *item
+        });
+        assert_eq!(ran, vec![Some(0), None, None, None, None]);
     }
 }
