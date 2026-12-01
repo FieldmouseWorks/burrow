@@ -517,7 +517,7 @@ pub(crate) fn row(job: &Job, view: View) -> JobRow {
         }),
         vm: lines(&job.file(JobFile::Agent)),
         apps: lines(&job.file(JobFile::App)),
-        demoted: demoted(job.cfg, &job.dir),
+        demoted: demoted(job),
         waiting_in_line: waits
             .iter()
             .filter_map(|w| match w {
@@ -578,7 +578,7 @@ pub(crate) fn job_slot(
     Slot {
         holder: Some(Holder {
             job: Some(id.to_owned()),
-            project: read(&job.file(JobFile::Project)).filter(|p| !p.is_empty()),
+            project: Some(crate::pick::project(&job)).filter(|p| !p.is_empty()),
             issue: facts.link.clone().or(issue),
             role: read(&job.file(JobFile::Role)).filter(|r| !r.is_empty()),
             class: None,

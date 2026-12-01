@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod classify;
 #[path = "removal.rs"]
 mod removal;
+#[path = "whole.rs"]
+mod whole;
 use removal::{Change, Names};
 // Go's and Rust's sibling files (`foo_test.go`, `foo_tests.rs`) use the
 // suffix pattern globally; other suffix-named tests count when they live
@@ -433,6 +435,67 @@ struct Target {
     drv: String,
     base: String,
 }
+fn is_vm_test(drv: &str) -> bool {
+    drv.contains("-vm-test-run-")
+}
+enum Built {
+    Passed,
+    Caught,
+    Unsure,
+    Skipped,
+}
+impl Negative {
+    fn build_targets(&self, targets: &mut [Target], roots: &Path) -> Result<(bool, bool)> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        targets.sort_by_key(|t| is_vm_test(&t.drv));
+        println!(
+            "each check builds on its own, once what it's built from has: for {} minutes at most",
+            CHECK_SECONDS / 60
+        );
+        // Check builds run after eval; start with a fresh memory limit instead
+        // of inheriting any concurrency throttling from eval-apart.
+        let build_side = memory::side();
+        let stop = AtomicBool::new(false);
+        let catch_lock = Mutex::new(());
+        let built = memory::parallel_until(targets, &build_side, &stop, |t, _| -> Result<Built> {
+            if stop.load(Ordering::Acquire) {
+                return Ok(Built::Skipped);
+            }
+            match self.alone(&t.drv, roots)? {
+                Alone::Passed => {
+                    println!("{} built: it passes", t.drv);
+                    Ok(Built::Passed)
+                }
+                Alone::Unsure => Ok(Built::Unsure),
+                Alone::Failed(log) => {
+                    let _guard = catch_lock.lock().unwrap();
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(Built::Skipped);
+                    }
+                    if self.caught(t, &log)? {
+                        stop.store(true, Ordering::Release);
+                        Ok(Built::Caught)
+                    } else {
+                        Ok(Built::Unsure)
+                    }
+                }
+            }
+        });
+        let mut caught = false;
+        let mut unsure = false;
+        for b in built.into_iter().flatten() {
+            match b? {
+                Built::Passed | Built::Skipped => {}
+                Built::Caught => caught = true,
+                Built::Unsure => unsure = true,
+            }
+        }
+        Ok((caught, unsure))
+    }
+}
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn negative() -> Result<bool> {
     let mut n = Negative {
@@ -542,20 +605,7 @@ pub fn negative() -> Result<bool> {
     names.dedup();
     fs::create_dir(work.join("roots"))?;
     let side = memory::side();
-    // Every check on the base, then every check on the negative tree: a
-    // check's two weigh the same, so side by side a big one would be twice.
-    let tasks: Vec<_> = ["base", "negative"]
-        .into_iter()
-        .flat_map(|at| names.iter().enumerate().map(move |(i, name)| (i, name, at)))
-        .collect();
-    let evals = memory::parallel(&tasks, &side, |(i, name, at), slot| {
-        n.evaluate_in(
-            slot,
-            &work.join(at),
-            &nix_string(name),
-            &format!("{i}.{at}"),
-        )
-    });
+    let evals = whole::evaluations(&n, &names, &side)?;
     let mut targets = Vec::new();
     let mut caught = false;
     // Without the names nothing passed there, so only a catch counts.
@@ -615,26 +665,10 @@ pub fn negative() -> Result<bool> {
         }
     }
     let roots = work.join("roots");
-    if !targets.is_empty() {
-        println!(
-            "each check builds on its own, once what it's built from has: for {} minutes at most",
-            CHECK_SECONDS / 60
-        );
-    }
-    let built = memory::parallel(&targets, &side, |t, _| n.alone(&t.drv, &roots));
-    for (t, b) in targets.iter().zip(built) {
-        match b.map_err(|e| err(e.to_string()))? {
-            Alone::Passed => println!("{} built: it passes", t.drv),
-            Alone::Unsure => unsure = true,
-            Alone::Failed(log) => {
-                // One catch is the result, and each costs more builds.
-                if caught || n.caught(t, &log)? {
-                    caught = true;
-                } else {
-                    unsure = true;
-                }
-            }
-        }
+    if !caught && !targets.is_empty() {
+        let (built_caught, built_unsure) = n.build_targets(&mut targets, &roots)?;
+        caught |= built_caught;
+        unsure |= built_unsure;
     }
     if !caught && unsure {
         return Ok(false);
@@ -899,6 +933,10 @@ mod tests {
     fn parse_test_files_preserves_null_and_rejects_bad_paths() {
         assert!(parse_test_files(&serde_json::Value::Null).is_none());
         assert_eq!(
+            parse_test_files(&serde_json::json!([])).unwrap().unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
             parse_test_files(&serde_json::json!(["tests/**", "foo/bar.rs"]))
                 .unwrap()
                 .unwrap(),
@@ -915,5 +953,25 @@ mod tests {
         ] {
             assert!(parse_test_files(&bad).unwrap().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn non_vm_checks_are_ordered_ahead_of_vm_tests() {
+        let mut drvs = [
+            "/nix/store/aaa-vm-test-run-z.drv",
+            "/nix/store/bbb-crates-rust-clippy.drv",
+            "/nix/store/ccc-vm-test-run-a.drv",
+            "/nix/store/ddd-crates-rust-test.drv",
+        ];
+        drvs.sort_by_key(|d| is_vm_test(d));
+        assert_eq!(
+            drvs,
+            [
+                "/nix/store/bbb-crates-rust-clippy.drv",
+                "/nix/store/ddd-crates-rust-test.drv",
+                "/nix/store/aaa-vm-test-run-z.drv",
+                "/nix/store/ccc-vm-test-run-a.drv",
+            ]
+        );
     }
 }

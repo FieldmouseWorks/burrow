@@ -53,6 +53,10 @@ pkgs.testers.runNixOSTest {
       agents.enable = true;
       # Each engine's login, which the test writes before any sandbox starts.
       agents.engines.claude.credentialFile = "/run/keys/claude-token";
+      # This test calls no engine's plugin (../agents-plugins.nix does), so
+      # Anthropic's two aren't built.
+      agents.engines.claude.plugin = null;
+      agents.engines.claude-api.plugin = null;
       agents.engines.other = {
         packages = [ otherEngine ];
         credentialFile = "/run/keys/other-token";

@@ -15,7 +15,7 @@ use crate::pick::demoted;
 use crate::record::JobFile;
 use crate::systemd;
 use crate::turn::start;
-use crate::{Fail, filled, io_fail, now, read};
+use crate::{Fail, filled, io_fail, now};
 
 /// A new job's settings: `proj run`'s flags.
 #[derive(Clone, Debug, Default)]
@@ -522,8 +522,9 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             return Ok(had);
         }
     }
-    let write =
-        |f: JobFile, text: &str| fs::write(job.file(f), text).map_err(|e| io_fail(&job.file(f), e));
+    let write = |f: JobFile, text: &str| {
+        crate::state_reads::write_public(job.file(f), text).map_err(|e| io_fail(&job.file(f), e))
+    };
     // What every turn of it runs as, kept where the job can't write it.
     let mut request = crate::job::Request {
         project: project.clone(),
@@ -538,6 +539,17 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         owned: new.owned,
     };
     request.save(&job).map_err(|e| Fail::new(1, e))?;
+    // How every turn of it is scheduled and bounded, also kept outside
+    // writable job metadata, with published copies written into job.dir.
+    let schedule = crate::job::Schedule {
+        unstick: new.unstick,
+        pipeline: new.pipeline,
+        timeout: new.limit.clone(),
+        idle: new.idle.clone(),
+        kick: new.kicks.clone(),
+        link: new.link.clone(),
+    };
+    schedule.save(&job).map_err(|e| Fail::new(1, e))?;
     if new.inbox_issue {
         write(JobFile::InboxIssue, "true\n")?;
     }
@@ -570,37 +582,14 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             })
             .unwrap_or("unknown"),
     )?;
-    if !new.kicks.is_empty() {
-        write(
-            JobFile::Kick,
-            &new.kicks
-                .iter()
-                .map(|k| format!("{k}\n"))
-                .collect::<String>(),
-        )?;
-    }
-    if let Some(t) = &new.limit {
-        write(JobFile::Timeout, &format!("{t}\n"))?;
-    }
-    if let Some(t) = &new.idle {
-        write(JobFile::Idle, &format!("{t}\n"))?;
-    }
     // Work on the pipeline holds the pipeline's slots only in its own
     // repos' projects (pick::class), and says so when it won't.
-    if new.pipeline {
-        write(JobFile::Pipeline, "")?;
-        if let Some(why) = demoted(cfg, &job.dir) {
-            eprintln!("proj: {id} {why}");
-        }
-    }
-    if new.unstick {
-        let unstick = crate::record::mark(&job, crate::record::Marker::Unstick);
-        unstick.put("").map_err(|e| unstick.fail(e))?;
+    if new.pipeline
+        && let Some(why) = demoted(&job)
+    {
+        eprintln!("proj: {id} {why}");
     }
     crate::ask::initialize(&job, new.link.as_deref()).map_err(|e| Fail::new(1, e))?;
-    if let Some(l) = &new.link {
-        write(JobFile::Link, &format!("{l}\n"))?;
-    }
     if let Some(t) = &new.since {
         write(JobFile::Since, &format!("{t}\n"))?;
     }
@@ -639,17 +628,19 @@ fn sandbox(
 ) -> Result<(), Fail> {
     let engine = crate::engine::for_sandbox(cfg, request, identity)
         .map_err(|e| Fail::new(1, format!("proj: {e}")))?;
-    let out = File::create(job.file(JobFile::Agent))
-        .map_err(|e| io_fail(&job.file(JobFile::Agent), e))?;
-    let s = Command::new(agent)
+    let out = Command::new(agent)
         .args(["new", project, "--engine", &engine])
-        .stdout(out)
-        .status()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|child| child.wait_with_output())
         .map_err(|e| Fail::new(1, format!("proj: agent: {e}")))?;
-    if !s.success() {
-        return Err(Fail::quiet(s.code().unwrap_or(1) as u8));
+    if !out.status.success() {
+        return Err(Fail::quiet(out.status.code().unwrap_or(1) as u8));
     }
-    request.agent = read(&job.file(JobFile::Agent)).filter(|a| !a.is_empty());
+    let id = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_owned();
+    request.agent = (!id.is_empty()).then_some(id);
     request.agent_engine = Some(engine);
     request.save(job).map_err(|e| Fail::new(1, e))
 }

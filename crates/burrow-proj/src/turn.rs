@@ -3,12 +3,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
-
-use rustix::process::{Pid, Signal, kill_process};
 
 use crate::config::Config;
 use crate::engine::{self, LONG, NEXT, RefusalKind, SpawnError, answer, is_error};
@@ -18,7 +15,7 @@ use crate::question::Answer;
 use crate::record::{JobFile, Marker, TurnFile, TurnMarker, deadline};
 use crate::waits::{rewatch, rewatch_later};
 use crate::{Fail, filled, nanos, now, now_nanos, read, scratch, slot, systemd, usage};
-use watch::Run;
+use watch::{Run, oom_kills, reap};
 
 /// What a run killed for memory before it answered is told in the next.
 const KILLED: &str = "Your last run was killed for memory before you answered, and everything it had running went with it. Carry on from where you left off: see what had already finished before you run anything again.";
@@ -193,7 +190,7 @@ fn start_with(
     // what kills the turn's whole cgroup (systemd-oomd does) would take an
     // ExecStopPost with it. The name is doubled up on its backslashes, which
     // systemd-run reads as escapes.
-    let _ = fs::write(
+    let _ = crate::state_reads::write(
         job.turn_file(&n.to_string(), TurnFile::Priority),
         if first { "first" } else { "normal" },
     );
@@ -337,6 +334,13 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             return Err(Fail::quiet(1));
         }
     };
+    let schedule = match crate::job::Schedule::restore(&job) {
+        Ok(s) => s,
+        Err(e) => {
+            outcome(&e);
+            return Err(Fail::quiet(1));
+        }
+    };
     let agent = request.agent.clone();
     // Its scratch, made before it takes a slot: one that can't be made fails
     // the turn rather than leave its work nowhere to go. A sandbox's job works
@@ -379,7 +383,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         }
     }
     // In the turn's journal too, where its wait would be looked into.
-    if let Some(why) = demoted(cfg, &job.dir) {
+    if let Some(why) = demoted(&job) {
         eprintln!("proj: {why}");
     }
     let given = if given == "first" {
@@ -390,7 +394,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     // Both initial waits and retained retries follow the deployed scheduler.
     // A retry checkpoint makes that handover resume this turn in place.
     let take = |hand_over: bool, engine: &str| {
-        slot::take_engine(cfg, id, &n, given, hand_over, engine)
+        slot::take_engine_with_unstick(cfg, id, &n, given, hand_over, engine, schedule.unstick)
             .map_err(|e| Fail::new(1, format!("proj: {e}")))
     };
     let mut held = Some(take(true, &choice.engine)?);
@@ -399,8 +403,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     choice = engine::choice(cfg, &job).map_err(|e| Fail::new(1, e))?;
     // It's at work now, which is news to what it was started to kick: a turn
     // can wait in line for hours, and the steward says which it is.
-    kick(cfg, lines(&job.file(JobFile::Kick)));
-    let limit = read(&job.file(JobFile::Timeout)).unwrap_or_else(|| cfg.timeout.clone());
+    kick(cfg, schedule.kick.clone());
+    let limit = schedule
+        .timeout
+        .clone()
+        .unwrap_or_else(|| cfg.timeout.clone());
     // One budget for the whole turn from the moment it took its slot,
     // however many runs it takes and the clearing up between them, to the
     // nanosecond; 0 is none. Its deadline is kept in N.deadline, which the
@@ -447,9 +454,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         crate::snapshot::stream::notify(cfg);
     }
     rewatch(cfg, &[id]);
-    let quiet = read(&job.file(JobFile::Idle))
+    let quiet = schedule
+        .idle
+        .as_deref()
         .filter(|i| !i.is_empty())
-        .and_then(|i| nanos(&i))
+        .and_then(nanos)
         .unwrap_or(0);
     let mut killed = 0;
     let mut session_reset = false;
@@ -499,7 +508,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                 })?;
             }
         }
-        kick(cfg, lines(&job.file(JobFile::Kick)));
+        kick(cfg, schedule.kick.clone());
         let state = crate::retry::Checkpoint::load(&job, &n)
             .map_err(|e| Fail::new(1, e.to_string()))?
             .ok_or_else(|| Fail::new(1, "retry checkpoint disappeared"))?;
@@ -860,7 +869,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             let _ = crate::state_reads::remove(job.file(f));
         }
     } else if job.turn_file(&n, TurnFile::Quiet).exists() {
-        let idle = read(&job.file(JobFile::Idle)).unwrap_or_default();
+        let idle = schedule.idle.as_deref().unwrap_or_default();
         outcome(&format!("went quiet for {idle}"));
     } else if job.turn_file(&n, TurnFile::Late).exists() {
         outcome(&format!("timed out after {limit}"));
@@ -936,60 +945,6 @@ fn stopped(agent: &str, id: &str) -> bool {
         eprintln!("proj: agent stop {id} didn't say the sandbox stopped");
     }
     ok
-}
-
-/// Everything in this process's unit but itself: what a run left behind, in
-/// whatever process group, TERM first, then KILL. False if any of it is
-/// still there after that.
-fn reap() -> bool {
-    let me = process::id();
-    let Some(cgroup) = cgroup() else {
-        return true;
-    };
-    let procs = cgroup.join("cgroup.procs");
-    let mut signals = vec![Some(Signal::TERM)];
-    signals.extend([None; 9]);
-    signals.push(Some(Signal::KILL));
-    signals.extend([None; 9]);
-    for sig in signals {
-        let others: Vec<Pid> = fs::read_to_string(&procs)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|p| p.trim().parse::<u32>().ok())
-            .filter(|&p| p != me)
-            .filter_map(|p| Pid::from_raw(p as i32))
-            .collect();
-        if others.is_empty() {
-            return true;
-        }
-        if let Some(sig) = sig {
-            for p in others {
-                let _ = kill_process(p, sig);
-            }
-        }
-        sleep(Duration::from_secs(1));
-    }
-    false
-}
-
-/// This process's unit's cgroup.
-fn cgroup() -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    Some(PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')))
-}
-
-/// How many of the unit's processes the kernel has killed for memory, past
-/// whichever cap: the job's own, its slice's or the machine's.
-fn oom_kills() -> u64 {
-    cgroup()
-        .and_then(|c| fs::read_to_string(c.join("memory.events")).ok())
-        .and_then(|events| {
-            events
-                .lines()
-                .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
-        })
-        .unwrap_or(0)
 }
 
 mod watch;

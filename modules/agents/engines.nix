@@ -29,7 +29,11 @@ in
           guestModules = mkOption {
             type = types.listOf types.deferredModule;
             default = [ ];
-            description = "NixOS modules for this engine's sandbox image alone (its settings files, say).";
+            description = ''
+              NixOS modules for this engine's sandbox image alone (its settings
+              files, say). Like burrow.agents.guestModules, they may add an
+              overlay but not set `nixpkgs.config`.
+            '';
           };
           credentialFile = mkOption {
             type = types.nullOr types.str;

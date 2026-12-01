@@ -2,12 +2,12 @@
 # for each engine with a plugin, its own image, socket and service, and the
 # executable a Conary runner is given. What a plugin is granted is decided
 # there, from its describe and the engine's approved list; this gives the
-# machine's values and nothing else.
-{ inputs, config, lib, pkgs, guest }:
+# machine's values and nothing else. `guest NAME ENGINE PROGRAM` is the
+# system a plugin runs in (../agents.nix).
+{ config, lib, pkgs, guest }:
 let
   cfg = config.burrow.agents;
   inherit (config.burrow) user;
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-agent;
   withPlugin = lib.filterAttrs (_: engine: engine.plugin != null) cfg.engines;
 
   storePaths = roots: "${pkgs.closureInfo { rootPaths = roots; }}/store-paths";
@@ -30,7 +30,7 @@ in
     if engine.plugin == null then null
     else
       let
-        system = guest [ (import ./plugin-guest.nix { inherit package; program = lib.getExe engine.plugin; }) ] engine;
+        system = guest name engine (lib.getExe engine.plugin);
       in {
         runner = system.config.microvm.declaredRunner;
         closure = storePaths [ system.config.system.build.toplevel ];

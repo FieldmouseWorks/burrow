@@ -254,3 +254,109 @@ exit 1
             .contains("session vanished again")
     );
 }
+
+#[test]
+fn turn_end_writes_never_follow_symlinks_planted_in_job_dir() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let denied = dir.path().join("denied-host-file");
+    fs::write(&denied, "denied host secret\n").unwrap();
+
+    // Case 1: The job plants symlinks at 2.result, 2.end, 2.outcome and
+    // 2.usage.json while the engine runs, then returns a valid answer.
+    let desc = describe_antigravity();
+    let ok = {
+        use conary_core::plugin::{Answer, CONTRACTS, Context, Executed, Identity, Next, Response};
+        serde_json::to_string(&Response {
+            contract: CONTRACTS.last().copied().unwrap().into(),
+            by: Identity {
+                engine: "antigravity".into(),
+                session: Some("ag-old-1".into()),
+            },
+            answer: Answer::Job {
+                summary: "job chosen answer text".into(),
+                next: Next::Done,
+            },
+            execution: Some(Executed {
+                model: Some("test-model".into()),
+                effort: None,
+                context: Context::Continue {
+                    session: "ag-old-1".into(),
+                },
+            }),
+        })
+        .unwrap()
+    };
+    let job_dir = dir.path().join("jobs/job");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+req=$(cat)
+if printf '%s' "$req" | grep -q '"kind":"describe"'; then
+  printf '%s\n' '{desc}'
+  exit 0
+fi
+printf 'done\n' > "{job_dir}/end.next"
+for name in 2.result 2.end 2.outcome 2.usage.json; do
+  rm -f "{job_dir}/$name"
+  ln -s "{denied}" "{job_dir}/$name"
+done
+printf '%s\n' '{ok}'
+"#,
+        job_dir = job_dir.display(),
+        denied = denied.display(),
+    );
+    let (cfg, _) = setup_host_plugin_job(&dir, &script);
+    let job = Job::new(&cfg, "job");
+    // Plant a symlink at 2.jsonl before turn::exec starts too.
+    symlink(&denied, job.turn("2", "jsonl")).unwrap();
+
+    assert!(exec(&cfg, "job", "normal").is_ok());
+    assert_eq!(
+        fs::read_to_string(&denied).unwrap(),
+        "denied host secret\n",
+        "turn end must not write through symlinks in job.dir"
+    );
+    for name in ["2.jsonl", "2.result", "2.end", "2.outcome"] {
+        assert!(
+            !job.path(name).is_symlink(),
+            "{name} must not remain a symlink"
+        );
+    }
+    assert_eq!(
+        read(&job.turn("2", "result")).as_deref(),
+        Some("job chosen answer text")
+    );
+    assert_eq!(read(&job.turn("2", "end")).as_deref(), Some("done"));
+    assert_eq!(read(&job.turn("2", "outcome")).as_deref(), Some("done"));
+
+    // Case 2: The job replaces 2.jsonl itself with a symlink mid-turn.
+    let dir2 = tempfile::tempdir().unwrap();
+    let denied2 = dir2.path().join("denied-host-file");
+    fs::write(&denied2, "denied host secret\n").unwrap();
+    let job_dir2 = dir2.path().join("jobs/job");
+    let script2 = format!(
+        r#"#!/bin/sh
+set -eu
+req=$(cat)
+if printf '%s' "$req" | grep -q '"kind":"describe"'; then
+  printf '%s\n' '{desc}'
+  exit 0
+fi
+for name in 2.jsonl 2.result 2.end 2.outcome; do
+  rm -f "{job_dir}/$name"
+  ln -s "{denied}" "{job_dir}/$name"
+done
+printf '%s\n' '{ok}'
+"#,
+        job_dir = job_dir2.display(),
+        denied = denied2.display(),
+    );
+    let (cfg2, _) = setup_host_plugin_job(&dir2, &script2);
+    let _ = exec(&cfg2, "job", "normal");
+    assert_eq!(
+        fs::read_to_string(&denied2).unwrap(),
+        "denied host secret\n",
+        "mid-turn replacement of N.jsonl with a symlink must not touch the denied file"
+    );
+}
