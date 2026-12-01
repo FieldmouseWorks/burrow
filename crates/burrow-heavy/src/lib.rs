@@ -11,9 +11,10 @@
 //! the threads in HEAVY_JOBS, and CARGO_BUILD_JOBS and RUST_TEST_THREADS from
 //! it unless they're set already. NIX_CONFIG defaults to max-jobs = 1 and
 //! cores = the share, before any caller settings so those win; with
-//! `--nix-jobs N` it's max-jobs = N and the share divided among them
-//! (cores = share / N, at least 1), so max-jobs * cores stays the share, for
-//! a caller that builds independent derivations (VM tests) side by side.
+//! `--nix-jobs N` it sets max-jobs = min(N, share) and divides the share among
+//! them (cores = share / max-jobs), so max-jobs * cores stays within the
+//! share, for a caller that builds independent derivations (VM tests) side by
+//! side.
 //! These bound Nix's per-client build concurrency and advertised cores, not
 //! a CPU quota.
 //! With `--all` it takes every slot instead,
@@ -148,11 +149,13 @@ pub fn parse(args: &[OsString]) -> Option<Call> {
 }
 
 /// What a slot's command is given as NIX_CONFIG before the caller's own:
-/// `jobs` derivations at once, each with its part of the slot's `share` of
-/// the threads, so max-jobs * cores stays within the share.
+/// up to `jobs` derivations at once (capped at the slot's `share` of the
+/// threads), each with its part of `share`, so max-jobs * cores stays
+/// within the share.
 pub fn nix_config(share: u64, jobs: u64) -> String {
-    let jobs = jobs.max(1);
-    format!("max-jobs = {jobs}\ncores = {}\n", (share / jobs).max(1))
+    let share = share.max(1);
+    let jobs = jobs.clamp(1, share);
+    format!("max-jobs = {jobs}\ncores = {}\n", share / jobs)
 }
 
 /// Each slot's share of the threads, at least one.
@@ -556,8 +559,10 @@ mod tests {
         assert_eq!(nix_config(6, 1), "max-jobs = 1\ncores = 6\n");
         assert_eq!(nix_config(6, 3), "max-jobs = 3\ncores = 2\n");
         assert_eq!(nix_config(6, 4), "max-jobs = 4\ncores = 1\n");
-        // More jobs than threads: each still gets one.
-        assert_eq!(nix_config(2, 3), "max-jobs = 3\ncores = 1\n");
+        // Asked for more jobs than the slot's share: capped so max-jobs * cores <= share.
+        assert_eq!(nix_config(2, 3), "max-jobs = 2\ncores = 1\n");
+        assert_eq!(nix_config(1, 3), "max-jobs = 1\ncores = 1\n");
+        assert_eq!(nix_config(0, 3), "max-jobs = 1\ncores = 1\n");
     }
 
     #[test]
