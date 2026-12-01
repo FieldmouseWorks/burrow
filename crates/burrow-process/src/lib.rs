@@ -8,9 +8,11 @@ pub mod scrub;
 pub mod state_reads;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::{Pid, Signal, kill_process_group},
+    process::{Pid, Signal, getpgid, kill_process, kill_process_group},
 };
 use std::{
+    collections::HashSet,
+    fs,
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     process::{Command, Output, Stdio},
@@ -91,14 +93,69 @@ pub fn output_unless(
     stream_unless(command, input, Some(until), max, stop, &mut |_| {}).map_err(|e| e.reason)
 }
 
+fn tree_pids(root_pid: u32) -> Vec<u32> {
+    const MAX_PIDS: usize = 512;
+    let mut seen = HashSet::new();
+    let mut queue = vec![root_pid];
+    let mut order = Vec::new();
+    while let Some(pid) = queue.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        order.push(pid);
+        if order.len() >= MAX_PIDS {
+            break;
+        }
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in tasks.flatten() {
+            let Ok(children) = fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for word in children.split_whitespace() {
+                if order.len() + queue.len() >= MAX_PIDS {
+                    return order;
+                }
+                if let Ok(child) = word.parse::<u32>()
+                    && !seen.contains(&child)
+                {
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Kill `root_pid`, its descendants (including any started in a separate
+/// session via `setsid`), and each distinct process group they lead without
+/// ever signaling the caller's own process group.
+pub fn kill_tree(root_pid: u32) {
+    let my_pgid = getpgid(None).ok();
+    for pid in tree_pids(root_pid).into_iter().rev() {
+        let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            continue;
+        };
+        if let (Some(my), Ok(pgid)) = (my_pgid, getpgid(Some(p)))
+            && pgid != my
+        {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
+        let _ = kill_process(p, Signal::KILL);
+    }
+}
+
 /// Like [`output`], invoking `on_tick(child_pid)` on the first poll and every
-/// 200ms while waiting for the child's pipes and exit.
+/// 200ms while waiting for the child's pipes and exit. Returning `Err(reason)`
+/// from `on_tick` stops the child process tree immediately and fails with
+/// `reason`.
 pub fn output_observed(
     command: &mut Command,
     input: Option<&[u8]>,
     until: Instant,
     max: usize,
-    on_tick: &mut dyn FnMut(u32),
+    on_tick: &mut dyn FnMut(u32) -> Result<(), String>,
 ) -> Result<Output, String> {
     stream_observed(
         command,
@@ -175,7 +232,7 @@ fn stream_observed(
     max: usize,
     stop: &dyn Fn() -> bool,
     on_stdout_line: &mut dyn FnMut(&str),
-    mut on_tick: Option<&mut dyn FnMut(u32)>,
+    mut on_tick: Option<&mut dyn FnMut(u32) -> Result<(), String>>,
 ) -> Result<Output, OutputError> {
     const TICK: Duration = Duration::from_millis(200);
     if until.is_some_and(|u| Instant::now() >= u) {
@@ -204,6 +261,7 @@ fn stream_observed(
     let pid = Pid::from_child(&child);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut last_tick: Option<Instant> = None;
+    let mut reaped = false;
     let result = (|| -> Result<Output, String> {
         let mut stdin = child.stdin.take();
         if let Some(pipe) = &stdin {
@@ -226,7 +284,7 @@ fn stream_observed(
             if last_tick.is_none_or(|t| t.elapsed() >= TICK)
                 && let Some(cb) = on_tick.as_deref_mut()
             {
-                cb(child_pid);
+                cb(child_pid)?;
                 last_tick = Some(Instant::now());
             }
             drain_stdin(&mut stdin, &mut input)?;
@@ -241,6 +299,7 @@ fn stream_observed(
                 && err_done
                 && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
             {
+                reaped = true;
                 return Ok(Output {
                     status,
                     stdout: std::mem::take(&mut out),
@@ -256,6 +315,9 @@ fn stream_observed(
             sleep(wait);
         }
     })();
+    if !reaped {
+        kill_tree(child_pid);
+    }
     let _ = kill_process_group(pid, Signal::KILL);
     let _ = child.wait();
     result.map_err(|reason| OutputError {
@@ -367,5 +429,75 @@ mod tests {
                 .contains("exceeded 4 bytes")
             );
         }
+    }
+
+    #[test]
+    fn output_observed_stops_process_group_when_tick_returns_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!("sleep 30 & echo $! > {}; wait", pid_file.display()),
+        ]);
+        let started = Instant::now();
+        let err = output_observed(
+            &mut command,
+            None,
+            Instant::now() + Duration::from_secs(30),
+            1024,
+            &mut |_| {
+                if fs::read_to_string(&pid_file).is_ok_and(|p| p.ends_with('\n')) {
+                    return Err("memory floor exhausted".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "memory floor exhausted");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let child = fs::read_to_string(&pid_file).unwrap();
+        let gone = (0..200).any(|_| {
+            sleep(Duration::from_millis(10));
+            !std::path::Path::new(&format!("/proc/{}", child.trim())).exists()
+        });
+        assert!(gone, "descendant process {child} still alive");
+    }
+
+    #[test]
+    fn kill_tree_kills_setsid_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!(
+                    "setsid sh -c 'echo $$ > {}; exec sleep 30' & wait",
+                    pid_file.display()
+                ),
+            ])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut root = command.spawn().unwrap();
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&pid_file).is_ok_and(|p| p.ends_with('\n')) {
+            assert!(
+                Instant::now() < wait_until,
+                "timed out waiting for setsid child"
+            );
+            sleep(Duration::from_millis(10));
+        }
+        let child = fs::read_to_string(&pid_file).unwrap();
+        assert!(std::path::Path::new(&format!("/proc/{}", child.trim())).exists());
+        kill_tree(root.id());
+        let _ = root.wait();
+        let gone = (0..200).any(|_| {
+            sleep(Duration::from_millis(10));
+            !std::path::Path::new(&format!("/proc/{}", child.trim())).exists()
+        });
+        assert!(gone, "setsid descendant {child} still alive");
     }
 }

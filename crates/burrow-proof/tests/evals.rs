@@ -557,3 +557,128 @@ fn eval_work_registers_lease_in_shared_pool_and_waits_when_budget_is_full() {
         "nix eval must not run while machine capacity is full"
     );
 }
+
+fn wait_for_active_lease(started: &Path, pid_file: &Path, leases_path: &Path, key: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if started.exists()
+            && fs::read_to_string(pid_file).is_ok_and(|p| p.ends_with('\n'))
+            && let Ok(bytes) = fs::read(leases_path)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && val["leases"]
+                .as_array()
+                .is_some_and(|ls| ls.iter().any(|l| l["key"] == key))
+        {
+            return fs::read_to_string(pid_file).unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for active proof lease"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn eval_work_stops_nix_eval_when_host_room_drops_below_watch_floor() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let (mirror, _tip, pr7, _pr8) = make_mirror(tmp.path());
+    let state_dir = tmp.path().join("eval-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let meminfo = tmp.path().join("meminfo");
+    let kb_10g: u64 = 10 << 20;
+    let kb_1g: u64 = 1 << 20;
+    burrow_process::eval_reserve::durable_write(
+        &meminfo,
+        format!("MemTotal: {kb_10g} kB\nMemAvailable: {kb_10g} kB\n").as_bytes(),
+    )
+    .unwrap();
+
+    let nix = tmp.path().join("nix");
+    fs::create_dir_all(&nix).unwrap();
+    let started = tmp.path().join("nix.started");
+    let pid_file = tmp.path().join("nix.child.pid");
+    write_exec(
+        &nix.join("nix"),
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{pid}'\ntouch '{started}'\nwait\n",
+            pid = pid_file.display(),
+            started = started.display(),
+        ),
+    );
+    write_exec(&nix.join("nix-store"), "#!/bin/sh\nexit 0\n");
+
+    let dir = tmp.path().join("leased-eval-pressure");
+    fs::create_dir_all(&dir).unwrap();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("agents".into(), "checks.x86_64-linux.agents".into());
+    let rec = EvalRecord {
+        repo: "sam/r".into(),
+        number: 7,
+        head: pr7,
+        kind: EvalKind::Outputs,
+        mirror,
+        attrs,
+        base: None,
+        tip: None,
+        unit: "autoland-proof-eval-pressure.service".into(),
+        timeout: 30,
+        nix,
+        git: which("git"),
+        heavy: None,
+        kick: None,
+        eval: true,
+    };
+    fs::write(dir.join("build.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+
+    let exe = burrow_test::program!("burrow-proof");
+    let t0 = Instant::now();
+    let child = Command::new(exe)
+        .args(["eval-work", dir.to_str().unwrap()])
+        .env("BURROW_EVAL_STATE_DIR", &state_dir)
+        .env("MEMINFO", &meminfo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let leases_path = state_dir.join("leases.json");
+    let bg_pid = wait_for_active_lease(&started, &pid_file, &leases_path, "proof:sam/r:agents");
+
+    burrow_process::eval_reserve::durable_write(
+        &meminfo,
+        format!("MemTotal: {kb_10g} kB\nMemAvailable: {kb_1g} kB\n").as_bytes(),
+    )
+    .unwrap();
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "pressure stop took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(!out.status.success());
+    let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("stopped under memory pressure")
+            || stderr.contains("stopped under memory pressure"),
+        "log={log} stderr={stderr}"
+    );
+    assert!(!dir.join("ran.json").exists());
+    assert!(!dir.join("timed-out").exists());
+    let after: Value = serde_json::from_slice(&fs::read(&leases_path).unwrap()).unwrap();
+    assert!(after["leases"].as_array().unwrap().is_empty(), "{after}");
+    let gone = (0..200).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        !Path::new(&format!("/proc/{}", bg_pid.trim())).exists()
+    });
+    assert!(gone, "descendant process {bg_pid} still alive");
+
+    let said = end(&dir, &ended("failed", "exited", "1")).unwrap();
+    assert_eq!(said["state"], "failed", "{said}");
+    assert_eq!(said["failed"], true, "{said}");
+}

@@ -344,7 +344,7 @@ fn eval_merged(ctx: &WorkCtx<'_>) -> Result<EvalRan, String> {
 fn acquire_eval_lease(
     ctx: &WorkCtx<'_>,
     check: &str,
-) -> Result<burrow_process::eval_reserve::LeaseGuard, String> {
+) -> Result<(burrow_process::eval_reserve::LeaseGuard, i128), String> {
     let key = format!("proof:{}:{check}", ctx.rec.repo);
     let pool = burrow_process::eval_reserve::Pool::machine_for_key(key);
     let (_, cap) = burrow_process::eval_reserve::host_room_and_capacity().unwrap_or((0, None));
@@ -357,7 +357,7 @@ fn acquire_eval_lease(
         &stop,
         remaining,
     ) {
-        Ok(Some(lease)) => Ok(lease),
+        Ok(Some(lease)) => Ok((lease, headroom)),
         Ok(None) => Err("eval reservation stopped".into()),
         Err(e) => {
             if e.kind() == std::io::ErrorKind::TimedOut && Instant::now() >= ctx.deadline {
@@ -387,7 +387,7 @@ fn eval_derivations(ctx: &WorkCtx<'_>, ref_name: &str, rev: &str) -> Result<Eval
     let mut drvs = BTreeMap::new();
     for (check, attr) in &rec.attrs {
         let target = format!("{url}#{attr}.drvPath");
-        let lease = acquire_eval_lease(ctx, check)?;
+        let (lease, headroom) = acquire_eval_lease(ctx, check)?;
         let drv = run_nix_leased(
             ctx,
             "nix",
@@ -406,6 +406,7 @@ fn eval_derivations(ctx: &WorkCtx<'_>, ref_name: &str, rev: &str) -> Result<Eval
                 &target,
             ],
             &lease,
+            headroom,
         )?;
         drvs.insert(check.clone(), drv);
     }
@@ -467,6 +468,7 @@ fn run_nix_leased(
     tool: &str,
     args: &[&str],
     lease: &burrow_process::eval_reserve::LeaseGuard,
+    headroom: i128,
 ) -> Result<String, String> {
     let mut cmd = Command::new(ctx.rec.nix.join(tool));
     cmd.args(args);
@@ -480,6 +482,19 @@ fn run_nix_leased(
                 let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
                 peak = peak.max(h);
                 lease.update_actual(h);
+                if let Ok((room, _)) = burrow_process::eval_reserve::host_room_and_capacity()
+                    && room < headroom
+                {
+                    let msg = format!(
+                        "stopped under memory pressure ({} MiB free < {} MiB floor, rss {} MiB)",
+                        room >> 20,
+                        headroom >> 20,
+                        h >> 20,
+                    );
+                    note(ctx.log, &format!("{tool} {msg}"));
+                    return Err(msg);
+                }
+                Ok(())
             }),
         )?;
         finish_nix_output(ctx, tool, out)
@@ -498,7 +513,7 @@ fn run_cmd_deadline_observed(
     ctx: &WorkCtx<'_>,
     cmd: &mut Command,
     label: &str,
-    on_tick: Option<&mut dyn FnMut(u32)>,
+    on_tick: Option<&mut dyn FnMut(u32) -> Result<(), String>>,
 ) -> Result<Output, String> {
     const MAX_OUTPUT: usize = 4 * 1024 * 1024;
     let res = match on_tick {

@@ -1253,3 +1253,111 @@ fn a_failed_commands_reason_is_its_last_error_line() {
     assert_eq!(work::last_error("no such file\n\n"), Some("no such file"));
     assert_eq!(work::last_error(""), None);
 }
+
+#[test]
+fn work_derivation_stops_eval_when_host_room_drops_below_headroom() {
+    use burrow_process::eval_reserve::{FLOOR, Pool};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let r = rig();
+    r.ask(&request("prepare", &r.head, &r.tree, &["gate"]))
+        .unwrap();
+    let bin = r.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let state_dir = r.dir.path().join("eval-state");
+    let leases_path = state_dir.join("leases.json");
+    let started = r.dir.path().join("nix.started");
+    let pid_file = r.dir.path().join("nix.child.pid");
+    burrow_test::executable(
+        bin.join("nix"),
+        format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\ntouch '{}'\nwait\n",
+            pid_file.display(),
+            started.display(),
+        ),
+    );
+    let mut cfg = r.cfg.clone();
+    cfg.nix = bin;
+    let id = format!("{:x}", rand_ish());
+    let spec = Spec {
+        mode: Mode::Proof,
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: "agents".into(),
+        recipe: Recipe::Build("checks.x86_64-linux.agents".into()),
+    };
+    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(cfg.log(&id))
+        .unwrap();
+    let pool = Pool::in_dir(state_dir, format!("proof:{REPO}:agents"));
+    let home = r.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let low_mem = Arc::new(AtomicBool::new(false));
+    let low_mem_w = low_mem.clone();
+    let started_w = started.clone();
+    let pid_w = pid_file.clone();
+    let leases_w = leases_path.clone();
+    let watcher = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if started_w.exists()
+                && std::fs::read_to_string(&pid_w).is_ok_and(|p| p.ends_with('\n'))
+                && let Ok(bytes) = std::fs::read(&leases_w)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && val["leases"]
+                    .as_array()
+                    .is_some_and(|ls| ls.iter().any(|l| l["key"] == "proof:acme/widget:agents"))
+            {
+                low_mem_w.store(true, Ordering::SeqCst);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for active work lease"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let t0 = Instant::now();
+    let low_mem_r = low_mem.clone();
+    let err = work::derivation_in(
+        cfg.bench(),
+        &home,
+        &spec,
+        &cfg.repo(&id),
+        "checks.x86_64-linux.agents",
+        &log,
+        &pool,
+        move || {
+            if low_mem_r.load(Ordering::SeqCst) {
+                Ok(1i128 << 30)
+            } else {
+                Ok(10i128 << 30)
+            }
+        },
+        FLOOR,
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    watcher.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "pressure stop took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(err.contains("stopped under memory pressure"), "{err}");
+
+    let after: Value = serde_json::from_slice(&std::fs::read(&leases_path).unwrap()).unwrap();
+    assert!(after["leases"].as_array().unwrap().is_empty(), "{after}");
+    let bg_pid = std::fs::read_to_string(&pid_file).unwrap();
+    let gone = (0..200).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        !Path::new(&format!("/proc/{}", bg_pid.trim())).exists()
+    });
+    assert!(gone, "descendant process {bg_pid} still alive");
+}
