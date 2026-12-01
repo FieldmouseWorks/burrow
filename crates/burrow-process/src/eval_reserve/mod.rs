@@ -323,23 +323,16 @@ pub(super) fn admit_decision(
     busy_local: usize,
     wait_elapsed: Duration,
     max_wait: Duration,
+    require_room_when_empty: bool,
 ) -> io::Result<Option<i128>> {
     let learned = peaks.expected(key);
     let is_unseen = learned.is_none();
     let expected = learned.unwrap_or(RESERVE);
     let machine_active = leases.leases.len();
     let unspent = other_unspent(leases);
-    let can_admit = if is_unseen {
-        if busy_local > 0 {
-            false
-        } else if machine_active == 0 {
-            true
-        } else if let Ok(r) = room {
-            *r - unspent - expected >= headroom
-        } else {
-            false
-        }
-    } else if busy_local == 0 && machine_active == 0 {
+    let can_admit = if is_unseen && busy_local > 0 {
+        false
+    } else if !require_room_when_empty && busy_local == 0 && machine_active == 0 {
         true
     } else if let Ok(r) = room {
         *r - unspent - expected >= headroom
@@ -358,6 +351,7 @@ pub(super) fn admit_decision(
     Ok(Some(expected))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn retry_admit_decision(
     leases: &LeaseFile,
     peaks: &PeakFile,
@@ -366,11 +360,12 @@ pub(super) fn retry_admit_decision(
     headroom: i128,
     wait_elapsed: Duration,
     max_wait: Duration,
+    require_room_when_empty: bool,
 ) -> io::Result<Option<i128>> {
     let expected = peaks.expected(key).unwrap_or(RESERVE);
     let machine_active = leases.leases.len();
     let unspent = other_unspent(leases);
-    let can_admit = if machine_active == 0 {
+    let can_admit = if !require_room_when_empty && machine_active == 0 {
         true
     } else if let Ok(r) = room {
         *r - unspent - expected >= headroom
@@ -396,6 +391,7 @@ pub(super) fn guarded_admit_decision(
     room: Result<i128, String>,
     headroom: i128,
     what: &str,
+    require_room_when_empty: bool,
 ) -> Result<i128, String> {
     let free = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
     let expected = peaks.expected(key).unwrap_or(RESERVE);
@@ -408,7 +404,7 @@ pub(super) fn guarded_admit_decision(
             expected >> 30
         ));
     }
-    if !leases.leases.is_empty() && available - expected < headroom {
+    if (require_room_when_empty || !leases.leases.is_empty()) && available - expected < headroom {
         return Err(format!(
             "{what}: {}G free after reservations, under {}G reserve",
             (available - expected) >> 30,
@@ -429,6 +425,7 @@ struct MemoryState {
 pub struct Pool {
     key: String,
     backend: Arc<Backend>,
+    shared: bool,
 }
 
 /// RAII handle for one active reservation lease.
@@ -500,9 +497,11 @@ impl Pool {
     }
 
     pub fn machine_for_key(key: String) -> Self {
+        let (backend, shared) = dir::resolve_backend();
         Pool {
             key,
-            backend: Arc::new(dir::resolve_backend()),
+            backend: Arc::new(backend),
+            shared,
         }
     }
 
@@ -510,6 +509,7 @@ impl Pool {
         Pool {
             key,
             backend: Arc::new(Backend::Dir(dir)),
+            shared: true,
         }
     }
 
@@ -517,6 +517,7 @@ impl Pool {
         Pool {
             key,
             backend: Arc::new(Backend::Socket(socket)),
+            shared: true,
         }
     }
 
@@ -524,6 +525,7 @@ impl Pool {
         Pool {
             key,
             backend: Arc::new(Backend::Memory(Mutex::new(MemoryState::default()))),
+            shared: false,
         }
     }
 
@@ -608,6 +610,7 @@ impl Pool {
                 req.busy_local,
                 req.wait_elapsed,
                 req.max_wait,
+                self.shared,
             )?
             else {
                 return Ok(None);
@@ -635,10 +638,11 @@ impl Pool {
     }
 
     /// Capacity-checked admission for a solo/retry or standalone evaluation
-    /// (used for stopped retries and proof evaluations). Checks `req.room`,
-    /// active reservations across all pools, and `req.headroom`; only admits
-    /// unconditionally when `machine_active == 0` (truly alone on the host).
-    /// Fails closed with [`io::ErrorKind::TimedOut`] at `req.max_wait`.
+    /// (used for stopped retries and proof evaluations). Shared pools always
+    /// require `room - unspent - expected >= headroom` (and fail closed when
+    /// `room` is unknown) even when empty, while dedicated single-job pools
+    /// admit one task when `machine_active == 0`. Fails closed with
+    /// [`io::ErrorKind::TimedOut`] at `req.max_wait`.
     pub fn try_acquire_retry(&self, req: &Admit<'_>) -> io::Result<Option<LeaseGuard>> {
         if let Backend::Socket(sock) = &*self.backend {
             return self.acquire_via_socket(
@@ -670,6 +674,7 @@ impl Pool {
                 req.headroom,
                 req.wait_elapsed,
                 req.max_wait,
+                self.shared,
             )?
             else {
                 return Ok(None);
@@ -784,11 +789,18 @@ impl Pool {
         let owner_uid = current_creds().map(|c| c.euid);
         let now = now_ms();
         let res = self.with_state(true, |leases, peaks| {
-            let expected =
-                match guarded_admit_decision(leases, peaks, &self.key, room, headroom, what) {
-                    Ok(expected) => expected,
-                    Err(msg) => return Ok(Err(msg)),
-                };
+            let expected = match guarded_admit_decision(
+                leases,
+                peaks,
+                &self.key,
+                room,
+                headroom,
+                what,
+                self.shared,
+            ) {
+                Ok(expected) => expected,
+                Err(msg) => return Ok(Err(msg)),
+            };
             let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
             leases.leases.push(LeaseRecord {
                 id: id.clone(),
@@ -1457,7 +1469,7 @@ Groups:\t100 997 998
             (&creds_user, Some(OsStr::new("1")), None),
             (&creds_user, None, Some(OsStr::new("self-hosted"))),
         ] {
-            let b = resolve_machine_backend(
+            let (b, shared) = resolve_machine_backend(
                 &absent_socket,
                 creds,
                 slot,
@@ -1465,8 +1477,8 @@ Groups:\t100 997 998
                 std::slice::from_ref(&fallback),
             );
             assert!(
-                matches!(b, Backend::Unavailable(_)),
-                "expected Unavailable for euid={} slot={slot:?} runner={runner:?}, got {b:?}",
+                shared && matches!(b, Backend::Unavailable(_)),
+                "expected shared Unavailable for euid={} slot={slot:?} runner={runner:?}, got {b:?}",
                 creds.euid
             );
             assert!(!fallback.exists());
@@ -1483,31 +1495,34 @@ Groups:\t100 997 998
             (&creds_user, Some(OsStr::new("1")), None),
             (&creds_user, None, Some(OsStr::new("self-hosted"))),
         ] {
-            let b = resolve_machine_backend(
+            let (b, shared) = resolve_machine_backend(
                 &sock,
                 creds,
                 slot,
                 runner,
                 std::slice::from_ref(&fallback),
             );
-            assert!(matches!(b, Backend::Socket(ref p) if p == &sock), "{b:?}");
+            assert!(
+                shared && matches!(b, Backend::Socket(ref p) if p == &sock),
+                "{b:?}"
+            );
         }
 
         // Regular non-socket file or world-writable socket parent fails closed without fallback.
         let fake_sock = tmp.path().join("regular-not-sock");
         fs::write(&fake_sock, b"not-a-socket").unwrap();
-        let b = resolve_machine_backend(
+        let (b, shared) = resolve_machine_backend(
             &fake_sock,
             &creds_user,
             None,
             None,
             std::slice::from_ref(&fallback),
         );
-        assert!(matches!(b, Backend::Unavailable(_)), "{b:?}");
+        assert!(shared && matches!(b, Backend::Unavailable(_)), "{b:?}");
         assert!(!fallback.exists());
 
         // Dedicated single-user host (e.g. github-hosted) uses private fallback.
-        let dedicated = resolve_machine_backend(
+        let (dedicated, shared) = resolve_machine_backend(
             &absent_socket,
             &creds_user,
             None,
@@ -1515,8 +1530,75 @@ Groups:\t100 997 998
             std::slice::from_ref(&fallback),
         );
         assert!(
-            matches!(dedicated, Backend::Dir(ref p) if p == &fallback),
+            !shared && matches!(dedicated, Backend::Dir(ref p) if p == &fallback),
             "{dedicated:?}"
         );
+    }
+
+    #[test]
+    fn shared_pool_enforces_headroom_on_first_lease_while_dedicated_pool_allows_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let warm = Pool::in_dir(dir.path().to_path_buf(), "warm:apart".into());
+        let unseen = Pool::in_dir(dir.path().to_path_buf(), "unseen:apart".into());
+        warm.record_peak(4 * G);
+
+        fn admit(room: &Result<i128, String>, elapsed: Duration) -> Admit<'_> {
+            Admit {
+                room,
+                headroom: 2 * G,
+                busy_local: 0,
+                side_cap: 2,
+                wait_elapsed: elapsed,
+                max_wait: Duration::from_secs(5),
+            }
+        }
+        let short = Ok(5 * G);
+        let unknown: Result<i128, String> = Err("unknown".into());
+        assert!(
+            warm.try_acquire_guarded(Ok(5 * G), 2 * G, "bulk eval")
+                .is_err()
+        );
+        for r in [&short, &unknown] {
+            for pool in [&warm, &unseen] {
+                assert!(
+                    pool.try_acquire(&admit(r, Duration::ZERO))
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    pool.try_acquire(&admit(r, Duration::from_secs(5)))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
+            assert!(
+                warm.try_acquire_retry(&admit(r, Duration::ZERO))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                warm.try_acquire_retry(&admit(r, Duration::from_secs(5)))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+
+        let dedicated = Pool::ephemeral("solo:apart".into());
+        for r in [Ok(3 * G), Err("unknown".into())] {
+            assert!(
+                dedicated
+                    .try_acquire(&admit(&r, Duration::ZERO))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                dedicated
+                    .try_acquire_retry(&admit(&r, Duration::ZERO))
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 }

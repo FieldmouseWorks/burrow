@@ -272,34 +272,46 @@ pub(super) fn resolve_machine_backend(
     heavy_slot: Option<&OsStr>,
     runner_env: Option<&OsStr>,
     private_fallbacks: &[PathBuf],
-) -> Backend {
+) -> (Backend, bool) {
     match fs::symlink_metadata(socket_path) {
         Ok(_) => match super::daemon::validate_socket_path(socket_path) {
-            Ok(()) => return Backend::Socket(socket_path.to_path_buf()),
+            Ok(()) => return (Backend::Socket(socket_path.to_path_buf()), true),
             Err(why) => {
-                return Backend::Unavailable(format!("{}: {why}", socket_path.display()));
+                return (
+                    Backend::Unavailable(format!("{}: {why}", socket_path.display())),
+                    true,
+                );
             }
         },
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            return Backend::Unavailable(format!("{}: {e}", socket_path.display()));
+            return (
+                Backend::Unavailable(format!("{}: {e}", socket_path.display())),
+                true,
+            );
         }
         Err(_) => {}
     }
 
     if requires_shared_machine_dir(creds.euid, heavy_slot, runner_env) {
-        return Backend::Unavailable(format!(
-            "{} is absent on a shared or dynamic-user host; refusing isolated per-user fallback",
-            socket_path.display()
-        ));
+        return (
+            Backend::Unavailable(format!(
+                "{} is absent on a shared or dynamic-user host; refusing isolated per-user fallback",
+                socket_path.display()
+            )),
+            true,
+        );
     }
 
     match private_fallbacks
         .iter()
         .find_map(|dir| try_private_dir(dir, creds))
     {
-        Some(dir) => Backend::Dir(dir),
-        None => Backend::Unavailable(
-            "no safe writable evaluation reservation directory is available".into(),
+        Some(dir) => (Backend::Dir(dir), false),
+        None => (
+            Backend::Unavailable(
+                "no safe writable evaluation reservation directory is available".into(),
+            ),
+            false,
         ),
     }
 }
@@ -313,22 +325,27 @@ pub(super) fn resolve_machine_backend(
 /// requires the trusted coordinator socket `/run/burrow-eval/reserve.sock` and
 /// fails closed if absent or invalid. On dedicated single-user hosts without
 /// the coordinator socket, uses a private per-user directory.
-pub(super) fn resolve_backend() -> Backend {
+pub(super) fn resolve_backend() -> (Backend, bool) {
     if let Some(sock) = env::var_os("BURROW_EVAL_SOCKET").filter(|v| !v.is_empty()) {
-        return Backend::Socket(PathBuf::from(sock));
+        return (Backend::Socket(PathBuf::from(sock)), true);
     }
     if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Backend::Dir(PathBuf::from(dir));
+        return (Backend::Dir(PathBuf::from(dir)), true);
     }
     if env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some() {
+        let shared = env::var_os("HEAVY_SLOT").is_some_and(|v| !v.is_empty())
+            || env::var_os("RUNNER_ENVIRONMENT").is_some_and(|v| v == "self-hosted");
         return match env::var_os("RUNNER_TEMP").filter(|v| !v.is_empty()) {
-            Some(t) => Backend::Dir(PathBuf::from(t).join("eval-state")),
-            None => Backend::Memory(Mutex::new(MemoryState::default())),
+            Some(t) => (Backend::Dir(PathBuf::from(t).join("eval-state")), shared),
+            None => (Backend::Memory(Mutex::new(MemoryState::default())), shared),
         };
     }
     let Some(creds) = current_creds() else {
-        return Backend::Unavailable(
-            "cannot read current process credentials for evaluation reservation state".into(),
+        return (
+            Backend::Unavailable(
+                "cannot read current process credentials for evaluation reservation state".into(),
+            ),
+            true,
         );
     };
     let mut fallbacks = Vec::new();

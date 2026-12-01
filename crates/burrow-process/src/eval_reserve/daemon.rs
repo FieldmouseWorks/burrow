@@ -349,6 +349,7 @@ impl DaemonState {
             busy_local,
             wait_elapsed,
             max_wait,
+            true,
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
@@ -379,6 +380,7 @@ impl DaemonState {
             eff_headroom,
             wait_elapsed,
             max_wait,
+            true,
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
@@ -399,7 +401,15 @@ impl DaemonState {
             return resp;
         }
         let (room, eff_headroom) = self.resolve_room_and_headroom(client_room, headroom);
-        match guarded_admit_decision(&self.leases, &self.peaks, key, room, eff_headroom, what) {
+        match guarded_admit_decision(
+            &self.leases,
+            &self.peaks,
+            key,
+            room,
+            eff_headroom,
+            what,
+            true,
+        ) {
             Ok(expected) => self.insert_lease(peer, key, expected, now),
             Err(message) => Response::Refused { message },
         }
@@ -1150,6 +1160,103 @@ mod tests {
         assert!(matches!(
             daemon.handle(uid_capped, try_req("cap:overflow", 2 * G, None)),
             Response::Error { ref kind, .. } if kind == "permission_denied"
+        ));
+    }
+
+    #[test]
+    fn socket_daemon_enforces_headroom_for_first_lease_on_shared_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 16777216 kB\nMemAvailable: 5242880 kB\n",
+        )
+        .unwrap();
+        let mut daemon = DaemonState::open(
+            &state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo.clone()),
+            },
+        )
+        .unwrap();
+        let host = PeerCred {
+            pid: std::process::id(),
+            uid: 1000,
+        };
+        assert!(matches!(
+            daemon.handle(
+                host,
+                Request::RecordPeak {
+                    key: "warm:apart".into(),
+                    lease_id: None,
+                    peak: 4 * G
+                }
+            ),
+            Response::Ok
+        ));
+        let retry_req = |key: &str, elapsed| Request::TryAcquireRetry {
+            key: key.to_owned(),
+            headroom: 2 * G,
+            wait_elapsed_ms: elapsed,
+            max_wait_ms: 5000,
+            room: None,
+        };
+        let acq_req = |key: &str, elapsed| {
+            let mut r = try_req(key, 2 * G, None);
+            if let Request::TryAcquire {
+                ref mut wait_elapsed_ms,
+                ..
+            } = r
+            {
+                *wait_elapsed_ms = elapsed;
+            }
+            r
+        };
+        for check in [0u8, 1] {
+            if check == 1 {
+                fs::remove_file(&meminfo).unwrap();
+            }
+            for key in ["cold:apart", "warm:apart"] {
+                assert!(matches!(
+                    daemon.handle(host, acq_req(key, 0)),
+                    Response::Wait
+                ));
+                assert!(matches!(
+                    daemon.handle(host, acq_req(key, 5000)),
+                    Response::Error { ref kind, .. } if kind == "timed_out"
+                ));
+            }
+            assert!(matches!(
+                daemon.handle(host, retry_req("warm:apart", 0)),
+                Response::Wait
+            ));
+            assert!(matches!(
+                daemon.handle(host, retry_req("warm:apart", 5000)),
+                Response::Error { ref kind, .. } if kind == "timed_out"
+            ));
+            assert!(matches!(
+                daemon.handle(
+                    host,
+                    Request::TryAcquireGuarded {
+                        key: "whole:whole".into(),
+                        headroom: 2 * G,
+                        what: "bulk".into(),
+                        room: None
+                    }
+                ),
+                Response::Refused { .. }
+            ));
+        }
+        fs::write(
+            &meminfo,
+            "MemTotal: 16777216 kB\nMemAvailable: 7340032 kB\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            daemon.handle(host, acq_req("cold:apart", 0)),
+            Response::Acquired { .. }
         ));
     }
 }
