@@ -32,16 +32,19 @@
 //! - `burrow-proof work CONFIG ID` is a run's worker ([`work`]), as
 //!   another user, in a unit of its own, whose exit is the verdict.
 
+pub mod blame;
 pub mod comment;
 pub mod end;
-pub mod eval;
 pub mod fence;
+pub mod inputs;
 pub mod plugin;
 pub mod producer;
 pub mod run;
 pub mod start;
+pub mod strikes;
 pub mod tools;
 pub mod trees;
+pub mod turns;
 pub mod work;
 
 use std::collections::BTreeMap;

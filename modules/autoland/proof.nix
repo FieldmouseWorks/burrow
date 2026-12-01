@@ -91,6 +91,17 @@ in
       '';
     };
 
+    nixJobs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 3;
+      description = ''
+        How many derivations a proof's build has Nix build at once in its
+        heavy slot (heavy's `--nix-jobs`, which divides the slot's threads
+        among them): the VM tests a proof runs, side by side. 1 is one at a
+        time, as every heavy run builds.
+      '';
+    };
+
     timeoutMinutes = lib.mkOption {
       type = lib.types.ints.positive;
       default = autoland.proofTimeoutMinutes;
@@ -118,7 +129,18 @@ in
         systemctl = "${config.systemd.package}/bin/systemctl";
         timeout = cfg.timeoutMinutes * 60;
         nix = "${config.nix.package}/bin";
-        heavy = if config.burrow.cpu.enable then [ "${config.burrow.tools.heavy}/bin/heavy" "--" ] else null;
+        # A build's worker holds one slot from its first nix call to its
+        # end (work.rs, `hold`), with nixJobs derivations at once.
+        heavy =
+          if config.burrow.cpu.enable then
+            [
+              "${config.burrow.tools.heavy}/bin/heavy"
+              "--nix-jobs"
+              (toString cfg.nixJobs)
+              "--"
+            ]
+          else
+            null;
         # The unit's own /var/tmp (PrivateTmp, which DynamicUser brings),
         # gone when the unit is: a run's clone and its home.
         trees = "/var/tmp";

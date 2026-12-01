@@ -591,6 +591,13 @@ pub static SETTINGS: &[Setting] = &[
         "How long a proof build or run the flow's proof plugin does itself may take, a heavy slot's wait included: its proof_timeout in the flow configuration. A repo may set its own.",
     ),
     flake(
+        "autoland.plugins.proof.nixJobs",
+        &Kind::Count { min: 1 },
+        Is("3"),
+        "autoland",
+        "How many derivations a proof's build has Nix build at once in its heavy slot (the VM tests it runs, side by side), each with its part of the slot's threads; 1 is one at a time.",
+    ),
+    flake(
         "autoland.baselinePerPass",
         &Kind::Count { min: 1 },
         Is("2"),
