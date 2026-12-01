@@ -41,8 +41,13 @@ struct State {
     /// Each key's runs let in and not ended yet.
     running: HashMap<String, u32>,
     /// Keys whose latest strike update or clear could not be persisted; fail
-    /// closed until a later save or clear succeeds on disk.
+    /// closed until every missed strike or clear is durably recorded, cleared,
+    /// or reconciled.
     unrecorded: HashMap<String, String>,
+    /// Run ids (or `""` for anonymous `add` calls) whose strike updates could
+    /// not be durably persisted, so sibling strike writes never clear
+    /// fail-closed state while missed runs remain uncounted.
+    strike_pending: HashMap<String, HashSet<String>>,
     /// Keys with published runs whose clear/cleanup did not finish durably:
     /// block new admissions and defer concurrent strike writes (retaining
     /// their run folders) so startup reconciliation replays runs in order.
@@ -61,6 +66,28 @@ impl State {
         let next = now.max(self.last_event_ns.saturating_add(1));
         self.last_event_ns = next;
         next
+    }
+
+    fn mark_strike_failed(&mut self, key: &str, run_id: Option<&str>, err: String) {
+        self.unrecorded.insert(key.into(), err);
+        self.strike_pending
+            .entry(key.into())
+            .or_default()
+            .insert(run_id.unwrap_or("").into());
+    }
+
+    fn resolve_recorded_strikes(&mut self, key: &str, persisted_ids: &[String]) {
+        if let Some(pending) = self.strike_pending.get_mut(key) {
+            pending.retain(|missed| {
+                missed.is_empty() || !persisted_ids.iter().any(|seen| seen == missed)
+            });
+            if pending.is_empty() {
+                self.strike_pending.remove(key);
+            }
+        }
+        if !self.strike_pending.contains_key(key) && !self.clear_pending.contains_key(key) {
+            self.unrecorded.remove(key);
+        }
     }
 }
 
@@ -240,6 +267,11 @@ impl Strikes {
                 .get(key)
                 .cloned()
                 .unwrap_or_else(|| "a previous verdict clear did not complete".into());
+            state
+                .strike_pending
+                .entry(key.into())
+                .or_default()
+                .insert(run_id.unwrap_or("").into());
             let stamp = state.next_event_ns();
             on_defer(stamp);
             eprintln!(
@@ -257,7 +289,7 @@ impl Strikes {
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     self.path(key).display()
                 );
-                state.unrecorded.insert(key.into(), e.clone());
+                state.mark_strike_failed(key, run_id, e.clone());
                 self.prune();
                 return Err(e);
             }
@@ -265,7 +297,21 @@ impl Strikes {
         if let Some(id) = run_id
             && prev.ids.iter().any(|seen| seen == id)
         {
-            state.unrecorded.remove(key);
+            if state.strike_pending.contains_key(key) {
+                if let Err(e) = sync_dir(&self.dir) {
+                    let err = format!("{}: {e}", self.dir.display());
+                    let stamp = state.next_event_ns();
+                    on_defer(stamp);
+                    eprintln!(
+                        "burrow-proof: {}: failed to sync strike count: {e}",
+                        self.dir.display()
+                    );
+                    state.mark_strike_failed(key, run_id, err.clone());
+                    self.prune();
+                    return Err(err);
+                }
+                state.resolve_recorded_strikes(key, &prev.ids);
+            }
             self.prune();
             return Ok(());
         }
@@ -286,20 +332,21 @@ impl Strikes {
             });
         let res = match kept {
             Ok(()) => {
-                state.unrecorded.remove(key);
+                state.resolve_recorded_strikes(key, &count.ids);
                 Ok(())
             }
             Err(e) => {
                 // Uncounted, the head would be asked again for ever: said
                 // where the machine's failures are looked for, and keep `key`
-                // blocked from new admissions until a later save or clear.
+                // blocked from new admissions until every missed run is included
+                // or cleared.
                 let stamp = state.next_event_ns();
                 on_defer(stamp);
                 eprintln!(
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     path.display()
                 );
-                state.unrecorded.insert(key.into(), e.clone());
+                state.mark_strike_failed(key, run_id, e.clone());
                 Err(e)
             }
         };
@@ -391,6 +438,7 @@ impl Strikes {
             }
         }
         if !state.clear_pending.contains_key(key) {
+            state.strike_pending.remove(key);
             state.unrecorded.remove(key);
         }
         Ok(())
@@ -737,5 +785,80 @@ mod tests {
         let (errored, strike_stamp) = done_rx.recv().unwrap();
         assert!(errored);
         assert!(commit_stamp < strike_stamp);
+    }
+
+    #[test]
+    fn sibling_strike_write_does_not_clear_fail_closed_state_for_missed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+
+        // 1. Admit LIMIT concurrent runs; one strike fails to persist while
+        // the others succeed and record only their own run ids.
+        let a1 = strikes.admit("k", "abcdef123456").unwrap();
+        let a2 = strikes.admit("k", "abcdef123456").unwrap();
+        let a3 = strikes.admit("k", "abcdef123456").unwrap();
+
+        burrow_test::permissions(dir.path(), 0o500);
+        assert!(strikes.record_run("k", "run-1", Some("oom")).is_err());
+        burrow_test::permissions(dir.path(), 0o700);
+        drop(a1);
+
+        strikes.record_run("k", "run-2", Some("oom")).unwrap();
+        drop(a2);
+        strikes.record_run("k", "run-3", Some("oom")).unwrap();
+        drop(a3);
+
+        assert_eq!(strikes.count("k").runs, 2);
+        assert!(
+            strikes
+                .admit("k", "abcdef123456")
+                .err()
+                .unwrap()
+                .contains("wasn't saved")
+        );
+
+        // Idempotent duplicate of an already-recorded sibling still keeps `k` blocked.
+        strikes.record_run("k", "run-2", Some("dup")).unwrap();
+        assert!(
+            strikes
+                .admit("k", "abcdef123456")
+                .err()
+                .unwrap()
+                .contains("wasn't saved")
+        );
+
+        // Recording the missed run clears `unrecorded` and restores normal LIMIT check.
+        strikes.record_run("k", "run-1", Some("oom")).unwrap();
+        assert_eq!(strikes.count("k").runs, 3);
+        assert!(
+            strikes
+                .admit("k", "abcdef123456")
+                .err()
+                .unwrap()
+                .contains("3 runs on abcdef123456 gave no verdict")
+        );
+
+        // 2. Anonymous `add()` failure cannot be cleared by a sibling `add()`, only by `clear()`.
+        burrow_test::permissions(dir.path(), 0o500);
+        assert!(strikes.add("anon", Some("oom")).is_err());
+        burrow_test::permissions(dir.path(), 0o700);
+        strikes.add("anon", Some("later")).unwrap();
+        assert!(
+            strikes
+                .admit("anon", "abcdef123456")
+                .err()
+                .unwrap()
+                .contains("wasn't saved")
+        );
+        strikes.clear("anon").unwrap();
+        assert!(strikes.admit("anon", "abcdef123456").is_ok());
+
+        // 3. `0o300` sync failure after persisting `r1` recovers once `r2` durably writes & syncs.
+        burrow_test::permissions(dir.path(), 0o300);
+        assert!(strikes.record_run("sync-key", "r1", Some("oom")).is_err());
+        burrow_test::permissions(dir.path(), 0o700);
+        strikes.record_run("sync-key", "r2", Some("oom")).unwrap();
+        assert_eq!(strikes.count("sync-key").runs, 2);
+        assert!(strikes.admit("sync-key", "abcdef123456").is_ok());
     }
 }
