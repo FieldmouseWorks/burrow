@@ -240,28 +240,36 @@ impl Strikes {
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) -> Result<(), String> {
+        self.clear_with(key, sync_dir)
+    }
+
+    fn clear_with(
+        &self,
+        key: &str,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), String> {
         let mut state = self.lock();
         let path = self.path(key);
         match fs::remove_file(&path) {
-            Ok(()) => {
-                if let Ok(dir) = fs::File::open(&self.dir) {
-                    let _ = dir.sync_all();
-                }
-                state.unrecorded.remove(key);
-                Ok(())
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                state.unrecorded.remove(key);
-                Ok(())
-            }
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 eprintln!(
                     "burrow-proof: {}: failed to clear strike count: {e}",
                     path.display()
                 );
-                Err(format!("{}: {e}", path.display()))
+                return Err(format!("{}: {e}", path.display()));
             }
         }
+        sync(&self.dir).map_err(|e| {
+            eprintln!(
+                "burrow-proof: {}: failed to sync cleared strike count: {e}",
+                self.dir.display()
+            );
+            format!("{}: {e}", self.dir.display())
+        })?;
+        state.unrecorded.remove(key);
+        Ok(())
     }
 
     /// Counts no run has touched in [`KEEP`], gone.
@@ -294,6 +302,10 @@ fn stale(path: &Path) -> bool {
                 .duration_since(t)
                 .is_ok_and(|age| age > KEEP)
         })
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -453,5 +465,42 @@ mod tests {
                 ids: vec!["run-3".into()],
             }
         );
+    }
+
+    #[test]
+    fn clear_propagates_directory_open_and_sync_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+        strikes.add("k", Some("oom")).unwrap();
+
+        // Directory is searchable and writable for unlink, but unreadable for File::open/sync_all.
+        burrow_test::permissions(dir.path(), 0o300);
+        let first = strikes.clear("k");
+        let gone = !dir.path().join("k").exists();
+        let retry_while_unreadable = strikes.clear("k");
+        burrow_test::permissions(dir.path(), 0o700);
+
+        assert!(first.is_err());
+        assert!(gone);
+        assert!(retry_while_unreadable.is_err());
+        strikes.clear("k").unwrap();
+
+        // Sync failures also preserve `unrecorded` fail-closed state until a synced clear succeeds.
+        let broke = dir.path().join("broke");
+        let unrecorded = Strikes::open(&broke).unwrap();
+        fs::remove_dir_all(&broke).unwrap();
+        assert!(unrecorded.add("m", Some("oom")).is_err());
+        assert!(unrecorded.clear("m").is_err());
+
+        fs::create_dir_all(&broke).unwrap();
+        let err = unrecorded
+            .clear_with("m", |_| Err(io::Error::other("sync failed")))
+            .unwrap_err();
+        assert!(err.contains("sync failed"), "{err}");
+        let why = unrecorded.admit("m", "abcdef123456").err().unwrap();
+        assert!(why.contains("wasn't saved"), "{why}");
+
+        unrecorded.clear("m").unwrap();
+        assert!(unrecorded.admit("m", "abcdef123456").is_ok());
     }
 }

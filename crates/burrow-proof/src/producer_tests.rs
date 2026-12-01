@@ -1920,5 +1920,56 @@ fn reconcile_distinguishes_committed_published_and_uncommitted_withdrawn_run_fol
     assert_eq!(strikes.count(&key_wd).runs, 1);
 }
 
+#[test]
+fn prove_retains_published_run_when_strike_clear_dir_sync_fails() {
+    let r = rig();
+    top_up_github(&r);
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    r.units.0.lock().unwrap().printed = "burrow-proof: oom during eval\n".into();
+    r.script(&vec![Ended::Exited(BROKE); (strikes::LIMIT - 1) as usize]);
+    for _ in 1..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+
+    // Keep state/broke searchable and writable for admit()/unlink, but unreadable so File::open
+    // fails during clear()'s directory sync after publish::complete publishes the verdict.
+    let broke_dir = r.cfg.state.join("broke");
+    burrow_test::permissions(&broke_dir, 0o300);
+    r.units.0.lock().unwrap().printed = "built\n".into();
+    r.script(&[Ended::Exited(PASSED)]);
+    let ans = r.ask(&request("proof", &r.head, &r.tree, &["agents"]));
+    let strike_removed = !broke_dir.join(&key).exists();
+    let retained: Vec<_> = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    let retry_err = restarted.reconcile();
+    burrow_test::permissions(&broke_dir, 0o700);
+
+    let ans = ans.unwrap();
+    assert_eq!(ans["results"][0]["verdict"], "pass", "{ans:?}");
+    assert!(strike_removed);
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    assert!(retry_err.is_err());
+    assert!(retained[0].exists());
+
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!retained[0].exists());
+    assert_eq!(
+        strikes::Strikes::open(&broke_dir).unwrap().count(&key).runs,
+        0
+    );
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;
