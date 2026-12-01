@@ -112,6 +112,24 @@ pub fn reconcile<T: Signable>(
     reconcile_with::<T>(api, records, signer, &mut |_, _| Ok(()))
 }
 
+/// Lookup reporting whether a record id ended as [`End::Published`].
+pub type Published<'a> = dyn Fn(&str) -> std::io::Result<bool> + 'a;
+
+/// Like [`reconcile`], then runs `after` with a lookup reporting whether a
+/// record id ended as [`End::Published`], keeping record reads confined to
+/// startup reconciliation.
+pub fn reconcile_and<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    after: &mut dyn FnMut(&Published<'_>) -> Result<(), String>,
+) -> Result<usize, String> {
+    let finished = reconcile::<T>(api, records, signer)?;
+    let published = |id: &str| Ok(records.end_of(id)? == Some(End::Published));
+    after(&published)?;
+    Ok(finished)
+}
+
 /// What [`reconcile_with`] finishes for a committed record before its
 /// check run.
 pub type Before<'a, T> = dyn FnMut(&mut dyn Api, &Record<T>) -> Result<(), String> + 'a;

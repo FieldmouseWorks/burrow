@@ -1721,5 +1721,204 @@ fn reconcile_is_idempotent_when_an_already_counted_run_folder_survives() {
     );
 }
 
+fn top_up_github(r: &Rig) {
+    let mut fake = r.github.0.lock().unwrap();
+    fake.on(
+        "GET",
+        &format!("repos/{REPO}/git/commits/{}", r.head),
+        (0..8)
+            .map(|_| ok(200, json!({"tree": {"sha": r.tree}}), &[]))
+            .collect(),
+    )
+    .on(
+        "POST",
+        &format!("repos/{REPO}/check-runs"),
+        (0..8).map(|_| ok(201, json!({"id": 7}), &[])).collect(),
+    )
+    .on(
+        "PATCH",
+        &format!("repos/{REPO}/check-runs/7"),
+        (0..8).map(|_| ok(200, json!({}), &[])).collect(),
+    );
+}
+
+#[test]
+fn reconcile_clears_strikes_and_does_not_count_published_run_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = rig();
+    top_up_github(&r);
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    r.units.0.lock().unwrap().printed = "burrow-proof: oom during eval\n".into();
+    r.script(&vec![Ended::Exited(BROKE); (strikes::LIMIT - 1) as usize]);
+    for _ in 1..strikes::LIMIT {
+        r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+            .unwrap_err();
+    }
+
+    // Keep state/broke readable for admit() but unwritable so clear() fails
+    // after publish::complete publishes the verdict and the run folder remains.
+    let broke_dir = r.cfg.state.join("broke");
+    burrow_test::permissions(&broke_dir, 0o500);
+    r.units.0.lock().unwrap().printed = "built\n".into();
+    r.script(&[Ended::Exited(PASSED)]);
+    let ans = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    burrow_test::permissions(&broke_dir, 0o700);
+    assert_eq!(ans["results"][0]["verdict"], "pass", "{ans:?}");
+
+    let retained: Vec<_> = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    let run_dir = &retained[0];
+    assert!(run_dir.join(SPEC).is_file());
+    assert_eq!(
+        std::fs::metadata(run_dir.join("record"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        strikes::Strikes::open(&broke_dir).unwrap().count(&key).runs,
+        strikes::LIMIT - 1
+    );
+
+    // Restarting reconciles the retained run folder as already published:
+    // removes it, clears prior strikes instead of adding one, and admits more.
+    let shared = r.github.clone();
+    let restarted = Arc::new(
+        Producer::new(
+            r.cfg.clone(),
+            Box::new(move || Box::new(shared.clone())),
+            Box::new(r.units.clone()),
+            Signer::for_tests(PRODUCER, SECRET),
+        )
+        .unwrap(),
+    );
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!run_dir.exists());
+    assert_eq!(
+        strikes::Strikes::open(&broke_dir).unwrap().count(&key).runs,
+        0
+    );
+
+    r.script(&[Ended::Exited(PASSED)]);
+    let server = Server::bind(
+        &r.cfg.socket,
+        Controller(rustix::process::getuid().as_raw()),
+    )
+    .unwrap();
+    let served_p = restarted.clone();
+    let t = thread::spawn(move || {
+        server
+            .once(&|req: Request, w: &Work| served_p.handle(req, w))
+            .unwrap();
+    });
+    let mut out = Vec::new();
+    plugin(&r.cfg)
+        .answer(
+            &mut request("proof", &r.head, &r.tree, &["agents"])
+                .to_string()
+                .as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+    t.join().unwrap();
+    let next_val: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(next_val["results"][0]["verdict"], "pass", "{next_val:?}");
+}
+
+fn seed_run_folder(r: &Rig, run_name: &str, check: &str, recipe: Recipe, rec_id: &str) -> PathBuf {
+    let dir = r.cfg.run(run_name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(SPEC),
+        serde_json::to_vec(&Spec {
+            mode: Mode::Proof,
+            repo: REPO.into(),
+            head: r.head.clone(),
+            tree: r.tree.clone(),
+            check: check.into(),
+            recipe,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("record"), rec_id.as_bytes()).unwrap();
+    dir
+}
+
+#[test]
+fn reconcile_distinguishes_committed_published_and_uncommitted_withdrawn_run_folders() {
+    let r = rig();
+    top_up_github(&r);
+    let recipe_pub = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key_pub = strikes::Strikes::key(REPO, &r.head, "agents", &recipe_pub);
+    let recipe_wd = Recipe::Run(vec!["bash".into(), "-c".into(), "make gate".into()]);
+    let key_wd = strikes::Strikes::key(REPO, &r.head, "gate", &recipe_wd);
+
+    let strikes = strikes::Strikes::open(&r.cfg.state.join("broke")).unwrap();
+    for _ in 0..2 {
+        strikes.add(&key_pub, Some("earlier failure")).unwrap();
+    }
+    let records = Records::open(&r.cfg.state.join("records")).unwrap();
+    let proof_for = |check: &str, recipe: Recipe| Proof {
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: check.into(),
+        recipe,
+        passed: true,
+        log: "a".repeat(64),
+    };
+
+    let mut rec_pub = records
+        .begin::<Proof>(Target {
+            repo: REPO.into(),
+            head: r.head.clone(),
+            check: "agents".into(),
+        })
+        .unwrap();
+    publish::start(&mut r.github.clone(), &records, &mut rec_pub).unwrap();
+    records
+        .keep(&mut rec_pub, proof_for("agents", recipe_pub.clone()))
+        .unwrap();
+    records.commit(&mut rec_pub).unwrap();
+    let committed_run = seed_run_folder(&r, "committed-run", "agents", recipe_pub, rec_pub.id());
+
+    let mut rec_wd = records
+        .begin::<Proof>(Target {
+            repo: REPO.into(),
+            head: r.head.clone(),
+            check: "gate".into(),
+        })
+        .unwrap();
+    publish::start(&mut r.github.clone(), &records, &mut rec_wd).unwrap();
+    records
+        .keep(&mut rec_wd, proof_for("gate", recipe_wd.clone()))
+        .unwrap();
+    let withdrawn_run = seed_run_folder(&r, "withdrawn-run", "gate", recipe_wd, rec_wd.id());
+
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 2);
+    assert!(!committed_run.exists());
+    assert!(!withdrawn_run.exists());
+    assert_eq!(strikes.count(&key_pub).runs, 0);
+    assert_eq!(strikes.count(&key_wd).runs, 1);
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

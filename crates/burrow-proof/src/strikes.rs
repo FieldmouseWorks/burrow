@@ -239,7 +239,7 @@ impl Strikes {
     }
 
     /// `key`'s build gave a verdict: its count is gone.
-    pub fn clear(&self, key: &str) {
+    pub fn clear(&self, key: &str) -> Result<(), String> {
         let mut state = self.lock();
         let path = self.path(key);
         match fs::remove_file(&path) {
@@ -248,15 +248,18 @@ impl Strikes {
                     let _ = dir.sync_all();
                 }
                 state.unrecorded.remove(key);
+                Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 state.unrecorded.remove(key);
+                Ok(())
             }
             Err(e) => {
                 eprintln!(
                     "burrow-proof: {}: failed to clear strike count: {e}",
                     path.display()
                 );
+                Err(format!("{}: {e}", path.display()))
             }
         }
     }
@@ -317,7 +320,7 @@ mod tests {
         }
         assert_eq!(strikes.count("k").runs, 16 * 8);
         assert!(strikes.admit("k", "abc").is_err());
-        strikes.clear("k");
+        strikes.clear("k").unwrap();
         assert_eq!(strikes.count("k"), Count::default());
     }
 
@@ -381,7 +384,7 @@ mod tests {
         assert!(strikes.admit("other", "abcdef123456").is_ok());
 
         fs::create_dir_all(&broke).unwrap();
-        strikes.clear("k");
+        strikes.clear("k").unwrap();
         assert!(strikes.admit("k", "abcdef123456").is_ok());
     }
 

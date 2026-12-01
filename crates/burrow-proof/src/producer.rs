@@ -114,49 +114,75 @@ impl Producer {
             .ok_or_else(|| "the request was abandoned".into())
     }
 
-    /// At startup: stop every run a restart left, save a strike for each
-    /// interrupted run whose spec reads before clearing its run folder
-    /// (their requests went with it), and finish what a crash left of each
-    /// record: a committed one published from what it holds, any other
-    /// withdrawn. How many records it finished.
+    /// At startup: stop every run a restart left, finish what a crash left of
+    /// each record (committed published, any other withdrawn), then reconcile
+    /// leftover run folders so published verdicts clear strikes while
+    /// interrupted or withdrawn runs count toward the retry limit.
     pub fn reconcile(&self) -> Result<usize, String> {
         for id in self.units.loaded()? {
             self.units.stop(&id)?;
         }
         let runs = self.cfg.state.join("runs");
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
-            paths.push(entry.map_err(|e| e.to_string())?.path());
-        }
-        paths.sort_by_cached_key(|path| {
-            (
-                fs::metadata(path).and_then(|m| m.modified()).ok(),
-                path.clone(),
-            )
-        });
-        for path in paths {
-            let run_id = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let interrupted = fs::read(path.join(SPEC))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
-                .map(|spec| {
-                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
-                    let last = said(&path.join(crate::LOG), &self.cfg.state)
-                        .unwrap_or_else(|| "interrupted by producer restart".into());
-                    (key, last)
+        publish::reconcile_and::<Proof>(
+            &mut *(self.github)(),
+            &self.records,
+            &self.signer,
+            &mut |is_published| {
+                let mut paths = Vec::new();
+                for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
+                    paths.push(entry.map_err(|e| e.to_string())?.path());
+                }
+                paths.sort_by_cached_key(|path| {
+                    (
+                        fs::metadata(path).and_then(|m| m.modified()).ok(),
+                        path.clone(),
+                    )
                 });
-            if let Some((key, last)) = interrupted {
-                self.strikes.record_run(&key, &run_id, Some(&last))?;
-            }
-            fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        if let Ok(dir) = fs::File::open(&runs) {
-            let _ = dir.sync_all();
-        }
-        publish::reconcile::<Proof>(&mut *(self.github)(), &self.records, &self.signer)
+                let mut unverified = Vec::new();
+                let mut published = Vec::new();
+                for path in paths {
+                    if run_record_published(&path, is_published)? {
+                        published.push(path);
+                    } else {
+                        unverified.push(path);
+                    }
+                }
+                for path in unverified {
+                    let run_id = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let interrupted = fs::read(path.join(SPEC))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
+                        .map(|spec| {
+                            let key =
+                                Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                            let last = said(&path.join(crate::LOG), &self.cfg.state)
+                                .unwrap_or_else(|| "interrupted by producer restart".into());
+                            (key, last)
+                        });
+                    if let Some((key, last)) = interrupted {
+                        self.strikes.record_run(&key, &run_id, Some(&last))?;
+                    }
+                    fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                for path in published {
+                    if let Some(spec) = fs::read(path.join(SPEC))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
+                    {
+                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                        self.strikes.clear(&key)?;
+                    }
+                    fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                if let Ok(dir) = fs::File::open(&runs) {
+                    let _ = dir.sync_all();
+                }
+                Ok(())
+            },
+        )
     }
 
     /// One request: its answer, or why there's none.
@@ -344,6 +370,12 @@ impl Producer {
         }
     }
 
+    fn strike_and_remove(&self, key: &str, id: &str, why: Option<&str>) {
+        if self.strikes.record_run(key, id, why).is_ok() {
+            self.remove_run(id);
+        }
+    }
+
     /// One check proved on `head`: its record and check run first, then
     /// the run, then its verdict signed for that commit and published.
     #[allow(clippy::too_many_arguments)]
@@ -398,13 +430,7 @@ impl Producer {
                 said,
             }) => Ok((false, log, said)),
             Ok(ran) => {
-                if self
-                    .strikes
-                    .record_run(&key, &id, ran.said.as_deref())
-                    .is_ok()
-                {
-                    self.remove_run(&id);
-                }
+                self.strike_and_remove(&key, &id, ran.said.as_deref());
                 Err(ran.broke(name))
             }
             // Its run never got as far as an end (its folder, its unit, a
@@ -435,21 +461,27 @@ impl Producer {
         };
         // A verdict that isn't delivered is none to the flow, which asks
         // again: counted, as a run with no verdict is.
-        if let Err(why) = self.records.keep(&mut record, proof) {
-            if self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
-                self.remove_run(&id);
-            }
+        if let Err(why) = self.records.keep(&mut record, proof).and_then(|()| {
+            burrow_process::durable::write_private(
+                self.cfg.run(&id).join(RECORD),
+                record.id().as_bytes(),
+            )
+            .map_err(|e| e.to_string())
+        }) {
+            self.strike_and_remove(&key, &id, Some(&why));
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
         if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
-            if self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
+            let recorded = self.strikes.record_run(&key, &id, Some(&why)).is_ok();
+            if !record.committed() && recorded {
                 self.remove_run(&id);
             }
             return Err(why);
         }
-        self.remove_run(&id);
-        self.strikes.clear(&key);
+        if self.strikes.clear(&key).is_ok() {
+            self.remove_run(&id);
+        }
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -625,6 +657,26 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
     } else {
         line
     })
+}
+
+/// Run folder file recording the `Records` entry id before publication.
+const RECORD: &str = "record";
+
+fn run_record_published(
+    run_dir: &Path,
+    is_published: &dyn Fn(&str) -> std::io::Result<bool>,
+) -> Result<bool, String> {
+    let path = run_dir.join(RECORD);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let rec_id = raw.trim();
+    if rec_id.is_empty() {
+        return Ok(false);
+    }
+    is_published(rec_id).map_err(|e| format!("record {rec_id}: {e}"))
 }
 
 /// OWNER/REPO, as GitHub names them.

@@ -836,3 +836,70 @@ fn a_key_is_its_producers_alone_by_its_mode_and_by_its_acl() {
     assert!(others_may_read(0o400, 1000, Some(&[1, 0, 0, 0]), 1000).is_err());
     assert!(others_may_read(0o400, 1000, Some(&systemd[..10]), 1000).is_err());
 }
+
+#[test]
+fn end_of_and_reconcile_and_distinguish_published_from_withdrawn_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::open(&dir.path().join("records")).unwrap();
+    let signer = Signer::for_tests("kit", SECRET);
+    let mut api = github();
+    api.on(
+        "POST",
+        "repos/acme/widget/check-runs",
+        (0..4).map(|_| ok(201, json!({"id": 7}), &[])).collect(),
+    )
+    .on(
+        "GET",
+        &format!(
+            "repos/acme/widget/commits/{HEAD}/check-runs?check_name=proof&filter=all&per_page=100"
+        ),
+        (0..4)
+            .map(|_| ok(200, json!({"check_runs": []}), &[]))
+            .collect(),
+    );
+
+    let unfinished: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    let mut withdrawn: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    publish::withdraw(&mut api, &records, &mut withdrawn).unwrap();
+
+    let mut already_published: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    publish::start(&mut api, &records, &mut already_published).unwrap();
+    records.keep(&mut already_published, proof(true)).unwrap();
+    records.commit(&mut already_published).unwrap();
+    publish::publish(&mut api, &records, &signer, &mut already_published).unwrap();
+
+    let mut committed: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    records.keep(&mut committed, proof(true)).unwrap();
+    records.commit(&mut committed).unwrap();
+
+    assert_eq!(records.end_of(unfinished.id()).unwrap(), None);
+    assert_eq!(
+        records.end_of(withdrawn.id()).unwrap(),
+        Some(End::Withdrawn)
+    );
+    assert_eq!(
+        records.end_of(already_published.id()).unwrap(),
+        Some(End::Published)
+    );
+    assert_eq!(
+        records.end_of("00000000000000000000000000000000").unwrap(),
+        None
+    );
+    assert_eq!(
+        records.end_of("../escape").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    let finished =
+        publish::reconcile_and::<sign::Proof>(&mut api, &records, &signer, &mut |is_published| {
+            assert!(!is_published(unfinished.id()).unwrap());
+            assert!(!is_published(withdrawn.id()).unwrap());
+            assert!(is_published(already_published.id()).unwrap());
+            assert!(is_published(committed.id()).unwrap());
+            assert!(!is_published("00000000000000000000000000000000").unwrap());
+            Ok(())
+        })
+        .unwrap();
+    // Both `unfinished` (withdrawn) and `committed` (published) finished during reconcile.
+    assert_eq!(finished, 2);
+}
