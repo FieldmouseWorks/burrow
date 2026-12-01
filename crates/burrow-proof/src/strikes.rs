@@ -109,10 +109,18 @@ impl Strikes {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Allocates a strictly monotonic nanosecond event timestamp under the
-    /// strike lock so retained runs and verdict records share one order.
-    pub fn stamp(&self) -> u128 {
-        self.lock().next_event_ns()
+    /// Allocates a monotonic event timestamp under the strike lock, runs
+    /// `before` to persist it, and then runs `f` before releasing the lock so
+    /// durable commit and strike timestamps share one serialized order.
+    pub fn with_lock_and_stamp<T>(
+        &self,
+        before: impl FnOnce(u128) -> Result<(), String>,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.lock();
+        let stamp = state.next_event_ns();
+        before(stamp)?;
+        f()
     }
 
     /// The key of a check's build on a head: its repo, commit, check and
@@ -666,5 +674,68 @@ mod tests {
         assert!(strikes.record_run("k", "run-5", Some("y")).is_err());
         strikes.clear_and("k", "run-4", || Ok(())).unwrap();
         assert!(strikes.admit("k", "abcdef123456").is_ok());
+    }
+
+    #[test]
+    fn with_lock_and_stamp_serializes_concurrent_strike_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Arc::new(Strikes::open(dir.path()).unwrap());
+
+        // Error in `before` aborts before invoking `f`.
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_f = ran.clone();
+        let err = strikes
+            .with_lock_and_stamp(
+                |_| Err("stamp io err".into()),
+                move || {
+                    ran_f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, "stamp io err");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // While `with_lock_and_stamp` holds the strike lock across `f`,
+        // a concurrent `record_run_or` blocks and gets a strictly later stamp.
+        burrow_test::permissions(dir.path(), 0o300);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let s1 = strikes.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut commit_stamp = None;
+            s1.with_lock_and_stamp(
+                |s| {
+                    commit_stamp = Some(s);
+                    Ok(())
+                },
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            commit_stamp.unwrap()
+        });
+        entered_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let s2 = strikes.clone();
+        let t2 = std::thread::spawn(move || {
+            let mut strike_stamp = None;
+            let res = s2.record_run_or("k", "run-2", Some("oom"), |s| strike_stamp = Some(s));
+            done_tx.send((res.is_err(), strike_stamp.unwrap())).unwrap();
+        });
+
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        let commit_stamp = t1.join().unwrap();
+        t2.join().unwrap();
+        burrow_test::permissions(dir.path(), 0o700);
+
+        let (errored, strike_stamp) = done_rx.recv().unwrap();
+        assert!(errored);
+        assert!(commit_stamp < strike_stamp);
     }
 }

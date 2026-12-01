@@ -39,6 +39,9 @@ pub fn start<T: Serialize + Clone>(
     records.started(record, id)
 }
 
+/// Durable commit step invoked inside [`complete_around_commit`].
+pub type Commit<'a> = dyn FnMut() -> Result<(), String> + 'a;
+
 /// Publish `record`'s result on its check run, signed, and end it as
 /// published. If `work` was abandoned and the record isn't committed, or
 /// it holds no result, it's withdrawn instead, and that's an error.
@@ -49,21 +52,29 @@ pub fn complete<T: Signable>(
     work: &Work,
     record: &mut Record<T>,
 ) -> Result<Signed, String> {
-    complete_on_commit(api, records, signer, work, record, || {})
+    complete_around_commit(api, records, signer, work, record, |commit| commit())
 }
 
-/// Like [`complete`], invoking `on_commit` immediately after `record` is
-/// durably committed so callers can persist side-effects aligned with the
-/// commit point.
-pub fn complete_on_commit<T: Signable>(
+/// Like [`complete`], running `around_commit` around the durable commit step
+/// when `record` isn't already committed, so callers can serialize commit-time
+/// side-effects with their own locks. `around_commit` must call `commit` to
+/// durably commit `record`.
+pub fn complete_around_commit<T: Signable>(
     api: &mut dyn Api,
     records: &Records,
     signer: &Signer,
     work: &Work,
     record: &mut Record<T>,
-    on_commit: impl FnOnce(),
+    around_commit: impl FnOnce(&mut Commit<'_>) -> Result<(), String>,
 ) -> Result<Signed, String> {
-    finish_on_commit(api, records, signer, work.abandoned(), record, on_commit)
+    finish_around_commit(
+        api,
+        records,
+        signer,
+        work.abandoned(),
+        record,
+        around_commit,
+    )
 }
 
 /// Publish committed `record`'s result on its check run, signed, with no
@@ -189,16 +200,16 @@ pub(crate) fn finish<T: Signable>(
     abandoned: bool,
     record: &mut Record<T>,
 ) -> Result<Signed, String> {
-    finish_on_commit(api, records, signer, abandoned, record, || {})
+    finish_around_commit(api, records, signer, abandoned, record, |commit| commit())
 }
 
-fn finish_on_commit<T: Signable>(
+fn finish_around_commit<T: Signable>(
     api: &mut dyn Api,
     records: &Records,
     signer: &Signer,
     abandoned: bool,
     record: &mut Record<T>,
-    on_commit: impl FnOnce(),
+    around_commit: impl FnOnce(&mut Commit<'_>) -> Result<(), String>,
 ) -> Result<Signed, String> {
     if record.end().is_some() {
         return Err(format!("record {} has ended", record.id()));
@@ -224,8 +235,11 @@ fn finish_on_commit<T: Signable>(
     // is finished at startup by publishing the same result again (signing
     // is deterministic), never by withdrawing what may already be out.
     if !record.committed() {
-        records.commit(record)?;
-        on_commit();
+        let mut commit = || records.commit(record);
+        around_commit(&mut commit)?;
+        if !record.committed() {
+            return Err(format!("record {} was not committed", record.id()));
+        }
     }
     if record.run().is_none() {
         start(api, records, record)?;

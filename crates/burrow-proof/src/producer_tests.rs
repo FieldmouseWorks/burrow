@@ -2548,5 +2548,156 @@ fn reconcile_orders_published_verdict_at_commit_and_clear_time() {
     assert_mid_publish_strike_superseded_by_clear();
 }
 
+struct PatchFailHookApi {
+    inner: Shared,
+    cfg: Config,
+    broke_dir: PathBuf,
+    runs_dir: PathBuf,
+    head: String,
+    tree: String,
+    triggered: Arc<Mutex<bool>>,
+    commit_stamp: Arc<Mutex<Option<(PathBuf, u128)>>>,
+    b_res: Arc<Mutex<Option<Result<Value, String>>>>,
+}
+
+impl Api for PatchFailHookApi {
+    fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<GhResponse, Failed> {
+        let resp = self.inner.request(method, path, body, etag)?;
+        let is_success_patch =
+            method == "PATCH" && body.is_some_and(|b| b["conclusion"] == "success");
+        if is_success_patch {
+            let should_trigger = {
+                let mut done = self.triggered.lock().unwrap();
+                if *done {
+                    false
+                } else {
+                    *done = true;
+                    true
+                }
+            };
+            if should_trigger {
+                let run_a = std::fs::read_dir(&self.runs_dir)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let stamp_commit = read_event_ns(&run_a);
+                *self.commit_stamp.lock().unwrap() = Some((run_a, stamp_commit));
+                burrow_test::permissions(&self.broke_dir, 0o500);
+                let req_b = request("proof", &self.head, &self.tree, &["agents"]).to_string();
+                let mut out = Vec::new();
+                let res = plugin(&self.cfg)
+                    .answer(&mut req_b.as_bytes(), &mut out)
+                    .map(|()| serde_json::from_slice::<Value>(&out).unwrap());
+                *self.b_res.lock().unwrap() = Some(res);
+            }
+        }
+        Ok(resp)
+    }
+}
+
+#[test]
+fn reconcile_preserves_later_strike_when_committed_patch_fails_under_broke_error() {
+    let r = rig();
+    top_up_github(&r);
+    {
+        let mut gh = r.github.0.lock().unwrap();
+        gh.answers.retain(|(m, _, _)| m != "PATCH");
+        gh.on(
+            "PATCH",
+            &format!("repos/{REPO}/check-runs/7"),
+            vec![
+                ok(422, json!({"message": "down"}), &[]),
+                ok(200, json!({}), &[]),
+                ok(200, json!({}), &[]),
+            ],
+        );
+    }
+
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    let broke_dir = r.cfg.state.join("broke");
+    let runs_dir = r.cfg.state.join("runs");
+    let triggered = Arc::new(Mutex::new(false));
+    let commit_stamp = Arc::new(Mutex::new(None));
+    let b_res = Arc::new(Mutex::new(None));
+
+    let (gh, cfg, bdir, rdir) = (
+        r.github.clone(),
+        r.cfg.clone(),
+        broke_dir.clone(),
+        runs_dir.clone(),
+    );
+    let (head, tree) = (r.head.clone(), r.tree.clone());
+    let (t_flag, c_stamp, b_out) = (triggered.clone(), commit_stamp.clone(), b_res.clone());
+    let producer = Arc::new(
+        Producer::new(
+            r.cfg.clone(),
+            Box::new(move || {
+                Box::new(PatchFailHookApi {
+                    inner: gh.clone(),
+                    cfg: cfg.clone(),
+                    broke_dir: bdir.clone(),
+                    runs_dir: rdir.clone(),
+                    head: head.clone(),
+                    tree: tree.clone(),
+                    triggered: t_flag.clone(),
+                    commit_stamp: c_stamp.clone(),
+                    b_res: b_out.clone(),
+                })
+            }),
+            Box::new(r.units.clone()),
+            Signer::for_tests(PRODUCER, SECRET),
+        )
+        .unwrap(),
+    );
+
+    r.units.0.lock().unwrap().printed = "built\n".into();
+    r.script(&[Ended::Exited(PASSED), Ended::Broke("oom".into())]);
+
+    let me = Controller(rustix::process::getuid().as_raw());
+    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let served = producer.clone();
+    thread::spawn(move || {
+        let _ = server.serve(move |req: Request, w: &Work| served.handle(req, w));
+    });
+
+    let a_err = call_proof_once(&r);
+    burrow_test::permissions(&broke_dir, 0o700);
+    assert!(a_err.is_err());
+    assert!(b_res.lock().unwrap().take().unwrap().is_err());
+
+    let (run_a, stamp_commit) = commit_stamp.lock().unwrap().clone().unwrap();
+    let run_b = std::fs::read_dir(&runs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| *p != run_a)
+        .unwrap();
+    let id_b = run_b.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(read_event_ns(&run_a), stamp_commit);
+    assert!(read_event_ns(&run_b) > stamp_commit);
+
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 1);
+    assert_eq!(std::fs::read_dir(&runs_dir).unwrap().count(), 0);
+    let after = strikes::Strikes::open(&broke_dir).unwrap().count(&key);
+    assert_eq!(after.runs, 1);
+    assert_eq!(after.ids, vec![id_b]);
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

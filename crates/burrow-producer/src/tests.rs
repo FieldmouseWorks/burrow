@@ -905,14 +905,14 @@ fn end_of_and_reconcile_and_distinguish_published_from_withdrawn_or_missing() {
 }
 
 #[test]
-fn complete_on_commit_runs_hook_only_after_durable_commit() {
+fn complete_around_commit_wraps_durable_commit_and_skips_abandoned() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
     let server = Arc::new(Server::bind(&socket, me()).unwrap());
     let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
     let gh = Arc::new(Mutex::new(github()));
 
-    // 1. Valid record invokes `on_commit` once, after `commit` and before `End::Published`.
+    // 1. Valid record wraps durable `commit`, uncommitted before and committed after, before `End::Published`.
     let (s1, r1, gh1) = (server.clone(), records.clone(), gh.clone());
     let hits = Arc::new(Mutex::new(0usize));
     let hits1 = hits.clone();
@@ -924,12 +924,17 @@ fn complete_on_commit_runs_hook_only_after_durable_commit() {
             r1.keep(&mut rec, proof(true))?;
             let rec_id = rec.id().to_owned();
             let signer = Signer::for_tests("proofs", SECRET);
-            publish::complete_on_commit(&mut *api, &r1, &signer, work, &mut rec, || {
+            publish::complete_around_commit(&mut *api, &r1, &signer, work, &mut rec, |commit| {
                 *hits1.lock().unwrap() += 1;
-                let kept = r1.unfinished::<sign::Proof>().unwrap();
-                let found = kept.iter().find(|r| r.id() == rec_id).unwrap();
-                assert!(found.committed());
-                assert_eq!(found.end(), None);
+                let before = r1.unfinished::<sign::Proof>().unwrap();
+                let found_before = before.iter().find(|r| r.id() == rec_id).unwrap();
+                assert!(!found_before.committed());
+                commit()?;
+                let after = r1.unfinished::<sign::Proof>().unwrap();
+                let found_after = after.iter().find(|r| r.id() == rec_id).unwrap();
+                assert!(found_after.committed());
+                assert_eq!(found_after.end(), None);
+                Ok(())
             })?;
             assert_eq!(rec.end(), Some(End::Published));
             Ok(answer("ok".into()))
@@ -940,7 +945,7 @@ fn complete_on_commit_runs_hook_only_after_durable_commit() {
     t1.join().unwrap();
     assert_eq!(*hits.lock().unwrap(), 1);
 
-    // 2. Abandoned uncommitted record withdraws and never invokes `on_commit`.
+    // 2. Abandoned uncommitted record withdraws and never invokes `around_commit`.
     let (s2, r2, gh2) = (server, records, gh);
     let ready = dir.path().join("ready");
     let ready_w = ready.clone();
@@ -956,9 +961,17 @@ fn complete_on_commit_runs_hook_only_after_durable_commit() {
             publish::start(&mut *api, &r2, &mut rec)?;
             r2.keep(&mut rec, proof(true))?;
             let signer = Signer::for_tests("proofs", SECRET);
-            let res = publish::complete_on_commit(&mut *api, &r2, &signer, work, &mut rec, || {
-                *hits2.lock().unwrap() += 1;
-            });
+            let res = publish::complete_around_commit(
+                &mut *api,
+                &r2,
+                &signer,
+                work,
+                &mut rec,
+                |commit| {
+                    *hits2.lock().unwrap() += 1;
+                    commit()
+                },
+            );
             assert!(res.is_err());
             assert_eq!(rec.end(), Some(End::Withdrawn));
             Ok(answer("abandoned".into()))
@@ -975,4 +988,50 @@ fn complete_on_commit_runs_hook_only_after_durable_commit() {
     drop(stream);
     t2.join().unwrap();
     assert_eq!(*hits.lock().unwrap(), 1);
+}
+
+#[test]
+fn complete_around_commit_rejects_uncommitted_hook_without_patching() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let server = Server::bind(&socket, me()).unwrap();
+    let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
+    let gh = Arc::new(Mutex::new(github()));
+    let hits = Arc::new(Mutex::new(0usize));
+
+    let (r_t, gh_t, hits_t) = (records, gh.clone(), hits.clone());
+    let t = thread::spawn(move || {
+        server
+            .once(&|_: Request, work: &Work| {
+                let mut api = gh_t.lock().unwrap();
+                let mut rec = r_t.begin(proof(true).target()).map_err(|e| e.to_string())?;
+                publish::start(&mut *api, &r_t, &mut rec)?;
+                r_t.keep(&mut rec, proof(true))?;
+                let signer = Signer::for_tests("proofs", SECRET);
+                let err = publish::complete_around_commit(
+                    &mut *api,
+                    &r_t,
+                    &signer,
+                    work,
+                    &mut rec,
+                    |_| {
+                        *hits_t.lock().unwrap() += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert!(err.contains("was not committed"), "{err}");
+                assert!(!rec.committed());
+                assert_eq!(rec.end(), None);
+                Ok(answer("uncommitted".into()))
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        ask(&plugin(&socket), &job(REPO)).unwrap()["summary"],
+        "uncommitted"
+    );
+    t.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+    assert!(gh.lock().unwrap().asked("PATCH").is_empty());
 }

@@ -31,7 +31,7 @@ use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::{Api, call};
 use burrow_producer::publish;
-use burrow_producer::records::{Records, Target};
+use burrow_producer::records::{Record, Records, Target};
 use burrow_producer::serve::Work;
 use burrow_producer::sign::{Proof, Signer};
 use burrow_producer::units::{Ended, Units, run_id};
@@ -374,6 +374,68 @@ impl Producer {
             .map_err(|e| e.to_string())
     }
 
+    fn commit_with_stamp(
+        &self,
+        run_dir: &Path,
+        commit: &mut publish::Commit<'_>,
+    ) -> Result<(), String> {
+        self.strikes
+            .with_lock_and_stamp(|stamp| try_write_event_stamp(run_dir, stamp), commit)
+    }
+
+    fn publish_proof(
+        &self,
+        api: &mut dyn Api,
+        work: &Work,
+        record: &mut Record<Proof>,
+        proof: Proof,
+        key: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let run_dir = self.cfg.run(id);
+        // A verdict that isn't delivered is none to the flow, which asks
+        // again: counted, as a run with no verdict is.
+        if let Err(why) = self
+            .records
+            .keep(record, proof)
+            .and_then(|()| self.keep_run_record(&run_dir, record.id()))
+        {
+            self.strike_and_remove(key, id, Some(&why));
+            publish::withdraw(api, &self.records, record)?;
+            return Err(why);
+        }
+        if let Err(why) = publish::complete_around_commit(
+            api,
+            &self.records,
+            &self.signer,
+            work,
+            record,
+            |commit| self.commit_with_stamp(&run_dir, commit),
+        ) {
+            if record.committed() {
+                // Preserve the commit-time event stamp on `runs/<id>/event` so a
+                // deferred in-process strike cannot move this committed verdict past
+                // a later concurrent failure before startup reconciles it.
+                let _ = self.strikes.record_run(key, id, Some(&why));
+            } else {
+                if record.end().is_none() {
+                    let _ = publish::withdraw(api, &self.records, record);
+                }
+                if self.record_strike(key, id, Some(&why)) {
+                    self.remove_run(id);
+                }
+            }
+            return Err(why);
+        }
+        let _ = self.strikes.clear_and_or(
+            key,
+            id,
+            || self.remove_run_durable(id),
+            |stamp| write_event_stamp(&run_dir, stamp),
+        );
+        Ok(())
+    }
+
     /// One check proved on `head`: its record and check run first, then
     /// the run, then its verdict signed for that commit and published.
     #[allow(clippy::too_many_arguments)]
@@ -416,7 +478,6 @@ impl Producer {
             recipe: recipe.clone(),
         };
         let id = run_id();
-        let run_dir = self.cfg.run(&id);
         let passed = match self.run(&id, &spec, work) {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
@@ -460,34 +521,7 @@ impl Producer {
             passed,
             log,
         };
-        // A verdict that isn't delivered is none to the flow, which asks
-        // again: counted, as a run with no verdict is.
-        if let Err(why) = self
-            .records
-            .keep(&mut record, proof)
-            .and_then(|()| self.keep_run_record(&run_dir, record.id()))
-        {
-            self.strike_and_remove(&key, &id, Some(&why));
-            publish::withdraw(api, &self.records, &mut record)?;
-            return Err(why);
-        }
-        if let Err(why) =
-            publish::complete_on_commit(api, &self.records, &self.signer, work, &mut record, || {
-                write_event_stamp(&run_dir, self.strikes.stamp())
-            })
-        {
-            let recorded = self.record_strike(&key, &id, Some(&why));
-            if !record.committed() && recorded {
-                self.remove_run(&id);
-            }
-            return Err(why);
-        }
-        let _ = self.strikes.clear_and_or(
-            &key,
-            &id,
-            || self.remove_run_durable(&id),
-            |stamp| write_event_stamp(&run_dir, stamp),
-        );
+        self.publish_proof(api, work, &mut record, proof, &key, &id)?;
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -664,16 +698,18 @@ const RECORD: &str = "record";
 /// `UNIX_EPOCH`) for startup reconciliation ordering.
 const EVENT: &str = "event";
 
+fn try_write_event_stamp(run_dir: &Path, stamp: u128) -> Result<(), String> {
+    let path = run_dir.join(EVENT);
+    burrow_process::durable::write_private(&path, stamp.to_string().as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn write_event_stamp(run_dir: &Path, stamp: u128) {
     if !run_dir.is_dir() {
         return;
     }
-    let path = run_dir.join(EVENT);
-    if let Err(e) = burrow_process::durable::write_private(&path, stamp.to_string().as_bytes()) {
-        eprintln!(
-            "burrow-proof: {}: failed to persist event time: {e}",
-            path.display()
-        );
+    if let Err(e) = try_write_event_stamp(run_dir, stamp) {
+        eprintln!("burrow-proof: failed to persist event time: {e}");
     }
 }
 
