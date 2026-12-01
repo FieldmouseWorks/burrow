@@ -47,7 +47,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// A GitHub to ask, new for each request.
 pub type GitHub = Box<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -356,10 +356,28 @@ impl Producer {
             .map_err(|e| format!("{}: {e}", runs.display()))
     }
 
+    fn record_strike(&self, key: &str, id: &str, why: Option<&str>) -> bool {
+        let run_dir = self.cfg.run(id);
+        self.strikes
+            .record_run_or(key, id, why, |stamp| write_event_stamp(&run_dir, stamp))
+            .is_ok()
+    }
+
     fn strike_and_remove(&self, key: &str, id: &str, why: Option<&str>) {
-        if self.strikes.record_run(key, id, why).is_ok() {
+        if self.record_strike(key, id, why) {
             self.remove_run(id);
         }
+    }
+
+    fn keep_run_record(&self, run_dir: &Path, rec_id: &str) -> Result<(), String> {
+        burrow_process::durable::write_private(run_dir.join(RECORD), rec_id.as_bytes())
+            .and_then(|()| {
+                burrow_process::durable::write_private(
+                    run_dir.join(EVENT),
+                    self.strikes.stamp().to_string().as_bytes(),
+                )
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// One check proved on `head`: its record and check run first, then
@@ -404,6 +422,7 @@ impl Producer {
             recipe: recipe.clone(),
         };
         let id = run_id();
+        let run_dir = self.cfg.run(&id);
         let passed = match self.run(&id, &spec, work) {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
@@ -423,8 +442,10 @@ impl Producer {
             // wait that ran out): no verdict, counted, unless the request
             // went.
             Err(why) => {
-                if work.abandoned() || self.strikes.record_run(&key, &id, Some(&why)).is_ok() {
+                if work.abandoned() {
                     self.remove_run(&id);
+                } else {
+                    self.strike_and_remove(&key, &id, Some(&why));
                 }
                 Err(format!("{name}: {why}"))
             }
@@ -447,27 +468,28 @@ impl Producer {
         };
         // A verdict that isn't delivered is none to the flow, which asks
         // again: counted, as a run with no verdict is.
-        if let Err(why) = self.records.keep(&mut record, proof).and_then(|()| {
-            burrow_process::durable::write_private(
-                self.cfg.run(&id).join(RECORD),
-                record.id().as_bytes(),
-            )
-            .map_err(|e| e.to_string())
-        }) {
+        if let Err(why) = self
+            .records
+            .keep(&mut record, proof)
+            .and_then(|()| self.keep_run_record(&run_dir, record.id()))
+        {
             self.strike_and_remove(&key, &id, Some(&why));
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
         if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
-            let recorded = self.strikes.record_run(&key, &id, Some(&why)).is_ok();
+            let recorded = self.record_strike(&key, &id, Some(&why));
             if !record.committed() && recorded {
                 self.remove_run(&id);
             }
             return Err(why);
         }
-        let _ = self
-            .strikes
-            .clear_and(&key, &id, || self.remove_run_durable(&id));
+        let _ = self.strikes.clear_and_or(
+            &key,
+            &id,
+            || self.remove_run_durable(&id),
+            |stamp| write_event_stamp(&run_dir, stamp),
+        );
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -550,13 +572,7 @@ impl Producer {
                 // decides, with a verdict if the PR's at fault, and none
                 // if the machine is. Asking again would only fail again.
                 Ok(ran) => {
-                    if self
-                        .strikes
-                        .record_run(&key, &id, ran.said.as_deref())
-                        .is_ok()
-                    {
-                        self.remove_run(&id);
-                    }
+                    self.strike_and_remove(&key, &id, ran.said.as_deref());
                     slot = true;
                     why.push(format!("{}; the proof decides", ran.broke(name)));
                 }
@@ -567,9 +583,7 @@ impl Producer {
                 // A run that never got as far as an end is no verdict
                 // either: ready all the same, and counted.
                 Err(err) => {
-                    if self.strikes.record_run(&key, &id, Some(&err)).is_ok() {
-                        self.remove_run(&id);
-                    }
+                    self.strike_and_remove(&key, &id, Some(&err));
                     slot = true;
                     why.push(format!("{name}: {err}; the proof decides"));
                 }
@@ -648,13 +662,41 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
 /// Run folder file recording the `Records` entry id before publication.
 const RECORD: &str = "record";
 
-fn run_event_time(path: &Path) -> Option<SystemTime> {
+/// Run folder file storing the durable monotonic event timestamp (ns since
+/// `UNIX_EPOCH`) for startup reconciliation ordering.
+const EVENT: &str = "event";
+
+fn write_event_stamp(run_dir: &Path, stamp: u128) {
+    if !run_dir.is_dir() {
+        return;
+    }
+    let path = run_dir.join(EVENT);
+    if let Err(e) = burrow_process::durable::write_private(&path, stamp.to_string().as_bytes()) {
+        eprintln!(
+            "burrow-proof: {}: failed to persist event time: {e}",
+            path.display()
+        );
+    }
+}
+
+fn run_event_time(path: &Path) -> Option<u128> {
+    if let Ok(raw) = fs::read_to_string(path.join(EVENT))
+        && let Ok(ns) = raw.trim().parse::<u128>()
+    {
+        return Some(ns);
+    }
     for candidate in [path.join(RECORD), path.join(crate::LOG), path.join(SPEC)] {
-        if let Ok(t) = fs::metadata(candidate).and_then(|m| m.modified()) {
-            return Some(t);
+        if let Ok(t) = fs::metadata(candidate).and_then(|m| m.modified())
+            && let Ok(d) = t.duration_since(UNIX_EPOCH)
+        {
+            return Some(d.as_nanos());
         }
     }
-    fs::metadata(path).and_then(|m| m.modified()).ok()
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
 }
 
 fn run_record_published(

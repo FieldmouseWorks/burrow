@@ -17,7 +17,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The runs with no verdict a head's build is given.
 pub const LIMIT: u32 = 3;
@@ -47,6 +47,21 @@ struct State {
     /// block new admissions and defer concurrent strike writes (retaining
     /// their run folders) so startup reconciliation replays runs in order.
     clear_pending: HashMap<String, HashSet<String>>,
+    /// Monotonic event clock in nanoseconds since `UNIX_EPOCH` for ordering
+    /// reconciliation of retained run folders.
+    last_event_ns: u128,
+}
+
+impl State {
+    fn next_event_ns(&mut self) -> u128 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let next = now.max(self.last_event_ns.saturating_add(1));
+        self.last_event_ns = next;
+        next
+    }
 }
 
 /// Every head's count: a file a head, in the producer's state. Its
@@ -92,6 +107,12 @@ impl Strikes {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Allocates a strictly monotonic nanosecond event timestamp under the
+    /// strike lock so retained runs and verdict records share one order.
+    pub fn stamp(&self) -> u128 {
+        self.lock().next_event_ns()
     }
 
     /// The key of a check's build on a head: its repo, commit, check and
@@ -175,17 +196,35 @@ impl Strikes {
     /// key remains fail-closed via `unrecorded` in-process, while callers retain
     /// run evidence on disk so `reconcile` can recount after a restart).
     pub fn add(&self, key: &str, said: Option<&str>) -> Result<(), String> {
-        self.record(key, None, said)
+        self.record(key, None, said, |_| {})
     }
 
     /// Idempotently records one run `run_id` of `key` with no verdict. If
     /// `run_id` was already persisted in `Count.ids`, succeeds without
     /// incrementing `runs` or overwriting `last`.
     pub fn record_run(&self, key: &str, run_id: &str, said: Option<&str>) -> Result<(), String> {
-        self.record(key, (!run_id.is_empty()).then_some(run_id), said)
+        self.record_run_or(key, run_id, said, |_| {})
     }
 
-    fn record(&self, key: &str, run_id: Option<&str>, said: Option<&str>) -> Result<(), String> {
+    /// Like [`Self::record_run`], invoking `on_defer` under the strike lock
+    /// with a monotonic event timestamp whenever persistence is deferred or fails.
+    pub fn record_run_or(
+        &self,
+        key: &str,
+        run_id: &str,
+        said: Option<&str>,
+        on_defer: impl FnOnce(u128),
+    ) -> Result<(), String> {
+        self.record(key, (!run_id.is_empty()).then_some(run_id), said, on_defer)
+    }
+
+    fn record(
+        &self,
+        key: &str,
+        run_id: Option<&str>,
+        said: Option<&str>,
+        on_defer: impl FnOnce(u128),
+    ) -> Result<(), String> {
         let mut state = self.lock();
         if state.clear_pending.contains_key(key) {
             let why = state
@@ -193,6 +232,8 @@ impl Strikes {
                 .get(key)
                 .cloned()
                 .unwrap_or_else(|| "a previous verdict clear did not complete".into());
+            let stamp = state.next_event_ns();
+            on_defer(stamp);
             eprintln!(
                 "burrow-proof: {}: deferring strike update while a prior clear is pending: {why}",
                 self.path(key).display()
@@ -202,6 +243,8 @@ impl Strikes {
         let prev = match self.read_count(key) {
             Ok(prev) => prev,
             Err(e) => {
+                let stamp = state.next_event_ns();
+                on_defer(stamp);
                 eprintln!(
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     self.path(key).display()
@@ -242,6 +285,8 @@ impl Strikes {
                 // Uncounted, the head would be asked again for ever: said
                 // where the machine's failures are looked for, and keep `key`
                 // blocked from new admissions until a later save or clear.
+                let stamp = state.next_event_ns();
+                on_defer(stamp);
                 eprintln!(
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     path.display()
@@ -256,7 +301,7 @@ impl Strikes {
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) -> Result<(), String> {
-        self.clear_with(key, "", sync_dir, || Ok(()))
+        self.clear_with(key, "", sync_dir, || Ok(()), |_| {})
     }
 
     /// Clears `key`'s strike count and runs `after_sync` (typically removing the
@@ -270,7 +315,19 @@ impl Strikes {
         run_id: &str,
         after_sync: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        self.clear_with(key, run_id, sync_dir, after_sync)
+        self.clear_and_or(key, run_id, after_sync, |_| {})
+    }
+
+    /// Like [`Self::clear_and`], invoking `on_fail` under the strike lock with a
+    /// monotonic event timestamp when clearing or cleanup fails.
+    pub fn clear_and_or(
+        &self,
+        key: &str,
+        run_id: &str,
+        after_sync: impl FnOnce() -> Result<(), String>,
+        on_fail: impl FnOnce(u128),
+    ) -> Result<(), String> {
+        self.clear_with(key, run_id, sync_dir, after_sync, on_fail)
     }
 
     fn clear_with(
@@ -279,10 +336,16 @@ impl Strikes {
         run_id: &str,
         sync: impl FnOnce(&Path) -> io::Result<()>,
         after_sync: impl FnOnce() -> Result<(), String>,
+        on_fail: impl FnOnce(u128),
     ) -> Result<(), String> {
         let mut state = self.lock();
         let path = self.path(key);
-        let mark_failed = |state: &mut State, err: String| -> Result<(), String> {
+        let mut on_fail = Some(on_fail);
+        let mut mark_failed = |state: &mut State, err: String| -> Result<(), String> {
+            let stamp = state.next_event_ns();
+            if let Some(f) = on_fail.take() {
+                f(stamp);
+            }
             state.unrecorded.insert(key.into(), err.clone());
             state
                 .clear_pending
@@ -550,7 +613,13 @@ mod tests {
 
         fs::create_dir_all(&broke).unwrap();
         let err = unrecorded
-            .clear_with("m", "", |_| Err(io::Error::other("sync failed")), || Ok(()))
+            .clear_with(
+                "m",
+                "",
+                |_| Err(io::Error::other("sync failed")),
+                || Ok(()),
+                |_| {},
+            )
             .unwrap_err();
         assert!(err.contains("sync failed"), "{err}");
         let why = unrecorded.admit("m", "abcdef123456").err().unwrap();
@@ -566,13 +635,17 @@ mod tests {
         let strikes = Strikes::open(dir.path()).unwrap();
         strikes.add("k", Some("oom")).unwrap();
 
+        let mut clear_stamp = None;
+        let mut strike_stamp = None;
         burrow_test::permissions(dir.path(), 0o300);
-        let first = strikes.clear_and("k", "run-1", || Ok(()));
+        let first = strikes.clear_and_or("k", "run-1", || Ok(()), |s| clear_stamp = Some(s));
         let admit_blocked = strikes.admit("k", "abcdef123456");
-        let record_blocked = strikes.record_run("k", "run-2", Some("later oom"));
+        let record_blocked =
+            strikes.record_run_or("k", "run-2", Some("later oom"), |s| strike_stamp = Some(s));
         burrow_test::permissions(dir.path(), 0o700);
 
         assert!(first.is_err());
+        assert!(clear_stamp.unwrap() < strike_stamp.unwrap());
         assert!(admit_blocked.err().unwrap().contains("wasn't saved"));
         assert!(record_blocked.is_err());
         assert!(!dir.path().join("k").exists());

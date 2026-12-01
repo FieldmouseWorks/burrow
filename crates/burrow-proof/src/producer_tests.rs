@@ -2190,5 +2190,136 @@ fn reconcile_replays_published_clears_and_strikes_in_run_order() {
     assert_eq!(strikes.count(&key).runs, 0);
 }
 
+fn read_event_ns(run_dir: &Path) -> u128 {
+    std::fs::read_to_string(run_dir.join("event"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn call_proof_once(r: &Rig) -> Result<Value, String> {
+    let req = request("proof", &r.head, &r.tree, &["agents"]);
+    let mut out = Vec::new();
+    plugin(&r.cfg)
+        .answer(&mut req.to_string().as_bytes(), &mut out)
+        .map(|()| serde_json::from_slice::<Value>(&out).unwrap())
+}
+
+fn wait_gate_active(gate: &Gate) {
+    let mut g = gate.state.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while g.0 == 0 && Instant::now() < deadline {
+        g = gate
+            .changed
+            .wait_timeout(g, Duration::from_millis(20))
+            .unwrap()
+            .0;
+    }
+    assert_eq!(g.0, 1);
+}
+
+#[test]
+fn reconcile_preserves_strike_from_earlier_started_in_flight_run_after_failed_clear() {
+    let r = rig();
+    top_up_github(&r);
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    let broke_dir = r.cfg.state.join("broke");
+    let strikes = strikes::Strikes::open(&broke_dir).unwrap();
+    strikes.add(&key, Some("earlier")).unwrap();
+
+    let gate = Arc::new(Gate::default());
+    r.units.0.lock().unwrap().gate = Some(gate.clone());
+    let me = Controller(rustix::process::getuid().as_raw());
+    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let producer = r.producer.clone();
+    thread::spawn(move || {
+        let _ = server.serve(move |req: Request, w: &Work| producer.handle(req, w));
+    });
+
+    let cfg_b = r.cfg.clone();
+    let req_b = request("proof", &r.head, &r.tree, &["agents"]).to_string();
+    let run_b = thread::spawn(move || {
+        let mut out = Vec::new();
+        plugin(&cfg_b)
+            .answer(&mut req_b.as_bytes(), &mut out)
+            .map(|()| serde_json::from_slice::<Value>(&out).unwrap())
+    });
+    wait_gate_active(&gate);
+
+    let id_b = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    for file in [r.cfg.run(&id_b).join(SPEC), r.cfg.log(&id_b)] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.gate = None;
+        s.ends.push_back(Ended::Exited(PASSED));
+    }
+    burrow_test::permissions(&broke_dir, 0o300);
+    let ans_a = call_proof_once(&r).unwrap();
+    assert_eq!(ans_a["results"][0]["verdict"], "pass", "{ans_a:?}");
+    burrow_test::permissions(&broke_dir, 0o700);
+
+    r.units
+        .0
+        .lock()
+        .unwrap()
+        .ends
+        .push_back(Ended::Broke("timed out".into()));
+    {
+        let mut g = gate.state.lock().unwrap();
+        g.2 = true;
+        gate.changed.notify_all();
+    }
+    assert!(run_b.join().unwrap().is_err());
+
+    let runs: Vec<_> = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let run_a = runs
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy() != id_b)
+        .unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(read_event_ns(&r.cfg.run(&id_b)) > read_event_ns(run_a));
+    let mtime = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+    assert!(mtime(r.cfg.run(&id_b).join(SPEC)) < mtime(run_a.join("record")));
+    assert!(mtime(r.cfg.log(&id_b)) < mtime(run_a.join("record")));
+
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(
+        std::fs::read_dir(r.cfg.state.join("runs")).unwrap().count(),
+        0
+    );
+    let after = strikes.count(&key);
+    assert_eq!(after.runs, 1);
+    assert_eq!(after.ids, vec![id_b]);
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;
