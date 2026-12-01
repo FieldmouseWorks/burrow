@@ -1971,5 +1971,92 @@ fn prove_retains_published_run_when_strike_clear_dir_sync_fails() {
     );
 }
 
+#[test]
+fn reconcile_preserves_run_folders_when_spec_is_unreadable_or_malformed() {
+    let r = rig();
+    top_up_github(&r);
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    let strikes = strikes::Strikes::open(&r.cfg.state.join("broke")).unwrap();
+    for _ in 1..strikes::LIMIT {
+        strikes.add(&key, Some("earlier failure")).unwrap();
+    }
+
+    let records = Records::open(&r.cfg.state.join("records")).unwrap();
+    let mut rec_pub = records
+        .begin::<Proof>(Target {
+            repo: REPO.into(),
+            head: r.head.clone(),
+            check: "agents".into(),
+        })
+        .unwrap();
+    publish::start(&mut r.github.clone(), &records, &mut rec_pub).unwrap();
+    records
+        .keep(
+            &mut rec_pub,
+            Proof {
+                repo: REPO.into(),
+                head: r.head.clone(),
+                tree: r.tree.clone(),
+                check: "agents".into(),
+                recipe: recipe.clone(),
+                passed: true,
+                log: "a".repeat(64),
+            },
+        )
+        .unwrap();
+    records.commit(&mut rec_pub).unwrap();
+
+    let pub_run = seed_run_folder(&r, "pub-bad-spec", "agents", recipe, rec_pub.id());
+    let pub_spec = pub_run.join(SPEC);
+    let valid_spec = std::fs::read(&pub_spec).unwrap();
+
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+
+    // 1. Malformed spec on a published run retains the run folder and prior strikes.
+    std::fs::write(&pub_spec, b"{not json").unwrap();
+    let err = restarted.reconcile().unwrap_err();
+    assert!(err.contains(SPEC), "{err}");
+    assert!(pub_run.exists());
+    assert_eq!(strikes.count(&key).runs, strikes::LIMIT - 1);
+
+    // 2. Missing spec on a published run retains the run folder and prior strikes.
+    std::fs::remove_file(&pub_spec).unwrap();
+    let err = restarted.reconcile().unwrap_err();
+    assert!(err.contains(SPEC), "{err}");
+    assert!(pub_run.exists());
+    assert_eq!(strikes.count(&key).runs, strikes::LIMIT - 1);
+
+    // 3. Unreadable spec on a published run retains the run folder and prior strikes.
+    std::fs::write(&pub_spec, &valid_spec).unwrap();
+    burrow_test::permissions(&pub_spec, 0o000);
+    let unreadable = restarted.reconcile();
+    let still_present = pub_run.exists();
+    burrow_test::permissions(&pub_spec, 0o600);
+    assert!(unreadable.unwrap_err().contains(SPEC));
+    assert!(still_present);
+
+    // 4. Malformed spec on an unverified run also retains both folders.
+    let unverified_run = r.cfg.run("unverified-bad-spec");
+    std::fs::create_dir_all(&unverified_run).unwrap();
+    std::fs::write(unverified_run.join(SPEC), b"{corrupt").unwrap();
+    let err = restarted.reconcile().unwrap_err();
+    assert!(err.contains(SPEC), "{err}");
+    assert!(unverified_run.exists() && pub_run.exists());
+
+    // Once specs are readable again, reconciliation cleans up and clears strikes.
+    std::fs::write(unverified_run.join(SPEC), &valid_spec).unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!unverified_run.exists() && !pub_run.exists());
+    assert_eq!(strikes.count(&key).runs, 0);
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

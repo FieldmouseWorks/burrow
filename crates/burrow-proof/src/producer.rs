@@ -152,29 +152,18 @@ impl Producer {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let interrupted = fs::read(path.join(SPEC))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
-                        .map(|spec| {
-                            let key =
-                                Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
-                            let last = said(&path.join(crate::LOG), &self.cfg.state)
-                                .unwrap_or_else(|| "interrupted by producer restart".into());
-                            (key, last)
-                        });
-                    if let Some((key, last)) = interrupted {
+                    if let Some(spec) = read_spec_optional(&path)? {
+                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                        let last = said(&path.join(crate::LOG), &self.cfg.state)
+                            .unwrap_or_else(|| "interrupted by producer restart".into());
                         self.strikes.record_run(&key, &run_id, Some(&last))?;
                     }
                     fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 for path in published {
-                    if let Some(spec) = fs::read(path.join(SPEC))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
-                    {
-                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
-                        self.strikes.clear(&key)?;
-                    }
+                    let spec = read_spec_required(&path)?;
+                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                    self.strikes.clear(&key)?;
                     fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 if let Ok(dir) = fs::File::open(&runs) {
@@ -674,9 +663,27 @@ fn run_record_published(
     };
     let rec_id = raw.trim();
     if rec_id.is_empty() {
-        return Ok(false);
+        return Err(format!("{}: empty record id", path.display()));
     }
     is_published(rec_id).map_err(|e| format!("record {rec_id}: {e}"))
+}
+
+fn read_spec_required(run_dir: &Path) -> Result<Spec, String> {
+    let path = run_dir.join(SPEC);
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice::<Spec>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_spec_optional(run_dir: &Path) -> Result<Option<Spec>, String> {
+    let path = run_dir.join(SPEC);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_slice::<Spec>(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// OWNER/REPO, as GitHub names them.
