@@ -14,9 +14,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -72,14 +72,17 @@ pub(crate) fn max_wait() -> Duration {
         .map_or(DEFAULT_MAX_WAIT, Duration::from_millis)
 }
 
-/// Atomically and durably replace `path` with `bytes` (mode 0644), syncing
-/// both the staged file and its parent directory so a crash never leaves a
+/// Atomically and durably replace `path` with `bytes` using restrictive
+/// ownership permissions matching `path`'s parent directory, syncing both
+/// the staged file and its parent directory so a crash never leaves a
 /// half-written record.
 pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    let parent_meta = fs::symlink_metadata(dir)?;
+    let mode = file_mode((parent_meta.mode() & 0o020) != 0);
     let pid = std::process::id();
     let mut attempt = 0u32;
     let (tmp_path, mut file) = loop {
@@ -88,6 +91,7 @@ pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(mode)
             .open(&candidate)
         {
             Ok(f) => break (candidate, f),
@@ -98,7 +102,7 @@ pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     };
     let write_res = (|| -> io::Result<()> {
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -109,6 +113,21 @@ pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     drop(file);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} must not be a symlink", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -148,64 +167,285 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Shared machine-wide directory for evaluation leases and learned peaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessCreds {
+    euid: u32,
+    egid: u32,
+    groups: Vec<u32>,
+}
+
+impl ProcessCreds {
+    fn in_group(&self, gid: u32) -> bool {
+        gid == self.egid || self.groups.contains(&gid)
+    }
+}
+
+fn parse_proc_status_creds(text: &str) -> Option<ProcessCreds> {
+    let mut euid = None;
+    let mut egid = None;
+    let mut groups = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            euid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest.split_whitespace().nth(1)?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            groups = Some(
+                rest.split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<Vec<u32>, _>>()
+                    .ok()?,
+            );
+        }
+    }
+    Some(ProcessCreds {
+        euid: euid?,
+        egid: egid?,
+        groups: groups.unwrap_or_default(),
+    })
+}
+
+fn current_creds() -> Option<ProcessCreds> {
+    let text = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_creds(&text)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirInfo {
+    gid: u32,
+    group_shared: bool,
+}
+
+fn file_mode(group_shared: bool) -> u32 {
+    if group_shared { 0o660 } else { 0o600 }
+}
+
+fn check_dir_policy(
+    owner: u32,
+    gid: u32,
+    mode: u32,
+    is_dir: bool,
+    creds: &ProcessCreds,
+) -> io::Result<DirInfo> {
+    if !is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "evaluation reservation directory is not a real directory",
+        ));
+    }
+    if (mode & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "evaluation reservation directory has unsafe world-writable mode {:#o}",
+                mode & 0o7777
+            ),
+        ));
+    }
+    if owner == creds.euid {
+        return Ok(DirInfo {
+            gid,
+            group_shared: (mode & 0o020) != 0,
+        });
+    }
+    if owner == 0 {
+        if (mode & 0o020) != 0 && creds.in_group(gid) {
+            return Ok(DirInfo {
+                gid,
+                group_shared: true,
+            });
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "root-owned evaluation reservation directory is not writable by this user's group",
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "evaluation reservation directory is owned by uid {owner}, expected {} or 0",
+            creds.euid
+        ),
+    ))
+}
+
+fn validate_safe_dir(dir: &Path, creds: &ProcessCreds) -> io::Result<DirInfo> {
+    let meta = fs::symlink_metadata(dir)?;
+    check_dir_policy(
+        meta.uid(),
+        meta.gid(),
+        meta.mode() & 0o7777,
+        meta.file_type().is_dir(),
+        creds,
+    )
+}
+
+fn ensure_private_dir(dir: &Path, creds: &ProcessCreds) -> io::Result<DirInfo> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    validate_safe_dir(dir, creds)
+}
+
+fn verify_regular_file_meta(
+    meta: &fs::Metadata,
+    info: &DirInfo,
+    creds: &ProcessCreds,
+) -> io::Result<()> {
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reservation state file is not a regular file",
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if (mode & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("reservation state file has unsafe mode {mode:#o}"),
+        ));
+    }
+    let owner = meta.uid();
+    let owner_ok = owner == creds.euid
+        || owner == 0
+        || (info.group_shared && meta.gid() == info.gid && creds.in_group(info.gid));
+    if !owner_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("reservation state file has untrusted owner uid {owner}"),
+        ));
+    }
+    Ok(())
+}
+
+fn open_lock_file(dir: &Path, info: &DirInfo, creds: &ProcessCreds) -> io::Result<File> {
+    let lock = dir.join(".lock");
+    let mode = file_mode(info.group_shared);
+    for _ in 0..4 {
+        match fs::symlink_metadata(&lock) {
+            Ok(meta) => {
+                verify_regular_file_meta(&meta, info, creds)?;
+                let file = match OpenOptions::new().read(true).write(true).open(&lock) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let fmeta = file.metadata()?;
+                verify_regular_file_meta(&fmeta, info, creds)?;
+                let lmeta = fs::symlink_metadata(&lock)?;
+                if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                    continue;
+                }
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(&lock)
+                {
+                    Ok(f) => {
+                        f.set_permissions(fs::Permissions::from_mode(mode))?;
+                        let fmeta = f.metadata()?;
+                        verify_regular_file_meta(&fmeta, info, creds)?;
+                        let lmeta = fs::symlink_metadata(&lock)?;
+                        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                            continue;
+                        }
+                        return Ok(f);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "evaluation reservation lock file changed concurrently",
+    ))
+}
+
+fn try_existing_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
+    let info = validate_safe_dir(dir, creds).ok()?;
+    open_lock_file(dir, &info, creds).ok()?;
+    Some(dir.to_path_buf())
+}
+
+fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
+    let info = ensure_private_dir(dir, creds).ok()?;
+    open_lock_file(dir, &info, creds).ok()?;
+    Some(dir.to_path_buf())
+}
+
+/// Resolves the machine-wide directory backend for evaluation leases and
+/// learned peaks.
 ///
 /// Uses `BURROW_EVAL_STATE_DIR` when explicitly set. When tests mock memory
 /// via `MEMINFO`/`CGROUP_PROC` without setting `BURROW_EVAL_STATE_DIR`, state
 /// is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests never
-/// pollute each other or the host.
-pub(crate) fn state_dir() -> Option<PathBuf> {
+/// pollute each other or the host. On real hosts, requires either a host-
+/// provisioned controlled `/var/lib/burrow-eval` directory or a private
+/// per-user directory (failing closed rather than creating world-writable
+/// `/tmp` directories).
+fn resolve_backend() -> Backend {
     if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+        return Backend::Dir(PathBuf::from(dir));
     }
     if env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some() {
-        return env::var_os("RUNNER_TEMP")
-            .filter(|v| !v.is_empty())
-            .map(|t| PathBuf::from(t).join("eval-state"));
+        return match env::var_os("RUNNER_TEMP").filter(|v| !v.is_empty()) {
+            Some(t) => Backend::Dir(PathBuf::from(t).join("eval-state")),
+            None => Backend::Memory(Mutex::new(MemoryState::default())),
+        };
     }
+    let Some(creds) = current_creds() else {
+        return Backend::Unavailable(
+            "cannot read current process credentials for evaluation reservation state".into(),
+        );
+    };
     let var_lib = PathBuf::from("/var/lib/burrow-eval");
-    if ensure_writable_dir(&var_lib) {
-        return Some(var_lib);
+    let found = if creds.euid == 0 {
+        try_private_dir(&var_lib, &creds)
+    } else {
+        try_existing_dir(&var_lib, &creds)
     }
-    if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(xdg).join("burrow-eval");
-        if ensure_writable_dir(&dir) {
-            return Some(dir);
-        }
-    }
-    let tmp = env::temp_dir().join("burrow-eval");
-    if ensure_writable_dir(&tmp) {
-        return Some(tmp);
-    }
-    None
-}
-
-fn ensure_writable_dir(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        if fs::create_dir_all(dir).is_err() {
-            return false;
-        }
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o777));
-    }
-    // Probe writability with a lock-file open/create attempt.
-    open_lock_file(dir).is_ok()
-}
-
-fn open_lock_file(dir: &Path) -> io::Result<File> {
-    let lock = dir.join(".lock");
-    match OpenOptions::new().read(true).write(true).open(&lock) {
-        Ok(f) => Ok(f),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock)?;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o666));
-            Ok(f)
-        }
-        Err(e) => Err(e),
+    .or_else(|| {
+        env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|h| h.is_dir())
+            .and_then(|h| try_private_dir(&h.join(".local/state/burrow-eval"), &creds))
+    })
+    .or_else(|| {
+        let dir = env::temp_dir().join(format!("burrow-eval-{}", creds.euid));
+        try_private_dir(&dir, &creds)
+    });
+    match found {
+        Some(dir) => Backend::Dir(dir),
+        None => Backend::Unavailable(
+            "no safe writable evaluation reservation directory is available".into(),
+        ),
     }
 }
 
@@ -317,27 +557,28 @@ impl PeakFile {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MemoryState {
     leases: LeaseFile,
     peaks: PeakFile,
 }
 
+#[derive(Debug)]
 enum Backend {
     Dir(PathBuf),
     Memory(Mutex<MemoryState>),
+    Unavailable(String),
 }
 
 /// Shared reservation and learned-peak coordinator for one evaluation key.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Pool {
     key: String,
     backend: Arc<Backend>,
-    /// Fallback in-memory leases if disk locking ever times out or fails.
-    fallback: Arc<Mutex<MemoryState>>,
 }
 
 /// RAII handle for one active reservation lease.
+#[derive(Debug)]
 pub(crate) struct LeaseGuard {
     pool: Pool,
     id: String,
@@ -378,27 +619,25 @@ pub(crate) struct Admit<'a> {
 
 impl Pool {
     pub(crate) fn machine(kind: &str) -> Self {
-        let key = eval_key(kind);
-        match state_dir() {
-            Some(dir) => Self::in_dir(dir, key),
-            None => Self::ephemeral(key),
+        Pool {
+            key: eval_key(kind),
+            backend: Arc::new(resolve_backend()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn in_dir(dir: PathBuf, key: String) -> Self {
-        let _ = fs::create_dir_all(&dir);
         Pool {
             key,
             backend: Arc::new(Backend::Dir(dir)),
-            fallback: Arc::new(Mutex::new(MemoryState::default())),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn ephemeral(key: String) -> Self {
         Pool {
             key,
             backend: Arc::new(Backend::Memory(Mutex::new(MemoryState::default()))),
-            fallback: Arc::new(Mutex::new(MemoryState::default())),
         }
     }
 
@@ -408,15 +647,21 @@ impl Pool {
     }
 
     /// Tries to reserve memory for one new evaluation under the machine-wide
-    /// lock. Returns `None` if the caller should wait.
-    pub(crate) fn try_acquire(&self, req: &Admit<'_>) -> Option<LeaseGuard> {
+    /// lock. Returns `Ok(None)` if admission should wait, or `Err` if the
+    /// shared reservation state cannot be locked/read/written.
+    pub(crate) fn try_acquire(&self, req: &Admit<'_>) -> io::Result<Option<LeaseGuard>> {
         if req.busy_local >= req.side_cap && req.busy_local > 0 {
-            return None;
+            return Ok(None);
         }
         let pid = std::process::id();
         let start = process_start_ticks(pid).unwrap_or(0);
         let now = now_ms();
-        let acquired = self.with_state(true, |leases, peaks| {
+        let lock_timeout = LOCK_TIMEOUT.min(
+            req.max_wait
+                .saturating_sub(req.wait_elapsed)
+                .max(Duration::from_millis(50)),
+        );
+        let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
             let learned = peaks.expected(&self.key);
             let is_unseen = learned.is_none();
             let expected = learned.unwrap_or(RESERVE);
@@ -458,54 +703,67 @@ impl Pool {
                 created_ms: now,
             });
             Ok(Some(id))
-        });
-        match acquired {
-            Ok(Some(id)) => Some(LeaseGuard {
-                pool: self.clone(),
-                id,
-                last_actual: Mutex::new(0),
-            }),
-            Ok(None) => None,
-            Err(_) => {
-                // Degraded state directory: allow one at a time locally so a
-                // broken or hung lock never blocks progress.
-                (req.busy_local == 0).then(|| self.fallback_lease(RESERVE))
+        })?;
+        Ok(acquired.map(|id| LeaseGuard {
+            pool: self.clone(),
+            id,
+            last_actual: Mutex::new(0),
+        }))
+    }
+
+    /// Reserves a solo evaluation (used when retrying a stopped task alone so
+    /// concurrent processes still see its expected peak). Fails closed if the
+    /// reservation state cannot be locked or written within `max_wait`.
+    pub(crate) fn acquire_solo(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        max_wait: Duration,
+    ) -> io::Result<Option<LeaseGuard>> {
+        let pid = std::process::id();
+        let start = process_start_ticks(pid).unwrap_or(0);
+        let wait_started = Instant::now();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let now = now_ms();
+            let remaining = max_wait.saturating_sub(wait_started.elapsed());
+            let lock_timeout = LOCK_TIMEOUT.min(remaining.max(Duration::from_millis(50)));
+            let res = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
+                let expected = peaks.expected(&self.key).unwrap_or(RESERVE);
+                let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
+                leases.leases.push(LeaseRecord {
+                    id: id.clone(),
+                    owner_pid: pid,
+                    owner_start: start,
+                    key: self.key.clone(),
+                    expected,
+                    actual: 0,
+                    created_ms: now,
+                });
+                Ok(id)
+            });
+            match res {
+                Ok(id) => {
+                    return Ok(Some(LeaseGuard {
+                        pool: self.clone(),
+                        id,
+                        last_actual: Mutex::new(0),
+                    }));
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut && wait_started.elapsed() < max_wait =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e),
             }
         }
     }
 
-    /// Reserves a solo evaluation (used when retrying a stopped task alone so
-    /// concurrent processes still see its expected peak).
-    pub(crate) fn acquire_solo(&self) -> LeaseGuard {
-        let pid = std::process::id();
-        let start = process_start_ticks(pid).unwrap_or(0);
-        let now = now_ms();
-        let acquired = self.with_state(true, |leases, peaks| {
-            let expected = peaks.expected(&self.key).unwrap_or(RESERVE);
-            let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
-            leases.leases.push(LeaseRecord {
-                id: id.clone(),
-                owner_pid: pid,
-                owner_start: start,
-                key: self.key.clone(),
-                expected,
-                actual: 0,
-                created_ms: now,
-            });
-            Ok(id)
-        });
-        match acquired {
-            Ok(id) => LeaseGuard {
-                pool: self.clone(),
-                id,
-                last_actual: Mutex::new(0),
-            },
-            Err(_) => self.fallback_lease(RESERVE),
-        }
-    }
-
     /// Admission check for an optional bulk evaluation (`memory::guarded`):
-    /// refuses immediately if room after existing reservations is insufficient.
+    /// refuses immediately if room after existing reservations is insufficient
+    /// or if the shared reservation state cannot be verified.
     pub(crate) fn try_acquire_guarded(
         &self,
         room: Result<i128, String>,
@@ -557,17 +815,9 @@ impl Pool {
                 last_actual: Mutex::new(0),
             }),
             Ok(Err(msg)) => Err(msg),
-            Err(_) => {
-                if free < RESERVE {
-                    Err(format!(
-                        "{what}: {}G free, under {}G reserve",
-                        free >> 30,
-                        RESERVE >> 30
-                    ))
-                } else {
-                    Ok(self.fallback_lease(RESERVE))
-                }
-            }
+            Err(e) => Err(format!(
+                "{what}: evaluation reservation state unavailable ({e}); cannot verify reserve"
+            )),
         }
     }
 
@@ -592,49 +842,10 @@ impl Pool {
     }
 
     fn release(&self, id: &str) {
-        if self
-            .with_state(true, |leases, _| {
-                leases.leases.retain(|l| l.id != id);
-                Ok(())
-            })
-            .is_err()
-        {
-            self.fallback
-                .lock()
-                .unwrap()
-                .leases
-                .leases
-                .retain(|l| l.id != id);
-        }
-    }
-
-    fn fallback_lease(&self, expected: i128) -> LeaseGuard {
-        let pid = std::process::id();
-        let start = process_start_ticks(pid).unwrap_or(0);
-        let now = now_ms();
-        let id = format!(
-            "fb-{pid}-{}-{now}",
-            NEXT_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        self.fallback
-            .lock()
-            .unwrap()
-            .leases
-            .leases
-            .push(LeaseRecord {
-                id: id.clone(),
-                owner_pid: pid,
-                owner_start: start,
-                key: self.key.clone(),
-                expected,
-                actual: 0,
-                created_ms: now,
-            });
-        LeaseGuard {
-            pool: self.clone(),
-            id,
-            last_actual: Mutex::new(0),
-        }
+        let _ = self.with_state(true, |leases, _| {
+            leases.leases.retain(|l| l.id != id);
+            Ok(())
+        });
     }
 
     fn with_state<T>(
@@ -642,8 +853,20 @@ impl Pool {
         write: bool,
         f: impl FnOnce(&mut LeaseFile, &mut PeakFile) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.with_state_timeout(write, LOCK_TIMEOUT, f)
+    }
+
+    fn with_state_timeout<T>(
+        &self,
+        write: bool,
+        lock_timeout: Duration,
+        f: impl FnOnce(&mut LeaseFile, &mut PeakFile) -> io::Result<T>,
+    ) -> io::Result<T> {
         let now = now_ms();
         match &*self.backend {
+            Backend::Unavailable(msg) => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, msg.clone()))
+            }
             Backend::Memory(m) => {
                 let mut guard = m.lock().unwrap();
                 prune_dead(&mut guard.leases, now);
@@ -651,14 +874,14 @@ impl Pool {
                 f(leases, peaks)
             }
             Backend::Dir(dir) => {
-                let _lock = acquire_flock(dir, LOCK_TIMEOUT)?;
+                let _lock = acquire_flock(dir, lock_timeout)?;
                 let leases_path = dir.join("leases.json");
                 let peaks_path = dir.join("peaks.json");
-                let mut leases: LeaseFile = read_json(&leases_path).unwrap_or_default();
+                let mut leases: LeaseFile = read_json_file(&leases_path)?;
                 let before_leases = leases.leases.len();
                 prune_dead(&mut leases, now);
                 let pruned = leases.leases.len() != before_leases;
-                let mut peaks: PeakFile = read_json(&peaks_path).unwrap_or_default();
+                let mut peaks: PeakFile = read_json_file(&peaks_path)?;
                 let peaks_before = if write {
                     serde_json::to_vec(&peaks).ok()
                 } else {
@@ -694,20 +917,58 @@ fn prune_dead(leases: &mut LeaseFile, now: u64) {
         .retain(|l| lease_alive(l.owner_pid, l.owner_start, l.created_ms, now));
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn read_json_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} must be a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    }
+    let bytes = fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn acquire_flock(dir: &Path, timeout: Duration) -> io::Result<File> {
-    if !dir.is_dir() {
-        fs::create_dir_all(dir)?;
-    }
-    let file = open_lock_file(dir)?;
+    let creds = current_creds().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot read current process credentials from /proc/self/status",
+        )
+    })?;
+    let info = ensure_private_dir(dir, &creds)?;
+    let mut file = open_lock_file(dir, &info, &creds)?;
+    let lock = dir.join(".lock");
     let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                let info = validate_safe_dir(dir, &creds)?;
+                let fmeta = file.metadata()?;
+                verify_regular_file_meta(&fmeta, &info, &creds)?;
+                match fs::symlink_metadata(&lock) {
+                    Ok(lmeta)
+                        if lmeta.file_type().is_file()
+                            && lmeta.dev() == fmeta.dev()
+                            && lmeta.ino() == fmeta.ino() =>
+                    {
+                        return Ok(file);
+                    }
+                    _ => {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out verifying evaluation reservation lock inode",
+                            ));
+                        }
+                        file = open_lock_file(dir, &info, &creds)?;
+                    }
+                }
+            }
             Err(fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
@@ -736,7 +997,7 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"first");
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o644
+            0o600
         );
         durable_write(&target, b"second").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"second");
@@ -745,6 +1006,16 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, ["peaks.json"]);
+
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir(&shared_dir).unwrap();
+        fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let shared_target = shared_dir.join("leases.json");
+        durable_write(&shared_target, b"{}").unwrap();
+        assert_eq!(
+            fs::metadata(&shared_target).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
     }
 
     #[test]
@@ -767,18 +1038,202 @@ mod tests {
         pool.record_peak(6 * G);
         // With the dead 8G lease pruned, a 10G machine admits a 6G lease.
         let room = Ok(10 * G);
-        let g = pool.try_acquire(&Admit {
+        let g = pool
+            .try_acquire(&Admit {
+                room: &room,
+                headroom: 2 * G,
+                busy_local: 0,
+                side_cap: 4,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(60),
+            })
+            .unwrap();
+        assert!(g.is_some());
+        drop(g);
+        let after: LeaseFile = read_json_file(&leases_path).unwrap();
+        assert!(after.leases.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn dir_policy_accepts_controlled_owners_and_rejects_untrusted_or_world_writable() {
+        let status = "\
+Name:\tburrow-flake-check
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t100\t100\t100\t100
+Groups:\t100 997 998
+";
+        let creds = parse_proc_status_creds(status).unwrap();
+        assert_eq!(
+            creds,
+            ProcessCreds {
+                euid: 1000,
+                egid: 100,
+                groups: vec![100, 997, 998],
+            }
+        );
+
+        assert_eq!(
+            check_dir_policy(1000, 100, 0o700, true, &creds).unwrap(),
+            DirInfo {
+                gid: 100,
+                group_shared: false,
+            }
+        );
+        assert_eq!(
+            check_dir_policy(0, 997, 0o2770, true, &creds).unwrap(),
+            DirInfo {
+                gid: 997,
+                group_shared: true,
+            }
+        );
+        for (owner, gid, mode, is_dir) in [
+            (0, 999, 0o2770, true),
+            (2000, 100, 0o770, true),
+            (1000, 100, 0o777, true),
+            (0, 997, 0o1777, true),
+            (1000, 100, 0o700, false),
+        ] {
+            let err = check_dir_policy(owner, gid, mode, is_dir, &creds).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "owner={owner} gid={gid} mode={mode:#o} is_dir={is_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_world_writable_and_symlink_state_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let room = Ok(16 * G);
+        let req = Admit {
             room: &room,
             headroom: 2 * G,
             busy_local: 0,
-            side_cap: 4,
+            side_cap: 2,
             wait_elapsed: Duration::ZERO,
-            max_wait: Duration::from_secs(60),
-        });
-        assert!(g.is_some());
-        drop(g);
-        let after: LeaseFile = read_json(&leases_path).unwrap();
-        assert!(after.leases.is_empty(), "{after:?}");
+            max_wait: Duration::from_millis(80),
+        };
+
+        let fresh = root.path().join("fresh/state");
+        let fresh_pool = Pool::in_dir(fresh.clone(), "k".into());
+        let guard = fresh_pool.try_acquire(&req).unwrap().unwrap();
+        assert_eq!(fs::symlink_metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::symlink_metadata(fresh.join(".lock")).unwrap().mode() & 0o777,
+            0o600
+        );
+        drop(guard);
+
+        for mode in [0o777, 0o1777] {
+            let bad = root.path().join(format!("bad-{mode:o}"));
+            fs::create_dir(&bad).unwrap();
+            fs::set_permissions(&bad, fs::Permissions::from_mode(mode)).unwrap();
+            let pool = Pool::in_dir(bad, "k".into());
+            assert_eq!(
+                pool.try_acquire(&req).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                pool.acquire_solo(&stop, Duration::from_millis(80))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let guarded_err = pool
+                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .unwrap_err();
+            assert!(
+                guarded_err.contains("reserve") && guarded_err.contains("unavailable"),
+                "{guarded_err}"
+            );
+        }
+
+        let target = root.path().join("real");
+        fs::create_dir(&target).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sym_pool = Pool::in_dir(link, "k".into());
+        assert_eq!(
+            sym_pool.try_acquire(&req).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            sym_pool
+                .acquire_solo(&stop, Duration::from_millis(80))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            sym_pool
+                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lock_timeout_and_write_failure_fail_closed_across_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".lock"))
+            .unwrap();
+        lock.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        lock.try_lock().unwrap();
+
+        let p1 = Pool::in_dir(dir.path().to_path_buf(), "k1".into());
+        let p2 = Pool::in_dir(dir.path().to_path_buf(), "k2".into());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let room = Ok(16 * G);
+        let req = Admit {
+            room: &room,
+            headroom: 2 * G,
+            busy_local: 0,
+            side_cap: 2,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_millis(80),
+        };
+        for pool in [&p1, &p2] {
+            assert_eq!(
+                pool.try_acquire(&req).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(
+                pool.acquire_solo(&stop, Duration::from_millis(80))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            let msg = pool
+                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .unwrap_err();
+            assert!(
+                msg.contains("timed out") || msg.contains("unavailable"),
+                "{msg}"
+            );
+        }
+        drop(lock);
+
+        let broken = tempfile::tempdir().unwrap();
+        fs::create_dir_all(broken.path().join("leases.json/nested")).unwrap();
+        let broken_pool = Pool::in_dir(broken.path().to_path_buf(), "k".into());
+        assert!(broken_pool.try_acquire(&req).is_err());
+        assert!(
+            broken_pool
+                .acquire_solo(&stop, Duration::from_millis(80))
+                .is_err()
+        );
+        assert!(
+            broken_pool
+                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .is_err()
+        );
     }
 
     #[test]

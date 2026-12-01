@@ -482,7 +482,7 @@ fn evaluate_outputs(
             drv: Some(drv),
             eval_ms: out_ms,
         })
-    });
+    })?;
 
     let mut evaluated = Vec::with_capacity(results.len());
     for res in results {

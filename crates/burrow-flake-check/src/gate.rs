@@ -227,7 +227,7 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
         }
         save(&evals.join(format!("{i}.log")), log)?;
         result
-    });
+    })?;
     let mut ok = true;
     let mut targets = Vec::new();
     for (i, r) in mine.iter().zip(results) {

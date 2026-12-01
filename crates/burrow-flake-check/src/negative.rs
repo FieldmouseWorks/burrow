@@ -483,7 +483,7 @@ impl Negative {
                     }
                 }
             }
-        });
+        })?;
         let mut caught = false;
         let mut unsure = false;
         for b in built.into_iter().flatten() {
@@ -817,7 +817,7 @@ fn coverage(
                 &targets[*k].q,
                 &format!("one-{j}-{k}"),
             )
-        });
+        })?;
         for j in 0..added.len() {
             for (at, k) in undeclared.iter().enumerate() {
                 let o=evals[j*undeclared.len()+at].as_ref().map_err(|e|err(format!("check {}'s evaluation without {} left nothing to read, so it can't tell: {e}",targets[*k].name,added[j])))?;

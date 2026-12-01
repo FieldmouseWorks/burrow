@@ -512,7 +512,7 @@ pub fn parallel<T: Sync, R: Send>(
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<R> {
+) -> Result<Vec<R>> {
     let gauge = Gauge::machine();
     let pool = Pool::machine("apart");
     within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
@@ -524,7 +524,7 @@ pub fn parallel_until<T: Sync, R: Send>(
     side: &Side,
     stop: &std::sync::atomic::AtomicBool,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<Option<R>> {
+) -> Result<Vec<Option<R>>> {
     let gauge = Gauge::machine();
     let pool = Pool::machine("apart");
     within_until_with(&gauge, &pool, items, side, stop, reserve::max_wait(), f)
@@ -536,12 +536,14 @@ fn within_with_pool<T: Sync, R: Send>(
     side: &Side,
     max_wait: Duration,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<R> {
+) -> Result<Vec<R>> {
     let stop = std::sync::atomic::AtomicBool::new(false);
-    within_until_with(gauge, pool, items, side, &stop, max_wait, f)
-        .into_iter()
-        .map(|r| r.expect("unstoppable run produces every item"))
-        .collect()
+    Ok(
+        within_until_with(gauge, pool, items, side, &stop, max_wait, f)?
+            .into_iter()
+            .map(|r| r.expect("unstoppable run produces every item"))
+            .collect(),
+    )
 }
 #[cfg(test)]
 fn within<T: Sync, R: Send>(
@@ -549,41 +551,54 @@ fn within<T: Sync, R: Send>(
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<R> {
+) -> Result<Vec<R>> {
     let pool = Pool::ephemeral("test:apart".into());
     within_with_pool(gauge, &pool, items, side, Duration::from_secs(60), f)
 }
-fn admit_one(
-    admit: &Mutex<()>,
-    gauge: &Gauge,
-    pool: &Pool,
-    busy: &std::sync::atomic::AtomicUsize,
-    side: &Side,
-    stop: &std::sync::atomic::AtomicBool,
+struct AdmitQueue<'a> {
+    turn: Mutex<()>,
+    gauge: &'a Gauge,
+    pool: &'a Pool,
+    busy: &'a std::sync::atomic::AtomicUsize,
+    side: &'a Side,
+    stop: &'a std::sync::atomic::AtomicBool,
+    abort: &'a std::sync::atomic::AtomicBool,
     max_wait: Duration,
-) -> Option<Arc<LeaseGuard>> {
-    use std::sync::atomic::Ordering;
-    let _turn = admit.lock().unwrap();
-    let wait_started = Instant::now();
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return None;
+}
+
+impl AdmitQueue<'_> {
+    fn next_lease(&self) -> Result<Option<Arc<LeaseGuard>>> {
+        use std::sync::atomic::Ordering;
+        let _turn = self.turn.lock().unwrap();
+        let wait_started = Instant::now();
+        loop {
+            if self.stop.load(Ordering::Acquire) || self.abort.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let room_now = (self.gauge.room)().map_err(|e| e.to_string());
+            let req = Admit {
+                room: &room_now,
+                headroom: self.gauge.floor,
+                busy_local: self.busy.load(Ordering::SeqCst),
+                side_cap: self.side.get(),
+                wait_elapsed: wait_started.elapsed(),
+                max_wait: self.max_wait,
+            };
+            match self.pool.try_acquire(&req) {
+                Ok(Some(lease)) => return Ok(Some(Arc::new(lease))),
+                Ok(None) => std::thread::sleep(POLL),
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        && wait_started.elapsed() < self.max_wait =>
+                {
+                    std::thread::sleep(POLL);
+                }
+                Err(e) => return Err(err(format!("evaluation memory reservation failed: {e}"))),
+            }
         }
-        let room_now = (gauge.room)().map_err(|e| e.to_string());
-        let req = Admit {
-            room: &room_now,
-            headroom: gauge.floor,
-            busy_local: busy.load(Ordering::SeqCst),
-            side_cap: side.get(),
-            wait_elapsed: wait_started.elapsed(),
-            max_wait,
-        };
-        if let Some(lease) = pool.try_acquire(&req) {
-            return Some(Arc::new(lease));
-        }
-        std::thread::sleep(POLL);
     }
 }
+
 fn within_until_with<T: Sync, R: Send>(
     gauge: &Gauge,
     pool: &Pool,
@@ -592,12 +607,23 @@ fn within_until_with<T: Sync, R: Send>(
     stop: &std::sync::atomic::AtomicBool,
     max_wait: Duration,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<Option<R>> {
+) -> Result<Vec<Option<R>>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     let busy = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
-    let admit = Mutex::new(());
+    let abort = AtomicBool::new(false);
+    let admit_err: Mutex<Option<Box<dyn std::error::Error + Send + Sync>>> = Mutex::new(None);
+    let queue = AdmitQueue {
+        turn: Mutex::new(()),
+        gauge,
+        pool,
+        busy: &busy,
+        side,
+        stop,
+        abort: &abort,
+        max_wait,
+    };
     let watch = Watch::default();
     let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
@@ -605,10 +631,17 @@ fn within_until_with<T: Sync, R: Send>(
             .map(|_| {
                 scope.spawn(|| {
                     loop {
-                        let Some(lease) =
-                            admit_one(&admit, gauge, pool, &busy, side, stop, max_wait)
-                        else {
-                            break;
+                        let lease = match queue.next_lease() {
+                            Ok(Some(lease)) => lease,
+                            Ok(None) => break,
+                            Err(e) => {
+                                let mut slot = admit_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                abort.store(true, Ordering::Release);
+                                break;
+                            }
                         };
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         if i >= items.len() {
@@ -647,21 +680,30 @@ fn within_until_with<T: Sync, R: Send>(
         }
         done.store(true, Ordering::SeqCst);
     });
+    if let Some(e) = admit_err.into_inner().unwrap() {
+        return Err(e);
+    }
     for (i, what) in watch.stopped.into_inner().unwrap() {
         if stop.load(Ordering::Acquire) {
             break;
         }
         note(format_args!("running {what} again, alone"));
-        let lease = Arc::new(pool.acquire_solo());
+        let Some(lease) = pool
+            .acquire_solo(stop, max_wait)
+            .map_err(|e| err(format!("evaluation memory reservation failed: {e}")))?
+        else {
+            break;
+        };
+        let lease = Arc::new(lease);
         let slot = Slot::solo(lease.clone(), gauge);
         let r = f(&items[i], &slot);
         lease.record_peak(slot.peak());
         *results[i].lock().unwrap() = Some(r);
     }
-    results
+    Ok(results
         .into_iter()
         .map(|m| m.into_inner().unwrap())
-        .collect()
+        .collect())
 }
 /// Run a single memory-heavy command under reservation admission and a runtime
 /// watch (`room() < floor` stops it), so a bulk evaluation never starves the
@@ -872,7 +914,8 @@ mod tests {
                 stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             o.is_ok_and(|o| o.status.success())
-        });
+        })
+        .unwrap();
         assert_eq!(results, vec![true; 8]);
         let stops = stops.into_inner();
         assert!(stops <= 1, "{stops} stopped");
@@ -909,7 +952,8 @@ mod tests {
                 ends.lock().unwrap().push((w >> 30, held >> 30));
             }
             o.is_ok_and(|o| o.status.success())
-        });
+        })
+        .unwrap();
         assert_eq!(results, vec![true; 5]);
         let ends = ends.into_inner().unwrap();
         assert_eq!(ends.len(), 5, "{ends:?}");
@@ -947,7 +991,8 @@ mod tests {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
             now.fetch_sub(1, Ordering::SeqCst);
-        });
+        })
+        .unwrap();
         assert_eq!(most.into_inner(), 1);
     }
     /// Without the watch, as one evaluation alone, a command runs as
@@ -1027,7 +1072,8 @@ mod tests {
                 stop.store(true, Ordering::Release);
             }
             *item
-        });
+        })
+        .unwrap();
         assert_eq!(ran, vec![Some(0), None, None, None, None]);
     }
     /// #1681: Eight evaluations that each grow to 6 GiB on a 30 GiB machine
@@ -1111,7 +1157,8 @@ mod tests {
                     now.fetch_sub(1, Ordering::SeqCst);
                     o.is_ok_and(|o| o.status.success())
                 },
-            );
+            )
+            .unwrap();
             assert_eq!(results, vec![true; 8], "pass {pass}");
             let max_at_once = most.into_inner();
             assert!(
@@ -1158,7 +1205,8 @@ mod tests {
                             active.fetch_sub(1, Ordering::SeqCst);
                             true
                         },
-                    );
+                    )
+                    .unwrap();
                     assert_eq!(res, vec![true; 4]);
                 });
             }
@@ -1191,5 +1239,45 @@ mod tests {
         };
         let e = guarded_within(&gauge, cmd("sleep", &["10"]), "shared eval").unwrap_err();
         assert!(e.to_string().contains("ran short of memory"), "{e}");
+    }
+    #[test]
+    fn within_with_pool_fails_closed_when_reservation_lock_is_held() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.path().join(".lock"))
+            .unwrap();
+        lock.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "locked:apart".into());
+        let gauge = Gauge {
+            room: Box::new(|| Ok(16 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = within_with_pool(
+            &gauge,
+            &pool,
+            &[(); 2],
+            &Side::new(2),
+            Duration::from_millis(200),
+            |(), _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }
