@@ -18,16 +18,20 @@
 //!   once the work has a verdict it's kept, signed for the commit it ran
 //!   on alone, and published. Work abandoned or ended with no verdict
 //!   withdraws it (its run `cancelled`), and signs nothing.
-//! - A `prepare` readies a `Build` recipe's inputs (in the worker's unit
-//!   too, in a heavy slot) and posts nothing.
+//! - A `prepare` readies a `Build` recipe's inputs but its VM tests (in
+//!   the worker's unit too, in a heavy slot, one a repo at a time, in the
+//!   order they're asked) and posts nothing. It always answers ready: one
+//!   that failed leaves the verdict to the proof, which runs the VM tests.
 //!
 //! Every request runs new work: nothing here is cached, so another commit
 //! with the same tree runs again, and is signed for itself.
 use crate::plugin::{Bench, Config, ENGINE};
+use crate::strikes::Strikes;
+use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::{Api, call};
 use burrow_producer::publish;
-use burrow_producer::records::{Records, Target};
+use burrow_producer::records::{Record, Records, Target};
 use burrow_producer::serve::Work;
 use burrow_producer::sign::{Proof, Signer};
 use burrow_producer::units::{Ended, Units, run_id};
@@ -36,14 +40,14 @@ use conary_core::plugin::{
 };
 use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// A GitHub to ask, new for each request.
 pub type GitHub = Box<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -56,23 +60,12 @@ pub struct Producer {
     records: Records,
     /// Per-repository lock serializing bare-mirror access (`fetch` and `lay`).
     mirrors: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Repositories currently running a `Build` preparation unit (at most one
-    /// per repository so concurrent prepares never flood heavy slots or units).
-    prepares: (Mutex<HashSet<String>>, Condvar),
-}
-
-struct PrepareSlot<'a> {
-    producer: &'a Producer,
-    repo: String,
-}
-
-impl Drop for PrepareSlot<'_> {
-    fn drop(&mut self) {
-        let (lock, ready) = &self.producer.prepares;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        busy.remove(&self.repo);
-        ready.notify_all();
-    }
+    /// Each repository's turn to run a `Build` preparation unit: one at a
+    /// time, so concurrent prepares never flood heavy slots or units, in the
+    /// order they're asked for.
+    prepares: Turns,
+    /// Each head's builds that gave no verdict ([`crate::strikes`]).
+    strikes: Strikes,
 }
 
 impl Producer {
@@ -92,14 +85,16 @@ impl Producer {
                 .create(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        let strikes = Strikes::open(&cfg.state.join("broke"))?;
         Ok(Self {
+            strikes,
             cfg,
             github,
             units,
             signer,
             records,
             mirrors: Mutex::new(HashMap::new()),
-            prepares: (Mutex::new(HashSet::new()), Condvar::new()),
+            prepares: Turns::default(),
         })
     }
 
@@ -111,43 +106,59 @@ impl Producer {
             .clone()
     }
 
-    fn prepare_slot(&self, repo: &str, work: &Work) -> Result<PrepareSlot<'_>, String> {
-        let key = repo.to_lowercase();
-        let (lock, ready) = &self.prepares;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while busy.contains(&key) {
-            if work.abandoned() {
-                return Err("the request was abandoned".into());
-            }
-            let (guard, _) = ready
-                .wait_timeout(busy, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner());
-            busy = guard;
-        }
-        if work.abandoned() {
-            return Err("the request was abandoned".into());
-        }
-        busy.insert(key.clone());
-        Ok(PrepareSlot {
-            producer: self,
-            repo: key,
-        })
+    /// The repo's turn to prepare a build: one at a time, in the order
+    /// they're asked for, or none once the request is abandoned.
+    fn prepare_slot(&self, repo: &str, work: &Work) -> Result<Turn<'_>, String> {
+        self.prepares
+            .take(&repo.to_lowercase(), || work.abandoned())
+            .ok_or_else(|| "the request was abandoned".into())
     }
 
-    /// At startup: stop every run a restart left and clear every run's
-    /// folder (their requests went with it), and finish what a crash left
-    /// of each record: a committed one published from what it holds, any
-    /// other withdrawn. How many records it finished.
+    /// At startup: stop every run a restart left, finish what a crash left of
+    /// each record (committed published, any other withdrawn), then reconcile
+    /// leftover run folders so published verdicts clear strikes while
+    /// interrupted or withdrawn runs count toward the retry limit.
     pub fn reconcile(&self) -> Result<usize, String> {
         for id in self.units.loaded()? {
             self.units.stop(&id)?;
         }
         let runs = self.cfg.state.join("runs");
-        for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        publish::reconcile::<Proof>(&mut *(self.github)(), &self.records, &self.signer)
+        publish::reconcile_and::<Proof>(
+            &mut *(self.github)(),
+            &self.records,
+            &self.signer,
+            &mut |is_published| {
+                let mut paths = Vec::new();
+                for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
+                    paths.push(entry.map_err(|e| e.to_string())?.path());
+                }
+                paths.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
+                for path in paths {
+                    let spec = read_spec_required(&path)?;
+                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                    if run_record_published(&path, is_published)? {
+                        self.strikes.clear(&key)?;
+                    } else {
+                        let raw_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let run_id = raw_name
+                            .strip_prefix('.')
+                            .and_then(|n| n.strip_suffix(".staging"))
+                            .unwrap_or(&raw_name);
+                        let last = said(&path.join(crate::LOG), &self.cfg.state)
+                            .unwrap_or_else(|| "interrupted by producer restart".into());
+                        self.strikes.record_run(&key, run_id, Some(&last))?;
+                    }
+                    fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                if let Ok(dir) = fs::File::open(&runs) {
+                    let _ = dir.sync_all();
+                }
+                Ok(())
+            },
+        )
     }
 
     /// One request: its answer, or why there's none.
@@ -302,7 +313,9 @@ impl Producer {
 
     /// Run `id`'s unit, to its end, and let go of it: how it ended, the
     /// digest of what it printed and its own last word ([`said`]), read
-    /// once nothing of it is left running. Its folder goes either way.
+    /// once nothing of it is left running. Its mirror copy is cleaned up here,
+    /// while `runs/<id>` (`spec.json` and `log`) stays until the caller
+    /// records any strike or finishes the run.
     fn run(&self, id: &str, spec: &Spec, work: &Work) -> Result<Ran, String> {
         let laid = {
             let lock = self.mirror_lock(&spec.repo);
@@ -316,7 +329,7 @@ impl Producer {
         let stopped = self.units.stop(id);
         let log = digest(&self.cfg.log(id));
         let said = said(&self.cfg.log(id), &self.cfg.state);
-        let _ = fs::remove_dir_all(self.cfg.run(id));
+        let _ = fs::remove_dir_all(self.cfg.repo(id));
         let ended = ran?;
         stopped.map_err(|e| format!("its unit wouldn't stop: {e}"))?;
         Ok(Ran {
@@ -324,6 +337,106 @@ impl Producer {
             log: log?,
             said,
         })
+    }
+
+    fn remove_run(&self, id: &str) {
+        let _ = fs::remove_dir_all(self.cfg.run(id));
+        if let Ok(runs) = fs::File::open(self.cfg.state.join("runs")) {
+            let _ = runs.sync_all();
+        }
+    }
+
+    fn remove_run_durable(&self, id: &str) -> Result<(), String> {
+        let run = self.cfg.run(id);
+        match fs::remove_dir_all(&run) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", run.display())),
+        }
+        let runs = self.cfg.state.join("runs");
+        fs::File::open(&runs)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", runs.display()))
+    }
+
+    fn record_strike(&self, key: &str, id: &str, why: Option<&str>) -> bool {
+        let run_dir = self.cfg.run(id);
+        self.strikes
+            .record_run_or(key, id, why, |stamp| write_event_stamp(&run_dir, stamp))
+            .is_ok()
+    }
+
+    fn strike_and_remove(&self, key: &str, id: &str, why: Option<&str>) {
+        if self.record_strike(key, id, why) {
+            self.remove_run(id);
+        }
+    }
+
+    fn keep_run_record(&self, run_dir: &Path, rec_id: &str) -> Result<(), String> {
+        burrow_process::durable::write_private(run_dir.join(RECORD), rec_id.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+
+    fn commit_with_stamp(
+        &self,
+        run_dir: &Path,
+        commit: &mut publish::Commit<'_>,
+    ) -> Result<(), String> {
+        self.strikes
+            .with_lock_and_stamp(|stamp| try_write_event_stamp(run_dir, stamp), commit)
+    }
+
+    fn publish_proof(
+        &self,
+        api: &mut dyn Api,
+        work: &Work,
+        record: &mut Record<Proof>,
+        proof: Proof,
+        key: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let run_dir = self.cfg.run(id);
+        // A verdict that isn't delivered is none to the flow, which asks
+        // again: counted, as a run with no verdict is.
+        if let Err(why) = self
+            .records
+            .keep(record, proof)
+            .and_then(|()| self.keep_run_record(&run_dir, record.id()))
+        {
+            self.strike_and_remove(key, id, Some(&why));
+            publish::withdraw(api, &self.records, record)?;
+            return Err(why);
+        }
+        if let Err(why) = publish::complete_around_commit(
+            api,
+            &self.records,
+            &self.signer,
+            work,
+            record,
+            |commit| self.commit_with_stamp(&run_dir, commit),
+        ) {
+            if record.committed() {
+                // Preserve the commit-time event stamp on `runs/<id>/event` so a
+                // deferred in-process strike cannot move this committed verdict past
+                // a later concurrent failure before startup reconciles it.
+                let _ = self.strikes.record_run(key, id, Some(&why));
+            } else {
+                if record.end().is_none() {
+                    let _ = publish::withdraw(api, &self.records, record);
+                }
+                if self.record_strike(key, id, Some(&why)) {
+                    self.remove_run(id);
+                }
+            }
+            return Err(why);
+        }
+        let _ = self.strikes.clear_and_or(
+            key,
+            id,
+            || self.remove_run_durable(id),
+            |stamp| write_event_stamp(&run_dir, stamp),
+        );
+        Ok(())
     }
 
     /// One check proved on `head`: its record and check run first, then
@@ -340,6 +453,16 @@ impl Producer {
         recipe: &Recipe,
         work: &Work,
     ) -> Result<CheckResult, String> {
+        // A check that has had its runs with no verdict on this head isn't
+        // run again: nothing is started, and the flow hears why. One let
+        // in holds its place in the count until it's over. Every run that
+        // starts ends counted, or with a verdict delivered, which clears
+        // the count.
+        let key = Strikes::key(repo, head, name, recipe);
+        let _admitted = self
+            .strikes
+            .admit(&key, head)
+            .map_err(|why| format!("{name}: {why}"))?;
         let mut record = self
             .records
             .begin::<Proof>(Target {
@@ -357,21 +480,35 @@ impl Producer {
             check: name.into(),
             recipe: recipe.clone(),
         };
-        let passed = match self.run(&run_id(), &spec, work) {
+        let id = run_id();
+        let passed = match self.run(&id, &spec, work) {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
                 log,
-                ..
-            }) => Ok((true, log)),
+                said,
+            }) => Ok((true, log, said)),
             Ok(Ran {
                 ended: Ended::Exited(FAILED),
                 log,
-                ..
-            }) => Ok((false, log)),
-            Ok(ran) => Err(ran.broke(name)),
-            Err(why) => Err(format!("{name}: {why}")),
+                said,
+            }) => Ok((false, log, said)),
+            Ok(ran) => {
+                self.strike_and_remove(&key, &id, ran.said.as_deref());
+                Err(ran.broke(name))
+            }
+            // Its run never got as far as an end (its folder, its unit, a
+            // wait that ran out): no verdict, counted, unless the request
+            // went.
+            Err(why) => {
+                if work.abandoned() {
+                    self.remove_run(&id);
+                } else {
+                    self.strike_and_remove(&key, &id, Some(&why));
+                }
+                Err(format!("{name}: {why}"))
+            }
         };
-        let (passed, log) = match passed {
+        let (passed, log, said) = match passed {
             Ok(got) => got,
             Err(why) => {
                 publish::withdraw(api, &self.records, &mut record)?;
@@ -387,25 +524,26 @@ impl Producer {
             passed,
             log,
         };
-        if let Err(why) = self.records.keep(&mut record, proof) {
-            publish::withdraw(api, &self.records, &mut record)?;
-            return Err(why);
-        }
-        publish::complete(api, &self.records, &self.signer, work, &mut record)?;
+        self.publish_proof(api, work, &mut record, proof, &key, &id)?;
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
-            why: if passed {
-                format!("{name} ran here on {head} and passed")
-            } else {
-                format!("{name} ran here on {head} and failed")
+            // A fail says why in its worker's own last word: what failed
+            // to build or evaluate, or the command's exit.
+            why: match (passed, said) {
+                (true, _) => format!("{name} ran here on {head} and passed"),
+                (false, Some(said)) => format!("{name} ran here on {head} and failed: {said}"),
+                (false, None) => format!("{name} ran here on {head} and failed"),
             },
         })
     }
 
     /// Whether the checks' inputs are ready, and whether proving them needs
-    /// a slot: a `Build` recipe's readied in the worker's unit, a `Run`
-    /// recipe's ready once the commit is fetched, and always needing one.
+    /// a slot: a `Build` recipe's readied in the worker's unit (everything
+    /// it's built from but VM tests, [`crate::inputs`]), a `Run` recipe's
+    /// ready once the commit is fetched, and always needing one. Always
+    /// ready: a prepare that failed needs the slot, and the proof says
+    /// whether the PR or the machine failed.
     fn prepare(
         &self,
         repo: &str,
@@ -427,6 +565,18 @@ impl Producer {
                 why.push(format!("{name} runs on a fetched commit"));
                 continue;
             }
+            if work.abandoned() {
+                return Err("the request was abandoned".into());
+            }
+            let key = Strikes::key(repo, head, name, recipe);
+            let _admitted = match self.strikes.admit(&key, head) {
+                Ok(admitted) => admitted,
+                Err(spent) => {
+                    slot = true;
+                    why.push(format!("{name}: {spent}"));
+                    continue;
+                }
+            };
             let spec = Spec {
                 mode: Mode::Prepare,
                 repo: repo.into(),
@@ -435,14 +585,43 @@ impl Producer {
                 check: name.clone(),
                 recipe: recipe.clone(),
             };
-            let ran = self.run(&run_id(), &spec, work)?;
-            match ran.ended {
-                Ended::Exited(PASSED) => why.push(format!("{name} is built already")),
-                Ended::Exited(FAILED) => {
+            let id = run_id();
+            match self.run(&id, &spec, work) {
+                // Ready is no verdict: only a proof's clears the count.
+                Ok(Ran {
+                    ended: Ended::Exited(PASSED),
+                    ..
+                }) => {
+                    self.remove_run(&id);
+                    why.push(format!("{name} is built already"));
+                }
+                Ok(Ran {
+                    ended: Ended::Exited(FAILED),
+                    ..
+                }) => {
+                    self.remove_run(&id);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
-                _ => return Ok(not_ready(ran.broke(name))),
+                // A prepare that fails is ready all the same: the proof
+                // decides, with a verdict if the PR's at fault, and none
+                // if the machine is. Asking again would only fail again.
+                Ok(ran) => {
+                    self.strike_and_remove(&key, &id, ran.said.as_deref());
+                    slot = true;
+                    why.push(format!("{}; the proof decides", ran.broke(name)));
+                }
+                Err(err) if work.abandoned() => {
+                    self.remove_run(&id);
+                    return Err(err);
+                }
+                // A run that never got as far as an end is no verdict
+                // either: ready all the same, and counted.
+                Err(err) => {
+                    self.strike_and_remove(&key, &id, Some(&err));
+                    slot = true;
+                    why.push(format!("{name}: {err}; the proof decides"));
+                }
             }
         }
         Ok(Answer::Prepare {
@@ -515,12 +694,69 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
     })
 }
 
-fn not_ready(why: String) -> Answer {
-    Answer::Prepare {
-        ready: false,
-        slot: false,
-        why,
+/// Run folder file recording the `Records` entry id before publication.
+const RECORD: &str = "record";
+
+/// Run folder file storing the durable monotonic event timestamp (ns since
+/// `UNIX_EPOCH`) for startup reconciliation ordering.
+const EVENT: &str = "event";
+
+fn try_write_event_stamp(run_dir: &Path, stamp: u128) -> Result<(), String> {
+    let path = run_dir.join(EVENT);
+    burrow_process::durable::write_private(&path, stamp.to_string().as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_event_stamp(run_dir: &Path, stamp: u128) {
+    if !run_dir.is_dir() {
+        return;
     }
+    if let Err(e) = try_write_event_stamp(run_dir, stamp) {
+        eprintln!("burrow-proof: failed to persist event time: {e}");
+    }
+}
+
+fn run_event_time(path: &Path) -> Option<u128> {
+    if let Ok(raw) = fs::read_to_string(path.join(EVENT))
+        && let Ok(ns) = raw.trim().parse::<u128>()
+    {
+        return Some(ns);
+    }
+    for candidate in [path.join(RECORD), path.join(crate::LOG), path.join(SPEC)] {
+        if let Ok(t) = fs::metadata(candidate).and_then(|m| m.modified())
+            && let Ok(d) = t.duration_since(UNIX_EPOCH)
+        {
+            return Some(d.as_nanos());
+        }
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn run_record_published(
+    run_dir: &Path,
+    is_published: &dyn Fn(&str) -> std::io::Result<bool>,
+) -> Result<bool, String> {
+    let path = run_dir.join(RECORD);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let rec_id = raw.trim();
+    if rec_id.is_empty() {
+        return Err(format!("{}: empty record id", path.display()));
+    }
+    is_published(rec_id).map_err(|e| format!("record {rec_id}: {e}"))
+}
+
+fn read_spec_required(run_dir: &Path) -> Result<Spec, String> {
+    let path = run_dir.join(SPEC);
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice::<Spec>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// OWNER/REPO, as GitHub names them.
@@ -546,15 +782,39 @@ fn id(s: &str) -> bool {
 /// one repo it reads. Only the producer writes the folder itself.
 pub fn lay(cfg: Bench, mirror: &Path, id: &str, spec: &Spec) -> Result<(), String> {
     let dir = cfg.run(id);
+    let runs = dir
+        .parent()
+        .ok_or_else(|| format!("{}: missing parent directory", dir.display()))?;
+    let staging_dir = runs.join(format!(".{id}.staging"));
     let at = |e: std::io::Error, path: &Path| format!("{}: {e}", path.display());
     fs::DirBuilder::new()
         .mode(0o750)
-        .create(&dir)
-        .map_err(|e| at(e, &dir))?;
-    let path = dir.join(SPEC);
-    fs::write(&path, serde_json::to_vec(spec).map_err(|e| e.to_string())?)
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o640)))
-        .map_err(|e| at(e, &path))?;
+        .create(&staging_dir)
+        .map_err(|e| at(e, &staging_dir))?;
+    let spec_bytes = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
+    let spec_path = staging_dir.join(SPEC);
+    let staged = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&spec_path)
+            .map_err(|e| at(e, &spec_path))?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .and_then(|()| file.write_all(&spec_bytes))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| at(e, &spec_path))?;
+        fs::File::open(&staging_dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| at(e, &staging_dir))?;
+        fs::rename(&staging_dir, &dir).map_err(|e| at(e, &dir))?;
+        fs::File::open(runs)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| at(e, runs))
+    })();
+    if let Err(why) = staged {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(why);
+    }
     let log = cfg.log(id);
     fs::write(&log, b"")
         .and_then(|()| fs::set_permissions(&log, fs::Permissions::from_mode(0o660)))

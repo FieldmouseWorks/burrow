@@ -6,10 +6,10 @@
 # wired to (email, a push to their phone), with nothing here having to be
 # alive for it.
 #
-# The checks are HOST-health's (burrow.updates.health; without burrow.updates
-# there are only those other modules add, burrow.ops' watchdog say, and with
-# none the beat only says the machine is up). Its timer is on purpose: silence
-# is the signal, and nothing sends an event when a machine dies.
+# The checks are HOST-health's (health.nix, burrow.updates.health): the
+# host's own, updates on or off, and those other modules add, burrow.ops'
+# watchdog say. Its timer is on purpose: silence is the signal, and nothing
+# sends an event when a machine dies.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -47,7 +47,7 @@ in
 {
   imports = [
     (import ./common.nix inputs)
-    { key = "burrow/updates"; imports = [ (import ./updates.nix inputs) ]; }
+    { key = "burrow/health"; imports = [ (import ./health.nix inputs) ]; }
   ];
 
   options.burrow.heartbeat = {

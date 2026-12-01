@@ -42,7 +42,7 @@ in
 {
   imports = [
     (import ./common.nix inputs)
-    { key = "burrow/updates"; imports = [ (import ./updates.nix inputs) ]; }
+    { key = "burrow/health"; imports = [ (import ./health.nix inputs) ]; }
   ];
 
   options.burrow.ops = {
@@ -202,7 +202,7 @@ in
     # tests that a kill throws away, and while it evaluates it can hold more
     # swap than any other unit, which is what oomd's swap rule picks by
     # (#1681). Others go before it; it is still killed if nothing else would do.
-    systemd.services."${config.burrow.prefix}-update" = lib.mkIf (cfg.oomd && config.burrow.updates.enable) {
+    systemd.services."${config.burrow.prefix}-update" = lib.mkIf (cfg.oomd && (config.burrow.updates.enable or false)) {
       serviceConfig.ManagedOOMPreference = "avoid";
     };
 
