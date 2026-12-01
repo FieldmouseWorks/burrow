@@ -17,7 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::job::{Await, Job, Request, USAGE_LIMIT, awaits};
+use crate::job::{Await, Job, Request, Schedule, USAGE_LIMIT, awaits};
 use crate::waits::{Facts, job_wait};
 use crate::{filled, mtime, now, read, systemd, usage};
 
@@ -31,8 +31,8 @@ pub(crate) use files::{Marker, TurnMarker};
 pub(crate) use marks::{
     Unread, await_checked, await_text, await_written, awaiting, checkpoint, deadline, end,
     end_checked, end_said_at, ended_down, ended_marked, has_await, has_outcome, has_slot,
-    left_open, mark, mark_turn, outcome_checked, outcome_said, slot, slot_taken, stopped,
-    transferring, unstuck,
+    left_open, mark, mark_turn, outcome_checked, outcome_said, published_unstick, slot, slot_taken,
+    stopped, sync_unstick, transferring, unstuck, unstuck_checked,
 };
 
 /// Where a job stands.
@@ -630,10 +630,13 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
     Some(Facts {
         id: job.id.to_owned(),
         owned: Request::peek(job).is_ok_and(|r| r.owned),
-        unstick: job.marker(Marker::Unstick).exists(),
+        unstick: unstuck(job),
         stopped: job.turn_marker(&n, TurnMarker::Stopped).exists(),
         end: opt(job.turn_marker(&n, TurnMarker::End)),
-        link: opt(job.file(JobFile::Link)),
+        link: Schedule::peek(job)
+            .ok()
+            .and_then(|s| s.link)
+            .filter(|l| !l.is_empty()),
         queued: mtime(&prompt).unwrap_or(0),
         slot: if job.retry_pending(&n) {
             0

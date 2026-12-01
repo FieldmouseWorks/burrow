@@ -248,15 +248,21 @@ pub fn filled(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
-/// Swap host-owned state through PATH.new. Guest-writable job state uses
-/// `state_reads::write`, whose directory and replacement are confined.
+/// Atomically replace a public state file through the confined writer:
+/// parent directory pinned without symlinks, unique `O_EXCL | O_NOFOLLOW`
+/// temp file, `sync_all`, `renameat` into place, and parent directory `sync_all`.
 pub fn swap(path: &Path, text: &str) -> io::Result<()> {
-    let new = path.with_file_name(format!(
-        "{}.new",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    fs::write(&new, text)?;
-    fs::rename(&new, path)
+    #[cfg(test)]
+    if let Some(name) = path.file_name() {
+        let blocker = path.with_file_name(format!("{}.new", name.to_string_lossy()));
+        if fs::symlink_metadata(&blocker).is_ok_and(|m| m.is_dir()) {
+            return Err(io::Error::other(format!(
+                "test swap blocker directory: {}",
+                blocker.display()
+            )));
+        }
+    }
+    state_reads::write_public(path, text)
 }
 
 /// When a file last changed, in nanoseconds since the epoch.
@@ -314,10 +320,7 @@ pub fn nanos(d: &str) -> Option<i64> {
     Some(s.ceil().min(1e18) as i64)
 }
 
-pub(crate) use burrow_process::state_reads;
-#[cfg(test)]
-#[path = "state_reads/tests.rs"]
-mod state_reads_tests;
+pub(crate) mod state_reads;
 
 #[cfg(test)]
 mod tests {
