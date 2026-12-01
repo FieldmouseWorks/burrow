@@ -371,12 +371,6 @@ impl Producer {
 
     fn keep_run_record(&self, run_dir: &Path, rec_id: &str) -> Result<(), String> {
         burrow_process::durable::write_private(run_dir.join(RECORD), rec_id.as_bytes())
-            .and_then(|()| {
-                burrow_process::durable::write_private(
-                    run_dir.join(EVENT),
-                    self.strikes.stamp().to_string().as_bytes(),
-                )
-            })
             .map_err(|e| e.to_string())
     }
 
@@ -477,7 +471,11 @@ impl Producer {
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
-        if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
+        if let Err(why) =
+            publish::complete_on_commit(api, &self.records, &self.signer, work, &mut record, || {
+                write_event_stamp(&run_dir, self.strikes.stamp())
+            })
+        {
             let recorded = self.record_strike(&key, &id, Some(&why));
             if !record.committed() && recorded {
                 self.remove_run(&id);

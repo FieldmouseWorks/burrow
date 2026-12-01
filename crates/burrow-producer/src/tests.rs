@@ -903,3 +903,76 @@ fn end_of_and_reconcile_and_distinguish_published_from_withdrawn_or_missing() {
     // Both `unfinished` (withdrawn) and `committed` (published) finished during reconcile.
     assert_eq!(finished, 2);
 }
+
+#[test]
+fn complete_on_commit_runs_hook_only_after_durable_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let server = Arc::new(Server::bind(&socket, me()).unwrap());
+    let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
+    let gh = Arc::new(Mutex::new(github()));
+
+    // 1. Valid record invokes `on_commit` once, after `commit` and before `End::Published`.
+    let (s1, r1, gh1) = (server.clone(), records.clone(), gh.clone());
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits1 = hits.clone();
+    let t1 = thread::spawn(move || {
+        s1.once(&|_: Request, work: &Work| {
+            let mut api = gh1.lock().unwrap();
+            let mut rec = r1.begin(proof(true).target()).map_err(|e| e.to_string())?;
+            publish::start(&mut *api, &r1, &mut rec)?;
+            r1.keep(&mut rec, proof(true))?;
+            let rec_id = rec.id().to_owned();
+            let signer = Signer::for_tests("proofs", SECRET);
+            publish::complete_on_commit(&mut *api, &r1, &signer, work, &mut rec, || {
+                *hits1.lock().unwrap() += 1;
+                let kept = r1.unfinished::<sign::Proof>().unwrap();
+                let found = kept.iter().find(|r| r.id() == rec_id).unwrap();
+                assert!(found.committed());
+                assert_eq!(found.end(), None);
+            })?;
+            assert_eq!(rec.end(), Some(End::Published));
+            Ok(answer("ok".into()))
+        })
+        .unwrap();
+    });
+    assert_eq!(ask(&plugin(&socket), &job(REPO)).unwrap()["summary"], "ok");
+    t1.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+
+    // 2. Abandoned uncommitted record withdraws and never invokes `on_commit`.
+    let (s2, r2, gh2) = (server, records, gh);
+    let ready = dir.path().join("ready");
+    let ready_w = ready.clone();
+    let hits2 = hits.clone();
+    let t2 = thread::spawn(move || {
+        s2.once(&|_: Request, work: &Work| {
+            std::fs::write(&ready_w, b"").unwrap();
+            while !work.abandoned() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut api = gh2.lock().unwrap();
+            let mut rec = r2.begin(proof(true).target()).map_err(|e| e.to_string())?;
+            publish::start(&mut *api, &r2, &mut rec)?;
+            r2.keep(&mut rec, proof(true))?;
+            let signer = Signer::for_tests("proofs", SECRET);
+            let res = publish::complete_on_commit(&mut *api, &r2, &signer, work, &mut rec, || {
+                *hits2.lock().unwrap() += 1;
+            });
+            assert!(res.is_err());
+            assert_eq!(rec.end(), Some(End::Withdrawn));
+            Ok(answer("abandoned".into()))
+        })
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .write_all(format!("{}\n", job(REPO)).as_bytes())
+        .unwrap();
+    while !ready.exists() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(stream);
+    t2.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+}

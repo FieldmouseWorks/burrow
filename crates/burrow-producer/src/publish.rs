@@ -49,7 +49,21 @@ pub fn complete<T: Signable>(
     work: &Work,
     record: &mut Record<T>,
 ) -> Result<Signed, String> {
-    finish(api, records, signer, work.abandoned(), record)
+    complete_on_commit(api, records, signer, work, record, || {})
+}
+
+/// Like [`complete`], invoking `on_commit` immediately after `record` is
+/// durably committed so callers can persist side-effects aligned with the
+/// commit point.
+pub fn complete_on_commit<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    work: &Work,
+    record: &mut Record<T>,
+    on_commit: impl FnOnce(),
+) -> Result<Signed, String> {
+    finish_on_commit(api, records, signer, work.abandoned(), record, on_commit)
 }
 
 /// Publish committed `record`'s result on its check run, signed, with no
@@ -175,6 +189,17 @@ pub(crate) fn finish<T: Signable>(
     abandoned: bool,
     record: &mut Record<T>,
 ) -> Result<Signed, String> {
+    finish_on_commit(api, records, signer, abandoned, record, || {})
+}
+
+fn finish_on_commit<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    abandoned: bool,
+    record: &mut Record<T>,
+    on_commit: impl FnOnce(),
+) -> Result<Signed, String> {
     if record.end().is_some() {
         return Err(format!("record {} has ended", record.id()));
     }
@@ -200,6 +225,7 @@ pub(crate) fn finish<T: Signable>(
     // is deterministic), never by withdrawing what may already be out.
     if !record.committed() {
         records.commit(record)?;
+        on_commit();
     }
     if record.run().is_none() {
         start(api, records, record)?;

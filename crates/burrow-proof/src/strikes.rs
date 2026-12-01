@@ -318,16 +318,16 @@ impl Strikes {
         self.clear_and_or(key, run_id, after_sync, |_| {})
     }
 
-    /// Like [`Self::clear_and`], invoking `on_fail` under the strike lock with a
-    /// monotonic event timestamp when clearing or cleanup fails.
+    /// Like [`Self::clear_and`], invoking `on_clear` under the strike lock with
+    /// a monotonic event timestamp before clearing or removing `run_id`.
     pub fn clear_and_or(
         &self,
         key: &str,
         run_id: &str,
         after_sync: impl FnOnce() -> Result<(), String>,
-        on_fail: impl FnOnce(u128),
+        on_clear: impl FnOnce(u128),
     ) -> Result<(), String> {
-        self.clear_with(key, run_id, sync_dir, after_sync, on_fail)
+        self.clear_with(key, run_id, sync_dir, after_sync, on_clear)
     }
 
     fn clear_with(
@@ -336,16 +336,13 @@ impl Strikes {
         run_id: &str,
         sync: impl FnOnce(&Path) -> io::Result<()>,
         after_sync: impl FnOnce() -> Result<(), String>,
-        on_fail: impl FnOnce(u128),
+        on_clear: impl FnOnce(u128),
     ) -> Result<(), String> {
         let mut state = self.lock();
+        let stamp = state.next_event_ns();
+        on_clear(stamp);
         let path = self.path(key);
-        let mut on_fail = Some(on_fail);
-        let mut mark_failed = |state: &mut State, err: String| -> Result<(), String> {
-            let stamp = state.next_event_ns();
-            if let Some(f) = on_fail.take() {
-                f(stamp);
-            }
+        let mark_failed = |state: &mut State, err: String| -> Result<(), String> {
             state.unrecorded.insert(key.into(), err.clone());
             state
                 .clear_pending
@@ -650,7 +647,11 @@ mod tests {
         assert!(record_blocked.is_err());
         assert!(!dir.path().join("k").exists());
 
-        strikes.clear_and("k", "run-2", || Ok(())).unwrap();
+        let mut next_clear = None;
+        strikes
+            .clear_and_or("k", "run-2", || Ok(()), |s| next_clear = Some(s))
+            .unwrap();
+        assert!(next_clear.unwrap() > strike_stamp.unwrap());
         assert!(strikes.admit("k", "abcdef123456").is_err());
         assert!(strikes.record_run("k", "run-3", Some("x")).is_err());
 
