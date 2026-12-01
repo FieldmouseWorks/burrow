@@ -124,8 +124,17 @@ impl Producer {
             self.units.stop(&id)?;
         }
         let runs = self.cfg.state.join("runs");
+        let mut paths = Vec::new();
         for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
+            paths.push(entry.map_err(|e| e.to_string())?.path());
+        }
+        paths.sort_by_cached_key(|path| {
+            (
+                fs::metadata(path).and_then(|m| m.modified()).ok(),
+                path.clone(),
+            )
+        });
+        for path in paths {
             let interrupted = fs::read(path.join(SPEC))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())

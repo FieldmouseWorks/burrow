@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -31,14 +32,22 @@ pub struct Count {
     pub last: Option<String>,
 }
 
+#[derive(Default)]
+struct State {
+    /// Each key's runs let in and not ended yet.
+    running: HashMap<String, u32>,
+    /// Keys whose latest strike update could not be persisted; fail closed
+    /// until a later write or `clear` succeeds on disk.
+    unrecorded: HashMap<String, String>,
+}
+
 /// Every head's count: a file a head, in the producer's state. Its
 /// changes are one at a time, and so is letting a run in, counted with
 /// the runs of its head still going: the producer serves requests side by
 /// side.
 pub struct Strikes {
     dir: PathBuf,
-    /// Each key's runs let in and not ended yet.
-    running: Mutex<HashMap<String, u32>>,
+    state: Mutex<State>,
 }
 
 /// A run of a head's build, let in: its place in the count is held until
@@ -50,11 +59,11 @@ pub struct Admitted<'a> {
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        let mut running = self.strikes.lock();
-        if let Some(n) = running.get_mut(&self.key) {
+        let mut state = self.strikes.lock();
+        if let Some(n) = state.running.get_mut(&self.key) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                running.remove(&self.key);
+                state.running.remove(&self.key);
             }
         }
     }
@@ -69,12 +78,12 @@ impl Strikes {
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self {
             dir: dir.into(),
-            running: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::default()),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
-        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The key of a check's build on a head: its repo, commit, check and
@@ -93,29 +102,48 @@ impl Strikes {
         self.dir.join(key)
     }
 
-    /// `key`'s count: none, for one never counted or that doesn't read.
-    /// A count no run has touched in [`KEEP`] is gone, as it's read.
-    pub fn count(&self, key: &str) -> Count {
+    /// Reads `key`'s saved strike count, distinguishing missing from unreadable
+    /// or corrupt state so admissions fail closed when disk state cannot read.
+    fn read_count(&self, key: &str) -> Result<Count, String> {
         let path = self.path(key);
         if stale(&path) {
             let _ = fs::remove_file(&path);
-            return Count::default();
+            return Ok(Count::default());
         }
-        fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Count::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// `key`'s count: none, for one never counted or that doesn't read.
+    /// A count no run has touched in [`KEEP`] is gone, as it's read.
+    pub fn count(&self, key: &str) -> Count {
+        self.read_count(key).unwrap_or_default()
     }
 
     /// A run of `key`'s build let in, or why not: it has had its [`LIMIT`]
-    /// of runs with no verdict, those still going counted as such.
+    /// of runs with no verdict, those still going counted as such, or its
+    /// saved strike state failed to persist or read.
     pub fn admit(&self, key: &str, head: &str) -> Result<Admitted<'_>, String> {
-        let mut running = self.lock();
-        let count = self.count(key);
-        let going = running.get(key).copied().unwrap_or(0);
+        let mut state = self.lock();
+        let short_head = head.get(..12).unwrap_or(head);
+        if let Some(why) = state.unrecorded.get(key) {
+            return Err(format!(
+                "strike count on {short_head} wasn't saved ({why}), so it isn't run again until the machine is looked at"
+            ));
+        }
+        let count = self.read_count(key).map_err(|why| {
+            format!(
+                "strike count on {short_head} doesn't read ({why}), so it isn't run again until the machine is looked at"
+            )
+        })?;
+        let going = state.running.get(key).copied().unwrap_or(0);
         if count.runs.saturating_add(going) >= LIMIT {
-            let head = head.get(..12).unwrap_or(head);
-            let mut why = format!("{} runs on {head} gave no verdict", count.runs);
+            let mut why = format!("{} runs on {short_head} gave no verdict", count.runs);
             if going > 0 {
                 why.push_str(&format!(" and {going} more are running"));
             }
@@ -127,7 +155,7 @@ impl Strikes {
             }
             return Err(why);
         }
-        *running.entry(key.into()).or_default() += 1;
+        *state.running.entry(key.into()).or_default() += 1;
         Ok(Admitted {
             strikes: self,
             key: key.into(),
@@ -136,32 +164,68 @@ impl Strikes {
 
     /// One more run of `key` with no verdict, which `said` what it said.
     pub fn add(&self, key: &str, said: Option<&str>) {
-        let _one = self.lock();
+        let mut state = self.lock();
+        let prev = match self.read_count(key) {
+            Ok(prev) => prev,
+            Err(e) => {
+                eprintln!(
+                    "burrow-proof: {}: a run with no verdict isn't counted: {e}",
+                    self.path(key).display()
+                );
+                state.unrecorded.insert(key.into(), e);
+                self.prune();
+                return;
+            }
+        };
         let count = Count {
-            runs: self.count(key).runs.saturating_add(1),
+            runs: prev.runs.saturating_add(1),
             last: said.map(str::to_owned),
         };
         let path = self.path(key);
-        let tmp = path.with_extension("tmp");
         let kept = serde_json::to_vec(&count)
             .map_err(|e| e.to_string())
-            .and_then(|text| fs::write(&tmp, text).map_err(|e| e.to_string()))
-            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| e.to_string()));
-        if let Err(e) = kept {
-            // Uncounted, the head would be asked again for ever: said
-            // where the machine's failures are looked for.
-            eprintln!(
-                "burrow-proof: {}: a run with no verdict isn't counted: {e}",
-                path.display()
-            );
+            .and_then(|text| {
+                burrow_process::durable::write_private(&path, &text).map_err(|e| e.to_string())
+            });
+        match kept {
+            Ok(()) => {
+                state.unrecorded.remove(key);
+            }
+            Err(e) => {
+                // Uncounted, the head would be asked again for ever: said
+                // where the machine's failures are looked for, and keep `key`
+                // blocked from new admissions until a later save or clear.
+                eprintln!(
+                    "burrow-proof: {}: a run with no verdict isn't counted: {e}",
+                    path.display()
+                );
+                state.unrecorded.insert(key.into(), e);
+            }
         }
         self.prune();
     }
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) {
-        let _one = self.lock();
-        let _ = fs::remove_file(self.path(key));
+        let mut state = self.lock();
+        let path = self.path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Ok(dir) = fs::File::open(&self.dir) {
+                    let _ = dir.sync_all();
+                }
+                state.unrecorded.remove(key);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                state.unrecorded.remove(key);
+            }
+            Err(e) => {
+                eprintln!(
+                    "burrow-proof: {}: failed to clear strike count: {e}",
+                    path.display()
+                );
+            }
+        }
     }
 
     /// Counts no run has touched in [`KEEP`], gone.
@@ -170,8 +234,16 @@ impl Strikes {
             return;
         };
         for entry in entries.flatten() {
-            if stale(&entry.path()) {
-                let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(burrow_process::durable::STAGING_PREFIX))
+            {
+                continue;
+            }
+            if stale(&path) {
+                let _ = fs::remove_file(path);
             }
         }
     }
@@ -261,5 +333,46 @@ mod tests {
         assert!(strikes.admit("k", "abc").is_err());
         // Another key is another count.
         assert!(strikes.admit("j", "abc").is_ok());
+    }
+
+    #[test]
+    fn failed_strike_write_fails_closed_until_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let broke = dir.path().join("broke");
+        let strikes = Strikes::open(&broke).unwrap();
+        fs::remove_dir_all(&broke).unwrap();
+
+        strikes.add("k", Some("oom"));
+        let why = strikes.admit("k", "abcdef123456").err().unwrap();
+        assert!(why.contains("wasn't saved"), "{why}");
+        assert!(strikes.admit("other", "abcdef123456").is_ok());
+
+        fs::create_dir_all(&broke).unwrap();
+        strikes.clear("k");
+        assert!(strikes.admit("k", "abcdef123456").is_ok());
+    }
+
+    #[test]
+    fn corrupt_strike_file_fails_closed_and_durable_write_leaves_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+        strikes.add("ok", Some("said"));
+        let meta = fs::metadata(dir.path().join("ok")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["ok"]);
+
+        fs::write(dir.path().join("bad"), b"{corrupt").unwrap();
+        let why = strikes.admit("bad", "abcdef123456").err().unwrap();
+        assert!(why.contains("doesn't read"), "{why}");
+        strikes.add("bad", Some("again"));
+        assert_eq!(fs::read(dir.path().join("bad")).unwrap(), b"{corrupt");
+        let why = strikes.admit("bad", "abcdef123456").err().unwrap();
+        assert!(why.contains("wasn't saved"), "{why}");
     }
 }
