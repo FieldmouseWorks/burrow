@@ -609,6 +609,8 @@ struct AdmitQueue<'a> {
     turn: Mutex<()>,
     gauge: &'a Gauge,
     pool: &'a Pool,
+    next: &'a std::sync::atomic::AtomicUsize,
+    total: usize,
     busy: &'a std::sync::atomic::AtomicUsize,
     side: &'a Side,
     stop: &'a std::sync::atomic::AtomicBool,
@@ -617,12 +619,21 @@ struct AdmitQueue<'a> {
 }
 
 impl AdmitQueue<'_> {
-    fn next_lease(&self) -> Result<Option<Arc<LeaseGuard>>> {
+    fn next_lease(&self) -> Result<Option<(usize, Arc<LeaseGuard>)>> {
         use std::sync::atomic::Ordering;
+        if self.stop.load(Ordering::Acquire)
+            || self.abort.load(Ordering::Acquire)
+            || self.next.load(Ordering::SeqCst) >= self.total
+        {
+            return Ok(None);
+        }
         let _turn = self.turn.lock().unwrap();
         let mut idle_wait_started: Option<Instant> = None;
         loop {
-            if self.stop.load(Ordering::Acquire) || self.abort.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire)
+                || self.abort.load(Ordering::Acquire)
+                || self.next.load(Ordering::SeqCst) >= self.total
+            {
                 return Ok(None);
             }
             let busy_local = self.busy.load(Ordering::SeqCst);
@@ -642,7 +653,15 @@ impl AdmitQueue<'_> {
                 max_wait: self.max_wait,
             };
             match self.pool.try_acquire(&req) {
-                Ok(Some(lease)) => return Ok(Some(Arc::new(lease))),
+                Ok(Some(lease)) => {
+                    let i = self.next.fetch_add(1, Ordering::SeqCst);
+                    if i >= self.total {
+                        drop(lease);
+                        return Ok(None);
+                    }
+                    self.busy.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Some((i, Arc::new(lease))));
+                }
                 Ok(None) => std::thread::sleep(POLL),
                 Err(e)
                     if e.kind() == io::ErrorKind::TimedOut
@@ -675,6 +694,8 @@ fn within_until_with<T: Sync, R: Send>(
         turn: Mutex::new(()),
         gauge,
         pool,
+        next: &next,
+        total: items.len(),
         busy: &busy,
         side,
         stop,
@@ -688,8 +709,8 @@ fn within_until_with<T: Sync, R: Send>(
             .map(|_| {
                 scope.spawn(|| {
                     loop {
-                        let lease = match queue.next_lease() {
-                            Ok(Some(lease)) => lease,
+                        let (i, lease) = match queue.next_lease() {
+                            Ok(Some(got)) => got,
                             Ok(None) => break,
                             Err(e) => {
                                 let mut slot = admit_err.lock().unwrap();
@@ -700,12 +721,6 @@ fn within_until_with<T: Sync, R: Send>(
                                 break;
                             }
                         };
-                        let i = next.fetch_add(1, Ordering::SeqCst);
-                        if i >= items.len() {
-                            drop(lease);
-                            break;
-                        }
-                        busy.fetch_add(1, Ordering::SeqCst);
                         let slot = Slot {
                             task: i,
                             watch: Some(&watch),
@@ -1554,5 +1569,56 @@ mod tests {
             "{err}"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn within_with_pool_exits_without_extra_lease_when_work_is_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(dir.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(dir.path().to_path_buf(), "b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(6 * G);
+
+        let room = Arc::new(Mutex::new(18 * G));
+        let room_r = room.clone();
+        let gauge = Gauge {
+            room: Box::new(move || Ok(*room_r.lock().unwrap())),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let both_started = std::sync::Barrier::new(2);
+        let both_blocked = std::sync::Barrier::new(2);
+        let held_b: Mutex<Option<LeaseGuard>> = Mutex::new(None);
+        let results = within_with_pool(
+            &gauge,
+            &pool_a,
+            &[0usize, 1usize],
+            &Side::new(2),
+            Duration::from_millis(150),
+            |item, _| {
+                both_started.wait();
+                if *item == 0 {
+                    let current = Ok(*room.lock().unwrap());
+                    let lease_b = pool_b
+                        .try_acquire(&Admit {
+                            room: &current,
+                            headroom: FLOOR,
+                            busy_local: 0,
+                            side_cap: 1,
+                            wait_elapsed: Duration::ZERO,
+                            max_wait: Duration::from_secs(5),
+                        })
+                        .unwrap()
+                        .unwrap();
+                    *held_b.lock().unwrap() = Some(lease_b);
+                    *room.lock().unwrap() = 10 * G;
+                }
+                both_blocked.wait();
+                *item * 10
+            },
+        )
+        .unwrap();
+        assert_eq!(results, vec![0, 10]);
+        assert!(held_b.lock().unwrap().is_some());
     }
 }
