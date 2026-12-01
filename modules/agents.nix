@@ -184,6 +184,7 @@ let
     inherit (account) uid group home;
     inherit gid;
     plugins = plugins.host;
+    inherit (cfg) memory maxMemory maxVms;
     sudo = "${config.security.wrapperDir}/sudo";
     path = lib.makeBinPath [
       zfs
@@ -276,6 +277,23 @@ in
       default = 8192;
       description = "MiB of RAM per sandbox (never exactly 2048: QEMU's microvm machine hangs).";
     };
+    maxMemory = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      description = ''
+        MiB of host RAM all concurrent sandboxes and plugin microVMs may hold
+        at once. When null, burrow-agent bounds concurrent VMs to 60% of host
+        MemTotal (leaving at least 2 GiB for the host).
+      '';
+    };
+    maxVms = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      description = ''
+        Maximum number of concurrent microVMs (interactive sandboxes and plugin
+        VMs together). When null, bounded by the host memory budget alone.
+      '';
+    };
     vcpus = lib.mkOption {
       type = lib.types.int;
       default = 4;
@@ -328,6 +346,18 @@ in
       {
         assertion = cfg.defaultEngine == null || cfg.engines ? ${cfg.defaultEngine};
         message = "burrow.agents.defaultEngine: ${toString cfg.defaultEngine} isn't in burrow.agents.engines.";
+      }
+      {
+        assertion = cfg.memory > 0;
+        message = "burrow.agents.memory: must be positive.";
+      }
+      {
+        assertion = cfg.maxMemory == null || cfg.maxMemory >= cfg.memory;
+        message = "burrow.agents.maxMemory (${toString cfg.maxMemory}) must be at least burrow.agents.memory (${toString cfg.memory}).";
+      }
+      {
+        assertion = cfg.maxVms == null || cfg.maxVms >= 1;
+        message = "burrow.agents.maxVms must be at least 1 when set.";
       }
     ];
 
