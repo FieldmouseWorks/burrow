@@ -30,7 +30,6 @@ let
   account = config.users.users.${user};
   system = pkgs.stdenv.hostPlatform.system;
   update = "${prefix}-update";
-  health = "${prefix}-health";
   project = baseNameOf config.burrow.flake;
   # The origin's parts, as git reads a URL: scheme://[user@]host[:port]/path,
   # or scp-style [user@]host:path. Its host is compared as DNS compares one
@@ -86,42 +85,12 @@ let
     HOST = config.networking.hostName;
     DIR = stateDir;
     CHANNEL = "nixos-${config.system.nixos.release}";
-    USER_UID = toString account.uid;
     BOOT = if config.burrow.switch.trialBoot.enable then "${prefix}-boot" else "";
     NOTIFY = "${prefix}-notify";
     # The autoland steward's commit status, which renovate-sweep doesn't count as CI.
     SETTLED = config.burrow.autoland.context or "review-settled";
   };
 
-  # HOST-health (crates/burrow-health), with its config built in. Its checks
-  # are in /etc/HEALTHD, one for each of burrow.updates.health.
-  healthD = "burrow/health.d";
-  healthRunner = "burrow/health";
-  healthConfig = pkgs.writeText "health.json" (builtins.toJSON {
-    name = health;
-    dir = "/etc/${healthD}";
-    required = cfg.requiredHealth;
-    explains = cfg.healthExplains;
-    inherit user;
-    systemctl = lib.getExe' config.systemd.package "systemctl";
-    checkTimeout = 90;
-    # claude-login may wait out two copies of the meter before it asks
-    # (crates/burrow-usage-reset's LOGIN_BUDGET, 140s).
-    checkTimeouts = lib.optionalAttrs (config.burrow.claude.enable or false) {
-      claude-login = 150;
-    };
-    checkSettleLocks = lib.optionalAttrs (config.burrow.claude.enable or false) {
-      claude-login = "${account.home}/.claude/.oauth_refresh.lock";
-    };
-    settle = 20;
-  });
-  healthTool = pkgs.runCommand health {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = health;
-  } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-health}/bin/burrow-health $out/bin/${health} \
-      --add-flags ${healthConfig}
-  '';
   # HOST-update (crates/burrow-update, whose config.rs says what each of
   # these is), with its config built in. What it runs as root it runs by
   # path; what it runs as the user (git, gh, nix, proj, Claude Code) goes
@@ -166,7 +135,7 @@ let
       boot = if tools ? boot then lib.getExe tools.boot else null;
       # After activation, compare with the health runner and required checks
       # of the system now live, rather than this updater's old store closure.
-      health = "/etc/${healthRunner}";
+      health = cfg.healthRunner;
       notify = lib.getExe tools.notify;
       vulnix = lib.getExe pkgs.vulnix;
       curl = lib.getExe pkgs.curl;
@@ -369,19 +338,6 @@ let
       $out/bin/renovate-sweep --add-flags ${renovateSweepConfig}
   '';
 
-  # The ZFS pools the machine needs imported, as NixOS's zfs module decides
-  # it: the ones its file systems mount from (a pool only noauto mounts use
-  # can be away), and the ones it imports besides, by name or GUID. ZFS support
-  # alone, with none, has none to check.
-  zfsPools = lib.unique (map (fs: lib.head (lib.splitString "/" fs.device))
-    (lib.filter (fs: fs.fsType == "zfs" && !lib.elem "noauto" fs.options) config.system.build.fileSystems)
-    ++ config.boot.zfs.extraPools);
-
-  # What the health checks may call, beyond the system's own PATH.
-  checkPath = lib.makeBinPath ((with pkgs; [ coreutils systemd curl jq getent util-linux gnugrep ])
-    ++ lib.optional config.services.tailscale.enable config.services.tailscale.package
-    ++ lib.optional (zfsPools != [ ]) config.boot.zfs.package);
-
   # Renovate's settings for every repo (a repo's own renovate.json can add to
   # them). Checked by renovate-config-validator at build time.
   rcfg = cfg.renovate;
@@ -447,7 +403,7 @@ let
 in
 {
   imports = [
-    ./updates/health-options.nix
+    { key = "burrow/health"; imports = [ (import ./health.nix inputs) ]; }
     (import ./common.nix inputs)
     (import ./updates/renovate-identity.nix inputs)
     (import ./updates/follow.nix inputs)
@@ -644,22 +600,6 @@ in
   };
 
   config = lib.mkMerge [
-  # Always built and installed, so heartbeat runs the same checks whether or
-  # not updates is on (without it, only the ones other modules add).
-  {
-    burrow.tools.health = healthTool;
-    # Stable across a prefix/hostname change and when updates are disabled.
-    # The updater's old process must compare with the target's required checks.
-    environment.etc = { "${healthRunner}".source = lib.getExe healthTool; } // lib.mapAttrs'
-      (name: cmd: lib.nameValuePair "${healthD}/${name}" {
-        source = pkgs.writeShellScript "health-${name}" ''
-          export PATH=${checkPath}:/run/wrappers/bin:/run/current-system/sw/bin
-          ${cmd}
-        '';
-      })
-      cfg.health;
-  }
-
   (lib.mkIf cfg.enable (lib.mkMerge [
     {
       assertions = [
@@ -679,40 +619,16 @@ in
       burrow.proj.enable = true;
       burrow.notify.enable = true;
 
+      # The update pipeline's own checks; the host's are HOST-health's own
+      # (health.nix), installed with updates off too.
       burrow.updates.health = lib.mapAttrs (_: lib.mkDefault) ({
         proj-config = let proj = "${config.burrow.tools.proj}/bin/proj"; in ''
           if [ "$(id -un)" = ${user} ]; then ${proj} check-config
           else runuser -u ${user} -- env HOME=${account.home} ${proj} check-config; fi
         '';
-        nix-daemon = "systemctl -q is-active nix-daemon.socket";
-        user-manager = "systemctl -q is-active user@${vars.USER_UID}.service";
-        dns = "getent hosts github.com";
-        github = "curl -fsS -o /dev/null --max-time 15 https://github.com";
-      } // lib.optionalAttrs config.services.openssh.enable {
-        sshd = "systemctl -q is-active sshd.service";
-      } // lib.optionalAttrs config.services.tailscale.enable {
-        tailscale = "tailscale status --json | jq -e '.BackendState == \"Running\"'";
       } // lib.optionalAttrs config.burrow.events.enable {
         # What starts every handler's pass: down, nothing on GitHub moves anything here.
         events = "systemctl -q is-active burrow-events.service";
-      } // lib.optionalAttrs (zfsPools != [ ]) {
-        # A degraded mirror keeps running on one disk, quietly, until the other
-        # goes. A pool that isn't there fails too, and so does zpool failing,
-        # whatever it printed first. A GUID (pool names start with a letter) is
-        # whichever imported pool has it, whatever its name.
-        zfs = ''
-          healthy() {
-            local out
-            [ -n "$1" ] && out=$(zpool status -x "$1") && grep -qxF "pool '$1' is healthy" <<<"$out"
-          }
-          named() {
-            local pools guid name
-            pools=$(zpool list -H -o guid,name) || return 1
-            while read -r guid name; do if [ "$guid" = "$1" ]; then echo "$name"; fi; done <<<"$pools"
-          }
-        '' + lib.concatMapStrings (p: if builtins.match "[0-9]+" p != null
-          then "name=$(named ${p}) && healthy \"$name\" || exit 1\n"
-          else "healthy ${lib.escapeShellArg p} || exit 1\n") zfsPools;
       } // lib.optionalAttrs (config.burrow.claude.enable or false) {
         # As the user, the way the operator runs it (runuser is root's only).
         claude = ''
@@ -734,7 +650,7 @@ in
         '';
       });
 
-      environment.systemPackages = [ updateTool healthTool ];
+      environment.systemPackages = [ updateTool tools.health ];
       burrow.tools.update = updateTool;
 
       # VM tests run in the Nix build sandbox, as nixbld users; let them at KVM.
