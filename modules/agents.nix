@@ -10,7 +10,7 @@
 #   /agents/ID/home      the VM's home (Claude's sessions and history)
 #
 # Each engine (burrow.agents.engines, agents/engines.nix) gets an image of its
-# own, with its packages alone, and a filtered proxy of its own. Egress goes
+# own (engines that would be the same build share one), with its packages alone, and a filtered proxy of its own. Egress goes
 # through tinyproxy on 127.0.0.1: an engine's proxyPort allows
 # burrow.agents.allowlist, extraAllow and that engine's hosts, 3129 (`agent
 # new --open`) allows anything. Nothing else leaves a VM.
@@ -19,6 +19,23 @@
 # same guest made narrower, one per call, with its grants and nothing else
 # (agents/plugins.nix).
 inputs:
+let
+  # Every guest's package set, by system: nixpkgs as it is, with unfree
+  # packages allowed (the guests' one setting of their own), and never the
+  # host's, whose overlays and settings are its alone. Made here, outside
+  # the module, so every guest of every machine in one evaluation shares it
+  # (flake.nix gives this file its inputs once): a guest whose nixpkgs
+  # module made its own spent a whole package set on each of them. A guest
+  # module's overlay still applies, at the cost of a set for that guest;
+  # nixpkgs refuses one that sets nixpkgs.config.
+  guestPkgs = inputs.nixpkgs.lib.genAttrs inputs.nixpkgs.lib.systems.flakeExposed (system:
+    import inputs.nixpkgs {
+      inherit system;
+      config.allowUnfree = true;
+      # Given, so nixpkgs never looks for the evaluating user's own.
+      overlays = [ ];
+    });
+in
 { config, lib, pkgs, ... }:
 let
   cfg = config.burrow.agents;
@@ -26,28 +43,56 @@ let
   inherit (config.burrow) user projectsDir;
   account = config.users.users.${user};
   gid = config.users.groups.${account.group}.gid;
+  system = pkgs.stdenv.hostPlatform.system;
 
-  # An engine's guest: the shared one, its packages and modules, nobody
-  # else's. `extra` makes it its plugin's (agents/plugin-guest.nix).
-  guest = extra: engine: inputs.nixpkgs.lib.nixosSystem {
+  # A guest: the shared one with an engine's packages, login variable and
+  # modules, and nobody else's. `program`, when it's given, makes it that
+  # plugin's (agents/plugin-guest.nix).
+  guest = { packages, credentialEnv, guestModules, program ? null }: inputs.nixpkgs.lib.nixosSystem {
     modules = [
       (import ./agents/guest.nix inputs)
       {
-        nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+        _file = "burrow:agents-shared-guest-pkgs";
+        nixpkgs.pkgs = guestPkgs.${system};
+      }
+      {
+        nixpkgs.hostPlatform = system;
         time.timeZone = config.time.timeZone;
         burrow.user = user;
         burrow.agentGuest = {
           inherit (account) uid group home;
-          inherit gid;
-          inherit (engine) packages credentialEnv;
+          inherit gid packages credentialEnv;
         };
         microvm.mem = cfg.memory;
         microvm.vcpu = cfg.vcpus;
       }
-    ] ++ engine.guestModules ++ cfg.guestModules ++ extra;
+    ] ++ guestModules ++ cfg.guestModules
+      ++ lib.optional (program != null) (import ./agents/plugin-guest.nix { package = inputs.self.packages.${system}.burrow-agent; inherit program; });
   };
-  runner = engine: (guest [ ] engine).config.microvm.declaredRunner;
-  plugins = import ./agents/plugins.nix { inherit inputs config lib pkgs guest; };
+
+  # Each engine's guests: its runner's and, with a plugin, its plugin's.
+  # Engines that bring no modules of their own and the same packages and
+  # login variable are the same build, so they get one guest between them
+  # (a plugin's, one per program). Modules can't be compared, so an engine
+  # with its own always gets its own.
+  guestOf = name: engine: program: {
+    fields = { inherit (engine) packages credentialEnv guestModules; inherit program; };
+    key = builtins.unsafeDiscardStringContext (builtins.toJSON (if engine.guestModules == [ ] then {
+      packages = map toString engine.packages;
+      inherit (engine) credentialEnv;
+      inherit program;
+    } else {
+      engine = name;
+      inherit program;
+    }));
+  };
+  wanted = lib.concatLists (lib.mapAttrsToList (name: engine:
+    [ (guestOf name engine null) ]
+    ++ lib.optional (engine.plugin != null) (guestOf name engine (lib.getExe engine.plugin))) cfg.engines);
+  guests = lib.listToAttrs (map (g: lib.nameValuePair g.key (guest g.fields)) wanted);
+  systemOf = name: engine: program: guests.${(guestOf name engine program).key};
+  runner = name: engine: (systemOf name engine null).config.microvm.declaredRunner;
+  plugins = import ./agents/plugins.nix { inherit config lib pkgs; guest = systemOf; };
 
   # An engine's filter: the shared list and its own hosts, never another
   # engine's.
@@ -119,7 +164,7 @@ let
   # doesn't know.
   agentConfig = pkgs.writeText "agent.json" (builtins.toJSON {
     engines = lib.mapAttrs (name: engine: {
-      runner = runner engine;
+      runner = runner name engine;
       plugin = plugins.engine name engine;
       forward = forward engine.proxyPort;
       inherit (engine) credentialFile capabilities mcpServers;
@@ -185,6 +230,15 @@ in
       '';
     };
 
+    guests = lib.mkOption {
+      type = lib.types.lazyAttrsOf lib.types.raw;
+      readOnly = true;
+      internal = true;
+      default = guests;
+      defaultText = lib.literalMD "one per distinct guest build the engines need";
+      description = "The guest systems the engines' sandboxes are built from, one per distinct build, for checks/proofs-evaluate.nix to count.";
+    };
+
     dataDataset = lib.mkOption {
       type = lib.types.str;
       default = "rpool/safe/data";
@@ -230,7 +284,13 @@ in
     guestModules = lib.mkOption {
       type = lib.types.listOf lib.types.deferredModule;
       default = [ ];
-      description = "Extra NixOS modules for the sandbox image (agents/guest.nix).";
+      description = ''
+        Extra NixOS modules for the sandbox image (agents/guest.nix). Every
+        guest shares one package set (nixpkgs, unfree allowed): a module may
+        add an overlay, which gives that guest a package set of its own, but
+        not set `nixpkgs.config`, which nixpkgs refuses for a set made
+        outside the guest.
+      '';
     };
   };
 

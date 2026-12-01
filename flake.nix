@@ -29,14 +29,19 @@
       # a key, so importing one twice (say, on its own and via default) is
       # harmless, and its file, so what it defines says where it came from
       # (in an error, and to update-origin) rather than nixpkgs' flake.nix.
+      # Each file is given the inputs once, so what a module binds outside
+      # its function (the agents' guest package set) is one per evaluation
+      # of this flake, however many machines import it.
       moduleFiles = {
         anthropic = "engines/anthropic.nix";
         antigravity = "engines/antigravity.nix";
       };
-      module = name: let file = moduleFiles.${name} or "${name}.nix"; in {
-        _file = toString ./modules/${file};
+      fileOf = name: moduleFiles.${name} or "${name}.nix";
+      applied = nixpkgs.lib.genAttrs names (name: import ./modules/${fileOf name} inputs);
+      module = name: {
+        _file = toString ./modules/${fileOf name};
         key = "burrow/${name}";
-        imports = [ (import ./modules/${file} inputs) ];
+        imports = [ applied.${name} ];
       };
       # The ledger's machines take Conary at the rev burrow's crates link
       # (packages.conary); burrow's checks build theirs with a stand-in for
