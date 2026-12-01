@@ -151,6 +151,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    burrow.evalReserve.enable = true;
     assertions = [
       {
         assertion = config.burrow.ledger.enable && flow.controller != null;
@@ -234,9 +235,10 @@ in
         DynamicUser = true;
         User = "proof-%i";
         ProtectProc = "invisible";
-        SupplementaryGroups = [ producer ];
+        SupplementaryGroups = [ producer "burrow-eval" ];
         TemporaryFileSystem = "${state}:ro";
         BindPaths = [ "${state}/runs/%i" ];
+        ReadWritePaths = [ "-/var/lib/burrow-eval" ];
         ExecStart = "${package}/bin/burrow-proof work ${configFile} %i";
         TimeoutStartSec = cfg.timeoutMinutes * 60;
         # Its cgroup is the run's to fence its command in.

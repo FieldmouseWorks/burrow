@@ -725,6 +725,7 @@ in
 
     burrow.proj.enable = true;
     burrow.notify.enable = true;
+    burrow.evalReserve.enable = true;
     # What the pipeline is stuck on goes to the inbox as an issue the App
     # opens.
     burrow.proj.inbox.authors = [ { login = "${cfg.app.slug}[bot]"; id = cfg.app.accountId; } ];

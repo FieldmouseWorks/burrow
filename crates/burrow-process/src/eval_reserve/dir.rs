@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -240,10 +241,28 @@ fn open_lock_file(dir: &Path, info: &DirInfo, creds: &ProcessCreds) -> io::Resul
     ))
 }
 
-fn try_existing_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
-    let info = validate_safe_dir(dir, creds).ok()?;
-    open_lock_file(dir, &info, creds).ok()?;
-    Some(dir.to_path_buf())
+/// systemd's dynamic UID range (`DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX`).
+const DYNAMIC_UID_MIN: u32 = 61_184;
+const DYNAMIC_UID_MAX: u32 = 65_519;
+
+fn is_dynamic_uid(euid: u32) -> bool {
+    (DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&euid)
+}
+
+pub(super) fn requires_shared_machine_dir(
+    euid: u32,
+    heavy_slot: Option<&OsStr>,
+    runner_env: Option<&OsStr>,
+) -> bool {
+    is_dynamic_uid(euid)
+        || heavy_slot.is_some_and(|v| !v.is_empty())
+        || runner_env.is_some_and(|v| v == "self-hosted")
+}
+
+fn open_existing_shared_dir(dir: &Path, creds: &ProcessCreds) -> Result<PathBuf, String> {
+    let info = validate_safe_dir(dir, creds).map_err(|e| format!("{}: {e}", dir.display()))?;
+    open_lock_file(dir, &info, creds).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir.to_path_buf())
 }
 
 fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
@@ -252,16 +271,71 @@ fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
     Some(dir.to_path_buf())
 }
 
+pub(super) fn resolve_machine_dir(
+    shared_dir: &Path,
+    creds: &ProcessCreds,
+    heavy_slot: Option<&OsStr>,
+    runner_env: Option<&OsStr>,
+    private_fallbacks: &[PathBuf],
+) -> Backend {
+    if creds.euid == 0 {
+        return match fs::symlink_metadata(shared_dir) {
+            Ok(_) => match open_existing_shared_dir(shared_dir, creds) {
+                Ok(dir) => Backend::Dir(dir),
+                Err(why) => Backend::Unavailable(why),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match try_private_dir(shared_dir, creds) {
+                    Some(dir) => Backend::Dir(dir),
+                    None => Backend::Unavailable(format!(
+                        "{}: cannot create or lock shared evaluation reservation directory",
+                        shared_dir.display()
+                    )),
+                }
+            }
+            Err(e) => Backend::Unavailable(format!("{}: {e}", shared_dir.display())),
+        };
+    }
+
+    match fs::symlink_metadata(shared_dir) {
+        Ok(_) => match open_existing_shared_dir(shared_dir, creds) {
+            Ok(dir) => return Backend::Dir(dir),
+            Err(why) => return Backend::Unavailable(why),
+        },
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Backend::Unavailable(format!("{}: {e}", shared_dir.display()));
+        }
+        Err(_) => {}
+    }
+
+    if requires_shared_machine_dir(creds.euid, heavy_slot, runner_env) {
+        return Backend::Unavailable(format!(
+            "{} is absent on a shared or dynamic-user host; refusing isolated per-user fallback",
+            shared_dir.display()
+        ));
+    }
+
+    match private_fallbacks
+        .iter()
+        .find_map(|dir| try_private_dir(dir, creds))
+    {
+        Some(dir) => Backend::Dir(dir),
+        None => Backend::Unavailable(
+            "no safe writable evaluation reservation directory is available".into(),
+        ),
+    }
+}
+
 /// Resolves the machine-wide directory backend for evaluation leases and
 /// learned peaks.
 ///
 /// Uses `BURROW_EVAL_STATE_DIR` when explicitly set. When tests mock memory
 /// via `MEMINFO`/`CGROUP_PROC` without setting `BURROW_EVAL_STATE_DIR`, state
 /// is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests never
-/// pollute each other or the host. On real hosts, requires either a host-
-/// provisioned controlled `/var/lib/burrow-eval` directory or a private
-/// per-user directory (failing closed rather than creating world-writable
-/// `/tmp` directories).
+/// pollute each other or the host. On shared or dynamic-user hosts, requires
+/// the host-provisioned `/var/lib/burrow-eval` directory and fails closed if
+/// absent or inaccessible. On dedicated single-user hosts without
+/// `/var/lib/burrow-eval`, uses a private per-user directory.
 pub(super) fn resolve_backend() -> Backend {
     if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
         return Backend::Dir(PathBuf::from(dir));
@@ -277,39 +351,28 @@ pub(super) fn resolve_backend() -> Backend {
             "cannot read current process credentials for evaluation reservation state".into(),
         );
     };
-    let var_lib = PathBuf::from("/var/lib/burrow-eval");
-    let found = if creds.euid == 0 {
-        try_private_dir(&var_lib, &creds)
-    } else {
-        try_existing_dir(&var_lib, &creds)
+    let mut fallbacks = Vec::new();
+    if let Some(d) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        fallbacks.push(PathBuf::from(d).join("burrow-eval"));
     }
-    .or_else(|| {
-        env::var_os("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
-    })
-    .or_else(|| {
-        env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .and_then(|d| try_private_dir(&PathBuf::from(d).join("burrow-eval"), &creds))
-    })
-    .or_else(|| {
-        env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|h| h.is_dir())
-            .and_then(|h| try_private_dir(&h.join(".local/state/burrow-eval"), &creds))
-    })
-    .or_else(|| {
-        let dir = env::temp_dir().join(format!("burrow-eval-{}", creds.euid));
-        try_private_dir(&dir, &creds)
-    });
-    match found {
-        Some(dir) => Backend::Dir(dir),
-        None => Backend::Unavailable(
-            "no safe writable evaluation reservation directory is available".into(),
-        ),
+    if let Some(d) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        fallbacks.push(PathBuf::from(d).join("burrow-eval"));
     }
+    if let Some(h) = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|h| h.is_dir())
+    {
+        fallbacks.push(h.join(".local/state/burrow-eval"));
+    }
+    fallbacks.push(env::temp_dir().join(format!("burrow-eval-{}", creds.euid)));
+    resolve_machine_dir(
+        Path::new("/var/lib/burrow-eval"),
+        &creds,
+        env::var_os("HEAVY_SLOT").as_deref(),
+        env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+        &fallbacks,
+    )
 }
 
 /// Atomically and durably replace `path` with `bytes` using restrictive

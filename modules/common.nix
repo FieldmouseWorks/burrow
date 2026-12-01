@@ -164,6 +164,10 @@ inputs:
               workflow runbooks here so everyday sessions stay slim.
             '';
           };
+
+          evalReserve.enable = lib.mkEnableOption "shared /var/lib/burrow-eval reservation pool across host users, fresh runners, and proof workers" // {
+            internal = true;
+          };
         };
 
         config.environment.etc = {
@@ -182,7 +186,16 @@ inputs:
         # machine without that account (one that runs only burrow.ops, say)
         # has no folder to make.
         config.systemd.tmpfiles.rules = lib.optional (config.users.users ? ${config.burrow.user})
-          "d ${config.burrow.projectsDir} 0755 ${config.burrow.user} ${config.users.users.${config.burrow.user}.group} -";
+          "d ${config.burrow.projectsDir} 0755 ${config.burrow.user} ${config.users.users.${config.burrow.user}.group} -"
+          ++ lib.optional config.burrow.evalReserve.enable "d /var/lib/burrow-eval 2770 root burrow-eval -";
+
+        config.users.groups = lib.mkIf config.burrow.evalReserve.enable {
+          burrow-eval = { };
+        };
+
+        config.users.users = lib.mkIf config.burrow.evalReserve.enable {
+          ${config.burrow.user}.extraGroups = [ "burrow-eval" ];
+        };
 
         # gh, for the modules that call it and the users who run it
         # (github/gh.nix). github.nix's wrapper of it takes its place there.

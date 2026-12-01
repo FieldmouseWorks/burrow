@@ -142,6 +142,7 @@ in
   };
 
   config = lib.mkIf (config.burrow.dispatch.enable && cfg.enable) {
+    burrow.evalReserve.enable = true;
     assertions = [{
       assertion = cfg.idle <= cfg.most;
       message = "burrow.dispatch.fresh.idle (${toString cfg.idle}) is more than there may be at once (most, ${toString cfg.most}).";
@@ -197,6 +198,8 @@ in
         ProtectHome = true;
         InaccessiblePaths = [ "-/data" ];
         PrivateTmp = true;
+        SupplementaryGroups = [ "burrow-eval" ];
+        ReadWritePaths = [ "-/var/lib/burrow-eval" ];
       };
     };
 

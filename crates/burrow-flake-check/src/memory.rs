@@ -620,18 +620,25 @@ impl AdmitQueue<'_> {
     fn next_lease(&self) -> Result<Option<Arc<LeaseGuard>>> {
         use std::sync::atomic::Ordering;
         let _turn = self.turn.lock().unwrap();
-        let wait_started = Instant::now();
+        let mut idle_wait_started: Option<Instant> = None;
         loop {
             if self.stop.load(Ordering::Acquire) || self.abort.load(Ordering::Acquire) {
                 return Ok(None);
             }
+            let busy_local = self.busy.load(Ordering::SeqCst);
+            let wait_elapsed = if busy_local > 0 {
+                idle_wait_started = None;
+                Duration::ZERO
+            } else {
+                idle_wait_started.get_or_insert_with(Instant::now).elapsed()
+            };
             let room_now = (self.gauge.room)().map_err(|e| e.to_string());
             let req = Admit {
                 room: &room_now,
                 headroom: self.gauge.floor,
-                busy_local: self.busy.load(Ordering::SeqCst),
+                busy_local,
                 side_cap: self.side.get(),
-                wait_elapsed: wait_started.elapsed(),
+                wait_elapsed,
                 max_wait: self.max_wait,
             };
             match self.pool.try_acquire(&req) {
@@ -639,7 +646,7 @@ impl AdmitQueue<'_> {
                 Ok(None) => std::thread::sleep(POLL),
                 Err(e)
                     if e.kind() == io::ErrorKind::TimedOut
-                        && wait_started.elapsed() < self.max_wait =>
+                        && (busy_local > 0 || wait_elapsed < self.max_wait) =>
                 {
                     std::thread::sleep(POLL);
                 }
@@ -1499,5 +1506,53 @@ mod tests {
             .output(cmd("sh", &["-c", "sleep 0.3; echo alone-ok"]), "solo eval")
             .unwrap();
         assert_eq!(o.stdout, b"alone-ok\n");
+    }
+
+    #[test]
+    fn within_with_pool_fails_closed_when_capacity_wait_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(dir.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(dir.path().to_path_buf(), "b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(6 * G);
+
+        let room = Ok(10 * G);
+        let _held = pool_b
+            .try_acquire(&Admit {
+                room: &room,
+                headroom: FLOOR,
+                busy_local: 0,
+                side_cap: 1,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+            })
+            .unwrap()
+            .unwrap();
+
+        let gauge = Gauge {
+            room: Box::new(|| Ok(10 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = within_with_pool(
+            &gauge,
+            &pool_a,
+            &[(); 2],
+            &Side::new(2),
+            Duration::from_millis(150),
+            |(), _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }

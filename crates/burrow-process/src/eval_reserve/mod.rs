@@ -418,7 +418,7 @@ impl Pool {
             let can_admit = if is_unseen {
                 if req.busy_local > 0 {
                     false
-                } else if machine_active == 0 || req.wait_elapsed >= req.max_wait {
+                } else if machine_active == 0 {
                     true
                 } else if let Ok(r) = req.room {
                     *r - other_unspent - expected >= req.headroom
@@ -429,11 +429,16 @@ impl Pool {
                 true
             } else if let Ok(r) = req.room {
                 *r - other_unspent - expected >= req.headroom
-                    || (req.busy_local == 0 && req.wait_elapsed >= req.max_wait)
             } else {
-                req.busy_local == 0 && req.wait_elapsed >= req.max_wait
+                false
             };
             if !can_admit {
+                if req.busy_local == 0 && req.wait_elapsed >= req.max_wait {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for machine-wide evaluation memory capacity",
+                    ));
+                }
                 return Ok(None);
             }
             let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -723,7 +728,7 @@ fn prune_dead(leases: &mut LeaseFile, my_uid: Option<u32>, hidepid: bool, now: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dir::{ProcessCreds, check_dir_policy, parse_proc_status_creds};
+    use dir::{ProcessCreds, check_dir_policy, parse_proc_status_creds, resolve_machine_dir};
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1135,5 +1140,132 @@ Groups:\t100 997 998
         let _ = child.wait();
         assert!(self_only > 0, "self_only={self_only}");
         assert!(tree > self_only, "tree={tree} self_only={self_only}");
+    }
+
+    #[test]
+    fn try_acquire_fails_closed_at_max_wait_for_warmed_and_unseen_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_warmed = Pool::in_dir(dir.path().to_path_buf(), "warmed:apart".into());
+        let pool_unseen = Pool::in_dir(dir.path().to_path_buf(), "unseen:apart".into());
+        let blocker = Pool::in_dir(dir.path().to_path_buf(), "blocker:apart".into());
+        pool_warmed.record_peak(4 * G);
+        blocker.record_peak(6 * G);
+
+        let room = Ok(10 * G);
+        let _held = blocker
+            .try_acquire(&Admit {
+                room: &room,
+                headroom: 2 * G,
+                busy_local: 0,
+                side_cap: 1,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+            })
+            .unwrap()
+            .unwrap();
+
+        let unknown: Result<i128, String> = Err("unknown".into());
+        for pool in [&pool_warmed, &pool_unseen] {
+            for r in [&room, &unknown] {
+                assert!(
+                    pool.try_acquire(&Admit {
+                        room: r,
+                        headroom: 2 * G,
+                        busy_local: 0,
+                        side_cap: 2,
+                        wait_elapsed: Duration::ZERO,
+                        max_wait: Duration::from_secs(5),
+                    })
+                    .unwrap()
+                    .is_none()
+                );
+                let err = pool
+                    .try_acquire(&Admit {
+                        room: r,
+                        headroom: 2 * G,
+                        busy_local: 0,
+                        side_cap: 2,
+                        wait_elapsed: Duration::from_secs(5),
+                        max_wait: Duration::from_secs(5),
+                    })
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_machine_dir_enforces_shared_pool_on_dynamic_and_shared_hosts() {
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let absent_shared = tmp.path().join("absent-shared");
+        let fallback = tmp.path().join("fallback-user");
+        let creds_dyn1 = ProcessCreds {
+            euid: 61_200,
+            egid: 61_200,
+            groups: vec![997],
+        };
+        let creds_dyn2 = ProcessCreds {
+            euid: 61_201,
+            egid: 61_201,
+            groups: vec![997],
+        };
+        let creds_user = current_creds().unwrap();
+
+        // Shared/dynamic identities must fail closed when shared_dir is absent.
+        for (creds, slot, runner) in [
+            (&creds_dyn1, None, None),
+            (&creds_user, Some(OsStr::new("1")), None),
+            (&creds_user, None, Some(OsStr::new("self-hosted"))),
+        ] {
+            let b = resolve_machine_dir(
+                &absent_shared,
+                creds,
+                slot,
+                runner,
+                std::slice::from_ref(&fallback),
+            );
+            assert!(
+                matches!(b, Backend::Unavailable(_)),
+                "expected Unavailable for euid={} slot={slot:?} runner={runner:?}, got {b:?}",
+                creds.euid
+            );
+            assert!(!fallback.exists());
+        }
+
+        // Unsafe existing shared_dir must also fail closed without fallback.
+        let unsafe_shared = tmp.path().join("unsafe-shared");
+        fs::create_dir(&unsafe_shared).unwrap();
+        fs::set_permissions(&unsafe_shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let b = resolve_machine_dir(
+            &unsafe_shared,
+            &creds_user,
+            None,
+            None,
+            std::slice::from_ref(&fallback),
+        );
+        assert!(matches!(b, Backend::Unavailable(_)), "{b:?}");
+        assert!(!fallback.exists());
+
+        // Distinct dynamic UIDs in group 997 both share root:997 mode 2770.
+        for creds in [&creds_dyn1, &creds_dyn2] {
+            let info = check_dir_policy(0, 997, 0o2770, true, creds).unwrap();
+            assert_eq!(info.gid, 997);
+            assert!(info.group_shared);
+        }
+
+        // Dedicated single-user host (e.g. github-hosted) uses private fallback.
+        let dedicated = resolve_machine_dir(
+            &absent_shared,
+            &creds_user,
+            None,
+            Some(OsStr::new("github-hosted")),
+            std::slice::from_ref(&fallback),
+        );
+        assert!(
+            matches!(dedicated, Backend::Dir(ref p) if p == &fallback),
+            "{dedicated:?}"
+        );
     }
 }
