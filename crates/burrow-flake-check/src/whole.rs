@@ -32,62 +32,110 @@ fn read(stdout: &[u8], names: usize) -> Option<Vec<Option<String>>> {
     let got: Vec<Option<String>> = serde_json::from_slice(stdout).ok()?;
     (got.len() == names).then_some(got)
 }
-/// Each of `names`' derivation in `tree`, from one evaluation: None for a
-/// check it couldn't give, to be evaluated apart; every one None where the
-/// evaluation as a whole failed.
-pub(super) fn drvs(system: &str, tree: &Path, names: &[String]) -> Vec<Option<String>> {
+const WHOLE_BATCH: usize = 24;
+
+fn print_batch_fallback(total: usize, idx: usize, at: &str, count: usize, why: &str) {
+    if total == 1 {
+        println!("the checks didn't evaluate in one go in {at} ({why}): evaluating each apart");
+    } else {
+        println!(
+            "batch {}/{total} didn't evaluate in one go in {at} ({why}): evaluating its {count} checks apart",
+            idx + 1
+        );
+    }
+}
+
+/// Each of `names`' derivation in `tree`, evaluated in batches of at most
+/// [`WHOLE_BATCH`] checks so a single `nix eval` never accumulates all checks'
+/// NixOS evaluations before finishing: `None` for a check or batch it couldn't
+/// give, to be evaluated apart. Returns the derivations alongside whether at
+/// least one bulk batch succeeded.
+pub(super) fn drvs(system: &str, tree: &Path, names: &[String]) -> (Vec<Option<String>>, bool) {
+    drvs_batched(system, tree, names, WHOLE_BATCH)
+}
+
+fn drvs_batched(
+    system: &str,
+    tree: &Path,
+    names: &[String],
+    batch_size: usize,
+) -> (Vec<Option<String>>, bool) {
+    if names.is_empty() {
+        return (Vec::new(), true);
+    }
     let at = tree
         .file_name()
         .map_or_else(|| s(tree).to_owned(), |n| n.to_string_lossy().into_owned());
     let started = Instant::now();
-    let mut c = cmd(
-        "nix",
-        &[
-            "eval",
-            "--no-update-lock-file",
-            "--option",
-            "eval-cache",
-            "false",
-            "--log-format",
-            "internal-json",
-            "--json",
-        ],
-    );
-    c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, names)]);
-    let got = match memory::guarded(
-        c,
-        &format!("all {} checks' evaluation in {at}", names.len()),
-    ) {
-        Ok(o) if o.status.success() => read(&o.stdout, names.len()),
-        Ok(o) => {
-            println!(
-                "the checks didn't evaluate in one go in {at} ({}): evaluating each apart",
-                o.status
-            );
-            classify::errors(&o.stderr);
-            None
-        }
-        Err(e) => {
-            println!("the checks didn't evaluate in one go in {at} ({e}): evaluating each apart");
-            None
-        }
-    };
-    let Some(got) = got else {
-        return vec![None; names.len()];
-    };
-    let apart = got.iter().filter(|d| d.is_none()).count();
-    println!(
-        "{} of {} checks evaluated in one go in {at}, in {}s{}",
-        names.len() - apart,
-        names.len(),
-        started.elapsed().as_secs(),
-        if apart == 0 {
-            String::new()
+    let mut out = Vec::with_capacity(names.len());
+    let mut any_bulk_ok = false;
+    let chunks: Vec<&[String]> = names.chunks(batch_size.max(1)).collect();
+    let total = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mut c = cmd(
+            "nix",
+            &[
+                "eval",
+                "--no-update-lock-file",
+                "--option",
+                "eval-cache",
+                "false",
+                "--log-format",
+                "internal-json",
+                "--json",
+            ],
+        );
+        c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, chunk)]);
+        let label = if total == 1 {
+            format!("all {} checks' evaluation in {at}", chunk.len())
         } else {
-            format!(": the other {apart} apart")
+            format!(
+                "batch {}/{total} ({} checks) evaluation in {at}",
+                idx + 1,
+                chunk.len()
+            )
+        };
+        match memory::guarded(c, &label) {
+            Ok(o) if o.status.success() => {
+                if let Some(got) = read(&o.stdout, chunk.len()) {
+                    any_bulk_ok = true;
+                    out.extend(got);
+                    continue;
+                }
+                print_batch_fallback(total, idx, &at, chunk.len(), &o.status.to_string());
+                out.extend(std::iter::repeat_n(None, chunk.len()));
+            }
+            Ok(o) => {
+                print_batch_fallback(total, idx, &at, chunk.len(), &o.status.to_string());
+                classify::errors(&o.stderr);
+                out.extend(std::iter::repeat_n(None, chunk.len()));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                print_batch_fallback(total, idx, &at, chunk.len(), &msg);
+                out.extend(std::iter::repeat_n(None, chunk.len()));
+                if msg.contains("reserve") || msg.contains("memory limit is unknown") {
+                    out.resize(names.len(), None);
+                    break;
+                }
+            }
         }
-    );
-    got
+    }
+    if any_bulk_ok {
+        let apart = out.iter().filter(|d| d.is_none()).count();
+        println!(
+            "{} of {} checks evaluated in one go in {at}, in {}s{}",
+            names.len() - apart,
+            names.len(),
+            started.elapsed().as_secs(),
+            if apart == 0 {
+                String::new()
+            } else {
+                format!(": the other {apart} apart")
+            }
+        );
+    }
+    (out, any_bulk_ok)
 }
 /// Every check's evaluation on the base, then every check's on the
 /// negative tree, as the run compares them: each tree in one evaluation,
@@ -101,10 +149,13 @@ pub(super) fn evaluations(
 ) -> Result<Vec<Result<Output>>> {
     let work = &n.work.0;
     let trees = ["base", "negative"];
-    let whole: Vec<_> = trees
-        .iter()
-        .map(|at| drvs(&n.system, &work.join(at), names))
-        .collect();
+    let (base_drvs, base_ok) = drvs(&n.system, &work.join("base"), names);
+    let neg_drvs = if base_ok {
+        drvs(&n.system, &work.join("negative"), names).0
+    } else {
+        vec![None; names.len()]
+    };
+    let whole = [base_drvs, neg_drvs];
     let tasks: Vec<_> = trees
         .iter()
         .enumerate()
@@ -186,5 +237,13 @@ mod tests {
         assert_eq!(read(br#"["/nix/store/a.drv"]"#, 2), None);
         assert_eq!(read(br#"{"a":"/nix/store/a.drv"}"#, 1), None);
         assert_eq!(read(b"", 0), None);
+    }
+    #[test]
+    fn batch_count_keeps_small_sets_whole_and_splits_large_sets() {
+        let small = vec!["a".to_owned(); WHOLE_BATCH];
+        assert_eq!(small.chunks(WHOLE_BATCH).count(), 1);
+        let large = vec!["a".to_owned(); WHOLE_BATCH * 3 + 5];
+        let sizes: Vec<usize> = large.chunks(WHOLE_BATCH).map(<[String]>::len).collect();
+        assert_eq!(sizes, [WHOLE_BATCH, WHOLE_BATCH, WHOLE_BATCH, 5]);
     }
 }
