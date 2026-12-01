@@ -266,6 +266,23 @@ fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
     Some(dir.to_path_buf())
 }
 
+fn probe_default_socket(socket_path: &Path) -> Option<(Backend, bool)> {
+    match fs::symlink_metadata(socket_path) {
+        Ok(_) => Some(match super::daemon::validate_socket_path(socket_path) {
+            Ok(()) => (Backend::Socket(socket_path.to_path_buf()), true),
+            Err(why) => (
+                Backend::Unavailable(format!("{}: {why}", socket_path.display())),
+                true,
+            ),
+        }),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Some((
+            Backend::Unavailable(format!("{}: {e}", socket_path.display())),
+            true,
+        )),
+        Err(_) => None,
+    }
+}
+
 pub(super) fn resolve_machine_backend(
     socket_path: &Path,
     creds: &ProcessCreds,
@@ -273,23 +290,8 @@ pub(super) fn resolve_machine_backend(
     runner_env: Option<&OsStr>,
     private_fallbacks: &[PathBuf],
 ) -> (Backend, bool) {
-    match fs::symlink_metadata(socket_path) {
-        Ok(_) => match super::daemon::validate_socket_path(socket_path) {
-            Ok(()) => return (Backend::Socket(socket_path.to_path_buf()), true),
-            Err(why) => {
-                return (
-                    Backend::Unavailable(format!("{}: {why}", socket_path.display())),
-                    true,
-                );
-            }
-        },
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            return (
-                Backend::Unavailable(format!("{}: {e}", socket_path.display())),
-                true,
-            );
-        }
-        Err(_) => {}
+    if let Some(socket_backend) = probe_default_socket(socket_path) {
+        return socket_backend;
     }
 
     if requires_shared_machine_dir(creds.euid, heavy_slot, runner_env) {
@@ -316,37 +318,98 @@ pub(super) fn resolve_machine_backend(
     }
 }
 
-/// Resolves the machine-wide backend for evaluation leases and learned peaks.
-///
-/// Uses `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` when explicitly set.
-/// When tests mock memory via `MEMINFO`/`CGROUP_PROC` without setting either,
-/// state is isolated per `RUNNER_TEMP` (or kept in-process) so parallel tests
-/// never pollute each other or the host. On shared or dynamic-user hosts,
-/// requires the trusted coordinator socket `/run/burrow-eval/reserve.sock` and
-/// fails closed if absent or invalid. On dedicated single-user hosts without
-/// the coordinator socket, uses a private per-user directory.
-pub(super) fn resolve_backend() -> (Backend, bool) {
-    if let Some(sock) = env::var_os("BURROW_EVAL_SOCKET").filter(|v| !v.is_empty()) {
-        return (Backend::Socket(PathBuf::from(sock)), true);
+pub(super) struct ResolveEnv<'a> {
+    pub(super) heavy_slot: Option<&'a OsStr>,
+    pub(super) runner_env: Option<&'a OsStr>,
+    pub(super) eval_socket: Option<&'a OsStr>,
+    pub(super) eval_state_dir: Option<&'a OsStr>,
+    pub(super) mock_mem: bool,
+    pub(super) runner_temp: Option<&'a OsStr>,
+}
+
+fn isolated_mock_backend(runner_temp: Option<&OsStr>, shared: bool) -> (Backend, bool) {
+    match runner_temp.filter(|v| !v.is_empty()) {
+        Some(t) => (Backend::Dir(PathBuf::from(t).join("eval-state")), shared),
+        None => (Backend::Memory(Mutex::new(MemoryState::default())), shared),
     }
-    if let Some(dir) = env::var_os("BURROW_EVAL_STATE_DIR").filter(|v| !v.is_empty()) {
-        return (Backend::Dir(PathBuf::from(dir)), true);
-    }
-    if env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some() {
-        let shared = env::var_os("HEAVY_SLOT").is_some_and(|v| !v.is_empty())
-            || env::var_os("RUNNER_ENVIRONMENT").is_some_and(|v| v == "self-hosted");
-        return match env::var_os("RUNNER_TEMP").filter(|v| !v.is_empty()) {
-            Some(t) => (Backend::Dir(PathBuf::from(t).join("eval-state")), shared),
-            None => (Backend::Memory(Mutex::new(MemoryState::default())), shared),
-        };
-    }
-    let Some(creds) = current_creds() else {
+}
+
+pub(super) fn resolve_backend_with(
+    default_socket: &Path,
+    creds: Option<&ProcessCreds>,
+    env: &ResolveEnv<'_>,
+    private_fallbacks: &[PathBuf],
+) -> (Backend, bool) {
+    let Some(creds) = creds else {
         return (
             Backend::Unavailable(
                 "cannot read current process credentials for evaluation reservation state".into(),
             ),
             true,
         );
+    };
+    fn non_empty(v: Option<&OsStr>) -> Option<&OsStr> {
+        v.filter(|s| !s.is_empty())
+    }
+    if requires_shared_machine_dir(creds.euid, env.heavy_slot, env.runner_env) {
+        if let Some(socket_backend) = probe_default_socket(default_socket) {
+            return socket_backend;
+        }
+        // Test harnesses set MEMINFO/CGROUP_PROC on non-dynamic UIDs when
+        // exercising shared-host concurrency without a system daemon socket.
+        if !is_dynamic_uid(creds.euid) && env.mock_mem {
+            return isolated_mock_backend(env.runner_temp, true);
+        }
+        return (
+            Backend::Unavailable(format!(
+                "{} is absent on a shared or dynamic-user host; refusing isolated per-user fallback",
+                default_socket.display()
+            )),
+            true,
+        );
+    }
+    if let Some(sock) = non_empty(env.eval_socket) {
+        return (Backend::Socket(PathBuf::from(sock)), true);
+    }
+    if let Some(dir) = non_empty(env.eval_state_dir) {
+        return (Backend::Dir(PathBuf::from(dir)), true);
+    }
+    if env.mock_mem {
+        return isolated_mock_backend(env.runner_temp, false);
+    }
+    resolve_machine_backend(
+        default_socket,
+        creds,
+        env.heavy_slot,
+        env.runner_env,
+        private_fallbacks,
+    )
+}
+
+/// Resolves the machine-wide backend for evaluation leases and learned peaks.
+///
+/// On shared (`HEAVY_SLOT` or `RUNNER_ENVIRONMENT=self-hosted`) or dynamic-UID
+/// hosts, enforces the trusted coordinator socket `/run/burrow-eval/reserve.sock`
+/// before honoring `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` (refusing
+/// env-var overrides or per-user fallbacks). Outside shared/dynamic contexts,
+/// honors `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` when set, uses
+/// isolated test state when `MEMINFO`/`CGROUP_PROC` are set, and otherwise
+/// falls back to the coordinator socket or a private per-user directory.
+pub(super) fn resolve_backend() -> (Backend, bool) {
+    let creds = current_creds();
+    let heavy_slot = env::var_os("HEAVY_SLOT");
+    let runner_env = env::var_os("RUNNER_ENVIRONMENT");
+    let eval_socket = env::var_os("BURROW_EVAL_SOCKET");
+    let eval_state_dir = env::var_os("BURROW_EVAL_STATE_DIR");
+    let mock_mem = env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some();
+    let runner_temp = env::var_os("RUNNER_TEMP");
+    let resolve_env = ResolveEnv {
+        heavy_slot: heavy_slot.as_deref(),
+        runner_env: runner_env.as_deref(),
+        eval_socket: eval_socket.as_deref(),
+        eval_state_dir: eval_state_dir.as_deref(),
+        mock_mem,
+        runner_temp: runner_temp.as_deref(),
     };
     let mut fallbacks = Vec::new();
     if let Some(d) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
@@ -362,12 +425,13 @@ pub(super) fn resolve_backend() -> (Backend, bool) {
     {
         fallbacks.push(h.join(".local/state/burrow-eval"));
     }
-    fallbacks.push(env::temp_dir().join(format!("burrow-eval-{}", creds.euid)));
-    resolve_machine_backend(
+    if let Some(creds) = &creds {
+        fallbacks.push(env::temp_dir().join(format!("burrow-eval-{}", creds.euid)));
+    }
+    resolve_backend_with(
         Path::new(super::DEFAULT_SOCKET),
-        &creds,
-        env::var_os("HEAVY_SLOT").as_deref(),
-        env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+        creds.as_ref(),
+        &resolve_env,
         &fallbacks,
     )
 }

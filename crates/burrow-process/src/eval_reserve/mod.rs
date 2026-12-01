@@ -986,7 +986,10 @@ fn prune_dead(leases: &mut LeaseFile, my_uid: Option<u32>, hidepid: bool, now: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dir::{ProcessCreds, check_dir_policy, parse_proc_status_creds, resolve_machine_backend};
+    use dir::{
+        ProcessCreds, ResolveEnv, check_dir_policy, parse_proc_status_creds, resolve_backend_with,
+        resolve_machine_backend,
+    };
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1538,6 +1541,145 @@ Groups:\t100 997 998
         assert!(
             !shared && matches!(dedicated, Backend::Dir(ref p) if p == &fallback),
             "{dedicated:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_backend_ignores_state_overrides_in_shared_and_dynamic_contexts() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run-ok");
+        fs::DirBuilder::new().mode(0o755).create(&run_dir).unwrap();
+        let default_sock = run_dir.join("reserve.sock");
+        let _default_listener = UnixListener::bind(&default_sock).unwrap();
+
+        let override_sock = tmp.path().join("custom.sock");
+        let override_dir = tmp.path().join("job-local-state");
+        let runner_temp = tmp.path().join("runner-temp");
+        let fallback = tmp.path().join("fallback");
+        let creds_dyn = ProcessCreds {
+            euid: 61_200,
+            egid: 61_200,
+            groups: vec![61_200],
+        };
+        let creds_user = current_creds().unwrap();
+
+        let mk_env = |heavy_slot, runner_env, mock_mem| ResolveEnv {
+            heavy_slot,
+            runner_env,
+            eval_socket: Some(override_sock.as_os_str()),
+            eval_state_dir: Some(override_dir.as_os_str()),
+            mock_mem,
+            runner_temp: Some(runner_temp.as_os_str()),
+        };
+
+        // 1. Valid default coordinator socket wins over overrides in shared & dynamic contexts.
+        for (creds, slot, runner) in [
+            (&creds_dyn, None, None),
+            (&creds_user, Some(OsStr::new("1")), None),
+            (&creds_user, None, Some(OsStr::new("self-hosted"))),
+        ] {
+            let (backend, shared) = resolve_backend_with(
+                &default_sock,
+                Some(creds),
+                &mk_env(slot, runner, true),
+                std::slice::from_ref(&fallback),
+            );
+            assert!(
+                shared && matches!(backend, Backend::Socket(ref p) if p == &default_sock),
+                "expected default coordinator socket, got {backend:?}"
+            );
+        }
+
+        // 2. With default socket absent: fail closed despite state overrides.
+        let absent_sock = tmp.path().join("absent/reserve.sock");
+        let (backend, shared) = resolve_backend_with(
+            &absent_sock,
+            Some(&creds_dyn),
+            &mk_env(None, None, true),
+            std::slice::from_ref(&fallback),
+        );
+        assert!(
+            shared && matches!(backend, Backend::Unavailable(_)),
+            "{backend:?}"
+        );
+
+        for (slot, runner) in [
+            (Some(OsStr::new("1")), None),
+            (None, Some(OsStr::new("self-hosted"))),
+        ] {
+            let (backend, shared) = resolve_backend_with(
+                &absent_sock,
+                Some(&creds_user),
+                &mk_env(slot, runner, false),
+                std::slice::from_ref(&fallback),
+            );
+            assert!(
+                shared && matches!(backend, Backend::Unavailable(_)),
+                "{backend:?}"
+            );
+        }
+
+        let (backend, shared) = resolve_backend_with(
+            &absent_sock,
+            None,
+            &mk_env(None, None, false),
+            std::slice::from_ref(&fallback),
+        );
+        assert!(
+            shared && matches!(backend, Backend::Unavailable(_)),
+            "{backend:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_backend_honors_state_overrides_outside_shared_contexts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let absent_sock = tmp.path().join("absent/reserve.sock");
+        let override_sock = tmp.path().join("custom.sock");
+        let override_dir = tmp.path().join("local-state");
+        let fallback = tmp.path().join("fallback");
+        let creds_user = current_creds().unwrap();
+
+        let env_dir_only = ResolveEnv {
+            heavy_slot: None,
+            runner_env: None,
+            eval_socket: None,
+            eval_state_dir: Some(override_dir.as_os_str()),
+            mock_mem: false,
+            runner_temp: None,
+        };
+        let (backend, shared) = resolve_backend_with(
+            &absent_sock,
+            Some(&creds_user),
+            &env_dir_only,
+            std::slice::from_ref(&fallback),
+        );
+        assert!(
+            shared && matches!(backend, Backend::Dir(ref p) if p == &override_dir),
+            "{backend:?}"
+        );
+
+        let env_sock_only = ResolveEnv {
+            heavy_slot: None,
+            runner_env: None,
+            eval_socket: Some(override_sock.as_os_str()),
+            eval_state_dir: None,
+            mock_mem: false,
+            runner_temp: None,
+        };
+        let (backend, shared) = resolve_backend_with(
+            &absent_sock,
+            Some(&creds_user),
+            &env_sock_only,
+            std::slice::from_ref(&fallback),
+        );
+        assert!(
+            shared && matches!(backend, Backend::Socket(ref p) if p == &override_sock),
+            "{backend:?}"
         );
     }
 
