@@ -2043,18 +2043,150 @@ fn reconcile_preserves_run_folders_when_spec_is_unreadable_or_malformed() {
     assert!(unreadable.unwrap_err().contains(SPEC));
     assert!(still_present);
 
-    // 4. Malformed spec on an unverified run also retains both folders.
+    // Clean up the now-readable published folder and clear its strikes before checking unverified.
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!pub_run.exists());
+    assert_eq!(strikes.count(&key).runs, 0);
+
+    // 4. Malformed spec on an unverified run retains the folder, then recounts once valid again.
     let unverified_run = r.cfg.run("unverified-bad-spec");
     std::fs::create_dir_all(&unverified_run).unwrap();
     std::fs::write(unverified_run.join(SPEC), b"{corrupt").unwrap();
     let err = restarted.reconcile().unwrap_err();
     assert!(err.contains(SPEC), "{err}");
-    assert!(unverified_run.exists() && pub_run.exists());
+    assert!(unverified_run.exists());
 
-    // Once specs are readable again, reconciliation cleans up and clears strikes.
     std::fs::write(unverified_run.join(SPEC), &valid_spec).unwrap();
     assert_eq!(restarted.reconcile().unwrap(), 0);
-    assert!(!unverified_run.exists() && !pub_run.exists());
+    assert!(!unverified_run.exists());
+    assert_eq!(strikes.count(&key).runs, 1);
+}
+
+fn commit_proof_record(r: &Rig, records: &Records, recipe: &Recipe) -> String {
+    let mut rec = records
+        .begin::<Proof>(Target {
+            repo: REPO.into(),
+            head: r.head.clone(),
+            check: "agents".into(),
+        })
+        .unwrap();
+    publish::start(&mut r.github.clone(), records, &mut rec).unwrap();
+    records
+        .keep(
+            &mut rec,
+            Proof {
+                repo: REPO.into(),
+                head: r.head.clone(),
+                tree: r.tree.clone(),
+                check: "agents".into(),
+                recipe: recipe.clone(),
+                passed: true,
+                log: "a".repeat(64),
+            },
+        )
+        .unwrap();
+    records.commit(&mut rec).unwrap();
+    rec.id().to_owned()
+}
+
+#[test]
+fn reconcile_replays_published_clears_and_strikes_in_run_order() {
+    let set_old = |path: &Path| {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    let r = rig();
+    top_up_github(&r);
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    let broke_dir = r.cfg.state.join("broke");
+    let strikes = strikes::Strikes::open(&broke_dir).unwrap();
+    let records = Records::open(&r.cfg.state.join("records")).unwrap();
+    let shared = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(shared.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+
+    // Chronology 1: older published verdict clears prior strikes without erasing a newer failure.
+    for _ in 1..strikes::LIMIT {
+        strikes.add(&key, Some("earlier failure")).unwrap();
+    }
+    let rec_old = commit_proof_record(&r, &records, &recipe);
+    let pub_old = seed_run_folder(&r, "run-1", "agents", recipe.clone(), &rec_old);
+    set_old(&pub_old.join("record"));
+    set_old(&pub_old.join(SPEC));
+
+    let broke_new = r.cfg.run("run-2");
+    std::fs::create_dir_all(&broke_new).unwrap();
+    std::fs::write(
+        broke_new.join(SPEC),
+        std::fs::read(pub_old.join(SPEC)).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(restarted.reconcile().unwrap(), 1);
+    assert!(!pub_old.exists() && !broke_new.exists());
+    let after_c1 = strikes.count(&key);
+    assert_eq!(after_c1.runs, 1);
+    assert_eq!(after_c1.ids, vec!["run-2"]);
+
+    // Chronology 2: older no-verdict run is cleared by a newer published verdict.
+    let broke_old = r.cfg.run("run-3");
+    std::fs::create_dir_all(&broke_old).unwrap();
+    std::fs::write(
+        broke_old.join(SPEC),
+        serde_json::to_vec(&Spec {
+            mode: Mode::Proof,
+            repo: REPO.into(),
+            head: r.head.clone(),
+            tree: r.tree.clone(),
+            check: "agents".into(),
+            recipe: recipe.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    set_old(&broke_old.join(SPEC));
+
+    let rec_new = commit_proof_record(&r, &records, &recipe);
+    let pub_new = seed_run_folder(&r, "run-4", "agents", recipe, &rec_new);
+    assert_eq!(restarted.reconcile().unwrap(), 1);
+    assert!(!broke_old.exists() && !pub_new.exists());
+    assert_eq!(strikes.count(&key).runs, 0);
+
+    // In-process clear failure keeps the key fail-closed until startup reconciles the folder.
+    strikes.add(&key, Some("earlier")).unwrap();
+    burrow_test::permissions(&broke_dir, 0o300);
+    r.units.0.lock().unwrap().printed = "built\n".into();
+    r.script(&[Ended::Exited(PASSED)]);
+    let ans = r.ask(&request("proof", &r.head, &r.tree, &["agents"]));
+    burrow_test::permissions(&broke_dir, 0o700);
+    assert_eq!(ans.unwrap()["results"][0]["verdict"], "pass");
+    assert_eq!(
+        std::fs::read_dir(r.cfg.state.join("runs")).unwrap().count(),
+        1
+    );
+
+    let blocked = r
+        .ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    assert!(blocked.contains("wasn't saved"), "{blocked}");
+    assert_eq!(strikes.count(&key).runs, 0);
+
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(
+        std::fs::read_dir(r.cfg.state.join("runs")).unwrap().count(),
+        0
+    );
     assert_eq!(strikes.count(&key).runs, 0);
 }
 

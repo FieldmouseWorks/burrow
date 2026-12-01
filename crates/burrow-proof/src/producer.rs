@@ -47,7 +47,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A GitHub to ask, new for each request.
 pub type GitHub = Box<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -132,38 +132,22 @@ impl Producer {
                 for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
                     paths.push(entry.map_err(|e| e.to_string())?.path());
                 }
-                paths.sort_by_cached_key(|path| {
-                    (
-                        fs::metadata(path).and_then(|m| m.modified()).ok(),
-                        path.clone(),
-                    )
-                });
-                let mut unverified = Vec::new();
-                let mut published = Vec::new();
+                paths.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
                 for path in paths {
                     if run_record_published(&path, is_published)? {
-                        published.push(path);
-                    } else {
-                        unverified.push(path);
-                    }
-                }
-                for path in unverified {
-                    let run_id = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if let Some(spec) = read_spec_optional(&path)? {
+                        let spec = read_spec_required(&path)?;
+                        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+                        self.strikes.clear(&key)?;
+                    } else if let Some(spec) = read_spec_optional(&path)? {
+                        let run_id = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
                         let last = said(&path.join(crate::LOG), &self.cfg.state)
                             .unwrap_or_else(|| "interrupted by producer restart".into());
                         self.strikes.record_run(&key, &run_id, Some(&last))?;
                     }
-                    fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                for path in published {
-                    let spec = read_spec_required(&path)?;
-                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
-                    self.strikes.clear(&key)?;
                     fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 if let Ok(dir) = fs::File::open(&runs) {
@@ -359,6 +343,19 @@ impl Producer {
         }
     }
 
+    fn remove_run_durable(&self, id: &str) -> Result<(), String> {
+        let run = self.cfg.run(id);
+        match fs::remove_dir_all(&run) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", run.display())),
+        }
+        let runs = self.cfg.state.join("runs");
+        fs::File::open(&runs)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", runs.display()))
+    }
+
     fn strike_and_remove(&self, key: &str, id: &str, why: Option<&str>) {
         if self.strikes.record_run(key, id, why).is_ok() {
             self.remove_run(id);
@@ -468,9 +465,9 @@ impl Producer {
             }
             return Err(why);
         }
-        if self.strikes.clear(&key).is_ok() {
-            self.remove_run(&id);
-        }
+        let _ = self
+            .strikes
+            .clear_and(&key, &id, || self.remove_run_durable(&id));
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -650,6 +647,15 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
 
 /// Run folder file recording the `Records` entry id before publication.
 const RECORD: &str = "record";
+
+fn run_event_time(path: &Path) -> Option<SystemTime> {
+    for candidate in [path.join(RECORD), path.join(crate::LOG), path.join(SPEC)] {
+        if let Ok(t) = fs::metadata(candidate).and_then(|m| m.modified()) {
+            return Some(t);
+        }
+    }
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
 
 fn run_record_published(
     run_dir: &Path,

@@ -11,7 +11,7 @@
 //! ready is none).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -40,9 +40,13 @@ pub struct Count {
 struct State {
     /// Each key's runs let in and not ended yet.
     running: HashMap<String, u32>,
-    /// Keys whose latest strike update could not be persisted; fail closed
-    /// until a later write or `clear` succeeds on disk.
+    /// Keys whose latest strike update or clear could not be persisted; fail
+    /// closed until a later save or clear succeeds on disk.
     unrecorded: HashMap<String, String>,
+    /// Keys with published runs whose clear/cleanup did not finish durably:
+    /// block new admissions and defer concurrent strike writes (retaining
+    /// their run folders) so startup reconciliation replays runs in order.
+    clear_pending: HashMap<String, HashSet<String>>,
 }
 
 /// Every head's count: a file a head, in the producer's state. Its
@@ -183,6 +187,18 @@ impl Strikes {
 
     fn record(&self, key: &str, run_id: Option<&str>, said: Option<&str>) -> Result<(), String> {
         let mut state = self.lock();
+        if state.clear_pending.contains_key(key) {
+            let why = state
+                .unrecorded
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| "a previous verdict clear did not complete".into());
+            eprintln!(
+                "burrow-proof: {}: deferring strike update while a prior clear is pending: {why}",
+                self.path(key).display()
+            );
+            return Err(why);
+        }
         let prev = match self.read_count(key) {
             Ok(prev) => prev,
             Err(e) => {
@@ -240,16 +256,41 @@ impl Strikes {
 
     /// `key`'s build gave a verdict: its count is gone.
     pub fn clear(&self, key: &str) -> Result<(), String> {
-        self.clear_with(key, sync_dir)
+        self.clear_with(key, "", sync_dir, || Ok(()))
+    }
+
+    /// Clears `key`'s strike count and runs `after_sync` (typically removing the
+    /// published `runs/<run_id>` folder durably) while holding the strike lock.
+    /// Any failure marks `key` fail-closed for `run_id` so neither new
+    /// admissions nor concurrent strike writes can get ahead of the retained
+    /// published run folder.
+    pub fn clear_and(
+        &self,
+        key: &str,
+        run_id: &str,
+        after_sync: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.clear_with(key, run_id, sync_dir, after_sync)
     }
 
     fn clear_with(
         &self,
         key: &str,
+        run_id: &str,
         sync: impl FnOnce(&Path) -> io::Result<()>,
+        after_sync: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let mut state = self.lock();
         let path = self.path(key);
+        let mark_failed = |state: &mut State, err: String| -> Result<(), String> {
+            state.unrecorded.insert(key.into(), err.clone());
+            state
+                .clear_pending
+                .entry(key.into())
+                .or_default()
+                .insert(run_id.into());
+            Err(err)
+        };
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -258,17 +299,32 @@ impl Strikes {
                     "burrow-proof: {}: failed to clear strike count: {e}",
                     path.display()
                 );
-                return Err(format!("{}: {e}", path.display()));
+                return mark_failed(&mut state, format!("{}: {e}", path.display()));
             }
         }
-        sync(&self.dir).map_err(|e| {
+        if let Err(e) = sync(&self.dir) {
             eprintln!(
                 "burrow-proof: {}: failed to sync cleared strike count: {e}",
                 self.dir.display()
             );
-            format!("{}: {e}", self.dir.display())
-        })?;
-        state.unrecorded.remove(key);
+            return mark_failed(&mut state, format!("{}: {e}", self.dir.display()));
+        }
+        if let Err(e) = after_sync() {
+            eprintln!(
+                "burrow-proof: {}: failed to clean up published run after clear: {e}",
+                path.display()
+            );
+            return mark_failed(&mut state, e);
+        }
+        if let Some(pending) = state.clear_pending.get_mut(key) {
+            pending.remove(run_id);
+            if pending.is_empty() {
+                state.clear_pending.remove(key);
+            }
+        }
+        if !state.clear_pending.contains_key(key) {
+            state.unrecorded.remove(key);
+        }
         Ok(())
     }
 
@@ -494,7 +550,7 @@ mod tests {
 
         fs::create_dir_all(&broke).unwrap();
         let err = unrecorded
-            .clear_with("m", |_| Err(io::Error::other("sync failed")))
+            .clear_with("m", "", |_| Err(io::Error::other("sync failed")), || Ok(()))
             .unwrap_err();
         assert!(err.contains("sync failed"), "{err}");
         let why = unrecorded.admit("m", "abcdef123456").err().unwrap();
@@ -502,5 +558,39 @@ mod tests {
 
         unrecorded.clear("m").unwrap();
         assert!(unrecorded.admit("m", "abcdef123456").is_ok());
+    }
+
+    #[test]
+    fn failed_clear_blocks_admissions_and_concurrent_strike_writes_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let strikes = Strikes::open(dir.path()).unwrap();
+        strikes.add("k", Some("oom")).unwrap();
+
+        burrow_test::permissions(dir.path(), 0o300);
+        let first = strikes.clear_and("k", "run-1", || Ok(()));
+        let admit_blocked = strikes.admit("k", "abcdef123456");
+        let record_blocked = strikes.record_run("k", "run-2", Some("later oom"));
+        burrow_test::permissions(dir.path(), 0o700);
+
+        assert!(first.is_err());
+        assert!(admit_blocked.err().unwrap().contains("wasn't saved"));
+        assert!(record_blocked.is_err());
+        assert!(!dir.path().join("k").exists());
+
+        strikes.clear_and("k", "run-2", || Ok(())).unwrap();
+        assert!(strikes.admit("k", "abcdef123456").is_err());
+        assert!(strikes.record_run("k", "run-3", Some("x")).is_err());
+
+        strikes.clear_and("k", "run-1", || Ok(())).unwrap();
+        assert!(strikes.admit("k", "abcdef123456").is_ok());
+
+        let cleanup_err = strikes
+            .clear_and("k", "run-4", || Err("remove failed".into()))
+            .unwrap_err();
+        assert!(cleanup_err.contains("remove failed"), "{cleanup_err}");
+        assert!(strikes.admit("k", "abcdef123456").is_err());
+        assert!(strikes.record_run("k", "run-5", Some("y")).is_err());
+        strikes.clear_and("k", "run-4", || Ok(())).unwrap();
+        assert!(strikes.admit("k", "abcdef123456").is_ok());
     }
 }
