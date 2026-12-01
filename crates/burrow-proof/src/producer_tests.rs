@@ -1478,5 +1478,175 @@ fn a_failed_commands_reason_is_its_last_error_line() {
     assert_eq!(work::last_error(""), None);
 }
 
+#[test]
+fn run_evidence_is_retained_until_strike_persists_and_reconcile_recounts_it() {
+    let r = rig();
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    r.units.0.lock().unwrap().printed = "burrow-proof: oom during eval\n".into();
+    r.script(&[Ended::Exited(BROKE)]);
+    std::fs::remove_dir_all(r.cfg.state.join("broke")).unwrap();
+
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap_err();
+    let retained: Vec<_> = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    let run_dir = &retained[0];
+    assert!(run_dir.join(SPEC).is_file());
+    assert!(run_dir.join(crate::LOG).is_file());
+    assert!(!run_dir.join("repo.git").exists());
+
+    // While strike persistence still fails, reconcile() fails and preserves
+    // the run directory so the crash/retry never drops evidence.
+    assert!(r.producer.reconcile().is_err());
+    assert!(run_dir.exists());
+
+    // Simulate a producer restart once state/broke is writable again.
+    let shared = r.github.clone();
+    let restarted = Arc::new(
+        Producer::new(
+            r.cfg.clone(),
+            Box::new(move || Box::new(shared.clone())),
+            Box::new(r.units.clone()),
+            Signer::for_tests(PRODUCER, SECRET),
+        )
+        .unwrap(),
+    );
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!run_dir.exists());
+    let saved = strikes::Strikes::open(&r.cfg.state.join("broke"))
+        .unwrap()
+        .count(&key);
+    assert_eq!(saved.runs, 1);
+    assert_eq!(saved.last.as_deref(), Some("oom during eval"));
+
+    // Remaining retries on the recovered producer hit the 3-run cap and clean
+    // up runs/<id> once each strike is saved on disk.
+    r.script(&vec![Ended::Exited(BROKE); (strikes::LIMIT - 1) as usize]);
+    let me = Controller(rustix::process::getuid().as_raw());
+    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let served_p = restarted.clone();
+    let t = thread::spawn(move || {
+        let handler = |req: Request, w: &Work| served_p.handle(req, w);
+        for _ in 0..strikes::LIMIT {
+            server.once(&handler).unwrap();
+        }
+    });
+    for _ in 1..strikes::LIMIT {
+        let mut out = Vec::new();
+        assert!(
+            plugin(&r.cfg)
+                .answer(
+                    &mut request("proof", &r.head, &r.tree, &["agents"])
+                        .to_string()
+                        .as_bytes(),
+                    &mut out
+                )
+                .is_err()
+        );
+    }
+    let mut out = Vec::new();
+    let why = plugin(&r.cfg)
+        .answer(
+            &mut request("proof", &r.head, &r.tree, &["agents"])
+                .to_string()
+                .as_bytes(),
+            &mut out,
+        )
+        .unwrap_err();
+    t.join().unwrap();
+    assert!(
+        why.contains("3 runs on")
+            && why.contains("isn't run again")
+            && why.contains("oom during eval"),
+        "{why}"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.cfg.state.join("runs")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn prepare_evidence_is_retained_on_strike_failure_and_cleaned_when_saved() {
+    let r = rig();
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let key = strikes::Strikes::key(REPO, &r.head, "agents", &recipe);
+    r.units.0.lock().unwrap().printed = "burrow-proof: prepare killed\n".into();
+    r.script(&[Ended::Exited(BROKE)]);
+    std::fs::remove_dir_all(r.cfg.state.join("broke")).unwrap();
+
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(
+        (got["ready"].clone(), got["slot"].clone()),
+        (json!(true), json!(true)),
+        "{got}"
+    );
+    let retained: Vec<_> = std::fs::read_dir(r.cfg.state.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    let run_dir = &retained[0];
+    assert!(run_dir.join(SPEC).is_file());
+    assert!(run_dir.join(crate::LOG).is_file());
+    assert!(!run_dir.join("repo.git").exists());
+
+    let shared = r.github.clone();
+    let restarted = Arc::new(
+        Producer::new(
+            r.cfg.clone(),
+            Box::new(move || Box::new(shared.clone())),
+            Box::new(r.units.clone()),
+            Signer::for_tests(PRODUCER, SECRET),
+        )
+        .unwrap(),
+    );
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert!(!run_dir.exists());
+    let saved = strikes::Strikes::open(&r.cfg.state.join("broke"))
+        .unwrap()
+        .count(&key);
+    assert_eq!(saved.runs, 1);
+    assert_eq!(saved.last.as_deref(), Some("prepare killed"));
+
+    // Once state/broke is healthy, a subsequent broken prepare cleans up its
+    // run folder immediately after saving the strike.
+    r.script(&[Ended::Exited(BROKE)]);
+    let me = Controller(rustix::process::getuid().as_raw());
+    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let served_p = restarted.clone();
+    let t = thread::spawn(move || {
+        let handler = |req: Request, w: &Work| served_p.handle(req, w);
+        server.once(&handler).unwrap();
+    });
+    let mut out = Vec::new();
+    plugin(&r.cfg)
+        .answer(
+            &mut request("prepare", &r.head, &r.tree, &["agents"])
+                .to_string()
+                .as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+    t.join().unwrap();
+    assert_eq!(
+        std::fs::read_dir(r.cfg.state.join("runs")).unwrap().count(),
+        0
+    );
+    assert_eq!(
+        strikes::Strikes::open(&r.cfg.state.join("broke"))
+            .unwrap()
+            .count(&key)
+            .runs,
+        2
+    );
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

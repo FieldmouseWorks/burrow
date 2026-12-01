@@ -163,7 +163,10 @@ impl Strikes {
     }
 
     /// One more run of `key` with no verdict, which `said` what it said.
-    pub fn add(&self, key: &str, said: Option<&str>) {
+    /// Returns an error if reading or persisting the strike file failed (the
+    /// key remains fail-closed via `unrecorded` in-process, while callers retain
+    /// run evidence on disk so `reconcile` can recount after a restart).
+    pub fn add(&self, key: &str, said: Option<&str>) -> Result<(), String> {
         let mut state = self.lock();
         let prev = match self.read_count(key) {
             Ok(prev) => prev,
@@ -172,9 +175,9 @@ impl Strikes {
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     self.path(key).display()
                 );
-                state.unrecorded.insert(key.into(), e);
+                state.unrecorded.insert(key.into(), e.clone());
                 self.prune();
-                return;
+                return Err(e);
             }
         };
         let count = Count {
@@ -187,9 +190,10 @@ impl Strikes {
             .and_then(|text| {
                 burrow_process::durable::write_private(&path, &text).map_err(|e| e.to_string())
             });
-        match kept {
+        let res = match kept {
             Ok(()) => {
                 state.unrecorded.remove(key);
+                Ok(())
             }
             Err(e) => {
                 // Uncounted, the head would be asked again for ever: said
@@ -199,10 +203,12 @@ impl Strikes {
                     "burrow-proof: {}: a run with no verdict isn't counted: {e}",
                     path.display()
                 );
-                state.unrecorded.insert(key.into(), e);
+                state.unrecorded.insert(key.into(), e.clone());
+                Err(e)
             }
-        }
+        };
         self.prune();
+        res
     }
 
     /// `key`'s build gave a verdict: its count is gone.
@@ -274,7 +280,7 @@ mod tests {
                 let strikes = strikes.clone();
                 std::thread::spawn(move || {
                     for _ in 0..8 {
-                        strikes.add("k", Some("said"));
+                        strikes.add("k", Some("said")).unwrap();
                     }
                 })
             })
@@ -293,7 +299,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let strikes = Strikes::open(dir.path()).unwrap();
         for _ in 0..LIMIT {
-            strikes.add("k", None);
+            strikes.add("k", None).unwrap();
         }
         assert!(strikes.admit("k", "abc").is_err());
         let old = SystemTime::now() - KEEP - Duration::from_secs(3600);
@@ -312,7 +318,7 @@ mod tests {
     fn runs_let_in_side_by_side_hold_their_places() {
         let dir = tempfile::tempdir().unwrap();
         let strikes = Strikes::open(dir.path()).unwrap();
-        strikes.add("k", None);
+        strikes.add("k", None).unwrap();
         // One run with no verdict, and two let in: none more, until one ends.
         let a = strikes.admit("k", "abc").unwrap();
         let b = strikes.admit("k", "abc").unwrap();
@@ -325,7 +331,7 @@ mod tests {
         // The one that ended without being counted (a verdict, or the
         // request gone) gives its place back.
         let c = strikes.admit("k", "abc").unwrap();
-        strikes.add("k", None);
+        strikes.add("k", None).unwrap();
         drop(b);
         drop(c);
         // Two counted now, one place left.
@@ -342,7 +348,7 @@ mod tests {
         let strikes = Strikes::open(&broke).unwrap();
         fs::remove_dir_all(&broke).unwrap();
 
-        strikes.add("k", Some("oom"));
+        assert!(strikes.add("k", Some("oom")).is_err());
         let why = strikes.admit("k", "abcdef123456").err().unwrap();
         assert!(why.contains("wasn't saved"), "{why}");
         assert!(strikes.admit("other", "abcdef123456").is_ok());
@@ -358,7 +364,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let strikes = Strikes::open(dir.path()).unwrap();
-        strikes.add("ok", Some("said"));
+        strikes.add("ok", Some("said")).unwrap();
         let meta = fs::metadata(dir.path().join("ok")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         let names: Vec<_> = fs::read_dir(dir.path())
@@ -370,7 +376,7 @@ mod tests {
         fs::write(dir.path().join("bad"), b"{corrupt").unwrap();
         let why = strikes.admit("bad", "abcdef123456").err().unwrap();
         assert!(why.contains("doesn't read"), "{why}");
-        strikes.add("bad", Some("again"));
+        assert!(strikes.add("bad", Some("again")).is_err());
         assert_eq!(fs::read(dir.path().join("bad")).unwrap(), b"{corrupt");
         let why = strikes.admit("bad", "abcdef123456").err().unwrap();
         assert!(why.contains("wasn't saved"), "{why}");

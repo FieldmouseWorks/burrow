@@ -42,7 +42,7 @@ use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -114,8 +114,8 @@ impl Producer {
             .ok_or_else(|| "the request was abandoned".into())
     }
 
-    /// At startup: stop every run a restart left, count interrupted runs whose
-    /// spec reads toward the head's strike limit, clear every run's folder
+    /// At startup: stop every run a restart left, save a strike for each
+    /// interrupted run whose spec reads before clearing its run folder
     /// (their requests went with it), and finish what a crash left of each
     /// record: a committed one published from what it holds, any other
     /// withdrawn. How many records it finished.
@@ -144,10 +144,13 @@ impl Producer {
                         .unwrap_or_else(|| "interrupted by producer restart".into());
                     (key, last)
                 });
-            fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if let Some((key, last)) = interrupted {
-                self.strikes.add(&key, Some(&last));
+                self.strikes.add(&key, Some(&last))?;
             }
+            fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        if let Ok(dir) = fs::File::open(&runs) {
+            let _ = dir.sync_all();
         }
         publish::reconcile::<Proof>(&mut *(self.github)(), &self.records, &self.signer)
     }
@@ -304,7 +307,9 @@ impl Producer {
 
     /// Run `id`'s unit, to its end, and let go of it: how it ended, the
     /// digest of what it printed and its own last word ([`said`]), read
-    /// once nothing of it is left running. Its folder goes either way.
+    /// once nothing of it is left running. Its mirror copy is cleaned up here,
+    /// while `runs/<id>` (`spec.json` and `log`) stays until the caller
+    /// records any strike or finishes the run.
     fn run(&self, id: &str, spec: &Spec, work: &Work) -> Result<Ran, String> {
         let laid = {
             let lock = self.mirror_lock(&spec.repo);
@@ -318,7 +323,7 @@ impl Producer {
         let stopped = self.units.stop(id);
         let log = digest(&self.cfg.log(id));
         let said = said(&self.cfg.log(id), &self.cfg.state);
-        let _ = fs::remove_dir_all(self.cfg.run(id));
+        let _ = fs::remove_dir_all(self.cfg.repo(id));
         let ended = ran?;
         stopped.map_err(|e| format!("its unit wouldn't stop: {e}"))?;
         Ok(Ran {
@@ -326,6 +331,13 @@ impl Producer {
             log: log?,
             said,
         })
+    }
+
+    fn remove_run(&self, id: &str) {
+        let _ = fs::remove_dir_all(self.cfg.run(id));
+        if let Ok(runs) = fs::File::open(self.cfg.state.join("runs")) {
+            let _ = runs.sync_all();
+        }
     }
 
     /// One check proved on `head`: its record and check run first, then
@@ -369,7 +381,8 @@ impl Producer {
             check: name.into(),
             recipe: recipe.clone(),
         };
-        let passed = match self.run(&run_id(), &spec, work) {
+        let id = run_id();
+        let passed = match self.run(&id, &spec, work) {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
                 log,
@@ -381,15 +394,17 @@ impl Producer {
                 said,
             }) => Ok((false, log, said)),
             Ok(ran) => {
-                self.strikes.add(&key, ran.said.as_deref());
+                if self.strikes.add(&key, ran.said.as_deref()).is_ok() {
+                    self.remove_run(&id);
+                }
                 Err(ran.broke(name))
             }
             // Its run never got as far as an end (its folder, its unit, a
             // wait that ran out): no verdict, counted, unless the request
             // went.
             Err(why) => {
-                if !work.abandoned() {
-                    self.strikes.add(&key, Some(&why));
+                if work.abandoned() || self.strikes.add(&key, Some(&why)).is_ok() {
+                    self.remove_run(&id);
                 }
                 Err(format!("{name}: {why}"))
             }
@@ -413,15 +428,20 @@ impl Producer {
         // A verdict that isn't delivered is none to the flow, which asks
         // again: counted, as a run with no verdict is.
         if let Err(why) = self.records.keep(&mut record, proof) {
-            self.strikes.add(&key, Some(&why));
+            if self.strikes.add(&key, Some(&why)).is_ok() {
+                self.remove_run(&id);
+            }
             publish::withdraw(api, &self.records, &mut record)?;
             return Err(why);
         }
         if let Err(why) = publish::complete(api, &self.records, &self.signer, work, &mut record) {
-            self.strikes.add(&key, Some(&why));
+            if self.strikes.add(&key, Some(&why)).is_ok() {
+                self.remove_run(&id);
+            }
             return Err(why);
         }
         self.strikes.clear(&key);
+        self.remove_run(&id);
         Ok(CheckResult {
             check: asked.into(),
             verdict: if passed { Verdict::Pass } else { Verdict::Fail },
@@ -482,16 +502,21 @@ impl Producer {
                 check: name.clone(),
                 recipe: recipe.clone(),
             };
-            match self.run(&run_id(), &spec, work) {
+            let id = run_id();
+            match self.run(&id, &spec, work) {
                 // Ready is no verdict: only a proof's clears the count.
                 Ok(Ran {
                     ended: Ended::Exited(PASSED),
                     ..
-                }) => why.push(format!("{name} is built already")),
+                }) => {
+                    self.remove_run(&id);
+                    why.push(format!("{name} is built already"));
+                }
                 Ok(Ran {
                     ended: Ended::Exited(FAILED),
                     ..
                 }) => {
+                    self.remove_run(&id);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
                 }
@@ -499,15 +524,22 @@ impl Producer {
                 // decides, with a verdict if the PR's at fault, and none
                 // if the machine is. Asking again would only fail again.
                 Ok(ran) => {
-                    self.strikes.add(&key, ran.said.as_deref());
+                    if self.strikes.add(&key, ran.said.as_deref()).is_ok() {
+                        self.remove_run(&id);
+                    }
                     slot = true;
                     why.push(format!("{}; the proof decides", ran.broke(name)));
                 }
-                Err(err) if work.abandoned() => return Err(err),
+                Err(err) if work.abandoned() => {
+                    self.remove_run(&id);
+                    return Err(err);
+                }
                 // A run that never got as far as an end is no verdict
                 // either: ready all the same, and counted.
                 Err(err) => {
-                    self.strikes.add(&key, Some(&err));
+                    if self.strikes.add(&key, Some(&err)).is_ok() {
+                        self.remove_run(&id);
+                    }
                     slot = true;
                     why.push(format!("{name}: {err}; the proof decides"));
                 }
@@ -612,9 +644,28 @@ pub fn lay(cfg: Bench, mirror: &Path, id: &str, spec: &Spec) -> Result<(), Strin
         .create(&dir)
         .map_err(|e| at(e, &dir))?;
     let path = dir.join(SPEC);
-    fs::write(&path, serde_json::to_vec(spec).map_err(|e| e.to_string())?)
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o640)))
-        .map_err(|e| at(e, &path))?;
+    let staging = dir.join(format!(".{SPEC}.tmp"));
+    let spec_bytes = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .map_err(|e| at(e, &staging))?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .and_then(|()| file.write_all(&spec_bytes))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| at(e, &staging))?;
+    }
+    fs::rename(&staging, &path).map_err(|e| at(e, &path))?;
+    fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| at(e, &dir))?;
+    if let Some(runs) = dir.parent() {
+        fs::File::open(runs)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| at(e, runs))?;
+    }
     let log = cfg.log(id);
     fs::write(&log, b"")
         .and_then(|()| fs::set_permissions(&log, fs::Permissions::from_mode(0o660)))
