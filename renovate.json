@@ -7,7 +7,7 @@
       "enabled": false
     },
     {
-      "description": "burrow's own train call is pinned deliberately to a commit on main (I7): Renovate leaves it alone so merges don't churn self-pin PRs.",
+      "description": "burrow's own train call follows its shared workflow's main on purpose: Conary counts only a result signed at a commit on main, and a pin would make the next pin PR after every merge to main.",
       "matchManagers": ["github-actions"],
       "matchFileNames": [".github/workflows/flake.yml", ".github/workflows/flake-retarget.yml"],
       "matchDepNames": ["/^fieldmouseworks/burrow$/i"],
