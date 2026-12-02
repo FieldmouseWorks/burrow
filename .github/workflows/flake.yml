@@ -103,13 +103,13 @@ jobs:
           echo "train=$train" >> "$GITHUB_OUTPUT"
   # The train's candidates, on GitHub's hosted runners (a VM of its own for
   # each job, which Conary counts as started fresh for it), and a PR to main's
-  # negative run. The same gate as `check`, its twelve legs and all; main's
-  # copy, which Renovate leaves at main (renovate.json): a pin would need a
-  # PR after every merge.
+  # negative run. The same gate as `check`, its twelve legs and all; pinned to
+  # a commit on main (I7, never a mutable @main ref), which Renovate leaves
+  # alone (renovate.json) so merges don't churn self-pin PRs.
   train:
     needs: train-route
     if: needs.train-route.outputs.train == 'true'
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@ba5aab3c3214ae079569230757deaa9e55bd60ec # main
     permissions:
       contents: read
       id-token: write
