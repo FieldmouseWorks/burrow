@@ -227,7 +227,7 @@ fn repo_common_root(start: &Path) -> Option<PathBuf> {
     loop {
         let dot_git = cur.join(".git");
         if dot_git.is_dir() {
-            return Some(cur);
+            return dot_git.canonicalize().ok();
         }
         if dot_git.is_file() {
             let text = fs::read_to_string(&dot_git).ok()?;
@@ -1906,5 +1906,47 @@ Groups:\t100 997 998
         );
         let kept: LeaseFile = read_json_file(&leases_path).unwrap();
         assert_eq!(kept.leases.len(), 1);
+    }
+
+    #[test]
+    fn worktree_and_main_checkout_share_repo_common_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let repo_sub = repo.join("crates/sub");
+        let repo_git = repo.join(".git");
+        let wt = dir.path().join("wt");
+        let wt_sub = wt.join("crates/sub");
+        let wt_gitdir = repo_git.join("worktrees/wt");
+        let wt_rel = dir.path().join("wt_rel");
+        let wt_rel_gitdir = repo_git.join("worktrees/wt_rel");
+        let other = dir.path().join("other");
+
+        fs::create_dir_all(&repo_sub).unwrap();
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::create_dir_all(&wt_sub).unwrap();
+        fs::create_dir_all(&wt_rel_gitdir).unwrap();
+        fs::create_dir_all(&wt_rel).unwrap();
+        fs::create_dir_all(other.join(".git")).unwrap();
+
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../repo/.git/worktrees/wt_rel\n",
+        )
+        .unwrap();
+        fs::write(wt_rel_gitdir.join("commondir"), "../..\n").unwrap();
+
+        let expected = repo_git.canonicalize().unwrap();
+        assert_eq!(repo_common_root(&repo).unwrap(), expected);
+        assert_eq!(repo_common_root(&repo_sub).unwrap(), expected);
+        assert_eq!(repo_common_root(&wt).unwrap(), expected);
+        assert_eq!(repo_common_root(&wt_sub).unwrap(), expected);
+        assert_eq!(repo_common_root(&wt_rel).unwrap(), expected);
+        assert_ne!(repo_common_root(&other).unwrap(), expected);
     }
 }

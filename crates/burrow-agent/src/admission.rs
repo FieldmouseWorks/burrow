@@ -128,19 +128,21 @@ fn lease_alive(rec: &LeaseRecord) -> bool {
 }
 
 fn check_admission_dir_policy(
-    dir_uid: u32,
+    dir_owner: u32,
     dir_mode: u32,
     dir_is_dir: bool,
     parent: Option<(u32, u32, bool)>,
-    euid: u32,
+    expected_owner: u32,
 ) -> Result<(), String> {
-    if let Some((puid, pmode, pis_dir)) = parent {
+    if let Some((parent_owner, pmode, pis_dir)) = parent {
         if !pis_dir {
             return Err("VM admission parent is not a real directory".to_owned());
         }
-        if (puid != 0 && puid != euid) || ((pmode & 0o022) != 0 && (pmode & 0o1000) == 0) {
+        if (parent_owner != 0 && parent_owner != expected_owner)
+            || ((pmode & 0o022) != 0 && (pmode & 0o1000) == 0)
+        {
             return Err(format!(
-                "unsafe VM admission parent ownership/permissions (uid {puid}, mode {:#o})",
+                "unsafe VM admission parent ownership or permissions (mode {:#o})",
                 pmode & 0o7777
             ));
         }
@@ -148,10 +150,8 @@ fn check_admission_dir_policy(
     if !dir_is_dir {
         return Err("VM admission directory is not a real directory".to_owned());
     }
-    if dir_uid != euid {
-        return Err(format!(
-            "VM admission directory is owned by uid {dir_uid}, expected {euid}"
-        ));
+    if dir_owner != expected_owner {
+        return Err("VM admission directory is not owned by the current service user".to_owned());
     }
     if (dir_mode & 0o022) != 0 {
         return Err(format!(
@@ -163,12 +163,12 @@ fn check_admission_dir_policy(
 }
 
 fn ensure_safe_admission_dir(dir: &Path) -> Result<(), String> {
-    let euid = rustix::process::geteuid().as_raw();
+    let expected_owner = rustix::process::geteuid().as_raw();
     let parent_info = if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         let pmeta =
             fs::symlink_metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         let pinfo = (pmeta.uid(), pmeta.mode(), pmeta.file_type().is_dir());
-        check_admission_dir_policy(euid, 0o700, true, Some(pinfo), euid)?;
+        check_admission_dir_policy(expected_owner, 0o700, true, Some(pinfo), expected_owner)?;
         Some(pinfo)
     } else {
         None
@@ -190,7 +190,7 @@ fn ensure_safe_admission_dir(dir: &Path) -> Result<(), String> {
         meta.mode(),
         meta.file_type().is_dir(),
         parent_info,
-        euid,
+        expected_owner,
     )
     .map_err(|why| format!("{}: {why}", dir.display()))
 }
