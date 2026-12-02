@@ -1,13 +1,15 @@
 //! Host-wide microVM memory and concurrency admission for `burrow-agent`.
 //!
 //! Both interactive sandboxes (`microvm@ID.service`) and plugin microVMs
-//! (`plugin/vm.rs`) draw from one host memory budget under `<root>/.vm-lock`,
+//! (`plugin/vm.rs`) draw from one host memory budget locked under
+//! `/run/burrow-agent/.vm-lock` (outside the `kvm`-writable agent root),
 //! so concurrent starts (such as up to 16 plugin socket connections at 8 GiB
 //! each) can never overshoot configured host RAM.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +18,9 @@ use std::time::Duration;
 use burrow_process::eval_reserve::{self, DEFAULT_SOCKET, EvalCommitments};
 use serde::{Deserialize, Serialize};
 
-use crate::{Agent, Config, durable_write};
+use crate::{Agent, Config};
 
+const DEFAULT_ADMISSION_DIR: &str = "/run/burrow-agent";
 const ONE_GIB: i128 = 1 << 30;
 const EIGHT_GIB: i128 = 8 << 30;
 
@@ -43,7 +46,7 @@ struct LeaseFile {
 /// RAII lease held while a plugin microVM runs or while an interactive
 /// sandbox's `systemctl start` is in flight.
 pub struct VmLease {
-    root: PathBuf,
+    dir: PathBuf,
     id: Option<String>,
 }
 
@@ -52,8 +55,14 @@ impl Drop for VmLease {
         let Some(id) = self.id.take() else {
             return;
         };
-        let _ = remove_lease(&self.root, &id);
+        let _ = remove_lease(&self.dir, &id);
     }
+}
+
+fn admission_dir(cfg: &Config) -> &Path {
+    cfg.admission_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_ADMISSION_DIR))
 }
 
 /// Computes the host-wide memory budget (in MiB) available to concurrent
@@ -118,19 +127,116 @@ fn lease_alive(rec: &LeaseRecord) -> bool {
     matches!(process_start_ticks(rec.pid), Some(ticks) if rec.start_ticks == 0 || ticks == rec.start_ticks)
 }
 
-fn open_vm_lock_timeout(root: &Path, timeout: Duration) -> Result<File, String> {
-    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let lock = root.join(".vm-lock");
-    burrow_process::lock::open_exclusive(&lock, timeout)
-        .map_err(|e| format!("{}: {e}", lock.display()))
+fn check_admission_dir_policy(
+    dir_uid: u32,
+    dir_mode: u32,
+    dir_is_dir: bool,
+    parent: Option<(u32, u32, bool)>,
+    euid: u32,
+) -> Result<(), String> {
+    if let Some((puid, pmode, pis_dir)) = parent {
+        if !pis_dir {
+            return Err("VM admission parent is not a real directory".to_owned());
+        }
+        if (puid != 0 && puid != euid) || ((pmode & 0o022) != 0 && (pmode & 0o1000) == 0) {
+            return Err(format!(
+                "unsafe VM admission parent ownership/permissions (uid {puid}, mode {:#o})",
+                pmode & 0o7777
+            ));
+        }
+    }
+    if !dir_is_dir {
+        return Err("VM admission directory is not a real directory".to_owned());
+    }
+    if dir_uid != euid {
+        return Err(format!(
+            "VM admission directory is owned by uid {dir_uid}, expected {euid}"
+        ));
+    }
+    if (dir_mode & 0o022) != 0 {
+        return Err(format!(
+            "VM admission directory has unsafe mode {:#o}; must not be group/world-writable",
+            dir_mode & 0o7777
+        ));
+    }
+    Ok(())
 }
 
-fn open_vm_lock(root: &Path) -> Result<File, String> {
-    open_vm_lock_timeout(root, LOCK_TIMEOUT)
+fn ensure_safe_admission_dir(dir: &Path) -> Result<(), String> {
+    let euid = rustix::process::geteuid().as_raw();
+    let parent_info = if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pmeta =
+            fs::symlink_metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let pinfo = (pmeta.uid(), pmeta.mode(), pmeta.file_type().is_dir());
+        check_admission_dir_policy(euid, 0o700, true, Some(pinfo), euid)?;
+        Some(pinfo)
+    } else {
+        None
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(format!("{}: {ce}", dir.display())),
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    check_admission_dir_policy(
+        meta.uid(),
+        meta.mode(),
+        meta.file_type().is_dir(),
+        parent_info,
+        euid,
+    )
+    .map_err(|why| format!("{}: {why}", dir.display()))
 }
 
-fn load_leases(root: &Path) -> Result<LeaseFile, String> {
-    let path = root.join(".vm-leases.json");
+fn open_vm_lock_timeout(dir: &Path, timeout: Duration) -> Result<File, String> {
+    ensure_safe_admission_dir(dir)?;
+    let lock = dir.join(".vm-lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!(
+            "{}: lock path is not a regular file",
+            lock.display()
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&lock)
+        .map_err(|e| format!("{}: {e}", lock.display()))?;
+    burrow_process::lock::lock_exclusive(&file, timeout)
+        .map_err(|e| format!("{}: {e}", lock.display()))?;
+    Ok(file)
+}
+
+fn open_vm_lock(dir: &Path) -> Result<File, String> {
+    open_vm_lock_timeout(dir, LOCK_TIMEOUT)
+}
+
+fn load_leases(dir: &Path) -> Result<LeaseFile, String> {
+    let path = dir.join(".vm-leases.json");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{}: lease file is not a regular file",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LeaseFile::default()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LeaseFile::default()),
@@ -139,19 +245,19 @@ fn load_leases(root: &Path) -> Result<LeaseFile, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn save_leases(root: &Path, file: &LeaseFile) -> Result<(), String> {
-    let path = root.join(".vm-leases.json");
+fn save_leases(dir: &Path, file: &LeaseFile) -> Result<(), String> {
+    let path = dir.join(".vm-leases.json");
     let bytes = serde_json::to_vec(file).map_err(|e| format!("{}: {e}", path.display()))?;
-    durable_write(&path, &bytes)
+    eval_reserve::durable_write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn remove_lease(root: &Path, id: &str) -> Result<(), String> {
-    let _lock = open_vm_lock(root)?;
-    let mut file = load_leases(root)?;
+fn remove_lease(dir: &Path, id: &str) -> Result<(), String> {
+    let _lock = open_vm_lock(dir)?;
+    let mut file = load_leases(dir)?;
     let before = file.leases.len();
     file.leases.retain(|l| l.id != id && lease_alive(l));
     if file.leases.len() != before {
-        save_leases(root, &file)?;
+        save_leases(dir, &file)?;
     }
     Ok(())
 }
@@ -436,12 +542,13 @@ fn check_with_timeout(agent: &Agent, unit: Option<&str>, timeout: Duration) -> R
     {
         return Ok(());
     }
-    let _lock = open_vm_lock_timeout(&cfg.root, timeout)?;
-    let mut leases = load_leases(&cfg.root)?;
+    let state_dir = admission_dir(cfg);
+    let _lock = open_vm_lock_timeout(state_dir, timeout)?;
+    let mut leases = load_leases(state_dir)?;
     let before = leases.leases.len();
     leases.leases.retain(lease_alive);
     if leases.leases.len() != before {
-        save_leases(&cfg.root, &leases)?;
+        save_leases(state_dir, &leases)?;
     }
     check_admits_under_lock(agent, &leases, unit)
 }
@@ -458,16 +565,17 @@ fn acquire_with_timeout(
     timeout: Duration,
 ) -> Result<VmLease, String> {
     let cfg = agent.cfg;
+    let state_dir = admission_dir(cfg);
     if let Some(u) = unit
         && unit_state(agent, u)? == UnitState::Active
     {
         return Ok(VmLease {
-            root: cfg.root.clone(),
+            dir: state_dir.to_path_buf(),
             id: None,
         });
     }
-    let _lock = open_vm_lock_timeout(&cfg.root, timeout)?;
-    let mut leases = load_leases(&cfg.root)?;
+    let _lock = open_vm_lock_timeout(state_dir, timeout)?;
+    let mut leases = load_leases(state_dir)?;
     leases.leases.retain(lease_alive);
     check_admits_under_lock(agent, &leases, unit)?;
     let pid = std::process::id();
@@ -480,9 +588,9 @@ fn acquire_with_timeout(
         start_ticks,
         memory_mib: cfg.memory,
     });
-    save_leases(&cfg.root, &leases)?;
+    save_leases(state_dir, &leases)?;
     Ok(VmLease {
-        root: cfg.root.clone(),
+        dir: state_dir.to_path_buf(),
         id: Some(id),
     })
 }
@@ -646,7 +754,7 @@ mod tests {
                 memory_mib: 8192,
             }],
         };
-        save_leases(&cfg.root, &dead).unwrap();
+        save_leases(admission_dir(&cfg), &dead).unwrap();
         let fresh = acquire(&agent, None).unwrap();
         drop(fresh);
     }
@@ -690,8 +798,9 @@ mod tests {
         cfg.max_memory = Some(16_384);
         let agent = test_agent(&cfg, &meminfo);
 
-        fs::create_dir_all(&cfg.root).unwrap();
-        let lease_path = cfg.root.join(".vm-leases.json");
+        let state_dir = admission_dir(&cfg);
+        DirBuilder::new().mode(0o700).create(state_dir).unwrap();
+        let lease_path = state_dir.join(".vm-leases.json");
         fs::write(&lease_path, b"{not valid json").unwrap();
 
         let err = check(&agent, None).expect_err("corrupt leases must fail check");
@@ -725,8 +834,9 @@ mod tests {
         cfg.max_memory = Some(16_384);
         let agent = test_agent(&cfg, &meminfo);
 
-        fs::create_dir_all(&cfg.root).unwrap();
-        let lock_path = cfg.root.join(".vm-lock");
+        let state_dir = admission_dir(&cfg);
+        DirBuilder::new().mode(0o700).create(state_dir).unwrap();
+        let lock_path = state_dir.join(".vm-lock");
         let held = burrow_process::lock::open_exclusive(&lock_path, Duration::from_secs(1))
             .expect("hold vm lock");
 
@@ -987,5 +1097,51 @@ mod tests {
             .err()
             .expect("active evaluation commitments must block VM on 6G host");
         assert!(err.contains("evaluation commitments"), "{err}");
+    }
+
+    #[test]
+    fn admission_dir_rejects_writable_parent_and_symlinks() {
+        check_admission_dir_policy(0, 0o700, true, Some((0, 0o755, true)), 0).unwrap();
+        check_admission_dir_policy(0, 0o700, true, Some((0, 0o1777, true)), 0).unwrap();
+        assert!(check_admission_dir_policy(0, 0o700, true, Some((999, 0o775, true)), 0).is_err());
+        assert!(check_admission_dir_policy(0, 0o775, true, Some((0, 0o755, true)), 0).is_err());
+        assert!(check_admission_dir_policy(0, 0o770, true, Some((0, 0o755, true)), 0).is_err());
+        assert!(check_admission_dir_policy(1000, 0o700, true, Some((0, 0o755, true)), 0).is_err());
+        assert!(check_admission_dir_policy(0, 0o700, false, Some((0, 0o755, true)), 0).is_err());
+        assert!(check_admission_dir_policy(0, 0o700, true, Some((0, 0o755, false)), 0).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
+        let mut cfg = config(dir.path());
+        let real_dir = dir.path().join("real");
+        DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
+        let link_dir = dir.path().join("link-admission");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        cfg.admission_dir = Some(link_dir);
+        assert!(check(&test_agent(&cfg, &meminfo), None).is_err());
+        assert!(acquire(&test_agent(&cfg, &meminfo), None).is_err());
+
+        let adm_lease = dir.path().join("adm-lease");
+        DirBuilder::new().mode(0o700).create(&adm_lease).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("target-lease"),
+            adm_lease.join(".vm-leases.json"),
+        )
+        .unwrap();
+        cfg.admission_dir = Some(adm_lease);
+        assert!(check(&test_agent(&cfg, &meminfo), None).is_err());
+        assert!(acquire(&test_agent(&cfg, &meminfo), None).is_err());
+
+        let adm_lock = dir.path().join("adm-lock");
+        DirBuilder::new().mode(0o700).create(&adm_lock).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target-lock"), adm_lock.join(".vm-lock"))
+            .unwrap();
+        cfg.admission_dir = Some(adm_lock);
+        assert!(check(&test_agent(&cfg, &meminfo), None).is_err());
+        assert!(acquire(&test_agent(&cfg, &meminfo), None).is_err());
+
+        cfg.admission_dir = None;
+        assert_eq!(admission_dir(&cfg), Path::new("/run/burrow-agent"));
+        assert_ne!(admission_dir(&cfg), cfg.root.as_path());
     }
 }

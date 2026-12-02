@@ -189,6 +189,7 @@ let
       if config.burrow.evalReserve.enable or false
       then "/run/burrow-eval/reserve.sock"
       else null;
+    admissionDir = "/run/burrow-agent";
     sudo = "${config.security.wrapperDir}/sudo";
     path = lib.makeBinPath [
       zfs
@@ -366,6 +367,9 @@ in
     ];
 
     burrow.evalReserve.enable = true;
+    systemd.tmpfiles.rules = [
+      "d /run/burrow-agent 0700 root root -"
+    ];
     microvm.stateDir = cfg.stateDir;
     # The sandboxes' directories are microvm:kvm, and the user works in them.
     users.users.${user}.extraGroups = [ "kvm" ];

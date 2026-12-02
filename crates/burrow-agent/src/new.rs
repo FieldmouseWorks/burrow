@@ -445,6 +445,7 @@ pub(crate) mod tests {
             "defaultEngine": "claude",
             "forwardOpen": "/nix/store/x-proxy-3129",
             "root": dir.join("agents"),
+            "admissionDir": dir.join("admission"),
             "src": dir.join("data/dev/src"),
             "data": dir.join("data"),
             "dataDataset": "rpool/safe/data",

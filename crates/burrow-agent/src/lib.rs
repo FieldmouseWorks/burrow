@@ -106,6 +106,10 @@ pub struct Config {
     /// `burrow.evalReserve.enable` is on (`/run/burrow-eval/reserve.sock`).
     #[serde(default)]
     pub eval_reserve_socket: Option<PathBuf>,
+    /// Root-owned runtime directory (`0700`, outside the `kvm`-writable `root`)
+    /// holding `.vm-lock` and `.vm-leases.json` (`/run/burrow-agent`).
+    #[serde(default)]
+    pub admission_dir: Option<PathBuf>,
     /// Where the programs it runs by name are: zfs, git, ssh, ssh-keygen,
     /// socat, systemctl, runuser, setpriv, bwrap, timeout, install and
     /// chown. Ahead of the PATH it was given.
