@@ -131,8 +131,8 @@ in
           };
           layer = mkOption {
             type = types.enum [ "essential" "train" "proofs" "review" "jobs" ];
-            default = units'.${config.unit}.burrow.pipeline.layer;
-            defaultText = lib.literalExpression "config.systemd.services.\${unit}.burrow.pipeline.layer";
+            default = let l = units'.${config.unit}.burrow.pipeline.layer or null; in if l != null then l else "jobs";
+            defaultText = lib.literalExpression ''config.systemd.services.''${unit}.burrow.pipeline.layer (or "jobs" when unclassified)'';
             description = ''
               The pipeline layer its passes are in (modules/pipeline.nix): below
               it, burrow-events starts none of them and takes no delivery, kick

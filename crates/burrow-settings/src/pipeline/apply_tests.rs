@@ -36,6 +36,7 @@ impl Box {
                 env: [("CONARY_EVENTS_CONFIG".into(), "events.json".into())].into(),
                 procs: p("procs"),
                 marker: p("flow-paused"),
+                pause_seconds: 1,
                 drain_seconds: 1,
             }),
         };
@@ -172,4 +173,20 @@ fn the_drain_is_bounded() {
     let said = apply(&b.cfg).unwrap();
     assert!(at.elapsed() < Duration::from_secs(5));
     assert!(said.contains("still had 2 worker(s)"), "{said}");
+}
+
+#[test]
+fn a_stalled_flow_pause_times_out_and_still_stops() {
+    let b = Box::new("exec sleep 30");
+    b.set(Level::Off);
+    let at = Instant::now();
+    let why = apply(&b.cfg).unwrap_err();
+    assert!(at.elapsed() < Duration::from_secs(5));
+    assert!(why.contains("the flow's machine pause"), "{why}");
+    assert!(why.contains("time limit"), "{why}");
+    assert!(
+        b.ran()
+            .contains(&"systemctl stop pipeline-train.target".to_string())
+    );
+    assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
 }

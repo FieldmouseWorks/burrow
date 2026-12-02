@@ -49,12 +49,23 @@ pub struct Flow {
     /// Kept while the machine pause is the switch's own, so raising the level
     /// lifts that one and never a pause someone wrote by hand.
     pub marker: PathBuf,
+    /// The pause/resume command's bound.
+    #[serde(default = "default_pause_seconds")]
+    pub pause_seconds: u64,
     /// The drain's bound.
     pub drain_seconds: u64,
 }
 
 /// What a machine pause this switch wrote says, first.
 const REASON: &str = "burrow pipeline";
+const OUTPUT_CAP: usize = 64 * 1024;
+const DEFAULT_PAUSE_SECONDS: u64 = 15;
+const SYSTEMCTL_STOP_TIMEOUT: Duration = Duration::from_secs(60);
+const SYSTEMCTL_START_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn default_pause_seconds() -> u64 {
+    DEFAULT_PAUSE_SECONDS
+}
 
 fn target(layer: Level) -> String {
     format!("pipeline-{layer}.target")
@@ -64,8 +75,9 @@ fn flag(run: &Path, layer: Level) -> PathBuf {
     run.join(format!("layer-{layer}"))
 }
 
-fn run(command: &mut Command) -> Result<(), String> {
-    let out = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+fn run_bounded(command: &mut Command, timeout: Duration) -> Result<(), String> {
+    let out = burrow_process::output(command, None, Instant::now() + timeout, OUTPUT_CAP)
+        .map_err(|e| format!("{:?}: {e}", command.get_program()))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -101,10 +113,10 @@ fn workers(procs: &Path) -> usize {
 /// on the flow past its bound.
 fn pause(flow: &Flow, why: &str, drain: bool, said: &mut Vec<String>) -> Result<(), String> {
     let reason = format!("{REASON}: {why}");
-    run(&mut cn(
-        flow,
-        &["flow", "pause", "--all", "--reason", &reason],
-    ))?;
+    run_bounded(
+        &mut cn(flow, &["flow", "pause", "--all", "--reason", &reason]),
+        Duration::from_secs(flow.pause_seconds),
+    )?;
     burrow_process::durable::write_public(&flow.marker, &reason)
         .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
     said.push("the flow's machine pause written".into());
@@ -128,7 +140,10 @@ fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
     if !flow.marker.exists() {
         return Ok(());
     }
-    run(&mut cn(flow, &["flow", "resume", "--all"]))?;
+    run_bounded(
+        &mut cn(flow, &["flow", "resume", "--all"]),
+        Duration::from_secs(flow.pause_seconds),
+    )?;
     burrow_process::state_reads::remove_durable(&flow.marker)
         .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
     said.push("the flow's machine pause lifted".into());
@@ -150,6 +165,7 @@ pub fn watch(cfg: &Config) -> Result<String, String> {
         .pipeline
         .parent()
         .ok_or_else(|| format!("{}: no directory to watch", cfg.pipeline.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = cfg.pipeline.file_name().unwrap_or_default();
     let fd = inotify::init(CreateFlags::CLOEXEC).map_err(|e| format!("inotify: {e}"))?;
     let flags = WatchFlags::CLOSE_WRITE
@@ -225,7 +241,10 @@ fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
         }
     }
     if let Some(lowest) = off.first() {
-        match run(Command::new(&cfg.systemctl).args(["stop", &target(*lowest)])) {
+        match run_bounded(
+            Command::new(&cfg.systemctl).args(["stop", &target(*lowest)]),
+            SYSTEMCTL_STOP_TIMEOUT,
+        ) {
             Ok(()) => said.push(format!("{} and above stopped", target(*lowest))),
             Err(e) => failed.push(e),
         }
@@ -239,7 +258,10 @@ fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
                 failed.push(format!("{}: {e}", flag(&cfg.run, layer).display()));
             }
         }
-        match run(Command::new(&cfg.systemctl).args(["start", "--no-block", &target(level)])) {
+        match run_bounded(
+            Command::new(&cfg.systemctl).args(["start", "--no-block", &target(level)]),
+            SYSTEMCTL_START_TIMEOUT,
+        ) {
             Ok(()) => said.push(format!("{} started", target(level))),
             Err(e) => failed.push(e),
         }

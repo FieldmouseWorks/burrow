@@ -24,6 +24,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { lib, ... }: {
     imports = [ self.nixosModules.settings ];
     burrow.claude.package = pkgs.hello;
+    burrow.timerReason.jobs = "fixture timer verifying the switch stops timers below their layer";
     users.users.dev = { isNormalUser = true; uid = 1001; };
     # The flow, as the switch sees it: its pause written as its user.
     burrow.pipeline.flow = { unit = "flow.service"; user = "dev"; cn = "${cn}"; env = { }; };

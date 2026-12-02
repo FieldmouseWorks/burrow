@@ -44,7 +44,14 @@ let
   # Where burrow's own modules are: their units are the ones that must say
   # a layer. A machine's flake classifies its own units in its own time.
   ours = file: lib.any (dir: lib.hasPrefix "${dir}/" (toString file)) cfg.sources;
-  declared = kind: lib.unique (lib.concatMap (d: lib.optionals (ours d.file) (builtins.attrNames d.value))
+  declares = v:
+    if !(builtins.isAttrs v) then true
+    else if v ? _type && v._type == "if" then v.condition && declares v.content
+    else if v ? _type && v._type == "merge" then lib.any declares v.contents
+    else if v ? _type && (v._type == "override" || v._type == "order") then declares v.content
+    else builtins.any (k: !(builtins.elem k [ "restartIfChanged" "environment" ])) (builtins.attrNames v);
+  declared = kind: lib.unique (lib.concatMap
+    (d: lib.optionals (ours d.file) (builtins.attrNames (lib.filterAttrs (_: declares) d.value)))
     options.systemd.${kind}.definitionsWithLocations);
   live = kind: builtins.filter (n: config.systemd.${kind} ? ${n} && config.systemd.${kind}.${n}.enable) (declared kind);
   unclassified = lib.concatMap (kind: map (n: "${n}.${kinds.${kind}}")
@@ -70,6 +77,7 @@ let
       inherit (cfg.flow) cn user env;
       procs = "/sys/fs/cgroup/system.slice/${cfg.flow.unit}/cgroup.procs";
       marker = "${stateDir}/settings/pipeline.flow-paused";
+      pauseSeconds = 15;
       drainSeconds = 60;
     };
   });
@@ -136,7 +144,9 @@ in
       }
     ];
 
-    systemd.tmpfiles.rules = [ "d ${stateDir}/settings 0755 ${user} - -" ];
+    systemd.tmpfiles.rules = [
+      "d ${stateDir}/settings 0755 ${if config.users.users ? ${user} then user else "root"} - -"
+    ];
 
     systemd.targets = lib.listToAttrs (map (layer: lib.nameValuePair "pipeline-${layer}" {
       description = "The pipeline's ${layer} layer";

@@ -38,6 +38,16 @@ let
   unclassified = (self.nixosConfigurations.example.extendModules {
     modules = [ ../tests/pipeline-layers/unclassified.nix ];
   }).config;
+  oomdOff = (self.nixosConfigurations.example.extendModules {
+    modules = [{ burrow.ops = { enable = true; oomd = false; }; services.openssh.enable = true; }];
+  }).config;
+  customHandler = (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.events.handlers.custom = { events = [ "push" ]; unit = "custom-handler"; };
+      systemd.services.custom-handler.serviceConfig.ExecStart = "true";
+      systemd.services."custom-handler@".serviceConfig.ExecStart = "true";
+    }];
+  }).config;
   failed = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
   s = every.systemd.services;
   layer = u: u.burrow.pipeline.layer;
@@ -67,8 +77,12 @@ assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisor
   "pipeline-layers: a socket or timer can start its layer's work below its level";
 assert lib.assertMsg (!(s.burrow-settings-door.unitConfig ? ConditionPathExists) && s.burrow-pipeline.partOf == [ ])
   "pipeline-layers: an essential waits on the level";
-assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed")
-  "pipeline-layers: the flow's workers can outlive its stop";
+assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed" && s.conary-flow.serviceConfig.TimeoutStopSec == "30s")
+  "pipeline-layers: the flow's workers can outlive its stop or exceed the 120s budget";
+assert lib.assertMsg (failed oomdOff == [ ])
+  "pipeline-layers: a disabled conditional burrow unit fails classification: ${builtins.toJSON (failed oomdOff)}";
+assert lib.assertMsg (failed customHandler == [ ] && customHandler.burrow.events.handlers.custom.layer == "jobs")
+  "pipeline-layers: a machine-specific events handler fails layer classification or doesn't default to jobs: ${builtins.toJSON (failed customHandler)}";
 assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.target" ]
   && targets.pipeline-proofs.requires == [ "pipeline-train.target" ] && targets.pipeline-train.requires == [ ]
   && builtins.elem "burrow-events.service" targets.pipeline-train.wants

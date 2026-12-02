@@ -289,6 +289,9 @@ in
             # restart's lost workers are the flow's lost jobs, which it
             # counts and books again.
             KillMode = "mixed";
+            # Fits inside the 120s pipeline full-stop bound (docs/CANON.md §2)
+            # after the switch's bounded pause (15s) and worker drain (60s).
+            TimeoutStopSec = "30s";
             Restart = "always";
             RestartSec = 1;
           };
