@@ -32,9 +32,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Condvar, Mutex};
 
 /// A proof that passed, or inputs ready with no slot needed.
 pub const PASSED: u8 = 0;
@@ -256,6 +257,90 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
     cfg.nix.unwrap_or(Path::new("/")).join(program)
 }
 
+#[derive(Clone, Copy)]
+struct EvalWatch<'a> {
+    lease: &'a burrow_process::eval_reserve::LeaseGuard,
+    room: &'a (dyn Fn() -> Result<i128, String> + Sync),
+    headroom: i128,
+}
+
+fn watch_eval_pressure(
+    pid: u32,
+    watch: EvalWatch<'_>,
+    state: &(Mutex<bool>, Condvar),
+    peak: &Mutex<i128>,
+    pressure_stop: &Mutex<Option<String>>,
+) {
+    let (lock, cvar) = state;
+    let mut reaped = lock.lock().unwrap();
+    while !*reaped {
+        drop(reaped);
+        let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
+        {
+            let mut p = peak.lock().unwrap();
+            *p = (*p).max(h);
+        }
+        watch.lease.update_actual(h);
+        let stop_msg = match (watch.room)() {
+            Ok(room) if room < watch.headroom => Some(format!(
+                "stopped under memory pressure ({} MiB free < {} MiB floor, rss {} MiB)",
+                room >> 20,
+                watch.headroom >> 20,
+                h >> 20,
+            )),
+            _ => None,
+        };
+        reaped = lock.lock().unwrap();
+        if *reaped {
+            break;
+        }
+        if let Some(msg) = stop_msg {
+            *pressure_stop.lock().unwrap() = Some(msg);
+            burrow_process::kill_tree(pid);
+            break;
+        }
+        let (g, _) = cvar
+            .wait_timeout(reaped, std::time::Duration::from_millis(200))
+            .unwrap();
+        reaped = g;
+    }
+}
+
+fn wait_child_observed(
+    child: &mut Child,
+    state: &(Mutex<bool>, Condvar),
+    watched: bool,
+) -> std::io::Result<ExitStatus> {
+    if !watched {
+        let res = child.wait();
+        *state.0.lock().unwrap() = true;
+        state.1.notify_all();
+        return res;
+    }
+    loop {
+        let waited = {
+            let mut reaped = state.0.lock().unwrap();
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Ok(status))
+                }
+                Err(e) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Err(e))
+                }
+                Ok(None) => None,
+            }
+        };
+        if let Some(res) = waited {
+            return res;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// What `command` printed, its errors going to `log`, or why it failed:
 /// how it exited, and the line of its errors that says why.
 pub(crate) fn read(command: Command, log: &File) -> Result<String, String> {
@@ -274,7 +359,15 @@ pub(crate) struct Failed {
 
 /// What `command` printed and the end of what it said, which goes to
 /// `log` whole as it says it, or how it failed.
-fn output(mut command: Command, log: &File) -> Result<(String, String), Failed> {
+fn output(command: Command, log: &File) -> Result<(String, String), Failed> {
+    output_with_lease(command, log, None)
+}
+
+fn output_with_lease(
+    mut command: Command,
+    log: &File,
+    watch: Option<EvalWatch<'_>>,
+) -> Result<(String, String), Failed> {
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()
@@ -285,22 +378,63 @@ fn output(mut command: Command, log: &File) -> Result<(String, String), Failed> 
         code: None,
         said: String::new(),
     };
+    if watch.is_some() {
+        command.process_group(0);
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
+    let pid = child.id();
     // Its errors go to the log as it says them, and only their end is
     // kept: a PR's flake may say any amount.
     let errors = child.stderr.take();
     let to = log.try_clone().map_err(failed)?;
-    let said = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
-    let mut printed = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut printed).map_err(failed)?;
+    let err_thread = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
+    let state = (Mutex::new(false), Condvar::new());
+    let peak = Mutex::new(burrow_process::eval_reserve::read_tree_rss_bytes(pid));
+    let pressure_stop = Mutex::new(None::<String>);
+    let (stdout_res, said, wait_res) = std::thread::scope(|scope| {
+        let tracker = watch.map(|w| {
+            let state = &state;
+            let peak = &peak;
+            let pressure_stop = &pressure_stop;
+            scope.spawn(move || watch_eval_pressure(pid, w, state, peak, pressure_stop))
+        });
+        let mut printed = Vec::new();
+        let stdout_res = if let Some(mut out) = child.stdout.take() {
+            out.read_to_end(&mut printed).map(|_| printed)
+        } else {
+            Ok(printed)
+        };
+        let wait_res = wait_child_observed(&mut child, &state, watch.is_some());
+        if let Some(t) = tracker {
+            let _ = t.join();
+        }
+        let said = err_thread.join().unwrap_or_default();
+        (stdout_res, said, wait_res)
+    });
+    let peak_bytes = *peak.lock().unwrap();
+    let pressure = pressure_stop.into_inner().unwrap();
+    let printed = stdout_res.map_err(failed);
+    let status = wait_res.map_err(failed);
+    let succeeded =
+        pressure.is_none() && printed.is_ok() && status.as_ref().is_ok_and(|s| s.success());
+    if let Some(w) = watch
+        && (succeeded || peak_bytes > burrow_process::eval_reserve::RESERVE)
+    {
+        w.lease.record_peak(peak_bytes);
     }
-    let status = child.wait().map_err(failed)?;
-    let said = said.join().unwrap_or_default();
+    if let Some(msg) = pressure {
+        return Err(Failed {
+            why: format!("{program}: {msg}"),
+            code: None,
+            said,
+        });
+    }
+    let printed = printed?;
+    let status = status?;
     if !status.success() {
         return Err(Failed {
             why: match last_error(&said) {
@@ -366,6 +500,45 @@ fn derivation(
     attr: &str,
     log: &File,
 ) -> Result<String, (String, Blame)> {
+    let pool = burrow_process::eval_reserve::Pool::machine_for_key(format!(
+        "proof:{}:{}",
+        spec.repo, spec.check
+    ));
+    let cap = burrow_process::eval_reserve::host_room_and_capacity()
+        .ok()
+        .and_then(|(_, c)| c);
+    let headroom = burrow_process::eval_reserve::watch_floor(cap, true);
+    derivation_in(
+        cfg.bench,
+        &cfg.home,
+        spec,
+        mirror,
+        attr,
+        log,
+        &pool,
+        || burrow_process::eval_reserve::host_room_and_capacity().map(|(r, _)| r),
+        headroom,
+        burrow_process::eval_reserve::max_wait(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derivation_in(
+    bench: Bench<'_>,
+    home: &Path,
+    spec: &Spec,
+    mirror: &Path,
+    attr: &str,
+    log: &File,
+    pool: &burrow_process::eval_reserve::Pool,
+    room_fn: impl Fn() -> Result<i128, String> + Sync,
+    headroom: i128,
+    wait: std::time::Duration,
+) -> Result<String, (String, Blame)> {
+    let cfg = Worker {
+        bench,
+        home: home.to_path_buf(),
+    };
     let machine = |why: String| (why, Blame::Machine);
     let at = mirror
         .to_str()
@@ -384,7 +557,7 @@ fn derivation(
     );
     let url = format!("{flake}#{attr}.drvPath");
     let argv = [
-        nix_program(cfg, "nix").to_string_lossy().into_owned(),
+        nix_program(&cfg, "nix").to_string_lossy().into_owned(),
         "--extra-experimental-features".into(),
         "nix-command flakes".into(),
         "eval".into(),
@@ -401,15 +574,29 @@ fn derivation(
         "--no-update-lock-file".into(),
         url,
     ];
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lease = pool
+        .acquire_blocking(&room_fn, headroom, &stop, wait)
+        .map_err(|e| machine(format!("eval reservation failed: {e}")))?;
     // Named in what it says by its commit, not the run's folder: why it
     // failed is the producer's to pass on (producer.rs). Whose failing it
     // is, the PR's or the machine's, is the blame table's (blame.rs).
-    let (drv, _) = output(heavy(cfg, &argv), log).map_err(|f| {
+    let (drv, _) = output_with_lease(
+        heavy(&cfg, &argv),
+        log,
+        lease.as_ref().map(|lease| EvalWatch {
+            lease,
+            room: &room_fn,
+            headroom,
+        }),
+    )
+    .map_err(|f| {
         (
             f.why.replace(&flake, &spec.head),
             blame::eval(f.code, &f.said),
         )
     })?;
+    drop(lease);
     if !drv.starts_with('/') || !drv.ends_with(".drv") {
         return Err(machine(format!(
             "{attr} evaluated to {drv:?}, not a derivation"

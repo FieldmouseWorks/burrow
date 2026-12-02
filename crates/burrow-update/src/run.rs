@@ -407,7 +407,7 @@ impl Run<'_> {
                     .is_ok()
         }) || run.current == cfg.recorded("deployed")
             || running::was_main(cfg, run, &self.main)
-            || running::same_as_running(cfg, run);
+            || running::same_as_running_in(cfg, Some(self.limit), run);
         if !in_sync {
             let since = cfg.state.join("held-since");
             if !since.exists() {
@@ -486,8 +486,9 @@ impl Run<'_> {
         fs::write(cfg.state.join("logs/update.log"), "")
             .map_err(|e| Broke(format!("logs/update.log: {e}")))?;
         let train = cfg.train.is_some();
-        let main_first =
-            train && self.behind.is_none() && !running::main_runs(cfg, &self.running, &self.main);
+        let main_first = train
+            && self.behind.is_none()
+            && !running::main_runs_in(cfg, Some(self.limit), &self.running, &self.main);
         self.bumping = self.behind.is_none() && !main_first;
         if self.bumping {
             let kept = if self.memo.force {
@@ -523,7 +524,10 @@ impl Run<'_> {
                 kept::forget(cfg);
             }
         }
-        if !self.changed && !self.memo.force && running::main_runs(cfg, &self.running, &self.main) {
+        if !self.changed
+            && !self.memo.force
+            && running::main_runs_in(cfg, Some(self.limit), &self.running, &self.main)
+        {
             running::live_at(cfg, &self.main, &self.running.current).map_err(Broke)?;
             return Err(self.end(
                 Outcome::Current,
@@ -591,7 +595,7 @@ impl Run<'_> {
         if self.memo.failed_before("build") {
             return running::Build::Failed;
         }
-        running::build_checked(self.cfg)
+        running::build_checked_in(self.cfg, Some(self.limit))
     }
 
     /// Everything at once didn't build: each input on its own, on main,
@@ -656,7 +660,7 @@ impl Run<'_> {
         // What's left is whatever of the bump built; none of it is main
         // itself, with nothing new on it.
         self.changed = self.git(&["rev-parse", "HEAD"])? != self.main;
-        match running::build_checked(cfg) {
+        match running::build_checked_in(cfg, Some(self.limit)) {
             running::Build::Ok(new) => {
                 self.new = new;
                 Ok(())
@@ -752,7 +756,13 @@ impl Run<'_> {
         if cfg.train.is_some() && self.changed {
             return Ok(());
         }
-        let already = running::runs_already(cfg, &self.running, &self.new, self.changed);
+        let already = running::runs_already_in(
+            cfg,
+            Some(self.limit),
+            &self.running,
+            &self.new,
+            self.changed,
+        );
         match already {
             None => Ok(()),
             Some(Already::Up) => {
@@ -843,7 +853,7 @@ impl Run<'_> {
             let head = self.git(&["rev-parse", "HEAD"])?;
             fs::write(cfg.state.join("deployed-main"), format!("{head}\n"))
                 .map_err(|e| Broke(format!("deployed-main: {e}")))?;
-        } else if let Err(why) = push::push_main(cfg) {
+        } else if let Err(why) = push::push_main_in(cfg, Some(self.limit)) {
             println!("{why}");
         }
         self.bring_operator_along();

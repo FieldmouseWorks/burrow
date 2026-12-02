@@ -186,6 +186,7 @@ fn run(agent: &Agent, w: &[String]) -> Result<(), Stop> {
         "start" => {
             agent.as_root(w)?;
             let sb = Sandbox::find(cfg, &id("start ID")?)?;
+            let _vm_lease = burrow_agent::admission::acquire(agent, Some(&sb.unit()))?;
             remove(&sb.file(sandbox::REMOVED))?;
             touch(&sb.file(sandbox::LAST_USED))?;
             sb.write_args(agent)?;

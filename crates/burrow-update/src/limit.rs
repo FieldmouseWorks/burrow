@@ -111,6 +111,11 @@ impl Limit {
             eprintln!("couldn't hand back a wait for a slot to the time limit: {e}");
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn waited(&self) -> Duration {
+        self.waited.get()
+    }
 }
 
 /// `timer` set to go off `left` from now. None left is at once: zero would

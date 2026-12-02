@@ -292,3 +292,90 @@ fn a_slot_that_finds_main_moved_runs_no_vm_test() {
     // Its look is what the run reads after: the clone knows main moved.
     assert_ne!(m.work(&["rev-parse", "refs/remotes/origin/main"]), main);
 }
+
+#[test]
+fn vm_test_eval_leases_watches_and_fails_closed() {
+    use burrow_process::eval_reserve::{Admit, FLOOR, Pool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const G: i128 = 1 << 30;
+    let key_a = vm_test_eval_key("git+file:///w?rev=aaa#checks.x86_64-linux.agents");
+    let key_b = vm_test_eval_key("git+file:///w?rev=bbb#checks.x86_64-linux.agents");
+    assert_eq!(key_a, "update-vm-test:checks.x86_64-linux.agents");
+    assert_eq!(key_a, key_b);
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let pool = Pool::in_dir(state.clone(), key_a);
+
+    let ok_nix = dir.path().join("nix-ok");
+    burrow_test::executable(&ok_nix, "#!/bin/sh\nprintf '/nix/store/fake-vm.drv'\n");
+    let out = eval_derivation_in(
+        &ok_nix,
+        "git+file:///w?rev=aaa#checks.x86_64-linux.agents",
+        &pool,
+        || Ok(16 * G),
+        FLOOR,
+        Duration::from_secs(5),
+    );
+    assert_eq!(out, EvalOutcome::Drv("/nix/store/fake-vm.drv".to_owned()));
+    assert!(pool.expected().is_some());
+
+    let other = Pool::in_dir(state, "other:apart".into());
+    let room_16 = Ok(16 * G);
+    let held = other
+        .try_acquire(&Admit {
+            room: &room_16,
+            headroom: FLOOR,
+            busy_local: 0,
+            side_cap: 1,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        })
+        .unwrap()
+        .unwrap();
+    let sentinel = dir.path().join("should-not-run");
+    let sentinel_nix = dir.path().join("nix-sentinel");
+    burrow_test::executable(
+        &sentinel_nix,
+        format!("#!/bin/sh\n: > '{}'\n", sentinel.display()),
+    );
+    let contended = eval_derivation_in(
+        &sentinel_nix,
+        "git+file:///w?rev=aaa#checks.x86_64-linux.agents",
+        &pool,
+        || Ok(6 * G),
+        FLOOR,
+        Duration::from_millis(150),
+    );
+    assert_eq!(contended, EvalOutcome::Failed);
+    assert!(!sentinel.exists());
+    drop(held);
+
+    let sleep_nix = dir.path().join("nix-sleep");
+    burrow_test::executable(&sleep_nix, "#!/bin/sh\nexec sleep 10\n");
+    let reads = AtomicUsize::new(0);
+    let started = Instant::now();
+    let killed = eval_derivation_in(
+        &sleep_nix,
+        "git+file:///w?rev=aaa#checks.x86_64-linux.agents",
+        &pool,
+        || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(16 * G)
+            } else {
+                Ok(FLOOR - G)
+            }
+        },
+        FLOOR,
+        Duration::from_secs(5),
+    );
+    assert_eq!(killed, EvalOutcome::Killed);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "elapsed: {:?}",
+        started.elapsed()
+    );
+}

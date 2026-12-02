@@ -93,6 +93,7 @@ in
     { burrow.tools.heavy = heavy; }
 
     (lib.mkIf cfg.enable {
+      burrow.evalReserve.enable = true;
       environment.systemPackages = [ heavy ];
       systemd.slices = lib.genAttrs cfg.gates.slices (_: {
         sliceConfig.CPUWeight = cfg.gates.weight;

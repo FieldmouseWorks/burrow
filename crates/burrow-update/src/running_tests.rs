@@ -340,3 +340,42 @@ fn what_a_run_found_live_is_written_whole() {
     let e = live_at(&m.cfg, &main, "/nix/store/sys-b").unwrap_err();
     assert!(e.starts_with("/nonexistent/state/live.json: "), "{e}");
 }
+
+#[test]
+fn toplevel_build_takes_a_heavy_slot_when_configured() {
+    let mut m = machine();
+    m.cfg.heavy = Some(crate::testing::bin().join("heavy"));
+    let new = build(&m.cfg).unwrap();
+    assert!(new.starts_with(m.path("store").to_str().unwrap()), "{new}");
+    assert_eq!(
+        m.kept("nix.log"),
+        format!(
+            "slot taken\nbuild -L --print-out-paths --out-link {}.system {}#nixosConfigurations.box.config.system.build.toplevel\n",
+            m.cfg.work.display(),
+            m.cfg.work.display()
+        )
+    );
+    // With a work limit, build_checked_in routes through heavy + in-slot too.
+    m.forget_nix();
+    let limit = Limit::begin(&m.cfg).ok().unwrap();
+    match build_checked_in(&m.cfg, Some(&limit)) {
+        Build::Ok(path) => assert_eq!(path, new),
+        _ => panic!("expected Build::Ok"),
+    }
+    assert_eq!(
+        m.kept("nix.log"),
+        format!(
+            "slot taken\nbuild -L --print-out-paths --out-link {}.system {}#nixosConfigurations.box.config.system.build.toplevel\n",
+            m.cfg.work.display(),
+            m.cfg.work.display()
+        )
+    );
+    // same_as_running also takes a heavy slot when configured.
+    m.forget_nix();
+    let run = Running {
+        current: new,
+        rev: Some(m.head()),
+    };
+    assert!(same_as_running_in(&m.cfg, Some(&limit), &run));
+    assert!(m.kept("nix.log").starts_with("slot taken\nbuild --impure "));
+}

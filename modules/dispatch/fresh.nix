@@ -142,6 +142,7 @@ in
   };
 
   config = lib.mkIf (config.burrow.dispatch.enable && cfg.enable) {
+    burrow.evalReserve.enable = true;
     assertions = [{
       assertion = cfg.idle <= cfg.most;
       message = "burrow.dispatch.fresh.idle (${toString cfg.idle}) is more than there may be at once (most, ${toString cfg.most}).";
@@ -149,8 +150,8 @@ in
 
     systemd.services.${template} = {
       description = "GitHub Actions runner %i, started fresh for one job";
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" "burrow-eval-reserve.service" ];
+      wants = [ "network-online.target" "burrow-eval-reserve.service" ];
       # A switch never cuts a job short; the next one starts from the new
       # unit.
       restartIfChanged = false;

@@ -175,7 +175,7 @@ pub(super) fn evaluations(
             &nix_string(name),
             &format!("{i}.{at}"),
         )
-    })
+    })?
     .into_iter();
     let mut evals = Vec::with_capacity(2 * names.len());
     for given in &whole {

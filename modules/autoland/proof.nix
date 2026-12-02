@@ -173,6 +173,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    burrow.evalReserve.enable = true;
     assertions = [
       {
         assertion = config.burrow.ledger.enable && flow.controller != null;
@@ -229,7 +230,8 @@ in
       # Its producer, which alone reads how it ended: a run outliving it
       # is no one's.
       bindsTo = [ "autoland-proof.service" ];
-      after = [ "autoland-proof.service" ];
+      after = [ "autoland-proof.service" "burrow-eval-reserve.service" ];
+      wants = [ "burrow-eval-reserve.service" ];
       # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.
