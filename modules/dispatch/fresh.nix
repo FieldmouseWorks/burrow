@@ -149,6 +149,7 @@ in
     }];
 
     systemd.services.${template} = {
+      burrow.pipeline.layer = "essential";
       description = "GitHub Actions runner %i, started fresh for one job";
       after = [ "network-online.target" "burrow-eval-reserve.service" ];
       wants = [ "network-online.target" "burrow-eval-reserve.service" ];

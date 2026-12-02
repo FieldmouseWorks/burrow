@@ -189,6 +189,7 @@ in
     ];
 
     systemd.services.burrow-probe = {
+      burrow.pipeline.layer = "essential";
       description = "burrow-probe: answer the probe issues in ${cfg.repo}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

@@ -733,16 +733,19 @@ in
     };
     # Started once the first sync has set the ledger up, and kept running.
     systemd.paths.conaryd = lib.mkIf cfg.daemon {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key.pub";
     };
     systemd.paths.conary-gate-reuse = lib.mkIf reuse.enable {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key.pub";
     };
     # The controller's access (`access`) once the first sync has made the
     # key, which boot and switch would otherwise only give it next time.
     systemd.paths.burrow-ledger-access-key = lib.mkIf (controller != null) {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key";
     };
@@ -752,6 +755,7 @@ in
       ${config.burrow.events.host}.locations.${reuse.path}.proxyPass = "http://${reuse.listen}";
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
+      burrow.pipeline.layer = "train";
       description = if name == "burrow-ledger"
         then "ledger: record every repo's PRs in Conary's ledger"
         else "ledger: record %I's PRs in Conary's ledger";
@@ -772,6 +776,7 @@ in
       # With a controller or without: one turned off or changed keeps
       # nothing. Run again at a switch that changes it.
       burrow-ledger-access = {
+        burrow.pipeline.layer = "essential";
         description = "ledger: give the flow's controller, and no one else, the ledger's writing";
         wantedBy = [ "multi-user.target" ];
         after = [ "systemd-tmpfiles-setup.service" ];
@@ -793,6 +798,7 @@ in
       # it (who runs the flow, or its package or PATH) stops a running one
       # too, which starts again on its next event.
       burrow-flow-data = {
+        burrow.pipeline.layer = "essential";
         description = "ledger: carry the flow's state to whoever runs the flow";
         wantedBy = [ "multi-user.target" ];
         # After the ledger's access, which takes a controller's default
@@ -808,6 +814,7 @@ in
         };
       };
       burrow-ledger-access-key = lib.mkIf (controller != null) {
+        burrow.pipeline.layer = "essential";
         description = "ledger: give the flow's controller the key the first sync made";
         serviceConfig = {
           Type = "oneshot";
@@ -818,6 +825,7 @@ in
         };
       };
       burrow-ledger-door = lib.mkIf cfg.door.enable {
+        burrow.pipeline.layer = "train";
         description = "ledger: answer the undo issues in ${cfg.door.repo}";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
@@ -835,6 +843,7 @@ in
         };
       };
       conaryd = lib.mkIf cfg.daemon {
+        burrow.pipeline.layer = "essential";
         description = "ledger: serve Conary's ledger on ${socket}";
         wantedBy = [ "multi-user.target" ];
         unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
@@ -865,6 +874,7 @@ in
       # token: this one needs both, and serves a socket of its own that only
       # it can reach.
       conary-gate-reuse = lib.mkIf reuse.enable {
+        burrow.pipeline.layer = "train";
         description = "ledger: answer gate-reuse lookups on ${reuse.listen}";
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" ];

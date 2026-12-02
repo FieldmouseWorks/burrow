@@ -54,6 +54,7 @@ in {
       gap = 120;
     };
     systemd.services.burrow-degradations = {
+      burrow.pipeline.layer = "jobs";
       description = "Read repeated Actions degradations into the stall watchdog";
       restartIfChanged = false;
       path = [ config.burrow.github.machineGh ];

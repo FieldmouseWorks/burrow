@@ -69,6 +69,7 @@ in
   '') withPlugin;
 
   sockets = lib.mapAttrs' (name: _: lib.nameValuePair "agent-plugin-${name}" {
+    burrow.pipeline.layer = "essential";
     description = "The door to ${name}'s plugin, for ${user} alone";
     wantedBy = [ "sockets.target" ];
     listenStreams = [ (socketOf name) ];
@@ -85,6 +86,7 @@ in
   # started (the unit's cgroup), and then its clone's work is saved and the
   # clone deleted.
   services = agent: lib.mapAttrs' (name: _: lib.nameValuePair "agent-plugin-${name}@" {
+    burrow.pipeline.layer = "essential";
     description = "One call of ${name}'s plugin, in a sandbox";
     after = [ "agents-dataset.service" "burrow-eval-reserve.service" ];
     wants = [ "burrow-eval-reserve.service" ];

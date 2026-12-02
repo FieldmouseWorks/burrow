@@ -140,6 +140,7 @@ in
       };
 
       systemd.services.burrow-landing = {
+        burrow.pipeline.layer = "train";
         description = "landing: give each repo's landing to conaryd, or take it off, as its setting says";
         # And once as the machine starts, carrying on a handover a
         # shutdown cut short.
@@ -183,11 +184,14 @@ in
       # The backstop: a pipeline-only hold's end writes nothing, and a run
       # still waiting on a worker can't hear a change that came meanwhile
       # until it's done (it then goes again on its own).
+      burrow.timerReason.burrow-landing = "a backstop: a hold that ends writes nothing to wake the handover (the canon retires it once the hold books its own wake)";
       systemd.timers.burrow-landing = {
+        burrow.pipeline.layer = "train";
         wantedBy = [ "timers.target" ];
         timerConfig.OnUnitInactiveSec = "5min";
       };
       systemd.paths.burrow-landing = {
+        burrow.pipeline.layer = "train";
         wantedBy = [ "multi-user.target" ];
         pathConfig.PathChanged = [
           config.burrow.settings.effective.overlay
@@ -221,6 +225,14 @@ in
           "workflow_job" "push" ];
       };
 
+      # Below train, the switch writes this flow's machine pause, as its
+      # user with its environment (modules/pipeline.nix).
+      burrow.pipeline.flow = {
+        unit = "conary-flow.service";
+        user = ledger.flow.user;
+        cn = "${ledger.package}/bin/cn";
+        env = ledger.env // ledger.flow.env // { CONARY_EVENTS_CONFIG = events; };
+      };
       systemd.services = {
         # The flow's own conaryd, apart from the socket's (which keeps no
         # network and no token): it takes the deliveries burrow-events
@@ -232,6 +244,7 @@ in
         # none (the rehearsal's VM) never sees it fail on them. Given a
         # repo without them, it fails, and says so.
         conary-flow = {
+          burrow.pipeline.layer = "train";
           description = "landing: Conary's flow, for the repos burrow-landing gives conaryd";
           # And with the carry of the flow's state, after one a worker held
           # off (burrow.ledger.flow.needs).
@@ -269,9 +282,13 @@ in
             RuntimeDirectoryMode = "0700";
             # The repos' hooks' secret and the App's key, for its token.
             LoadCredential = autoland.flow.credentials;
-            # Its workers outlive it, as Conary's flow needs: a conaryd
-            # that starts waits on the ones still running.
-            KillMode = "process";
+            # A stop tells conaryd alone, and ends every worker still in
+            # its cgroup when it has gone (the pipeline switch: no worker
+            # outlives its service's stop). The switch writes the flow's
+            # machine pause first, so a drained flow has none left; a
+            # restart's lost workers are the flow's lost jobs, which it
+            # counts and books again.
+            KillMode = "mixed";
             Restart = "always";
             RestartSec = 1;
           };
@@ -283,6 +300,7 @@ in
         # read the old file may still start. Then it says which publication
         # it started on, which burrow-landing waits for.
         conary-flow-given = {
+          burrow.pipeline.layer = "train";
           description = "landing: restart conaryd's flow on the repos it's given";
           restartIfChanged = false;
           serviceConfig.Type = "oneshot";
@@ -306,6 +324,7 @@ in
       };
       systemd.paths = {
         conary-flow-given = {
+          burrow.pipeline.layer = "train";
           wantedBy = [ "multi-user.target" ];
           pathConfig.PathChanged = serial;
         };

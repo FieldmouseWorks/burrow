@@ -122,6 +122,7 @@ in
     environment.systemPackages = [ units ];
 
     systemd.sockets.burrow-units-clear = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ cfg.clearSocket ];
       socketConfig = {
@@ -133,6 +134,7 @@ in
       };
     };
     systemd.services."burrow-units-clear@" = {
+      burrow.pipeline.layer = "essential";
       description = "Acknowledge resolved program crashes on the host";
       serviceConfig = {
         User = user;
@@ -162,6 +164,7 @@ in
       unit = name;
     };
     systemd.services.${name} = {
+      burrow.pipeline.layer = "essential";
       description = "burrow-units: failed units and crashes, for the stall watchdog";
       serviceConfig = {
         Type = "oneshot";
@@ -175,6 +178,7 @@ in
       };
     };
     systemd.services."${name}-watch" = {
+      burrow.pipeline.layer = "essential";
       description = "burrow-units' watcher: a pass each time a unit fails, a watched one recovers or a program dumps core";
       wantedBy = [ "multi-user.target" ];
       after = [ "burrow-events.service" ];

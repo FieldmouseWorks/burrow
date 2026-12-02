@@ -1,0 +1,86 @@
+# Every unit burrow's modules declare is in a pipeline layer or essential,
+# and every timer says why it's a timer (modules/pipeline.nix), on the
+# example with every actor on: the flow and its plugins, the review ask,
+# the inbox and the engines door. A layer's units are part of its target
+# and start only while its layer is on; essentials aren't; each target
+# requires the one below. And the evaluation refuses a unit that says no
+# layer and a timer that says no reason. Evaluated, never built.
+{ self, pkgs, nixpkgs, ... }:
+let
+  lib = nixpkgs.lib;
+  every = (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.ledger.controllerUser = "conary-flow";
+      burrow.autoland = {
+        shadow = [ "sam/homelab" ];
+        askAsOwner.repos = [ "sam/homelab" ];
+        plugins = {
+          fix.enable = true;
+          job.enable = true;
+          proof = { enable = true; producer = "sam/proof"; keyFile = "/run/secrets/proof-key"; publicKey = "-cJQ-PhqqsjCfRc-cjAfPbqv4JUSRtJnSPQUJMlij08"; };
+          judge = {
+            enable = true;
+            producer = "sam/judge";
+            keyFile = "/run/secrets/judge-key";
+            sealFile = "/run/secrets/judge-seal";
+            claudeTokenFile = "/run/secrets/judge-claude-token";
+            publicKey = "RBb1DHObOnTDtFA1uTBi9xeBGncjjA_H-miBBJmJKaI";
+          };
+        };
+      };
+      burrow.autoland.repos."sam/homelab".trainNegative = "negative";
+      burrow.landing.conaryd = [ "sam/homelab" ];
+      burrow.settings.door = { enable = true; repo = "sam/homelab"; authors = [ { login = "sam"; id = 1; } ]; };
+      burrow.proj.inbox = { enable = true; authors = [ { login = "sam"; id = 1; } ]; };
+      burrow.proj.engines.door = { enable = true; repo = "sam/homelab"; label = "switch-engines"; };
+    }];
+  }).config;
+  unclassified = (self.nixosConfigurations.example.extendModules {
+    modules = [ ../tests/pipeline-layers/unclassified.nix ];
+  }).config;
+  failed = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
+  s = every.systemd.services;
+  layer = u: u.burrow.pipeline.layer;
+  # The actors the canon names, in the layers it names them.
+  expected = {
+    conary-flow = "train"; burrow-landing = "train"; burrow-events = "train"; burrow-review-ask = "train";
+    autoland-proof = "proofs"; burrow-fix = "proofs"; autoland-judge = "review";
+    proj-inbox = "jobs"; proj-watch = "jobs"; burrow-watchdog = "jobs"; renovate = "jobs";
+    renovate-sweep = "jobs"; cargo-follow = "jobs"; advisory-watch = "jobs"; house-sync = "jobs";
+    burrow-usage-reset = "jobs"; firmware-review = "jobs";
+    burrow-pipeline = "essential"; burrow-settings-door = "essential"; burrow-probe = "essential";
+    burrow-backup = "essential"; burrow-heartbeat = "essential"; burrow-boot-trial = "essential";
+    burrow-update = "essential"; burrow-settings-reconcile = "essential"; firmware-check = "essential";
+  };
+  wrong = lib.filterAttrs (n: l: !(s ? ${n}) || layer s.${n} != l) expected;
+  socket = every.systemd.sockets.burrow-events-deliveries-8787;
+  gated = u: l: builtins.elem "/run/burrow/layer-${l}" u.unitConfig.ConditionPathExists
+    && builtins.elem "pipeline-${l}.target" u.partOf;
+  targets = every.systemd.targets;
+  handlers = every.burrow.events.handlers;
+in
+assert lib.assertMsg (failed every == [ ]) "pipeline-layers: the every-actor machine fails: ${builtins.toJSON (failed every)}";
+assert lib.assertMsg (wrong == { }) "pipeline-layers: units out of their canon layer: ${builtins.toJSON (lib.mapAttrs (n: _: if s ? ${n} then layer s.${n} else "missing") wrong)}";
+assert lib.assertMsg (gated s.conary-flow "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs")
+  "pipeline-layers: a layer's unit isn't part of its target, or starts without its layer's flag";
+assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisory-watch "jobs")
+  "pipeline-layers: a socket or timer can start its layer's work below its level";
+assert lib.assertMsg (!(s.burrow-settings-door.unitConfig ? ConditionPathExists) && s.burrow-pipeline.partOf == [ ])
+  "pipeline-layers: an essential waits on the level";
+assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed")
+  "pipeline-layers: the flow's workers can outlive its stop";
+assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.target" ]
+  && targets.pipeline-proofs.requires == [ "pipeline-train.target" ] && targets.pipeline-train.requires == [ ]
+  && builtins.elem "burrow-events.service" targets.pipeline-train.wants
+  && builtins.elem "advisory-watch.timer" targets.pipeline-jobs.wants)
+  "pipeline-layers: the targets don't stack, or don't start their layer";
+assert lib.assertMsg (handlers.update.layer == "train" && handlers.renovate.layer == "jobs" && handlers.probe.layer == "essential")
+  "pipeline-layers: an events handler's layer isn't its unit's, or the update's trigger isn't the train's";
+assert lib.assertMsg (every.burrow.pipeline.flow.unit == "conary-flow.service")
+  "pipeline-layers: the switch can't reach the flow to pause it";
+assert lib.assertMsg (builtins.any (lib.hasInfix "units with no pipeline layer") (failed unclassified)
+  && builtins.any (lib.hasInfix "burrow-unclassified.service") (failed unclassified))
+  "pipeline-layers: a unit that says no layer evaluates: ${builtins.toJSON (failed unclassified)}";
+assert lib.assertMsg (builtins.any (lib.hasInfix "timers with no burrow.timerReason") (failed unclassified))
+  "pipeline-layers: a timer that says no reason evaluates";
+pkgs.writeText "pipeline-layers" "every unit in a layer or essential, every timer with its reason\n"

@@ -28,12 +28,14 @@ in
 {
   config = lib.mkIf config.burrow.proj.enable {
     systemd.paths.proj-scratch-sweep = {
+      burrow.pipeline.layer = "essential";
       description = "A finished job's scratch, set aside to be removed";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExistsGlob = "${jobs}/${gone}*";
     };
 
     systemd.services.proj-scratch-sweep = {
+      burrow.pipeline.layer = "essential";
       description = "Remove the scratch proj set aside once a job was over";
       # Started once for each job's end, however many end at once: a start
       # limit would fail the path unit, and then nothing is removed again.
@@ -82,6 +84,7 @@ in
     };
 
     systemd.services.proj-scratch-stuck = {
+      burrow.pipeline.layer = "essential";
       description = "The owner's notice for each finished job's scratch the sweep couldn't remove";
       # Wanted by every sweep, which has no start limit: without this, a burst
       # of finished jobs hits systemd's 5-in-10s start limit and drops notices.

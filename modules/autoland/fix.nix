@@ -134,6 +134,7 @@ in
     environment.etc.${etcConfig}.source = configFile;
 
     systemd.services.burrow-fix = {
+      burrow.pipeline.layer = "proofs";
       description = "Conary's fix broker: the flow's fixes and stuck-role jobs, as proj jobs";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each

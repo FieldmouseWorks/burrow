@@ -7,6 +7,7 @@ inputs:
 {
   key = "burrow/common";
   imports = [
+    (import ./pipeline.nix inputs)
     ./mcp.nix
     # So the module that owns an engine can declare its sandbox entry alone.
     ./agents/engines.nix
@@ -200,6 +201,7 @@ inputs:
         };
 
         config.systemd.services.burrow-eval-reserve = lib.mkIf config.burrow.evalReserve.enable {
+          burrow.pipeline.layer = "essential";
           description = "Trusted machine-wide Nix evaluation memory reservation coordinator";
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {

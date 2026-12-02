@@ -103,6 +103,7 @@ in
     # The broker: burrow.user, whose gh login the door acts as, so systemd
     # gives it that user's HOME, where the login is kept.
     systemd.services.burrow-review-ask = {
+      burrow.pipeline.layer = "train";
       description = "The owner's door's broker: review asks as the owner, for the steward and the flow";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];

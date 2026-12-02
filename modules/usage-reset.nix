@@ -65,6 +65,7 @@ in
       wake = "${dir}/wake.json";
     };
     systemd.services.${name} = {
+      burrow.pipeline.layer = "jobs";
       description = "Use the Claude plan's banked weekly reset when the week is nearly gone";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

@@ -256,6 +256,7 @@ in
     environment.systemPackages = [ backup ];
 
     systemd.services.${name} = {
+      burrow.pipeline.layer = "essential";
       description = "Back up the newest snapshot of ${lib.concatStringsSep ", " cfg.datasets} off the box";
       wantedBy = cfg.after;
       after = cfg.after ++ [ "network-online.target" "zfs-mount.service" ];
@@ -275,7 +276,9 @@ in
         CPUSchedulingPolicy = "batch";
       };
     };
+    burrow.timerReason.${name} = "a backstop: a backup a day even when no snapshot event started one";
     systemd.timers.${name} = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.backstop;
