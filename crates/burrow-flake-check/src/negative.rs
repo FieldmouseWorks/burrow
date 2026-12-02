@@ -212,8 +212,17 @@ impl Negative {
         apart.push(lock);
         Ok(())
     }
-    fn evaluate(&self, tree: &Path, q: &str, root_name: &str) -> Result<Output> {
-        self.evaluate_in(&memory::Slot::alone(), tree, q, root_name)
+    pub(super) fn evaluate_maybe(
+        &self,
+        slot: Option<&memory::Slot>,
+        tree: &Path,
+        q: &str,
+        root_name: &str,
+    ) -> Result<Output> {
+        match slot {
+            Some(slot) => self.evaluate_in(slot, tree, q, root_name),
+            None => memory::solo(|slot| self.evaluate_in(slot, tree, q, root_name)),
+        }
     }
     fn evaluate_in(
         &self,
@@ -283,19 +292,24 @@ impl Negative {
     /// Whether a check that failed on its own failed on the new tests:
     /// itself, and not for a file the tree took away (`removal.rs`).
     /// Anything else can't tell.
-    fn caught(&self, t: &Target, log: &[u8]) -> Result<bool> {
+    fn caught(&self, t: &Target, log: &[u8], slot: &memory::Slot) -> Result<bool> {
         let Some(timed_out) = failed_itself(&t.drv, log) else {
             return Ok(false);
         };
-        if self.removal_breaks(Some(t))? {
-            return self.fails_restored(t, log);
+        if self.removal_breaks(Some(t), Some(slot))? {
+            return self.fails_restored(t, log, Some(slot));
         }
-        self.tests_own(t, timed_out)
+        self.tests_own(t, timed_out, Some(slot))
     }
     /// Whether a check that failed itself is the new tests catching the
     /// base: the same check on the base passes, and, where it timed out, on
     /// the head.
-    fn tests_own(&self, t: &Target, timed_out: bool) -> Result<bool> {
+    pub(super) fn tests_own(
+        &self,
+        t: &Target,
+        timed_out: bool,
+        slot: Option<&memory::Slot>,
+    ) -> Result<bool> {
         let work = &self.work.0;
         if !t.base.is_empty() && !matches!(self.alone(&t.base, &work.join("roots"))?, Alone::Passed)
         {
@@ -306,7 +320,7 @@ impl Negative {
             return Ok(false);
         }
         if timed_out {
-            return self.passes_on_head(t, work);
+            return self.passes_on_head(t, work, slot);
         }
         Ok(true)
     }
@@ -314,7 +328,7 @@ impl Negative {
     /// the PR's head: passing there, its timing out is the new tests
     /// catching the base (a test of a wait's end waits forever on code
     /// that never ends it), and isn't built a second time.
-    fn passes_on_head(&self, t: &Target, work: &Path) -> Result<bool> {
+    fn passes_on_head(&self, t: &Target, work: &Path, slot: Option<&memory::Slot>) -> Result<bool> {
         println!(
             "{} timed out after {} minutes: building the same check on the head",
             t.drv,
@@ -324,7 +338,7 @@ impl Negative {
         if !tree.exists() {
             checkout(&self.head, &tree)?;
         }
-        let o = self.evaluate(&tree, &t.q, &format!("{}.head", t.i))?;
+        let o = self.evaluate_maybe(slot, &tree, &t.q, &format!("{}.head", t.i))?;
         let drv = value(&o);
         if drv.is_empty() {
             println!(
@@ -460,30 +474,31 @@ impl Negative {
         let build_side = memory::side();
         let stop = AtomicBool::new(false);
         let catch_lock = Mutex::new(());
-        let built = memory::parallel_until(targets, &build_side, &stop, |t, _| -> Result<Built> {
-            if stop.load(Ordering::Acquire) {
-                return Ok(Built::Skipped);
-            }
-            match self.alone(&t.drv, roots)? {
-                Alone::Passed => {
-                    println!("{} built: it passes", t.drv);
-                    Ok(Built::Passed)
+        let built =
+            memory::parallel_until(targets, &build_side, &stop, |t, slot| -> Result<Built> {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(Built::Skipped);
                 }
-                Alone::Unsure => Ok(Built::Unsure),
-                Alone::Failed(log) => {
-                    let _guard = catch_lock.lock().unwrap();
-                    if stop.load(Ordering::Acquire) {
-                        return Ok(Built::Skipped);
+                match self.alone(&t.drv, roots)? {
+                    Alone::Passed => {
+                        println!("{} built: it passes", t.drv);
+                        Ok(Built::Passed)
                     }
-                    if self.caught(t, &log)? {
-                        stop.store(true, Ordering::Release);
-                        Ok(Built::Caught)
-                    } else {
-                        Ok(Built::Unsure)
+                    Alone::Unsure => Ok(Built::Unsure),
+                    Alone::Failed(log) => {
+                        let _guard = catch_lock.lock().unwrap();
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(Built::Skipped);
+                        }
+                        if self.caught(t, &log, slot)? {
+                            stop.store(true, Ordering::Release);
+                            Ok(Built::Caught)
+                        } else {
+                            Ok(Built::Unsure)
+                        }
                     }
                 }
-            }
-        })?;
+            })?;
         let mut caught = false;
         let mut unsure = false;
         for b in built.into_iter().flatten() {
@@ -641,8 +656,8 @@ pub fn negative() -> Result<bool> {
                 base: bv,
             };
             if caught
-                || (!names_broken && !n.removal_breaks(Some(&t))?)
-                || n.fails_restored(&t, &[])?
+                || (!names_broken && !n.removal_breaks(Some(&t), None)?)
+                || n.fails_restored(&t, &[], None)?
             {
                 caught = true;
             } else {

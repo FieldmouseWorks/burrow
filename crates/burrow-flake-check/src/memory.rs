@@ -418,8 +418,8 @@ impl Watch {
     }
 }
 struct SoloWatch<'a> {
-    gauge: Option<&'a Gauge>,
-    lease: Option<Arc<LeaseGuard>>,
+    gauge: &'a Gauge,
+    lease: Arc<LeaseGuard>,
     child: Arc<Mutex<std::process::Child>>,
     pid: u32,
     what: String,
@@ -432,66 +432,46 @@ impl SoloWatch<'_> {
     fn run(self) {
         use std::sync::atomic::Ordering::SeqCst;
         while !self.done.load(SeqCst) {
-            if let Some(g) = self.gauge {
-                let h = (g.held)(self.pid);
-                let peak_now = {
-                    let mut p = self.peak.lock().unwrap();
-                    *p = (*p).max(h);
-                    *p
-                };
-                if let Some(l) = &self.lease {
-                    l.update_actual(h);
+            let h = (self.gauge.held)(self.pid);
+            let peak_now = {
+                let mut p = self.peak.lock().unwrap();
+                *p = (*p).max(h);
+                *p
+            };
+            self.lease.update_actual(h);
+            if let Ok(r) = (self.gauge.room)()
+                && r < self.gauge.floor
+                && (self.lease.is_shared() || self.lease.has_other_active_leases())
+                && self.child.lock().unwrap().kill().is_ok()
+            {
+                self.stopped.store(true, SeqCst);
+                if peak_now > RESERVE {
+                    self.lease.record_peak(peak_now);
                 }
-                if let Ok(r) = (g.room)()
-                    && r < g.floor
-                    && self
-                        .lease
-                        .as_ref()
-                        .is_some_and(|l| l.is_shared() || l.has_other_active_leases())
-                    && self.child.lock().unwrap().kill().is_ok()
-                {
-                    self.stopped.store(true, SeqCst);
-                    if peak_now > RESERVE
-                        && let Some(l) = &self.lease
-                    {
-                        l.record_peak(peak_now);
-                    }
-                    note(format_args!(
-                        "{}G free, under {}G: stopped {} ({}G)",
-                        r >> 30,
-                        g.floor >> 30,
-                        self.what,
-                        h >> 30
-                    ));
-                    break;
-                }
+                note(format_args!(
+                    "{}G free, under {}G: stopped {} ({}G)",
+                    r >> 30,
+                    self.gauge.floor >> 30,
+                    self.what,
+                    h >> 30
+                ));
+                break;
             }
             std::thread::sleep(POLL);
         }
     }
 }
 
-/// The task one worker runs, for what it runs under the watch.
+/// The task one worker runs, for what it runs under a lease and memory watch.
 pub struct Slot<'a> {
     task: usize,
     watch: Option<&'a Watch>,
-    lease: Option<Arc<LeaseGuard>>,
+    lease: Arc<LeaseGuard>,
     peak: Mutex<i128>,
-    gauge: Option<&'a Gauge>,
+    gauge: &'a Gauge,
     stopped: std::sync::atomic::AtomicBool,
 }
 impl<'a> Slot<'a> {
-    /// Outside [`parallel`]: nothing to share the room with, so no watch.
-    pub fn alone() -> Slot<'static> {
-        Slot {
-            task: 0,
-            watch: None,
-            lease: None,
-            peak: Mutex::new(0),
-            gauge: None,
-            stopped: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
     fn parallel(
         task: usize,
         watch: &'a Watch,
@@ -501,9 +481,9 @@ impl<'a> Slot<'a> {
         Slot {
             task,
             watch: Some(watch),
-            lease: Some(lease),
+            lease,
             peak: Mutex::new(0),
-            gauge: Some(gauge),
+            gauge,
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -511,9 +491,9 @@ impl<'a> Slot<'a> {
         Slot {
             task: 0,
             watch: None,
-            lease: Some(lease),
+            lease,
             peak: Mutex::new(0),
-            gauge: Some(gauge),
+            gauge,
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -530,9 +510,6 @@ impl<'a> Slot<'a> {
     /// The command's output, as [`Command::output`] gives it, `what` naming
     /// it should the watch stop it, which makes it an error.
     pub fn output(&self, mut c: Command, what: &str) -> Result<Output> {
-        if self.watch.is_none() && self.lease.is_none() {
-            return output(c);
-        }
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -540,7 +517,7 @@ impl<'a> Slot<'a> {
         let pid = child.id();
         let (mut out, mut errs) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let child = Arc::new(Mutex::new(child));
-        let initial = self.gauge.map_or(0, |g| (g.held)(pid));
+        let initial = (self.gauge.held)(pid);
         if let Some(watch) = self.watch {
             watch.running.lock().unwrap().push(Running {
                 task: self.task,
@@ -549,7 +526,7 @@ impl<'a> Slot<'a> {
                 what: what.to_string(),
                 stopped: false,
                 peak: initial,
-                lease: self.lease.clone(),
+                lease: Some(self.lease.clone()),
             });
         }
         let solo_peak = Arc::new(Mutex::new(initial));
@@ -864,6 +841,37 @@ fn retry_stopped<T: Sync, R: Send>(
     }
     Ok(())
 }
+/// Runs a single standalone evaluation under a machine-wide reservation
+/// lease and runtime memory watch, recording its peak on normal completion.
+pub fn solo<R>(f: impl FnOnce(&Slot) -> Result<R>) -> Result<R> {
+    let gauge = Gauge::machine();
+    let pool = Pool::machine("apart");
+    solo_with_pool(&gauge, &pool, reserve::max_wait(), f)
+}
+fn solo_with_pool<R>(
+    gauge: &Gauge,
+    pool: &Pool,
+    max_wait: Duration,
+    f: impl FnOnce(&Slot) -> Result<R>,
+) -> Result<R> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lease = pool
+        .acquire_blocking(
+            || (gauge.room)().map_err(|e| e.to_string()),
+            gauge.floor,
+            &stop,
+            max_wait,
+        )
+        .map_err(|e| err(format!("evaluation memory reservation failed: {e}")))?
+        .ok_or_else(|| err("evaluation memory reservation stopped"))?;
+    let lease = Arc::new(lease);
+    let slot = Slot::solo(lease.clone(), gauge);
+    let r = f(&slot);
+    if !slot.was_stopped() {
+        lease.record_peak(slot.peak());
+    }
+    r
+}
 /// Run a single memory-heavy command under reservation admission and a runtime
 /// watch (`room() < floor` stops it), so a bulk evaluation never starves the
 /// machine before falling back.
@@ -1154,15 +1162,73 @@ mod tests {
         .unwrap();
         assert_eq!(most.into_inner(), 1);
     }
-    /// Without the watch, as one evaluation alone, a command runs as
-    /// [`Command::output`] would run it.
     #[test]
-    fn alone_is_plain_output() {
-        let o = Slot::alone()
-            .output(cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]), "it")
-            .unwrap();
+    fn solo_with_pool_leases_watches_and_records_peak() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "solo-ok:apart".into());
+        let roomy = Gauge {
+            room: Box::new(|| Ok(16 * G)),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let o = solo_with_pool(&roomy, &pool, Duration::from_secs(5), |slot| {
+            slot.output(cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]), "it")
+        })
+        .unwrap();
         assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
         assert_eq!(o.status.code(), Some(3));
+        assert_eq!(pool.expected(), Some(5 * G));
+
+        let other = Pool::in_dir(state.path().to_path_buf(), "other:apart".into());
+        let room_16 = Ok(16 * G);
+        let held = other
+            .try_acquire(&Admit {
+                room: &room_16,
+                headroom: FLOOR,
+                busy_local: 0,
+                side_cap: 1,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+            })
+            .unwrap()
+            .unwrap();
+        let tight = Gauge {
+            room: Box::new(|| Ok(6 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = solo_with_pool(&tight, &pool, Duration::from_millis(150), |slot| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            slot.output(cmd("true", &[]), "contended solo")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        let reads = AtomicUsize::new(0);
+        let shrinking = Gauge {
+            room: Box::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(16 * G)
+                } else {
+                    Ok(FLOOR - G)
+                }
+            }),
+            held: Box::new(|_| 3 * G),
+            floor: FLOOR,
+        };
+        let err = solo_with_pool(&shrinking, &pool, Duration::from_secs(5), |slot| {
+            slot.output(cmd("sleep", &["10"]), "shrinking solo")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
     }
     #[test]
     fn guarded_refuses_when_room_is_under_reserve_or_unknown() {
