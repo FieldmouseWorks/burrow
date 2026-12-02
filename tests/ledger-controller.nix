@@ -84,7 +84,7 @@ let
     inherit gh;
     owners = [ "sam" ];
     anchorRepo = "sam/homelab";
-    reviewers = [ "steward[bot]" ];
+    reviewers = [ { login = "steward[bot]"; id = 2; } ];
   };
   python = "${pkgs.python3}/bin/python3";
   # A producer's socket as the kit binds it: open to anyone (0666), its

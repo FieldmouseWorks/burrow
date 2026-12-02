@@ -101,7 +101,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>, pr: &Pr) {
 }
 
 fn user(login: &str, kind: &str) -> Value {
-    json!({"login": login, "type": kind})
+    json!({"login": login, "id": 1, "type": kind})
 }
 
 fn pull(pr: &Pr) -> Value {

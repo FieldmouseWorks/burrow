@@ -91,7 +91,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         package = cn;
         anchorRepo = "sam/homelab";
-        reviewers = [ "sams-steward[bot]" ];
+        reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ];
       };
       github = {
         apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; };

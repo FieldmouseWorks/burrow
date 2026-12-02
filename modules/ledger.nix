@@ -24,6 +24,12 @@ let
   inherit (config.burrow) user;
   inherit (config.burrow.github) machineApp;
   inherit (lib) mkOption types;
+  githubAuthor = import ../lib/github-author.nix { inherit lib; };
+  # Accounts as cn takes them from its environment: LOGIN:ID, comma
+  # separated, each matched by its numeric id.
+  accountList = lib.concatMapStringsSep "," (a: "${a.login}:${toString a.id}");
+  # The reviewers' and review authors' logins that aren't an App's bot.
+  notBots = map (a: a.login) (lib.filter (a: !(lib.hasSuffix "[bot]" a.login)) (cfg.reviewers ++ cfg.reviewAuthors));
   autoland = lib.attrByPath [ "burrow" "autoland" ] { } config;
   # The machine's runners started fresh for one job each, if it has them.
   fresh = lib.attrByPath [ "burrow" "dispatch" ] { } config;
@@ -109,8 +115,8 @@ let
   userToken = "gh auth token";
 
   # How a writer of the ledger asks GitHub, and what it tells cn: the
-  # passes' and the door's alike.
-  writer = (if machineApp == null then ''
+  # passes' and the door's alike. `dataDir` is the CONARY_DATA passed to cn.
+  writerWith = dataDir: (if machineApp == null then ''
     # The user's own gh login reads GitHub and writes the anchor, notes and
     # undo PRs.
     GH_TOKEN=$(${userToken})
@@ -125,7 +131,11 @@ let
   '') + ''
     # What cn is told about the ledger (env, below).
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env)}
+    # And where the flow's pauses are: an undo is refused while the machine
+    # or the repo it reverts in is paused, or a pause there can't be read.
+    export CONARY_DATA=${lib.escapeShellArg dataDir}
   '';
+  writer = writerWith data;
 
   # cn, as a writer of the ledger: the door's, and the steward's undos (writer).
   writerCn = pkgs.writeShellApplication {
@@ -136,11 +146,32 @@ let
     '';
   };
 
+  # When the flow runs as controllerUser, flowData is private (0700) to it,
+  # while burrow-ledger-door runs as burrow.user. Root mirrors only the pause
+  # files into doorPausesDir before each door pass so cn undo sees pauses
+  # without exposing the controller's flow data.
+  doorPausesRoot = "/run/burrow-ledger-door";
+  doorPausesDir = "${doorPausesRoot}/pauses";
+  doorPauses = lib.escapeShellArgs [
+    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-access}/bin/burrow-flow-pauses"
+    flowData
+    doorPausesDir
+    user
+    controller
+  ];
+  doorCn = pkgs.writeShellApplication {
+    name = "burrow-ledger-door-cn";
+    runtimeInputs = [ cfg.package cfg.gh ];
+    text = writerWith doorPausesDir + ''
+      exec cn "$@"
+    '';
+  };
+
   # What crates/burrow-ledger-door reads (its Config).
   doorConfig = pkgs.writeText "burrow-ledger-door.json" (builtins.toJSON {
     inherit (cfg.door) repo label authors;
     host = config.networking.hostName;
-    cn = lib.getExe cfg.writer;
+    cn = lib.getExe (if controller == null then cfg.writer else doorCn);
     # Below `train` a pass does nothing.
     pipeline = config.burrow.pipeline.file;
   });
@@ -352,28 +383,28 @@ in
     '';
 
     reviewers = mkOption {
-      type = types.listOf (types.strMatching ".+[[]bot]");
-      default = lib.optional (autoland.enable or false) "${autoland.app.slug}[bot]";
-      defaultText = lib.literalExpression ''[ "''${config.burrow.autoland.app.slug}[bot]" ]'';
+      type = types.listOf githubAuthor;
+      default = lib.optional (autoland.enable or false) { login = "${autoland.app.slug}[bot]"; id = autoland.app.accountId; };
+      defaultText = lib.literalExpression ''[ { login = "''${config.burrow.autoland.app.slug}[bot]"; id = config.burrow.autoland.app.accountId; } ]'';
       description = ''
-        The steward's logins, as GitHub's REST API gives them: only their
+        The steward's accounts, each its login as GitHub's REST API gives
+        it and its numeric id, which is what cn matches: only their
         statuses are its landing decision, and only their reviews are its
-        reviewers'. A GitHub App's bot each, since a user's login can't
-        end in "[bot]" and a status from anyone else's mustn't count, the
-        owner's own included.
+        reviewers'. A GitHub App's bot each (a login ending in "[bot]",
+        which a user's can't), since a status from anyone else's mustn't
+        count, the owner's own included.
       '';
     };
 
     reviewAuthors = mkOption {
-      type = types.listOf (types.strMatching ".+[[]bot]");
-      default = [ "chatgpt-codex-connector[bot]" ];
+      type = types.listOf githubAuthor;
+      default = [ { login = "chatgpt-codex-connector[bot]"; id = 199175422; } ];
       description = ''
-        Logins whose posts on a PR are the reviewer's word (Codex's GitHub
-        connector's bot): the ledger records each as an unattested `review`
+        The accounts whose posts on a PR are the reviewer's word (Codex's
+        GitHub connector's bot), each a login and the numeric id cn and
+        the flow match: the ledger records each as an unattested `review`
         result, and the flow counts them (review_authors). A GitHub App's
-        bot each, as `reviewers` are. Needs a `cn` that reads
-        CONARY_REVIEW_AUTHORS (FieldmouseWorks/Conary#462); an older one
-        ignores it and records none.
+        bot each, as `reviewers` are.
       '';
     };
 
@@ -470,9 +501,9 @@ in
         CONARY_ANCHOR_REPO = cfg.anchorRepo;
         # The steward's word (its status, its reviewers' reviews) is only
         # what its App posted.
-        CONARY_REVIEWERS = lib.concatStringsSep "," cfg.reviewers;
+        CONARY_REVIEWERS = accountList cfg.reviewers;
         # The reviewer's own word, recorded unattested.
-        CONARY_REVIEW_AUTHORS = lib.concatStringsSep "," cfg.reviewAuthors;
+        CONARY_REVIEW_AUTHORS = accountList cfg.reviewAuthors;
         # And the protocol it speaks.
         CONARY_REVIEW_ADAPTER = cfg.reviewAdapter;
         CONARY_OWN_CONTEXTS = lib.concatStringsSep "," cfg.ownContexts;
@@ -572,6 +603,14 @@ in
         };
         description = "What conaryd's gate-reuse configuration file holds.";
       };
+
+      configFile = mkOption {
+        type = types.path;
+        readOnly = true;
+        internal = true;
+        default = reuseConfig;
+        description = "The rendered gate-reuse configuration file passed to conaryd and `cn gate-reuse covers`.";
+      };
     };
 
     door = {
@@ -646,6 +685,9 @@ in
       assertion = cfg.reviewers != [ ];
       message = "burrow.ledger.reviewers: name the steward's App (its SLUG[bot]), or no merge could be told from a bypass.";
     } {
+      assertion = notBots == [ ];
+      message = "burrow.ledger: ${lib.concatStringsSep ", " notBots} in reviewers or reviewAuthors isn't a GitHub App's bot (SLUG[bot]).";
+    } {
       assertion = cfg.door.enable -> cfg.door.authors != [ ];
       message = "burrow.ledger.door.authors: name who may ask for an undo.";
     } {
@@ -680,6 +722,10 @@ in
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
       ${producers}.d = { mode = "0710"; user = "root"; group = controller; };
+    } // lib.optionalAttrs (cfg.door.enable && controller != null) {
+      # Root writes only the mirrored pause files here for the undo door,
+      # keeping the controller's private flow state unreadable to burrow.user.
+      ${doorPausesRoot}.d = { mode = "0710"; user = "root"; group = config.users.users.${user}.group; };
     };
 
     users.users = lib.mkIf (controller != null) {
@@ -829,7 +875,8 @@ in
       burrow-ledger-door = lib.mkIf cfg.door.enable {
         burrow.pipeline.layer = "train";
         description = "ledger: answer the undo issues in ${cfg.door.repo}";
-        after = [ "network-online.target" ];
+        after = [ "network-online.target" ] ++ lib.optionals (controller != null) cfg.flow.needs;
+        requires = lib.optionals (controller != null) cfg.flow.needs;
         wants = [ "network-online.target" ];
         path = [ cfg.gh ];
         environment.GH_NO_UPDATE_NOTIFIER = "1";
@@ -842,6 +889,8 @@ in
           User = user;
           ExecStart = "${lib.getExe inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-door} ${doorConfig}";
           TimeoutStartSec = "30min";
+        } // lib.optionalAttrs (controller != null) {
+          ExecStartPre = "+${doorPauses}";
         };
       };
       conaryd = lib.mkIf cfg.daemon {

@@ -20,6 +20,9 @@ use github::{Github, Pr};
 const CN: &str = "BURROW_REVIEWER_CN";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const REVIEWER: &str = "sams-reviewer[bot]";
+const REVIEWER_ID: u64 = 101;
+const OTHER_ID: u64 = 102;
+const STEWARD: &str = "sams-steward[bot]:100";
 const IGNORED: &str = "runs the pinned cn: checks.reviewer-readback gives it";
 
 fn cn(ledger: &Path, url: &str, args: &[&str]) -> Output {
@@ -31,8 +34,8 @@ fn cn(ledger: &Path, url: &str, args: &[&str]) -> Output {
         .env("CONARY_LEDGER", ledger)
         .env("GITHUB_API_URL", url)
         .env("CONARY_ANCHOR_REPO", "sam/ledger")
-        .env("CONARY_REVIEWERS", "sams-steward[bot]")
-        .env("CONARY_REVIEW_AUTHORS", REVIEWER)
+        .env("CONARY_REVIEWERS", STEWARD)
+        .env("CONARY_REVIEW_AUTHORS", format!("{REVIEWER}:{REVIEWER_ID}"))
         .env("CONARY_REVIEW_ADAPTER", "conary")
         .env("CONARY_OWN_CONTEXTS", "review-settled")
         .env("GH_TOKEN", "a token")
@@ -42,8 +45,8 @@ fn cn(ledger: &Path, url: &str, args: &[&str]) -> Output {
 
 /// What GitHub holds once `by` has posted `plan`: its review, if any, then
 /// its state comment, a second later.
-fn posted(head: &str, plan: &Plan, by: &str) -> Pr {
-    let user = json!({"login": by, "type": "Bot"});
+fn posted(head: &str, plan: &Plan, by: &str, id: u64) -> Pr {
+    let user = json!({"login": by, "id": id, "type": "Bot"});
     let reviews = plan
         .review
         .iter()
@@ -141,7 +144,7 @@ fn clean() -> Answer {
 fn read_as_meant(answer: &Answer, files: &[File]) -> Plan {
     let plan = post::plan(HEAD, answer, files).unwrap();
     assert_eq!(plan.blocks, answer.blocks());
-    let got = ingest(&Github::serve(posted(HEAD, &plan, REVIEWER)));
+    let got = ingest(&Github::serve(posted(HEAD, &plan, REVIEWER, REVIEWER_ID)));
     assert_eq!(got.head, HEAD);
     let word = if plan.blocks { "fail" } else { "pass" };
     let posts = usize::from(plan.review.is_some()) + 1;
@@ -178,7 +181,22 @@ fn only_noted_findings_are_read_as_a_pass() {
 fn another_logins_posts_say_nothing() {
     let (answer, files) = golden_case();
     let plan = post::plan(HEAD, &answer, &files).unwrap();
-    let got = ingest(&Github::serve(posted(HEAD, &plan, "someone-else[bot]")));
+    let got = ingest(&Github::serve(posted(
+        HEAD,
+        &plan,
+        "someone-else[bot]",
+        OTHER_ID,
+    )));
+    assert_eq!(got.head, HEAD, "the PR is recorded all the same");
+    assert_eq!(got.reviews, []);
+}
+
+#[test]
+#[ignore = "runs the pinned cn: checks.reviewer-readback gives it"]
+fn same_login_with_another_id_says_nothing() {
+    let (answer, files) = golden_case();
+    let plan = post::plan(HEAD, &answer, &files).unwrap();
+    let got = ingest(&Github::serve(posted(HEAD, &plan, REVIEWER, OTHER_ID)));
     assert_eq!(got.head, HEAD, "the PR is recorded all the same");
     assert_eq!(got.reviews, []);
 }
@@ -189,7 +207,7 @@ fn a_word_on_a_head_the_pr_has_left_says_nothing_of_the_new_one() {
     let moved = "89abcdef0123456789abcdef0123456789abcdef";
     for answer in [clean(), golden_case().0] {
         let plan = post::plan(HEAD, &answer, &golden_case().1).unwrap();
-        let got = ingest(&Github::serve(posted(moved, &plan, REVIEWER)));
+        let got = ingest(&Github::serve(posted(moved, &plan, REVIEWER, REVIEWER_ID)));
         assert_eq!(got.head, moved);
         assert_eq!(got.reviews, []);
     }

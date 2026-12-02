@@ -64,7 +64,7 @@ let
     inherit gh;
     owners = [ "sam" "kim" ];
     anchorRepo = "sam/homelab";
-    reviewers = [ "steward[bot]" ];
+    reviewers = [ { login = "steward[bot]"; id = 2; } ];
   };
 in
 pkgs.testers.runNixOSTest {
@@ -123,10 +123,10 @@ pkgs.testers.runNixOSTest {
         assert calls() == ["init", "sync sam/a", "sync sam/a"], calls()
 
     with subtest("only the steward's App's word is its, never the token's own login"):
-        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]\n"
+        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]:2\n"
 
     with subtest("the connector's posts are the reviewer's word, recorded unattested"):
-        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]\n"
+        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]:199175422\n"
         # In the connector's own protocol, which cn's default isn't.
         assert machine.succeed("cat /tmp/cn-review-adapter") == "codex\n"
 

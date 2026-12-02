@@ -37,10 +37,10 @@ let
   inherit (config.burrow) stateDir;
   settingsSource = config.burrow.settings;
   minutes = m: m * 60;
-  bot = lib.hasSuffix "[bot]";
+  bot = a: lib.hasSuffix "[bot]" a.login;
+  inherit (settings) accounts;
   # A camelCase name in snake_case, as Conary's keys are: proofSlot, proof_slot.
   snake = s: lib.concatMapStrings (c: if c != lib.toLower c then "_${lib.toLower c}" else c) (lib.stringToCharacters s);
-  stewardLogin = "${cfg.app.slug}[bot]";
   # The plugins turned on, by the kind the flow knows each by.
   enabled = lib.filterAttrs (_: p: p.enable) { inherit (cfg.plugins) fix job judge proof; };
   # Those whose choice is a role's, rendered live, and those whose choice
@@ -133,7 +133,7 @@ let
           reviewers = [ "conary" ];
           # None without its App, which autoland/reviewer.nix refuses:
           # the flow then counts no one's posts as a review.
-          authors = lib.optional (cfg.reviewer.app.slug != null) "${cfg.reviewer.app.slug}[bot]";
+          authors = lib.optional (cfg.reviewer.account != null) cfg.reviewer.account;
           adapter = "conary";
         };
       }.${rc.review};
@@ -141,11 +141,11 @@ let
         // lib.mapAttrs (_: c: { Run = [ settings.bash "-c" c ]; }) rc.proofRuns
         // lib.mapAttrs (_: a: { Build = a; }) rc.proofBuilds;
       trusted = producers proofs;
-      people = lib.filter (a: !bot a) cfg.authors;
+      people = lib.filter (a: !bot a) accounts.authors;
     in {
       # Whose PRs are the steward's authors': its people, and the bots
-      # (their REST logins) whose PRs it lands too.
-      trusted_authors = cfg.authors ++ map (b: "${b}[bot]") settings.bots;
+      # whose PRs it lands too, each matched by its id.
+      trusted_authors = accounts.authors ++ accounts.bots;
       plugins = lib.mapAttrs (_: p: "${p.plugin}") enabled;
       evidence =
         if rc.trainNegative != null then {
@@ -170,7 +170,7 @@ let
         # The most PRs a train candidate holds, as the steward's `cn train
         # step --size` says it.
         train_size = rc.trainSize;
-        job_login = settings.machineryLogin;
+        job_login = accounts.machinery;
         proof_slots = own.proofSlots or null;
         proof_timeout = minutes cfg.proofTimeoutMinutes;
         job_timeout = minutes cfg.jobTimeoutMinutes;
@@ -179,20 +179,20 @@ let
         review_adapter = review.adapter;
         # The flow's own account: review-settled, the conary/train status and
         # its answers are read only from it.
-        flow_authors = [ stewardLogin ];
+        flow_authors = [ accounts.steward ];
         # Whose sealed judge and major verdicts count: the steward's App and,
         # where there's a machinery App, its bot (which renovate-sweep's jobs
         # and the judge producer post as); without one, the machine user's own
         # GitHub login, one of `people`, as the steward's `ours` reads it.
-        verdict_authors = [ stewardLogin ]
-          ++ (if settings.machineryLogin != null then [ settings.machineryLogin ] else people);
+        verdict_authors = [ accounts.steward ]
+          ++ (if accounts.machinery != null then [ accounts.machinery ] else people);
         # No job engine's commits go to a judge on their own: there are no
         # Codex jobs. One by none of the bots' addresses is someone editing a
         # dependency update.
         judge_engines = [ ];
         bot_emails = [ settings.dependabotEmail ];
         renovate_email = settings.renovateEmail;
-        renovate_login = settings.renovate;
+        renovate_login = accounts.renovate;
         hold_label = cfg.labels.hold;
         # The steward's one priority: its first label, ahead of the rest.
         # It knows no other level, so Conary's own `priority: …` labels are

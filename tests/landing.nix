@@ -37,7 +37,7 @@ pkgs.testers.runNixOSTest {
       package = cn;
       owners = [ "acme" ];
       anchorRepo = repo;
-      reviewers = [ "acme-steward[bot]" ];
+      reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
     };
     burrow.events = {
       host = "example.org";
@@ -47,7 +47,7 @@ pkgs.testers.runNixOSTest {
     burrow.autoland = {
       enable = true;
       owners = [ "acme" ];
-      authors = [ "acme" ];
+      authors = [ { login = "acme"; id = 1; } ];
       # Not there until the test puts it there: the credential a machine
       # that gives conaryd nothing needn't have.
       app = { id = 1; accountId = 2; slug = "acme-steward"; keyFile = "/run/keys/steward.pem"; };

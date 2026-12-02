@@ -48,6 +48,8 @@ jobs:
       # A check that fails gets one more try, and one that then passes is
       # filed as a `flaky:` issue (docs/CANON.md#flaky-tests), with issues: write.
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
   # GitHub expression equality ignores case; git branch names do not.
   # Route using the event's exact refs, without checking out PR code.
   train-route:
@@ -74,7 +76,7 @@ jobs:
   train:
     needs: train-route
     if: github.event.changes.base && (needs.train-route.outputs.train == 'true')
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@ba5aab3c3214ae079569230757deaa9e55bd60ec # main
     permissions:
       contents: read
       id-token: write
@@ -89,4 +91,6 @@ jobs:
         !docs/settings-reference.md !docs/front-door.md
       docs-checks: guidance
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
       pr-gate: false

@@ -341,6 +341,9 @@ jobs:
       - if: inputs.install-nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with: &nix-config
+          # Pinned to flake.lock's nixpkgs Nix version (I7), verified by SHA-256.
+          install_url: https://releases.nixos.org/nix/nix-2.34.9/install
+          install_sha256: a03ce2e9eaf4ea1560260b9a93e311dbaf589d28fb5c9318f8d9e768ee6339d8
           extra_nix_config: |
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-substituters = {0}', vars.BURROW_BUILDS_URL) || '' }}
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-trusted-public-keys = {0}', vars.BURROW_BUILDS_PUBLIC_KEY) || '' }}
