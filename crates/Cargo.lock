@@ -839,6 +839,7 @@ dependencies = [
 name = "burrow-process"
 version = "0.0.0"
 dependencies = [
+ "burrow-test",
  "rustix",
  "serde",
  "serde_json",

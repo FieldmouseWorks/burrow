@@ -1401,18 +1401,17 @@ mod tests {
     }
     #[test]
     fn within_with_pool_fails_closed_when_reservation_lock_is_held() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let state = tempfile::tempdir().unwrap();
+        let lock_path = state.path().join(".lock");
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(state.path().join(".lock"))
+            .open(&lock_path)
             .unwrap();
-        lock.set_permissions(fs::Permissions::from_mode(0o600))
-            .unwrap();
+        burrow_test::permissions(&lock_path, 0o600);
         lock.try_lock().unwrap();
         let pool = Pool::in_dir(state.path().to_path_buf(), "locked:apart".into());
         let gauge = Gauge {

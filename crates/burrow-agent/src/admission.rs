@@ -799,7 +799,8 @@ mod tests {
         let agent = test_agent(&cfg, &meminfo);
 
         let state_dir = admission_dir(&cfg);
-        DirBuilder::new().mode(0o700).create(state_dir).unwrap();
+        fs::create_dir(state_dir).unwrap();
+        burrow_test::permissions(state_dir, 0o700);
         let lease_path = state_dir.join(".vm-leases.json");
         fs::write(&lease_path, b"{not valid json").unwrap();
 
@@ -835,7 +836,8 @@ mod tests {
         let agent = test_agent(&cfg, &meminfo);
 
         let state_dir = admission_dir(&cfg);
-        DirBuilder::new().mode(0o700).create(state_dir).unwrap();
+        fs::create_dir(state_dir).unwrap();
+        burrow_test::permissions(state_dir, 0o700);
         let lock_path = state_dir.join(".vm-lock");
         let held = burrow_process::lock::open_exclusive(&lock_path, Duration::from_secs(1))
             .expect("hold vm lock");
@@ -1114,7 +1116,8 @@ mod tests {
         let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let mut cfg = config(dir.path());
         let real_dir = dir.path().join("real");
-        DirBuilder::new().mode(0o700).create(&real_dir).unwrap();
+        fs::create_dir(&real_dir).unwrap();
+        burrow_test::permissions(&real_dir, 0o700);
         let link_dir = dir.path().join("link-admission");
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         cfg.admission_dir = Some(link_dir);
@@ -1122,7 +1125,8 @@ mod tests {
         assert!(acquire(&test_agent(&cfg, &meminfo), None).is_err());
 
         let adm_lease = dir.path().join("adm-lease");
-        DirBuilder::new().mode(0o700).create(&adm_lease).unwrap();
+        fs::create_dir(&adm_lease).unwrap();
+        burrow_test::permissions(&adm_lease, 0o700);
         std::os::unix::fs::symlink(
             dir.path().join("target-lease"),
             adm_lease.join(".vm-leases.json"),
@@ -1133,7 +1137,8 @@ mod tests {
         assert!(acquire(&test_agent(&cfg, &meminfo), None).is_err());
 
         let adm_lock = dir.path().join("adm-lock");
-        DirBuilder::new().mode(0o700).create(&adm_lock).unwrap();
+        fs::create_dir(&adm_lock).unwrap();
+        burrow_test::permissions(&adm_lock, 0o700);
         std::os::unix::fs::symlink(dir.path().join("target-lock"), adm_lock.join(".vm-lock"))
             .unwrap();
         cfg.admission_dir = Some(adm_lock);

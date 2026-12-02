@@ -78,10 +78,20 @@ fn outputs_are_evaluated_side_by_side() {
     let flake = g.flake(EVERY);
     let state = g.s.join("eval-state");
     fs::create_dir_all(&state).unwrap();
+    let meminfo = g.s.join("meminfo");
+    fs::write(
+        &meminfo,
+        format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+    )
+    .unwrap();
+    let proc = g.s.join("proc");
+    fs::create_dir_all(&proc).unwrap();
     let env = [
         ("EVAL_OVERLAP", "1"),
         ("BURROW_EVAL_STATE_DIR", state.to_str().unwrap()),
         ("BURROW_EVAL_KEY", "outputs-side-by-side"),
+        ("MEMINFO", meminfo.to_str().unwrap()),
+        ("CGROUP_PROC", proc.to_str().unwrap()),
     ];
     let cold = g.run(
         &flake,

@@ -1023,7 +1023,7 @@ mod tests {
 
         let shared_dir = dir.path().join("shared");
         fs::create_dir(&shared_dir).unwrap();
-        fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        burrow_test::permissions(&shared_dir, 0o770);
         let shared_target = shared_dir.join("leases.json");
         durable_write(&shared_target, b"{}").unwrap();
         assert_eq!(
@@ -1144,7 +1144,7 @@ Groups:\t100 997 998
         for mode in [0o777, 0o1777] {
             let bad = root.path().join(format!("bad-{mode:o}"));
             fs::create_dir(&bad).unwrap();
-            fs::set_permissions(&bad, fs::Permissions::from_mode(mode)).unwrap();
+            burrow_test::permissions(&bad, mode);
             let pool = Pool::in_dir(bad, "k".into());
             assert_eq!(
                 pool.try_acquire(&req).unwrap_err().kind(),
@@ -1191,15 +1191,15 @@ Groups:\t100 997 998
     #[test]
     fn lock_timeout_and_write_failure_fail_closed_across_pools() {
         let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".lock");
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.path().join(".lock"))
+            .open(&lock_path)
             .unwrap();
-        lock.set_permissions(fs::Permissions::from_mode(0o600))
-            .unwrap();
+        burrow_test::permissions(&lock_path, 0o600);
         lock.try_lock().unwrap();
 
         let p1 = Pool::in_dir(dir.path().to_path_buf(), "k1".into());
@@ -1503,7 +1503,7 @@ Groups:\t100 997 998
         // Valid coordinator socket resolves to Backend::Socket across dynamic and host UIDs.
         let run_dir = tmp.path().join("run-ok");
         fs::create_dir(&run_dir).unwrap();
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        burrow_test::permissions(&run_dir, 0o755);
         let sock = run_dir.join("reserve.sock");
         let _listener = UnixListener::bind(&sock).unwrap();
         for (creds, slot, runner) in [
@@ -1554,12 +1554,12 @@ Groups:\t100 997 998
     #[test]
     fn resolve_backend_ignores_state_overrides_in_shared_and_dynamic_contexts() {
         use std::ffi::OsStr;
-        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::net::UnixListener;
 
         let tmp = tempfile::tempdir().unwrap();
         let run_dir = tmp.path().join("run-ok");
-        fs::DirBuilder::new().mode(0o755).create(&run_dir).unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        burrow_test::permissions(&run_dir, 0o755);
         let default_sock = run_dir.join("reserve.sock");
         let _default_listener = UnixListener::bind(&default_sock).unwrap();
 
