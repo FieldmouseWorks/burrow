@@ -68,7 +68,7 @@ pub fn watch_floor(capacity: Option<i128>, shared: bool) -> i128 {
     } else {
         (cap / 10).clamp(FLOOR, UNSHARED_FLOOR_CAP)
     };
-    let max_reasonable = (cap / 3).max(FLOOR.min(cap / 2));
+    let max_reasonable = cap / 3;
     target.min(max_reasonable).max(1)
 }
 
@@ -292,19 +292,19 @@ pub(super) struct PeakFile {
 }
 
 impl PeakFile {
-    pub(super) fn expected(&self, key: &str) -> Option<i128> {
+    pub(super) fn expected(&self, key: &str, floor: i128) -> Option<i128> {
         let entry = self.peaks.get(key)?;
-        (!entry.recent.is_empty()).then(|| entry.max.max(RESERVE))
+        (!entry.recent.is_empty()).then(|| entry.max.max(floor))
     }
 
-    pub(super) fn record(&mut self, key: &str, peak: i128, now: u64) {
+    pub(super) fn record(&mut self, key: &str, peak: i128, floor: i128, now: u64) {
         let entry = self.peaks.entry(key.to_owned()).or_default();
-        entry.recent.push(peak.max(RESERVE));
+        entry.recent.push(peak.max(floor));
         if entry.recent.len() > PEAK_WINDOW {
             let drop_count = entry.recent.len() - PEAK_WINDOW;
             entry.recent.drain(..drop_count);
         }
-        entry.max = entry.recent.iter().copied().max().unwrap_or(RESERVE);
+        entry.max = entry.recent.iter().copied().max().unwrap_or(floor);
         entry.updated_ms = now;
     }
 }
@@ -328,10 +328,11 @@ pub(super) fn admit_decision(
     wait_elapsed: Duration,
     max_wait: Duration,
     require_room_when_empty: bool,
+    min_reserve: i128,
 ) -> io::Result<Option<i128>> {
-    let learned = peaks.expected(key);
+    let learned = peaks.expected(key, min_reserve);
     let is_unseen = learned.is_none();
-    let expected = learned.unwrap_or(RESERVE);
+    let expected = learned.unwrap_or(min_reserve);
     let machine_active = leases.leases.len();
     let same_key_active = leases.leases.iter().any(|l| l.key == key);
     let unspent = other_unspent(leases);
@@ -366,10 +367,11 @@ pub(super) fn retry_admit_decision(
     wait_elapsed: Duration,
     max_wait: Duration,
     require_room_when_empty: bool,
+    min_reserve: i128,
 ) -> io::Result<Option<i128>> {
-    let learned = peaks.expected(key);
+    let learned = peaks.expected(key, min_reserve);
     let is_unseen = learned.is_none();
-    let expected = learned.unwrap_or(RESERVE);
+    let expected = learned.unwrap_or(min_reserve);
     let machine_active = leases.leases.len();
     let same_key_active = leases.leases.iter().any(|l| l.key == key);
     let unspent = other_unspent(leases);
@@ -394,6 +396,7 @@ pub(super) fn retry_admit_decision(
     Ok(Some(expected))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn guarded_admit_decision(
     leases: &LeaseFile,
     peaks: &PeakFile,
@@ -402,9 +405,10 @@ pub(super) fn guarded_admit_decision(
     headroom: i128,
     what: &str,
     require_room_when_empty: bool,
+    min_reserve: i128,
 ) -> Result<i128, String> {
     let free = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
-    let expected = peaks.expected(key).unwrap_or(RESERVE);
+    let expected = peaks.expected(key, min_reserve).unwrap_or(min_reserve);
     let unspent = other_unspent(leases);
     let available = free - unspent;
     if available < expected {
@@ -566,7 +570,7 @@ impl Pool {
                 _ => None,
             };
         }
-        self.with_state(false, |_, peaks| Ok(peaks.expected(&self.key)))
+        self.with_state(false, |_, peaks| Ok(peaks.expected(&self.key, RESERVE)))
             .unwrap_or(None)
     }
 
@@ -631,6 +635,7 @@ impl Pool {
                 req.wait_elapsed,
                 req.max_wait,
                 self.shared,
+                RESERVE,
             )?
             else {
                 return Ok(None);
@@ -691,6 +696,7 @@ impl Pool {
                 req.wait_elapsed,
                 req.max_wait,
                 self.shared,
+                RESERVE,
             )?
             else {
                 return Ok(None);
@@ -805,6 +811,7 @@ impl Pool {
                 headroom,
                 what,
                 self.shared,
+                RESERVE,
             ) {
                 Ok(expected) => expected,
                 Err(msg) => return Ok(Err(msg)),
@@ -873,7 +880,7 @@ impl Pool {
         }
         let now = now_ms();
         let _ = self.with_state(true, |_, peaks| {
-            peaks.record(&self.key, peak, now);
+            peaks.record(&self.key, peak, RESERVE, now);
             Ok(())
         });
     }

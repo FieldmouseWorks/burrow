@@ -196,7 +196,7 @@ impl DaemonState {
                     return resp;
                 }
                 Response::Expected {
-                    expected: self.peaks.expected(&key),
+                    expected: self.peaks.expected(&key, self.min_reserve()),
                 }
             }
             Request::TryAcquire {
@@ -270,10 +270,10 @@ impl DaemonState {
         &self,
         client_room: Option<i128>,
         client_headroom: i128,
-    ) -> (Result<i128, String>, i128) {
+    ) -> (Result<i128, String>, i128, i128) {
         if self.config.trust_client_room {
             let room = client_room.ok_or_else(|| "missing room in request".to_owned());
-            return (room, client_headroom);
+            return (room, client_headroom, RESERVE);
         }
         let path = self
             .config
@@ -282,21 +282,24 @@ impl DaemonState {
             .unwrap_or_else(|| Path::new("/proc/meminfo"));
         match host_room_and_capacity_from(path) {
             Ok((free, cap)) => {
-                let host_headroom = client_headroom.max(watch_floor(cap, true));
+                let min_host_floor = watch_floor(cap, true);
+                let host_headroom = client_headroom.max(min_host_floor);
+                let min_reserve = reserve_floor(cap);
                 let Some(cr) = client_room else {
                     return (
                         Err("caller memory limit is unknown".to_owned()),
                         host_headroom,
+                        min_reserve,
                     );
                 };
-                let client_floor = client_headroom.max(FLOOR);
+                let client_floor = client_headroom.max(FLOOR.min(min_host_floor));
                 if cr.saturating_sub(client_floor) < free.saturating_sub(host_headroom) {
-                    (Ok(cr), client_floor)
+                    (Ok(cr), client_floor, min_reserve)
                 } else {
-                    (Ok(free), host_headroom)
+                    (Ok(free), host_headroom, min_reserve)
                 }
             }
-            Err(e) => (Err(e), client_headroom.max(FLOOR)),
+            Err(e) => (Err(e), client_headroom.max(FLOOR), RESERVE),
         }
     }
 
@@ -309,6 +312,14 @@ impl DaemonState {
         host_room_and_capacity_from(path)
             .ok()
             .and_then(|(_, cap)| cap)
+    }
+
+    fn min_reserve(&self) -> i128 {
+        if self.config.trust_client_room {
+            RESERVE
+        } else {
+            reserve_floor(self.host_capacity())
+        }
     }
 
     fn check_lease_caps(&self, uid: u32) -> Result<(), Response> {
@@ -378,7 +389,8 @@ impl DaemonState {
         if busy_local >= side_cap && busy_local > 0 {
             return Response::Wait;
         }
-        let (room, eff_headroom) = self.resolve_room_and_headroom(client_room, headroom);
+        let (room, eff_headroom, min_reserve) =
+            self.resolve_room_and_headroom(client_room, headroom);
         match admit_decision(
             &self.leases,
             &self.peaks,
@@ -389,6 +401,7 @@ impl DaemonState {
             wait_elapsed,
             max_wait,
             true,
+            min_reserve,
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
@@ -410,7 +423,8 @@ impl DaemonState {
         if let Err(resp) = validate_key(key).and_then(|()| self.check_lease_caps(peer.uid)) {
             return resp;
         }
-        let (room, eff_headroom) = self.resolve_room_and_headroom(client_room, headroom);
+        let (room, eff_headroom, min_reserve) =
+            self.resolve_room_and_headroom(client_room, headroom);
         match retry_admit_decision(
             &self.leases,
             &self.peaks,
@@ -420,6 +434,7 @@ impl DaemonState {
             wait_elapsed,
             max_wait,
             true,
+            min_reserve,
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
@@ -439,7 +454,8 @@ impl DaemonState {
         if let Err(resp) = validate_key(key).and_then(|()| self.check_lease_caps(peer.uid)) {
             return resp;
         }
-        let (room, eff_headroom) = self.resolve_room_and_headroom(client_room, headroom);
+        let (room, eff_headroom, min_reserve) =
+            self.resolve_room_and_headroom(client_room, headroom);
         match guarded_admit_decision(
             &self.leases,
             &self.peaks,
@@ -448,6 +464,7 @@ impl DaemonState {
             eff_headroom,
             what,
             true,
+            min_reserve,
         ) {
             Ok(expected) => self.insert_lease(peer, key, expected, now),
             Err(message) => Response::Refused { message },
@@ -565,11 +582,14 @@ impl DaemonState {
             Some(pos) => peak.max(self.leases.leases[pos].observed_peak),
             None => peak,
         };
-        let max_peak = self
-            .host_capacity()
-            .unwrap_or(FALLBACK_MAX_PEAK_CAP)
-            .max(RESERVE);
-        let bounded = effective_peak.clamp(RESERVE, max_peak);
+        let cap = self.host_capacity();
+        let min_reserve = if self.config.trust_client_room {
+            RESERVE
+        } else {
+            reserve_floor(cap)
+        };
+        let max_peak = cap.unwrap_or(FALLBACK_MAX_PEAK_CAP).max(min_reserve);
+        let bounded = effective_peak.clamp(min_reserve, max_peak);
 
         let peaks_backup = self.peaks.clone();
         if !self.peaks.peaks.contains_key(key) && self.peaks.peaks.len() >= MAX_PEAK_KEYS {
@@ -589,7 +609,7 @@ impl DaemonState {
                 self.peaks.peaks.remove(&oldest);
             }
         }
-        self.peaks.record(key, bounded, now);
+        self.peaks.record(key, bounded, min_reserve, now);
         if let Err(e) = self.save_peaks() {
             self.peaks = peaks_backup;
             return io_err_response(&e);
@@ -621,6 +641,13 @@ impl DaemonState {
             return io_err_response(&e);
         }
         Response::Ok
+    }
+}
+
+fn reserve_floor(capacity: Option<i128>) -> i128 {
+    match capacity.filter(|&c| c > 0) {
+        Some(cap) => RESERVE.min((cap / 4).max(1)),
+        None => RESERVE,
     }
 }
 
@@ -1187,7 +1214,7 @@ mod tests {
             ),
             Response::Ok
         ));
-        assert_eq!(daemon.peaks.expected("alice:apart"), Some(RESERVE));
+        assert_eq!(daemon.peaks.expected("alice:apart", RESERVE), Some(RESERVE));
         assert!(matches!(
             daemon.handle(
                 host,
@@ -1199,7 +1226,7 @@ mod tests {
             ),
             Response::Ok
         ));
-        assert_eq!(daemon.peaks.expected("host:apart"), Some(16 * G));
+        assert_eq!(daemon.peaks.expected("host:apart", RESERVE), Some(16 * G));
         assert!(matches!(
             daemon.handle(alice, Request::RecordPeak { key: "alice:apart".into(), lease_id: Some(alice_lease.clone()), peak: 8 * G }),
             Response::Error { ref kind, .. } if kind == "permission_denied"
@@ -1604,5 +1631,88 @@ mod tests {
 
         let missing = tmp.path().join("run/missing.sock");
         assert!(socket_commitments(&missing).is_err());
+    }
+
+    #[test]
+    fn socket_daemon_scales_reserve_and_floor_on_small_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        let cap: i128 = 1_000_000 * 1024;
+        fs::write(&meminfo, "MemTotal: 1000000 kB\nMemAvailable: 700000 kB\n").unwrap();
+        let mut daemon = DaemonState::open(
+            &state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo.clone()),
+            },
+        )
+        .unwrap();
+        let host = PeerCred {
+            pid: std::process::id(),
+            uid: 1000,
+        };
+        let floor = watch_floor(Some(cap), true);
+        let id = match daemon.handle(host, try_req("small:one", floor, Some(700_000 * 1024))) {
+            Response::Acquired { id } => id,
+            other => panic!("expected 1 GiB host admission, got {other:?}"),
+        };
+        assert!(matches!(
+            daemon.handle(host, try_req("small:two", floor, Some(700_000 * 1024))),
+            Response::Wait
+        ));
+        assert!(matches!(
+            daemon.handle(
+                host,
+                Request::RecordPeak {
+                    key: "small:one".into(),
+                    lease_id: Some(id.clone()),
+                    peak: 32 << 20,
+                }
+            ),
+            Response::Ok
+        ));
+        assert!(matches!(
+            daemon.handle(host, Request::Release { id }),
+            Response::Ok
+        ));
+        match daemon.handle(
+            host,
+            Request::Expected {
+                key: "small:one".into(),
+            },
+        ) {
+            Response::Expected { expected: Some(e) } => {
+                assert!(e > 0 && e < 300 << 20, "unexpected scaled reserve: {e}");
+            }
+            other => panic!("expected scaled peak, got {other:?}"),
+        }
+        let id2 = match daemon.handle(host, try_req("small:one", floor, Some(700_000 * 1024))) {
+            Response::Acquired { id } => id,
+            other => panic!("expected warm small-host admission, got {other:?}"),
+        };
+        assert!(matches!(
+            daemon.handle(host, Request::Release { id: id2 }),
+            Response::Ok
+        ));
+
+        fs::write(&meminfo, "MemTotal: 1000000 kB\nMemAvailable: 450000 kB\n").unwrap();
+        assert!(matches!(
+            daemon.handle(host, try_req("small:one", floor, Some(450_000 * 1024))),
+            Response::Wait
+        ));
+        fs::write(&meminfo, "MemTotal: 1000000 kB\nMemAvailable: 700000 kB\n").unwrap();
+        let mut none_timed = try_req("small:one", floor, None);
+        if let Request::TryAcquire {
+            ref mut wait_elapsed_ms,
+            ..
+        } = none_timed
+        {
+            *wait_elapsed_ms = 5000;
+        }
+        assert!(matches!(
+            daemon.handle(host, none_timed),
+            Response::Error { ref kind, .. } if kind == "timed_out"
+        ));
     }
 }
