@@ -14,7 +14,7 @@ let
     modules = [
       self.nixosModules.ledger
       ../examples/machine.nix
-      { burrow.ledger = { enable = true; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; } // package; }
+      { burrow.ledger = { enable = true; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; } // package; }
     ];
   }).config;
   failing = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);

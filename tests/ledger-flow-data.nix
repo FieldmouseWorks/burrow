@@ -95,7 +95,7 @@ pkgs.testers.runNixOSTest {
       package = cn;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
     };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;

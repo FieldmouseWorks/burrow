@@ -22,7 +22,7 @@ let
   switched = {
     burrow.autoland.shadow = [ "sam/reviewed" ];
     burrow.autoland.repos."sam/reviewed".review = "machine";
-    burrow.autoland.reviewer.app.slug = "sams-reviewer";
+    burrow.autoland.reviewer.app = { slug = "sams-reviewer"; accountId = 123458; };
   };
   before = machine [ ];
   after = machine [ switched ];
@@ -35,19 +35,27 @@ let
     switchedPasses = failing [ switched ] == [ ];
     beforePasses = failing [ ] == [ ];
     # A repo it reviews needs the App it posts as.
-    noApp = says "names no App for it to post as" (but { burrow.autoland.reviewer.app.slug = lib.mkForce null; });
+    noApp = says "names no App for it to post as" (but { burrow.autoland.reviewer.app = lib.mkForce { slug = null; accountId = null; }; });
+    # Its bot's id goes with its slug: the flow matches the id.
+    noId = says "slug and accountId go together" (but { burrow.autoland.reviewer.app.accountId = lib.mkForce null; });
     # An App another job on the machine posts as: the steward's, the
     # machinery's.
     stewardsApp = says "needs an App no other job on the machine posts as"
       (but { burrow.autoland.reviewer.app.slug = lib.mkForce "sams-steward"; });
     machineryApp = says "needs an App no other job on the machine posts as"
       (but { burrow.autoland.reviewer.app.slug = lib.mkForce "sam-workers"; });
+    # Or one whose bot is theirs under another slug: the id is what matches.
+    machineryId = says "needs an App no other job on the machine posts as"
+      (but { burrow.autoland.reviewer.app.accountId = lib.mkForce 3; });
     # The owner's door asking Codex in a repo the reviewer reviews.
     ownersDoor = says "the owner's door asks Codex's connector there"
       (but { burrow.autoland.askAsOwner.repos = [ "Sam/Reviewed" ]; });
     # The ledger's sync reading the reviewer's posts with Codex's adapter.
     ledgerReads = says "which can't read its posts"
-      (but { burrow.ledger.reviewAuthors = lib.mkForce [ "chatgpt-codex-connector[bot]" "sams-reviewer[bot]" ]; });
+      (but { burrow.ledger.reviewAuthors = lib.mkForce [
+        { login = "chatgpt-codex-connector[bot]"; id = 199175422; }
+        { login = "sams-reviewer[bot]"; id = 123458; }
+      ]; });
     # A value that's none of the three.
     otherValue = says "a repo's review is"
       [{ burrow.autoland.repos."sam/other".review = "Machine"; }];
@@ -64,14 +72,14 @@ in pkgs.runCommand "autoland-reviewer-check" { nativeBuildInputs = [ pkgs.jq ]; 
   done
   # The connector's repo: Codex's posts, its adapter, the owner's door.
   jq -e '.settings.reviewers == ["codex"] and .settings.review_adapter == "codex"
-    and .settings.review_authors == ["chatgpt-codex-connector[bot]"]
+    and .settings.review_authors == [{"login": "chatgpt-codex-connector[bot]", "id": 199175422}]
     and .review_ask.repos == ["sam/homelab", "sam/plain"]' $a/homelab.json >/dev/null \
     || fail "the connector's repo isn't read as the connector's: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $a/homelab.json)"
   # A repo nobody reviews waits for no one.
   jq -e '.settings.reviewers == []' $a/plain.json >/dev/null || fail "a repo whose review is none waits for a reviewer"
   # The reviewer's repo: its App's posts alone, Conary's protocol, no door.
   jq -e '.settings.reviewers == ["conary"] and .settings.review_adapter == "conary"
-    and .settings.review_authors == ["sams-reviewer[bot]"]
+    and .settings.review_authors == [{"login": "sams-reviewer[bot]", "id": 123458}]
     and (has("review_ask") | not)' $a/reviewed.json >/dev/null \
     || fail "the reviewer's repo isn't read as the reviewer's: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $a/reviewed.json)"
   # Conary's own loader takes it.

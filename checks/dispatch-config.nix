@@ -20,7 +20,7 @@ let
       self.nixosModules.ledger
       ../examples/machine.nix
       {
-        burrow.ledger = { package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; };
+        burrow.ledger = { package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 124; } ]; };
         burrow.dispatch = {
           enable = true;
           runners = {

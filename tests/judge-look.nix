@@ -121,7 +121,7 @@ pkgs.testers.runNixOSTest {
       package = cn;
       owners = [ "acme" ];
       anchorRepo = "acme/ledger";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       controllerUser = "conary-flow";
     };
     burrow.events.enable = lib.mkForce false;

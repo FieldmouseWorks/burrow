@@ -37,6 +37,14 @@ let
   # renovate_email). Without one, Renovate commits as the user, like the
   # fixes, and nothing tells them apart.
   renovateApp = config.burrow.updates.renovate.actor;
+  # An account as the flow matches it (Conary's account::Account): its
+  # login, a label, and the numeric id GitHub gave it, which is what
+  # matches. An App's bot's is its accountId, never its App id.
+  githubAccount = login: id: { inherit login id; };
+  appBot = app: githubAccount "${app.slug}[bot]" app.accountId;
+  # The bots on every repo, by REST's login and their GitHub ids.
+  dependabot = githubAccount "dependabot[bot]" 49699333;
+  renovateBot = githubAccount "renovate[bot]" 29139614;
   renovateAuthor = config.burrow.updates.renovate.gitAuthor;
   renovateMatch = if renovateAuthor == null then null else builtins.match ".*<([^>]*)>.*" renovateAuthor;
 
@@ -65,19 +73,33 @@ let
     renovateEmail = if renovateMatch == null then null else lib.head renovateMatch;
     # The address Dependabot commits as, on every repo: a commit by anyone
     # else on its branch is someone editing it (autoland/shadow.nix).
-    dependabotEmail = "49699333+dependabot[bot]@users.noreply.github.com";
+    dependabotEmail = "${toString dependabot.id}+${dependabot.login}@users.noreply.github.com";
     inherit (cfg) context rulesets;
     app = { inherit (cfg.app) id slug; };
-    inherit (cfg) authors;
+    # burrow-upkeep's: the authors by login.
+    authors = map (a: a.login) cfg.authors;
+    # The accounts the flow's settings name, each matched by its id
+    # (autoland/shadow.nix): the steward's App's bot, the machinery's and
+    # Renovate's (null without an App of their own), the bots whose PRs land
+    # on their own, and the authors.
+    accounts = {
+      steward = appBot cfg.app;
+      # The machinery's App's bot, as GitHub's record of a branch's pushes
+      # gives it, which tells a fix job's own push from anyone else's (the
+      # flow's job_login).
+      machinery = if machineApp == null then null else appBot machineApp;
+      renovate = if renovateApp == null then null else githubAccount renovateApp.login renovateApp.accountId;
+      bots = lib.unique ([ dependabot renovateBot ]
+        ++ lib.optional (machineApp != null) (appBot machineApp)
+        ++ lib.optional (renovateApp != null) (githubAccount renovateApp.login renovateApp.accountId));
+      authors = map (a: githubAccount a.login a.id) cfg.authors;
+    };
     # The bots whose PRs and comments are the authors' too, by their Apps'
     # slugs: GraphQL's logins for them, REST's without "[bot]". The
     # machinery's App posts and pushes the pipeline's Claude jobs' work,
     # and Renovate's App, when it's another, opens its PRs.
     bots = lib.unique ([ "dependabot" "renovate" ] ++ lib.optional (machineApp != null) machineApp.slug
       ++ lib.optional (renovateApp != null) renovateApp.slug);
-    # Its login as GitHub's record of a branch's pushes gives it, which
-    # tells a fix job's own push from anyone else's (the flow's job_login).
-    machineryLogin = if machineApp == null then null else "${machineApp.slug}[bot]";
     stateDir = "${stateDir}/autoland";
     # The key renovate-sweep seals its verdicts on majors with, when it
     # runs here; without it, none counts.
@@ -250,14 +272,16 @@ in
     };
 
     authors = mkOption {
-      type = types.listOf types.str;
-      example = [ "sam" ];
+      type = types.listOf (import ../lib/github-author.nix { inherit lib; });
+      example = [ { login = "sam"; id = 583231; } ];
       description = ''
         Whose PRs merge themselves once settled: you, and so your Claude
-        sessions, which push as you. Dependabot's and Renovate's Apps are
-        added, and the machinery's (burrow.github.machinery), which the
-        steward's own Claude jobs act as. Anyone else's PR gets reviewed the
-        same way and then waits for you.
+        sessions, which push as you, each a GitHub account with its numeric
+        id, which is what the flow matches (a login is a label anyone may
+        take once it's free). Dependabot's and Renovate's Apps are added,
+        and the machinery's (burrow.github.machinery), which the steward's
+        own Claude jobs act as. Anyone else's PR gets reviewed the same way
+        and then waits for you.
       '';
     };
 
@@ -664,8 +688,8 @@ in
         a PR's new tests on its base's code, burrow's shared CI's `negative`
         under its caller's job, such as "check / negative": a PR joins the
         train only once that run's attested result on the head it joins at
-        is that the tests failed there, or that it adds none to code;
-        Conary's `cn train join --negative`. Unset, none is asked for),
+        is that the tests failed there, or that it adds none to code: the
+        flow's evidence `negative`. Unset, none is asked for),
         trainFresh (true: the train's evidence counts the results of the
         machine's runners started fresh for one job, burrow.dispatch.fresh,
         beside GitHub-hosted ones, as a private repo's CI on the runners
@@ -728,7 +752,7 @@ in
     burrow.evalReserve.enable = true;
     # What the pipeline is stuck on goes to the inbox as an issue the App
     # opens.
-    burrow.proj.inbox.authors = [ { login = "${cfg.app.slug}[bot]"; id = cfg.app.accountId; } ];
+    burrow.proj.inbox.authors = [ settings.accounts.steward ];
 
     systemd.services = shadow.keys.services // shadow.renderer.services;
     systemd.paths = shadow.renderer.paths // shadow.keys.paths;
@@ -779,8 +803,9 @@ in
       - A PR in a repo whose automated work is paused waits with it: `settings allow OWNER/REPO`
         lets its PRs land again where conaryd lands the repo. Never merge one yourself or have
         anyone else do it instead.
-      - `cn flow status OWNER/REPO --config ${cfg.flowConfigs}/owner/repo.json` (lowercased) shows where
-        each open PR of a repo conaryd lands stands, changing nothing.
+      - `sudo -u ${config.burrow.ledger.flow.user} cn flow status OWNER/REPO --data ${config.burrow.ledger.flow.data} --config ${cfg.flowConfigs}/owner/repo.json`
+        (lowercased) shows where each open PR of a repo conaryd lands stands, changing nothing:
+        the flow's state is its user's to read.
     '';
   };
 }
