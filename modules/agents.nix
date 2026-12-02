@@ -185,6 +185,10 @@ let
     inherit gid;
     plugins = plugins.host;
     inherit (cfg) memory maxMemory maxVms;
+    evalReserveSocket =
+      if config.burrow.evalReserve.enable or false
+      then "/run/burrow-eval/reserve.sock"
+      else null;
     sudo = "${config.security.wrapperDir}/sudo";
     path = lib.makeBinPath [
       zfs
@@ -361,6 +365,7 @@ in
       }
     ];
 
+    burrow.evalReserve.enable = true;
     microvm.stateDir = cfg.stateDir;
     # The sandboxes' directories are microvm:kvm, and the user works in them.
     users.users.${user}.extraGroups = [ "kvm" ];
@@ -388,7 +393,8 @@ in
     # Every microvm@ here is a sandbox; give it its shares.
     systemd.services."microvm@" = {
       requires = [ "agent-shares@%i.service" ];
-      after = [ "agent-shares@%i.service" "agents-dataset.service" ];
+      wants = [ "burrow-eval-reserve.service" ];
+      after = [ "agent-shares@%i.service" "agents-dataset.service" "burrow-eval-reserve.service" ];
     };
     systemd.services."agent-shares@" = {
       description = "Shared folders for agent sandbox %i";

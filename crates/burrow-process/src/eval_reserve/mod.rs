@@ -12,7 +12,7 @@
 mod daemon;
 mod dir;
 
-pub use daemon::{DEFAULT_SOCKET, serve};
+pub use daemon::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use dir::durable_write;
 
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ const UNSHARED_FLOOR_CAP: i128 = 6 << 30;
 /// Recent peak samples kept per evaluation key.
 const PEAK_WINDOW: usize = 16;
 /// Maximum time to wait for the reservation directory flock before failing closed.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fallback age limit when a lease's owner process start time cannot be
 /// verified via `/proc/<pid>/stat` (legacy `owner_start == 0` or `hidepid`).
 const MAX_LEASE_AGE_MS: u64 = 4 * 3600 * 1000;
@@ -96,7 +96,7 @@ fn proc_field_kb(text: &str, key: &str) -> Option<i128> {
 }
 
 /// Host `MemAvailable` and `MemTotal` in bytes from `meminfo`.
-pub(super) fn host_room_and_capacity_from(meminfo: &Path) -> Result<(i128, Option<i128>), String> {
+pub fn host_room_and_capacity_from(meminfo: &Path) -> Result<(i128, Option<i128>), String> {
     let text = fs::read_to_string(meminfo).map_err(|e| format!("{}: {e}", meminfo.display()))?;
     let free = proc_field_kb(&text, "MemAvailable:")
         .ok_or_else(|| format!("{}: missing MemAvailable:", meminfo.display()))?;

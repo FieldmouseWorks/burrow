@@ -19,10 +19,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LeaseFile, LeaseRecord, NEXT_SEQ, PeakFile,
-    RESERVE, admit_decision,
+    ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LOCK_TIMEOUT, LeaseFile, LeaseRecord,
+    NEXT_SEQ, PeakFile, RESERVE, admit_decision,
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
-    durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms,
+    durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms, other_unspent,
     process_start_ticks, prune_dead, read_tree_rss_bytes, retry_admit_decision, watch_floor,
 };
 
@@ -87,18 +87,41 @@ pub(super) enum Request {
     Release {
         id: String,
     },
+    UnspentCommitments,
+}
+
+/// Live machine-wide evaluation/build reservations reported by `burrow-eval-reserve`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvalCommitments {
+    pub unspent_bytes: i128,
+    pub active_leases: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Response {
-    Expected { expected: Option<i128> },
-    Acquired { id: String },
+    Expected {
+        expected: Option<i128>,
+    },
+    Acquired {
+        id: String,
+    },
     Wait,
-    Refused { message: String },
-    Bool { value: bool },
+    Refused {
+        message: String,
+    },
+    Bool {
+        value: bool,
+    },
+    Commitments {
+        unspent_bytes: i128,
+        active_leases: usize,
+    },
     Ok,
-    Error { kind: String, message: String },
+    Error {
+        kind: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +249,10 @@ impl DaemonState {
                 value: self.leases.leases.iter().any(|l| l.id != id),
             },
             Request::Release { id } => self.handle_release(peer, &id),
+            Request::UnspentCommitments => Response::Commitments {
+                unspent_bytes: other_unspent(&self.leases),
+                active_leases: self.leases.leases.len(),
+            },
         }
     }
 
@@ -887,6 +914,26 @@ pub(super) fn send_request(
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
+/// Queries the trusted evaluation reservation coordinator at `socket_path`
+/// for live unspent memory commitments across all active leases, failing
+/// closed on any socket, permission, timeout, or protocol error.
+pub fn socket_commitments(socket_path: &Path) -> Result<EvalCommitments, String> {
+    match send_request(socket_path, &Request::UnspentCommitments, LOCK_TIMEOUT) {
+        Ok(Response::Commitments {
+            unspent_bytes,
+            active_leases,
+        }) => Ok(EvalCommitments {
+            unspent_bytes: unspent_bytes.max(0),
+            active_leases,
+        }),
+        Ok(Response::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!(
+            "unexpected coordinator response to unspent_commitments: {other:?}"
+        )),
+        Err(e) => Err(format!("{}: {e}", socket_path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1504,5 +1551,58 @@ mod tests {
             daemon.handle(host, try_req("cg:warm", 2 * G, Some(500 * G))),
             Response::Wait
         ));
+    }
+
+    #[test]
+    fn socket_commitments_reports_live_unspent_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("run/reserve.sock");
+        let state = tmp.path().join("state");
+        let _daemon = start_daemon(
+            sock.clone(),
+            state,
+            DaemonConfig {
+                trust_client_room: true,
+                meminfo_path: None,
+            },
+        );
+        assert_eq!(
+            socket_commitments(&sock).unwrap(),
+            EvalCommitments {
+                unspent_bytes: 0,
+                active_leases: 0,
+            }
+        );
+
+        let pool = Pool::at_socket(sock.clone(), "repo:commitments:apart".into());
+        let room = Ok(16 * G);
+        let req = Admit {
+            room: &room,
+            headroom: 2 * G,
+            busy_local: 0,
+            side_cap: 1,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        };
+        let lease = pool.try_acquire(&req).unwrap().unwrap();
+        assert_eq!(
+            socket_commitments(&sock).unwrap(),
+            EvalCommitments {
+                unspent_bytes: 4 * G,
+                active_leases: 1,
+            }
+        );
+
+        drop(lease);
+        assert_eq!(
+            socket_commitments(&sock).unwrap(),
+            EvalCommitments {
+                unspent_bytes: 0,
+                active_leases: 0,
+            }
+        );
+
+        let missing = tmp.path().join("run/missing.sock");
+        assert!(socket_commitments(&missing).is_err());
     }
 }

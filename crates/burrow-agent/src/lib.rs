@@ -102,6 +102,10 @@ pub struct Config {
     /// Optional maximum concurrent microVMs (`burrow.agents.maxVms`).
     #[serde(default)]
     pub max_vms: Option<usize>,
+    /// Trusted machine-wide evaluation reservation coordinator socket when
+    /// `burrow.evalReserve.enable` is on (`/run/burrow-eval/reserve.sock`).
+    #[serde(default)]
+    pub eval_reserve_socket: Option<PathBuf>,
     /// Where the programs it runs by name are: zfs, git, ssh, ssh-keygen,
     /// socat, systemctl, runuser, setpriv, bwrap, timeout, install and
     /// chown. Ahead of the PATH it was given.
@@ -229,6 +233,8 @@ pub struct Agent<'a> {
     exe: PathBuf,
     config: PathBuf,
     path: OsString,
+    #[cfg(test)]
+    pub(crate) meminfo_override: Option<PathBuf>,
 }
 
 impl<'a> Agent<'a> {
@@ -244,6 +250,8 @@ impl<'a> Agent<'a> {
             exe,
             config: config.to_owned(),
             path,
+            #[cfg(test)]
+            meminfo_override: None,
         })
     }
 

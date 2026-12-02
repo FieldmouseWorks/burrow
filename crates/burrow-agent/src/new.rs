@@ -738,7 +738,14 @@ pub(crate) mod tests {
         make_cfg.max_memory = Some(16_384);
         make_cfg.home = dir.path().join("home");
         fs::create_dir_all(&make_cfg.home).unwrap();
-        let make_agent = Agent::new(&make_cfg, Path::new("/nonexistent.json")).unwrap();
+        let meminfo = dir.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 58720256 kB\n",
+        )
+        .unwrap();
+        let mut make_agent = Agent::new(&make_cfg, Path::new("/nonexistent.json")).unwrap();
+        make_agent.meminfo_override = Some(meminfo);
         let ask = Ask {
             project: "web".into(),
             withs: Vec::new(),

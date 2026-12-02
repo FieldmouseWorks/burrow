@@ -86,7 +86,8 @@ in
   # clone deleted.
   services = agent: lib.mapAttrs' (name: _: lib.nameValuePair "agent-plugin-${name}@" {
     description = "One call of ${name}'s plugin, in a sandbox";
-    after = [ "agents-dataset.service" ];
+    after = [ "agents-dataset.service" "burrow-eval-reserve.service" ];
+    wants = [ "burrow-eval-reserve.service" ];
     restartIfChanged = false;
     serviceConfig = {
       ExecStart = "${lib.getExe agent} _plugin ${name} /run/${callDir name}";

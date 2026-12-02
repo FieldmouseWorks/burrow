@@ -13,12 +13,13 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use burrow_process::eval_reserve::{self, DEFAULT_SOCKET, EvalCommitments};
 use serde::{Deserialize, Serialize};
 
 use crate::{Agent, Config, durable_write};
 
-/// Env var overriding `/proc/meminfo` in unit tests.
-const MEMINFO_ENV: &str = "BURROW_AGENT_MEMINFO";
+const ONE_GIB: i128 = 1 << 30;
+const EIGHT_GIB: i128 = 8 << 30;
 
 /// Maximum wait for the host-wide VM admission lock before failing closed.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,11 +87,14 @@ pub fn read_mem_total_mib(path: &Path) -> Option<u64> {
     })
 }
 
-fn host_mem_total_mib() -> Option<u64> {
-    let path = std::env::var_os(MEMINFO_ENV)
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("/proc/meminfo"), PathBuf::from);
-    read_mem_total_mib(&path)
+fn host_meminfo_path<'a>(agent: &'a Agent<'a>) -> &'a Path {
+    #[cfg(test)]
+    if let Some(ref path) = agent.meminfo_override {
+        return path.as_path();
+    }
+    #[cfg(not(test))]
+    let _ = agent;
+    Path::new("/proc/meminfo")
 }
 
 /// Process start time in ticks from `/proc/{pid}/stat` (field 22), or `None`
@@ -234,16 +238,46 @@ fn list_sandbox_units(cfg: &Config) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Counts active microVMs and their reserved MiB (both live leases and active
-/// `microvm@` systemd units, deduplicated by unit name and excluding `skip_unit`).
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveVms {
+    count: usize,
+    reserved_mib: u64,
+    unspent_bytes: i128,
+}
+
+fn unit_rss_bytes(agent: &Agent, unit: &str) -> i128 {
+    let Ok(out) = agent
+        .command("systemctl")
+        .args(["show", "-p", "MainPID", "--value", "--", unit])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+    else {
+        return 0;
+    };
+    eval_reserve::read_tree_rss_bytes(pid).max(0)
+}
+
+/// Counts active microVMs, their reserved MiB, and their unfaulted RAM
+/// commitments (both live leases and active `microvm@` systemd units,
+/// deduplicated by unit name and excluding `skip_unit`).
 fn count_active(
     agent: &Agent,
     leases: &LeaseFile,
     skip_unit: Option<&str>,
-) -> Result<(usize, u64), String> {
+) -> Result<ActiveVms, String> {
     let cfg = agent.cfg;
-    let mut count = 0usize;
-    let mut reserved_mib = 0u64;
+    let mut active = ActiveVms::default();
     let mut seen_units = BTreeSet::new();
     for l in &leases.leases {
         if let Some(u) = &l.unit {
@@ -252,19 +286,30 @@ fn count_active(
             }
             seen_units.insert(u.clone());
         }
-        count += 1;
-        reserved_mib = reserved_mib.saturating_add(l.memory_mib);
+        active.count += 1;
+        active.reserved_mib = active.reserved_mib.saturating_add(l.memory_mib);
+        let configured = i128::from(l.memory_mib) << 20;
+        let mut actual = eval_reserve::read_tree_rss_bytes(l.pid).max(0);
+        if let Some(u) = &l.unit {
+            actual = actual.max(unit_rss_bytes(agent, u));
+        }
+        active.unspent_bytes = active
+            .unspent_bytes
+            .saturating_add(configured.saturating_sub(actual.min(configured)));
     }
     for unit in list_sandbox_units(cfg)? {
         if skip_unit == Some(unit.as_str()) || seen_units.contains(&unit) {
             continue;
         }
         if unit_state(agent, &unit)?.occupies_memory() {
-            count += 1;
-            reserved_mib = reserved_mib.saturating_add(cfg.memory);
+            active.count += 1;
+            active.reserved_mib = active.reserved_mib.saturating_add(cfg.memory);
+            let configured = i128::from(cfg.memory) << 20;
+            let actual = unit_rss_bytes(agent, &unit).clamp(0, configured);
+            active.unspent_bytes = active.unspent_bytes.saturating_add(configured - actual);
         }
     }
-    Ok((count, reserved_mib))
+    Ok(active)
 }
 
 fn check_fits(cfg: &Config, active_vms: usize, active_mib: u64, budget: u64) -> Result<(), String> {
@@ -288,6 +333,96 @@ fn check_fits(cfg: &Config, active_vms: usize, active_mib: u64, budget: u64) -> 
     Ok(())
 }
 
+fn probe_default_eval_socket(default_sock: &Path) -> Result<EvalCommitments, String> {
+    match fs::symlink_metadata(default_sock) {
+        Ok(_) => eval_reserve::socket_commitments(default_sock),
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(format!("cannot inspect {}: {e}", default_sock.display()))
+        }
+        Err(_) => {
+            let Some(parent) = default_sock.parent() else {
+                return Ok(EvalCommitments::default());
+            };
+            match fs::symlink_metadata(parent) {
+                Ok(_) => Err(format!(
+                    "{} exists without {}; failing closed for evaluation coordination",
+                    parent.display(),
+                    default_sock.display()
+                )),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(EvalCommitments::default()),
+                Err(e) => Err(format!("cannot inspect {}: {e}", parent.display())),
+            }
+        }
+    }
+}
+
+fn query_eval_commitments(agent: &Agent) -> Result<EvalCommitments, String> {
+    if let Some(ref sock) = agent.cfg.eval_reserve_socket {
+        return eval_reserve::socket_commitments(sock);
+    }
+    #[cfg(test)]
+    if agent.meminfo_override.is_some() {
+        return Ok(EvalCommitments::default());
+    }
+    probe_default_eval_socket(Path::new(DEFAULT_SOCKET))
+}
+
+fn host_headroom_bytes(total_bytes: Option<i128>, eval_active: bool) -> i128 {
+    if eval_active {
+        return eval_reserve::watch_floor(total_bytes, true);
+    }
+    let Some(cap) = total_bytes.filter(|&c| c > 0) else {
+        return eval_reserve::FLOOR;
+    };
+    let target = (cap / 8).clamp(ONE_GIB, EIGHT_GIB);
+    let max_reasonable = (cap / 3).max(ONE_GIB.min(cap / 2));
+    target.min(max_reasonable).max(1)
+}
+
+fn check_host_headroom(
+    cfg: &Config,
+    avail_bytes: i128,
+    total_bytes: Option<i128>,
+    eval: EvalCommitments,
+    active_vm_unspent_bytes: i128,
+) -> Result<(), String> {
+    let eval_active = eval.active_leases > 0 || eval.unspent_bytes > 0;
+    let headroom = host_headroom_bytes(total_bytes, eval_active);
+    let eval_mib = eval.unspent_bytes.max(0) >> 20;
+    let active_vm_mib = active_vm_unspent_bytes.max(0) >> 20;
+    let new_bytes = i128::from(cfg.memory) << 20;
+    let remaining = avail_bytes
+        .saturating_sub(eval.unspent_bytes.max(0))
+        .saturating_sub(active_vm_unspent_bytes.max(0))
+        .saturating_sub(new_bytes);
+    if remaining < headroom {
+        return Err(format!(
+            "cannot start microVM: {} MiB host MemAvailable minus {eval_mib} MiB evaluation commitments, {active_vm_mib} MiB active VM commitments, and {} MiB new VM leaves {} MiB, below {} MiB host headroom",
+            avail_bytes >> 20,
+            cfg.memory,
+            remaining >> 20,
+            headroom >> 20,
+        ));
+    }
+    Ok(())
+}
+
+fn check_admits_under_lock(
+    agent: &Agent,
+    leases: &LeaseFile,
+    unit: Option<&str>,
+) -> Result<(), String> {
+    let cfg = agent.cfg;
+    let (avail_bytes, total_bytes) =
+        eval_reserve::host_room_and_capacity_from(host_meminfo_path(agent))?;
+    let total_mib = total_bytes.and_then(|b| u64::try_from(b >> 20).ok());
+    let budget = budget_mib(cfg, total_mib)?;
+    let active = count_active(agent, leases, unit)?;
+    check_fits(cfg, active.count, active.reserved_mib, budget)?;
+    let eval = query_eval_commitments(agent)?;
+    check_host_headroom(cfg, avail_bytes, total_bytes, eval, active.unspent_bytes)
+}
+
 /// Pre-checks whether one more microVM fits inside the host's budget without
 /// acquiring a lease (used before creating a ZFS clone).
 pub fn check(agent: &Agent, unit: Option<&str>) -> Result<(), String> {
@@ -308,9 +443,7 @@ fn check_with_timeout(agent: &Agent, unit: Option<&str>, timeout: Duration) -> R
     if leases.leases.len() != before {
         save_leases(&cfg.root, &leases)?;
     }
-    let budget = budget_mib(cfg, host_mem_total_mib())?;
-    let (active_vms, active_mib) = count_active(agent, &leases, unit)?;
-    check_fits(cfg, active_vms, active_mib, budget)
+    check_admits_under_lock(agent, &leases, unit)
 }
 
 /// Admits one microVM under the host-wide lock and returns an RAII lease.
@@ -336,9 +469,7 @@ fn acquire_with_timeout(
     let _lock = open_vm_lock_timeout(&cfg.root, timeout)?;
     let mut leases = load_leases(&cfg.root)?;
     leases.leases.retain(lease_alive);
-    let budget = budget_mib(cfg, host_mem_total_mib())?;
-    let (active_vms, active_mib) = count_active(agent, &leases, unit)?;
-    check_fits(cfg, active_vms, active_mib, budget)?;
+    check_admits_under_lock(agent, &leases, unit)?;
     let pid = std::process::id();
     let start_ticks = process_start_ticks(pid).unwrap_or(0);
     let id = format!("vm-{pid}-{}", NEXT_LEASE.fetch_add(1, Ordering::Relaxed));
@@ -361,6 +492,93 @@ mod tests {
     use super::*;
     use crate::new::tests::config;
     use crate::sandbox;
+
+    fn mock_meminfo(dir: &Path, total_mib: u64, avail_mib: u64) -> PathBuf {
+        let path = dir.join("meminfo");
+        fs::write(
+            &path,
+            format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                total_mib * 1024,
+                avail_mib * 1024
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn test_agent<'a>(cfg: &'a Config, meminfo: &Path) -> Agent<'a> {
+        let mut agent = Agent::new(cfg, Path::new("/nonexistent.json")).unwrap();
+        agent.meminfo_override = Some(meminfo.to_path_buf());
+        agent
+    }
+
+    struct MockEvalSocket {
+        path: PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockEvalSocket {
+        fn start(path: PathBuf, unspent_bytes: i128, active_leases: usize) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                            let mut req = String::new();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            if reader.read_line(&mut req).is_ok() {
+                                assert!(
+                                    req.trim() == "\"unspent_commitments\"",
+                                    "unexpected request: {req:?}"
+                                );
+                                let reply = format!(
+                                    "{{\"commitments\":{{\"unspent_bytes\":{unspent_bytes},\"active_leases\":{active_leases}}}}}\n"
+                                );
+                                let _ = stream.write_all(reply.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                path,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockEvalSocket {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 
     #[test]
     fn budget_caps_62g_host_below_unguarded_16x8g_and_fits_6g_vm_test() {
@@ -390,10 +608,11 @@ mod tests {
     #[test]
     fn leases_enforce_host_memory_and_max_vms_and_prune_dead_pids() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let mut cfg = config(dir.path());
         cfg.memory = 8192;
         cfg.max_memory = Some(16_384); // room for 2 VMs
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
 
         let l1 = acquire(&agent, None).unwrap();
         let l2 = acquire(&agent, None).unwrap();
@@ -409,7 +628,7 @@ mod tests {
         // Explicit max_vms cap is enforced even when memory has room.
         cfg.max_memory = Some(65_536);
         cfg.max_vms = Some(1);
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
         let only = acquire(&agent, None).unwrap();
         let err = acquire(&agent, None)
             .err()
@@ -435,6 +654,7 @@ mod tests {
     #[test]
     fn running_systemd_sandboxes_count_toward_vm_memory_budget() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         burrow_test::executable(
@@ -450,7 +670,7 @@ mod tests {
         let sb_dir = cfg.root.join("web-1");
         fs::create_dir_all(&sb_dir).unwrap();
         fs::write(sb_dir.join(sandbox::PROJECT), "web\n").unwrap();
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
 
         // Starting a new VM (plugin or second sandbox) is refused while web-1 is active.
         let err = acquire(&agent, None)
@@ -464,10 +684,11 @@ mod tests {
     #[test]
     fn corrupt_or_unreadable_lease_file_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let mut cfg = config(dir.path());
         cfg.memory = 8192;
         cfg.max_memory = Some(16_384);
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
 
         fs::create_dir_all(&cfg.root).unwrap();
         let lease_path = cfg.root.join(".vm-leases.json");
@@ -498,10 +719,11 @@ mod tests {
     #[test]
     fn vm_admission_lock_wait_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let mut cfg = config(dir.path());
         cfg.memory = 8192;
         cfg.max_memory = Some(16_384);
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
 
         fs::create_dir_all(&cfg.root).unwrap();
         let lock_path = cfg.root.join(".vm-lock");
@@ -531,6 +753,7 @@ mod tests {
     #[test]
     fn systemd_query_failures_and_transitioning_states_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let mut cfg = config(dir.path());
@@ -542,7 +765,7 @@ mod tests {
             fs::create_dir_all(&sb).unwrap();
             fs::write(sb.join(sandbox::PROJECT), "web\n").unwrap();
         }
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
         let systemctl = bin.join("systemctl");
 
         // Subcase 1: systemctl bus/manager error (exit 1) must fail closed for both check & acquire.
@@ -609,7 +832,7 @@ mod tests {
 
         // Subcase 5: exec error (missing systemctl on PATH) must fail closed.
         fs::remove_file(&systemctl).unwrap();
-        let mut no_systemd = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let mut no_systemd = test_agent(&cfg, &meminfo);
         no_systemd.path = std::ffi::OsString::from(&bin);
         let err = check(&no_systemd, None).expect_err("exec error must fail check");
         assert!(err.contains("cannot query systemd state"), "{err}");
@@ -618,6 +841,7 @@ mod tests {
     #[test]
     fn active_unit_counts_even_with_plugin_marker_or_missing_project() {
         let dir = tempfile::tempdir().unwrap();
+        let meminfo = mock_meminfo(dir.path(), 65_536, 57_344);
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         burrow_test::executable(
@@ -634,7 +858,7 @@ mod tests {
         fs::create_dir_all(&sb_dir).unwrap();
         fs::write(sb_dir.join(sandbox::PROJECT), "web\n").unwrap();
         fs::write(sb_dir.join(sandbox::PLUGIN), "spoofed\n").unwrap();
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
 
         let err = acquire(&agent, None)
             .err()
@@ -653,7 +877,115 @@ mod tests {
         fs::create_dir_all(&plugin_dir).unwrap();
         fs::write(plugin_dir.join(sandbox::PLUGIN), "real-plugin\n").unwrap();
         cfg.max_memory = Some(16_384);
-        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let agent = test_agent(&cfg, &meminfo);
         drop(acquire(&agent, None).expect("inactive plugin clone must not block 2nd slot"));
+    }
+
+    #[test]
+    fn host_headroom_and_eval_commitments_block_vm_admission_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let low_mem = mock_meminfo(dir.path(), 63_000, 14_000);
+        let mut cfg = config(dir.path());
+        cfg.memory = 8192;
+        let agent = test_agent(&cfg, &low_mem);
+        assert!(check(&agent, None).unwrap_err().contains("host headroom"));
+        assert!(
+            acquire(&agent, None)
+                .err()
+                .unwrap()
+                .contains("host headroom")
+        );
+
+        cfg.max_memory = Some(32_768);
+        assert!(
+            check(&test_agent(&cfg, &low_mem), None)
+                .unwrap_err()
+                .contains("host headroom")
+        );
+        cfg.max_memory = None;
+
+        let room_mem = mock_meminfo(dir.path(), 63_000, 20_000);
+        check(&test_agent(&cfg, &room_mem), None).unwrap();
+
+        let sock = dir.path().join("run/reserve.sock");
+        let srv = MockEvalSocket::start(sock.clone(), 10 << 30, 2);
+        cfg.eval_reserve_socket = Some(sock.clone());
+        let eval_agent = test_agent(&cfg, &room_mem);
+        assert!(
+            check(&eval_agent, None)
+                .unwrap_err()
+                .contains("evaluation commitments")
+        );
+        assert!(
+            acquire(&eval_agent, None)
+                .err()
+                .unwrap()
+                .contains("evaluation commitments")
+        );
+        assert_eq!(
+            probe_default_eval_socket(&sock).unwrap(),
+            EvalCommitments {
+                unspent_bytes: 10 << 30,
+                active_leases: 2,
+            }
+        );
+
+        drop(srv);
+        assert!(
+            probe_default_eval_socket(&sock)
+                .unwrap_err()
+                .contains("exists without")
+        );
+        let absent = dir.path().join("absent/reserve.sock");
+        assert_eq!(
+            probe_default_eval_socket(&absent).unwrap(),
+            EvalCommitments::default()
+        );
+        cfg.eval_reserve_socket = Some(absent);
+        assert!(check(&test_agent(&cfg, &room_mem), None).is_err());
+
+        cfg.eval_reserve_socket = None;
+        cfg.max_memory = Some(16_384);
+        let corrupt = dir.path().join("corrupt-meminfo");
+        fs::write(&corrupt, "MemTotal: 67108864 kB\n").unwrap();
+        assert!(check(&test_agent(&cfg, &corrupt), None).is_err());
+        assert!(acquire(&test_agent(&cfg, &dir.path().join("missing-meminfo")), None).is_err());
+    }
+
+    #[test]
+    fn concurrent_vm_leases_count_unfaulted_ram_and_6g_host_fits_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem62 = mock_meminfo(dir.path(), 63_000, 20_000);
+        let mut cfg = config(dir.path());
+        cfg.memory = 8192;
+        let agent = test_agent(&cfg, &mem62);
+        let l1 = acquire(&agent, None).unwrap();
+        let err = acquire(&agent, None)
+            .err()
+            .expect("2nd concurrent 8G VM must exceed host headroom");
+        assert!(err.contains("active VM commitments"), "{err}");
+        drop(l1);
+        drop(acquire(&agent, None).expect("slot reopens after lease drop"));
+
+        let mem6 = mock_meminfo(dir.path(), 5_850, 4_900);
+        let mut cfg6 = config(dir.path());
+        cfg6.memory = 1536;
+        let agent6 = test_agent(&cfg6, &mem6);
+        let s1 = acquire(&agent6, None).unwrap();
+        let s2 = acquire(&agent6, None).unwrap();
+        let err = acquire(&agent6, None)
+            .err()
+            .expect("3rd 1.5G VM must hit 6G budget");
+        assert!(err.contains("VM memory budget"), "{err}");
+        drop(s1);
+        drop(s2);
+
+        let sock = dir.path().join("reserve6.sock");
+        let _srv = MockEvalSocket::start(sock.clone(), 4 << 30, 1);
+        cfg6.eval_reserve_socket = Some(sock);
+        let err = acquire(&test_agent(&cfg6, &mem6), None)
+            .err()
+            .expect("active evaluation commitments must block VM on 6G host");
+        assert!(err.contains("evaluation commitments"), "{err}");
     }
 }
