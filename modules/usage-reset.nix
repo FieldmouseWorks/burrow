@@ -26,6 +26,8 @@ let
     inherit (cfg) below;
     inherit meters;
     stateDir = dir;
+    # Below `jobs` a pass does nothing (crates/burrow-usage-reset).
+    pipeline = config.burrow.pipeline.file;
     notify = lib.optionalString (config.burrow.tools ? notify) (lib.getExe config.burrow.tools.notify);
   });
 in

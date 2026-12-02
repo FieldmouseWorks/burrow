@@ -255,6 +255,7 @@ mod tests {
     fn settings(d: &Path) -> burrow_settings::Config {
         burrow_settings::Config {
             overlay: d.join("settings/overlay.json"),
+            pipeline: crate::config::tests::JOBS.into(),
             ..Default::default()
         }
     }

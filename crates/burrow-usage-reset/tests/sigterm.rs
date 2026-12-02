@@ -6,6 +6,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use burrow_settings::pipeline::Level;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::json;
 
@@ -59,6 +60,7 @@ fn setup(d: &Path) -> Fixture {
         format!("#!/bin/sh\necho \"$*\" >>'{}'\n", notify_log.display()),
     );
 
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), Level::Jobs).unwrap();
     let cfg = d.join("config.json");
     fs::write(
         &cfg,
@@ -69,6 +71,7 @@ fn setup(d: &Path) -> Fixture {
             "stateDir": state_dir,
             "meters": meters_dir,
             "notify": notify,
+            "pipeline": d.join("pipeline.json"),
         })
         .to_string(),
     )
@@ -83,6 +86,27 @@ fn setup(d: &Path) -> Fixture {
         refreshed,
         notify_log,
         cfg,
+    }
+}
+
+// Below `jobs` a pass does nothing: claude never starts, nothing is told,
+// and it exits clean, so its unit isn't failed.
+#[test]
+fn below_jobs_no_pass_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let f = setup(d);
+    for level in [Level::Off, Level::Review] {
+        burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
+        let out = Command::new(burrow_test::program!("burrow-usage-reset"))
+            .env("USAGE_RESET_CONFIG", &f.cfg)
+            .env("CLAUDE_CONFIG_DIR", &f.config_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{level}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(&format!("the pipeline is at {level}")), "{said}");
+        assert!(!f.ready.exists() && !f.notify_log.exists(), "{level}");
     }
 }
 

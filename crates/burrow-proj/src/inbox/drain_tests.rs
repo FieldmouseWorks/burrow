@@ -639,6 +639,7 @@ fn paused_ready_issues_wait_without_relabelling() {
         .unwrap();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         allowed: vec!["sam/game".into(), "sam/burrow".into()],
         pipeline_repos: vec!["sam/box".into(), "sam/burrow".into()],
         ..Default::default()
@@ -675,6 +676,7 @@ fn paused_records_keep_results_without_holding_shared_capacity() {
     fs::write(drained.join(files::File::Job), "s1\n").unwrap();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         allowed: vec!["sam/game".into(), "sam/burrow".into()],
         pipeline_repos: vec!["sam/box".into(), "sam/burrow".into()],
         ..Default::default()

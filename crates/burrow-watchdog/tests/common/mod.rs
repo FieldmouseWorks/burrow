@@ -141,11 +141,15 @@ impl Machine {
             dir.path().join("steward.json"),
             dir.path().join("line.json"),
         );
+        // The pipeline at `jobs`: every layer runs, its job escalations too.
+        let level = burrow_settings::pipeline::Level::Jobs;
+        burrow_settings::pipeline::seed(&dir.path().join("pipeline.json"), level).unwrap();
         let cfg = Config {
             settings: Some(burrow_settings::Config {
                 overlay: dir.path().join("overlay.json"),
                 allowed: vec!["sam/r".into(), "sam/q".into()],
                 pipeline_repos: vec!["sam/r".into()],
+                pipeline: dir.path().join("pipeline.json"),
                 ..Default::default()
             }),
             state_dir: state,

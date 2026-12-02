@@ -19,6 +19,9 @@ pub struct Config {
     pub deliveries: bool,
     pub kick_port: u16,
     pub handlers: BTreeMap<String, Handler>,
+    /// The pipeline switch (modules/pipeline.nix): below a handler's layer
+    /// none of its passes starts. Every config names it.
+    pub pipeline: PathBuf,
     /// Who lands each repo's PRs (Conary#313): none, the steward lands
     /// every repo's and nothing goes to conaryd.
     #[serde(default)]
@@ -26,11 +29,15 @@ pub struct Config {
 }
 
 impl Config {
-    /// Hand the landing record to the handlers that need it (`landing`).
+    /// Hand the landing record to the handlers that need it (`landing`),
+    /// and the switch to every handler.
     pub fn wire(mut self) -> Self {
         let record = self.landing.as_ref().map(|l| l.record.clone());
-        for h in self.handlers.values_mut().filter(|h| h.landing) {
-            h.record = record.clone();
+        for h in self.handlers.values_mut() {
+            h.pipeline = self.pipeline.clone();
+            if h.landing {
+                h.record = record.clone();
+            }
         }
         self
     }
@@ -41,6 +48,14 @@ impl Config {
 pub struct Handler {
     pub events: Vec<String>,
     pub unit: String,
+    /// Its pipeline layer (modules/events.nix, from its unit's): below it,
+    /// none of its passes starts, however it was asked for (a delivery, a
+    /// kick, a wake-up, the start's catch-up). Every config says it.
+    pub layer: burrow_settings::pipeline::Layer,
+    /// The switch (the config's `pipeline`), set by Config::wire. Unset,
+    /// it reads as `off`, which runs only an essential handler.
+    #[serde(skip)]
+    pub pipeline: PathBuf,
     #[serde(default)]
     pub wake: Option<PathBuf>,
     #[serde(default)]
@@ -124,6 +139,12 @@ impl Handler {
             (Some(record), true) => crate::landing::steward_holds(record, repo),
             _ => true,
         }
+    }
+
+    /// Why none of its passes may start now: the level is below its layer.
+    /// Read at each pass's start, so a change of level needs no restart.
+    pub fn held(&self) -> Option<String> {
+        burrow_settings::pipeline::admit(&self.pipeline, self.layer).err()
     }
 
     /// Whether this delivery (its repo already checked) starts the
@@ -639,8 +660,8 @@ mod tests {
     #[test]
     fn config() {
         let cfg: super::Config = serde_json::from_value(json!({
-            "kickPort": 8788, "deliveries": false,
-            "handlers": {"update": {"events": ["push"], "unit": "remi-update", "wake": null, "ownStatuses": [], "ownLabels": [],
+            "kickPort": 8788, "pipeline": "", "deliveries": false,
+            "handlers": {"update": {"events": ["push"], "unit": "remi-update", "layer": "essential", "wake": null, "ownStatuses": [], "ownLabels": [],
                                     "perRepo": false, "repos": ["sam/r"], "pushes": "default", "branches": null,
                                     "issueTitles": null, "issueDir": null, "yieldTo": null}}
         }))
@@ -652,9 +673,12 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<super::Handler>(
-                json!({"events": [], "unit": "u", "pushes": "some"})
+                json!({"events": [], "unit": "u", "layer": "essential", "pushes": "some"})
             )
             .is_err()
         );
+        // A handler that doesn't say its layer is no handler: none is
+        // assumed essential.
+        assert!(serde_json::from_value::<super::Handler>(json!({"events": [], "unit": "u"})).is_err());
     }
 }

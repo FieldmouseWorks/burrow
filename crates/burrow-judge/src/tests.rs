@@ -75,6 +75,7 @@ fn config_with(dir: &Path, key: serde_json::Value) -> Config {
     Config {
         socket: dir.join("judge.sock"),
         controller: "flow".into(),
+        pipeline: std::path::PathBuf::new(),
         producer: PRODUCER.into(),
         credential: "judge-key".into(),
         seal: "judge-seal".into(),
@@ -215,7 +216,7 @@ fn producer(dir: &Path, w: &World, judges: Scripted) -> Producer {
 /// socket, through the plugin, as the flow asks.
 fn through_socket(dir: &Path, p: Producer, request: &Request) -> Result<Value, String> {
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&dir.join("judge.sock"), me).unwrap();
+    let server = Server::bind(&dir.join("judge.sock"), me, burrow_producer::serve::Gate::open()).unwrap();
     let serving = thread::spawn(move || {
         server
             .once(&move |request, work: &Work| p.handle(request, work))
@@ -284,7 +285,7 @@ fn ask_with(
 ) -> Result<Value, String> {
     let socket = dir.join("ask.sock");
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&socket, me).unwrap();
+    let server = Server::bind(&socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let mut line = serde_json::to_vec(request).unwrap();
     line.push(b'\n');
     let client = thread::spawn(move || {

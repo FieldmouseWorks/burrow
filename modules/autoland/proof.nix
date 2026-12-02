@@ -118,6 +118,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer;
         credential = "proof-key";
         flow = autoland.flowConfigs;

@@ -9,6 +9,7 @@ fn queued_automation_reloads_scope_and_explicitly_vacates_sorting() {
     cfg.projects = tmp.path().to_path_buf();
     let settings = burrow_settings::Config {
         overlay: tmp.path().join("overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         allowed: vec!["sam/box".into(), "sam/web".into()],
         pipeline_repos: vec!["sam/box".into()],
         ..Default::default()
@@ -968,4 +969,45 @@ fn a_proj_with_a_successor_leaves_adoption_to_it_without_waiting_on_its_lock() {
     lock.lock().unwrap();
     crate::waits::rewatch_all(&cfg);
     assert!(!jobs.join(".waits-held/.adopted").exists());
+}
+
+// Below a job's layer it's denied, whatever it is but manual (docs/CANON.md,
+// The pipeline switch): a local or sorting one below `jobs`, a fix the
+// broker started (`proofs`) below `proofs`; a level that can't be read is
+// `off`. A manual one never is, and the level's raise lets each back.
+#[test]
+fn the_level_denies_automated_work_below_its_layer() {
+    use crate::policy::{Identity, Kind, bind_in, denied};
+    use burrow_settings::pipeline::{Layer, Level, seed};
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let pipeline = tmp.path().join("pipeline.json");
+    cfg.settings = Some(burrow_settings::Config {
+        overlay: tmp.path().join("overlay.json"),
+        pipeline: pipeline.clone(),
+        allowed: vec!["sam/box".into()],
+        ..Default::default()
+    });
+    let box_ = || Identity::Repository("sam/box".into());
+    let made = [
+        ("local", Identity::Local, Kind::Automated, Layer::Jobs),
+        ("sorting", box_(), Kind::Sorting, Layer::Jobs),
+        ("fix", box_(), Kind::Automated, Layer::Proofs),
+        ("manual", box_(), Kind::Manual, Layer::Jobs),
+    ]
+    .map(|(id, identity, kind, layer)| {
+        let job = Job::new(&cfg, id);
+        fs::create_dir_all(&job.dir).unwrap();
+        bind_in(&job, identity, kind, layer).unwrap();
+        job
+    });
+    let denials = || made.each_ref().map(denied);
+    assert_eq!(denials(), [true, true, true, false], "never set");
+    seed(&pipeline, Level::Review).unwrap();
+    assert_eq!(denials(), [true, true, false, false], "review");
+    fs::write(&pipeline, "{").unwrap();
+    assert_eq!(denials(), [true, true, true, false], "unreadable");
+    seed(&pipeline, Level::Jobs).unwrap();
+    assert_eq!(denials(), [false, false, false, false], "jobs");
 }

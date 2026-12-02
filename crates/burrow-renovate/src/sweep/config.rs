@@ -32,6 +32,9 @@ pub struct Config {
     /// `steward` and seal v1. None where nothing hands landing over (no
     /// autoland): every repo the steward's.
     pub landing: Option<PathBuf>,
+    /// The pipeline switch (modules/pipeline.nix): below `jobs` no pass
+    /// (its seal key, `--key`, is the flow's and made at any level).
+    pub pipeline: PathBuf,
     /// The flow's configurations (burrow.autoland.flowConfigs), one a repo
     /// (`OWNER/NAME.json`, lowercased): where a repo the landing record
     /// gives conaryd takes its proofs from. None where there's no flow

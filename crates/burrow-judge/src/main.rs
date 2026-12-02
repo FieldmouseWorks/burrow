@@ -9,7 +9,8 @@ use burrow_judge::look::Looks;
 use burrow_judge::producer::{GitHub, Producer, seal_key};
 use burrow_judge::worker::Worker;
 use burrow_judge::{Config, conary, plugin};
-use burrow_producer::serve::{Controller, Server, Work};
+use burrow_producer::serve::{Controller, Gate, Server, Work};
+use burrow_settings::pipeline::Layer;
 use burrow_producer::sign::Signer;
 use burrow_producer::units::Systemd;
 use std::path::Path;
@@ -74,7 +75,13 @@ fn serve_producer(cfg: Config) -> Result<(), String> {
     let signer = Signer::load(&cfg.producer, &cfg.credential)?;
     let seal = seal_key(&cfg.seal)?;
     let controller = Controller::named(&cfg.controller)?;
-    let server = Server::bind(&cfg.socket, controller)
+    // The judge is in `review`: below it, no request.
+    let gate = Gate {
+        pipeline: cfg.pipeline.clone(),
+        layer: Layer::Review,
+    };
+    gate.admit()?;
+    let server = Server::bind(&cfg.socket, controller, gate)
         .map_err(|e| format!("{}: {e}", cfg.socket.display()))?;
     let gh = cfg.gh.clone();
     let github: GitHub = Box::new(move || {

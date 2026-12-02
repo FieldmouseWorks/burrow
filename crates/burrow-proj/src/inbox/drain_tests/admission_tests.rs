@@ -7,6 +7,7 @@ fn opt_in_and_pipeline_scope_gate_the_real_drain() {
     let pipeline = found("sam/box", 8, "sam", &["ready"], "2026-11-01T00:00:00Z");
     let settings = burrow_settings::Config {
         overlay: b.path("settings-overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         allowed: vec!["sam/box".into()],
         pipeline_repos: vec!["sam/box".into()],
         ..Default::default()
@@ -48,6 +49,7 @@ fn an_unlisted_repo_can_still_be_triaged() {
     let mut b = Box::new();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("settings-overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         ..Default::default()
     });
     assert!(b.cfg.paused("sam/box"));

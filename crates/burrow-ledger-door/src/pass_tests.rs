@@ -13,6 +13,7 @@ fn config() -> Config {
         authors: vec![burrow_github::fake::author("Sam")],
         host: "box".into(),
         cn: "/bin/cn".into(),
+        pipeline: std::path::PathBuf::new(),
     }
 }
 

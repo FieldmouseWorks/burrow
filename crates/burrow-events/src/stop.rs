@@ -113,7 +113,7 @@ mod tests {
         std::fs::create_dir(&told).unwrap();
         std::fs::write(told.join("sam-r"), "7\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
@@ -240,7 +240,7 @@ mod tests {
         std::fs::create_dir(&told).unwrap();
         std::fs::write(told.join("stale"), "99\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
@@ -302,7 +302,7 @@ mod tests {
         std::fs::create_dir(&told).unwrap();
         std::fs::write(told.join("stale"), "99\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
@@ -398,7 +398,7 @@ mod tests {
         std::fs::create_dir(&told).unwrap();
         std::fs::write(told.join("sam-r"), "7\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
@@ -465,7 +465,7 @@ mod tests {
         std::fs::write(told.join("sam-r"), "7\n").unwrap();
         std::fs::write(told.join("stale"), "99\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));
@@ -531,7 +531,7 @@ mod tests {
         std::fs::write(told.join("sam-r"), "7\n").unwrap();
         std::fs::write(told.join("stale"), "99\n").unwrap();
         let handler: Handler = serde_json::from_value(
-            json!({"events": ["issues"], "unit": "proj-inbox", "issueDir": told}),
+            json!({"events": ["issues"], "unit": "proj-inbox", "layer": "essential", "issueDir": told}),
         )
         .unwrap();
         let handlers: Handlers = Arc::new(BTreeMap::from([("inbox".to_owned(), handler)]));

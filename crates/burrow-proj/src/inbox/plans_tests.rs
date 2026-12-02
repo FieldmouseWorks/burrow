@@ -838,6 +838,7 @@ fn unlisted_repositories_sort_but_never_offer_children() {
     let (mut b, parent, _) = parent_fixture();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("settings-overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         ..Default::default()
     });
     let before = b.log();

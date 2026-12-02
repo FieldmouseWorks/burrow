@@ -84,7 +84,13 @@ pub struct Decision {
     /// work is allowed, whatever the repo's own setting, and a reader's
     /// exceptions (local work, sorting) answer to it first.
     pub level: pipeline::Level,
+    /// Whether the repo's jobs-layer automated work may move: the level is
+    /// `jobs` and the repo's own setting lets it.
     pub allowed: bool,
+    /// The repo's own setting, apart from the level: what work of a lower
+    /// layer (a fix the broker started, in `proofs`) answers to beside it
+    /// ([`Decision::admits`]).
+    pub permitted: bool,
     pub retry_at: Option<i64>,
     pub vacate: bool,
     /// The repo's PRs handed to the steward while it was paused, before it
@@ -93,6 +99,14 @@ pub struct Decision {
     /// Who holds the repo's landing now: conaryd lands nothing unless it's
     /// `owner` with no handover under way.
     pub landing: landing::Holding,
+}
+
+impl Decision {
+    /// Whether automated work of LAYER may move in the repo: its layer runs
+    /// at the level, and the repo's own setting lets it.
+    pub fn admits(&self, layer: pipeline::Layer) -> bool {
+        layer.runs_at(self.level) && self.permitted
+    }
 }
 
 /// One PR a trusted request handed to the steward despite its repo's pause,
@@ -173,10 +187,12 @@ impl Snapshot {
         // The level first: below `jobs` nothing automated is admitted, and
         // no per-repo allow or scope can say otherwise.
         let jobs = self.level.admits(pipeline::Level::Jobs);
-        let allowed = jobs && self.repo_allowed(repo);
+        let permitted = self.repo_allowed(repo);
+        let allowed = jobs && permitted;
         Decision {
             level: self.level,
             allowed,
+            permitted,
             vacate: self.state.repos.get(&repo.to_ascii_lowercase()) == Some(&false)
                 || (self.state.pipeline_until.is_some_and(|t| t > self.at)
                     && !self

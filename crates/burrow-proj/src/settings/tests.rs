@@ -217,6 +217,7 @@ fn admission_reads_the_one_overlay_and_writes_without_a_tracked_document() {
     let (d, mut cfg) = crate::usage::tests::rig();
     let policy = burrow_settings::Config {
         overlay: d.path().join("overlay.json"),
+        pipeline: crate::config::tests::JOBS.into(),
         allowed: vec!["sam/kept".into()],
         pipeline_repos: vec!["sam/pipeline".into()],
         ..Default::default()

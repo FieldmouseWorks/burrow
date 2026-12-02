@@ -42,6 +42,9 @@ pub struct Config {
     pub host: String,
     /// `cn`, on the ledger, as its writers run it.
     pub cn: PathBuf,
+    /// The pipeline switch (modules/pipeline.nix): below `train`, whose
+    /// flow lands what an undo opens, no pass.
+    pub pipeline: PathBuf,
 }
 
 /// The mark on the door's own comments.

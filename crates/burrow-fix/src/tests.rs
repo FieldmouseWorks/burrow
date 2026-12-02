@@ -231,6 +231,7 @@ fn config(dir: &std::path::Path) -> Config {
     Config {
         socket: dir.join("fix.sock"),
         controller: "flow".into(),
+        pipeline: std::path::PathBuf::new(),
         settings: settings(dir),
         proj: vec!["proj".into()],
         jobs: dir.join("jobs"),
@@ -281,7 +282,7 @@ impl Rig {
     /// Serve `n` connections in the background.
     fn serve(&self, n: usize) -> thread::JoinHandle<()> {
         let me = Controller(rustix::process::getuid().as_raw());
-        let server = Server::bind(&self.cfg.socket, me).unwrap();
+        let server = Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
         let broker = self.broker.clone();
         thread::spawn(move || {
             let handler = |r: Request, w: &burrow_producer::serve::Work| broker.handle(r, w);
@@ -295,7 +296,7 @@ impl Rig {
     /// test.
     fn serve_all(&self) {
         let me = Controller(rustix::process::getuid().as_raw());
-        let server = Server::bind(&self.cfg.socket, me).unwrap();
+        let server = Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
         let broker = self.broker.clone();
         thread::spawn(move || {
             server.serve(move |r: Request, w: &burrow_producer::serve::Work| broker.handle(r, w))

@@ -4,7 +4,8 @@
 //! the App its gh is. `burrow-proof-plugin choice`: what the flow's
 //! configuration asks it to run with (its `execution`), as JSON: its engine,
 //! a program's, with no model or effort.
-use burrow_producer::serve::{Controller, Server, Work};
+use burrow_producer::serve::{Controller, Gate, Server, Work};
+use burrow_settings::pipeline::Layer;
 use burrow_producer::sign::Signer;
 use burrow_producer::units::Systemd;
 use burrow_proof::plugin::{Config, plugin};
@@ -31,7 +32,14 @@ fn main() -> ExitCode {
             "producer" => {
                 let signer = Signer::load(&cfg.producer, &cfg.credential)?;
                 let controller = Controller::named(&cfg.controller)?;
-                let server = Server::bind(&cfg.socket, controller)
+                // The proof producer is in `proofs`: below it, neither its
+                // restart's reconcile nor any request.
+                let gate = Gate {
+                    pipeline: cfg.pipeline.clone(),
+                    layer: Layer::Proofs,
+                };
+                gate.admit()?;
+                let server = Server::bind(&cfg.socket, controller, gate)
                     .map_err(|e| format!("{}: {e}", cfg.socket.display()))?;
                 let gh = cfg.gh.clone();
                 let github: GitHub = Box::new(move || {

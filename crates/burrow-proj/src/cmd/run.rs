@@ -63,6 +63,9 @@ pub struct New {
     pub effort: Option<String>,
     /// The kind of work it is, which picks its engine (Config::roles).
     pub role: Option<String>,
+    /// The pipeline layer its automated work is in (`--layer`): `jobs`
+    /// unless its starter says.
+    pub layer: Option<burrow_settings::pipeline::Layer>,
 }
 
 /// A --key: what a starter names a job by before it has its id, so it can
@@ -314,6 +317,19 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                 new.since = Some(t.to_owned());
                 i += 1;
             }
+            Some("--layer") => {
+                only_run("--layer: the job's own is kept")?;
+                use burrow_settings::pipeline::Layer;
+                let layer = match value {
+                    Some("train") => Layer::Train,
+                    Some("proofs") => Layer::Proofs,
+                    Some("review") => Layer::Review,
+                    Some("jobs") => Layer::Jobs,
+                    _ => return Err(Fail::new(2, "proj run --layer train|proofs|review|jobs")),
+                };
+                new.layer = Some(layer);
+                i += 1;
+            }
             Some("--role") => {
                 only_run("--role: the job's own is kept")?;
                 let r = value
@@ -391,7 +407,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
         }
         id.to_owned()
     } else {
-        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--role NAME] PROJECT \"task\"";
+        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--role NAME] [--layer LAYER] PROJECT \"task\"";
         let p = arg(args, i, usage)?;
         arg(args, i + 1, usage)?;
         if new.join && new.key.is_none() {
@@ -605,10 +621,11 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     } else {
         task.to_owned()
     };
-    crate::policy::bind(
+    crate::policy::bind_in(
         &job,
         identity,
         crate::policy::kind(new.role.as_deref(), new.usage_kind.is_some() || automated),
+        new.layer.unwrap_or(burrow_settings::pipeline::Layer::Jobs),
     )
     .map_err(|e| Fail::new(1, e))?;
     start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;

@@ -141,6 +141,8 @@ let
     inherit (cfg.door) repo label authors;
     host = config.networking.hostName;
     cn = lib.getExe cfg.writer;
+    # Below `train` a pass does nothing.
+    pipeline = config.burrow.pipeline.file;
   });
 
   # The gate-reuse lookup's: conaryd, apart from the socket's (`gateReuse`).

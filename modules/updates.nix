@@ -282,8 +282,10 @@ let
       inherit (cfg.renovate) owners;
       ghToken = "${tools.gh-token}/bin/gh-token";
     };
-    # Renovate merges only where conaryd doesn't land.
+    # Renovate merges only where the record names the steward.
     landing = landingRecord;
+    # Below `jobs` a run does nothing.
+    pipeline = config.burrow.pipeline.file;
     # A full run as the user leaves out the repos it may not merge in.
     inherit (renovateSettings) autodiscoverFilter;
     tools = {
@@ -310,6 +312,7 @@ let
     # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
     steward = null;
     landing = landingRecord;
+    pipeline = config.burrow.pipeline.file;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.

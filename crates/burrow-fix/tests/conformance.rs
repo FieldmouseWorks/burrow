@@ -34,7 +34,7 @@ fn described(dir: &Path, verb: &str, stuck: Option<&str>) -> Plugin {
     let config = dir.join("fix.json");
     let mut cfg = serde_json::json!({
         "socket": dir.join("none.sock"),
-        "controller": "flow",
+        "controller": "flow", "pipeline": "",
         "settings": {"overlay": dir.join("overlay.json")},
         "proj": ["proj"],
         "jobs": dir.join("jobs"),

@@ -58,6 +58,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         # Where the fixing role's route and its engine's offers are kept: the
         # plugin describes itself by them.
         settings = config.burrow.settings.effective;

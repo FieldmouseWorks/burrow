@@ -679,7 +679,9 @@ in
     systemd.paths.burrow-settings-reconcile = {
       burrow.pipeline.layer = "essential";
       wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay ];
+      # The level too: below `jobs` every automated job parks, and at it
+      # they're released (burrow-proj's policy.rs).
+      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay config.burrow.pipeline.file ];
     };
     burrow.timerReason.burrow-settings-reconcile = "a backstop for what its path and wake events miss: a job unit started under an older policy (burrow#1693 traces it to an event)";
     systemd.timers.burrow-settings-reconcile = {

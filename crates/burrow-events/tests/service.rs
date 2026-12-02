@@ -150,7 +150,7 @@ fn no_handlers() {
     fs::write(creds.join("webhook"), "hook-secret\n").unwrap();
     let mut svc = Service::start(
         dir.path(),
-        json!({"deliveries": true, "kickPort": 0, "handlers": {}}),
+        json!({"deliveries": true, "kickPort": 0, "pipeline": "", "handlers": {}}),
         &creds,
     );
     svc.said("deliveries on 127.0.0.1:");
@@ -165,7 +165,7 @@ fn kicks_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut svc = Service::start(
         dir.path(),
-        json!({"deliveries": false, "kickPort": 0, "handlers": {}}),
+        json!({"deliveries": false, "kickPort": 0, "pipeline": "", "handlers": {}}),
         &dir.path().join("none"),
     );
     let line = svc.said("kicks on");
@@ -180,7 +180,7 @@ fn no_secret() {
     let dir = tempfile::tempdir().unwrap();
     let mut svc = Service::start(
         dir.path(),
-        json!({"deliveries": true, "kickPort": 0, "handlers": {}}),
+        json!({"deliveries": true, "kickPort": 0, "pipeline": "", "handlers": {}}),
         &dir.path().join("none"),
     );
     assert!(svc.said("burrow-events: ").contains("webhook"));
@@ -204,7 +204,7 @@ fn catches_up() {
     let creds = dir.path().join("creds");
     fs::create_dir(&creds).unwrap();
     fs::write(creds.join("webhook"), "hook-secret\n").unwrap();
-    let config = json!({"deliveries": true, "kickPort": 0, "handlers": {"probe": {"events": ["push"], "unit": "probe", "wake": null,
+    let config = json!({"deliveries": true, "kickPort": 0, "pipeline": "", "handlers": {"probe": {"events": ["push"], "unit": "probe", "layer": "essential", "wake": null,
         "ownStatuses": [], "perRepo": true, "repos": null, "pushes": "any", "branches": null, "issueTitles": null}}});
     let svc = Service::start(dir.path(), config, &creds);
     let hooks = svc.port("deliveries on 127.0.0.1:");
@@ -305,7 +305,7 @@ fn a_stalled_client_holds_a_stop_up_only_so_long() {
 fn an_idle_stop_is_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (hooked, creds) = landing(dir.path(), 9);
-    let unhooked = json!({"deliveries": false, "kickPort": 0, "handlers": {}});
+    let unhooked = json!({"deliveries": false, "kickPort": 0, "pipeline": "", "handlers": {}});
     for config in [hooked, unhooked] {
         let mut svc = Service::start(dir.path(), config, &creds);
         svc.said("kicks on");
@@ -345,7 +345,7 @@ fn bad_config() {
     let dir = tempfile::tempdir().unwrap();
     let mut svc = Service::start(
         dir.path(),
-        json!({"kickPort": 0, "handlers": {"x": {"unit": "x"}}}),
+        json!({"kickPort": 0, "pipeline": "", "handlers": {"x": {"unit": "x", "layer": "essential"}}}),
         dir.path(),
     );
     assert!(svc.said("burrow-events: ").contains("events.json"));
@@ -413,7 +413,7 @@ fn landing(dir: &Path, port: u16) -> (Value, PathBuf) {
     fs::create_dir(&creds).unwrap();
     fs::write(creds.join("webhook"), format!("{}\n", secret())).unwrap();
     let outbox = dir.join("outbox");
-    let config = json!({"deliveries": true, "kickPort": 0, "handlers": {},
+    let config = json!({"deliveries": true, "kickPort": 0, "pipeline": "", "handlers": {},
         "landing": {"record": record, "forward": port, "outbox": outbox}});
     (config, creds)
 }

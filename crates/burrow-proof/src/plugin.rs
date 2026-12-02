@@ -21,6 +21,9 @@ pub struct Config {
     pub socket: PathBuf,
     /// The flow's controller user, the one account that may ask.
     pub controller: String,
+    /// The pipeline switch (modules/pipeline.nix): each request reads the
+    /// level, and one below the producer's layer is refused.
+    pub pipeline: PathBuf,
     /// The producer's name, as the machine's producers file has it, and
     /// the systemd credential its key comes as.
     pub producer: String,
