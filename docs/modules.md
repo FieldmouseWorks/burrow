@@ -87,8 +87,9 @@ see [README.md](../README.md).
   the repository back, checks the newest backup holds everything its snapshot
   had, and restores the flake's checkout to scratch to compare with that
   snapshot, byte for byte (`HOST-backup drill PATH` for anything else).
-  Failures go to an agent job, and to you once the newest copy off the box is
-  `staleAfter` hours old.
+  Failures go to an agent job at the pipeline's `jobs` level (only a notice
+  below it), and to you once the newest copy off the box is `staleAfter`
+  hours old.
 - **`ops`** (`burrow.ops`): perf, bpftrace, bcc, strace, gdb, tcpdump,
   nvme-cli, smartctl, fwupd and friends, a systemd hardware watchdog (with
   `watchdogIdentity`, the board's own one, whichever driver came up first, and
@@ -202,7 +203,9 @@ see [README.md](../README.md).
   set, so that role chooses the engine and tuning each turn while engine
   labels only enroll them; leaving `ownerRole` unset keeps label routing.
   A machine unit invoking `proj run` must supply `--role`, including units
-  declared by the machine itself. Interactive shells and existing
+  declared by the machine itself. A job is admitted at the pipeline's
+  `jobs` level unless it names a lower layer (`--layer train|proofs|review`,
+  as the fix broker's do): below its layer it parks. Interactive shells and existing
   proj jobs retain the roleless form for work an agent hands on.
   Jobs consume the
   [job capability contract](../crates/burrow-proj/src/engine/capabilities.rs): writable
@@ -315,7 +318,10 @@ see [README.md](../README.md).
   machine's instructions tell agents to go at a person's pace and to ask before
   anything that posts, sends, pays or deletes as you.
 - **`settings`** (`burrow.settings`): Installs `burrow-settings`, publishes the
-  deployed effective settings schema alongside the live overlay, and optionally
+  deployed effective settings schema alongside the live overlay, applies the
+  [pipeline switch](settings.md#the-pipeline-switch) through the essential
+  `burrow-pipeline` unit (every module's units name their layer:
+  `burrow.pipeline.layer`, and every timer its `burrow.timerReason`), and optionally
   enables the independent GitHub settings issue door (`burrow.settings.door`)
   so operational changes work even when the pipeline and event dispatcher are
   down. See [settings](settings.md) and the

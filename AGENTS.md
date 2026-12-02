@@ -74,8 +74,9 @@ where one is kept.
 
 One switch, turned on in layers (`off` < `train` < `proofs` < `review` <
 `jobs`), is the canon's [pipeline switch](docs/CANON.md#the-pipeline-switch);
-every unit belongs to a layer or is essential. Until it lands (phase P1), a
-full stop is the three levers the canon lists there, units stopped by hand.
+every unit belongs to a layer or is essential. `settings pipeline stop` (or
+`pipeline stop` through the settings door) is a full stop, and `settings
+pipeline status` says where it stands ([settings](docs/settings.md)).
 Never raise a level, or restart a stopped pipeline unit, outside the phase
 whose exit gate it serves, and never by editing a unit around the switch.
 

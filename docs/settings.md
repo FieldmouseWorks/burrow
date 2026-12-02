@@ -79,6 +79,35 @@ proj usage back
 is landed by nobody ([the canon's landing ownership](CANON.md#landing-ownership)
 owns the subject).
 
+## The pipeline switch
+
+One level above every per-repo setting, the canon's
+[pipeline switch](CANON.md#the-pipeline-switch): `off` < `train` < `proofs`
+< `review` < `jobs`, each including the ones below it.
+
+```
+settings pipeline status
+settings pipeline off|train|proofs|review|jobs [--why TEXT]
+settings pipeline stop [--now] [--why TEXT]
+settings pipeline start [LEVEL] [--why TEXT]
+```
+
+`stop` is `off`, giving the flow its bounded drain unless `--now`; `start`
+is `jobs` unless it names a level. The level is kept in the settings
+directory (the reference names its file), written under the settings lock
+and logged with its actor and reason like every other change; one that's
+missing, unreadable or malformed is `off`, and a machine whose level was
+never set is `off`. `settings show`, `status` and the probe say it.
+
+The essential `burrow-pipeline` unit watches it and applies each change: a
+drop writes the flow's machine pause (`cn flow pause --all`, as the flow's
+user) before the targets above the new level stop; a rise starts them and
+lifts that pause. Below its layer, no unit starts, and every actor that
+reads the level (an events handler, a producer, proj's admission and
+watcher, Renovate, the usage reset, the ledger door) does nothing. Below
+`jobs`, admission allows no repo whatever its own setting, and backup and
+the watchdog only tell the owner.
+
 Pipeline scope intersects the effective allow list with `pipelineRepos`
 (including `leadRepos`). It expires at the deadline, or
 ends with `usage back`. A plain usage hold retains its existing engine
@@ -90,8 +119,8 @@ unlisted repository, including a newly discovered one, is paused.
 To keep the off switch available when pipeline services are stopped,
 enable `burrow.settings.door` and set its `repo` and authorized `authors`.
 An issue with its configured label (default `settings`) takes one command
-line from above, omitting the `settings` prefix. Use `pipeline TIMESTAMP`
-and `back` for scoped mode. The separate `burrow-settings-door` unit checks
+line from above, omitting the `settings` prefix: `pipeline stop` is a full
+stop from GitHub. Use `pipeline TIMESTAMP` and `back` for scoped mode. The separate `burrow-settings-door` unit checks
 these requests independently of the inbox, the flow, CI, the updater and
 the event dispatcher. It authenticates the opener and every editor through the shared
 issue door. Repeated deliveries cannot replay an old allow over a newer
