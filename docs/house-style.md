@@ -93,7 +93,8 @@ Every repo with code gets a `flake.nix` from the template
   when the copy of `flake-check.yml` that signed it is at a commit on burrow's
   main, so a repo's candidates and negatives call it from there, never from
   their own tree. burrow's own `flake.yml` does that in a second call,
-  `train`, at `@main`, for its candidates (its whole gate, legs and all) and
+  `train`, pinned to a commit on `main` (checked by `.github/workflows/house.yml`),
+  for its candidates (its whole gate, legs and all) and
   its PRs to main (their only negative, pr-gate off), while `check` keeps every
   PR's own gate, and its negative on a PR to any other base: the train's
   configuration
