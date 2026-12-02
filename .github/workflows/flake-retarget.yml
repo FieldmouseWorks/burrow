@@ -76,7 +76,7 @@ jobs:
   train:
     needs: train-route
     if: github.event.changes.base && (needs.train-route.outputs.train == 'true')
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@ba5aab3c3214ae079569230757deaa9e55bd60ec # main
     permissions:
       contents: read
       id-token: write

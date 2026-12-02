@@ -21,8 +21,8 @@ const RETARGET: &str = ".github/workflows/flake-retarget.yml";
 /// `trainRequire` and `trainNegative`).
 const GATE: &str = "train / check";
 const NEGATIVE: &str = "train / negative";
-/// The shared workflow as main has it.
-const MAINS: &str = "FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main";
+/// The shared workflow prefix that `train` pins to a commit SHA on main (I7).
+const TRAIN_WORKFLOW_PREFIX: &str = "FieldmouseWorks/burrow/.github/workflows/flake-check.yml@";
 
 /// A run of the caller: its event, the pushed ref or the PR's base.
 struct Run {
@@ -320,9 +320,16 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
 fn the_train_gate_is_the_whole_gate_from_mains_copy() {
     let wf = workflow(CALLER);
     let (check, train) = (&wf["jobs"]["check"], &wf["jobs"]["train"]);
-    // Signed by the workflow at a commit on main, which is all Conary counts:
-    // a candidate's own copy (`./`) is a branch's.
-    assert_eq!(train["uses"], MAINS);
+    // Signed by the workflow pinned to a 40-char commit SHA on main (never
+    // a mutable @main ref or a branch's `./` copy).
+    let train_uses = train["uses"].as_str().expect("train uses");
+    let pin = train_uses
+        .strip_prefix(TRAIN_WORKFLOW_PREFIX)
+        .unwrap_or_else(|| panic!("train must pin {TRAIN_WORKFLOW_PREFIX}<sha>, got {train_uses}"));
+    assert!(
+        pin.len() == 40 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "train workflow ref must be a 40-char lowercase hex commit SHA, got {pin:?}"
+    );
     assert_eq!(check["uses"], "./.github/workflows/flake-check.yml");
     assert_eq!(train["permissions"], check["permissions"]);
     assert_eq!(train["permissions"]["id-token"], "write");
