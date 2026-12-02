@@ -23,6 +23,7 @@ ureq.workspace = true
 
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }
+gh-token = { path = ".", features = ["fake"] }
 
 [features]
 # The tests' stand-ins (fake.rs), for crates that mint with it.

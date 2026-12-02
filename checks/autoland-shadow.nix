@@ -139,8 +139,8 @@ let
     taken = lib.any (lib.hasInfix "burrow-events is already someone else's") failed;
     producerNeedsController = !uncontrolled.success && controlled.burrow.ledger.flow.controller == "conary-flow"
       && machine.burrow.ledger.flow.controller == null;
-    # Conary's token command, conaryd's: burrow-upkeep's, with the App's key.
-    token = builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" machine.burrow.autoland.flow.token != null
+    # Conary's token command, conaryd's: gh-token's, with the App's key.
+    token = builtins.match "/nix/store/[^ ]+/bin/gh-token token --app-id 123456 --slug sams-steward --bare" machine.burrow.autoland.flow.token != null
       && lib.any (lib.hasPrefix "app-key:") machine.burrow.autoland.flow.credentials;
     waitingStagesMapped = builtins.attrNames machine.burrow.autoland.labels.waiting == expectedWaitingStages;
   };

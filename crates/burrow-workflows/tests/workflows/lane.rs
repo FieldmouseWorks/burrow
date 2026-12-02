@@ -16,13 +16,39 @@
 
 use std::path::{Path, PathBuf};
 
-use burrow_upkeep::ci::{DOCS, LANE, gate_job, workflow as ci_workflow};
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use yaml_serde::Value;
 
 use crate::harness::{
     Scratch, max_legs, read, repo_file, script, step, steps, text, workflow, write, yaml,
 };
+
+const LANE: &str = "lane into ";
+const DOCS: &str = "docs only into ";
+const FLAKE: &str = ".github/workflows/flake.yml";
+
+fn ci_workflow(c: &JsonValue) -> Option<&str> {
+    let run = &c["checkSuite"]["workflowRun"];
+    match run["file"]["path"].as_str().filter(|s| !s.is_empty()) {
+        Some(FLAKE | ".github/workflows/flake-retarget.yml") => Some(FLAKE),
+        _ => run["workflow"]["id"].as_str().filter(|s| !s.is_empty()),
+    }
+}
+
+fn leg(job: &str) -> Option<(u64, u64)> {
+    let number = |s: &str| {
+        (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let (k, n) = job.strip_prefix("leg ")?.split_once(" of ")?;
+    let (k, n) = (number(k)?, number(n)?);
+    (n >= 2 && k <= n).then_some((k, n))
+}
+
+fn gate_job(job: &str) -> bool {
+    job == "check" || job.starts_with(DOCS) || leg(job).is_some()
+}
 
 const FLAKE_CHECK: &str = ".github/workflows/flake-check.yml";
 /// Every caller, and what runs it again for a new base: burrow's own, and the
@@ -146,8 +172,18 @@ fn the_jobs_are_wired_as_autoland_reads_them() {
         "${{ inputs.legs > 1 && format('leg {0} of {1}', matrix.leg, inputs.legs) || 'check' }}"
     );
     // Every name a leg can get, up to the gate's cap (the_legs_go_to_the_cap),
-    // is one autoland knows; upkeep's own tests hold the grammar.
+    // is one autoland knows.
     assert!(gate_job("check"));
+    assert!(gate_job(&format!("{DOCS}main from deadbeef")));
+    for bad in [
+        "leg 0 of 2",
+        "leg 3 of 2",
+        "leg 1 of 1",
+        "leg 01 of 2",
+        "other",
+    ] {
+        assert!(!gate_job(bad), "{bad}");
+    }
     for n in 2..=max_legs() {
         for k in 1..=n {
             assert!(gate_job(&format!("leg {k} of {n}")), "{k} of {n}");

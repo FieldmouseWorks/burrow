@@ -1,16 +1,16 @@
 [package]
 name = "burrow-landing"
-description = "Gives a repository's landing to conaryd, or takes it off, as its setting says, once the one letting go has nothing left at work there"
+description = "Gives a repository's landing to conaryd, or takes it off, as its setting says"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+burrow-events = { path = "../burrow-events" }
 burrow-settings = { path = "../burrow-settings" }
-# Conary's own types: conaryd's events file, the flow's repository lock and
-# its workers. Pinned with burrow-flow-files' by Cargo.lock.
-conary-core.workspace = true
+# Conary's own types: conaryd's events file. Pinned with burrow-flow-files' by
+# Cargo.lock.
 conary-github.workspace = true
 serde.workspace = true
 serde_json.workspace = true

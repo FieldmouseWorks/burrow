@@ -2,7 +2,6 @@
 //! modules/autoland/landing.nix whenever the settings change, at boot and
 //! at each deploy.
 use std::process::ExitCode;
-use std::time::Duration;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,14 +22,7 @@ fn main() -> ExitCode {
             let mut moved = burrow_landing::Moved::default();
             loop {
                 let before = burrow_landing::inputs(&cfg)?;
-                let this = burrow_landing::run(
-                    &cfg,
-                    // A pass is minutes at most; a worker is waited for
-                    // until it exits, under the unit's own timeout.
-                    &burrow_landing::Patience {
-                        lock: Duration::from_secs(600),
-                    },
-                )?;
+                let this = burrow_landing::run(&cfg)?;
                 moved.started.extend(this.started);
                 moved.undone.extend(this.undone);
                 moved.moved.extend(this.moved);

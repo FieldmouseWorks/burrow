@@ -1,8 +1,7 @@
 //! Every job of the shared gate's workflow has a limit of its own, and one
 //! that runs the gate or the negative leaves its run room to stop itself
 //! first (#1488). A job with none takes GitHub's six hours, and one still
-//! going holds its run's failed jobs from being run again (burrow-upkeep's
-//! ci.rs waits for a run to end).
+//! going holds its run's failed jobs from being run again.
 use crate::harness::{read, repo_file, steps, workflow};
 use yaml_serde::Value;
 

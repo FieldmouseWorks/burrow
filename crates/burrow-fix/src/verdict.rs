@@ -1,43 +1,46 @@
-//! What Codex last said of a PR's head, read from what its GitHub connector
-//! (the ChatGPT Codex Connector App, [`CONNECTOR`]) posts on the PR: the
-//! summary comment it keeps up to date, whose `codex-review-state:v1` mark
-//! names the commit it reviewed, whether that review is done and whether it
-//! found anything; and a review with inline findings for each look that
-//! found some, naming the commit it read. Only the connector's own posts
-//! count, since anyone can write the marks. The pass hands over the PR's
-//! reviews and comments as it read them (review_step.py) and gets the
-//! verdict back.
+//! What the PR review connector last said of a PR's head, read from its
+//! summary comment (`codex-review-state:v1` naming the commit, status, and
+//! findings flag) and inline finding reviews naming the commit. Only the
+//! connector's own posts count, since anyone can write the marks.
 //!
-//! The connector reviews each push itself, so there's no look to carry from
-//! an earlier head: a head is clean only once a review of that exact commit
-//! finished with nothing found. Its word binds only the commit, though: a
-//! retarget onto another base is another diff, and an edited description is
-//! text a review may not have read, and nothing the connector posts says
-//! which base or description it read, or when a review began. So a PR that
-//! changed either way after its head was pushed, as GitHub dates both, is
-//! `changed`: whatever Codex says of it, its word can't land it, and the
-//! steward has the PR judged, whose verdict binds the base and description
-//! as well as the head (tasks.py `judged_on`). One changed before the push
-//! is what every review of the push read.
+//! Each push is reviewed independently, so a head is clean only once a review
+//! of that exact commit finished with nothing found. A PR retargeted or
+//! edited after its head was pushed is `changed`: its review cannot settle it
+//! alone without judging the new diff or description.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::flaky::login;
-
-/// The connector's login, as REST gives it (GraphQL's with `[bot]` added:
-/// flaky.rs `login`).
+/// The review connector's login as REST gives it (GraphQL's with `[bot]` added).
 pub const CONNECTOR: &str = "chatgpt-codex-connector[bot]";
 
-/// What the pass hands `verdict`, on stdin: the PR as it is now.
+/// A GraphQL actor login normalized to REST format (`NAME[bot]` for bots).
+pub fn login(actor: &Value) -> String {
+    let Some(name) = actor["login"].as_str() else {
+        return String::new();
+    };
+    if actor["__typename"] == "Bot" {
+        format!("{name}[bot]")
+    } else {
+        name.to_string()
+    }
+}
+
+/// GitHub's RFC 3339 timestamp, in seconds.
+pub fn ts(at: &str) -> Result<f64, String> {
+    let t: jiff::Timestamp = at
+        .parse()
+        .map_err(|e| format!("GitHub's time {at:?}: {e}"))?;
+    Ok(t.as_millisecond() as f64 / 1000.0)
+}
+
+/// What a caller hands `said`: the PR's head, reviews, comments, and edit times.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Asked {
     pub head: String,
-    /// Its reviews, as GraphQL gives them (prs.py).
     pub reviews: Vec<Review>,
-    /// Its comments, as GraphQL gives them (prs.py).
     pub comments: Vec<Comment>,
     /// When its description was last edited (GraphQL's `lastEditedAt`).
     #[serde(default)]
@@ -45,8 +48,7 @@ pub struct Asked {
     /// When it was last retargeted (its last `BaseRefChangedEvent`).
     #[serde(default)]
     pub retargeted: Option<String>,
-    /// When GitHub got its head, in seconds, as near as it says (prs.py
-    /// `pushed`), or null when it can't say.
+    /// When GitHub received its head, in seconds, or null if unknown.
     #[serde(default)]
     pub pushed: Option<f64>,
 }
@@ -79,7 +81,7 @@ pub struct Comment {
     pub updated_at: Option<String>,
 }
 
-/// What Codex last said of the head.
+/// What the connector last said of the head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
@@ -92,7 +94,7 @@ pub enum Verdict {
     Findings,
 }
 
-/// Codex's verdict on the PR, for its step.
+/// The connector's verdict on the PR.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Said {
     /// What it last said of this head.
@@ -104,13 +106,11 @@ pub struct Said {
     pub rounds: u64,
     /// Whether the PR was retargeted or its description edited after its
     /// head was pushed (or at some time when GitHub can't say when it was
-    /// pushed): Codex's word binds no base or description, so it can't
-    /// settle the PR alone.
+    /// pushed).
     pub changed: bool,
 }
 
-/// The summary's statuses for a review under way: only these are
-/// `Running`.
+/// The summary's statuses for a review under way: only these are `Running`.
 const IN_FLIGHT: [&str; 1] = ["running"];
 
 /// The summary comment's state for one kind of review.
@@ -121,14 +121,14 @@ struct State {
     has_any_findings: Option<bool>,
 }
 
-/// What Codex last said of the PR as it is now. Fails on a time that isn't
-/// one.
+/// What the connector last said of the PR as it is now. Fails on a malformed
+/// timestamp.
 pub fn said(asked: &Asked) -> Result<Said, String> {
     let state = Regex::new(r"(?s)<!-- codex-review-state:v1 (\{.*?\}) -->").expect("pattern");
     let receipt = Regex::new(r"Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`").expect("pattern");
     let when = |t: &Option<String>| match t.as_deref() {
         None | Some("") => Ok(0.0),
-        Some(t) => crate::ts(t),
+        Some(t) => ts(t),
     };
     let since = when(&asked.edited)?.max(when(&asked.retargeted)?);
     let mut s = Said {
@@ -164,10 +164,8 @@ pub fn said(asked: &Asked) -> Result<Said, String> {
             (Some("completed"), Some(true)) => Verdict::Findings,
             (Some(s), _) if IN_FLIGHT.contains(&s) => Verdict::Running,
             // Ended with no word on findings (completed with them null, as
-            // on Conary#511), failed, or a state this doesn't know: nothing
-            // said of the head, so it's asked once its wait is up (the
-            // connector's 👀 still guards an ask it has in hand). Calling
-            // it running stalled the PR with nothing under way.
+            // on Conary#511), failed, or an unknown state: nothing said of the
+            // head. Calling it running stalled the PR with nothing under way.
             _ => continue,
         };
         saw(verdict, when(&c.updated_at)?);
