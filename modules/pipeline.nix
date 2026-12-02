@@ -199,6 +199,8 @@ in
       # this unit says so to systemd.
       startLimitIntervalSec = 0;
       serviceConfig = {
+        Type = "notify";
+        TimeoutStartSec = "120s";
         ExecStart = "${package}/bin/burrow-settings ${apply} pipeline-watch";
         Restart = "always";
         RestartSec = "1s";

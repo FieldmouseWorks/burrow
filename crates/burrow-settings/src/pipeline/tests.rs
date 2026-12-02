@@ -181,3 +181,21 @@ fn an_actor_runs_only_at_its_layer_and_above() {
     std::fs::write(&path, "[]").unwrap();
     assert!(admit(&path, Layer::Train).is_err());
 }
+
+#[test]
+fn follows_a_symlinked_state_dir_but_refuses_a_symlinked_switch_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let state = dir.path().join("state");
+    std::os::unix::fs::symlink(&real, &state).unwrap();
+
+    let path = state.join("pipeline.json");
+    seed(&path, Level::Jobs).unwrap();
+    assert_eq!(level(&path), Level::Jobs);
+
+    let leaf = dir.path().join("leaf.json");
+    std::os::unix::fs::symlink(real.join("pipeline.json"), &leaf).unwrap();
+    assert!(matches!(read(&leaf), Reading::Unreadable(_)));
+    assert_eq!(level(&leaf), Level::Off);
+}

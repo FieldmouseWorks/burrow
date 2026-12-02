@@ -139,6 +139,18 @@ fn pause(flow: &Flow, why: &str, drain: bool, said: &mut Vec<String>) -> Result<
     Ok(())
 }
 
+fn remove_durable(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// At `train` or above: lift the machine pause if this switch wrote it.
 fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
     if !flow.marker.exists() {
@@ -148,10 +160,21 @@ fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
         &mut cn(flow, &["flow", "resume", "--all"]),
         Duration::from_secs(flow.pause_seconds),
     )?;
-    burrow_process::state_reads::remove_durable(&flow.marker)
-        .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
+    remove_durable(&flow.marker).map_err(|e| format!("{}: {e}", flow.marker.display()))?;
     said.push("the flow's machine pause lifted".into());
     Ok(())
+}
+
+fn notify_ready() {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if path.to_string_lossy().starts_with('@') {
+        return;
+    }
+    if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+        let _ = sock.send_to(b"READY=1", path);
+    }
 }
 
 /// How long the watcher waits before retrying a failed level transition.
@@ -195,10 +218,16 @@ fn watch_with(
     let mut buf = [MaybeUninit::uninit(); 4096];
     let mut events = inotify::Reader::new(&fd, &mut buf);
     let mut applied = None;
+    let mut notified = false;
     loop {
         let reading = read(&cfg.pipeline);
         if applied.as_ref() != Some(&reading) {
-            match once(cfg, &reading) {
+            let result = once(cfg, &reading);
+            if !notified {
+                notify_ready();
+                notified = true;
+            }
+            match result {
                 Ok(said) => {
                     print!("{said}");
                     if stop(&reading) {

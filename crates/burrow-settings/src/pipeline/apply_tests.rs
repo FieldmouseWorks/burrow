@@ -223,3 +223,26 @@ fn a_failed_apply_is_retried_without_a_file_change() {
         ]
     );
 }
+
+#[test]
+fn pause_and_resume_work_under_a_symlinked_state_dir() {
+    let mut b = Box::new("exit 0");
+    let real = b.dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let state = b.dir.path().join("state");
+    std::os::unix::fs::symlink(&real, &state).unwrap();
+    b.cfg.pipeline = state.join("pipeline.json");
+    b.cfg.flow.as_mut().unwrap().marker = state.join("flow-paused");
+
+    b.set(Level::Off);
+    apply(&b.cfg).unwrap();
+    assert!(real.join("flow-paused").exists());
+
+    b.set(Level::Train);
+    apply(&b.cfg).unwrap();
+    assert!(
+        b.ran()
+            .contains(&"events.json cn flow resume --all".to_string())
+    );
+    assert!(!real.join("flow-paused").exists());
+}

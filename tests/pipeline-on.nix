@@ -4,9 +4,12 @@
 # was never set is `off`, and runs nothing of the pipeline's.
 { level ? "jobs" }:
 { config, ... }:
+let
+  user = config.burrow.user;
+in
 {
   systemd.tmpfiles.settings.burrow-pipeline-on.${config.burrow.pipeline.file}.f = {
-    user = config.burrow.user;
+    user = if config.users.users ? ${user} then user else "root";
     mode = "0644";
     argument = builtins.toJSON {
       layer = level;

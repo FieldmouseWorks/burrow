@@ -437,7 +437,9 @@ in
         RuntimeDirectoryMode = lib.mkIf (told != { }) "0755";
         ProtectSystem = "strict";
         ReadWritePaths = lib.mkIf forwarding [ cfg.landing.outbox ];
-        ProtectHome = true;
+        # stateDir (pipeline.json, wake files, landing record) may live under
+        # or symlink into /home; ProtectSystem = "strict" keeps /home read-only.
+        ProtectHome = "read-only";
         PrivateTmp = true;
         NoNewPrivileges = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];

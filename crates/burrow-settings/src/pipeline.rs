@@ -158,13 +158,36 @@ impl Reading {
 /// The most a level file can be: a level and a sentence or two.
 const LIMIT: u64 = 64 * 1024;
 
+/// Read up to LIMIT bytes from a regular file at PATH. Parent directory
+/// symlinks (such as a stateDir under /home) are followed, matching
+/// `burrow_process::durable` and `live::read`, while a symlink at PATH
+/// itself or a non-regular file is refused.
+fn read_prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "pipeline switch is not a regular file",
+        ));
+    }
+    let mut out = Vec::new();
+    file.take(limit).read_to_end(&mut out)?;
+    Ok(out)
+}
+
 /// The switch at PATH. An empty path (a settings document that names no
 /// switch) reads as missing, so as `off`.
 pub fn read(path: &Path) -> Reading {
     if path.as_os_str().is_empty() {
         return Reading::Missing;
     }
-    match burrow_process::state_reads::prefix(path, LIMIT + 1) {
+    match read_prefix(path, LIMIT + 1) {
         Ok(bytes) if bytes.len() as u64 > LIMIT => {
             Reading::Unreadable(format!("{}: larger than {LIMIT} bytes", path.display()))
         }
@@ -190,7 +213,7 @@ pub fn level(path: &Path) -> Level {
 /// holds the settings lock: [`crate::Config::command`] is the one writer.
 pub fn write(path: &Path, state: &State) -> Result<(), String> {
     let body = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-    burrow_process::state_reads::write_public(path, body)
+    burrow_process::durable::write_public(path, body)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
