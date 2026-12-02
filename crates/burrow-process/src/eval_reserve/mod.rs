@@ -11,6 +11,7 @@
 
 mod daemon;
 mod dir;
+mod peaks;
 
 pub use daemon::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use dir::durable_write;
@@ -18,7 +19,7 @@ pub use dir::durable_write;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     env, fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -29,6 +30,7 @@ use std::{
 };
 
 use dir::{Backend, acquire_flock, current_creds, proc_hides_other_users, read_json_file};
+use peaks::PeakFile;
 
 /// Minimum expected peak reserved for any evaluation: 4 GiB.
 pub const RESERVE: i128 = 4 << 30;
@@ -39,8 +41,6 @@ pub const FLOOR: i128 = 2 << 30;
 const SHARED_FLOOR_CAP: i128 = 8 << 30;
 /// Maximum watch headroom on an unshared host.
 const UNSHARED_FLOOR_CAP: i128 = 6 << 30;
-/// Recent peak samples kept per evaluation key.
-const PEAK_WINDOW: usize = 16;
 /// Maximum time to wait for the reservation directory flock before failing closed.
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fallback age limit when a lease's owner process start time cannot be
@@ -277,36 +277,6 @@ pub struct LeaseRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct LeaseFile {
     pub(super) leases: Vec<LeaseRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub(super) struct PeakEntry {
-    pub(super) recent: Vec<i128>,
-    pub(super) max: i128,
-    pub(super) updated_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub(super) struct PeakFile {
-    pub(super) peaks: BTreeMap<String, PeakEntry>,
-}
-
-impl PeakFile {
-    pub(super) fn expected(&self, key: &str, floor: i128) -> Option<i128> {
-        let entry = self.peaks.get(key)?;
-        (!entry.recent.is_empty()).then(|| entry.max.max(floor))
-    }
-
-    pub(super) fn record(&mut self, key: &str, peak: i128, floor: i128, now: u64) {
-        let entry = self.peaks.entry(key.to_owned()).or_default();
-        entry.recent.push(peak.max(floor));
-        if entry.recent.len() > PEAK_WINDOW {
-            let drop_count = entry.recent.len() - PEAK_WINDOW;
-            entry.recent.drain(..drop_count);
-        }
-        entry.max = entry.recent.iter().copied().max().unwrap_or(floor);
-        entry.updated_ms = now;
-    }
 }
 
 pub(super) fn other_unspent(leases: &LeaseFile) -> i128 {
@@ -996,6 +966,7 @@ fn prune_dead(leases: &mut LeaseFile, my_uid: Option<u32>, hidepid: bool, now: u
 
 #[cfg(test)]
 mod tests {
+    use super::peaks::PEAK_WINDOW;
     use super::*;
     use dir::{
         ProcessCreds, ResolveEnv, check_dir_policy, parse_proc_status_creds, resolve_backend_with,
