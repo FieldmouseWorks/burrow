@@ -86,7 +86,9 @@ assert lib.assertMsg (failed customHandler == [ ] && customHandler.burrow.events
 assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.target" ]
   && targets.pipeline-proofs.requires == [ "pipeline-train.target" ] && targets.pipeline-train.requires == [ ]
   && builtins.elem "burrow-events.service" targets.pipeline-train.wants
-  && builtins.elem "advisory-watch.timer" targets.pipeline-jobs.wants)
+  && builtins.elem "advisory-watch.timer" targets.pipeline-jobs.wants
+  && builtins.elem "burrow-events-switched-proj-inbox.service" targets.pipeline-jobs.wants
+  && gated s.burrow-events-switched-proj-inbox "jobs")
   "pipeline-layers: the targets don't stack, or don't start their layer";
 assert lib.assertMsg (handlers.update.layer == "train" && handlers.renovate.layer == "jobs" && handlers.probe.layer == "essential")
   "pipeline-layers: an events handler's layer isn't its unit's, or the update's trigger isn't the train's";

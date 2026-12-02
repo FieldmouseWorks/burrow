@@ -10,10 +10,14 @@
 //! unit that is part of one. Raising: the flags first, then the level's
 //! target, which starts the targets below it.
 use super::{Level, Reading, read};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use rustix::io::Errno;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -150,6 +154,9 @@ fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// How long the watcher waits before retrying a failed level transition.
+const RETRY_WAIT: Duration = Duration::from_secs(5);
+
 /// Bring systemd and the flow to the level the switch holds now, once.
 pub fn apply(cfg: &Config) -> Result<String, String> {
     once(cfg, &read(&cfg.pipeline))
@@ -159,15 +166,25 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
 /// starts, then again at each change of it. The watch is set before the
 /// first read, so a change while one is applied is never missed (a path
 /// unit's is, while the unit it started still runs). What each apply did, or
-/// what it couldn't, is said; only the watch failing ends it.
+/// what it couldn't, is said; failed applies retry rather than caching the
+/// level, and only the watch failing ends it.
 pub fn watch(cfg: &Config) -> Result<String, String> {
+    watch_with(cfg, RETRY_WAIT, |_| false)
+}
+
+fn watch_with(
+    cfg: &Config,
+    retry_wait: Duration,
+    mut stop: impl FnMut(&Reading) -> bool,
+) -> Result<String, String> {
     let dir = cfg
         .pipeline
         .parent()
         .ok_or_else(|| format!("{}: no directory to watch", cfg.pipeline.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = cfg.pipeline.file_name().unwrap_or_default();
-    let fd = inotify::init(CreateFlags::CLOEXEC).map_err(|e| format!("inotify: {e}"))?;
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+        .map_err(|e| format!("inotify: {e}"))?;
     let flags = WatchFlags::CLOSE_WRITE
         | WatchFlags::MOVED_TO
         | WatchFlags::MOVED_FROM
@@ -182,21 +199,68 @@ pub fn watch(cfg: &Config) -> Result<String, String> {
         let reading = read(&cfg.pipeline);
         if applied.as_ref() != Some(&reading) {
             match once(cfg, &reading) {
-                Ok(said) => print!("{said}"),
-                Err(why) => eprintln!("{why}"),
+                Ok(said) => {
+                    print!("{said}");
+                    if stop(&reading) {
+                        return Ok(said);
+                    }
+                    applied = Some(reading);
+                    // Read again: it may have changed while it was applied.
+                    continue;
+                }
+                Err(why) => {
+                    eprintln!("{why}");
+                    applied = None;
+                    wait_watch(&fd, &mut events, name, Some(retry_wait))?;
+                    continue;
+                }
             }
-            applied = Some(reading);
-            // Read again: it may have changed while it was applied.
-            continue;
         }
+        wait_watch(&fd, &mut events, name, None)?;
+    }
+}
+
+fn wait_watch(
+    fd: impl AsFd,
+    events: &mut inotify::Reader<'_, impl AsFd>,
+    name: &OsStr,
+    timeout: Option<Duration>,
+) -> Result<(), String> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    loop {
         loop {
-            let event = events.next().map_err(|e| format!("inotify: {e}"))?;
-            if event
-                .file_name()
-                .is_none_or(|n| n.to_bytes() == name.as_encoded_bytes())
-            {
-                break;
+            match events.next() {
+                Ok(event) => {
+                    if event
+                        .file_name()
+                        .is_none_or(|n| n.to_bytes() == name.as_encoded_bytes())
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => break,
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(format!("inotify: {e}")),
             }
+        }
+        let wait = match deadline {
+            Some(at) => {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(());
+                }
+                Some(Timespec {
+                    tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(left.subsec_nanos()),
+                })
+            }
+            None => None,
+        };
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, wait.as_ref()) {
+            Ok(0) => return Ok(()),
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(e) => return Err(format!("inotify poll: {e}")),
         }
     }
 }

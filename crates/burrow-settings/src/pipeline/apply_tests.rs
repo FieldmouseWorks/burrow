@@ -190,3 +190,36 @@ fn a_stalled_flow_pause_times_out_and_still_stops() {
     );
     assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
 }
+
+#[test]
+fn a_failed_apply_is_retried_without_a_file_change() {
+    let mut b = Box::new("exit 0");
+    let marker = b.dir.path().join("failed-once");
+    let log = b.dir.path().join("log");
+    let flaky_systemctl = b.dir.path().join("systemctl-flaky");
+    burrow_test::executable(
+        &flaky_systemctl,
+        format!(
+            "#!/bin/sh\necho \"systemctl $*\" >> {}\nif [ ! -e {} ]; then\n  touch {}\n  echo 'transient error' >&2\n  exit 1\nfi\n",
+            log.display(),
+            marker.display(),
+            marker.display()
+        ),
+    );
+    b.cfg.systemctl = flaky_systemctl;
+    b.set(Level::Jobs);
+
+    let said = watch_with(&b.cfg, Duration::from_millis(50), |_| true).unwrap();
+    assert!(said.contains("pipeline-jobs.target started"), "{said}");
+    assert_eq!(
+        b.flags(),
+        ["layer-jobs", "layer-proofs", "layer-review", "layer-train"]
+    );
+    assert_eq!(
+        b.ran(),
+        [
+            "systemctl start --no-block pipeline-jobs.target",
+            "systemctl start --no-block pipeline-jobs.target"
+        ]
+    );
+}
