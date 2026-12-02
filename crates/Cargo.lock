@@ -1000,6 +1000,7 @@ dependencies = [
  "burrow-door",
  "burrow-github",
  "burrow-grants",
+ "burrow-process",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",

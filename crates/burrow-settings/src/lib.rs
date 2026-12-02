@@ -5,6 +5,7 @@ pub mod credit;
 pub mod door;
 pub mod landing;
 mod live;
+pub mod pipeline;
 pub use live::{path_exists, publish, receipt_key};
 pub mod plugins;
 pub mod roles;
@@ -15,6 +16,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub overlay: PathBuf,
+    /// The pipeline switch (pipeline.rs). Left out, or empty, it reads as
+    /// `off`: a document that names no switch admits no automated work.
+    #[serde(default)]
+    pub pipeline: PathBuf,
     /// Legacy role inputs. Role mutations wait for their migration; admission
     /// remains independent and available throughout the cutover.
     #[serde(default)]
@@ -75,6 +80,10 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
+    /// The pipeline's level when it was decided. Below `jobs` no automated
+    /// work is allowed, whatever the repo's own setting, and a reader's
+    /// exceptions (local work, sorting) answer to it first.
+    pub level: pipeline::Level,
     pub allowed: bool,
     pub retry_at: Option<i64>,
     pub vacate: bool,
@@ -141,12 +150,32 @@ pub struct Snapshot {
     state: Overlay,
     record: landing::Record,
     at: i64,
+    /// Read with the overlay. One kept from before the switch existed reads
+    /// as `off`.
+    #[serde(default)]
+    level: pipeline::Level,
 }
 
 impl Snapshot {
+    /// The pipeline's level this generation was taken at.
+    pub fn level(&self) -> pipeline::Level {
+        self.level
+    }
+
+    /// Whether the repo's own setting lets its automated work move, apart
+    /// from the level: for a reader whose own layer the level already
+    /// gates (the landing record's, which conaryd reads in `train`).
+    pub fn repo_allowed(&self, repo: &str) -> bool {
+        self.config.permits_at(&self.state, repo, self.at)
+    }
+
     pub fn decision(&self, repo: &str) -> Decision {
-        let allowed = self.config.permits_at(&self.state, repo, self.at);
+        // The level first: below `jobs` nothing automated is admitted, and
+        // no per-repo allow or scope can say otherwise.
+        let jobs = self.level.admits(pipeline::Level::Jobs);
+        let allowed = jobs && self.repo_allowed(repo);
         Decision {
+            level: self.level,
             allowed,
             vacate: self.state.repos.get(&repo.to_ascii_lowercase()) == Some(&false)
                 || (self.state.pipeline_until.is_some_and(|t| t > self.at)
@@ -158,7 +187,7 @@ impl Snapshot {
             retry_at: self
                 .state
                 .pipeline_until
-                .filter(|t| !allowed && *t > self.at),
+                .filter(|t| jobs && !allowed && *t > self.at),
             handed: handed(&self.state, repo),
             landing: self.record.holding(repo),
         }
@@ -250,7 +279,10 @@ pub fn valid_command(args: &[String]) -> bool {
         ["landing", repo, owner] => {
             burrow_github::repo_name(repo) && landing::Owner::parse(owner).is_some()
         }
-        ["pipeline", until] => until.parse::<i64>().is_ok_and(|t| t > now()),
+        ["pipeline", until] if until.parse::<i64>().is_ok() => {
+            until.parse::<i64>().is_ok_and(|t| t > now())
+        }
+        ["pipeline", rest @ ..] => pipeline::ask(rest).is_some(),
         ["credit", rest @ ..] => credit::valid(rest),
         ["plugin", ..] => {
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -317,7 +349,13 @@ impl Config {
             state: self.read()?,
             record: self.record()?,
             at: now(),
+            level: self.level(),
         })
+    }
+
+    /// The pipeline's level in force now (`off` when it can't be read).
+    pub fn level(&self) -> pipeline::Level {
+        pipeline::level(&self.pipeline)
     }
 
     /// Every PR handed to the steward, as `owner/repo#n` and its handoff.
@@ -401,7 +439,8 @@ impl Config {
             }
         }
         Ok(format!(
-            "Automated work: {}; allowed: {}; paused: {}; all unlisted repos paused (including new repos){}{}\n",
+            "{}\nAutomated work: {}; allowed: {}; paused: {}; all unlisted repos paused (including new repos){}{}\n",
+            pipeline::describe(&pipeline::read(&self.pipeline)),
             scoped.map_or("allow list".into(), |t| format!("pipeline-only until {t}")),
             allowed.join(", "),
             paused.join(", "),
@@ -462,6 +501,11 @@ impl Config {
                 );
             }
             _ => {}
+        }
+        if let ["pipeline", rest @ ..] = words.as_slice()
+            && let Some(ask) = pipeline::ask(rest)
+        {
+            return self.change_pipeline(ask, args, actor, receipt);
         }
         if let ["credit", ..] = words.as_slice() {
             let key = receipt
@@ -551,7 +595,9 @@ impl Config {
                     "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
 {}
 {}
+{}
 {}",
+                    pipeline::USAGE,
                     roles::USAGE,
                     credit::USAGE,
                     plugins::USAGE
@@ -571,10 +617,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config {
             overlay: dir.path().join("overlay.json"),
+            pipeline: dir.path().join("pipeline.json"),
             allowed: vec!["sam/box".into(), "sam/game".into()],
             pipeline_repos: vec!["sam/box".into()],
             ..Default::default()
         };
+        pipeline::seed(&cfg.pipeline, pipeline::Level::Jobs).unwrap();
         assert!(!cfg.allows("sam/new").unwrap());
         assert!(cfg.allows("SAM/GAME").unwrap());
         cfg.command(&["pipeline".into(), (now() + 60).to_string()], "test")

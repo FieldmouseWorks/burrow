@@ -149,7 +149,7 @@ impl Machine {
         let steward = self.holding().lands(Owner::Steward);
         let conaryd = self.given().iter().any(|r| r.eq_ignore_ascii_case(REPO));
         assert!(!(steward && conaryd), "both land {REPO}");
-        let allowed = self.settings.decision(REPO).unwrap().allowed;
+        let allowed = self.settings.snapshot().unwrap().repo_allowed(REPO);
         assert_eq!(conaryd, self.holding().lands(Owner::Conaryd) && allowed);
         // And conaryd runs only while it's given a repo (conary-flow's
         // condition): with none, it isn't started, so a machine that gives

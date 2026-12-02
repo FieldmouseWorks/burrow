@@ -1,0 +1,207 @@
+//! The switch's root half (`burrow-settings APPLY pipeline-apply`, the
+//! essential `burrow-pipeline` unit): bring systemd and the flow to the
+//! level the switch holds, at boot and at each change of it. A level that
+//! can't be read is `off` here too.
+//!
+//! Lowering: the flags of the layers going off go first, so no timer, path
+//! or socket can start their units again; below `train` the flow's machine
+//! pause is written and the flow given a bounded drain; then the lowest
+//! target going off is stopped, which stops every target above it and every
+//! unit that is part of one. Raising: the flags first, then the level's
+//! target, which starts the targets below it.
+use super::{Level, Reading, read};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    /// The switch: the settings document's `pipeline`.
+    pub pipeline: PathBuf,
+    /// Where `layer-LAYER` exists while LAYER is on: what every layer unit's
+    /// `ConditionPathExists` asks.
+    pub run: PathBuf,
+    pub systemctl: PathBuf,
+    /// The flow, on a machine that runs one.
+    #[serde(default)]
+    pub flow: Option<Flow>,
+}
+
+/// How the switch reaches the flow: by `cn flow pause --all`, as the flow's
+/// user with its environment, never by Conary's files directly.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Flow {
+    pub runuser: PathBuf,
+    pub cn: PathBuf,
+    pub user: String,
+    /// The flow's environment (`CONARY_EVENTS_CONFIG` and the rest), so `cn`
+    /// reads and writes the data directory the flow does.
+    pub env: BTreeMap<String, String>,
+    /// The flow service's `cgroup.procs`: while it lists more than conaryd,
+    /// workers are still leaving.
+    pub procs: PathBuf,
+    /// Kept while the machine pause is the switch's own, so raising the level
+    /// lifts that one and never a pause someone wrote by hand.
+    pub marker: PathBuf,
+    /// The drain's bound.
+    pub drain_seconds: u64,
+}
+
+/// What a machine pause this switch wrote says, first.
+const REASON: &str = "burrow pipeline";
+
+fn target(layer: Level) -> String {
+    format!("pipeline-{layer}.target")
+}
+
+fn flag(run: &Path, layer: Level) -> PathBuf {
+    run.join(format!("layer-{layer}"))
+}
+
+fn run(command: &mut Command) -> Result<(), String> {
+    let out = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{:?} {}: {}",
+            command.get_program(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn cn(flow: &Flow, args: &[&str]) -> Command {
+    let mut command = Command::new(&flow.runuser);
+    command
+        .args(["-u", &flow.user, "--"])
+        .arg(&flow.cn)
+        .args(args)
+        .envs(&flow.env);
+    command
+}
+
+/// Workers the flow's unit still has besides conaryd: none when it isn't
+/// running.
+fn workers(procs: &Path) -> usize {
+    std::fs::read_to_string(procs)
+        .map(|s| s.lines().count().saturating_sub(1))
+        .unwrap_or(0)
+}
+
+/// Below `train`: the machine pause, then up to the bound for its workers to
+/// leave. A failed pause is said and the stop goes on: lowering never waits
+/// on the flow past its bound.
+fn pause(flow: &Flow, why: &str, drain: bool, said: &mut Vec<String>) -> Result<(), String> {
+    let reason = format!("{REASON}: {why}");
+    run(&mut cn(
+        flow,
+        &["flow", "pause", "--all", "--reason", &reason],
+    ))?;
+    burrow_process::durable::write_public(&flow.marker, &reason)
+        .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
+    said.push("the flow's machine pause written".into());
+    if drain {
+        let until = Instant::now() + Duration::from_secs(flow.drain_seconds);
+        while workers(&flow.procs) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let left = workers(&flow.procs);
+        said.push(if left == 0 {
+            "the flow drained".into()
+        } else {
+            format!("the flow still had {left} worker(s) at its bound; its stop ends them")
+        });
+    }
+    Ok(())
+}
+
+/// At `train` or above: lift the machine pause if this switch wrote it.
+fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
+    if !flow.marker.exists() {
+        return Ok(());
+    }
+    run(&mut cn(flow, &["flow", "resume", "--all"]))?;
+    burrow_process::state_reads::remove_durable(&flow.marker)
+        .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
+    said.push("the flow's machine pause lifted".into());
+    Ok(())
+}
+
+/// Bring systemd and the flow to the level. Every step is tried; the errors
+/// are said together at the end, after what was done.
+pub fn apply(cfg: &Config) -> Result<String, String> {
+    let reading = read(&cfg.pipeline);
+    let level = reading.level();
+    let mut said = vec![super::describe(&reading)];
+    let mut failed = Vec::new();
+    let off: Vec<Level> = Level::ALL[1..]
+        .iter()
+        .copied()
+        .filter(|l| !level.admits(*l))
+        .collect();
+    for layer in &off {
+        match std::fs::remove_file(flag(&cfg.run, *layer)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failed.push(format!("{}: {e}", flag(&cfg.run, *layer).display()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(flow) = &cfg.flow {
+        let done = if level.admits(Level::Train) {
+            resume(flow, &mut said)
+        } else {
+            let (why, drain) = match &reading {
+                Reading::Set(s) => (
+                    if s.reason.is_empty() {
+                        format!("off, set by {}", s.actor)
+                    } else {
+                        format!("off, set by {}: {}", s.actor, s.reason)
+                    },
+                    s.drain,
+                ),
+                Reading::Missing => ("off, never set".into(), true),
+                Reading::Unreadable(_) => ("off, its level unreadable".into(), true),
+            };
+            pause(flow, &why, drain, &mut said)
+        };
+        if let Err(e) = done {
+            failed.push(format!("the flow's machine pause: {e}"));
+        }
+    }
+    if let Some(lowest) = off.first() {
+        match run(Command::new(&cfg.systemctl).args(["stop", &target(*lowest)])) {
+            Ok(()) => said.push(format!("{} and above stopped", target(*lowest))),
+            Err(e) => failed.push(e),
+        }
+    }
+    if level != Level::Off {
+        if let Err(e) = std::fs::create_dir_all(&cfg.run) {
+            failed.push(format!("{}: {e}", cfg.run.display()));
+        }
+        for layer in level.layers() {
+            if let Err(e) = std::fs::write(flag(&cfg.run, layer), "") {
+                failed.push(format!("{}: {e}", flag(&cfg.run, layer).display()));
+            }
+        }
+        match run(Command::new(&cfg.systemctl).args(["start", "--no-block", &target(level)])) {
+            Ok(()) => said.push(format!("{} started", target(level))),
+            Err(e) => failed.push(e),
+        }
+    }
+    if failed.is_empty() {
+        Ok(said.join("\n") + "\n")
+    } else {
+        Err(format!("{}\n{}", said.join("\n"), failed.join("\n")))
+    }
+}
+
+#[cfg(test)]
+#[path = "apply_tests.rs"]
+mod tests;

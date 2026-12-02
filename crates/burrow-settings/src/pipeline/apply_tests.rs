@@ -1,0 +1,175 @@
+use super::*;
+use crate::pipeline::{State, write};
+
+struct Box {
+    dir: tempfile::TempDir,
+    cfg: Config,
+}
+
+impl Box {
+    fn new(cn: &str) -> Box {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let log = p("log");
+        burrow_test::executable(
+            p("systemctl"),
+            format!("#!/bin/sh\necho \"systemctl $*\" >> {}\n", log.display()),
+        );
+        // runuser -u USER -- CN ARGS: the fake drops what runuser takes.
+        burrow_test::executable(
+            p("runuser"),
+            format!(
+                "#!/bin/sh\nshift 3\necho \"$CONARY_EVENTS_CONFIG $*\" >> {}\nexec \"$@\"\n",
+                log.display()
+            ),
+        );
+        burrow_test::executable(p("cn"), format!("#!/bin/sh\n{cn}\n"));
+        std::fs::write(p("procs"), "1\n").unwrap();
+        let cfg = Config {
+            pipeline: p("pipeline.json"),
+            run: p("run"),
+            systemctl: p("systemctl"),
+            flow: Some(Flow {
+                runuser: p("runuser"),
+                cn: p("cn"),
+                user: "conary".into(),
+                env: [("CONARY_EVENTS_CONFIG".into(), "events.json".into())].into(),
+                procs: p("procs"),
+                marker: p("flow-paused"),
+                drain_seconds: 1,
+            }),
+        };
+        Box { dir, cfg }
+    }
+
+    fn set(&self, layer: Level) {
+        write(
+            &self.cfg.pipeline,
+            &State {
+                layer,
+                updated_at: 1,
+                actor: "host".into(),
+                reason: "a test".into(),
+                drain: true,
+            },
+        )
+        .unwrap();
+    }
+
+    /// What was run since the last look.
+    fn ran(&self) -> Vec<String> {
+        let log = self.dir.path().join("log");
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        said.lines()
+            .map(|l| l.replace(&*self.cfg.cn(), "cn"))
+            .collect()
+    }
+
+    fn flags(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.cfg.run)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+}
+
+impl Config {
+    fn cn(&self) -> String {
+        self.flow.as_ref().unwrap().cn.display().to_string()
+    }
+}
+
+#[test]
+fn raising_sets_the_flags_then_starts_the_target() {
+    let b = Box::new("exit 0");
+    b.set(Level::Proofs);
+    apply(&b.cfg).unwrap();
+    assert_eq!(b.flags(), ["layer-proofs", "layer-train"]);
+    assert_eq!(
+        b.ran(),
+        [
+            "systemctl stop pipeline-review.target",
+            "systemctl start --no-block pipeline-proofs.target"
+        ]
+    );
+    assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
+}
+
+#[test]
+fn off_pauses_the_flow_then_stops_every_layer_and_jobs_lifts_its_own_pause() {
+    let b = Box::new("exit 0");
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    assert_eq!(b.flags().len(), 4);
+    b.ran();
+    b.set(Level::Off);
+    let said = apply(&b.cfg).unwrap();
+    assert!(b.flags().is_empty());
+    assert_eq!(
+        b.ran(),
+        [
+            "events.json cn flow pause --all --reason burrow pipeline: off, set by host: a test",
+            "systemctl stop pipeline-train.target"
+        ]
+    );
+    assert!(said.contains("the flow drained"), "{said}");
+    let marker = &b.cfg.flow.as_ref().unwrap().marker;
+    assert!(marker.exists());
+    b.set(Level::Train);
+    apply(&b.cfg).unwrap();
+    assert!(
+        b.ran()
+            .contains(&"events.json cn flow resume --all".to_string())
+    );
+    assert!(!marker.exists());
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    assert!(
+        !b.ran().iter().any(|l| l.contains("resume")),
+        "a pause the switch didn't write is never lifted"
+    );
+}
+
+#[test]
+fn an_unreadable_level_is_off() {
+    let b = Box::new("exit 0");
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    b.ran();
+    std::fs::write(&b.cfg.pipeline, "{").unwrap();
+    let said = apply(&b.cfg).unwrap();
+    assert!(said.contains("can't be read"), "{said}");
+    assert!(b.flags().is_empty());
+    let ran = b.ran();
+    assert!(ran[0].contains("its level unreadable"), "{ran:?}");
+    assert_eq!(ran[1], "systemctl stop pipeline-train.target");
+}
+
+#[test]
+fn a_flow_that_refuses_its_pause_still_stops() {
+    let b = Box::new("echo no such flag >&2; exit 2");
+    b.set(Level::Off);
+    let why = apply(&b.cfg).unwrap_err();
+    assert!(why.contains("the flow's machine pause"), "{why}");
+    assert!(
+        b.ran()
+            .contains(&"systemctl stop pipeline-train.target".to_string())
+    );
+    assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
+}
+
+#[test]
+fn the_drain_is_bounded() {
+    let b = Box::new("exit 0");
+    std::fs::write(&b.cfg.flow.as_ref().unwrap().procs, "1\n2\n3\n").unwrap();
+    b.set(Level::Off);
+    let at = Instant::now();
+    let said = apply(&b.cfg).unwrap();
+    assert!(at.elapsed() < Duration::from_secs(5));
+    assert!(said.contains("still had 2 worker(s)"), "{said}");
+}
