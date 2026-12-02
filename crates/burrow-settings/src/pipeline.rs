@@ -71,7 +71,7 @@ impl std::fmt::Display for Level {
 
 /// What a unit or an actor is in: a layer, which runs only at its level and
 /// above, or `essential`, which runs at every level.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layer {
     #[default]

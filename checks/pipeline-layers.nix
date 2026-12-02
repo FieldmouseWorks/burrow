@@ -96,6 +96,8 @@ assert lib.assertMsg (handlers.update.layer == "train" && handlers.renovate.laye
   "pipeline-layers: an events handler's layer isn't its unit's";
 assert lib.assertMsg (every.burrow.pipeline.flow.unit == "conary-flow.service")
   "pipeline-layers: the switch can't reach the flow to pause it";
+assert lib.assertMsg (every.burrow.proj.layerUnits == { "burrow-fix.service" = "proofs"; })
+  "pipeline-layers: proj layerUnits doesn't match the fix broker";
 assert lib.assertMsg (builtins.any (lib.hasInfix "units with no pipeline layer") (failed unclassified)
   && builtins.any (lib.hasInfix "burrow-unclassified.service") (failed unclassified))
   "pipeline-layers: a unit that says no layer evaluates: ${builtins.toJSON (failed unclassified)}";

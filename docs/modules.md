@@ -204,8 +204,9 @@ see [README.md](../README.md).
   labels only enroll them; leaving `ownerRole` unset keeps label routing.
   A machine unit invoking `proj run` must supply `--role`, including units
   declared by the machine itself. A job is admitted at the pipeline's
-  `jobs` level unless it names a lower layer (`--layer train|proofs|review`,
-  as the fix broker's do): below its layer it parks. Interactive shells and existing
+  `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
+  such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
+  never below its own layer): below its layer it parks. Interactive shells and existing
   proj jobs retain the roleless form for work an agent hands on.
   Jobs consume the
   [job capability contract](../crates/burrow-proj/src/engine/capabilities.rs): writable

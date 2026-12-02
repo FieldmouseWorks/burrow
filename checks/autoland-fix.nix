@@ -43,7 +43,9 @@ let
   plain = builtins.unsafeDiscardStringContext;
   wiring = {
     offByDefault = !(off.systemd.services ? burrow-fix);
+    offLayerUnits = off.burrow.proj.layerUnits == { };
     holds = lib.all (a: a.assertion) on.assertions;
+    onLayerUnits = on.burrow.proj.layerUnits == { "burrow-fix.service" = "proofs"; };
     refusedWithoutController = lib.any (lib.hasInfix "plugins.fix: only the flow's controller may ask") failed;
     user = broker.serviceConfig.User == on.burrow.user;
     socketDir = broker.serviceConfig.RuntimeDirectory == "conary-producers/fix"
@@ -57,6 +59,7 @@ let
     # The fix plugin alone serves no job kind.
     noStuck = read.stuck == null;
     jobHolds = lib.all (a: a.assertion) jobbed.assertions;
+    jobLayerUnits = jobbed.burrow.proj.layerUnits == { "burrow-fix.service" = "proofs"; };
     jobRefusedWithoutController = lib.any (lib.hasInfix "only the flow's controller may ask") jobFailed;
     jobRefusedWithoutApp = lib.any (lib.hasInfix "plugins.job: a stuck-role job opens a PR's follow-up issue") jobApplessFailed;
     jobBroker = lib.hasSuffix "/bin/burrow-fix broker ${jobConfigFile}" (plain jobBroker.serviceConfig.ExecStart)

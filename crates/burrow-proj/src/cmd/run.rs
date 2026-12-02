@@ -417,6 +417,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
             ));
         }
         super::starter::check(new.role.as_deref())?;
+        super::starter::check_layer(cfg, new.layer)?;
         start_job(cfg, &new, p, &args[i + 1])?
     };
     put(&format!("{id}\n"));

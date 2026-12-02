@@ -12,6 +12,10 @@ pub struct Config {
     pub settings: Option<burrow_settings::Config>,
     #[serde(default)]
     pub policy_unit: Option<String>,
+    /// System service units allowed to assign an admission layer via
+    /// `proj run --layer`, mapped to each unit's own pipeline layer.
+    #[serde(default)]
+    pub layer_units: BTreeMap<String, burrow_settings::pipeline::Layer>,
     #[serde(default)]
     pub agent_tool: Option<PathBuf>,
     #[serde(default)]

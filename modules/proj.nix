@@ -190,6 +190,7 @@ let
     inherit vmPlugins;
     settings = config.burrow.settings.effective;
     policyUnit = "proj-policy.service";
+    inherit (cfg) layerUnits;
     # The configured sandbox wrapper; without sandboxes there are no VM jobs to stop.
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
     usagePaid = cfg.usage.paid;
@@ -312,6 +313,16 @@ in
       internal = true;
       readOnly = true;
       description = "The slice of the user's manager each job's unit runs in.";
+    };
+    layerUnits = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.enum [ "train" "proofs" "review" "jobs" ]);
+      default = { };
+      internal = true;
+      description = ''
+        System service units (`NAME.service`) allowed to assign a job's
+        pipeline layer via `proj run --layer`, mapped to each unit's own
+        `burrow.pipeline.layer` (never below it).
+      '';
     };
     usage.paid = lib.mkOption {
       type = lib.types.bool;
@@ -651,7 +662,16 @@ in
     } {
       assertion = replacedPlugins == [ ];
       message = "burrow.proj.plugins adds engines; ${lib.concatStringsSep ", " replacedPlugins} already has its plugin wired (claude and claude-api, or burrow.agents.engines), which it would replace.";
-    }];
+    }] ++ lib.mapAttrsToList (unit: layer: let
+      name = lib.removeSuffix ".service" unit;
+      service = config.systemd.services.${name} or null;
+    in {
+      assertion = lib.hasSuffix ".service" unit
+        && service != null
+        && (service.enable or false)
+        && (service.burrow.pipeline.layer or null) == layer;
+      message = "burrow.proj.layerUnits.${unit}: must name an enabled systemd service whose burrow.pipeline.layer is ${layer}.";
+    }) cfg.layerUnits;
     # Claude Code too, for when burrow.claude (which also installs it) is off.
     environment.systemPackages = [ proj config.burrow.claude.package ];
     environment.etc.${settingsFile}.text = builtins.toJSON (import ./settings/tracked.nix { inherit lib options; });

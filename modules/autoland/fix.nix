@@ -132,6 +132,8 @@ in
       message = "burrow.autoland.plugins.job: a stuck-role job opens a PR's follow-up issue as the machinery's App, and the broker takes no issue anyone else opened for one, so it needs burrow.github.machineApp.";
     }];
 
+    burrow.proj.layerUnits."burrow-fix.service" = "proofs";
+
     systemd.tmpfiles.rules = [ "d ${stateDir}/fix 0700 ${user} - -" ];
     environment.etc.${etcConfig}.source = configFile;
 
