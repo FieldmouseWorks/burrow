@@ -93,8 +93,8 @@ settings pipeline start [LEVEL] [--why TEXT]
 ```
 
 `stop` is `off`, giving the flow its bounded drain unless `--now`; `start`
-is `jobs` unless it names a level. The level is kept in the settings
-directory (the reference names its file), written under the settings lock
+is `jobs` unless it names a level. The level is kept in `burrow.pipeline.file`
+([modules/pipeline.nix](../modules/pipeline.nix)), written under the settings lock
 and logged with its actor and reason like every other change; one that's
 missing, unreadable or malformed is `off`, and a machine whose level was
 never set is `off`. `settings show`, `status` and the probe say it.
