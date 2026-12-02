@@ -662,7 +662,10 @@ in
       '';
 
       systemd.services.${update} = {
-        burrow.pipeline.layer = "essential";
+        # Automatic runs belong to the train layer so lowering the pipeline
+        # stops an in-flight run and blocks queued starts; the hand-run
+        # HOST-update command stays essential.
+        burrow.pipeline.layer = "train";
         after = online.after ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         wants = online.wants ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         description = "Update the system: bump, build, test, switch, confirm";
@@ -683,6 +686,8 @@ in
           # systemd forgets an extended timeout at each daemon-reload, the
           # run's own switch's included (tests/update-limit.nix).
           TimeoutStartSec = "infinity";
+          # Bound stopping an in-flight run when lowering the pipeline below train.
+          TimeoutStopSec = "30s";
           Nice = 10;
         };
       };
@@ -690,9 +695,6 @@ in
       # a run within seconds; burrow-events' catch-up starts one when it
       # starts and hourly, for upstreams that send no event.
       burrow.events.handlers.update = {
-        # The hand-run HOST-update is essential; its start on an event (a
-        # push to main) is the train's.
-        layer = "train";
         events = [ "push" ];
         unit = update;
         perRepo = false;

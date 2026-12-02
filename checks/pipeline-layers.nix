@@ -53,14 +53,14 @@ let
   layer = u: u.burrow.pipeline.layer;
   # The actors the canon names, in the layers it names them.
   expected = {
-    conary-flow = "train"; burrow-landing = "train"; burrow-events = "train"; burrow-review-ask = "train";
+    conary-flow = "train"; burrow-landing = "train"; burrow-events = "train"; burrow-review-ask = "train"; burrow-update = "train";
     autoland-proof = "proofs"; burrow-fix = "proofs"; autoland-judge = "review";
     proj-inbox = "jobs"; proj-watch = "jobs"; burrow-watchdog = "jobs"; renovate = "jobs";
     renovate-sweep = "jobs"; cargo-follow = "jobs"; advisory-watch = "jobs"; house-sync = "jobs";
     burrow-usage-reset = "jobs"; firmware-review = "jobs";
     burrow-pipeline = "essential"; burrow-settings-door = "essential"; burrow-probe = "essential";
     burrow-backup = "essential"; burrow-heartbeat = "essential"; burrow-boot-trial = "essential";
-    burrow-update = "essential"; burrow-settings-reconcile = "essential"; firmware-check = "essential";
+    burrow-settings-reconcile = "essential"; firmware-check = "essential";
   };
   wrong = lib.filterAttrs (n: l: !(s ? ${n}) || layer s.${n} != l) expected;
   socket = every.systemd.sockets.burrow-events-deliveries-8787;
@@ -71,7 +71,7 @@ let
 in
 assert lib.assertMsg (failed every == [ ]) "pipeline-layers: the every-actor machine fails: ${builtins.toJSON (failed every)}";
 assert lib.assertMsg (wrong == { }) "pipeline-layers: units out of their canon layer: ${builtins.toJSON (lib.mapAttrs (n: _: if s ? ${n} then layer s.${n} else "missing") wrong)}";
-assert lib.assertMsg (gated s.conary-flow "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs")
+assert lib.assertMsg (gated s.conary-flow "train" && gated s.burrow-update "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs")
   "pipeline-layers: a layer's unit isn't part of its target, or starts without its layer's flag";
 assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisory-watch "jobs")
   "pipeline-layers: a socket or timer can start its layer's work below its level";
@@ -79,6 +79,8 @@ assert lib.assertMsg (!(s.burrow-settings-door.unitConfig ? ConditionPathExists)
   "pipeline-layers: an essential waits on the level";
 assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed" && s.conary-flow.serviceConfig.TimeoutStopSec == "30s")
   "pipeline-layers: the flow's workers can outlive its stop or exceed the 120s budget";
+assert lib.assertMsg (s.burrow-update.serviceConfig.TimeoutStopSec == "30s")
+  "pipeline-layers: automatic HOST-update stop can exceed the 120s budget";
 assert lib.assertMsg (failed oomdOff == [ ])
   "pipeline-layers: a disabled conditional burrow unit fails classification: ${builtins.toJSON (failed oomdOff)}";
 assert lib.assertMsg (failed customHandler == [ ] && customHandler.burrow.events.handlers.custom.layer == "jobs")
@@ -91,7 +93,7 @@ assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.targe
   && gated s.burrow-events-switched-proj-inbox "jobs")
   "pipeline-layers: the targets don't stack, or don't start their layer";
 assert lib.assertMsg (handlers.update.layer == "train" && handlers.renovate.layer == "jobs" && handlers.probe.layer == "essential")
-  "pipeline-layers: an events handler's layer isn't its unit's, or the update's trigger isn't the train's";
+  "pipeline-layers: an events handler's layer isn't its unit's";
 assert lib.assertMsg (every.burrow.pipeline.flow.unit == "conary-flow.service")
   "pipeline-layers: the switch can't reach the flow to pause it";
 assert lib.assertMsg (builtins.any (lib.hasInfix "units with no pipeline layer") (failed unclassified)
