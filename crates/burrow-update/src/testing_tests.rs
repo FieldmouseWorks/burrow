@@ -488,6 +488,7 @@ impl Machine {
             project: "homelab".into(),
             app: None,
             train: Some(train()),
+            covers: None,
             origin: d.join("origin.git").to_str().unwrap().into(),
             flake: d.join("operator"),
             group: "users".into(),

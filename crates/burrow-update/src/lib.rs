@@ -34,6 +34,7 @@ use burrow_github::Gh;
 mod bump;
 pub mod check;
 pub mod config;
+mod covers;
 mod dispatch;
 mod follow;
 mod kept;
@@ -51,7 +52,7 @@ mod vm_checks;
 #[path = "testing_tests.rs"]
 mod testing;
 
-pub use config::{Config, Train};
+pub use config::{Config, Covers, Train};
 
 /// Something a run needed broke: it stops there, says why and exits 1.
 #[derive(Debug, PartialEq, Eq)]

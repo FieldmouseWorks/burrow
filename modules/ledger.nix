@@ -570,6 +570,14 @@ in
         };
         description = "What conaryd's gate-reuse configuration file holds.";
       };
+
+      configFile = mkOption {
+        type = types.path;
+        readOnly = true;
+        internal = true;
+        default = reuseConfig;
+        description = "The rendered gate-reuse configuration file passed to conaryd and `cn gate-reuse covers`.";
+      };
     };
 
     door = {

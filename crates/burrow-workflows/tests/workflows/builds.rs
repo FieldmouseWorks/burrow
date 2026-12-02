@@ -909,3 +909,35 @@ fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
     assert_run_sh_retries_upstream();
     assert_docs_retries_upstream(&wf["jobs"]["docs"]);
 }
+
+/// Every `cachix/install-nix-action` step pins an explicit Nix release URL and
+/// SHA-256 checksum aligned with `flake.lock` (I7), rather than inheriting the
+/// action's moving default Nix version.
+#[test]
+fn install_nix_pins_release_url_and_sha256() {
+    let wf = wf();
+    for name in ["reuse", "check", "docs", "negative"] {
+        let install = steps(&wf["jobs"][name])
+            .iter()
+            .find(|s| {
+                s["uses"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("cachix/install-nix-action@"))
+            })
+            .expect(name);
+        let url = install["with"]["install_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: install_url must be pinned"));
+        assert!(
+            url.starts_with("https://releases.nixos.org/nix/nix-") && url.ends_with("/install"),
+            "{name}: unexpected install_url {url:?}"
+        );
+        let sha = install["with"]["install_sha256"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: install_sha256 must be pinned"));
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}: install_sha256 must be 64-char lowercase hex, got {sha:?}"
+        );
+    }
+}
