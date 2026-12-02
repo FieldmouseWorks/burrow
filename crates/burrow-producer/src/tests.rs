@@ -162,7 +162,12 @@ fn below_its_layer_nothing_is_asked() {
     });
     let refused = |level: &str| {
         let why = ask(&p, &job(REPO)).unwrap_err();
-        assert!(why.contains(&format!("the pipeline is at {level}, below the proofs layer")), "{why}");
+        assert!(
+            why.contains(&format!(
+                "the pipeline is at {level}, below the proofs layer"
+            )),
+            "{why}"
+        );
     };
     refused("off");
     seed(&pipeline, Level::Train).unwrap();

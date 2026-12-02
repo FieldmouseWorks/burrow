@@ -893,7 +893,10 @@ fn renovate_merges_only_where_the_record_names_the_steward_at_each_run() {
     // No record yet: every repo is nobody's.
     let (rc, out, err) = m.run(&["sam/a"]);
     assert_eq!((rc, err.as_str()), (Some(0), ""));
-    assert!(out.contains("owners.json isn't there: Renovate merges nothing"), "{out}");
+    assert!(
+        out.contains("owners.json isn't there: Renovate merges nothing"),
+        "{out}"
+    );
     assert_eq!(m.runs(), [held("sam/a")]);
     // conaryd's, as GitHub spells it or not; on its way to conaryd or
     // back, when neither lands; and one it doesn't list, nobody's.
@@ -959,7 +962,10 @@ fn below_jobs_nothing_runs() {
             for words in [&["sam/c"][..], &[]] {
                 let (rc, out, err) = m.run(words);
                 assert_eq!((rc, err.as_str()), (Some(0), ""), "{level}");
-                assert!(out.contains(&format!("the pipeline is at {level}")), "{out}");
+                assert!(
+                    out.contains(&format!("the pipeline is at {level}")),
+                    "{out}"
+                );
                 assert!(m.runs().is_empty(), "{level}");
             }
         }

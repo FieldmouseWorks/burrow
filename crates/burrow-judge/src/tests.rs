@@ -216,7 +216,12 @@ fn producer(dir: &Path, w: &World, judges: Scripted) -> Producer {
 /// socket, through the plugin, as the flow asks.
 fn through_socket(dir: &Path, p: Producer, request: &Request) -> Result<Value, String> {
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&dir.join("judge.sock"), me, burrow_producer::serve::Gate::open()).unwrap();
+    let server = Server::bind(
+        &dir.join("judge.sock"),
+        me,
+        burrow_producer::serve::Gate::open(),
+    )
+    .unwrap();
     let serving = thread::spawn(move || {
         server
             .once(&move |request, work: &Work| p.handle(request, work))

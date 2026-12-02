@@ -284,7 +284,8 @@ impl Rig {
     /// Serve `n` connections in the background.
     fn serve(&self, n: usize) -> thread::JoinHandle<()> {
         let me = Controller(rustix::process::getuid().as_raw());
-        let server = Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
+        let server =
+            Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
         let producer = self.producer.clone();
         thread::spawn(move || {
             let handler = |r: Request, w: &Work| producer.handle(r, w);

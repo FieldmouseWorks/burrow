@@ -44,8 +44,17 @@ fn below_jobs_no_job_starts_and_the_owner_hears() {
     let m = Machine::new();
     let pipeline = &m.cfg.settings.as_ref().unwrap().pipeline;
     burrow_settings::pipeline::seed(pipeline, burrow_settings::pipeline::Level::Review).unwrap();
-    m.write(&m.steward, json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}), T);
-    let stuck = named("proj job homelab-3", "turn 1 is running", T - 3.0 * H, T - MIN);
+    m.write(
+        &m.steward,
+        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+        T,
+    );
+    let stuck = named(
+        "proj job homelab-3",
+        "turn 1 is running",
+        T - 3.0 * H,
+        T - MIN,
+    );
     m.write(&m.line, json!({"homelab-3": stuck}), T);
     let (_, stalls) = m.run(T);
     assert_eq!(stalls.len(), 1, "{stalls:?}");

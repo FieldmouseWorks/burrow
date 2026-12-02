@@ -679,6 +679,8 @@ mod tests {
         );
         // A handler that doesn't say its layer is no handler: none is
         // assumed essential.
-        assert!(serde_json::from_value::<super::Handler>(json!({"events": [], "unit": "u"})).is_err());
+        assert!(
+            serde_json::from_value::<super::Handler>(json!({"events": [], "unit": "u"})).is_err()
+        );
     }
 }

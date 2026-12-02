@@ -381,10 +381,10 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
     // A job is the `jobs` layer's (docs/CANON.md, The pipeline switch):
     // below it none starts, and the owner hears in its place once
     // escalateAfter has passed, as when none could.
-    let level = cfg
-        .settings
-        .as_ref()
-        .map_or(burrow_settings::pipeline::Level::Off, burrow_settings::Config::level);
+    let level = cfg.settings.as_ref().map_or(
+        burrow_settings::pipeline::Level::Off,
+        burrow_settings::Config::level,
+    );
     if !level.admits(burrow_settings::pipeline::Level::Jobs) {
         println!("no job: the pipeline is at {level}, below the jobs layer");
         return None;

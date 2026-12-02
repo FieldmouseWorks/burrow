@@ -626,8 +626,7 @@ mod tests {
         };
 
         // The switch as `settings pipeline LEVEL` writes it, its level L.
-        const LEVEL: &str =
-            r#"{"layer":"L","updatedAt":0,"actor":"sam","reason":"","drain":true}"#;
+        const LEVEL: &str = r#"{"layer":"L","updatedAt":0,"actor":"sam","reason":"","drain":true}"#;
         // Missing, corrupt, and every layer below `jobs` run notify-only
         // without spawning `proj`.
         for (case, content) in [

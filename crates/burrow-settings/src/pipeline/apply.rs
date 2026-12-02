@@ -10,8 +10,8 @@
 //! unit that is part of one. Raising: the flags first, then the level's
 //! target, which starts the targets below it.
 use super::{Level, Reading, read};
-use serde::Deserialize;
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};

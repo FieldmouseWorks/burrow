@@ -105,7 +105,10 @@ fn below_jobs_no_pass_runs() {
             .unwrap();
         assert!(out.status.success(), "{level}");
         let said = String::from_utf8_lossy(&out.stderr);
-        assert!(said.contains(&format!("the pipeline is at {level}")), "{said}");
+        assert!(
+            said.contains(&format!("the pipeline is at {level}")),
+            "{said}"
+        );
         assert!(!f.ready.exists() && !f.notify_log.exists(), "{level}");
     }
 }

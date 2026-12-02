@@ -225,7 +225,8 @@ impl Rig {
         broker.reconcile().unwrap();
         let broker = Arc::new(broker);
         let me = Controller(rustix::process::getuid().as_raw());
-        let server = Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
+        let server =
+            Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
         thread::spawn(move || server.serve(move |r: Request, w: &Work| broker.handle(r, w)));
         gone
     }

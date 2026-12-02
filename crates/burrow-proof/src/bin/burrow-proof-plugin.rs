@@ -5,11 +5,11 @@
 //! configuration asks it to run with (its `execution`), as JSON: its engine,
 //! a program's, with no model or effort.
 use burrow_producer::serve::{Controller, Gate, Server, Work};
-use burrow_settings::pipeline::Layer;
 use burrow_producer::sign::Signer;
 use burrow_producer::units::Systemd;
 use burrow_proof::plugin::{Config, plugin};
 use burrow_proof::producer::{GitHub, Producer};
+use burrow_settings::pipeline::Layer;
 use std::process::ExitCode;
 use std::sync::Arc;
 
