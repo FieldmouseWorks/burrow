@@ -62,6 +62,7 @@ pub struct Access {
 }
 
 pub mod flow;
+pub mod pauses;
 
 /// The uid `/etc/passwd`'s text `passwd` gives `name`.
 pub fn uid_of(passwd: &str, name: &str) -> Option<u32> {

@@ -115,8 +115,8 @@ let
   userToken = "gh auth token";
 
   # How a writer of the ledger asks GitHub, and what it tells cn: the
-  # passes' and the door's alike.
-  writer = (if machineApp == null then ''
+  # passes' and the door's alike. `dataDir` is the CONARY_DATA passed to cn.
+  writerWith = dataDir: (if machineApp == null then ''
     # The user's own gh login reads GitHub and writes the anchor, notes and
     # undo PRs.
     GH_TOKEN=$(${userToken})
@@ -133,8 +133,9 @@ let
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env)}
     # And where the flow's pauses are: an undo is refused while the machine
     # or the repo it reverts in is paused, or a pause there can't be read.
-    export CONARY_DATA=${lib.escapeShellArg data}
+    export CONARY_DATA=${lib.escapeShellArg dataDir}
   '';
+  writer = writerWith data;
 
   # cn, as a writer of the ledger: the door's, and the steward's undos (writer).
   writerCn = pkgs.writeShellApplication {
@@ -145,11 +146,32 @@ let
     '';
   };
 
+  # When the flow runs as controllerUser, flowData is private (0700) to it,
+  # while burrow-ledger-door runs as burrow.user. Root mirrors only the pause
+  # files into doorPausesDir before each door pass so cn undo sees pauses
+  # without exposing the controller's flow data.
+  doorPausesRoot = "/run/burrow-ledger-door";
+  doorPausesDir = "${doorPausesRoot}/pauses";
+  doorPauses = lib.escapeShellArgs [
+    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-access}/bin/burrow-flow-pauses"
+    flowData
+    doorPausesDir
+    user
+    controller
+  ];
+  doorCn = pkgs.writeShellApplication {
+    name = "burrow-ledger-door-cn";
+    runtimeInputs = [ cfg.package cfg.gh ];
+    text = writerWith doorPausesDir + ''
+      exec cn "$@"
+    '';
+  };
+
   # What crates/burrow-ledger-door reads (its Config).
   doorConfig = pkgs.writeText "burrow-ledger-door.json" (builtins.toJSON {
     inherit (cfg.door) repo label authors;
     host = config.networking.hostName;
-    cn = lib.getExe cfg.writer;
+    cn = lib.getExe (if controller == null then cfg.writer else doorCn);
   });
 
   # The gate-reuse lookup's: conaryd, apart from the socket's (`gateReuse`).
@@ -690,6 +712,10 @@ in
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
       ${producers}.d = { mode = "0710"; user = "root"; group = controller; };
+    } // lib.optionalAttrs (cfg.door.enable && controller != null) {
+      # Root writes only the mirrored pause files here for the undo door,
+      # keeping the controller's private flow state unreadable to burrow.user.
+      ${doorPausesRoot}.d = { mode = "0710"; user = "root"; group = config.users.users.${user}.group; };
     };
 
     users.users = lib.mkIf (controller != null) {
@@ -831,7 +857,8 @@ in
       };
       burrow-ledger-door = lib.mkIf cfg.door.enable {
         description = "ledger: answer the undo issues in ${cfg.door.repo}";
-        after = [ "network-online.target" ];
+        after = [ "network-online.target" ] ++ lib.optionals (controller != null) cfg.flow.needs;
+        requires = lib.optionals (controller != null) cfg.flow.needs;
         wants = [ "network-online.target" ];
         path = [ cfg.gh ];
         environment.GH_NO_UPDATE_NOTIFIER = "1";
@@ -844,6 +871,8 @@ in
           User = user;
           ExecStart = "${lib.getExe inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-door} ${doorConfig}";
           TimeoutStartSec = "30min";
+        } // lib.optionalAttrs (controller != null) {
+          ExecStartPre = "+${doorPauses}";
         };
       };
       conaryd = lib.mkIf cfg.daemon {
