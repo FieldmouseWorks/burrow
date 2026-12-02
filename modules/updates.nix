@@ -940,22 +940,23 @@ in
 
     (lib.mkIf cfg.rustup.enable {
       # Rust toolchains live in ~/.rustup, outside Nix; keep them current.
-      systemd.user.services.rustup-update = {
+      systemd.services.rustup-update = online // {
+        burrow.pipeline.layer = "jobs";
         description = "rustup update";
-        unitConfig = {
-          ConditionUser = user;
-          ConditionPathIsDirectory = "%h/.rustup/toolchains";
-        };
+        unitConfig.ConditionPathIsDirectory = "${account.home}/.rustup/toolchains";
         path = [ pkgs.rustup ];
         serviceConfig = {
           Type = "oneshot";
+          User = user;
           ExecStart = "${pkgs.rustup}/bin/rustup update";
           Nice = 10;
+          TimeoutStopSec = "30s";
         };
       };
-      systemd.user.timers.rustup-update = {
+      burrow.timerReason.rustup-update = "rustup publishes toolchains upstream with no event that reaches this machine";
+      systemd.timers.rustup-update = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
-        unitConfig.ConditionUser = user;
         timerConfig = {
           OnCalendar = "daily";
           Persistent = true;

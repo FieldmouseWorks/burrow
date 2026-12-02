@@ -775,12 +775,14 @@ in
     # instance name: a job's id is its project's folder name, spaces, `%` and
     # all.
     systemd.user.services.proj-policy = {
+      burrow.pipeline.layer = "essential";
       description = "Reconcile repository work when admission capacity changes";
       restartIfChanged = false;
       unitConfig.ConditionUser = user;
       serviceConfig = policyService;
     };
     systemd.user.services."proj-ended@" = {
+      burrow.pipeline.layer = "essential";
       description = "The end of a turn of proj job %I";
       unitConfig.ConditionUser = user;
       environment.PROJ_ENDED = "%I";

@@ -12,4 +12,13 @@
     wantedBy = [ "timers.target" ];
     timerConfig.OnCalendar = "daily";
   };
+  systemd.user.services.burrow-unclassified-user = {
+    description = "A user unit that says no layer";
+    serviceConfig.ExecStart = "/run/current-system/sw/bin/true";
+  };
+  systemd.user.timers.burrow-layered-user = {
+    burrow.pipeline.layer = "jobs";
+    wantedBy = [ "timers.target" ];
+    timerConfig.OnCalendar = "daily";
+  };
 }

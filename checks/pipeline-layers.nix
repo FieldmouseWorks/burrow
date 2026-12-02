@@ -57,7 +57,7 @@ let
     autoland-proof = "proofs"; burrow-fix = "proofs"; autoland-judge = "review";
     proj-inbox = "jobs"; proj-watch = "jobs"; burrow-watchdog = "jobs"; renovate = "jobs";
     renovate-sweep = "jobs"; cargo-follow = "jobs"; advisory-watch = "jobs"; house-sync = "jobs";
-    burrow-usage-reset = "jobs"; firmware-review = "jobs";
+    burrow-usage-reset = "jobs"; firmware-review = "jobs"; rustup-update = "jobs";
     burrow-pipeline = "essential"; burrow-settings-door = "essential"; burrow-probe = "essential";
     burrow-backup = "essential"; burrow-heartbeat = "essential"; burrow-boot-trial = "essential";
     burrow-settings-reconcile = "essential"; firmware-check = "essential";
@@ -71,16 +71,19 @@ let
 in
 assert lib.assertMsg (failed every == [ ]) "pipeline-layers: the every-actor machine fails: ${builtins.toJSON (failed every)}";
 assert lib.assertMsg (wrong == { }) "pipeline-layers: units out of their canon layer: ${builtins.toJSON (lib.mapAttrs (n: _: if s ? ${n} then layer s.${n} else "missing") wrong)}";
-assert lib.assertMsg (gated s.conary-flow "train" && gated s.burrow-update "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs")
+assert lib.assertMsg (gated s.conary-flow "train" && gated s.burrow-update "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs" && gated s.rustup-update "jobs")
   "pipeline-layers: a layer's unit isn't part of its target, or starts without its layer's flag";
-assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisory-watch "jobs")
+assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisory-watch "jobs" && gated every.systemd.timers.rustup-update "jobs")
   "pipeline-layers: a socket or timer can start its layer's work below its level";
 assert lib.assertMsg (!(s.burrow-settings-door.unitConfig ? ConditionPathExists) && s.burrow-pipeline.partOf == [ ])
   "pipeline-layers: an essential waits on the level";
+assert lib.assertMsg (every.systemd.user.services.proj-policy.burrow.pipeline.layer == "essential"
+  && every.systemd.user.services."proj-ended@".burrow.pipeline.layer == "essential")
+  "pipeline-layers: proj user services must stay essential";
 assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed" && s.conary-flow.serviceConfig.TimeoutStopSec == "30s")
   "pipeline-layers: the flow's workers can outlive its stop or exceed the 120s budget";
-assert lib.assertMsg (s.burrow-update.serviceConfig.TimeoutStopSec == "30s")
-  "pipeline-layers: automatic HOST-update stop can exceed the 120s budget";
+assert lib.assertMsg (s.burrow-update.serviceConfig.TimeoutStopSec == "30s" && s.rustup-update.serviceConfig.TimeoutStopSec == "30s")
+  "pipeline-layers: unit stop can exceed the 120s budget";
 assert lib.assertMsg (failed oomdOff == [ ])
   "pipeline-layers: a disabled conditional burrow unit fails classification: ${builtins.toJSON (failed oomdOff)}";
 assert lib.assertMsg (failed customHandler == [ ] && customHandler.burrow.events.handlers.custom.layer == "jobs")
@@ -89,6 +92,7 @@ assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.targe
   && targets.pipeline-proofs.requires == [ "pipeline-train.target" ] && targets.pipeline-train.requires == [ ]
   && builtins.elem "burrow-events.service" targets.pipeline-train.wants
   && builtins.elem "advisory-watch.timer" targets.pipeline-jobs.wants
+  && builtins.elem "rustup-update.timer" targets.pipeline-jobs.wants
   && builtins.elem "burrow-events-switched-proj-inbox.service" targets.pipeline-jobs.wants
   && gated s.burrow-events-switched-proj-inbox "jobs")
   "pipeline-layers: the targets don't stack, or don't start their layer";
@@ -98,9 +102,15 @@ assert lib.assertMsg (every.burrow.pipeline.flow.unit == "conary-flow.service")
   "pipeline-layers: the switch can't reach the flow to pause it";
 assert lib.assertMsg (every.burrow.proj.layerUnits == { "burrow-fix.service" = "proofs"; })
   "pipeline-layers: proj layerUnits doesn't match the fix broker";
-assert lib.assertMsg (builtins.any (lib.hasInfix "units with no pipeline layer") (failed unclassified)
-  && builtins.any (lib.hasInfix "burrow-unclassified.service") (failed unclassified))
-  "pipeline-layers: a unit that says no layer evaluates: ${builtins.toJSON (failed unclassified)}";
-assert lib.assertMsg (builtins.any (lib.hasInfix "timers with no burrow.timerReason") (failed unclassified))
-  "pipeline-layers: a timer that says no reason evaluates";
+assert lib.assertMsg (builtins.any (m: lib.hasInfix "units with no pipeline layer" m
+    && lib.hasInfix "burrow-unclassified.service" m
+    && lib.hasInfix "user/burrow-unclassified-user.service" m) (failed unclassified))
+  "pipeline-layers: a system or user unit that says no layer evaluates: ${builtins.toJSON (failed unclassified)}";
+assert lib.assertMsg (builtins.any (m: lib.hasInfix "user units cannot join system pipeline-LAYER.target" m
+    && lib.hasInfix "user/burrow-layered-user.timer" m) (failed unclassified))
+  "pipeline-layers: a non-essential user unit evaluates: ${builtins.toJSON (failed unclassified)}";
+assert lib.assertMsg (builtins.any (m: lib.hasInfix "timers with no burrow.timerReason" m
+    && lib.hasInfix "burrow-unclassified" m
+    && lib.hasInfix "user/burrow-layered-user" m) (failed unclassified))
+  "pipeline-layers: a timer that says no reason evaluates: ${builtins.toJSON (failed unclassified)}";
 pkgs.writeText "pipeline-layers" "every unit in a layer or essential, every timer with its reason\n"

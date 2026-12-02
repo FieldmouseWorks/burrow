@@ -39,6 +39,18 @@ let
         unitConfig.ConditionPathExists = [ (flag layer) ];
       };
   };
+  userLayered = kind: {
+    options.burrow.pipeline.layer = mkOption {
+      type = types.nullOr (types.enum ([ "essential" ] ++ layers));
+      default = null;
+      description = ''
+        The pipeline layer this user ${kind} belongs to, or `essential` for
+        one that runs whatever the level. Every burrow module's user ${kind}
+        says one (checked at evaluation); non-essential units must be system
+        units so system pipeline-LAYER.target stops and starts them.
+      '';
+    };
+  };
   kinds = { services = "service"; timers = "timer"; paths = "path"; sockets = "socket"; };
 
   # Where burrow's own modules are: their units are the ones that must say
@@ -50,15 +62,24 @@ let
     else if v ? _type && v._type == "merge" then lib.any declares v.contents
     else if v ? _type && (v._type == "override" || v._type == "order") then declares v.content
     else builtins.any (k: !(builtins.elem k [ "restartIfChanged" "environment" ])) (builtins.attrNames v);
-  declared = kind: lib.unique (lib.concatMap
+  declaredIn = opts: kind: lib.unique (lib.concatMap
     (d: lib.optionals (ours d.file) (builtins.attrNames (lib.filterAttrs (_: declares) d.value)))
-    options.systemd.${kind}.definitionsWithLocations);
-  live = kind: builtins.filter (n: config.systemd.${kind} ? ${n} && config.systemd.${kind}.${n}.enable) (declared kind);
+    opts.${kind}.definitionsWithLocations);
+  liveIn = units: opts: kind: builtins.filter (n: units.${kind} ? ${n} && units.${kind}.${n}.enable) (declaredIn opts kind);
+  userUnits = kind: liveIn config.systemd.user options.systemd.user kind;
   unclassified = lib.concatMap (kind: map (n: "${n}.${kinds.${kind}}")
-    (builtins.filter (n: config.systemd.${kind}.${n}.burrow.pipeline.layer == null) (live kind)))
+    (builtins.filter (n: config.systemd.${kind}.${n}.burrow.pipeline.layer == null) (liveIn config.systemd options.systemd kind)))
+    (builtins.attrNames kinds)
+    ++ lib.concatMap (kind: map (n: "user/${n}.${kinds.${kind}}")
+      (builtins.filter (n: config.systemd.user.${kind}.${n}.burrow.pipeline.layer == null) (userUnits kind)))
+      (builtins.attrNames kinds);
+  nonEssentialUser = lib.concatMap (kind: map (n: "user/${n}.${kinds.${kind}}")
+    (builtins.filter (n: let u = config.systemd.user.${kind}.${n}; in u.enable && u.burrow.pipeline.layer != null && u.burrow.pipeline.layer != "essential")
+      (builtins.attrNames config.systemd.user.${kind})))
     (builtins.attrNames kinds);
-  unreasoned = builtins.filter (n: (config.burrow.timerReason.${n} or "") == "") (live "timers");
-  stale = builtins.filter (n: !(config.systemd.timers ? ${n})) (builtins.attrNames config.burrow.timerReason);
+  unreasoned = builtins.filter (n: (config.burrow.timerReason.${n} or "") == "") (liveIn config.systemd options.systemd "timers")
+    ++ map (n: "user/${n}") (builtins.filter (n: (config.burrow.timerReason.${n} or "") == "") (userUnits "timers"));
+  stale = builtins.filter (n: !(config.systemd.timers ? ${n}) && !(config.systemd.user.timers ? ${n})) (builtins.attrNames config.burrow.timerReason);
 
   # What each layer's target starts: its units that something would start
   # on its own (wantedBy), the timers, paths and sockets among them.
@@ -86,7 +107,11 @@ in
   key = "burrow/pipeline";
   options.systemd = lib.mapAttrs (kind: what: mkOption {
     type = types.attrsOf (types.submodule (layered what));
-  }) kinds;
+  }) kinds // {
+    user = lib.mapAttrs (kind: what: mkOption {
+      type = types.attrsOf (types.submodule (userLayered what));
+    }) kinds;
+  };
   options.burrow.pipeline = {
     sources = mkOption {
       type = types.listOf types.str;
@@ -133,6 +158,10 @@ in
       {
         assertion = unclassified == [ ];
         message = "burrow: units with no pipeline layer (set burrow.pipeline.layer to essential or a layer; docs/CANON.md, The pipeline switch): ${lib.concatStringsSep ", " unclassified}";
+      }
+      {
+        assertion = nonEssentialUser == [ ];
+        message = "burrow: user units cannot join system pipeline-LAYER.target (make them system units with User = config.burrow.user, or essential if they run at every level): ${lib.concatStringsSep ", " nonEssentialUser}";
       }
       {
         assertion = unreasoned == [ ];
