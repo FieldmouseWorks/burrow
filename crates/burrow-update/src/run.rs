@@ -853,7 +853,7 @@ impl Run<'_> {
             let head = self.git(&["rev-parse", "HEAD"])?;
             fs::write(cfg.state.join("deployed-main"), format!("{head}\n"))
                 .map_err(|e| Broke(format!("deployed-main: {e}")))?;
-        } else if let Err(why) = push::push_main(cfg) {
+        } else if let Err(why) = push::push_main_in(cfg, Some(self.limit)) {
             println!("{why}");
         }
         self.bring_operator_along();

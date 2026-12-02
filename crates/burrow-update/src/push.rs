@@ -10,7 +10,8 @@
 use std::fs;
 
 use crate::Config;
-use crate::running::build;
+use crate::limit::Limit;
+use crate::running::build_in;
 
 /// How many times main may move under the push before it gives up.
 const TRIES: u32 = 3;
@@ -18,7 +19,14 @@ const TRIES: u32 = 3;
 /// HEAD, what went live, pushed to main: `deployed-main` says main runs it
 /// when it went as it was. Otherwise why it didn't go: the next run bumps
 /// it afresh.
+#[cfg(test)]
 pub fn push_main(cfg: &Config) -> Result<(), String> {
+    push_main_in(cfg, None)
+}
+
+/// Pushes HEAD (what went live) to `main`, handing any wait for a `heavy` slot
+/// during the post-rebase build back to `limit`.
+pub(crate) fn push_main_in(cfg: &Config, limit: Option<&Limit>) -> Result<(), String> {
     let live = cfg.git(&["rev-parse", "HEAD"])?;
     let mut tries = 0;
     for t in 1..=TRIES {
@@ -44,7 +52,7 @@ pub fn push_main(cfg: &Config) -> Result<(), String> {
         if head.is_ok() && head == cfg.git(&["rev-parse", "origin/main"]) {
             return Ok(());
         }
-        if build(cfg).is_none() {
+        if build_in(cfg, limit).is_none() {
             return Err(
                 "main moved and this update doesn't build on top of it; the next run bumps it afresh"
                     .into(),

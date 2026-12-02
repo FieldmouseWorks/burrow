@@ -97,7 +97,12 @@ pub enum Build {
 /// starts when the disk runs low, can take it away in between (it did on
 /// 2026-11-23, and the switch found no system there).
 pub fn build(cfg: &Config) -> Option<String> {
-    match build_checked(cfg) {
+    build_in(cfg, None)
+}
+
+/// [`build`], handing any wait for a `heavy` slot back to `limit`.
+pub(crate) fn build_in(cfg: &Config, limit: Option<&Limit>) -> Option<String> {
+    match build_checked_in(cfg, limit) {
         Build::Ok(path) => Some(path),
         Build::Failed | Build::DaemonLost => None,
     }
