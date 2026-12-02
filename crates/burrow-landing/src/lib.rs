@@ -7,15 +7,22 @@
 //! It alone writes the record (`burrow_settings::landing`), conaryd's events
 //! file (whose `repos` are the ones the record gives conaryd and whose
 //! automated work is allowed, each with its own `flow_config`), and its own
-//! `wake.json` for hold deadlines.
+//! `wake.json` for hold deadlines. A repo changes hands in two steps so
+//! Renovate never merges alongside active Conary work:
 //!
-//! Giving a repo to conaryd waits only if a run of Renovate holds
-//! `renovateLock`, so Renovate never merges beside conaryd; taking a repo
-//! off `burrow.landing.conaryd` removes it from conaryd at once without any
-//! steward handover. When a repo held by conaryd is held back by a scoped
-//! pipeline hold (`pipelineUntil`), `burrow-landing` books a wake at the
-//! hold's deadline in `wake.json` and kicks `burrow-events` so the repo is
-//! restored once the hold expires.
+//! 1. The move starts: the record names who it goes to (`to`). Neither
+//!    owner may land there while it drains, and `conaryd` is taken off
+//!    its events file immediately when letting go.
+//! 2. Once the letting-go side is quiet, the record completes the move:
+//!    for `Owner::Steward`, once no run of Renovate holds `renovateLock`;
+//!    for `Owner::Conaryd`, once `conaryd` has started again on the updated
+//!    events publication (`started == serial`), no pass holds the repo's
+//!    flow lock, and every worker under `data` has exited.
+//!
+//! When a repo held by conaryd is held back by a scoped pipeline hold
+//! (`pipelineUntil`), `burrow-landing` books a wake at the hold's deadline
+//! in `wake.json` and kicks `burrow-events` so the repo is restored once
+//! the hold expires.
 
 use burrow_settings::landing::{Holding, Owner, Record};
 use conary_github::events::{FlowConfig, Runtime};
@@ -30,7 +37,11 @@ pub struct Config {
     /// burrow-settings' tracked file: the overlay, the record's path and
     /// the repos conaryd may have.
     pub settings: PathBuf,
-    /// conaryd's files, where it runs for landing.
+    /// The flow's data directory: its repositories' locks and workers.
+    pub data: PathBuf,
+    /// conaryd's files, where it runs for landing. Without them a repo the
+    /// record still gives conaryd (its last one taken off at a deploy) is
+    /// handed back once the workers it left have exited.
     pub conaryd: Option<Conaryd>,
     /// renovate-run's run lock, which each run of Renovate holds from
     /// before it reads the record until it has exited; none where Renovate
@@ -57,15 +68,27 @@ pub struct Conaryd {
     /// it's given and their flow configurations.
     pub events: PathBuf,
     /// Counts the events file's publications, `N SHA256`: the count, and
-    /// the hash of the file it counts. Written after each one so
-    /// `conary-flow-given` restarts conaryd on every publication.
+    /// the hash of the file it counts. Written after each one, so the
+    /// number conaryd started on names one publication, never two that
+    /// happen to hold the same repos; and a file replaced without its
+    /// count (a run cut short between the two) is seen, and counted.
     pub serial: PathBuf,
+    /// The serial conaryd last started on, written once it has
+    /// (autoland/landing.nix's conary-flow-given).
+    pub started: PathBuf,
     /// There while the events file gives conaryd a repo, and only then,
     /// holding the count of the publication that put it there: conaryd
-    /// runs only while it is (`conary-flow`'s condition), so a machine that
+    /// runs only while it is (conary-flow's condition), so a machine that
     /// gives it nothing never starts it, nor needs what it reads (its
     /// credentials).
     pub given: PathBuf,
+}
+
+/// How long a run waits for conaryd to let go of a repo: its pass to end
+/// and each of its workers to exit. A worker's own deadline is the job or
+/// proof timeout, so the unit's timeout bounds this, not the code.
+pub struct Patience {
+    pub lock: Duration,
 }
 
 /// What one run changed, for its log and the tests.
@@ -81,11 +104,12 @@ pub struct Moved {
     pub waiting: BTreeSet<String>,
 }
 
-/// One run: updates `owners.json`, publishes `conaryd`'s events file, and
-/// books a wake in `wake.json` if any held repo is paused by a scoped
-/// pipeline hold. Fails, changing nothing, when the settings, the record,
-/// or the template can't be read.
-pub fn run(cfg: &Config) -> Result<Moved, String> {
+/// One run: every repo whose configured owner differs from the record's
+/// starts or ends its handover, every handover whose letting-go side is
+/// quiet completes, and `wake.json` is updated for any scoped pipeline hold.
+/// Fails, changing nothing, when the settings, the record, or the template
+/// can't be read.
+pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
     let settings: burrow_settings::Config = read_json(&cfg.settings)?;
     let path = settings
         .landing_record
@@ -103,8 +127,7 @@ pub fn run(cfg: &Config) -> Result<Moved, String> {
     let mut moved = Moved::default();
     let now = burrow_settings::now();
 
-    // Step 1: start moves to conaryd, cancel pending ones, and immediately
-    // take off repos removed from `burrow.landing.conaryd`.
+    // Step 1: start or undo each handover the setting asks for.
     let repos: BTreeSet<String> = configured
         .keys()
         .chain(record.repos.keys())
@@ -113,36 +136,17 @@ pub fn run(cfg: &Config) -> Result<Moved, String> {
     for repo in &repos {
         let want = configured.get(repo).copied().unwrap_or_default();
         let h = record.holding(repo);
-        let next = match (want, h.owner, h.to) {
-            (Owner::Conaryd, Owner::Steward, Some(Owner::Conaryd)) => continue,
-            (Owner::Conaryd, Owner::Steward, _) => {
-                moved.started.insert(repo.clone(), Owner::Conaryd);
+        let next = match h.to {
+            None if h.owner != want => {
+                moved.started.insert(repo.clone(), want);
                 Holding {
-                    to: Some(Owner::Conaryd),
+                    to: Some(want),
                     generation: h.generation + 1,
                     since: now,
                     ..h
                 }
             }
-            (Owner::Conaryd, Owner::Conaryd, Some(_)) => {
-                moved.undone.insert(repo.clone());
-                Holding {
-                    to: None,
-                    generation: h.generation + 1,
-                    since: now,
-                    ..h
-                }
-            }
-            (Owner::Steward, Owner::Conaryd, _) => {
-                moved.moved.insert(repo.clone(), Owner::Steward);
-                Holding {
-                    owner: Owner::Steward,
-                    to: None,
-                    generation: h.generation + 1,
-                    since: now,
-                }
-            }
-            (Owner::Steward, Owner::Steward, Some(_)) => {
+            Some(_) if h.owner == want => {
                 moved.undone.insert(repo.clone());
                 Holding {
                     to: None,
@@ -155,31 +159,34 @@ pub fn run(cfg: &Config) -> Result<Moved, String> {
         };
         record.repos.insert(repo.clone(), next);
     }
+    // Published before anything waits on it: from here Renovate merges
+    // nothing in a repo entering or leaving conaryd, and conaryd is no
+    // longer given a repo it is letting go of.
     publish(&record, &path, cfg, template.as_ref(), &allowed)?;
 
-    // Step 2: complete moves to conaryd once no Renovate run holds its lock.
-    let mut completed = false;
+    // Step 2: each handover whose letting-go side is quiet completes.
     for (repo, h) in record.repos.clone() {
-        if h.to != Some(Owner::Conaryd) {
-            continue;
-        }
-        if !renovate_quiet(cfg)? {
+        let Some(to) = h.to else { continue };
+        let quiet = match h.owner {
+            Owner::Steward => renovate_quiet(cfg)?,
+            Owner::Conaryd => restarted(cfg)? && conaryd_quiet(&cfg.data, &repo, patience)?,
+        };
+        if !quiet {
             moved.waiting.insert(repo);
             continue;
         }
         record.repos.insert(
             repo.clone(),
             Holding {
-                owner: Owner::Conaryd,
+                owner: to,
                 to: None,
                 since: burrow_settings::now(),
                 ..h
             },
         );
-        moved.moved.insert(repo, Owner::Conaryd);
-        completed = true;
+        moved.moved.insert(repo, to);
     }
-    if completed {
+    if !moved.moved.is_empty() {
         publish(&record, &path, cfg, template.as_ref(), &allowed)?;
     }
 
@@ -234,6 +241,22 @@ fn renovate_quiet(cfg: &Config) -> Result<bool, String> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(false),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Whether conaryd has started since the events file's last publication,
+/// which no longer lists a repo it's letting go of. With no conaryd
+/// running for landing, there's none to start.
+fn restarted(cfg: &Config) -> Result<bool, String> {
+    let Some(c) = &cfg.conaryd else {
+        return Ok(true);
+    };
+    // A publication whose count wasn't written yet is none conaryd can
+    // have started on.
+    let Some(serial) = read_serial(&c.serial)? else {
+        return Ok(false);
+    };
+    let started = read_serial(&c.started)?.map(|s| s.count);
+    Ok(serial.hash.as_deref() == Some(&hash_of(&c.events)?) && started == Some(serial.count))
 }
 
 /// A publication as its serial names it, `N` or `N HASH`: its count and
@@ -368,18 +391,75 @@ fn replace(path: &Path, body: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Whether conaryd has let go of `repo`, which it's no longer given: no
+/// pass of it holds the flow's repository lock, and every worker it
+/// launched there has exited. Waits for both: a pass for at most
+/// `patience.lock`, a worker until it exits.
+fn conaryd_quiet(data: &Path, repo: &str, patience: &Patience) -> Result<bool, String> {
+    let name: conary_core::op::Repo = repo
+        .parse()
+        .map_err(|e| format!("{repo}: not a repository: {e}"))?;
+    // A repo conaryd never passed has no state to wait on, and opening it
+    // would make its directory.
+    if !data.join("flow").is_dir() {
+        return Ok(true);
+    }
+    let started = std::time::Instant::now();
+    let dir = loop {
+        match conary_github::flow::Data::open(data, &name) {
+            // Held now, no pass of it can be running; dropped at once, so
+            // nothing of conaryd's waits on this run.
+            Ok(held) => {
+                break held
+                    .path(0)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .ok_or("the flow's directory has no parent")?;
+            }
+            Err(e) if started.elapsed() >= patience.lock => {
+                return Err(format!(
+                    "{repo}: conaryd's pass of it didn't end within {}s: {e}",
+                    patience.lock.as_secs()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    let outstanding = conary_github::flow::jobs::outstanding(&dir).map_err(|e| e.to_string())?;
+    let (ended, gone) = std::sync::mpsc::channel();
+    for job in &outstanding {
+        let ended = ended.clone();
+        conary_github::flow::jobs::watch(
+            job,
+            std::sync::Arc::new(move || {
+                let _ = ended.send(());
+            }),
+        )
+        .map_err(|e| format!("{}: {e}", job.display()))?;
+    }
+    for _ in &outstanding {
+        gone.recv().map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
 /// Everything a run reads that something else writes, as it is now: two
 /// that are the same mean nothing changed in between. Renovate's run lock
 /// counts by whether it's free: its last close, which frees it, may come
 /// while a run is under way and start none of its own.
 pub fn inputs(cfg: &Config) -> Result<Vec<Option<Vec<u8>>>, String> {
     let settings: burrow_settings::Config = read_json(&cfg.settings)?;
-    let overlay = match std::fs::read(&settings.overlay) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", settings.overlay.display())),
-    };
-    Ok(vec![overlay, Some(vec![u8::from(renovate_quiet(cfg)?)])])
+    let mut inputs = [settings.overlay.as_path()]
+        .into_iter()
+        .chain(cfg.conaryd.as_ref().map(|c| c.started.as_path()))
+        .map(|p| match std::fs::read(p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", p.display())),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    inputs.push(Some(vec![u8::from(renovate_quiet(cfg)?)]));
+    Ok(inputs)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {

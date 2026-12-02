@@ -769,6 +769,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-settings",
+ "conary-core",
  "conary-github",
  "serde",
  "serde_json",

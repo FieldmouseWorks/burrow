@@ -9,8 +9,9 @@ publish.workspace = true
 [dependencies]
 burrow-events = { path = "../burrow-events" }
 burrow-settings = { path = "../burrow-settings" }
-# Conary's own types: conaryd's events file. Pinned with burrow-flow-files' by
-# Cargo.lock.
+# Conary's own types: conaryd's events file, the flow's repository lock and
+# its workers. Pinned with burrow-flow-files' by Cargo.lock.
+conary-core.workspace = true
 conary-github.workspace = true
 serde.workspace = true
 serde_json.workspace = true

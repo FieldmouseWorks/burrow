@@ -77,9 +77,10 @@ let
     then updates.renovate.runLock else null;
   driver = pkgs.writeText "burrow-landing.json" (builtins.toJSON {
     settings = config.burrow.settings.file;
-    # Only where conaryd may hold repos: the events file template, the
-    # published file, its serial, and the marker conaryd starts on.
-    conaryd = if on then { eventsTemplate = cfg.eventsTemplate; inherit events serial given; } else null;
+    inherit data;
+    # Without conaryd, a repo the record still gives conaryd (its last one
+    # taken off at a deploy) waits for its remaining workers to exit.
+    conaryd = if on then { eventsTemplate = cfg.eventsTemplate; inherit events serial started given; } else null;
     inherit renovateLock wake;
     kick = if config.burrow.events.enable then "${config.burrow.events.kick}/landing" else null;
   });
@@ -149,7 +150,7 @@ in
       };
 
       systemd.services.burrow-landing = {
-        description = "landing: update who holds each repo's landing, conaryd's events file, and hold wakes";
+        description = "landing: update who holds each repo's landing, drain conaryd on unlisting, and keep hold wakes";
         # And once as the machine starts, carrying on any update a shutdown
         # cut short.
         wantedBy = [ "multi-user.target" ];
@@ -172,11 +173,14 @@ in
         environment = ledger.flow.env;
         serviceConfig = {
           Type = "oneshot";
-          # The flow's own: it locks Renovate's run lock and writes
-          # owners.json, conaryd's events file, and wake.json.
+          # The flow's own: it locks Renovate's run lock, reads conaryd's
+          # pass and worker locks, and writes owners.json, conaryd's events
+          # file, and wake.json.
           User = ledger.flow.user;
           ExecStart = "${package}/bin/burrow-landing ${driver}";
-          TimeoutStartSec = "1min";
+          # Waits for conaryd's workers in an unlisted repo to exit, each
+          # within its job's or proof's own timeout.
+          TimeoutStartSec = "${toString (lib.max autoland.jobTimeoutMinutes autoland.proofTimeoutMinutes + 15)}min";
           # A run that fails (a file it couldn't read) goes again from the
           # record.
           Restart = "on-failure";
@@ -189,7 +193,7 @@ in
           config.burrow.settings.effective.overlay
           "/run/current-system"
           # Its last close, as a run of Renovate's ends, frees it.
-        ] ++ lib.optional (renovateLock != null) renovateLock;
+        ] ++ lib.optional on started ++ lib.optional (renovateLock != null) renovateLock;
       };
     })
     (lib.mkIf on {
