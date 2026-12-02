@@ -48,6 +48,8 @@ jobs:
       # A check that fails gets one more try, and one that then passes is
       # filed as a `flaky:` issue (docs/CANON.md#flaky-tests), with issues: write.
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
   # GitHub expression equality ignores case; git branch names do not.
   # Route using the event's exact refs, without checking out PR code.
   train-route:
@@ -89,4 +91,6 @@ jobs:
         !docs/settings-reference.md !docs/front-door.md
       docs-checks: guidance
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
       pr-gate: false

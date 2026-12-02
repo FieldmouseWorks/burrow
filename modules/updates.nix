@@ -66,6 +66,7 @@ let
   # nothing here pushes to its main, and what would goes up as a PR. GitHub
   # reads names whatever their case, so autoland's repos are matched that way.
   autoland = lib.attrByPath [ "burrow" "autoland" ] { } config;
+  ledger = lib.attrByPath [ "burrow" "ledger" ] { } config;
   autolandRepo = lib.findFirst (n: githubRepo != null && lib.toLower n == lib.toLower githubRepo) null
     (lib.attrNames (autoland.repos or { }));
   train = cfg.enable && autolandRepo != null && (autoland.enable or false)
@@ -117,6 +118,16 @@ let
       context = config.burrow.ledger.trainContext; steward = autoland.app.slug;
       # Its PR is how pipeline fixes reach the machine: first in the line.
       first = autoland.labels.first;
+    } else null;
+    covers = if cfg.trustTrainChecks
+      && githubRepo != null
+      && (ledger.enable or false)
+      && (ledger.gateReuse.enable or false)
+    then {
+      cn = "${ledger.package}/bin/cn";
+      config = "${ledger.gateReuse.configFile}";
+      ledger = ledger.dir;
+      repo = githubRepo;
     } else null;
     inherit (cfg) origin checks;
     flake = config.burrow.flake;
@@ -462,6 +473,18 @@ in
       '';
     };
 
+    trustTrainChecks = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Ask `cn gate-reuse covers` whether the merge train already attested a
+        passing gate covering the configured VM checks on the exact tree,
+        skipping covered checks before switching (burrow#1686). Off by default;
+        turn on only once no local user can plant a VM test output in the Nix
+        store and burrow.ledger.gateReuse is enabled for the flake's repo.
+      '';
+    };
+
     confirmWithin = lib.mkOption {
       type = lib.types.str;
       default = "15min";
@@ -610,6 +633,10 @@ in
         {
           assertion = origin.onGithub -> githubRepo != null;
           message = "burrow.updates.origin (${cfg.origin}) is on GitHub, but not as https://github.com/OWNER/NAME, git@github.com:OWNER/NAME or ssh://git@github.com/OWNER/NAME, so which repo it is (and whether its PRs land through a train) can't be read.";
+        }
+        {
+          assertion = cfg.trustTrainChecks -> (githubRepo != null && (ledger.enable or false) && (ledger.gateReuse.enable or false));
+          message = "burrow.updates.trustTrainChecks needs burrow.updates.origin on GitHub and burrow.ledger.gateReuse enabled.";
         }
       ];
 
