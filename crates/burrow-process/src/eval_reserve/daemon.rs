@@ -255,8 +255,19 @@ impl DaemonState {
             .unwrap_or_else(|| Path::new("/proc/meminfo"));
         match host_room_and_capacity_from(path) {
             Ok((free, cap)) => {
-                let min_floor = watch_floor(cap, true);
-                (Ok(free), client_headroom.max(min_floor))
+                let host_headroom = client_headroom.max(watch_floor(cap, true));
+                let Some(cr) = client_room else {
+                    return (
+                        Err("caller memory limit is unknown".to_owned()),
+                        host_headroom,
+                    );
+                };
+                let client_floor = client_headroom.max(FLOOR);
+                if cr.saturating_sub(client_floor) < free.saturating_sub(host_headroom) {
+                    (Ok(cr), client_floor)
+                } else {
+                    (Ok(free), host_headroom)
+                }
             }
             Err(e) => (Err(e), client_headroom.max(FLOOR)),
         }
@@ -942,7 +953,7 @@ mod tests {
     }
 
     fn acquire_ok(daemon: &mut DaemonState, peer: PeerCred, key: &str) -> String {
-        match daemon.handle(peer, try_req(key, 2 * G, None)) {
+        match daemon.handle(peer, try_req(key, 2 * G, Some(64 * G))) {
             Response::Acquired { id } => id,
             other => panic!("expected Acquired for {key}, got {other:?}"),
         }
@@ -1166,12 +1177,15 @@ mod tests {
         .unwrap();
         for i in 0..MAX_LEASES_PER_UID {
             assert!(matches!(
-                daemon.handle(uid_capped, try_req(&format!("cap:{i}"), 2 * G, None)),
+                daemon.handle(
+                    uid_capped,
+                    try_req(&format!("cap:{i}"), 2 * G, Some(2048 * G))
+                ),
                 Response::Acquired { .. }
             ));
         }
         assert!(matches!(
-            daemon.handle(uid_capped, try_req("cap:overflow", 2 * G, None)),
+            daemon.handle(uid_capped, try_req("cap:overflow", 2 * G, Some(2048 * G))),
             Response::Error { ref kind, .. } if kind == "permission_denied"
         ));
     }
@@ -1214,10 +1228,10 @@ mod tests {
             headroom: 2 * G,
             wait_elapsed_ms: elapsed,
             max_wait_ms: 5000,
-            room: None,
+            room: Some(16 * G),
         };
         let acq_req = |key: &str, elapsed| {
-            let mut r = try_req(key, 2 * G, None);
+            let mut r = try_req(key, 2 * G, Some(16 * G));
             if let Request::TryAcquire {
                 ref mut wait_elapsed_ms,
                 ..
@@ -1256,7 +1270,7 @@ mod tests {
                         key: "whole:whole".into(),
                         headroom: 2 * G,
                         what: "bulk".into(),
-                        room: None
+                        room: Some(16 * G)
                     }
                 ),
                 Response::Refused { .. }
@@ -1302,13 +1316,13 @@ mod tests {
         let lease_a = acquire_ok(&mut daemon, alice, "repo:cold:apart");
 
         assert!(matches!(
-            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, None)),
+            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, Some(32 * G))),
             Response::Wait
         ));
         assert!(matches!(
             daemon.handle(bob, Request::TryAcquire {
                 key: "repo:cold:apart".into(), headroom: 2 * G, busy_local: 0, side_cap: 1,
-                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: None,
+                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: Some(32 * G),
             }),
             Response::Error { ref kind, .. } if kind == "timed_out"
         ));
@@ -1320,7 +1334,7 @@ mod tests {
                     headroom: 2 * G,
                     wait_elapsed_ms: 0,
                     max_wait_ms: 5000,
-                    room: None,
+                    room: Some(32 * G),
                 }
             ),
             Response::Wait
@@ -1328,7 +1342,7 @@ mod tests {
         assert!(matches!(
             daemon.handle(bob, Request::TryAcquireRetry {
                 key: "repo:cold:apart".into(), headroom: 2 * G,
-                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: None,
+                wait_elapsed_ms: 5000, max_wait_ms: 5000, room: Some(32 * G),
             }),
             Response::Error { ref kind, .. } if kind == "timed_out"
         ));
@@ -1345,7 +1359,7 @@ mod tests {
             Response::Ok
         ));
         assert!(matches!(
-            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, None)),
+            daemon.handle(bob, try_req("repo:cold:apart", 2 * G, Some(32 * G))),
             Response::Acquired { .. }
         ));
     }
@@ -1392,5 +1406,103 @@ mod tests {
         assert!(refreshed > backdated);
         let disk: LeaseFile = read_json_file(&state.join("leases.json")).unwrap();
         assert_eq!(disk.leases[0].created_ms, refreshed);
+    }
+
+    #[test]
+    fn socket_daemon_enforces_caller_cgroup_limit_and_unknown_room_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 52428800 kB\n",
+        )
+        .unwrap();
+        let mut daemon = DaemonState::open(
+            &state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo.clone()),
+            },
+        )
+        .unwrap();
+        let host = PeerCred {
+            pid: std::process::id(),
+            uid: 1000,
+        };
+        assert!(matches!(
+            daemon.handle(
+                host,
+                Request::RecordPeak {
+                    key: "cg:warm".into(),
+                    lease_id: None,
+                    peak: 4 * G,
+                }
+            ),
+            Response::Ok
+        ));
+
+        for room in [Some(5 * G), None] {
+            assert!(matches!(
+                daemon.handle(host, try_req("cg:warm", 2 * G, room)),
+                Response::Wait
+            ));
+            let mut timed = try_req("cg:warm", 2 * G, room);
+            if let Request::TryAcquire {
+                ref mut wait_elapsed_ms,
+                ..
+            } = timed
+            {
+                *wait_elapsed_ms = 5000;
+            }
+            assert!(matches!(
+                daemon.handle(host, timed),
+                Response::Error { ref kind, .. } if kind == "timed_out"
+            ));
+            assert!(matches!(
+                daemon.handle(
+                    host,
+                    Request::TryAcquireRetry {
+                        key: "cg:warm".into(),
+                        headroom: 2 * G,
+                        wait_elapsed_ms: 0,
+                        max_wait_ms: 5000,
+                        room,
+                    }
+                ),
+                Response::Wait
+            ));
+            assert!(matches!(
+                daemon.handle(
+                    host,
+                    Request::TryAcquireGuarded {
+                        key: "cg:warm".into(),
+                        headroom: 2 * G,
+                        what: "bulk".into(),
+                        room,
+                    }
+                ),
+                Response::Refused { .. }
+            ));
+        }
+
+        assert!(matches!(
+            daemon.handle(host, try_req("cg:warm", 2 * G, Some(9 * G))),
+            Response::Acquired { .. }
+        ));
+        assert!(matches!(
+            daemon.handle(host, try_req("cg:warm", 2 * G, Some(9 * G))),
+            Response::Wait
+        ));
+
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 5242880 kB\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            daemon.handle(host, try_req("cg:warm", 2 * G, Some(500 * G))),
+            Response::Wait
+        ));
     }
 }
