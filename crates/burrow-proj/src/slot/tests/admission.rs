@@ -9,7 +9,7 @@ fn queued_automation_reloads_scope_and_explicitly_vacates_sorting() {
     cfg.projects = tmp.path().to_path_buf();
     let settings = burrow_settings::Config {
         overlay: tmp.path().join("overlay.json"),
-        pipeline: crate::config::tests::JOBS.into(),
+        pipeline: burrow_test::pipeline_jobs(),
         allowed: vec!["sam/box".into(), "sam/web".into()],
         pipeline_repos: vec!["sam/box".into()],
         ..Default::default()

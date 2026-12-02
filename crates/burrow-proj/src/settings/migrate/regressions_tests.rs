@@ -57,7 +57,7 @@ fn rig(dir: &Path, predecessor: &str, applied: bool) -> (burrow_settings::Config
     .unwrap();
     let cfg = burrow_settings::Config {
         overlay: dir.join("settings/overlay.json"),
-        pipeline: crate::config::tests::JOBS.into(),
+        pipeline: burrow_test::pipeline_jobs(),
         legacy_roles: Some(dir.to_owned()),
         ..Default::default()
     };
@@ -212,7 +212,7 @@ fn old_path_errors_fail_reads_migration_and_check_config() {
         }
         let settings = burrow_settings::Config {
             overlay: d.path().join("settings/overlay.json"),
-            pipeline: crate::config::tests::JOBS.into(),
+            pipeline: burrow_test::pipeline_jobs(),
             legacy_roles: Some(dir.clone()),
             ..Default::default()
         };

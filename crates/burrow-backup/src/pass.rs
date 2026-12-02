@@ -625,15 +625,18 @@ mod tests {
             .unwrap();
         };
 
+        // The switch as `settings pipeline LEVEL` writes it, its level L.
+        const LEVEL: &str =
+            r#"{"layer":"L","updatedAt":0,"actor":"sam","reason":"","drain":true}"#;
         // Missing, corrupt, and every layer below `jobs` run notify-only
         // without spawning `proj`.
         for (case, content) in [
             ("missing", None),
-            ("corrupt", Some("{bad")),
-            ("off", Some(r#"{"level":"off"}"#)),
-            ("train", Some(r#"{"level":"train"}"#)),
-            ("proofs", Some(r#"{"level":"proofs"}"#)),
-            ("review", Some(r#"{"level":"review"}"#)),
+            ("corrupt", Some("{bad".to_owned())),
+            ("off", Some(LEVEL.replace("L", "off"))),
+            ("train", Some(LEVEL.replace("L", "train"))),
+            ("proofs", Some(LEVEL.replace("L", "proofs"))),
+            ("review", Some(LEVEL.replace("L", "review"))),
         ] {
             let state = dir.path().join(format!("state-{case}"));
             std::fs::create_dir_all(&state).unwrap();
@@ -648,7 +651,7 @@ mod tests {
             let mut cfg = crate::config::for_tests(&state);
             cfg.path = bin.display().to_string();
             cfg.notify = notify_bin.clone();
-            cfg.pipeline_file = Some(pipeline);
+            cfg.pipeline = pipeline;
             let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
             failed(&run, "boom");
 
@@ -667,13 +670,13 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         write_fresh_last(&state);
         let pipeline = dir.path().join("pipeline-jobs.json");
-        std::fs::write(&pipeline, r#"{"level":"jobs"}"#).unwrap();
+        std::fs::write(&pipeline, LEVEL.replace("L", "jobs")).unwrap();
         let _ = std::fs::remove_file(&runuser_log);
         let _ = std::fs::remove_file(&notify_log);
         let mut cfg = crate::config::for_tests(&state);
         cfg.path = bin.display().to_string();
         cfg.notify = notify_bin.clone();
-        cfg.pipeline_file = Some(pipeline);
+        cfg.pipeline = pipeline;
         let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
         failed(&run, "boom");
 

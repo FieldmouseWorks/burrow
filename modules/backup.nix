@@ -22,7 +22,9 @@ let
     inherit name;
     host = config.networking.hostName;
     state = "${config.burrow.stateDir}/backup";
-    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs pipelineFile;
+    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs;
+    # A failure goes to a Claude job only at the pipeline's `jobs` level.
+    pipeline = config.burrow.pipeline.file;
     excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
     scratch = config.burrow.scratchDir;
     proj = if tools ? proj then "${tools.proj}/bin/proj" else null;
@@ -225,18 +227,6 @@ in
         When `null`, defaults to `"${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s"`
         (`7 * transferTimeoutSecs + 12 * commandTimeoutSecs`, i.e., `"32400s"`
         at default timeouts) to cover a full daily pass.
-      '';
-    };
-
-    pipelineFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = ''
-        Optional path to the persisted pipeline level file (`pipeline.json`).
-        When set, backup failures spawn a `proj` Claude job only when this
-        file reads as `jobs`; missing, unreadable, malformed or lower levels
-        fall back to notify-only. When `null`, failures follow `burrow.proj`
-        directly until the pipeline switch configures this option.
       '';
     };
   };

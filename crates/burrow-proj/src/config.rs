@@ -533,15 +533,11 @@ pub(crate) mod tests {
 
     use super::Config;
 
-    /// The pipeline at `jobs`, as the tests' machine has it: every layer
-    /// runs. A test of a lower level writes its own.
-    pub(crate) const JOBS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/test-pipeline-jobs.json");
-
     /// A config as the module writes one, with host event publication disabled.
     /// Tests that exercise publication must supply their own file and receiver.
     pub(crate) fn example() -> Value {
         json!({
-            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": JOBS},
+            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": burrow_test::pipeline_jobs()},
             "projects": "/data/dev/src",
             "jobs": "/data/dev/jobs",
             "scratch": "/data/dev/scratch",
