@@ -12,13 +12,24 @@ let
   renovate = config.burrow.updates.renovate.actor;
   # The repos it reviews, by the name `repos` spells them with.
   machine = lib.attrNames (lib.filterAttrs (_: rc: (rc.review or null) == "machine") cfg.repos);
-  slug = cfg.reviewer.app.slug;
+  inherit (cfg.reviewer.app) slug accountId;
   login = if slug == null then null else "${slug}[bot]";
+  # The Apps the reviewer's must not be, by their bots' ids.
+  others = [ cfg.app.accountId ]
+    ++ lib.optional (machineApp != null) machineApp.accountId
+    ++ lib.optional (renovate != null) renovate.accountId;
   lower = map lib.toLower;
 in
 {
-  # The App by its slug alone, as the flow's settings match it; its id goes
-  # beside it once Conary matches reviewers by id (Conary#656).
+  # The App by its slug, a label, and its bot's numeric id, which is what
+  # the flow matches.
+  options.burrow.autoland.reviewer.account = mkOption {
+    type = types.nullOr types.attrs;
+    readOnly = true;
+    internal = true;
+    default = if slug == null || accountId == null then null else { inherit login; id = accountId; };
+    description = "The reviewer App's bot as the flow's settings name it: `{ login, id }`, or null without one.";
+  };
   options.burrow.autoland.reviewer.app = {
     slug = mkOption {
       type = types.nullOr (types.strMatching "[a-z0-9][a-z0-9-]*");
@@ -34,6 +45,16 @@ in
         it.
       '';
     };
+    accountId = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 123458;
+      description = ''
+        The numeric user id of the App's bot (SLUG[bot]), which is what the
+        flow matches its posts by, distinct from the App's id. Needed with
+        `slug`.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -47,11 +68,15 @@ in
         message = "burrow.autoland.repos: ${lib.concatStringsSep ", " machine} ${if lib.length machine == 1 then "is" else "are"} reviewed by the machine's own reviewer, and burrow.autoland.reviewer.app.slug names no App for it to post as.";
       }
       {
+        assertion = (slug == null) == (accountId == null);
+        message = "burrow.autoland.reviewer.app: slug and accountId go together, the App's bot by its login and the numeric id the flow matches it by.";
+      }
+      {
         # One the steward, a fix job or Renovate posts as could pass its
         # own work as reviewed.
         assertion = login == null || !(lib.elem login ([ "${cfg.app.slug}[bot]" ]
           ++ lib.optional (machineApp != null) "${machineApp.slug}[bot]"
-          ++ lib.optional (renovate != null) renovate.login));
+          ++ lib.optional (renovate != null) renovate.login)) && !(lib.elem accountId others);
         message = "burrow.autoland.reviewer.app.slug is the steward's, the machinery's or Renovate's App: the reviewer needs an App no other job on the machine posts as.";
       }
       {
@@ -65,7 +90,7 @@ in
         # (burrow.ledger.reviewAdapter): Codex's would misread the
         # reviewer's posts. A repo it reviews has them recorded by the flow,
         # with that repo's own adapter.
-        assertion = login == null || ledger.reviewAdapter == "conary" || !(lib.elem login ledger.reviewAuthors);
+        assertion = accountId == null || ledger.reviewAdapter == "conary" || !(lib.elem accountId (map (a: a.id) ledger.reviewAuthors));
         message = "burrow.ledger.reviewAuthors has the machine's own reviewer, and burrow.ledger.reviewAdapter is Codex's, which can't read its posts.";
       }
     ];

@@ -9,7 +9,7 @@ struct Rig {
     manifest: Manifest,
 }
 
-const BASE: &str = r#"{"plugins":{"fix":"/x/fix","judge":"/x/judge","proof":"/x/proof"},"execution":{"proof":{"engine":"burrow-proof","model":null,"effort":null}},"trusted_authors":["sam"]}"#;
+const BASE: &str = r#"{"plugins":{"fix":"/x/fix","judge":"/x/judge","proof":"/x/proof"},"execution":{"proof":{"engine":"burrow-proof","model":null,"effort":null}},"trusted_authors":[{"login":"sam","id":1}]}"#;
 
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
@@ -96,7 +96,10 @@ fn the_live_role_settings_are_the_rendered_choices() {
     let proof = r.execution("proof");
     assert_eq!((proof.engine.as_str(), proof.model), ("burrow-proof", None));
     // Only the execution is added: the rest is the base's.
-    assert_eq!(r.rendered().trusted_authors, ["sam"]);
+    assert_eq!(
+        serde_json::to_value(&r.rendered().trusted_authors).unwrap(),
+        serde_json::json!([{"login": "sam", "id": 1}])
+    );
 
     // What a job is held to accepts it.
     for (kind, role) in [("fix", "fix"), ("judge", "judge")] {

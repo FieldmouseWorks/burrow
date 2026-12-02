@@ -89,8 +89,8 @@ in pkgs.runCommand "renovate-app-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   jq -e --arg a '${workersBot}' '.gitAuthor == $a' ${b.settings} >/dev/null || fail "unset, Renovate's gitAuthor isn't the machinery's bot"
   jq -e '.app == {name: "workers", bot: "sam-workers"} and .renovate == "sam-workers[bot]"' "$bsweep" >/dev/null \
     || fail "unset, renovate-sweep: $(jq -c '{app, renovate}' "$bsweep")"
-  jq -e '.settings.renovate_login == "sam-workers[bot]" and .settings.renovate_email == "3+sam-workers[bot]@users.noreply.github.com"
-    and .trusted_authors == ["sam", "dependabot[bot]", "renovate[bot]", "sam-workers[bot]"]' ${b.flow} >/dev/null \
+  jq -e '.settings.renovate_login == {"login": "sam-workers[bot]", "id": 3} and .settings.renovate_email == "3+sam-workers[bot]@users.noreply.github.com"
+    and .trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}]' ${b.flow} >/dev/null \
     || fail "unset, the flow's Renovate: $(jq -c '{settings: (.settings | {renovate_login, renovate_email}), trusted_authors}' ${b.flow})"
   jq -e '.renovate == "sam-workers[bot]" and .bots == ["dependabot", "renovate", "sam-workers"]' ${b.upkeep} >/dev/null \
     || fail "unset, burrow-upkeep's Renovate: $(jq -c '{renovate, bots}' ${b.upkeep})"
@@ -108,9 +108,9 @@ in pkgs.runCommand "renovate-app-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   jq -e '.app == {name: "workers", bot: "sam-workers"} and .renovate == "sam-renovate[bot]"' "$asweep" >/dev/null \
     || fail "renovate-sweep with Renovate's own App: $(jq -c '{app, renovate}' "$asweep")"
   # The flow knows Renovate by its own bot, and still trusts the machinery's.
-  jq -e '.settings.renovate_login == "sam-renovate[bot]" and .settings.renovate_email == "5+sam-renovate[bot]@users.noreply.github.com"
-    and .trusted_authors == ["sam", "dependabot[bot]", "renovate[bot]", "sam-workers[bot]", "sam-renovate[bot]"]
-    and .settings.job_login == "sam-workers[bot]"' ${a.flow} >/dev/null \
+  jq -e '.settings.renovate_login == {"login": "sam-renovate[bot]", "id": 5} and .settings.renovate_email == "5+sam-renovate[bot]@users.noreply.github.com"
+    and .trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}, {"login": "sam-renovate[bot]", "id": 5}]
+    and .settings.job_login == {"login": "sam-workers[bot]", "id": 3}' ${a.flow} >/dev/null \
     || fail "the flow's Renovate: $(jq -c '{settings: (.settings | {renovate_login, renovate_email, job_login}), trusted_authors}' ${a.flow})"
   jq -e '.renovate == "sam-renovate[bot]" and .bots == ["dependabot", "renovate", "sam-workers", "sam-renovate"]' ${a.upkeep} >/dev/null \
     || fail "burrow-upkeep's Renovate: $(jq -c '{renovate, bots}' ${a.upkeep})"

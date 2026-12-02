@@ -223,15 +223,14 @@ fn followup_of(
     if issue["state"] != "open" {
         return Err("isn't open".into());
     }
-    match issue["user"]["login"].as_str() {
-        Some(login) if accounts.opened(login) => {}
-        by => {
-            return Err(format!(
-                "was opened by {}, not by one of {:?}, the accounts a follow-up is opened as",
-                by.unwrap_or("no one GitHub names"),
-                accounts.followup
-            ));
-        }
+    if !accounts.opened(&issue["user"]) {
+        return Err(format!(
+            "was opened by {}, not by one of {}, the accounts a follow-up is opened as",
+            issue["user"]["login"]
+                .as_str()
+                .unwrap_or("no one GitHub names"),
+            accounts.openers()
+        ));
     }
     if !issue["body"]
         .as_str()

@@ -22,6 +22,32 @@ const BOT_REST: &str = "sam-workers[bot]";
 /// Who opens Renovate's PRs, as REST spells it.
 const RENOVATE: &str = "sam-renovate[bot]";
 
+/// `login`'s account, as REST gives it: the jobs' bot is account 3 and
+/// Renovate's 5, as the machine's Apps' `accountId`s say; mallory is 7.
+fn user(login: &str) -> Value {
+    let id = match login {
+        BOT_REST => 3,
+        RENOVATE => 5,
+        "mallory" => 7,
+        _ => panic!("{login} has no account here"),
+    };
+    json!({"login": login, "id": id, "type": "Bot"})
+}
+
+/// The accounts `logins` name, as a flow's settings hold them.
+fn accounts(logins: &[&str]) -> conary_github::account::Accounts {
+    serde_json::from_value(Value::Array(
+        logins
+            .iter()
+            .map(|l| {
+                let u = user(l);
+                json!({"login": u["login"], "id": u["id"]})
+            })
+            .collect(),
+    ))
+    .unwrap()
+}
+
 impl Machine {
     /// burrow-landing's record, each repo's holding as `repos` has it.
     fn landing(&mut self, repos: Value) {
@@ -101,9 +127,14 @@ impl Hub {
 
     /// The job's comment, ending with `marker`, by `by` as REST spells it.
     fn say(&self, by: &str, marker: &str) {
+        self.say_as(user(by), marker);
+    }
+
+    /// The same comment by `account`, as REST gives it.
+    fn say_as(&self, account: Value, marker: &str) {
         self.with(|p| {
             p.comments.push(json!({
-                "user": {"login": by, "type": "Bot"},
+                "user": account,
                 "body": format!("Read it: nothing here breaks.\n\n{marker}"),
             }))
         });
@@ -113,7 +144,7 @@ impl Hub {
         self.with(|p| {
             json!({
                 "number": p.n, "state": "open", "title": p.title, "body": p.body,
-                "user": {"login": RENOVATE, "type": "Bot"},
+                "user": user(RENOVATE),
                 "head": {"sha": p.head, "ref": format!("renovate/foo{}-2.x", p.n), "repo": null},
                 "base": {"sha": "3".repeat(40), "ref": p.base, "repo": null},
                 "labels": [{"name": "major"}],
@@ -125,7 +156,7 @@ impl Hub {
     fn major(&self, key: &str) -> Option<Major> {
         let settings = Settings {
             major_key: Some(SealKey::from_hex(key).unwrap()),
-            verdict_authors: BTreeSet::from([BOT_REST.to_owned()]),
+            verdict_authors: accounts(&[BOT_REST]),
             ..Settings::default()
         };
         let n = self.with(|p| p.n);
@@ -135,7 +166,7 @@ impl Hub {
             n,
             &conary_core::Policy::parse(br#"{"r2":["^secrets/"],"docs":["^docs/"]}"#).unwrap(),
             settings,
-            &[RENOVATE.to_owned()],
+            &accounts(&[RENOVATE]),
         )
         .unwrap()
         .major
@@ -286,6 +317,11 @@ fn a_major_conaryd_lands_lands_on_the_sweeps_ok() {
     let other = Hub::new(1, body);
     other.say("mallory", &ok);
     assert_eq!(other.major(KEY), None);
+    // Nor is mallory's under the jobs' login: the account's id is what
+    // says whose it is.
+    let renamed = Hub::new(1, body);
+    renamed.say_as(json!({"login": BOT_REST, "id": 7, "type": "User"}), &ok);
+    assert_eq!(renamed.major(KEY), None);
 }
 
 /// It counts only on the revision it was sealed on, under the sweep's key,

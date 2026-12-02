@@ -106,7 +106,7 @@ let
       inherit package gh;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       inherit gateReuse;
     };
     # The lookup's units only: burrow-events would start the full pass,

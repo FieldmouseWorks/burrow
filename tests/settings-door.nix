@@ -41,7 +41,7 @@ in pkgs.testers.runNixOSTest {
     burrow.autoland = {
       enable = true;
       owners = [ "sam" ];
-      authors = [ "sam" ];
+      authors = [ { login = "sam"; id = 1; } ];
       app = { id = 123456; accountId = 123457; slug = "sams-steward"; keyFile = "/run/secrets/steward"; };
       pipelineRepos = [ "sam/box" ];
     };

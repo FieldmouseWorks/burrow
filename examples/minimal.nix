@@ -54,7 +54,7 @@
     autoland = {
       enable = true;
       owners = [ "sam" ];
-      authors = [ "sam" ];
+      authors = [ { login = "sam"; id = 1; } ];
       app = { id = 123456; accountId = 123457; slug = "sams-steward"; keyFile = "/run/secrets/autoland-app-key"; };
       # Its PRs land through its merge train (on the ledger, below).
       repos."sam/homelab".train = true;
