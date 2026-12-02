@@ -658,7 +658,9 @@ in
         KERNEL=="kvm", GROUP="kvm", MODE="0666"
       '';
 
-      systemd.services.${update} = online // {
+      systemd.services.${update} = {
+        after = online.after ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
+        wants = online.wants ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         description = "Update the system: bump, build, test, switch, confirm";
         # Its own switch must not stop it halfway.
         restartIfChanged = false;

@@ -20,11 +20,14 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use crate::Config;
 use crate::follow::{IN_SLOT, moved};
@@ -198,6 +201,209 @@ fn builder_killed(log: &Path) -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EvalOutcome {
+    Drv(String),
+    Killed,
+    Failed,
+    SpawnErr,
+}
+
+pub(crate) fn vm_test_eval_key(reference: &str) -> String {
+    let attr = reference.split_once('#').map_or(reference, |(_, a)| a);
+    let clean: String = attr
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(200)
+        .collect();
+    if clean.is_empty() {
+        "update-vm-test:default".to_owned()
+    } else {
+        format!("update-vm-test:{clean}")
+    }
+}
+
+fn watch_vm_eval(
+    pid: u32,
+    lease: &burrow_process::eval_reserve::LeaseGuard,
+    room_fn: &(impl Fn() -> Result<i128, String> + Sync),
+    headroom: i128,
+    state: &(Mutex<bool>, Condvar),
+    peak: &Mutex<i128>,
+    pressure_stop: &Mutex<Option<String>>,
+) {
+    let (lock, cvar) = state;
+    let mut reaped = lock.lock().unwrap();
+    while !*reaped {
+        drop(reaped);
+        let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
+        {
+            let mut p = peak.lock().unwrap();
+            *p = (*p).max(h);
+        }
+        lease.update_actual(h);
+        let stop_msg = match room_fn() {
+            Ok(room)
+                if room < headroom && (lease.is_shared() || lease.has_other_active_leases()) =>
+            {
+                Some(format!(
+                    "vm-test evaluation stopped under memory pressure ({} MiB free < {} MiB floor, rss {} MiB)",
+                    room >> 20,
+                    headroom >> 20,
+                    h >> 20,
+                ))
+            }
+            _ => None,
+        };
+        reaped = lock.lock().unwrap();
+        if *reaped {
+            break;
+        }
+        if let Some(msg) = stop_msg {
+            *pressure_stop.lock().unwrap() = Some(msg);
+            burrow_process::kill_tree(pid);
+            break;
+        }
+        let (g, _) = cvar
+            .wait_timeout(reaped, Duration::from_millis(200))
+            .unwrap();
+        reaped = g;
+    }
+}
+
+fn wait_eval_child(
+    child: &mut Child,
+    state: &(Mutex<bool>, Condvar),
+) -> std::io::Result<ExitStatus> {
+    loop {
+        let waited = {
+            let mut reaped = state.0.lock().unwrap();
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Ok(status))
+                }
+                Err(e) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Err(e))
+                }
+                Ok(None) => None,
+            }
+        };
+        if let Some(res) = waited {
+            return res;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn eval_derivation_in(
+    nix_bin: &Path,
+    reference: &str,
+    pool: &burrow_process::eval_reserve::Pool,
+    room_fn: impl Fn() -> Result<i128, String> + Sync,
+    headroom: i128,
+    max_wait: Duration,
+) -> EvalOutcome {
+    let stop = AtomicBool::new(false);
+    let lease = match pool.acquire_blocking(&room_fn, headroom, &stop, max_wait) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            eprintln!("vm-test evaluation memory reservation stopped");
+            return EvalOutcome::Failed;
+        }
+        Err(e) => {
+            eprintln!("vm-test evaluation memory reservation failed: {e}");
+            return EvalOutcome::Failed;
+        }
+    };
+    let mut child = match Command::new(nix_bin)
+        .args(["eval", "--raw"])
+        .arg(format!("{reference}.drvPath"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("nix eval: {e}");
+            return EvalOutcome::SpawnErr;
+        }
+    };
+    let pid = child.id();
+    let mut out = child.stdout.take().expect("piped stdout");
+    let state = (Mutex::new(false), Condvar::new());
+    let peak = Mutex::new(burrow_process::eval_reserve::read_tree_rss_bytes(pid));
+    let pressure_stop = Mutex::new(None);
+    let (stdout_res, status_res) = std::thread::scope(|s| {
+        s.spawn(|| {
+            watch_vm_eval(
+                pid,
+                &lease,
+                &room_fn,
+                headroom,
+                &state,
+                &peak,
+                &pressure_stop,
+            )
+        });
+        let reader = s.spawn(|| {
+            let mut buf = Vec::new();
+            out.read_to_end(&mut buf).map(|_| buf)
+        });
+        let status = wait_eval_child(&mut child, &state);
+        (reader.join().unwrap(), status)
+    });
+    let peak = *peak.lock().unwrap();
+    if let Some(msg) = pressure_stop.into_inner().unwrap() {
+        eprintln!("{msg}");
+        if peak > burrow_process::eval_reserve::RESERVE {
+            lease.record_peak(peak);
+        }
+        return EvalOutcome::Killed;
+    }
+    let Ok(status) = status_res else {
+        return EvalOutcome::Failed;
+    };
+    if status.success() {
+        lease.record_peak(peak);
+        return match stdout_res {
+            Ok(bytes) => EvalOutcome::Drv(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) => {
+                eprintln!("nix eval stdout: {e}");
+                EvalOutcome::Failed
+            }
+        };
+    }
+    if peak > burrow_process::eval_reserve::RESERVE {
+        lease.record_peak(peak);
+    }
+    if status.signal().is_some() {
+        EvalOutcome::Killed
+    } else {
+        EvalOutcome::Failed
+    }
+}
+
+fn eval_derivation(reference: &str) -> EvalOutcome {
+    let pool = burrow_process::eval_reserve::Pool::machine_for_key(vm_test_eval_key(reference));
+    let cap = burrow_process::eval_reserve::host_room_and_capacity()
+        .ok()
+        .and_then(|(_, c)| c);
+    let headroom = burrow_process::eval_reserve::watch_floor(cap, pool.is_shared());
+    eval_derivation_in(
+        Path::new("nix"),
+        reference,
+        &pool,
+        || burrow_process::eval_reserve::host_room_and_capacity().map(|(r, _)| r),
+        headroom,
+        burrow_process::eval_reserve::max_wait(),
+    )
+}
+
 /// `vm-test`: says it's in its slot; unless origin's main has moved past
 /// `main` (then it says so and exits 1), evaluates `reference`'s derivation
 /// and says it; then builds it, all it says going to stderr (the test's
@@ -213,24 +419,14 @@ pub fn vm_test(work: &Path, main: &str, reference: &str) -> u8 {
         eprintln!("main moved to {now}: not testing a tree on {main}");
         return 1;
     }
-    let eval = Command::new("nix")
-        .args(["eval", "--raw"])
-        .arg(format!("{reference}.drvPath"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output();
-    let drv = match eval {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => {
-            if o.status.signal().is_some() {
-                println!("{KILLED}");
-            }
+    let drv = match eval_derivation(reference) {
+        EvalOutcome::Drv(drv) => drv,
+        EvalOutcome::Killed => {
+            println!("{KILLED}");
             return 1;
         }
-        Err(e) => {
-            eprintln!("nix eval: {e}");
-            return 127;
-        }
+        EvalOutcome::Failed => return 1,
+        EvalOutcome::SpawnErr => return 127,
     };
     if let Err(e) = writeln!(std::io::stdout(), "{DRV}{drv}") {
         eprintln!("couldn't say its derivation: {e}");

@@ -139,16 +139,24 @@ fn walk_cgroup(
 /// finite cgroup limit) for this job.
 fn room_and_capacity() -> Result<(i128, Option<i128>)> {
     // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
-    // tests, which give the machine's free memory rather than read it.
-    let meminfo = env::var_os("MEMINFO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/proc/meminfo".into());
+    // debug/test builds only. Release builds always read real kernel paths.
+    let meminfo = if cfg!(debug_assertions) {
+        env::var_os("MEMINFO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/proc/meminfo".into())
+    } else {
+        PathBuf::from("/proc/meminfo")
+    };
     let meminfo_text = read(&meminfo)?;
     let mut free = field(&meminfo_text, "MemAvailable:")? * 1024;
     let mut cap = field(&meminfo_text, "MemTotal:").ok().map(|kb| kb * 1024);
-    let proc = env::var_os("CGROUP_PROC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/proc/self".into());
+    let proc = if cfg!(debug_assertions) {
+        env::var_os("CGROUP_PROC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/proc/self".into())
+    } else {
+        PathBuf::from("/proc/self")
+    };
     if !proc.join("cgroup").try_exists()? {
         return Ok((free, cap));
     }

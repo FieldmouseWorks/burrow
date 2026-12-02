@@ -323,6 +323,7 @@ pub(super) struct ResolveEnv<'a> {
     pub(super) runner_env: Option<&'a OsStr>,
     pub(super) eval_socket: Option<&'a OsStr>,
     pub(super) eval_state_dir: Option<&'a OsStr>,
+    pub(super) allow_test_mock: bool,
     pub(super) mock_mem: bool,
     pub(super) runner_temp: Option<&'a OsStr>,
 }
@@ -355,9 +356,10 @@ pub(super) fn resolve_backend_with(
         if let Some(socket_backend) = probe_default_socket(default_socket) {
             return socket_backend;
         }
-        // Test harnesses set MEMINFO/CGROUP_PROC on non-dynamic UIDs when
-        // exercising shared-host concurrency without a system daemon socket.
-        if !is_dynamic_uid(creds.euid) && env.mock_mem {
+        // Test harnesses set MEMINFO/CGROUP_PROC in debug/test builds on
+        // non-dynamic UIDs when exercising shared-host concurrency without a
+        // system daemon socket. Release builds never enable `allow_test_mock`.
+        if env.allow_test_mock && !is_dynamic_uid(creds.euid) && env.mock_mem {
             return isolated_mock_backend(env.runner_temp, true);
         }
         return (
@@ -374,7 +376,7 @@ pub(super) fn resolve_backend_with(
     if let Some(dir) = non_empty(env.eval_state_dir) {
         return (Backend::Dir(PathBuf::from(dir)), true);
     }
-    if env.mock_mem {
+    if env.allow_test_mock && env.mock_mem {
         return isolated_mock_backend(env.runner_temp, false);
     }
     resolve_machine_backend(
@@ -393,21 +395,25 @@ pub(super) fn resolve_backend_with(
 /// before honoring `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` (refusing
 /// env-var overrides or per-user fallbacks). Outside shared/dynamic contexts,
 /// honors `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` when set, uses
-/// isolated test state when `MEMINFO`/`CGROUP_PROC` are set, and otherwise
-/// falls back to the coordinator socket or a private per-user directory.
+/// isolated test state in debug/test builds (`cfg!(debug_assertions)`) when
+/// `MEMINFO`/`CGROUP_PROC` are set, and otherwise falls back to the coordinator
+/// socket or a private per-user directory.
 pub(super) fn resolve_backend() -> (Backend, bool) {
     let creds = current_creds();
     let heavy_slot = env::var_os("HEAVY_SLOT");
     let runner_env = env::var_os("RUNNER_ENVIRONMENT");
     let eval_socket = env::var_os("BURROW_EVAL_SOCKET");
     let eval_state_dir = env::var_os("BURROW_EVAL_STATE_DIR");
-    let mock_mem = env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some();
+    let allow_test_mock = cfg!(debug_assertions);
+    let mock_mem = allow_test_mock
+        && (env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some());
     let runner_temp = env::var_os("RUNNER_TEMP");
     let resolve_env = ResolveEnv {
         heavy_slot: heavy_slot.as_deref(),
         runner_env: runner_env.as_deref(),
         eval_socket: eval_socket.as_deref(),
         eval_state_dir: eval_state_dir.as_deref(),
+        allow_test_mock,
         mock_mem,
         runner_temp: runner_temp.as_deref(),
     };

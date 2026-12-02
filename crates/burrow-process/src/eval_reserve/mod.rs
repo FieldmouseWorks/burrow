@@ -557,6 +557,10 @@ impl Pool {
         }
     }
 
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
     pub fn expected(&self) -> Option<i128> {
         if let Backend::Socket(sock) = &*self.backend {
             return match daemon::send_request(
@@ -1574,11 +1578,12 @@ Groups:\t100 997 998
         };
         let creds_user = current_creds().unwrap();
 
-        let mk_env = |heavy_slot, runner_env, mock_mem| ResolveEnv {
+        let mk_env = |heavy_slot, runner_env, allow_test_mock, mock_mem| ResolveEnv {
             heavy_slot,
             runner_env,
             eval_socket: Some(override_sock.as_os_str()),
             eval_state_dir: Some(override_dir.as_os_str()),
+            allow_test_mock,
             mock_mem,
             runner_temp: Some(runner_temp.as_os_str()),
         };
@@ -1592,7 +1597,7 @@ Groups:\t100 997 998
             let (backend, shared) = resolve_backend_with(
                 &default_sock,
                 Some(creds),
-                &mk_env(slot, runner, true),
+                &mk_env(slot, runner, true, true),
                 std::slice::from_ref(&fallback),
             );
             assert!(
@@ -1601,12 +1606,12 @@ Groups:\t100 997 998
             );
         }
 
-        // 2. With default socket absent: fail closed despite state overrides.
+        // 2. With default socket absent: fail closed despite state overrides or mock memory env in release mode.
         let absent_sock = tmp.path().join("absent/reserve.sock");
         let (backend, shared) = resolve_backend_with(
             &absent_sock,
             Some(&creds_dyn),
-            &mk_env(None, None, true),
+            &mk_env(None, None, true, true),
             std::slice::from_ref(&fallback),
         );
         assert!(
@@ -1614,14 +1619,15 @@ Groups:\t100 997 998
             "{backend:?}"
         );
 
-        for (slot, runner) in [
-            (Some(OsStr::new("1")), None),
-            (None, Some(OsStr::new("self-hosted"))),
+        for (creds, slot, runner) in [
+            (&creds_dyn, None, None),
+            (&creds_user, Some(OsStr::new("1")), None),
+            (&creds_user, None, Some(OsStr::new("self-hosted"))),
         ] {
             let (backend, shared) = resolve_backend_with(
                 &absent_sock,
-                Some(&creds_user),
-                &mk_env(slot, runner, false),
+                Some(creds),
+                &mk_env(slot, runner, false, true),
                 std::slice::from_ref(&fallback),
             );
             assert!(
@@ -1633,7 +1639,7 @@ Groups:\t100 997 998
         let (backend, shared) = resolve_backend_with(
             &absent_sock,
             None,
-            &mk_env(None, None, false),
+            &mk_env(None, None, false, false),
             std::slice::from_ref(&fallback),
         );
         assert!(
@@ -1656,6 +1662,7 @@ Groups:\t100 997 998
             runner_env: None,
             eval_socket: None,
             eval_state_dir: Some(override_dir.as_os_str()),
+            allow_test_mock: false,
             mock_mem: false,
             runner_temp: None,
         };
@@ -1675,6 +1682,7 @@ Groups:\t100 997 998
             runner_env: None,
             eval_socket: Some(override_sock.as_os_str()),
             eval_state_dir: None,
+            allow_test_mock: false,
             mock_mem: false,
             runner_temp: None,
         };
