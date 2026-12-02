@@ -42,7 +42,7 @@ pkgs.testers.runNixOSTest {
       };
     };
   in {
-    imports = [ self.nixosModules.default identity ./agents/host.nix ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.default identity ./agents/host.nix ];
     burrow = {
       claude.enable = true;
       claude.effort = "high";

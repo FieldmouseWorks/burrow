@@ -147,29 +147,23 @@ in
       unitConfig.ConditionPathExists = [ (flag layer) ];
     }) layers);
 
-    # Essential: at boot, and at each change of the level, systemd and the
-    # flow are brought to it. Lowering never waits on the flow past its
-    # bound (pipeline/apply.rs).
+    # Essential: as it starts (at boot) and at each change of the level,
+    # systemd and the flow are brought to it. Lowering never waits on the
+    # flow past its bound (pipeline/apply.rs). It watches the level itself:
+    # a path unit misses a change made while the unit it started still runs.
     systemd.services.burrow-pipeline = {
       description = "The pipeline switch: bring every layer to the persisted level";
-      # A switch leaves a running one be; the level's next change runs the
-      # new one, and a new unit of a layer that's on starts at the switch.
-      restartIfChanged = false;
       wantedBy = [ "multi-user.target" ];
-      after = [ "local-fs.target" ];
+      after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];
       burrow.pipeline.layer = "essential";
+      # Never given up on: a level that can't be applied is off, and only
+      # this unit says so to systemd.
+      startLimitIntervalSec = 0;
       serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${package}/bin/burrow-settings ${apply} pipeline-apply";
-        # The flow's drain (60 s) and the layers' stops, each bounded by
-        # its own unit's stop timeout.
-        TimeoutStartSec = "10min";
+        ExecStart = "${package}/bin/burrow-settings ${apply} pipeline-watch";
+        Restart = "always";
+        RestartSec = "1s";
       };
-    };
-    systemd.paths.burrow-pipeline = {
-      wantedBy = [ "multi-user.target" ];
-      burrow.pipeline.layer = "essential";
-      pathConfig.PathChanged = [ cfg.file ];
     };
   };
 }

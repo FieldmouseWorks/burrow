@@ -63,7 +63,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports = [
-      self.nixosModules.proj
+      (import ./pipeline-on.nix { }) self.nixosModules.proj
       self.nixosModules.watchdog
     ];
     burrow = {

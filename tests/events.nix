@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
   name = "events";
 
   nodes.machine = { config, ... }: {
-    imports = [ self.nixosModules.events ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.events ];
     burrow.events = {
       enable = true;
       host = "example.org";

@@ -1,7 +1,7 @@
-//! The switch's root half (`burrow-settings APPLY pipeline-apply`, the
+//! The switch's root half (`burrow-settings APPLY pipeline-watch`, the
 //! essential `burrow-pipeline` unit): bring systemd and the flow to the
-//! level the switch holds, at boot and at each change of it. A level that
-//! can't be read is `off` here too.
+//! level the switch holds, as it starts and at each change of it. A level
+//! that can't be read is `off` here too.
 //!
 //! Lowering: the flags of the layers going off go first, so no timer, path
 //! or socket can start their units again; below `train` the flow's machine
@@ -11,7 +11,9 @@
 //! target, which starts the targets below it.
 use super::{Level, Reading, read};
 use serde::Deserialize;
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -133,12 +135,59 @@ fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Bring systemd and the flow to the level. Every step is tried; the errors
-/// are said together at the end, after what was done.
+/// Bring systemd and the flow to the level the switch holds now, once.
 pub fn apply(cfg: &Config) -> Result<String, String> {
-    let reading = read(&cfg.pipeline);
+    once(cfg, &read(&cfg.pipeline))
+}
+
+/// The switch's unit, for as long as it runs: the level applied as it
+/// starts, then again at each change of it. The watch is set before the
+/// first read, so a change while one is applied is never missed (a path
+/// unit's is, while the unit it started still runs). What each apply did, or
+/// what it couldn't, is said; only the watch failing ends it.
+pub fn watch(cfg: &Config) -> Result<String, String> {
+    let dir = cfg
+        .pipeline
+        .parent()
+        .ok_or_else(|| format!("{}: no directory to watch", cfg.pipeline.display()))?;
+    let name = cfg.pipeline.file_name().unwrap_or_default();
+    let fd = inotify::init(CreateFlags::CLOEXEC).map_err(|e| format!("inotify: {e}"))?;
+    let flags = WatchFlags::CLOSE_WRITE
+        | WatchFlags::MOVED_TO
+        | WatchFlags::MOVED_FROM
+        | WatchFlags::CREATE
+        | WatchFlags::DELETE
+        | WatchFlags::ATTRIB;
+    inotify::add_watch(&fd, dir, flags).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut events = inotify::Reader::new(&fd, &mut buf);
+    let mut applied = None;
+    loop {
+        let reading = read(&cfg.pipeline);
+        if applied.as_ref() != Some(&reading) {
+            match once(cfg, &reading) {
+                Ok(said) => print!("{said}"),
+                Err(why) => eprintln!("{why}"),
+            }
+            applied = Some(reading);
+            // Read again: it may have changed while it was applied.
+            continue;
+        }
+        loop {
+            let event = events.next().map_err(|e| format!("inotify: {e}"))?;
+            if event
+                .file_name()
+                .is_none_or(|n| n.to_bytes() == name.as_encoded_bytes())
+            {
+                break;
+            }
+        }
+    }
+}
+
+fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
     let level = reading.level();
-    let mut said = vec![super::describe(&reading)];
+    let mut said = vec![super::describe(reading)];
     let mut failed = Vec::new();
     let off: Vec<Level> = Level::ALL[1..]
         .iter()
@@ -157,7 +206,7 @@ pub fn apply(cfg: &Config) -> Result<String, String> {
         let done = if level.admits(Level::Train) {
             resume(flow, &mut said)
         } else {
-            let (why, drain) = match &reading {
+            let (why, drain) = match reading {
                 Reading::Set(s) => (
                     if s.reason.is_empty() {
                         format!("off, set by {}", s.actor)

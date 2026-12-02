@@ -34,7 +34,7 @@ pkgs.testers.runNixOSTest {
   name = "autoland-flow-keys";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     config = {
       burrow.ledger = {
         enable = true;

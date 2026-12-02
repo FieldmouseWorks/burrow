@@ -108,7 +108,7 @@ let
     sys.stdout.write(s.makefile().readline())
   '';
   node = controller: { config, lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = ledger // lib.optionalAttrs controller { controllerUser = "conary-flow"; };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;

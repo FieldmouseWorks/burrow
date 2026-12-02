@@ -25,7 +25,7 @@ pkgs.testers.runNixOSTest {
   name = "units";
 
   nodes.machine = {
-    imports = [ self.nixosModules.watchdog ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.watchdog ];
     users.users.dev = { isNormalUser = true; group = "dev"; };
     users.groups.dev = { };
     burrow.events = {

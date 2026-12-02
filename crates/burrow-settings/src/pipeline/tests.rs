@@ -167,3 +167,17 @@ fn a_machine_with_no_switch_named_refuses_to_set_one() {
     assert!(say(&cfg, "pipeline jobs").is_err());
     assert_eq!(cfg.level(), Level::Off);
 }
+
+#[test]
+fn an_actor_runs_only_at_its_layer_and_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipeline.json");
+    assert!(admit(&path, Layer::Essential).is_ok(), "never set");
+    let why = admit(&path, Layer::Train).unwrap_err();
+    assert!(why.contains("at off, below the train layer"), "{why}");
+    seed(&path, Level::Proofs).unwrap();
+    assert!(admit(&path, Layer::Train).is_ok() && admit(&path, Layer::Proofs).is_ok());
+    assert!(admit(&path, Layer::Review).is_err() && admit(&path, Layer::Jobs).is_err());
+    std::fs::write(&path, "[]").unwrap();
+    assert!(admit(&path, Layer::Train).is_err());
+}

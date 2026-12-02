@@ -26,7 +26,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "settings-vacate";
   nodes.machine = { config, lib, ... }: {
-    imports = [ self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; }) ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; }) ];
     burrow = {
       claude.package = engine "claude";
       cpu.enable = true;

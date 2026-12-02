@@ -69,6 +69,55 @@ impl std::fmt::Display for Level {
     }
 }
 
+/// What a unit or an actor is in: a layer, which runs only at its level and
+/// above, or `essential`, which runs at every level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layer {
+    #[default]
+    Essential,
+    Train,
+    Proofs,
+    Review,
+    Jobs,
+}
+
+impl Layer {
+    /// Whether it runs at LEVEL.
+    pub fn runs_at(self, level: Level) -> bool {
+        match self {
+            Layer::Essential => true,
+            Layer::Train => level.admits(Level::Train),
+            Layer::Proofs => level.admits(Level::Proofs),
+            Layer::Review => level.admits(Level::Review),
+            Layer::Jobs => level.admits(Level::Jobs),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::Essential => "essential",
+            Layer::Train => "train",
+            Layer::Proofs => "proofs",
+            Layer::Review => "review",
+            Layer::Jobs => "jobs",
+        }
+    }
+}
+
+/// An actor's entry check: Ok at a level that runs LAYER, or why not, to say.
+pub fn admit(path: &Path, layer: Layer) -> Result<(), String> {
+    let level = level(path);
+    if layer.runs_at(level) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the pipeline is at {level}, below the {} layer (settings pipeline status)",
+            layer.name()
+        ))
+    }
+}
+
 /// The persisted switch, as `pipeline.json` holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

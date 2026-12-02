@@ -89,7 +89,7 @@ pkgs.testers.runNixOSTest {
   name = "ledger-flow-data";
 
   nodes.machine = { config, lib, ... }: let ledger = config.burrow.ledger; in {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = {
       enable = true;
       package = cn;

@@ -99,7 +99,7 @@ let
   '';
 
   machine = gateReuse: { lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = {
       enable = true;
       daemon = true;
