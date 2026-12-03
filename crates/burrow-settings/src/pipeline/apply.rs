@@ -14,7 +14,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::io::Errno;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
@@ -79,11 +79,11 @@ fn flag(run: &Path, layer: Level) -> PathBuf {
     run.join(format!("layer-{layer}"))
 }
 
-fn run_bounded(command: &mut Command, timeout: Duration) -> Result<(), String> {
+fn run_output(command: &mut Command, timeout: Duration) -> Result<String, String> {
     let out = burrow_process::output(command, None, Instant::now() + timeout, OUTPUT_CAP)
         .map_err(|e| format!("{:?}: {e}", command.get_program()))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
             "{:?} {}: {}",
@@ -92,6 +92,79 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+fn run_bounded(command: &mut Command, timeout: Duration) -> Result<(), String> {
+    run_output(command, timeout).map(|_| ())
+}
+
+fn is_trigger_unit(unit: &str) -> bool {
+    unit.ends_with(".path") || unit.ends_with(".timer") || unit.ends_with(".socket")
+}
+
+fn is_pipeline_target(unit: &str) -> bool {
+    unit.starts_with("pipeline-") && unit.ends_with(".target")
+}
+
+/// Members of the inactive-bound pipeline targets (`ConsistsOf`), split into
+/// activation triggers (`.path`, `.timer`, `.socket`) and remaining units.
+/// Stopping triggers before removing `/run/burrow/layer-*` avoids
+/// `PathExists=` + `ConditionPathExists=` trigger-limit loops, and passing
+/// remaining members explicitly stops active units even if their target was
+/// already inactive.
+fn layer_members(cfg: &Config, layers: &[Level]) -> Result<(Vec<String>, Vec<String>), String> {
+    if layers.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut cmd = Command::new(&cfg.systemctl);
+    cmd.args(["show", "-p", "ConsistsOf", "--value"]);
+    for layer in layers {
+        cmd.arg(target(*layer));
+    }
+    let out = run_output(&mut cmd, SYSTEMCTL_START_TIMEOUT)?;
+    let mut seen = BTreeSet::new();
+    let mut triggers = Vec::new();
+    let mut rest = Vec::new();
+    for unit in out.split_ascii_whitespace() {
+        if is_pipeline_target(unit) || !seen.insert(unit.to_owned()) {
+            continue;
+        }
+        if is_trigger_unit(unit) {
+            triggers.push(unit.to_owned());
+        } else {
+            rest.push(unit.to_owned());
+        }
+    }
+    Ok((triggers, rest))
+}
+
+fn prepare_lower(cfg: &Config, off: &[Level], failed: &mut Vec<String>) -> Vec<String> {
+    if off.is_empty() {
+        return Vec::new();
+    }
+    let (triggers, rest) = match layer_members(cfg, off) {
+        Ok(members) => members,
+        Err(e) => {
+            failed.push(e);
+            (Vec::new(), Vec::new())
+        }
+    };
+    if !triggers.is_empty() {
+        let mut cmd = Command::new(&cfg.systemctl);
+        cmd.args(["stop", "--"]).args(&triggers);
+        if let Err(e) = run_bounded(&mut cmd, SYSTEMCTL_STOP_TIMEOUT) {
+            failed.push(e);
+        }
+    }
+    for layer in off {
+        match std::fs::remove_file(flag(&cfg.run, *layer)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failed.push(format!("{}: {e}", flag(&cfg.run, *layer).display()));
+            }
+            _ => {}
+        }
+    }
+    rest
 }
 
 fn cn(flow: &Flow, args: &[&str]) -> Command {
@@ -324,14 +397,7 @@ fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
         .copied()
         .filter(|l| !level.admits(*l))
         .collect();
-    for layer in &off {
-        match std::fs::remove_file(flag(&cfg.run, *layer)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                failed.push(format!("{}: {e}", flag(&cfg.run, *layer).display()));
-            }
-            _ => {}
-        }
-    }
+    let rest = prepare_lower(cfg, &off, &mut failed);
     if let Some(flow) = &cfg.flow {
         let done = if level.admits(Level::Train) {
             resume(flow, &mut said)
@@ -355,10 +421,9 @@ fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
         }
     }
     if let Some(lowest) = off.first() {
-        match run_bounded(
-            Command::new(&cfg.systemctl).args(["stop", &target(*lowest)]),
-            SYSTEMCTL_STOP_TIMEOUT,
-        ) {
+        let mut cmd = Command::new(&cfg.systemctl);
+        cmd.args(["stop", &target(*lowest)]).args(&rest);
+        match run_bounded(&mut cmd, SYSTEMCTL_STOP_TIMEOUT) {
             Ok(()) => said.push(format!("{} and above stopped", target(*lowest))),
             Err(e) => failed.push(e),
         }

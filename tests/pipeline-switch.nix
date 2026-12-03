@@ -33,10 +33,37 @@ pkgs.testers.runNixOSTest {
       essential = sleeper "essential";
       proofs = sleeper "proofs";
       jobs = sleeper "jobs" // { wantedBy = [ ]; };
+      watched = sleeper "train" // { wantedBy = [ ]; };
+      pass = {
+        description = "A oneshot pass stopped mid-run";
+        burrow.pipeline.layer = "jobs";
+        wantedBy = [ ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.coreutils}/bin/sleep 300";
+        };
+      };
+      worker = {
+        description = "A retained oneshot worker";
+        burrow.pipeline.layer = "proofs";
+        wantedBy = [ ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          SuccessExitStatus = "1 2";
+          ExecStart = "${pkgs.coreutils}/bin/true";
+        };
+      };
       listener = {
         burrow.pipeline.layer = "jobs";
         serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
       };
+    };
+    systemd.paths.watched = {
+      description = "A PathExists trigger whose file always exists";
+      burrow.pipeline.layer = "train";
+      wantedBy = [ "paths.target" ];
+      pathConfig.PathExists = "/etc/hostname";
     };
     systemd.timers.jobs = {
       burrow.pipeline.layer = "jobs";
@@ -67,7 +94,7 @@ pkgs.testers.runNixOSTest {
         for unit in off:
             machine.wait_until_fails(f"systemctl is-active --quiet {unit}", timeout=120)
 
-    every = ["flow.service", "proofs.service", "jobs.timer", "listener.socket"]
+    every = ["flow.service", "proofs.service", "jobs.timer", "listener.socket", "watched.path", "watched.service"]
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("burrow-pipeline.service")
@@ -98,8 +125,16 @@ pkgs.testers.runNixOSTest {
         # timer, in no layer.
         machine.succeed("systemd-run --on-active=1h --unit=burrow-revert ${pkgs.coreutils}/bin/true")
         machine.succeed("systemctl is-active --quiet burrow-revert.timer")
+        machine.succeed("systemctl start --no-block pass.service")
+        machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value pass.service)\" = activating", timeout=30)
         settings("stop --why fixing the flow")
-        layers([], every + ["jobs.service"])
+        layers([], every + ["jobs.service", "pass.service"])
+        assert machine.succeed("systemctl show -p ActiveState --value pass.service").strip() == "inactive"
+        assert machine.succeed("systemctl show -p ActiveState --value watched.path").strip() == "inactive"
+        assert machine.succeed("systemctl --failed --no-legend").strip() == ""
+        worker_cat = machine.succeed("systemctl cat worker.service")
+        assert "SIGTERM" not in worker_cat, worker_cat
+        assert "SuccessExitStatus=1 2" in worker_cat, worker_cat
         assert active("essential.service")
         machine.succeed("systemctl is-active --quiet burrow-revert.timer")
         machine.fail("ls /run/burrow/layer-*")
@@ -142,5 +177,18 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_unit("multi-user.target")
         layers(["flow.service", "proofs.service"], ["jobs.timer", "listener.socket"])
         assert active("essential.service")
+
+    with subtest("an active layer unit whose target was already inactive is still stopped at off"):
+        settings("stop --why testing inactive target")
+        layers([], every + ["jobs.service"])
+        assert not active("pipeline-train.target")
+        machine.succeed("mkdir -p /run/burrow && touch /run/burrow/layer-train")
+        machine.succeed("systemctl start watched.path watched.service")
+        assert not active("pipeline-train.target")
+        assert active("watched.path") and active("watched.service")
+        machine.succeed("systemctl restart burrow-pipeline.service")
+        layers([], ["watched.path", "watched.service"])
+        machine.fail("ls /run/burrow/layer-*")
+        assert machine.succeed("systemctl --failed --no-legend").strip() == ""
   '';
 }
