@@ -22,7 +22,7 @@
 //! old enough, or in an hour for one still at work.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -245,20 +245,51 @@ impl Store {
             .find(|p| p.id == id))
     }
 
-    /// Adds `line`, under the store's lock (`_held`).
+    /// Adds `line`, under the store's lock (`_held`). Repairs any incomplete
+    /// trailing line left by a prior failed write before appending, and rolls
+    /// back a partial write on error so the record stays parseable.
     fn append(&self, line: &Pruned, _held: &Held) -> io::Result<()> {
         let (_, month) = started(&line.id)
             .ok_or_else(|| io::Error::other(format!("{}: no date in its id", line.id)))?;
         let path = self.dir.join(format!("pruned-{month}.jsonl"));
         let created = !path.exists();
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-        f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())?;
-        f.sync_all()?;
-        if created {
-            sync_dir(&self.dir)?;
-            if let Some(parent) = self.dir.parent() {
-                sync_dir(parent)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        let len = f.metadata()?.len();
+        let clean_len = if len == 0 {
+            0
+        } else {
+            f.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            f.read_exact(&mut last)?;
+            if last[0] == b'\n' {
+                len
+            } else {
+                f.seek(SeekFrom::Start(0))?;
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)?;
+                let last_nl = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) as u64;
+                f.set_len(last_nl)?;
+                f.sync_all()?;
+                last_nl
             }
+        };
+        f.seek(SeekFrom::Start(clean_len))?;
+        let entry = format!("{}\n", serde_json::to_string(line)?);
+        if let Err(err) = f.write_all(entry.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = f.set_len(clean_len);
+            let _ = f.sync_all();
+            return Err(err);
+        }
+        sync_dir(&self.dir)?;
+        if (created || clean_len == 0)
+            && let Some(parent) = self.dir.parent()
+        {
+            sync_dir(parent)?;
         }
         Ok(())
     }

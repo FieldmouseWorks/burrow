@@ -619,3 +619,25 @@ fn newer_turn_marker_beats_stale_history_end() {
     assert_eq!(report.kept.get(&Why::Recent), Some(&1));
     assert!(r.cfg.jobs.join(&id).is_dir());
 }
+
+#[test]
+fn append_repairs_incomplete_jsonl_tail() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let month = started(&id).unwrap().1;
+    let store_dir = r.cfg.jobs.join(DIR);
+    fs::create_dir_all(&store_dir).unwrap();
+    let path = store_dir.join(format!("pruned-{month}.jsonl"));
+    fs::write(&path, r#"{"id":"broken"#).unwrap();
+
+    pass_now(&r);
+
+    let line = kept(&r.cfg, &id).expect("kept record readable after repairing partial tail");
+    assert_eq!(line.id, id);
+    assert_eq!(line.outcome, "done");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.is_empty());
+    for l in raw.lines() {
+        serde_json::from_str::<Pruned>(l).unwrap();
+    }
+}
