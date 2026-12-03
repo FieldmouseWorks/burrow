@@ -60,8 +60,15 @@ pub enum Scope {
 
 #[derive(Default)]
 struct State {
-    /// When each pass is due to look at everything.
+    /// When each pass is due to look at everything (from webhooks, kicks, or retries).
     due: HashMap<Pass, f64>,
+    /// Wake-file bookings replaced in full on each `wakes()` sync, kept apart
+    /// from `due` so pushing/clearing a wake drops stale earlier bookings
+    /// without touching incoming webhook/retry passes.
+    wake: HashMap<Pass, f64>,
+    /// Bumped on every `wakes()` replacement so `untake()` never resurrects a
+    /// wake superseded or cancelled while the pass was taken.
+    wake_gen: u64,
     /// When each pass is due to look at only some issues, and which: kept
     /// apart from `due`, so a look at everything booked for later (a
     /// wake-up) doesn't turn an issue's event into one now.
@@ -100,6 +107,7 @@ impl Drop for Active<'_> {
 /// What a take removed for one pass, and when the pass fell due.
 struct Took {
     due: Option<f64>,
+    wake: Option<(u64, f64)>,
     issues: Option<(f64, BTreeSet<u64>)>,
     last: Option<f64>,
     since: f64,
@@ -116,6 +124,7 @@ impl State {
     fn falls_due(&self, gap: f64) -> impl Iterator<Item = f64> + '_ {
         self.due
             .iter()
+            .chain(self.wake.iter())
             .chain(self.issues.iter().map(|(p, (at, _))| (p, at)))
             .map(move |(p, &at)| self.ready_at(gap, p, at))
     }
@@ -125,6 +134,8 @@ pub struct Line {
     /// How far apart one pass's starts are, at least.
     gap: f64,
     state: Mutex<State>,
+    /// Serializes wake-file read + replacement so an older reader never overwrites a newer snapshot.
+    wake_lock: Mutex<()>,
     cond: Condvar,
 }
 
@@ -139,6 +150,7 @@ impl Line {
         Line {
             gap,
             state: Mutex::default(),
+            wake_lock: Mutex::default(),
             cond: Condvar::new(),
         }
     }
@@ -174,10 +186,14 @@ impl Line {
         self.cond.notify_all();
     }
 
-    /// The wake file: only a wake-up booked after the pass's last start is
-    /// new (that pass rewrote its own).
+    /// The wake file: replace the line's wake-file bookings with `booked`,
+    /// ignoring bookings at or before the pass's last start (those were
+    /// written before it ran). Stale wakes removed or pushed later in the file
+    /// stop firing without disturbing incoming webhook/retry passes.
     pub fn wakes(&self, booked: &Map<String, Value>) {
         let mut s = self.lock();
+        s.wake_gen = s.wake_gen.wrapping_add(1);
+        s.wake.clear();
         for (key, at) in booked {
             if !(key.is_empty() || burrow_github::repo_name(key)) {
                 continue;
@@ -186,11 +202,20 @@ impl Line {
             if let Some(at) = at.as_f64()
                 && at > s.last.get(&pass).copied().unwrap_or(0.0)
             {
-                Self::book(&mut s, pass, at);
+                let slot = s.wake.entry(pass).or_insert(at);
+                *slot = slot.min(at);
             }
         }
         s.news = true;
         self.cond.notify_all();
+    }
+
+    /// Read the wake file and replace wake-file bookings under `wake_lock` so
+    /// concurrent refreshes cannot apply an older snapshot after a newer one.
+    pub fn refresh_wakes(&self, read: impl FnOnce() -> Map<String, Value>) {
+        let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let booked = read();
+        self.wakes(&booked);
     }
 
     /// The passes that start now, each with what it looks at, and how long
@@ -210,14 +235,21 @@ impl Line {
         s.news = false;
         let gap = self.gap;
         let by = until.map_or(now, |u| u.min(now));
-        let passes: BTreeSet<Pass> = s.due.keys().chain(s.issues.keys()).cloned().collect();
+        let passes: BTreeSet<Pass> = s
+            .due
+            .keys()
+            .chain(s.wake.keys())
+            .chain(s.issues.keys())
+            .cloned()
+            .collect();
         let mut ready: Vec<(Pass, Scope)> = passes
             .into_iter()
             .filter_map(|p| {
-                if s.due
-                    .get(&p)
-                    .is_some_and(|&at| s.ready_at(gap, &p, at) <= by)
-                {
+                let all_at = [s.due.get(&p).copied(), s.wake.get(&p).copied()]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f64::min);
+                if all_at.is_some_and(|at| s.ready_at(gap, &p, at) <= by) {
                     Some((p, Scope::All))
                 } else {
                     let (at, ns) = s.issues.get(&p)?;
@@ -227,14 +259,18 @@ impl Line {
             .collect();
         ready.sort_by_key(|(p, _)| *p == Pass::Full);
         for (pass, scope) in &ready {
-            let due = if *scope == Scope::All {
-                s.due.remove(pass)
+            let (due, wake) = if *scope == Scope::All {
+                (
+                    s.due.remove(pass),
+                    s.wake.remove(pass).map(|at| (s.wake_gen, at)),
+                )
             } else {
-                None
+                (None, None)
             };
             let issues = s.issues.remove(pass);
             let since = due
                 .iter()
+                .chain(wake.iter().map(|(_, at)| at))
                 .chain(issues.as_ref().map(|(at, _)| at))
                 .map(|&at| s.ready_at(gap, pass, at))
                 .fold(f64::INFINITY, f64::min);
@@ -243,6 +279,7 @@ impl Line {
                 pass.clone(),
                 Took {
                     due,
+                    wake,
                     issues,
                     last,
                     since,
@@ -266,6 +303,12 @@ impl Line {
         };
         if let Some(at) = took.due {
             Self::book(&mut s, pass.clone(), at);
+        }
+        if let Some((epoch, at)) = took.wake
+            && s.wake_gen == epoch
+        {
+            let slot = s.wake.entry(pass.clone()).or_insert(at);
+            *slot = slot.min(at);
         }
         if let Some((at, ns)) = took.issues {
             let (due, all) = s
@@ -414,13 +457,20 @@ impl Line {
 
     #[cfg(test)]
     pub fn due(&self) -> HashMap<Pass, f64> {
-        self.lock().due.clone()
+        let s = self.lock();
+        let mut merged = s.due.clone();
+        for (pass, &at) in &s.wake {
+            let slot = merged.entry(pass.clone()).or_insert(at);
+            *slot = slot.min(at);
+        }
+        merged
     }
 
     #[cfg(test)]
     pub fn clear(&self) {
         let mut s = self.lock();
         s.due.clear();
+        s.wake.clear();
         s.issues.clear();
     }
 
@@ -752,5 +802,113 @@ mod tests {
         line.done(&r("sam/r"), false, 406.0);
         assert_eq!(line.due(), due(&[(r("sam/r"), 466.0)]));
         assert!(line.issues().is_empty());
+    }
+
+    #[test]
+    fn stale_wake_is_replaced_and_cancelled_without_touching_events() {
+        let line = Line::default();
+        line.wakes(&booked(json!({"sam/r": 200, "sam/other": 300})));
+        assert_eq!(
+            line.due(),
+            due(&[(r("sam/r"), 200.0), (r("sam/other"), 300.0)])
+        );
+
+        // Pushing a wake later replaces the stale earlier deadline, and omitting
+        // sam/other cancels it instead of leaving both queued.
+        line.wakes(&booked(json!({"sam/r": 500})));
+        assert_eq!(line.due(), due(&[(r("sam/r"), 500.0)]));
+        assert_eq!(took(&line, 250.0), (vec![], Some(250.0)));
+
+        // An incoming webhook event still runs immediately without losing or
+        // extending past its own debounce, and subsequent empty wakes never erase it.
+        line.event(r("sam/r"), 260.0);
+        line.wakes(&booked(json!({})));
+        assert_eq!(line.due(), due(&[(r("sam/r"), 260.0 + DEBOUNCE)]));
+        assert_eq!(took(&line, 260.0 + DEBOUNCE), (vec![r("sam/r")], None));
+    }
+
+    #[test]
+    fn stale_wake_read_while_pass_runs_is_replaced_when_it_finishes() {
+        let line = Line::default();
+        line.wakes(&booked(json!({"": 102})));
+        assert_eq!(took(&line, 102.0).0, vec![Pass::Full]);
+
+        // Another handler refreshes the stale wake file while the pass runs.
+        line.wakes(&booked(json!({"": 121})));
+        assert_eq!(line.done(&Pass::Full, true, 110.0), None);
+        line.wakes(&booked(json!({"": 1010})));
+
+        assert_eq!(took(&line, 122.0), (vec![], Some(888.0)));
+    }
+
+    #[test]
+    fn concurrent_wake_refreshes_never_replace_newer_with_older() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let line = Arc::new(Line::default());
+        let file = Arc::new(Mutex::new(booked(json!({"": 21}))));
+        let (a_read_tx, a_read_rx) = mpsc::channel();
+        let (release_a_tx, release_a_rx) = mpsc::channel();
+        let b_entered = Arc::new(AtomicBool::new(false));
+
+        let a = {
+            let line = line.clone();
+            let file = file.clone();
+            thread::spawn(move || {
+                line.refresh_wakes(|| {
+                    let snap = file.lock().unwrap().clone();
+                    a_read_tx.send(()).unwrap();
+                    release_a_rx.recv().unwrap();
+                    snap
+                });
+            })
+        };
+
+        a_read_rx.recv().unwrap();
+        *file.lock().unwrap() = booked(json!({"": 910}));
+
+        let b = {
+            let line = line.clone();
+            let file = file.clone();
+            let b_entered = b_entered.clone();
+            thread::spawn(move || {
+                line.refresh_wakes(|| {
+                    b_entered.store(true, Ordering::SeqCst);
+                    file.lock().unwrap().clone()
+                });
+            })
+        };
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !b_entered.load(Ordering::SeqCst),
+            "second refresh must wait for the first refresh_wakes to finish"
+        );
+        release_a_tx.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+
+        assert_eq!(line.due(), due(&[(Pass::Full, 910.0)]));
+    }
+
+    #[test]
+    fn untake_does_not_resurrect_superseded_or_cancelled_wake() {
+        let line = Line::default();
+        line.wakes(&booked(json!({"sam/r": 100})));
+        assert_eq!(took(&line, 100.0).0, vec![r("sam/r")]);
+
+        // Unchanged generation restores the taken wake on untake.
+        line.untake(&r("sam/r"));
+        assert_eq!(line.due(), due(&[(r("sam/r"), 100.0)]));
+
+        // Once a newer wakes() call cancels it, untake must not bring it back.
+        assert_eq!(took(&line, 100.0).0, vec![r("sam/r")]);
+        line.wakes(&booked(json!({})));
+        line.untake(&r("sam/r"));
+        assert!(line.due().is_empty());
     }
 }

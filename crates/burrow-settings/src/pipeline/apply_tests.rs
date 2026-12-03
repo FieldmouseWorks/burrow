@@ -315,6 +315,36 @@ fn lowering_stops_triggers_before_flags_and_pause_and_stops_member_services() {
 }
 
 #[test]
+fn lowering_unquotes_systemd_escaped_member_units() {
+    let mut b = Box::new("exit 0");
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    b.ran();
+
+    let log = b.dir.path().join("log");
+    let systemctl = b.dir.path().join("systemctl-quoted");
+    burrow_test::executable(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> {}\nif [ \"$1\" = show ]; then\n  printf '%s\\n' '\"proj-inbox@tusanhomichi-foresight\\\\x2drevival.service\" burrow-events.service'\nfi\n",
+            log.display()
+        ),
+    );
+    b.cfg.systemctl = systemctl;
+
+    b.set(Level::Off);
+    apply(&b.cfg).unwrap();
+    assert_eq!(
+        b.ran(),
+        [
+            "systemctl show -p ConsistsOf --value pipeline-train.target pipeline-proofs.target pipeline-review.target pipeline-jobs.target",
+            "events.json cn flow pause --all --reason burrow pipeline: off, set by host: a test",
+            "systemctl stop pipeline-train.target proj-inbox@tusanhomichi-foresight\\x2drevival.service burrow-events.service",
+        ]
+    );
+}
+
+#[test]
 fn failed_member_query_still_stops_target_and_returns_err() {
     let mut b = Box::new("exit 0");
     b.set(Level::Jobs);
