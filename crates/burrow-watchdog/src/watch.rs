@@ -1,6 +1,6 @@
 //! The sources' watch files, and what's past its deadline in them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -132,16 +132,45 @@ pub struct Watch {
     pub found: BTreeMap<String, Overdue>,
     /// When the next item falls due.
     pub due: Option<f64>,
-    /// The (source, key) of each item a run is at work on (`refresh`),
-    /// overdue or not: a stall of one hasn't moved until that run has ended.
-    pub under_way: BTreeSet<(String, String)>,
+    /// Each `(source, key)` a run is at work on (`refresh`), overdue or not,
+    /// with its current `link`: a stall of one hasn't moved until that run has
+    /// ended or its compare base has moved on to a newer deployed commit.
+    pub under_way: BTreeMap<(String, String), Option<String>>,
+}
+
+impl Watch {
+    /// Whether an existing stall is still held by a run currently under way.
+    /// Two differing GitHub `/compare/<base>...<head>` bases mean the deployed
+    /// commit moved on before the next run started, so the old stall has
+    /// cleared; a head-only change (such as a default-branch rename) still
+    /// holds it.
+    pub fn still_under_way(&self, source: &str, key: &str, link: Option<&str>) -> bool {
+        let Some(cur) = self.under_way.get(&(source.to_owned(), key.to_owned())) else {
+            return false;
+        };
+        match (
+            link.and_then(compare_base),
+            cur.as_deref().and_then(compare_base),
+        ) {
+            (Some(was), Some(now)) => was == now,
+            _ => true,
+        }
+    }
+}
+
+/// The base ref of a GitHub `/compare/<base>...<head>` (or `..`) URL.
+fn compare_base(link: &str) -> Option<&str> {
+    let rest = link.split_once("/compare/")?.1;
+    let rest = rest.split(['?', '#']).next()?;
+    let (base, head) = rest.split_once("...").or_else(|| rest.split_once(".."))?;
+    (!base.is_empty() && !head.is_empty()).then_some(base)
 }
 
 /// What every source waits on now. A source with no watch file to read is
 /// noted in `missing`, since when.
 pub fn overdue(cfg: &Config, now: f64, missing: &mut BTreeMap<String, f64>) -> Watch {
     let mut found = BTreeMap::new();
-    let mut under_way = BTreeSet::new();
+    let mut under_way = BTreeMap::new();
     let mut due: Vec<f64> = Vec::new();
     for (name, src) in &cfg.sources {
         let got = watched(src);
@@ -202,7 +231,7 @@ pub fn overdue(cfg: &Config, now: f64, missing: &mut BTreeMap<String, f64>) -> W
                 continue;
             }
             if it.refresh {
-                under_way.insert((name.clone(), key.clone()));
+                under_way.insert((name.clone(), key.clone()), it.link.clone());
             }
             if it.due <= now {
                 found.insert(
@@ -228,9 +257,10 @@ pub fn overdue(cfg: &Config, now: f64, missing: &mut BTreeMap<String, f64>) -> W
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use super::{sid, watched};
+    use super::{Watch, compare_base, sid, watched};
     use crate::config::Source;
 
     // What a source writes that isn't an item is left out, and a file that
@@ -284,5 +314,58 @@ mod tests {
             "autoland\tsam/r#7\t1799989200"
         );
         assert_eq!(sid("autoland", "", 1799989200.6), "autoland\t\t1799989201");
+    }
+
+    #[test]
+    fn compare_base_extracts_only_the_base_ref() {
+        assert_eq!(
+            compare_base("https://github.com/sam/r/compare/aaaa1111...main"),
+            Some("aaaa1111")
+        );
+        assert_eq!(
+            compare_base("https://github.com/sam/r/compare/aaaa1111...trunk?expand=1#files"),
+            Some("aaaa1111")
+        );
+        assert_eq!(
+            compare_base("https://github.com/sam/r/compare/aaaa1111..main"),
+            Some("aaaa1111")
+        );
+        for bad in [
+            "https://github.com/sam/r",
+            "https://github.com/sam/r/compare/",
+            "https://github.com/sam/r/compare/main",
+            "https://github.com/sam/r/compare/...main",
+            "https://github.com/sam/r/compare/aaaa1111...",
+            "https://github.com/sam/r/compare/foo?bar=...baz",
+        ] {
+            assert_eq!(compare_base(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn still_under_way_compares_only_the_deployed_base() {
+        let watch_with = |cur: Option<&str>| Watch {
+            found: BTreeMap::new(),
+            due: None,
+            under_way: BTreeMap::from([(
+                ("dispatch".into(), "deploy/sam/r".into()),
+                cur.map(str::to_owned),
+            )]),
+        };
+        let old = Some("https://github.com/sam/r/compare/aaaa1111...main");
+
+        // Same base with a renamed default branch still holds the stall.
+        let renamed = watch_with(Some("https://github.com/sam/r/compare/aaaa1111...trunk"));
+        assert!(renamed.still_under_way("dispatch", "deploy/sam/r", old));
+
+        // Advancing the base clears the stall.
+        let advanced = watch_with(Some("https://github.com/sam/r/compare/bbbb2222...trunk"));
+        assert!(!advanced.still_under_way("dispatch", "deploy/sam/r", old));
+
+        // Non-compare or malformed links conservatively hold the stall.
+        let root = watch_with(Some("https://github.com/sam/r"));
+        assert!(root.still_under_way("dispatch", "deploy/sam/r", old));
+        let bare = watch_with(Some("https://github.com/sam/r/compare/"));
+        assert!(bare.still_under_way("dispatch", "deploy/sam/r", old));
     }
 }
