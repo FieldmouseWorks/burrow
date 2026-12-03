@@ -1,4 +1,4 @@
-//! The machine's build store (`burrow.builds`, docs/gate-design.md, "One
+//! The machine's build store (`burrow.builds`, docs/CANON.md, "One
 //! build store, written by whoever may sign"): a Nix binary cache in a
 //! directory nginx serves as it is, and the door that writes it.
 //!

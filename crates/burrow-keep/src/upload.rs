@@ -1,5 +1,5 @@
 //! What a run built, to the machine's build store (`burrow.builds`,
-//! crates/burrow-builds; docs/gate-design.md, "One build store, written by
+//! crates/burrow-builds; docs/CANON.md, "One build store, written by
 //! whoever may sign"), as flake-check.yml's builds-write step has it after
 //! the gate ran, passed or failed. What goes is what keep would keep
 //! ([`picked`]): the paths this run's own store holds that no one signed,

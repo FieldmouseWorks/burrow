@@ -141,11 +141,15 @@ impl Machine {
             dir.path().join("steward.json"),
             dir.path().join("line.json"),
         );
+        // The pipeline at `jobs`: every layer runs, its job escalations too.
+        let level = burrow_settings::pipeline::Level::Jobs;
+        burrow_settings::pipeline::seed(&dir.path().join("pipeline.json"), level).unwrap();
         let cfg = Config {
             settings: Some(burrow_settings::Config {
                 overlay: dir.path().join("overlay.json"),
                 allowed: vec!["sam/r".into(), "sam/q".into()],
                 pipeline_repos: vec!["sam/r".into()],
+                pipeline: dir.path().join("pipeline.json"),
                 ..Default::default()
             }),
             state_dir: state,
@@ -208,7 +212,7 @@ impl Machine {
             self.write(&self.steward, got["items"].clone(), now);
         }
         run(&self.cfg, &self.world, now).unwrap();
-        let wake: Value = load(&self.cfg.state_dir, "wake.json");
+        let wake: Value = load(&self.cfg.state_dir, "wake.json").unwrap();
         (wake.get("").and_then(Value::as_f64), self.state().stalls)
     }
 
@@ -217,12 +221,12 @@ impl Machine {
     }
 
     pub fn state(&self) -> State {
-        load(&self.cfg.state_dir, "state.json")
+        load(&self.cfg.state_dir, "state.json").unwrap()
     }
 
     /// What the stuck issue is to carry.
     pub fn escalated(&self) -> Vec<[String; 3]> {
-        load(&self.cfg.state_dir, "escalated.json")
+        load(&self.cfg.state_dir, "escalated.json").unwrap()
     }
 
     pub fn runs(&self) -> Vec<Vec<String>> {

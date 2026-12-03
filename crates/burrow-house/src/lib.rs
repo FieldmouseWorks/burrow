@@ -45,7 +45,16 @@
 //! newest, and the PR's number in it keeps another PR at the same commit
 //! from replacing it. check.rs says how runs that overlap leave the last
 //! word with the PR as it is.
+//!
+//! Two more read the repo, not a PR, and post no status:
+//!
+//!   - canon.rs: I8 (docs/CANON.md), every crate in `crates/` named in the
+//!     canon's crate map, which the repo's own test holds it to.
+//!   - a timer a PR adds in a Nix file with no `timerReason` beside it gets
+//!     a `::warning` in the run's log (I4). It changes no verdict: the
+//!     option and its check come with the pipeline switch.
 
+pub mod canon;
 pub mod check;
 pub mod diff;
 pub mod github;

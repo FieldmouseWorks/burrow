@@ -34,14 +34,14 @@ pkgs.testers.runNixOSTest {
   name = "autoland-flow-keys";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     config = {
       burrow.ledger = {
         enable = true;
         package = cn;
         owners = [ "acme" ];
         anchorRepo = repo;
-        reviewers = [ "acme-steward[bot]" ];
+        reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
         controllerUser = "conary-flow";
       };
       burrow.events = {
@@ -61,7 +61,7 @@ pkgs.testers.runNixOSTest {
       burrow.autoland = {
         enable = true;
         owners = [ "acme" ];
-        authors = [ "acme" ];
+        authors = [ { login = "acme"; id = 1; } ];
         app = { id = 1; accountId = 2; slug = "acme-steward"; keyFile = "/run/keys/steward.pem"; };
         shadow = [ repo ];
         plugins.judge = {
@@ -97,10 +97,22 @@ pkgs.testers.runNixOSTest {
         # At boot the judging role names no model, which its jobs would
         # refuse: the render fails, and writes nothing.
         machine.wait_until_succeeds("systemctl show -P Result autoland-flow-configs.service | grep -qv success", timeout=60)
+        machine.wait_until_succeeds("systemctl show -P SubState autoland-flow-configs.path | grep -x waiting", timeout=60)
+        boot_invocation = machine.succeed("systemctl show -P InvocationID autoland-flow-configs.service").strip()
         machine.fail("test -e ${config}")
         machine.succeed("runuser -u dev -- settings offer claude models stand-in-one stand-in-two")
+        # Wait for the offer-triggered render to finish and the path unit to
+        # re-arm before setting the model: systemd drops PathChanged events
+        # while the triggered service is still tearing down.
+        machine.wait_until_succeeds(
+            f"[ \"$(systemctl show -P InvocationID autoland-flow-configs.service)\" != \"{boot_invocation}\" ] "
+            "&& [ \"$(systemctl show -P SubState autoland-flow-configs.path)\" = waiting ]",
+            timeout=60,
+        )
+        machine.fail("test -e ${config}")
         machine.succeed("runuser -u dev -- settings model ${role} claude stand-in-one high")
         machine.wait_until_succeeds("jq -e '.execution.judge == {engine: \"claude\", model: \"stand-in-one\", effort: \"high\"}' ${config}", timeout=60)
+        machine.wait_until_succeeds("systemctl show -P SubState autoland-flow-configs.path | grep -x waiting", timeout=60)
         # Everyone reads it, as they read a store path, and none of those who
         # read it, or have a producer work on it, writes it or could put
         # another in its place: not burrow.user, the flow's controller (whose
@@ -112,12 +124,14 @@ pkgs.testers.runNixOSTest {
         # A change to the role is read at the next render, with no deploy.
         machine.succeed("runuser -u dev -- settings model ${role} claude stand-in-two")
         machine.wait_until_succeeds("jq -e '.execution.judge == {engine: \"claude\", model: \"stand-in-two\", effort: null}' ${config}", timeout=60)
+        machine.wait_until_succeeds("systemctl show -P SubState autoland-flow-configs.path | grep -x waiting", timeout=60)
 
     with subtest("many changes in a row leave it hearing the next"):
         # More than systemd's default start limit (five in ten seconds).
         for effort in ["low", "medium", "high"] * 4:
             machine.succeed(f"runuser -u dev -- settings model ${role} claude stand-in-one {effort}")
             machine.wait_until_succeeds(f"jq -e '.execution.judge.effort == \"{effort}\"' ${config}", timeout=30)
+            machine.wait_until_succeeds("systemctl show -P SubState autoland-flow-configs.path | grep -x waiting", timeout=30)
         machine.succeed("systemctl is-active autoland-flow-configs.path")
 
     with subtest("the config names the key's file and holds no key"):

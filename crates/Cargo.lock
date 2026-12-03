@@ -385,6 +385,7 @@ name = "burrow-agent"
 version = "0.0.0"
 dependencies = [
  "burrow-grants",
+ "burrow-process",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
@@ -398,6 +399,7 @@ dependencies = [
 name = "burrow-backup"
 version = "0.0.0"
 dependencies = [
+ "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
  "rustix",
@@ -542,6 +544,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-door",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "serde",
@@ -595,11 +598,14 @@ version = "0.0.0"
 dependencies = [
  "burrow-brief",
  "burrow-github",
+ "burrow-process",
  "burrow-producer",
  "burrow-settings",
  "burrow-test",
  "conary-core",
  "conary-github",
+ "jiff 1.0.3",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -610,6 +616,7 @@ dependencies = [
 name = "burrow-flake-check"
 version = "0.0.0"
 dependencies = [
+ "burrow-process",
  "burrow-test",
  "serde",
  "serde_json",
@@ -761,6 +768,7 @@ dependencies = [
 name = "burrow-landing"
 version = "0.0.0"
 dependencies = [
+ "burrow-events",
  "burrow-settings",
  "conary-core",
  "conary-github",
@@ -785,6 +793,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-door",
  "burrow-github",
+ "burrow-settings",
  "jiff 1.0.3",
  "serde",
  "serde_json",
@@ -835,7 +844,11 @@ dependencies = [
 name = "burrow-process"
 version = "0.0.0"
 dependencies = [
+ "burrow-test",
  "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -894,6 +907,7 @@ dependencies = [
  "burrow-github",
  "burrow-process",
  "burrow-producer",
+ "burrow-settings",
  "burrow-test",
  "conary-core",
  "conary-github",
@@ -903,7 +917,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -931,10 +944,10 @@ dependencies = [
 name = "burrow-review-ask"
 version = "0.0.0"
 dependencies = [
+ "burrow-fix",
  "burrow-github",
  "burrow-process",
  "burrow-test",
- "burrow-upkeep",
  "rustix",
  "serde",
  "serde_json",
@@ -992,9 +1005,11 @@ dependencies = [
  "burrow-door",
  "burrow-github",
  "burrow-grants",
+ "burrow-process",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1032,6 +1047,7 @@ name = "burrow-units"
 version = "0.0.0"
 dependencies = [
  "burrow-events",
+ "burrow-process",
  "burrow-test",
  "burrow-watchdog",
  "serde",
@@ -1044,6 +1060,7 @@ name = "burrow-update"
 version = "0.0.0"
 dependencies = [
  "burrow-github",
+ "burrow-process",
  "burrow-switch",
  "burrow-test",
  "jiff 1.0.3",
@@ -1055,33 +1072,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-upkeep"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-github",
- "burrow-house",
- "burrow-process",
- "burrow-test",
- "flaky",
- "gh-token",
- "jiff 1.0.3",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "burrow-usage-reset"
 version = "0.0.0"
 dependencies = [
+ "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
+ "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
 ]
 
@@ -1091,6 +1091,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
@@ -1105,7 +1106,6 @@ name = "burrow-workflows"
 version = "0.0.0"
 dependencies = [
  "burrow-test",
- "burrow-upkeep",
  "proc-macro2",
  "regex",
  "serde_json",
@@ -1217,7 +1217,7 @@ dependencies = [
 [[package]]
 name = "conary-core"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=1fdb02760a4258160d7bdabf6a4634e619106e1e#1fdb02760a4258160d7bdabf6a4634e619106e1e"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=bee6799c97802cdb322efc34bf3f94d2dbcf1f2d#bee6799c97802cdb322efc34bf3f94d2dbcf1f2d"
 dependencies = [
  "blake3",
  "conary-plugin",
@@ -1234,7 +1234,7 @@ dependencies = [
 [[package]]
 name = "conary-github"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=1fdb02760a4258160d7bdabf6a4634e619106e1e#1fdb02760a4258160d7bdabf6a4634e619106e1e"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=bee6799c97802cdb322efc34bf3f94d2dbcf1f2d#bee6799c97802cdb322efc34bf3f94d2dbcf1f2d"
 dependencies = [
  "base64 0.23.1",
  "conary-core",
@@ -1257,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "conary-plugin"
 version = "5.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=1fdb02760a4258160d7bdabf6a4634e619106e1e#1fdb02760a4258160d7bdabf6a4634e619106e1e"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=bee6799c97802cdb322efc34bf3f94d2dbcf1f2d#bee6799c97802cdb322efc34bf3f94d2dbcf1f2d"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -1895,6 +1895,7 @@ dependencies = [
  "burrow-github",
  "burrow-process",
  "burrow-test",
+ "gh-token",
  "ring",
  "rustls-pki-types",
  "serde",

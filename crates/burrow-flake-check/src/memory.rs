@@ -1,10 +1,20 @@
 //! Bound concurrent evaluations by both the machine and every visible
-//! cgroup ancestor. An unreadable limit means one evaluation, never infinity.
-//! What one evaluation holds isn't known before it runs, so the room left
-//! is watched while they do: a new one starts only with [`RESERVE`] free,
-//! and below [`FLOOR`] the biggest but the eldest is stopped, to run again alone.
+//! cgroup ancestor, sharing one reservation count across the machine (#1681).
+//! An unreadable limit means one evaluation, never infinity.
+//! Each started evaluation reserves its expected peak (learned from recent
+//! runs with a [`RESERVE`] floor), an unseen key is probed alone first, a
+//! local run in a heavy slot or self-hosted runner is capped at [`SHARED`],
+//! and below the watch floor the biggest non-eldest evaluation—or a lone
+//! evaluation on a shared host or alongside another active lease—is stopped
+//! before the host's OOM guard acts.
 use super::*;
+#[cfg(test)]
+use crate::reserve::FLOOR;
+use crate::reserve::{Admit, LeaseGuard, Pool, RESERVE, watch_floor};
 use std::ffi::OsStr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 fn read(p: &Path) -> Result<String> {
     Ok(fs::read_to_string(p)?)
 }
@@ -26,21 +36,8 @@ fn field(text: &str, key: &str) -> Result<i128> {
 fn unescape(s: &str) -> String {
     s.replace("\\040", " ").replace("\\011", "\t")
 }
-fn room() -> Result<i128> {
-    // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
-    // tests, which give the machine's free memory rather than read it.
-    let meminfo = env::var_os("MEMINFO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/proc/meminfo".into());
-    let mut free = field(&read(&meminfo)?, "MemAvailable:")? * 1024;
-    let proc = env::var_os("CGROUP_PROC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/proc/self".into());
-    if !proc.join("cgroup").try_exists()? {
-        return Ok(free);
-    }
-    let cg = read(&proc.join("cgroup")).map_err(|_| err("its cgroups couldn't be read"))?;
-    let mounts = read(&proc.join("mountinfo")).map_err(|_| err("its cgroups couldn't be read"))?;
+
+fn select_cgroup(cg: &str) -> Result<Option<(bool, &str)>> {
     let mut selected = None;
     for l in cg.lines() {
         let p: Vec<_> = l.splitn(3, ':').collect();
@@ -54,9 +51,10 @@ fn room() -> Result<i128> {
             selected = Some((true, p[2]));
         }
     }
-    let Some((v2, job)) = selected else {
-        return Ok(free);
-    };
+    Ok(selected)
+}
+
+fn cgroup_mount(mounts: &str, v2: bool, job: &str) -> Result<(String, PathBuf)> {
     let mut best: Option<(String, PathBuf)> = None;
     for l in mounts.lines() {
         let p: Vec<_> = l.split_whitespace().collect();
@@ -82,11 +80,16 @@ fn room() -> Result<i128> {
             best = Some((r, PathBuf::from(unescape(p[4]))));
         }
     }
-    let (r, top) = best.ok_or_else(|| err("memory cgroup isn't mounted here"))?;
-    let mut at = top.join(job[r.len()..].trim_start_matches('/'));
-    if !at.is_dir() {
-        return Err(err(format!("memory cgroup isn't at {}", s(&at))));
-    }
+    best.ok_or_else(|| err("memory cgroup isn't mounted here"))
+}
+
+fn walk_cgroup(
+    mut at: PathBuf,
+    top: &Path,
+    v2: bool,
+    free: &mut i128,
+    cap: &mut Option<i128>,
+) -> Result<()> {
     let (max, held, cache) = if v2 {
         ("memory.max", "memory.current", "inactive_file")
     } else {
@@ -117,7 +120,8 @@ fn room() -> Result<i128> {
                             s(&at)
                         ))
                     })?;
-                    free = free.min(remaining);
+                    *free = (*free).min(remaining);
+                    *cap = Some(cap.map_or(limit, |c| c.min(limit)));
                 }
             }
         }
@@ -128,23 +132,55 @@ fn room() -> Result<i128> {
             return Err(err("cgroup ancestor escaped mount"));
         }
     }
-    Ok(free)
+    Ok(())
 }
-/// What an evaluation needs free to start, and so what `side` gives each.
-/// Evaluations grow as they run, so this is what one comes to hold, not what
-/// it starts with. On a 16G hosted runner, four side by side ran it out
-/// nineteen times in one negative (#1667's, on 2026-11-28): the watch
-/// stopped evaluations holding up to 4G (rounded down), nine of them 3G or
-/// more, and they ran again alone for 33 minutes. To measure again, grep a
-/// gate's or negative's log for `side by side: stopped` and read the figure
-/// in brackets: a floor, as the watch stops one before it's done growing.
-const RESERVE: i128 = 4 << 30;
-/// Below this much free the evaluations side by side hold more than the
-/// job has: two `agents` together ran a 16G hosted runner out (#1484).
-const FLOOR: i128 = 1 << 30;
+
+/// Available memory and effective memory ceiling (min of `MemTotal` and any
+/// finite cgroup limit) for this job.
+fn room_and_capacity() -> Result<(i128, Option<i128>)> {
+    // MEMINFO and CGROUP_PROC stand in for /proc/meminfo and /proc/self in
+    // debug/test builds only. Release builds always read real kernel paths.
+    let meminfo = if cfg!(debug_assertions) {
+        env::var_os("MEMINFO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/proc/meminfo".into())
+    } else {
+        PathBuf::from("/proc/meminfo")
+    };
+    let meminfo_text = read(&meminfo)?;
+    let mut free = field(&meminfo_text, "MemAvailable:")? * 1024;
+    let mut cap = field(&meminfo_text, "MemTotal:").ok().map(|kb| kb * 1024);
+    let proc = if cfg!(debug_assertions) {
+        env::var_os("CGROUP_PROC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/proc/self".into())
+    } else {
+        PathBuf::from("/proc/self")
+    };
+    if !proc.join("cgroup").try_exists()? {
+        return Ok((free, cap));
+    }
+    let cg = read(&proc.join("cgroup")).map_err(|_| err("its cgroups couldn't be read"))?;
+    let mounts = read(&proc.join("mountinfo")).map_err(|_| err("its cgroups couldn't be read"))?;
+    let Some((v2, job)) = select_cgroup(&cg)? else {
+        return Ok((free, cap));
+    };
+    let (r, top) = cgroup_mount(&mounts, v2, job)?;
+    let at = top.join(job[r.len()..].trim_start_matches('/'));
+    if !at.is_dir() {
+        return Err(err(format!("memory cgroup isn't at {}", s(&at))));
+    }
+    walk_cgroup(at, &top, v2, &mut free, &mut cap)?;
+    Ok((free, cap))
+}
+
+fn room() -> Result<i128> {
+    room_and_capacity().map(|(free, _)| free)
+}
+
 /// How often the watch reads the room left. An evaluation grows by tens of
-/// megabytes a second, well inside [`FLOOR`] between two reads.
-const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+/// megabytes a second, well inside the watch floor between two reads.
+const POLL: Duration = Duration::from_millis(200);
 /// Route memory-budget diagnostics to stderr when stdout carries structured
 /// data (such as `burrow-flake-check plan`'s canonical JSON).
 static LOG_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -158,15 +194,24 @@ fn note(msg: impl std::fmt::Display) {
         println!("{msg}");
     }
 }
-/// How many evaluations side by side `free` and `cores` give: a core and
-/// [`RESERVE`] each, and always one.
+/// How many evaluations side by side `free` and `cores` give at `expected`
+/// bytes each, and always at least one.
+fn fits_with(free: i128, cores: usize, expected: i128) -> usize {
+    cores.min((free / expected.max(1)).max(1) as usize).max(1)
+}
+/// How many evaluations side by side `free` and `cores` give at [`RESERVE`]
+/// each, and always one.
+#[cfg(test)]
 fn fits(free: i128, cores: usize) -> usize {
-    cores.min((free / RESERVE).max(1) as usize).max(1)
+    fits_with(free, cores, RESERVE)
+}
+/// How many evaluations fit concurrently while preserving `headroom`.
+fn fits_budget(free: i128, headroom: i128, cores: usize, expected: i128) -> usize {
+    fits_with((free - headroom).max(0), cores, expected)
 }
 /// How many run side by side, for the rest of the run: what the job's
-/// memory and cores give at its start, one fewer after each stop, never
-/// fewer than one. A stop says the run's evaluations hold more than
-/// [`RESERVE`], so starting as many again would only stop another.
+/// memory, learned peak, and cores give at its start, one fewer after each
+/// stop, never fewer than one.
 pub struct Side(std::sync::atomic::AtomicUsize);
 impl Side {
     fn new(n: usize) -> Self {
@@ -185,14 +230,7 @@ impl Side {
     }
 }
 /// How many evaluations a run that shares its machine has side by side at
-/// most, however much is free. Other runs share it too (slots' gates,
-/// runners' jobs, proofs, the system's update), and the room free when a run
-/// starts is room their evaluations, and its own, have yet to grow into: on
-/// a 62G machine with two slots, one gate there started eight, which grew to
-/// 30G beside others' 23G, and the system's guard killed the update; a
-/// self-hosted runner's job there, sized as if alone, reached 48G (#1681).
-/// One of a gate's plan has reached 6G, one of a whole check 8 to 10G, so
-/// two keep a run near 20G at worst. A stopgap: #1681's bound replaces it.
+/// most, however much is free.
 const SHARED: usize = 2;
 /// What a run that shares its machine allows side by side: [`SHARED`] for a
 /// run in a heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs, a
@@ -205,8 +243,33 @@ fn shared(slot: Option<&OsStr>, runner: Option<&OsStr>) -> Option<usize> {
     let self_hosted = runner.is_some_and(|r| r == "self-hosted");
     (slotted || self_hosted).then_some(SHARED)
 }
-/// What `free` and `cores` give, within what a run that shares its machine
-/// may have.
+fn current_shared() -> Option<usize> {
+    shared(
+        env::var_os("HEAVY_SLOT").as_deref(),
+        env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+    )
+}
+/// What `free`, `headroom`, `expected`, and `cores` give, within what a run
+/// that shares its machine may have.
+fn sized_with(
+    free: Result<i128>,
+    headroom: i128,
+    cores: usize,
+    expected: i128,
+    shared: Option<usize>,
+) -> usize {
+    let fit = match free {
+        Ok(free) => fits_budget(free, headroom, cores, expected),
+        Err(e) => {
+            note(format_args!(
+                "this job's memory limit is unknown ({e}): one evaluation at a time"
+            ));
+            1
+        }
+    };
+    shared.map_or(fit, |n| fit.min(n))
+}
+#[cfg(test)]
 fn sized(free: Result<i128>, cores: usize, shared: Option<usize>) -> usize {
     let fit = match free {
         Ok(free) => fits(free, cores),
@@ -224,22 +287,27 @@ pub fn side() -> Side {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1);
-    Side::new(sized(
-        room(),
-        cores,
-        shared(
-            env::var_os("HEAVY_SLOT").as_deref(),
-            env::var_os("RUNNER_ENVIRONMENT").as_deref(),
-        ),
-    ))
+    let shared = current_shared();
+    let pool = Pool::machine("apart");
+    let expected = pool.expected().unwrap_or(RESERVE);
+    let (free, cap) = match room_and_capacity() {
+        Ok((free, cap)) => (Ok(free), cap),
+        Err(e) => (Err(e), None),
+    };
+    let headroom = watch_floor(cap, shared.is_some());
+    Side::new(sized_with(free, headroom, cores, expected, shared))
 }
-/// What the watch reads: the room left, and what a process holds.
+/// What the watch reads: the room left, what a process holds, and the floor
+/// below which it sheds load.
 pub struct Gauge {
     room: Box<dyn Fn() -> Result<i128> + Sync>,
     held: Box<dyn Fn(u32) -> i128 + Sync>,
+    floor: i128,
 }
 impl Gauge {
     fn machine() -> Self {
+        let cap = room_and_capacity().ok().and_then(|(_, cap)| cap);
+        let floor = watch_floor(cap, current_shared().is_some());
         Gauge {
             room: Box::new(room),
             held: Box::new(|pid| {
@@ -248,6 +316,7 @@ impl Gauge {
                     .and_then(|t| field(&t, "VmRSS:").ok())
                     .map_or(0, |kb| kb * 1024)
             }),
+            floor,
         }
     }
 }
@@ -255,15 +324,17 @@ impl Gauge {
 struct Running {
     task: usize,
     pid: u32,
-    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    child: Arc<Mutex<std::process::Child>>,
     what: String,
     stopped: bool,
+    peak: i128,
+    lease: Option<Arc<LeaseGuard>>,
 }
 #[derive(Default)]
 struct Watch {
-    running: std::sync::Mutex<Vec<Running>>,
+    running: Mutex<Vec<Running>>,
     /// Each task stopped, and what it was running.
-    stopped: std::sync::Mutex<Vec<(usize, String)>>,
+    stopped: Mutex<Vec<(usize, String)>>,
 }
 /// Which of these to stop when the room runs out, by what each holds, in
 /// the order they started: the biggest but the eldest, which is the furthest
@@ -272,83 +343,229 @@ fn victim(held: &[i128]) -> Option<usize> {
     (1..held.len()).max_by_key(|&i| (held[i], i))
 }
 impl Watch {
-    /// One look at the room left: below [`FLOOR`], stop one, and run one
-    /// fewer side by side from here on. Not while one stopped still holds
-    /// its memory, or the next look would stop another for what that one is
-    /// already giving back.
+    /// One look at the room left: updates each running evaluation's observed
+    /// RSS/peak and, below `gauge.floor`, stops either the biggest non-eldest
+    /// evaluation (retried alone later) or a lone evaluation running alongside
+    /// another active lease or on a shared host.
     fn look(&self, gauge: &Gauge, side: &Side) {
+        let mut running = self.running.lock().unwrap();
+        let mut held = Vec::with_capacity(running.len());
+        for r in running.iter_mut() {
+            let h = (gauge.held)(r.pid);
+            r.peak = r.peak.max(h);
+            if let Some(lease) = &r.lease {
+                lease.update_actual(h);
+            }
+            held.push(h);
+        }
         let Ok(room) = (gauge.room)() else {
             return;
         };
-        if room >= FLOOR {
+        if room >= gauge.floor || running.iter().any(|r| r.stopped) {
             return;
         }
-        let mut running = self.running.lock().unwrap();
-        if running.iter().any(|r| r.stopped) {
-            return;
-        }
-        let held: Vec<_> = running.iter().map(|r| (gauge.held)(r.pid)).collect();
-        let Some(i) = victim(&held) else {
+        let (idx, other_active, retry_alone) = if let Some(i) = victim(&held) {
+            (i, false, true)
+        } else if let Some(r) = running.first() {
+            let other = r
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.has_other_active_leases());
+            let shared = r.lease.as_ref().is_some_and(|l| l.is_shared());
+            if !other && !shared {
+                return;
+            }
+            (0, other, other)
+        } else {
             return;
         };
-        let r = &mut running[i];
+        let r = &mut running[idx];
         if r.child.lock().unwrap().kill().is_ok() {
             r.stopped = true;
-            self.stopped.lock().unwrap().push((r.task, r.what.clone()));
-            note(format_args!(
-                "{}G free, under {}G, with {} side by side: stopped {} ({}G), to run again alone once the rest have",
-                room >> 30,
-                FLOOR >> 30,
-                held.len(),
-                r.what,
-                held[i] >> 30
-            ));
-            if let Some(n) = side.fewer() {
-                note(format_args!("{n} side by side from here on"));
+            if r.peak > RESERVE
+                && let Some(lease) = &r.lease
+            {
+                lease.record_peak(r.peak);
+            }
+            if retry_alone {
+                self.stopped.lock().unwrap().push((r.task, r.what.clone()));
+            }
+            if other_active {
+                note(format_args!(
+                    "{}G free, under {}G while another evaluation is active: stopped {} ({}G), to run again alone once the rest have",
+                    room >> 30,
+                    gauge.floor >> 30,
+                    r.what,
+                    held[idx] >> 30
+                ));
+                if let Some(n) = side.fewer() {
+                    note(format_args!("{n} side by side from here on"));
+                }
+            } else if retry_alone {
+                note(format_args!(
+                    "{}G free, under {}G, with {} side by side: stopped {} ({}G), to run again alone once the rest have",
+                    room >> 30,
+                    gauge.floor >> 30,
+                    held.len(),
+                    r.what,
+                    held[idx] >> 30
+                ));
+                if let Some(n) = side.fewer() {
+                    note(format_args!("{n} side by side from here on"));
+                }
+            } else {
+                note(format_args!(
+                    "{}G free, under {}G on a shared host: stopped {} ({}G)",
+                    room >> 30,
+                    gauge.floor >> 30,
+                    r.what,
+                    held[idx] >> 30
+                ));
             }
         }
     }
 }
-/// The task one worker runs, for what it runs under the watch.
+struct SoloWatch<'a> {
+    gauge: &'a Gauge,
+    lease: Arc<LeaseGuard>,
+    child: Arc<Mutex<std::process::Child>>,
+    pid: u32,
+    what: String,
+    peak: Arc<Mutex<i128>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SoloWatch<'_> {
+    fn run(self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        while !self.done.load(SeqCst) {
+            let h = (self.gauge.held)(self.pid);
+            let peak_now = {
+                let mut p = self.peak.lock().unwrap();
+                *p = (*p).max(h);
+                *p
+            };
+            self.lease.update_actual(h);
+            if let Ok(r) = (self.gauge.room)()
+                && r < self.gauge.floor
+                && (self.lease.is_shared() || self.lease.has_other_active_leases())
+                && self.child.lock().unwrap().kill().is_ok()
+            {
+                self.stopped.store(true, SeqCst);
+                if peak_now > RESERVE {
+                    self.lease.record_peak(peak_now);
+                }
+                note(format_args!(
+                    "{}G free, under {}G: stopped {} ({}G)",
+                    r >> 30,
+                    self.gauge.floor >> 30,
+                    self.what,
+                    h >> 30
+                ));
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+/// The task one worker runs, for what it runs under a lease and memory watch.
 pub struct Slot<'a> {
     task: usize,
     watch: Option<&'a Watch>,
+    lease: Arc<LeaseGuard>,
+    peak: Mutex<i128>,
+    gauge: &'a Gauge,
+    stopped: std::sync::atomic::AtomicBool,
 }
-impl Slot<'_> {
-    /// Outside [`parallel`]: nothing to share the room with, so no watch.
-    pub fn alone() -> Slot<'static> {
+impl<'a> Slot<'a> {
+    fn parallel(
+        task: usize,
+        watch: &'a Watch,
+        lease: Arc<LeaseGuard>,
+        gauge: &'a Gauge,
+    ) -> Slot<'a> {
+        Slot {
+            task,
+            watch: Some(watch),
+            lease,
+            peak: Mutex::new(0),
+            gauge,
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn solo(lease: Arc<LeaseGuard>, gauge: &'a Gauge) -> Slot<'a> {
         Slot {
             task: 0,
             watch: None,
+            lease,
+            peak: Mutex::new(0),
+            gauge,
+            stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    fn was_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn record_observed(&self, peak: i128) {
+        let mut p = self.peak.lock().unwrap();
+        *p = (*p).max(peak);
+    }
+    fn peak(&self) -> i128 {
+        *self.peak.lock().unwrap()
     }
     /// The command's output, as [`Command::output`] gives it, `what` naming
     /// it should the watch stop it, which makes it an error.
     pub fn output(&self, mut c: Command, what: &str) -> Result<Output> {
-        let Some(watch) = self.watch else {
-            return output(c);
-        };
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = c.spawn()?;
         let pid = child.id();
         let (mut out, mut errs) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-        watch.running.lock().unwrap().push(Running {
-            task: self.task,
-            pid,
-            child: child.clone(),
-            what: what.to_string(),
-            stopped: false,
-        });
+        let child = Arc::new(Mutex::new(child));
+        let initial = (self.gauge.held)(pid);
+        if let Some(watch) = self.watch {
+            watch.running.lock().unwrap().push(Running {
+                task: self.task,
+                pid,
+                child: child.clone(),
+                what: what.to_string(),
+                stopped: false,
+                peak: initial,
+                lease: Some(self.lease.clone()),
+            });
+        }
+        let solo_peak = Arc::new(Mutex::new(initial));
+        let solo_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let solo_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let read = |r: &mut dyn io::Read| {
             let mut v = Vec::new();
             r.read_to_end(&mut v).map(|_| v)
         };
         let (stdout, stderr) = std::thread::scope(|s| {
             let e = s.spawn(|| read(&mut errs));
-            (read(&mut out), e.join().unwrap())
+            let tracker = self.watch.is_none().then(|| {
+                let watch = SoloWatch {
+                    gauge: self.gauge,
+                    lease: self.lease.clone(),
+                    child: child.clone(),
+                    pid,
+                    what: what.to_owned(),
+                    peak: solo_peak.clone(),
+                    done: solo_done.clone(),
+                    stopped: solo_stopped.clone(),
+                };
+                s.spawn(move || watch.run())
+            });
+            let out_res = read(&mut out);
+            let err_res = e.join().unwrap();
+            solo_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = tracker {
+                let _ = t.join();
+            }
+            (out_res, err_res)
         });
         let status = loop {
             if let Some(status) = child.lock().unwrap().try_wait()? {
@@ -356,12 +573,21 @@ impl Slot<'_> {
             }
             std::thread::sleep(POLL);
         };
-        let stopped = {
+        let (stopped, peak) = if let Some(watch) = self.watch {
             let mut running = watch.running.lock().unwrap();
             let i = running.iter().position(|r| r.pid == pid).unwrap();
-            running.remove(i).stopped
+            let r = running.remove(i);
+            (r.stopped, r.peak)
+        } else {
+            (
+                solo_stopped.load(std::sync::atomic::Ordering::SeqCst),
+                *solo_peak.lock().unwrap(),
+            )
         };
+        self.record_observed(peak);
         if stopped {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(err(format!(
                 "{what} was stopped: the job ran short of memory"
             )));
@@ -374,31 +600,153 @@ impl Slot<'_> {
     }
 }
 /// All workers finish before results are consumed; logs are printed in plan
-/// order. Each worker owns its evaluator and roots, never a shell job table.
-/// A task starts only while [`RESERVE`] is free and fewer than [`Side`]
-/// run (or nothing else runs), and one the watch stopped runs again, alone,
-/// once the rest have.
+/// order. Each worker reserves its expected peak in the machine-wide pool
+/// before starting; one the watch stopped runs again, alone, once the rest
+/// have.
 pub fn parallel<T: Sync, R: Send>(
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<R> {
-    within(&Gauge::machine(), items, side, f)
+) -> Result<Vec<R>> {
+    let gauge = Gauge::machine();
+    let pool = Pool::machine("apart");
+    within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
 }
+/// Like [`parallel`], but stops admitting or retrying remaining items once
+/// `stop` becomes `true`. Unstarted items return `None`.
+pub fn parallel_until<T: Sync, R: Send>(
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Result<Vec<Option<R>>> {
+    let gauge = Gauge::machine();
+    let pool = Pool::machine("apart");
+    within_until_with(&gauge, &pool, items, side, stop, reserve::max_wait(), f)
+}
+fn within_with_pool<T: Sync, R: Send>(
+    gauge: &Gauge,
+    pool: &Pool,
+    items: &[T],
+    side: &Side,
+    max_wait: Duration,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Result<Vec<R>> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    Ok(
+        within_until_with(gauge, pool, items, side, &stop, max_wait, f)?
+            .into_iter()
+            .map(|r| r.expect("unstoppable run produces every item"))
+            .collect(),
+    )
+}
+#[cfg(test)]
 fn within<T: Sync, R: Send>(
     gauge: &Gauge,
     items: &[T],
     side: &Side,
     f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Vec<R> {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+) -> Result<Vec<R>> {
+    let pool = Pool::ephemeral("test:apart".into());
+    within_with_pool(gauge, &pool, items, side, Duration::from_secs(60), f)
+}
+struct AdmitQueue<'a> {
+    turn: Mutex<()>,
+    gauge: &'a Gauge,
+    pool: &'a Pool,
+    next: &'a std::sync::atomic::AtomicUsize,
+    total: usize,
+    busy: &'a std::sync::atomic::AtomicUsize,
+    side: &'a Side,
+    stop: &'a std::sync::atomic::AtomicBool,
+    abort: &'a std::sync::atomic::AtomicBool,
+    max_wait: Duration,
+}
+
+impl AdmitQueue<'_> {
+    fn next_lease(&self) -> Result<Option<(usize, Arc<LeaseGuard>)>> {
+        use std::sync::atomic::Ordering;
+        if self.stop.load(Ordering::Acquire)
+            || self.abort.load(Ordering::Acquire)
+            || self.next.load(Ordering::SeqCst) >= self.total
+        {
+            return Ok(None);
+        }
+        let _turn = self.turn.lock().unwrap();
+        let mut idle_wait_started: Option<Instant> = None;
+        loop {
+            if self.stop.load(Ordering::Acquire)
+                || self.abort.load(Ordering::Acquire)
+                || self.next.load(Ordering::SeqCst) >= self.total
+            {
+                return Ok(None);
+            }
+            let busy_local = self.busy.load(Ordering::SeqCst);
+            let wait_elapsed = if busy_local > 0 {
+                idle_wait_started = None;
+                Duration::ZERO
+            } else {
+                idle_wait_started.get_or_insert_with(Instant::now).elapsed()
+            };
+            let room_now = (self.gauge.room)().map_err(|e| e.to_string());
+            let req = Admit {
+                room: &room_now,
+                headroom: self.gauge.floor,
+                busy_local,
+                side_cap: self.side.get(),
+                wait_elapsed,
+                max_wait: self.max_wait,
+            };
+            match self.pool.try_acquire(&req) {
+                Ok(Some(lease)) => {
+                    let i = self.next.fetch_add(1, Ordering::SeqCst);
+                    if i >= self.total {
+                        drop(lease);
+                        return Ok(None);
+                    }
+                    self.busy.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Some((i, Arc::new(lease))));
+                }
+                Ok(None) => std::thread::sleep(POLL),
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        && (busy_local > 0 || wait_elapsed < self.max_wait) =>
+                {
+                    std::thread::sleep(POLL);
+                }
+                Err(e) => return Err(err(format!("evaluation memory reservation failed: {e}"))),
+            }
+        }
+    }
+}
+
+fn within_until_with<T: Sync, R: Send>(
+    gauge: &Gauge,
+    pool: &Pool,
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    max_wait: Duration,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Result<Vec<Option<R>>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     let busy = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
-    let admit = Mutex::new(());
+    let abort = AtomicBool::new(false);
+    let admit_err: Mutex<Option<Box<dyn std::error::Error + Send + Sync>>> = Mutex::new(None);
+    let queue = AdmitQueue {
+        turn: Mutex::new(()),
+        gauge,
+        pool,
+        next: &next,
+        total: items.len(),
+        busy: &busy,
+        side,
+        stop,
+        abort: &abort,
+        max_wait,
+    };
     let watch = Watch::default();
     let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
@@ -406,34 +754,30 @@ fn within<T: Sync, R: Send>(
             .map(|_| {
                 scope.spawn(|| {
                     loop {
-                        // One worker at a time looks and takes its place, so
-                        // only one takes the start an idle job allows.
-                        let turn = admit.lock().unwrap();
-                        loop {
-                            let busy = busy.load(Ordering::SeqCst);
-                            let idle = busy == 0;
-                            let full = busy >= side.get();
-                            let short = (gauge.room)().is_ok_and(|r| r < RESERVE);
-                            if idle || !(full || short) {
+                        let (i, lease) = match queue.next_lease() {
+                            Ok(Some(got)) => got,
+                            Ok(None) => break,
+                            Err(e) => {
+                                let mut slot = admit_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                abort.store(true, Ordering::Release);
                                 break;
                             }
-                            std::thread::sleep(POLL);
-                        }
-                        let i = next.fetch_add(1, Ordering::SeqCst);
-                        if i >= items.len() {
-                            break;
-                        }
-                        busy.fetch_add(1, Ordering::SeqCst);
-                        drop(turn);
-                        let slot = Slot {
-                            task: i,
-                            watch: Some(&watch),
                         };
+                        let slot = Slot::parallel(i, &watch, lease.clone(), gauge);
                         let r = f(&items[i], &slot);
                         busy.fetch_sub(1, Ordering::SeqCst);
-                        if !watch.stopped.lock().unwrap().iter().any(|(t, _)| *t == i) {
+                        let queued_retry =
+                            watch.stopped.lock().unwrap().iter().any(|(t, _)| *t == i);
+                        if !queued_retry {
+                            if !slot.was_stopped() {
+                                lease.record_peak(slot.peak());
+                            }
                             *results[i].lock().unwrap() = Some(r);
                         }
+                        drop(lease);
                     }
                 })
             })
@@ -449,14 +793,193 @@ fn within<T: Sync, R: Send>(
         }
         done.store(true, Ordering::SeqCst);
     });
-    for (i, what) in watch.stopped.into_inner().unwrap() {
-        note(format_args!("running {what} again, alone"));
-        *results[i].lock().unwrap() = Some(f(&items[i], &Slot::alone()));
+    if let Some(e) = admit_err.into_inner().unwrap() {
+        return Err(e);
     }
-    results
+    retry_stopped(
+        gauge,
+        pool,
+        items,
+        stop,
+        max_wait,
+        watch.stopped.into_inner().unwrap(),
+        &results,
+        &f,
+    )?;
+    Ok(results
         .into_iter()
-        .map(|m| m.into_inner().unwrap().unwrap())
-        .collect()
+        .map(|m| m.into_inner().unwrap())
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retry_stopped<T: Sync, R: Send>(
+    gauge: &Gauge,
+    pool: &Pool,
+    items: &[T],
+    stop: &std::sync::atomic::AtomicBool,
+    max_wait: Duration,
+    stopped: Vec<(usize, String)>,
+    results: &[Mutex<Option<R>>],
+    f: &(impl Fn(&T, &Slot) -> R + Sync),
+) -> Result<()> {
+    for (i, what) in stopped {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        note(format_args!("running {what} again, alone"));
+        let Some(lease) = pool
+            .acquire_blocking(
+                || (gauge.room)().map_err(|e| e.to_string()),
+                gauge.floor,
+                stop,
+                max_wait,
+            )
+            .map_err(|e| err(format!("evaluation memory reservation failed: {e}")))?
+        else {
+            break;
+        };
+        let lease = Arc::new(lease);
+        let slot = Slot::solo(lease.clone(), gauge);
+        let r = f(&items[i], &slot);
+        if !slot.was_stopped() {
+            lease.record_peak(slot.peak());
+        }
+        *results[i].lock().unwrap() = Some(r);
+    }
+    Ok(())
+}
+/// Runs a single standalone evaluation under a machine-wide reservation
+/// lease and runtime memory watch, recording its peak on normal completion.
+pub fn solo<R>(f: impl FnOnce(&Slot) -> Result<R>) -> Result<R> {
+    let gauge = Gauge::machine();
+    let pool = Pool::machine("apart");
+    solo_with_pool(&gauge, &pool, reserve::max_wait(), f)
+}
+fn solo_with_pool<R>(
+    gauge: &Gauge,
+    pool: &Pool,
+    max_wait: Duration,
+    f: impl FnOnce(&Slot) -> Result<R>,
+) -> Result<R> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lease = pool
+        .acquire_blocking(
+            || (gauge.room)().map_err(|e| e.to_string()),
+            gauge.floor,
+            &stop,
+            max_wait,
+        )
+        .map_err(|e| err(format!("evaluation memory reservation failed: {e}")))?
+        .ok_or_else(|| err("evaluation memory reservation stopped"))?;
+    let lease = Arc::new(lease);
+    let slot = Slot::solo(lease.clone(), gauge);
+    let r = f(&slot);
+    if !slot.was_stopped() {
+        lease.record_peak(slot.peak());
+    }
+    r
+}
+/// Run a single memory-heavy command under reservation admission and a runtime
+/// watch (`room() < floor` stops it), so a bulk evaluation never starves the
+/// machine before falling back.
+pub fn guarded(c: Command, what: &str) -> Result<Output> {
+    let gauge = Gauge::machine();
+    let pool = Pool::machine("whole");
+    guarded_within_pool(&gauge, &pool, c, what)
+}
+#[cfg(test)]
+fn guarded_within(gauge: &Gauge, c: Command, what: &str) -> Result<Output> {
+    let pool = Pool::ephemeral("test:whole".into());
+    guarded_within_pool(gauge, &pool, c, what)
+}
+fn guarded_within_pool(gauge: &Gauge, pool: &Pool, mut c: Command, what: &str) -> Result<Output> {
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Done<'a>(&'a (Mutex<bool>, Condvar));
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let room_now = (gauge.room)().map_err(|e| e.to_string());
+    let lease = Arc::new(
+        pool.try_acquire_guarded(room_now, gauge.floor, what)
+            .map_err(err)?,
+    );
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let pid = child.id();
+    let (mut out, mut errs) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let child = Arc::new(Mutex::new(child));
+    let done = (Mutex::new(false), Condvar::new());
+    let stopped = AtomicBool::new(false);
+    let peak = Arc::new(Mutex::new((gauge.held)(pid)));
+    let read = |r: &mut dyn io::Read| {
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).map(|_| v)
+    };
+    let (stdout, stderr, status) = std::thread::scope(|s| -> Result<_> {
+        let _finish = Done(&done);
+        let e = s.spawn(|| read(&mut errs));
+        let lease_ref = &lease;
+        let peak_ref = &peak;
+        s.spawn(|| {
+            let mut guard = done.0.lock().unwrap();
+            loop {
+                let (g, _) = done.1.wait_timeout_while(guard, POLL, |d| !*d).unwrap();
+                if *g {
+                    break;
+                }
+                drop(g);
+                let h = (gauge.held)(pid);
+                {
+                    let mut p = peak_ref.lock().unwrap();
+                    *p = (*p).max(h);
+                }
+                lease_ref.update_actual(h);
+                if let Ok(r) = (gauge.room)()
+                    && r < gauge.floor
+                {
+                    if child.lock().unwrap().kill().is_ok() {
+                        stopped.store(true, Ordering::SeqCst);
+                        note(format_args!(
+                            "{}G free, under {}G: stopped {what}",
+                            r >> 30,
+                            gauge.floor >> 30
+                        ));
+                    }
+                    break;
+                }
+                guard = done.0.lock().unwrap();
+            }
+        });
+        let stdout = read(&mut out);
+        let stderr = e.join().unwrap();
+        let status = loop {
+            if let Some(status) = child.lock().unwrap().try_wait()? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Ok((stdout, stderr, status))
+    })?;
+    if stopped.load(Ordering::SeqCst) {
+        return Err(err(format!(
+            "{what} was stopped: the job ran short of memory"
+        )));
+    }
+    lease.record_peak(*peak.lock().unwrap());
+    Ok(Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -484,6 +1007,10 @@ mod tests {
         assert_eq!(fits(0, 4), 1);
         assert_eq!(fits(-G, 4), 1);
         assert_eq!(fits(100 * G, 0), 1);
+        // With headroom preserved on a 30 GiB machine at 6 GiB expected peak: 4 fit, not 5.
+        assert_eq!(fits_budget(30 * G, 3 * G, 12, 6 * G), 4);
+        // Hosted 16 GiB runner with 14 GiB free and 2 GiB headroom at 4 GiB: 3 fit.
+        assert_eq!(fits_budget(14 * G, 2 * G, 4, 4 * G), 3);
     }
     /// In a heavy slot or on a self-hosted runner, no more side by side
     /// than [`SHARED`], however much is free: the 62G, 12-thread machine of
@@ -515,25 +1042,16 @@ mod tests {
         assert_eq!((side.fewer(), side.get()), (None, 1));
         assert_eq!(Side::new(0).get(), 1);
     }
-    /// Evaluations that each grow to 4G after they start (as #1667's did),
-    /// in a job with room for two of them and not three, started three side by
-    /// side, as an estimate one too many would. Each start finds the room
-    /// it needs, as the others are still growing, so the watch stops one;
-    /// from then on two run, which always fit, and nothing else is
-    /// stopped. Every task ends, the one stopped once more alone.
-    ///
-    /// What a task holds is what its process has grown to by now, from when
-    /// it wrote its pid until it dies (a zombie holds nothing), so a
-    /// stopped one gives its memory back when it's killed, as it would.
+    /// Evaluations that each grow to 4G after they start, in a job with room
+    /// for two of them and not three, never run more than two at once.
     #[test]
     fn a_stop_leaves_the_run_fewer_side_by_side() {
         use std::time::SystemTime;
         const ROOM: i128 = 10 * G;
         const HOLDS: i128 = 4 * G;
         const GROW: f64 = 0.5;
-        let dir = std::env::temp_dir().join(format!("memory-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let pids = dir.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().to_path_buf();
         let held_now = move || -> i128 {
             let mut held = 0;
             for e in fs::read_dir(&pids).unwrap().flatten() {
@@ -557,10 +1075,13 @@ mod tests {
         let gauge = Gauge {
             room: Box::new(move || Ok(ROOM - held_now())),
             held: Box::new(|_| 0),
+            floor: FLOOR,
         };
         let stops = std::sync::atomic::AtomicUsize::new(0);
         let results = within(&gauge, &[(); 8], &Side::new(3), |(), slot| {
-            let at = dir.join(format!("{:?}", std::thread::current().id()));
+            let at = dir
+                .path()
+                .join(format!("{:?}", std::thread::current().id()));
             let script = format!("echo $$ > '{}'; exec sleep 1", s(&at));
             let o = slot.output(cmd("sh", &["-c", &script]), "a growing evaluation");
             let _ = fs::remove_file(&at);
@@ -568,18 +1089,14 @@ mod tests {
                 stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             o.is_ok_and(|o| o.status.success())
-        });
-        let _ = fs::remove_dir_all(&dir);
+        })
+        .unwrap();
         assert_eq!(results, vec![true; 8]);
         let stops = stops.into_inner();
         assert!(stops <= 1, "{stops} stopped");
     }
     /// A job with 15G (a 16G hosted runner's) and four cores evaluating two
-    /// checks of 8G and three of 1G, the two big ones first, as the negative
-    /// put `agents`'s base and negative tree side by side (#1484). A task
-    /// holds its weight while its process runs, a big one for longer; the
-    /// gauge says what the job's tasks leave, and what a process holds by
-    /// how long it sleeps.
+    /// checks of 8G and three of 1G, the two big ones first (#1484).
     #[test]
     fn two_big_evaluations_never_run_out_the_room_together() {
         const BIG: &str = "1.5";
@@ -594,8 +1111,8 @@ mod tests {
                 let line = String::from_utf8_lossy(&line);
                 weight(line.split('\0').nth(1).unwrap_or_default())
             }),
+            floor: FLOOR,
         };
-        // Each task that ran to its end: its weight, and what the job held.
         let ends = Mutex::new(Vec::new());
         let results = within(&gauge, &tasks, &Side::new(4), |secs, slot| {
             let w = weight(secs);
@@ -610,24 +1127,19 @@ mod tests {
                 ends.lock().unwrap().push((w >> 30, held >> 30));
             }
             o.is_ok_and(|o| o.status.success())
-        });
+        })
+        .unwrap();
         assert_eq!(results, vec![true; 5]);
         let ends = ends.into_inner().unwrap();
         assert_eq!(ends.len(), 5, "{ends:?}");
-        // A small one can end before the watch has looked; a big one can't.
         assert!(
             ends.iter().all(|&(w, held)| w < 8 || held <= 15),
             "{ends:?}"
         );
-        // The one stopped ran again alone.
         assert!(ends.contains(&(8, 8)), "{ends:?}");
     }
-    /// With less than [`RESERVE`] free (but more than [`FLOOR`], so the
-    /// watch stops nothing), only one task may take the start an idle job
-    /// allows, however many workers find it idle at once. The gauge holds
-    /// each worker that reads the room until all four are reading it, or
-    /// a while has passed: four that each saw the job idle would then all
-    /// start.
+    /// With less than [`RESERVE`] free, only one task runs at a time even if
+    /// all workers inspect the room together.
     #[test]
     fn one_task_at_a_time_while_the_room_is_short() {
         use std::sync::Condvar;
@@ -641,29 +1153,713 @@ mod tests {
                 let mut n = n.lock().unwrap();
                 *n += 1;
                 all.notify_all();
-                let wait = std::time::Duration::from_millis(100);
+                let wait = Duration::from_millis(100);
                 n = all.wait_timeout_while(n, wait, |n| *n < SIDE).unwrap().0;
                 *n -= 1;
                 Ok(RESERVE - G / 2)
             }),
             held: Box::new(|_| 0),
+            floor: FLOOR,
         };
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         within(&gauge, &[(); SIDE], &Side::new(SIDE), |_, _| {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
             now.fetch_sub(1, Ordering::SeqCst);
-        });
+        })
+        .unwrap();
         assert_eq!(most.into_inner(), 1);
     }
-    /// Without the watch, as one evaluation alone, a command runs as
-    /// [`Command::output`] would run it.
     #[test]
-    fn alone_is_plain_output() {
-        let o = Slot::alone()
-            .output(cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]), "it")
-            .unwrap();
+    fn solo_with_pool_leases_watches_and_records_peak() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "solo-ok:apart".into());
+        let roomy = Gauge {
+            room: Box::new(|| Ok(16 * G)),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let o = solo_with_pool(&roomy, &pool, Duration::from_secs(5), |slot| {
+            slot.output(cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]), "it")
+        })
+        .unwrap();
         assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
         assert_eq!(o.status.code(), Some(3));
+        assert_eq!(pool.expected(), Some(5 * G));
+
+        let other = Pool::in_dir(state.path().to_path_buf(), "other:apart".into());
+        let room_16 = Ok(16 * G);
+        let held = other
+            .try_acquire(&Admit {
+                room: &room_16,
+                headroom: FLOOR,
+                busy_local: 0,
+                side_cap: 1,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+            })
+            .unwrap()
+            .unwrap();
+        let tight = Gauge {
+            room: Box::new(|| Ok(6 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = solo_with_pool(&tight, &pool, Duration::from_millis(150), |slot| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            slot.output(cmd("true", &[]), "contended solo")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        let reads = AtomicUsize::new(0);
+        let shrinking = Gauge {
+            room: Box::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(16 * G)
+                } else {
+                    Ok(FLOOR - G)
+                }
+            }),
+            held: Box::new(|_| 3 * G),
+            floor: FLOOR,
+        };
+        let err = solo_with_pool(&shrinking, &pool, Duration::from_secs(5), |slot| {
+            slot.output(cmd("sleep", &["10"]), "shrinking solo")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
+    }
+    #[test]
+    fn guarded_refuses_when_room_is_under_reserve_or_unknown() {
+        let sentinel = std::env::temp_dir().join(format!("guarded-refuse-{}", std::process::id()));
+        let _ = fs::remove_file(&sentinel);
+        let short = Gauge {
+            room: Box::new(|| Ok(RESERVE - G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let e = guarded_within(&short, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("reserve"), "{e}");
+        assert!(!sentinel.exists());
+        let unknown = Gauge {
+            room: Box::new(|| Err(err("no cgroup"))),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let e = guarded_within(&unknown, cmd("touch", &[s(&sentinel)]), "bulk eval").unwrap_err();
+        assert!(e.to_string().contains("memory limit is unknown"), "{e}");
+        assert!(!sentinel.exists());
+    }
+    #[test]
+    fn guarded_stops_a_running_command_below_floor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(RESERVE)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let e =
+            guarded_within(&gauge, cmd("sleep", &["10"]), "a slow whole evaluation").unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+    }
+    #[test]
+    fn guarded_runs_normally_with_enough_room() {
+        let gauge = Gauge {
+            room: Box::new(|| Ok(RESERVE + G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let o = guarded_within(
+            &gauge,
+            cmd("sh", &["-c", "echo out; echo err >&2; exit 3"]),
+            "bulk eval",
+        )
+        .unwrap();
+        assert_eq!((o.stdout, o.stderr), (b"out\n".to_vec(), b"err\n".to_vec()));
+        assert_eq!(o.status.code(), Some(3));
+    }
+    #[test]
+    fn parallel_until_stops_claiming_new_items_once_stop_is_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let items = [0usize, 1, 2, 3, 4];
+        let side = Side::new(1);
+        let stop = AtomicBool::new(false);
+        let ran = parallel_until(&items, &side, &stop, |item, _| {
+            if *item == 0 {
+                stop.store(true, Ordering::Release);
+            }
+            *item
+        })
+        .unwrap();
+        assert_eq!(ran, vec![Some(0), None, None, None, None]);
+    }
+    /// #1681: Eight evaluations that each grow to 6 GiB on a 30 GiB machine
+    /// never run more at once than fit at their peak (4 at 6 GiB = 24 GiB,
+    /// leaving headroom), both on a cold start (unseen key probed alone first)
+    /// and on a subsequent warm run with the learned peak persisted.
+    #[test]
+    fn eight_growing_evaluations_on_30g_machine_never_exceed_peak_fit() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const ROOM: i128 = 30 * G;
+        const PEAK: i128 = 6 * G;
+        const GROW_SECS: f64 = 0.35;
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "repo:burrow:apart".into());
+        let starts: Arc<Mutex<HashMap<u32, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+        let growth = {
+            let starts = starts.clone();
+            move |pid: u32| -> i128 {
+                let map = starts.lock().unwrap();
+                let Some(t0) = map.get(&pid) else {
+                    return 0;
+                };
+                let frac = (t0.elapsed().as_secs_f64() / GROW_SECS).min(1.0);
+                (PEAK as f64 * frac) as i128
+            }
+        };
+        let starts_room = starts.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                let map = starts_room.lock().unwrap();
+                let used: i128 = map
+                    .values()
+                    .map(|t0| {
+                        let frac = (t0.elapsed().as_secs_f64() / GROW_SECS).min(1.0);
+                        (PEAK as f64 * frac) as i128
+                    })
+                    .sum();
+                Ok(ROOM - used)
+            }),
+            held: Box::new(growth),
+            floor: watch_floor(Some(ROOM), false),
+        };
+        // Pass 1 (cold start, unseen key) and Pass 2 (warm start, learned 6G peak).
+        for pass in 0..2 {
+            let now = AtomicUsize::new(0);
+            let most = AtomicUsize::new(0);
+            let results = within_with_pool(
+                &gauge,
+                &pool,
+                &[(); 8],
+                &Side::new(8),
+                Duration::from_secs(30),
+                |(), slot| {
+                    let cur = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(cur, Ordering::SeqCst);
+                    let marker = state
+                        .path()
+                        .join(format!("pid-{pass}-{:?}", std::thread::current().id()));
+                    let script = format!("echo $$ > '{}'; exec sleep 0.5", s(&marker));
+                    let starts_c = starts.clone();
+                    let marker_c = marker.clone();
+                    let reg = std::thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while Instant::now() < deadline {
+                            if let Ok(text) = fs::read_to_string(&marker_c)
+                                && let Ok(pid) = text.trim().parse::<u32>()
+                            {
+                                starts_c.lock().unwrap().insert(pid, Instant::now());
+                                return Some(pid);
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        None
+                    });
+                    let o = slot.output(cmd("sh", &["-c", &script]), "6G growing eval");
+                    if let Some(pid) = reg.join().unwrap() {
+                        starts.lock().unwrap().remove(&pid);
+                    }
+                    let _ = fs::remove_file(&marker);
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    o.is_ok_and(|o| o.status.success())
+                },
+            )
+            .unwrap();
+            assert_eq!(results, vec![true; 8], "pass {pass}");
+            let max_at_once = most.into_inner();
+            assert!(
+                max_at_once <= 4,
+                "pass {pass}: ran {max_at_once} at once, exceeding 4x6G fit on 30G"
+            );
+            assert_eq!(pool.expected(), Some(PEAK), "pass {pass} learned peak");
+        }
+    }
+    /// #1681: Two concurrent gates share one machine reservation count and
+    /// together never exceed what fits at peak on a 30 GiB machine.
+    #[test]
+    fn two_concurrent_gates_share_one_machine_reservation_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const ROOM: i128 = 30 * G;
+        const PEAK: i128 = 6 * G;
+        let state = tempfile::tempdir().unwrap();
+        let seed = Pool::in_dir(state.path().to_path_buf(), "shared-flake:apart".into());
+        seed.record_peak(PEAK);
+        let active_total = Arc::new(AtomicUsize::new(0));
+        let max_total = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let dir = state.path().to_path_buf();
+                let active = active_total.clone();
+                let max_t = max_total.clone();
+                scope.spawn(move || {
+                    let pool = Pool::in_dir(dir, "shared-flake:apart".into());
+                    let gauge = Gauge {
+                        room: Box::new(|| Ok(ROOM)),
+                        held: Box::new(|_| 0),
+                        floor: watch_floor(Some(ROOM), false),
+                    };
+                    let res = within_with_pool(
+                        &gauge,
+                        &pool,
+                        &[(); 4],
+                        &Side::new(4),
+                        Duration::from_secs(30),
+                        |(), _| {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_t.fetch_max(cur, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(350));
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            true
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(res, vec![true; 4]);
+                });
+            }
+        });
+        let peak_concurrent = max_total.load(Ordering::SeqCst);
+        // Combined across both gates: at most 4 (4 x 6G = 24G, leaving 6G >= 3G floor).
+        assert!(
+            peak_concurrent <= 4,
+            "two gates ran {peak_concurrent} concurrently across one 30G machine"
+        );
+    }
+    /// #1681: Watch stops a running evaluation well before oomd on a 62 GiB
+    /// shared host (floor > 6 GiB, so falling to 4.3 GiB triggers a stop).
+    #[test]
+    fn shared_host_watch_acts_before_oomd_threshold() {
+        let floor = watch_floor(Some(62 * G), true);
+        assert!(floor > 5 * G, "floor {floor} must act above 4.3 GiB");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Ok(20 * G)
+                } else {
+                    // 4.3 GiB free: where systemd-oomd killed HOST-update in #1681.
+                    Ok(4 * G + (G * 3) / 10)
+                }
+            }),
+            held: Box::new(|_| 0),
+            floor,
+        };
+        let e = guarded_within(&gauge, cmd("sleep", &["10"]), "shared eval").unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+    }
+    #[test]
+    fn within_with_pool_fails_closed_when_reservation_lock_is_held() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let lock_path = state.path().join(".lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        burrow_test::permissions(&lock_path, 0o600);
+        lock.try_lock().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "locked:apart".into());
+        let gauge = Gauge {
+            room: Box::new(|| Ok(16 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = within_with_pool(
+            &gauge,
+            &pool,
+            &[(); 2],
+            &Side::new(2),
+            Duration::from_millis(200),
+            |(), _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn retry_waits_for_other_pools_capacity_before_running() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(state.path().to_path_buf(), "gate-a:apart".into());
+        let pool_b = Pool::in_dir(state.path().to_path_buf(), "gate-b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(8 * G);
+
+        let keeper_flag = state.path().join("keeper-running");
+        let victim_stopped_flag = state.path().join("victim-stopped");
+        let pressure = Arc::new(AtomicBool::new(false));
+        let victim_first = Arc::new(AtomicBool::new(true));
+        let victim_lease_dropped = Arc::new(AtomicBool::new(false));
+        let b_released_at = Arc::new(Mutex::new(None::<Instant>));
+        let retry_started_at = Arc::new(Mutex::new(None::<Instant>));
+        let holder_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        let pressure_r = pressure.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if pressure_r.load(Ordering::SeqCst) {
+                    Ok(FLOOR - G / 2)
+                } else {
+                    Ok(13 * G)
+                }
+            }),
+            held: Box::new(|pid| {
+                let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let line = String::from_utf8_lossy(&line);
+                if line.contains("keeper-running") {
+                    4 * G
+                } else {
+                    5 * G
+                }
+            }),
+            floor: FLOOR,
+        };
+
+        let items = ["keeper", "victim"];
+        let results = within_with_pool(
+            &gauge,
+            &pool_a,
+            &items,
+            &Side::new(2),
+            Duration::from_secs(10),
+            |what, slot| {
+                if *what == "keeper" {
+                    let script = format!(
+                        "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done",
+                        s(&keeper_flag),
+                        s(&victim_stopped_flag)
+                    );
+                    let o = slot.output(cmd("sh", &["-c", &script]), "keeper").unwrap();
+                    assert!(o.status.success());
+                    // Wait until victim's stopped attempt finishes returning
+                    // before acquiring Pool B's 8G lease alongside keeper.
+                    let wait = Instant::now() + Duration::from_secs(5);
+                    while !victim_lease_dropped.load(Ordering::SeqCst) && Instant::now() < wait {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let stop_b = AtomicBool::new(false);
+                    let lease_b = pool_b
+                        .acquire_blocking(|| Ok(16 * G), FLOOR, &stop_b, Duration::from_secs(5))
+                        .unwrap()
+                        .expect("pool B fits once victim dropped");
+                    let rel = b_released_at.clone();
+                    let handle = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        *rel.lock().unwrap() = Some(Instant::now());
+                        drop(lease_b);
+                    });
+                    *holder_thread.lock().unwrap() = Some(handle);
+                    return true;
+                }
+                if !victim_first.swap(false, Ordering::SeqCst) {
+                    *retry_started_at.lock().unwrap() = Some(Instant::now());
+                    let o = slot.output(cmd("sleep", &["0.05"]), "retried").unwrap();
+                    return o.status.success();
+                }
+                // Wait until keeper is in `watch.running[0]` so Watch selects
+                // `victim` (`running[1]`) when pressure drops below `FLOOR`.
+                let wait = Instant::now() + Duration::from_secs(5);
+                while !keeper_flag.exists() && Instant::now() < wait {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                pressure.store(true, Ordering::SeqCst);
+                let o = slot.output(cmd("sleep", &["5"]), "victim");
+                pressure.store(false, Ordering::SeqCst);
+                let _ = fs::write(&victim_stopped_flag, b"");
+                victim_lease_dropped.store(true, Ordering::SeqCst);
+                o.is_ok()
+            },
+        )
+        .unwrap();
+        if let Some(h) = holder_thread.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+        assert_eq!(results, vec![true, true]);
+        let released = b_released_at.lock().unwrap().expect("pool B ran");
+        let retried = retry_started_at.lock().unwrap().expect("retry ran");
+        assert!(
+            retried >= released,
+            "retry ran at {retried:?} before Pool B released at {released:?}"
+        );
+    }
+    #[test]
+    fn solo_slot_stops_below_floor_when_other_lease_is_active_but_runs_when_alone() {
+        let state = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(state.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(state.path().to_path_buf(), "b:apart".into());
+        let roomy = Ok(16 * G);
+        let req = Admit {
+            room: &roomy,
+            headroom: FLOOR,
+            busy_local: 0,
+            side_cap: 2,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        };
+        let lease_a = Arc::new(pool_a.try_acquire(&req).unwrap().unwrap());
+        let lease_b = pool_b.try_acquire(&req).unwrap().unwrap();
+        let tight = Gauge {
+            room: Box::new(|| Ok(FLOOR - G / 2)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let e = Slot::solo(lease_a, &tight)
+            .output(cmd("sleep", &["10"]), "solo eval")
+            .unwrap_err();
+        assert!(e.to_string().contains("ran short of memory"), "{e}");
+
+        // Still on a shared pool with no other eval lease: stops below floor.
+        drop(lease_b);
+        let lease_a2 = Arc::new(pool_a.try_acquire(&req).unwrap().unwrap());
+        let e2 = Slot::solo(lease_a2, &tight)
+            .output(cmd("sleep", &["10"]), "solo eval on shared host")
+            .unwrap_err();
+        assert!(e2.to_string().contains("ran short of memory"), "{e2}");
+
+        // Dedicated single-job pool (unshared) with no other lease: runs to completion.
+        let dedicated = Pool::ephemeral("dedicated:apart".into());
+        let lease_dedicated = Arc::new(dedicated.try_acquire(&req).unwrap().unwrap());
+        let o = Slot::solo(lease_dedicated, &tight)
+            .output(cmd("sh", &["-c", "sleep 0.3; echo alone-ok"]), "solo eval")
+            .unwrap();
+        assert_eq!(o.stdout, b"alone-ok\n");
+    }
+
+    #[test]
+    fn lone_worker_stops_below_floor_on_shared_host_and_records_peak() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(dir.path().to_path_buf(), "lone-shared:apart".into());
+        let pressure = Arc::new(AtomicBool::new(false));
+        let pressure_r = pressure.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if pressure_r.load(Ordering::SeqCst) {
+                    Ok(FLOOR - G / 2)
+                } else {
+                    Ok(12 * G)
+                }
+            }),
+            held: Box::new(|_| 7 * G),
+            floor: FLOOR,
+        };
+        let results = within_with_pool(
+            &gauge,
+            &pool,
+            &[()],
+            &Side::new(1),
+            Duration::from_secs(5),
+            |(), slot| {
+                pressure.store(true, Ordering::SeqCst);
+                let res = slot.output(cmd("sleep", &["10"]), "shared lone eval");
+                pressure.store(false, Ordering::SeqCst);
+                res.map(|o| o.status.success())
+            },
+        )
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        let err = results.into_iter().next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
+        assert_eq!(pool.expected(), Some(7 * G));
+    }
+
+    #[test]
+    fn lone_worker_yields_and_retries_when_other_pool_is_active() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(dir.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(dir.path().to_path_buf(), "b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(6 * G);
+
+        let room_init = Ok(14 * G);
+        let held_b = Mutex::new(Some(
+            pool_b
+                .try_acquire(&Admit {
+                    room: &room_init,
+                    headroom: FLOOR,
+                    busy_local: 0,
+                    side_cap: 1,
+                    wait_elapsed: Duration::ZERO,
+                    max_wait: Duration::from_secs(5),
+                })
+                .unwrap()
+                .unwrap(),
+        ));
+        let pressure = Arc::new(AtomicBool::new(false));
+        let pressure_r = pressure.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if pressure_r.load(Ordering::SeqCst) {
+                    Ok(FLOOR - G / 2)
+                } else {
+                    Ok(14 * G)
+                }
+            }),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let attempts = AtomicUsize::new(0);
+        let results = within_with_pool(
+            &gauge,
+            &pool_a,
+            &[()],
+            &Side::new(1),
+            Duration::from_secs(10),
+            |(), slot| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    pressure.store(true, Ordering::SeqCst);
+                    let res = slot.output(cmd("sleep", &["10"]), "lone eval");
+                    assert!(res.is_err());
+                    pressure.store(false, Ordering::SeqCst);
+                    *held_b.lock().unwrap() = None;
+                    return false;
+                }
+                slot.output(cmd("sleep", &["0.05"]), "retried lone eval")
+                    .is_ok_and(|o| o.status.success())
+            },
+        )
+        .unwrap();
+        assert_eq!(results, vec![true]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn within_with_pool_fails_closed_when_capacity_wait_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(dir.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(dir.path().to_path_buf(), "b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(6 * G);
+
+        let room = Ok(10 * G);
+        let _held = pool_b
+            .try_acquire(&Admit {
+                room: &room,
+                headroom: FLOOR,
+                busy_local: 0,
+                side_cap: 1,
+                wait_elapsed: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+            })
+            .unwrap()
+            .unwrap();
+
+        let gauge = Gauge {
+            room: Box::new(|| Ok(10 * G)),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let ran = AtomicUsize::new(0);
+        let err = within_with_pool(
+            &gauge,
+            &pool_a,
+            &[(); 2],
+            &Side::new(2),
+            Duration::from_millis(150),
+            |(), _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evaluation memory reservation failed"),
+            "{err}"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn within_with_pool_exits_without_extra_lease_when_work_is_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_a = Pool::in_dir(dir.path().to_path_buf(), "a:apart".into());
+        let pool_b = Pool::in_dir(dir.path().to_path_buf(), "b:apart".into());
+        pool_a.record_peak(4 * G);
+        pool_b.record_peak(6 * G);
+
+        let room = Arc::new(Mutex::new(18 * G));
+        let room_r = room.clone();
+        let gauge = Gauge {
+            room: Box::new(move || Ok(*room_r.lock().unwrap())),
+            held: Box::new(|_| 0),
+            floor: FLOOR,
+        };
+        let both_started = std::sync::Barrier::new(2);
+        let both_blocked = std::sync::Barrier::new(2);
+        let held_b: Mutex<Option<LeaseGuard>> = Mutex::new(None);
+        let results = within_with_pool(
+            &gauge,
+            &pool_a,
+            &[0usize, 1usize],
+            &Side::new(2),
+            Duration::from_millis(150),
+            |item, _| {
+                both_started.wait();
+                if *item == 0 {
+                    let current = Ok(*room.lock().unwrap());
+                    let lease_b = pool_b
+                        .try_acquire(&Admit {
+                            room: &current,
+                            headroom: FLOOR,
+                            busy_local: 0,
+                            side_cap: 1,
+                            wait_elapsed: Duration::ZERO,
+                            max_wait: Duration::from_secs(5),
+                        })
+                        .unwrap()
+                        .unwrap();
+                    *held_b.lock().unwrap() = Some(lease_b);
+                    *room.lock().unwrap() = 10 * G;
+                }
+                both_blocked.wait();
+                *item * 10
+            },
+        )
+        .unwrap();
+        assert_eq!(results, vec![0, 10]);
+        assert!(held_b.lock().unwrap().is_some());
     }
 }

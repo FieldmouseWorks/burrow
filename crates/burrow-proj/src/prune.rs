@@ -183,6 +183,15 @@ pub(crate) fn started(id: &str) -> Option<(i64, String)> {
     Some((at, format!("{}-{}", &date[..4], &date[4..6])))
 }
 
+/// Cached kept-back deadlines keyed by job id along with the `pruneAfterDays`
+/// retention window (`age`, in seconds) used to compute them, so lowering
+/// retention immediately invalidates stale future deadlines.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct KeptBack {
+    age: i64,
+    jobs: BTreeMap<String, i64>,
+}
+
 /// The kept record: a file a month of JSON lines, and its lock, which the
 /// pass and a correction take to write.
 struct Store {
@@ -232,7 +241,8 @@ impl Store {
             .create(true)
             .append(true)
             .open(self.dir.join(format!("pruned-{month}.jsonl")))?;
-        f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())
+        f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())?;
+        f.sync_all()
     }
 
     /// The ids a month's file has a pass's line for, read once a pass
@@ -258,16 +268,22 @@ impl Store {
         Ok(seen.get(&month).is_some_and(|ids| ids.contains(id)))
     }
 
-    fn kept_back(&self) -> BTreeMap<String, i64> {
+    fn kept_back(&self, age: i64) -> BTreeMap<String, i64> {
         fs::read(self.dir.join(KEPT_BACK))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<KeptBack>(&b).ok())
+            .filter(|k| k.age == age)
+            .map(|k| k.jobs)
             .unwrap_or_default()
     }
 
-    fn keep_back(&self, kept: &BTreeMap<String, i64>) -> io::Result<()> {
+    fn keep_back(&self, age: i64, jobs: &BTreeMap<String, i64>) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        crate::swap(&self.dir.join(KEPT_BACK), &serde_json::to_string(kept)?)
+        let body = serde_json::to_string(&KeptBack {
+            age,
+            jobs: jobs.clone(),
+        })?;
+        crate::swap(&self.dir.join(KEPT_BACK), &body)
     }
 }
 
@@ -391,7 +407,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
             .ok_or("could not list the job units that are up")?,
         inbox: inbox_jobs(cfg)?,
     };
-    let was = store.kept_back();
+    let was = store.kept_back(age);
     // The pass's lines, by month, read once a pass.
     let mut seen = BTreeMap::new();
     let mut kept_back = BTreeMap::new();
@@ -450,7 +466,9 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
         }
     }
     if !dry {
-        store.keep_back(&kept_back).map_err(|e| e.to_string())?;
+        store
+            .keep_back(age, &kept_back)
+            .map_err(|e| e.to_string())?;
     }
     Ok(report)
 }

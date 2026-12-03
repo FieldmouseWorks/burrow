@@ -3,11 +3,32 @@
 //! builds of the same tree from different commits are different store
 //! paths, and the stamp alone doesn't say which commits are live.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::follow::IN_SLOT;
+use crate::limit::Limit;
 use crate::{Config, last_line};
+
+/// The word `heavy` runs a toplevel build through when the run has a work
+/// limit: announces [`IN_SLOT`] on stdout, then execs `nix` with the rest.
+pub const IN_SLOT_RUN: &str = "in-slot";
+
+/// Announces that the heavy slot has been acquired, then execs `nix` with
+/// `args`.
+pub fn in_slot_run(args: &[OsString]) -> u8 {
+    if let Err(e) = writeln!(std::io::stdout(), "{IN_SLOT}") {
+        eprintln!("couldn't say it's in its slot: {e}");
+    }
+    let _ = std::io::stdout().flush();
+    let e = Command::new("nix").args(args).exec();
+    eprintln!("nix: {e}");
+    127
+}
 
 /// What the machine runs, as a run found it when it began: the system
 /// (`current`, a store path) and the commit it's stamped with, when that's
@@ -76,7 +97,12 @@ pub enum Build {
 /// starts when the disk runs low, can take it away in between (it did on
 /// 2026-11-23, and the switch found no system there).
 pub fn build(cfg: &Config) -> Option<String> {
-    match build_checked(cfg) {
+    build_in(cfg, None)
+}
+
+/// [`build`], handing any wait for a `heavy` slot back to `limit`.
+pub(crate) fn build_in(cfg: &Config, limit: Option<&Limit>) -> Option<String> {
+    match build_checked_in(cfg, limit) {
         Build::Ok(path) => Some(path),
         Build::Failed | Build::DaemonLost => None,
     }
@@ -84,6 +110,11 @@ pub fn build(cfg: &Config) -> Option<String> {
 
 /// [`build`], distinguishing a `nix-daemon` disconnect from a flake failure.
 pub fn build_checked(cfg: &Config) -> Build {
+    build_checked_in(cfg, None)
+}
+
+/// [`build_checked`], handing any wait for a `heavy` slot back to `limit`.
+pub(crate) fn build_checked_in(cfg: &Config, limit: Option<&Limit>) -> Build {
     let log_path = cfg.state.join("logs/build.log");
     let Ok(log) =
         File::create(&log_path).map_err(|e| eprintln!("{}: logs/build.log: {e}", cfg.update))
@@ -95,12 +126,20 @@ pub fn build_checked(cfg: &Config) -> Build {
         cfg.work.display(),
         cfg.configuration
     );
-    match last_line(
-        nix(cfg, log)
-            .args(["build", "-L", "--print-out-paths", "--out-link"])
-            .arg(built(cfg))
-            .arg(&toplevel)
-            .output(),
+    let out_link = built(cfg);
+    let out_link_s = out_link.to_string_lossy();
+    match run_nix_build(
+        cfg,
+        limit,
+        log,
+        &[
+            "build",
+            "-L",
+            "--print-out-paths",
+            "--out-link",
+            &out_link_s,
+            &toplevel,
+        ],
     ) {
         Some(path) => Build::Ok(path),
         None if daemon_lost(&log_path) => Build::DaemonLost,
@@ -143,6 +182,10 @@ pub fn built(cfg: &Config) -> PathBuf {
 /// only there.) A comparison that can't be made, HEAD unread or the build
 /// failed, is no.
 pub fn same_as_running(cfg: &Config, run: &Running) -> bool {
+    same_as_running_in(cfg, None, run)
+}
+
+pub(crate) fn same_as_running_in(cfg: &Config, limit: Option<&Limit>, run: &Running) -> bool {
     let Ok(head) = cfg.git(&["rev-parse", "HEAD"]) else {
         return false;
     };
@@ -166,8 +209,11 @@ pub fn same_as_running(cfg: &Config, run: &Running) -> bool {
         work = cfg.work.display(),
         config = cfg.configuration,
     );
-    let out = nix(cfg, log)
-        .args([
+    let out = run_nix_build(
+        cfg,
+        limit,
+        log,
+        &[
             "build",
             "--impure",
             "--no-link",
@@ -175,9 +221,9 @@ pub fn same_as_running(cfg: &Config, run: &Running) -> bool {
             "--print-out-paths",
             "--expr",
             &expr,
-        ])
-        .output();
-    last_line(out).is_some_and(|out| out == run.current)
+        ],
+    );
+    out.is_some_and(|out| out == run.current)
 }
 
 /// Whether main, `main` and checked out, is what runs: the system stamped
@@ -186,9 +232,13 @@ pub fn same_as_running(cfg: &Config, run: &Running) -> bool {
 /// a run's record of what it put live says nothing once anyone has switched
 /// since (a rollback, or a trial boot that fell back).
 pub fn main_runs(cfg: &Config, run: &Running, main: &str) -> bool {
+    main_runs_in(cfg, None, run, main)
+}
+
+pub(crate) fn main_runs_in(cfg: &Config, limit: Option<&Limit>, run: &Running, main: &str) -> bool {
     run.rev.as_deref() == Some(main)
         || (cfg.recorded("deployed-main") == main && cfg.recorded("deployed") == run.current)
-        || same_as_running(cfg, run)
+        || same_as_running_in(cfg, limit, run)
 }
 
 /// Whether `new`, HEAD's system, runs already, and if so what to do with it.
@@ -202,7 +252,17 @@ pub fn main_runs(cfg: &Config, run: &Running, main: &str) -> bool {
 /// What runs already is put up only once HOST-update put that system live
 /// itself (its record in `deployed`).
 pub fn runs_already(cfg: &Config, run: &Running, new: &str, made: bool) -> Option<Already> {
-    if new != run.current && !(made && same_as_running(cfg, run)) {
+    runs_already_in(cfg, None, run, new, made)
+}
+
+pub(crate) fn runs_already_in(
+    cfg: &Config,
+    limit: Option<&Limit>,
+    run: &Running,
+    new: &str,
+    made: bool,
+) -> Option<Already> {
+    if new != run.current && !(made && same_as_running_in(cfg, limit, run)) {
         return None;
     }
     Some(if !made {
@@ -261,11 +321,49 @@ pub fn was_main(cfg: &Config, run: &Running, main: &str) -> bool {
             .is_ok()
 }
 
-/// nix as the user, its stderr to `log`.
-fn nix(cfg: &Config, log: File) -> Command {
-    let mut c = cfg.run_as_user("nix");
-    c.stdin(Stdio::null()).stderr(log);
-    c
+/// Runs `nix` with `args` as the user, its stderr to `log`, taking a `heavy`
+/// slot (`--first`, matching `check.rs`) when the machine has them (#1607).
+/// When `limit` is given, waiting for the slot is handed back to the work
+/// limit via [`IN_SLOT_RUN`].
+fn run_nix_build(cfg: &Config, limit: Option<&Limit>, log: File, args: &[&str]) -> Option<String> {
+    match (&cfg.heavy, limit) {
+        (Some(heavy), Some(limit)) => {
+            let mut c = cfg.run_as_user(heavy);
+            let mut child = c
+                .args(["--first", "--"])
+                .arg(&cfg.program)
+                .arg(IN_SLOT_RUN)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(log)
+                .spawn()
+                .ok()?;
+            let said = child.stdout.take().and_then(|s| limit.wait(s))?;
+            let mut last = None;
+            for line in said.lines() {
+                let Ok(line) = line else { break };
+                if !line.is_empty() {
+                    last = Some(line);
+                }
+            }
+            let status = child.wait().ok()?;
+            status.success().then_some(last).flatten()
+        }
+        (Some(heavy), None) => {
+            let mut c = cfg.run_as_user(heavy);
+            c.args(["--first", "--", "nix"])
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(log);
+            last_line(c.output())
+        }
+        (None, _) => {
+            let mut c = cfg.run_as_user("nix");
+            c.args(args).stdin(Stdio::null()).stderr(log);
+            last_line(c.output())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -64,14 +64,14 @@ let
     inherit gh;
     owners = [ "sam" "kim" ];
     anchorRepo = "sam/homelab";
-    reviewers = [ "steward[bot]" ];
+    reviewers = [ { login = "steward[bot]"; id = 2; } ];
   };
 in
 pkgs.testers.runNixOSTest {
   name = "ledger";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = ledger;
     # The test starts the full pass more often than systemd's start limit
     # lets a unit start.
@@ -83,7 +83,7 @@ pkgs.testers.runNixOSTest {
   };
   # The same, as the machine's own App, with GitHub's App API a stand-in.
   nodes.app = { lib, ... }: {
-    imports = [ self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger self.nixosModules.github ];
     burrow.github = {
       apps.workers = {
         id = 7; accountId = 8;
@@ -123,10 +123,10 @@ pkgs.testers.runNixOSTest {
         assert calls() == ["init", "sync sam/a", "sync sam/a"], calls()
 
     with subtest("only the steward's App's word is its, never the token's own login"):
-        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]\n"
+        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]:2\n"
 
     with subtest("the connector's posts are the reviewer's word, recorded unattested"):
-        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]\n"
+        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]:199175422\n"
         # In the connector's own protocol, which cn's default isn't.
         assert machine.succeed("cat /tmp/cn-review-adapter") == "codex\n"
 

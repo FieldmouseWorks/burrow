@@ -7,9 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+burrow-fix = { path = "../burrow-fix" }
 burrow-github = { path = "../burrow-github" }
 burrow-process = { path = "../burrow-process" }
-burrow-upkeep = { path = "../burrow-upkeep" }
 rustix = { version = "1.1.6", features = ["net", "process"] }
 serde.workspace = true
 serde_json.workspace = true

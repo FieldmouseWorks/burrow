@@ -179,7 +179,8 @@ pub fn handed() -> io::Result<TcpListener> {
 }
 
 /// Serve each request on `listener` with `handle`, a thread a connection,
-/// from a thread of its own, taking none once `taken` is stopped. Returns
+/// as many at once as `taken` takes (the rest wait on the socket), from a
+/// thread of its own, taking none once `taken` is stopped. Returns
 /// the port it listens on, and that thread, which ends only in a panic: the
 /// service is no use without it (`supervise`).
 pub fn serve(
@@ -406,6 +407,43 @@ pub mod tests {
         let start = "POST /k HTTP/1.1\r\nX: ";
         let long = format!("{start}{}", "a".repeat(64 * 1024 + 4 - start.len()));
         assert_eq!(send(port, &[long.as_bytes()]), 431);
+    }
+
+    // No more connections are served at once than its Taken takes: the
+    // next waits on the socket, not on a thread (and a body) of its own,
+    // until one is answered. (A burst once had a thread each, unbounded.)
+    #[test]
+    fn connections_at_once_are_capped() {
+        let (entered, inside) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let (port, _) = super::serve(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            Arc::new(move |_| {
+                entered.send(()).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                202
+            }),
+            Taken::at_most(2),
+        )
+        .unwrap();
+        let clients: Vec<_> = (0..3)
+            .map(|_| thread::spawn(move || post(port, "/k", b"", &[])))
+            .collect();
+        let wait = Duration::from_secs(10);
+        inside.recv_timeout(wait).unwrap();
+        inside.recv_timeout(wait).unwrap();
+        assert!(
+            inside.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a third was served beside two unanswered"
+        );
+        go.send(()).unwrap();
+        inside.recv_timeout(wait).unwrap();
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        for c in clients {
+            assert_eq!(c.join().unwrap(), 202);
+        }
     }
 
     // A connection that can't get a thread is dropped, and the listener

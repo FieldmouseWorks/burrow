@@ -23,7 +23,7 @@ pkgs.testers.runNixOSTest {
 
   nodes = {
     machine = {
-      imports = [ self.nixosModules.dashboard ];
+      imports = [ (import ./pipeline-on.nix { }) self.nixosModules.dashboard ];
       burrow.dashboard = {
         enable = true;
         inherit host port;

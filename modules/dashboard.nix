@@ -146,6 +146,7 @@ in
     environment.systemPackages = [ dashboard ];
 
     systemd.services.${account} = {
+      burrow.pipeline.layer = "essential";
       description = "The machine's dashboard (burrow.dashboard)";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
@@ -189,6 +190,7 @@ in
     # The tailnet's way in: HTTPS on the ts.net name, to localhost. tailscaled
     # keeps it, so this sets it at each start and takes it away at stop.
     systemd.services."${account}-serve" = lib.mkIf cfg.serve.enable {
+      burrow.pipeline.layer = "essential";
       description = "The dashboard on the tailnet (tailscale serve)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "tailscaled.service" "${account}.service" ];

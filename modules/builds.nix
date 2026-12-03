@@ -1,4 +1,4 @@
-# builds: the machine's build store (docs/gate-design.md, "One build store,
+# builds: the machine's build store (docs/CANON.md, "One build store,
 # written by whoever may sign"), a Nix binary cache nginx serves as files,
 # at https://HOST/PATH, signed with the machine's own key.
 #
@@ -203,6 +203,7 @@ in
     ];
 
     systemd.services."${account}-init" = {
+      burrow.pipeline.layer = "essential";
       description = "The build store's directories, and its key on first start";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
@@ -219,6 +220,7 @@ in
     # sockets.target, before the init service can run (it comes after
     # basic.target): each door waits for it instead.
     systemd.sockets.${account} = {
+      burrow.pipeline.layer = "train";
       description = "The build store's door";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ socket ];
@@ -234,6 +236,7 @@ in
     # nginx's check of an upload's head, before it takes the body: quick,
     # and with nothing of the store's to write.
     systemd.sockets."${account}-admit" = {
+      burrow.pipeline.layer = "train";
       description = "The build store's check of an upload's token";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ admitSocket ];
@@ -247,6 +250,7 @@ in
     };
 
     systemd.services."${account}-admit@" = {
+      burrow.pipeline.layer = "train";
       description = "A check of an upload's token";
       serviceConfig = hardening // {
         ExecStart = "${lib.getExe package} admit ${configFile}";
@@ -260,6 +264,7 @@ in
     };
 
     systemd.services."${account}@" = {
+      burrow.pipeline.layer = "train";
       description = "An upload to the build store";
       requires = [ "${account}-init.service" ];
       after = [ "${account}-init.service" ];
@@ -347,5 +352,6 @@ in
     # fetched/ missing, systemd would refuse to start nginx and every site
     # on it would go down; this way only the store's fetch log is lost.
     systemd.services.nginx.serviceConfig.ReadWritePaths = [ "-${cfg.dir}/fetched" ];
+    systemd.services.nginx.burrow.pipeline.layer = "essential";
   };
 }

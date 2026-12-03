@@ -114,6 +114,7 @@ in
       wake = "${dir}/wake.json";
     };
     systemd.services.burrow-watchdog = {
+      burrow.pipeline.layer = "jobs";
       description = "burrow-watchdog: take what has stopped moving a step further";
       path = [ config.burrow.tools.proj ];
       serviceConfig = {

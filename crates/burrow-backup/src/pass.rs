@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::mounts::Mounts;
 use crate::{
-    Config, Run, age, backup_flags, drill, exit_code, hold, local, lock_path, now, private_state,
-    rclone, read, remove, snapshot, stamp, tail, upkeep, write, zfs,
+    Config, Run, age, backup_flags, child, drill, exit_code, hold, local, lock_path, now,
+    private_state, rclone, read, remove, snapshot, stamp, tail, upkeep, write, zfs,
 };
 
 /// What state/last.json keeps of the newest backup.
@@ -100,12 +100,15 @@ pub fn pass(run: &Run) -> Result<(), String> {
             cfg.snapshots, cfg.stale_after
         ));
     }
-    let _ = run
-        .restic()
-        .args(["unlock", "-q"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Err(e) = child::status(
+        run.restic()
+            .args(["unlock", "-q"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+        cfg.command_timeout(),
+    ) {
+        return Err(format!("restic unlock: {e}"));
+    }
     if last.as_deref() != Some(snap.as_str()) {
         back_up(run, last.as_deref(), &snap, created)?;
     }
@@ -122,23 +125,21 @@ pub fn pass(run: &Run) -> Result<(), String> {
 fn back_up(run: &Run, last: Option<&str>, snap: &str, created: i64) -> Result<(), String> {
     let cfg = run.cfg;
     let state = &cfg.state;
-    let opened = run
-        .restic()
-        .args(["cat", "config"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|e| format!("restic: {e}"))?;
+    let opened = child::output(
+        run.restic().args(["cat", "config"]).stdin(Stdio::null()),
+        cfg.command_timeout(),
+    )
+    .map_err(|e| format!("restic cat config: {e}"))?;
     match exit_code(opened.status) {
         0 => {}
         // No repository there yet.
         10 => {
-            let made = run
-                .restic()
-                .args(["init", "-q"])
-                .stdin(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let made = child::status(
+                run.restic().args(["init", "-q"]).stdin(Stdio::null()),
+                cfg.command_timeout(),
+            )
+            .map_err(|e| format!("couldn't create the repository at {} ({e})", cfg.repository))?
+            .success();
             if !made {
                 return Err(format!(
                     "couldn't create the repository at {}",
@@ -168,10 +169,12 @@ fn back_up(run: &Run, last: Option<&str>, snap: &str, created: i64) -> Result<()
     cmd.extend([cfg.host.as_str(), "--tag", snap, "--time", &local(created)].map(OsString::from));
     cmd.extend(backup_flags(cfg));
     cmd.extend(mounts.paths().into_iter().map(OsString::from));
-    let out = snapshot::command(run, snap, None, &cmd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("unshare: {e}"))?;
+    let out = child::output(
+        snapshot::command(run, snap, None, &cmd).stdin(Stdio::null()),
+        cfg.transfer_timeout(),
+    )
+    .inspect_err(|_| let_go())
+    .map_err(|e| format!("restic backup of {snap}: {e}"))?;
     let summary = drill::summary(&out.stdout);
     let Some(summary) = summary.filter(|_| out.status.success()) else {
         let_go();
@@ -241,7 +244,9 @@ pub fn failed(run: &Run, why: &str) {
         eprintln!("{e}");
     }
     let job = state.join("job");
-    if let Some(proj) = &cfg.proj
+    let can_spawn_job = cfg.proj.is_some() && cfg.jobs_allowed();
+    if can_spawn_job
+        && let Some(proj) = &cfg.proj
         && job_due(&job, SystemTime::now())
     {
         hand_over(run, proj, &task(cfg, why), &job);
@@ -250,8 +255,8 @@ pub fn failed(run: &Run, why: &str) {
         .ok()
         .and_then(|b| serde_json::from_slice::<Last>(&b).ok())
         .map_or(0, |l| l.epoch);
-    if owner_hears(cfg, last, now) {
-        let (title, body) = notice(cfg, last, why);
+    if owner_hears(cfg, can_spawn_job, last, now) {
+        let (title, body) = notice(cfg, can_spawn_job, last, why);
         if let Err(e) = notify(run, &["open", "backup", &title, &body]) {
             eprintln!("{e}");
         }
@@ -274,26 +279,26 @@ fn job_due(job: &Path, now: SystemTime) -> bool {
     }
 }
 
-/// Whether the owner hears of a failure: at once with no proj, and with it
-/// once the newest copy off the box (`last`, 0 for none) is staleAfter
-/// hours old.
-fn owner_hears(cfg: &Config, last: i64, now: i64) -> bool {
-    cfg.proj.is_none() || stale(cfg, last, now)
+/// Whether the owner hears of a failure: at once when no Claude job may run
+/// (no proj, or pipeline level below `jobs` / unreadable), and with one once
+/// the newest copy off the box (`last`, 0 for none) is staleAfter hours old.
+fn owner_hears(cfg: &Config, can_spawn_job: bool, last: i64, now: i64) -> bool {
+    !can_spawn_job || stale(cfg, last, now)
 }
 
 /// Whether what's from `then` is staleAfter hours old at `now`.
-fn stale(cfg: &Config, then: i64, now: i64) -> bool {
+pub(crate) fn stale(cfg: &Config, then: i64, now: i64) -> bool {
     now - then >= cfg.stale_after as i64 * 3600
 }
 
 /// The owner's notice: its title and body.
-fn notice(cfg: &Config, last: i64, why: &str) -> (String, String) {
+fn notice(cfg: &Config, can_spawn_job: bool, last: i64, why: &str) -> (String, String) {
     let from = if last == 0 {
         "never".to_owned()
     } else {
         stamp(last)
     };
-    let job = if cfg.proj.is_some() {
+    let job = if can_spawn_job {
         " A Claude job has it (`proj status`)."
     } else {
         ""
@@ -377,6 +382,19 @@ mod tests {
         crate::lock(path).unwrap().1
     }
 
+    /// Another test thread running `fork()` before `execve()` can briefly
+    /// duplicate this thread's lock fd before `O_CLOEXEC` closes it; wait
+    /// briefly after `serially` drops the lock so concurrent forks settle.
+    fn wait_lock_free(path: &Path) -> bool {
+        (0..100).any(|_| {
+            if lock_is_free(path) {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+            false
+        })
+    }
+
     /// What `serially` reports with `cfg` and a `pass` that fails or not:
     /// each thing it said, and whether the lock was held as it said it.
     fn reported(
@@ -409,14 +427,14 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].0.contains("can't read rclone's config"), "{said:?}");
         assert!(said[0].1, "rclone's failure was reported unlocked");
-        assert!(lock_is_free(&lock), "let go after the report");
+        assert!(wait_lock_free(&lock), "let go after the report");
 
         // The pass fails.
         std::fs::write(state.join("secret.conf"), "[offsite]\n").unwrap();
         let (ok, said) = reported(&cfg, &lock, Err("the pass".to_owned()));
         assert!(!ok);
         assert_eq!(said, [("the pass".to_owned(), true)]);
-        assert!(lock_is_free(&lock));
+        assert!(wait_lock_free(&lock));
 
         // The state can't be made private: a file where it should be.
         let file = dir.path().join("a-file");
@@ -446,7 +464,7 @@ mod tests {
         );
         assert!(ok);
         assert!(held.get(), "the pass ran unlocked");
-        assert!(lock_is_free(&lock));
+        assert!(wait_lock_free(&lock));
     }
 
     #[test]
@@ -531,23 +549,23 @@ mod tests {
     fn the_owner_hears_once_the_copy_off_the_box_is_stale() {
         let mut cfg = crate::config::for_tests(Path::new("/s"));
         let now = 1_700_000_000;
-        assert!(!owner_hears(&cfg, now - 6 * 3600 + 1, now));
-        assert!(owner_hears(&cfg, now - 6 * 3600, now));
-        assert!(owner_hears(&cfg, 0, now), "never backed up");
+        assert!(!owner_hears(&cfg, true, now - 6 * 3600 + 1, now));
+        assert!(owner_hears(&cfg, true, now - 6 * 3600, now));
+        assert!(owner_hears(&cfg, true, 0, now), "never backed up");
         cfg.proj = None;
-        assert!(owner_hears(&cfg, now, now), "no job to hand it to");
+        assert!(owner_hears(&cfg, false, now, now), "no job to hand it to");
     }
 
     #[test]
     fn the_notice_and_the_task_say_what_failed() {
         let mut cfg = crate::config::for_tests(Path::new("/var/lib/burrow/backup"));
-        let (title, body) = notice(&cfg, 0, "restic backup of s exited 1: x");
+        let (title, body) = notice(&cfg, true, 0, "restic backup of s exited 1: x");
         assert_eq!(title, "box's off-site backup is behind");
         assert_eq!(
             body,
             "The newest copy off box is from never. The last run said: restic backup of s exited 1: x\n\n`box-backup status` on box shows more. A Claude job has it (`proj status`)."
         );
-        let (_, body) = notice(&cfg, 1_700_000_000, "why");
+        let (_, body) = notice(&cfg, true, 1_700_000_000, "why");
         assert!(
             body.starts_with(&format!(
                 "The newest copy off box is from {}. ",
@@ -557,7 +575,7 @@ mod tests {
         );
         cfg.proj = None;
         assert!(
-            notice(&cfg, 0, "why")
+            notice(&cfg, false, 0, "why")
                 .1
                 .ends_with("`box-backup status` on box shows more.")
         );
@@ -565,6 +583,136 @@ mod tests {
             task(&cfg, "why"),
             "box-backup, the off-site backup, failed on box: why\n\nThe journal has the rest (journalctl -u box-backup). Find the cause and fix it for good: in this flake if it's the machine's config, upstream in burrow (modules/backup.nix, crates/burrow-backup) if it's the module. `box-backup status` shows where it stands and `sudo systemctl start box-backup` runs it again (remove /var/lib/burrow/backup/maintained first to redo the day's prune, check and drill). Never forget, prune or delete anything in the repository by hand, and never remove or re-create it: it's the only copy off the box. If it needs Sam (a login only they can renew, say), say exactly what."
         );
+    }
+
+    #[test]
+    fn failures_fall_back_to_notify_only_when_pipeline_is_below_jobs_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let runuser_log = dir.path().join("runuser.log");
+        let notify_log = dir.path().join("notify.log");
+        burrow_test::executable(
+            bin.join("runuser"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >>{}\necho job-99\n",
+                runuser_log.display()
+            ),
+        );
+        let notify_bin = bin.join("box-notify");
+        burrow_test::executable(
+            &notify_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >>{}\n",
+                notify_log.display()
+            ),
+        );
+
+        let write_fresh_last = |state: &Path| {
+            let last = Last {
+                time: stamp(now()),
+                epoch: now(),
+                snapshot: "snap-1".into(),
+                id: Value::String("abc".into()),
+                files: Value::from(1),
+                bytes: Value::from(1),
+                added: Value::from(1),
+            };
+            std::fs::write(
+                state.join("last.json"),
+                serde_json::to_string(&last).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // The switch as `settings pipeline LEVEL` writes it, its level L.
+        const LEVEL: &str = r#"{"layer":"L","updatedAt":0,"actor":"sam","reason":"","drain":true}"#;
+        // Missing, corrupt, and every layer below `jobs` run notify-only
+        // without spawning `proj`.
+        for (case, content) in [
+            ("missing", None),
+            ("corrupt", Some("{bad".to_owned())),
+            ("off", Some(LEVEL.replace("L", "off"))),
+            ("train", Some(LEVEL.replace("L", "train"))),
+            ("proofs", Some(LEVEL.replace("L", "proofs"))),
+            ("review", Some(LEVEL.replace("L", "review"))),
+        ] {
+            let state = dir.path().join(format!("state-{case}"));
+            std::fs::create_dir_all(&state).unwrap();
+            write_fresh_last(&state);
+            let pipeline = dir.path().join(format!("pipeline-{case}.json"));
+            if let Some(body) = content {
+                std::fs::write(&pipeline, body).unwrap();
+            }
+            let _ = std::fs::remove_file(&runuser_log);
+            let _ = std::fs::remove_file(&notify_log);
+
+            let mut cfg = crate::config::for_tests(&state);
+            cfg.path = bin.display().to_string();
+            cfg.notify = notify_bin.clone();
+            cfg.pipeline = pipeline;
+            let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
+            failed(&run, "boom");
+
+            assert!(!runuser_log.exists(), "{case}: proj job must not spawn");
+            assert!(!state.join("job").exists(), "{case}: no job file");
+            let notified = std::fs::read_to_string(&notify_log).unwrap();
+            assert!(notified.contains("open backup"), "{case}: {notified}");
+            assert!(
+                !notified.contains("A Claude job has it"),
+                "{case}: {notified}"
+            );
+        }
+
+        // At `jobs`, a proj job spawns and a fresh backup does not page yet.
+        let state = dir.path().join("state-jobs");
+        std::fs::create_dir_all(&state).unwrap();
+        write_fresh_last(&state);
+        let pipeline = dir.path().join("pipeline-jobs.json");
+        std::fs::write(&pipeline, LEVEL.replace("L", "jobs")).unwrap();
+        let _ = std::fs::remove_file(&runuser_log);
+        let _ = std::fs::remove_file(&notify_log);
+        let mut cfg = crate::config::for_tests(&state);
+        cfg.path = bin.display().to_string();
+        cfg.notify = notify_bin.clone();
+        cfg.pipeline = pipeline;
+        let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
+        failed(&run, "boom");
+
+        assert!(runuser_log.exists(), "jobs layer must spawn proj");
+        assert_eq!(
+            std::fs::read_to_string(state.join("job")).unwrap(),
+            "job-99\n"
+        );
+        assert!(
+            !notify_log.exists(),
+            "fresh backup defers notice when proj runs"
+        );
+    }
+
+    #[test]
+    fn hung_restic_unlock_times_out_instead_of_hanging_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let snap_time = now();
+        burrow_test::executable(
+            bin.join("zfs"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *userrefs*) exit 0 ;;\n  *creation*) printf 'rpool/safe/data@autosnap_1_hourly\\t{snap_time}\\n' ;;\nesac\n"
+            ),
+        );
+        burrow_test::executable(bin.join("restic"), "#!/bin/sh\nexec sleep 60\n");
+
+        let mut cfg = crate::config::for_tests(&state);
+        cfg.rclone_config_file = None;
+        cfg.path = bin.display().to_string();
+        cfg.command_timeout_secs = 1;
+        let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
+        let err = pass(&run).unwrap_err();
+        assert!(err.contains("restic unlock: timed out"), "{err}");
     }
 
     #[test]

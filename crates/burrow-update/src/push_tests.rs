@@ -159,3 +159,21 @@ fn it_gives_up_once_main_moved_three_times_or_cant_be_fetched() {
     );
     assert_eq!(m.recorded("deployed-main"), None);
 }
+
+#[test]
+fn rebased_build_hands_slot_wait_back_to_work_limit() {
+    let mut m = Machine::new();
+    m.cfg.heavy = Some(crate::testing::bin().join("heavy"));
+    m.bump("one-slot");
+    m.lands_before_pushes(1);
+    fs::write(m.home("in-slot"), "sleep 0.2").unwrap();
+    let limit = Limit::begin(&m.cfg).ok().unwrap();
+    assert_eq!(push_main_in(&m.cfg, Some(&limit)), Ok(()));
+    assert!(
+        limit.waited() >= std::time::Duration::from_millis(150),
+        "waited {:?}",
+        limit.waited()
+    );
+    assert!(m.kept("nix.log").starts_with("slot taken\n"));
+    assert_eq!(m.main_has("flake.lock"), "one-slot");
+}

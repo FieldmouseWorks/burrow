@@ -37,9 +37,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod request;
+mod schedule;
 mod start;
 
 pub(crate) use request::Request;
+pub(crate) use schedule::Schedule;
 #[cfg(test)]
 mod locking_tests;
 
@@ -146,7 +148,7 @@ impl<'a> Job<'a> {
             return Ok(());
         }
         let root = self.file(JobFile::Unstarted);
-        fs::create_dir_all(&root)?;
+        crate::state_reads::directory(&root)?;
         let attempt = tempfile::Builder::new()
             .prefix("attempt-")
             .tempdir_in(root)?

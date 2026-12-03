@@ -58,6 +58,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         # Where the fixing role's route and its engine's offers are kept: the
         # plugin describes itself by them.
         settings = config.burrow.settings.effective;
@@ -130,10 +132,13 @@ in
       message = "burrow.autoland.plugins.job: a stuck-role job opens a PR's follow-up issue as the machinery's App, and the broker takes no issue anyone else opened for one, so it needs burrow.github.machineApp.";
     }];
 
+    burrow.proj.layerUnits."burrow-fix.service" = "proofs";
+
     systemd.tmpfiles.rules = [ "d ${stateDir}/fix 0700 ${user} - -" ];
     environment.etc.${etcConfig}.source = configFile;
 
     systemd.services.burrow-fix = {
+      burrow.pipeline.layer = "proofs";
       description = "Conary's fix broker: the flow's fixes and stuck-role jobs, as proj jobs";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each

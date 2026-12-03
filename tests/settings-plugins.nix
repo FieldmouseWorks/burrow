@@ -81,7 +81,7 @@ pkgs.testers.runNixOSTest {
   name = "settings-plugins";
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.proj
+      (import ./pipeline-on.nix { }) self.nixosModules.proj
       ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; })
     ];
     burrow.claude.package = pkgs.hello;

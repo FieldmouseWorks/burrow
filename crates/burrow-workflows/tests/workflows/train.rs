@@ -13,7 +13,7 @@
 use yaml_serde::Value;
 
 use crate::expr::{Ctx, V, condition, value};
-use crate::harness::{Scratch, script, step, workflow, yaml};
+use crate::harness::{Scratch, read, repo_file, script, step, workflow, write, yaml};
 
 const CALLER: &str = ".github/workflows/flake.yml";
 const RETARGET: &str = ".github/workflows/flake-retarget.yml";
@@ -21,8 +21,8 @@ const RETARGET: &str = ".github/workflows/flake-retarget.yml";
 /// `trainRequire` and `trainNegative`).
 const GATE: &str = "train / check";
 const NEGATIVE: &str = "train / negative";
-/// The shared workflow as main has it.
-const MAINS: &str = "FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main";
+/// The shared workflow prefix that `train` pins to a commit SHA on main (I7).
+const TRAIN_WORKFLOW_PREFIX: &str = "FieldmouseWorks/burrow/.github/workflows/flake-check.yml@";
 
 /// A run of the caller: its event, the pushed ref or the PR's base.
 struct Run {
@@ -320,9 +320,18 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
 fn the_train_gate_is_the_whole_gate_from_mains_copy() {
     let wf = workflow(CALLER);
     let (check, train) = (&wf["jobs"]["check"], &wf["jobs"]["train"]);
-    // Signed by the workflow at a commit on main, which is all Conary counts:
-    // a candidate's own copy (`./`) is a branch's.
-    assert_eq!(train["uses"], MAINS);
+    // Signed by the workflow pinned to a 40-char commit SHA on main (never
+    // a mutable @main ref or a branch's `./` copy). Provenance of that SHA on
+    // `main` is enforced against GitHub by `.github/workflows/house.yml`'s
+    // `train-pin` step because Nix-sandboxed tests have no git history or network.
+    let train_uses = train["uses"].as_str().expect("train uses");
+    let pin = train_uses
+        .strip_prefix(TRAIN_WORKFLOW_PREFIX)
+        .unwrap_or_else(|| panic!("train must pin {TRAIN_WORKFLOW_PREFIX}<sha>, got {train_uses}"));
+    assert!(
+        pin.len() == 40 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "train workflow ref must be a 40-char lowercase hex commit SHA, got {pin:?}"
+    );
     assert_eq!(check["uses"], "./.github/workflows/flake-check.yml");
     assert_eq!(train["permissions"], check["permissions"]);
     assert_eq!(train["permissions"]["id-token"], "write");
@@ -341,6 +350,82 @@ fn the_train_gate_is_the_whole_gate_from_mains_copy() {
     w.insert("pr-gate".into(), false.into());
     assert_eq!(train["with"], with);
     assert_eq!(train["with"]["legs"], 12);
+}
+
+#[test]
+fn train_pin_provenance_check_holds_house_workflow_to_main_commits() {
+    let house = workflow(".github/workflows/house.yml")["jobs"]["house"].clone();
+    let pin_step = step(&house, "train-pin");
+    assert_eq!(pin_step["shell"], "bash");
+    assert_eq!(pin_step["env"]["GH_TOKEN"], "${{ github.token }}");
+
+    let s = Scratch::default();
+    for path in [CALLER, RETARGET] {
+        write(&s.join(path), &read(&repo_file(path)));
+    }
+    let log = s.join("gh.log");
+    s.stub(
+        "gh",
+        "echo \"$*\" >> \"$GH_LOG\"\n[ -z \"$GH_FAIL\" ] || exit 1\nprintf '%s\\n' \"$STATUS\"\n",
+    );
+
+    let pin = workflow(CALLER)["jobs"]["train"]["uses"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(TRAIN_WORKFLOW_PREFIX)
+        .unwrap()
+        .to_owned();
+    let want_call =
+        format!("api repos/FieldmouseWorks/burrow/compare/{pin}...main?per_page=1 --jq .status");
+
+    for status in ["identical", "ahead"] {
+        let _ = std::fs::remove_file(&log);
+        let ran = s.bash(
+            script(pin_step),
+            s.path(),
+            &[
+                ("GH_TOKEN", "t"),
+                ("GH_LOG", log.to_str().unwrap()),
+                ("GH_FAIL", ""),
+                ("STATUS", status),
+            ],
+        );
+        assert_eq!(ran.code, 0, "{status}: {}", ran.said());
+        let calls: Vec<_> = read(&log).lines().map(str::to_owned).collect();
+        assert_eq!(
+            calls,
+            vec![want_call.clone(), want_call.clone()],
+            "{status}"
+        );
+    }
+
+    for (status, fail) in [("behind", ""), ("diverged", ""), ("identical", "1")] {
+        let ran = s.bash(
+            script(pin_step),
+            s.path(),
+            &[
+                ("GH_TOKEN", "t"),
+                ("GH_LOG", log.to_str().unwrap()),
+                ("GH_FAIL", fail),
+                ("STATUS", status),
+            ],
+        );
+        assert_ne!(ran.code, 0, "status={status} fail={fail} should fail");
+    }
+
+    let mutable = read(&repo_file(CALLER)).replace(&format!("@{pin}"), "@main");
+    write(&s.join(CALLER), &mutable);
+    let ran = s.bash(
+        script(pin_step),
+        s.path(),
+        &[
+            ("GH_TOKEN", "t"),
+            ("GH_LOG", log.to_str().unwrap()),
+            ("GH_FAIL", ""),
+            ("STATUS", "identical"),
+        ],
+    );
+    assert_ne!(ran.code, 0, "@main must be rejected: {}", ran.said());
 }
 
 /// Nothing burrow's gate is called with skips a check: the train counts no

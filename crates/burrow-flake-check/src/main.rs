@@ -8,6 +8,7 @@ mod memory;
 mod negative;
 mod plan;
 mod planner;
+mod reserve;
 mod reuse;
 mod snapshot;
 mod source;

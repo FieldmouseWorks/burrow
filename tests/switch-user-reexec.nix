@@ -19,7 +19,7 @@ pkgs.testers.runNixOSTest {
   node.pkgsReadOnly = false;
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.switch ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.switch ];
     burrow.switch.enable = true;
     # The pipeline's user: its manager runs from boot, as a machine's does.
     users.users.dev = { isNormalUser = true; linger = true; };

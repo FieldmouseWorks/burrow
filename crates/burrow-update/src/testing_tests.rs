@@ -162,7 +162,8 @@ echo "$sys"
 ///   says so), runs HOME/in-slot once when it's there (what happens while it waits: main moving, say), and
 ///   runs what follows `--`.
 /// - burrow-update stands in for the program itself (CARGO_BIN_EXE_ isn't
-///   a unit test's), doing as `vm-test` does with plain git and nix.
+///   a unit test's), doing as `vm-test` does with plain git and nix; with
+///   HOME/vm-test-silent there, it exits 0 without saying its derivation.
 /// - proj logs each call to HOME/proj.log and says its job's id, unless
 ///   HOME/proj-down is there: then it fails. A run under a --key whose job
 ///   is at work (HOME/keys/KEY, `/` as `+`, holds its id) joins it: says
@@ -227,6 +228,11 @@ exec "$@"
             (
                 "burrow-update",
                 r#"#!/bin/sh
+if [ "$1" = in-slot ]; then
+  shift
+  echo "in a slot"
+  exec nix "$@"
+fi
 [ "$1" = vm-test ] && [ $# = 4 ] || exit 9
 work=$2 main=$3 ref=$4
 echo "in a slot"
@@ -237,9 +243,11 @@ drv=$(nix eval --raw "$ref.drvPath")
 rc=$?
 [ $rc -le 128 ] || { echo killed; exit 1; }
 [ $rc = 0 ] || exit 1
+[ ! -e "$HOME/vm-test-silent" ] || exit 0
 echo "drv $drv"
 read -r answer
-[ "$answer" = build ] || exit 0
+[ "$answer" != skip ] || exit 0
+[ "$answer" = build ] || { echo "vm-test: the run's answer was $answer" >&2; exit 3; }
 exec nix build --no-link -L --max-jobs 1 "$drv^*" >&2
 "#,
             ),
@@ -480,6 +488,7 @@ impl Machine {
             project: "homelab".into(),
             app: None,
             train: Some(train()),
+            covers: None,
             origin: d.join("origin.git").to_str().unwrap().into(),
             flake: d.join("operator"),
             group: "users".into(),

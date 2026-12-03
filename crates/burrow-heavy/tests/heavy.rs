@@ -765,5 +765,31 @@ fn nix_builds_get_the_share_and_caller_settings_win() {
         assert!(out.status.success());
         // Nix reads assignments in order: the caller's later values win.
         assert_eq!(text(&out.stdout), format!("{defaults}{caller}"));
+        // Asked for three at once: capped at the share and divided among them.
+        let mut asked = vec!["--nix-jobs", "3"];
+        asked.extend(&args);
+        let out = s.run(&asked);
+        assert!(out.status.success());
+        let jobs = 3u32.min(share);
+        assert_eq!(
+            text(&out.stdout),
+            format!("max-jobs = {jobs}\ncores = {}\n", share / jobs)
+        );
     }
+    // Deterministically force a 2-thread share and confirm --nix-jobs 3 caps to 2.
+    let small = Slots::new(2, 3);
+    let out = small
+        .heavy(&[
+            "--nix-jobs",
+            "3",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$NIX_CONFIG\"",
+        ])
+        .env("OMP_NUM_THREADS", "4")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "max-jobs = 2\ncores = 1\n");
 }

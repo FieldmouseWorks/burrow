@@ -3,7 +3,8 @@
 //! role's `job`. `burrow-fix broker CONFIG`: the broker both forward to.
 use burrow_fix::broker::Broker;
 use burrow_fix::{Config, job_plugin, plugin, proj, stuck_proj};
-use burrow_producer::serve::{Controller, Server};
+use burrow_producer::serve::{Controller, Gate, Server};
+use burrow_settings::pipeline::Layer;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -23,7 +24,14 @@ fn main() -> ExitCode {
                 .answer(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()),
             "broker" => {
                 let controller = Controller::named(&cfg.controller)?;
-                let server = Server::bind(&cfg.socket, controller)
+                // The fix broker is in `proofs`: below it, neither its
+                // re-adoption of the jobs a restart left nor any request.
+                let gate = Gate {
+                    pipeline: cfg.pipeline.clone(),
+                    layer: Layer::Proofs,
+                };
+                gate.admit()?;
+                let server = Server::bind(&cfg.socket, controller, gate)
                     .map_err(|e| format!("{}: {e}", cfg.socket.display()))?;
                 let gh = cfg.gh.clone();
                 let github: burrow_fix::broker::GitHub = Box::new(move || {

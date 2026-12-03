@@ -91,6 +91,17 @@ in
       '';
     };
 
+    nixJobs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 3;
+      description = ''
+        How many derivations a proof's build has Nix build at once in its
+        heavy slot (heavy's `--nix-jobs`, which divides the slot's threads
+        among them): the VM tests a proof runs, side by side. 1 is one at a
+        time, as every heavy run builds.
+      '';
+    };
+
     timeoutMinutes = lib.mkOption {
       type = lib.types.ints.positive;
       default = autoland.proofTimeoutMinutes;
@@ -107,6 +118,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer;
         credential = "proof-key";
         flow = autoland.flowConfigs;
@@ -118,7 +131,18 @@ in
         systemctl = "${config.systemd.package}/bin/systemctl";
         timeout = cfg.timeoutMinutes * 60;
         nix = "${config.nix.package}/bin";
-        heavy = if config.burrow.cpu.enable then [ "${config.burrow.tools.heavy}/bin/heavy" "--" ] else null;
+        # A build's worker holds one slot from its first nix call to its
+        # end (work.rs, `hold`), with nixJobs derivations at once.
+        heavy =
+          if config.burrow.cpu.enable then
+            [
+              "${config.burrow.tools.heavy}/bin/heavy"
+              "--nix-jobs"
+              (toString cfg.nixJobs)
+              "--"
+            ]
+          else
+            null;
         # The unit's own /var/tmp (PrivateTmp, which DynamicUser brings),
         # gone when the unit is: a run's clone and its home.
         trees = "/var/tmp";
@@ -151,6 +175,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    burrow.evalReserve.enable = true;
     assertions = [
       {
         assertion = config.burrow.ledger.enable && flow.controller != null;
@@ -178,6 +203,7 @@ in
     systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
 
     systemd.services.autoland-proof = {
+      burrow.pipeline.layer = "proofs";
       description = "Conary's proof producer: the flow's proofs, run and signed";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each
@@ -203,11 +229,13 @@ in
     # One run's work: its exit, kept until the producer stops it, is the
     # verdict (crates/burrow-proof, work.rs).
     systemd.services."${worker}@" = {
+      burrow.pipeline.layer = "proofs";
       description = "A proof producer's run %i";
       # Its producer, which alone reads how it ended: a run outliving it
       # is no one's.
       bindsTo = [ "autoland-proof.service" ];
-      after = [ "autoland-proof.service" ];
+      after = [ "autoland-proof.service" "burrow-eval-reserve.service" ];
+      wants = [ "burrow-eval-reserve.service" ];
       # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.

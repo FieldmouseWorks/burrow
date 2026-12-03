@@ -20,7 +20,7 @@ let
       self.nixosModules.ledger
       ../examples/machine.nix
       {
-        burrow.ledger = { package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; };
+        burrow.ledger = { package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 124; } ]; };
         burrow.dispatch = {
           enable = true;
           runners = {
@@ -117,6 +117,10 @@ in
   assert lib.assertMsg (freshUnit.serviceConfig.ProtectHome
     && builtins.elem "-/data" freshUnit.serviceConfig.InaccessiblePaths)
     "dispatch: runners must not see host homes or data";
+  assert lib.assertMsg (committed.config.systemd.services ? burrow-eval-reserve
+    && !(builtins.elem "burrow-eval" (freshUnit.serviceConfig.SupplementaryGroups or [ ]))
+    && !(builtins.elem "-/var/lib/burrow-eval" (freshUnit.serviceConfig.ReadWritePaths or [ ])))
+    "dispatch: fresh runners must coordinate through burrow-eval-reserve without direct /var/lib/burrow-eval grants";
   assert lib.assertMsg (deploy == want) "dispatch: ${builtins.toJSON deploy}, not ${builtins.toJSON want}";
   assert lib.assertMsg ((settings committed).deploy.held == wantHeld)
     "dispatch: the flake holds ${builtins.toJSON (settings committed).deploy.held}, not ${builtins.toJSON wantHeld}";

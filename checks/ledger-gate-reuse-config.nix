@@ -12,7 +12,7 @@ let
       self.nixosModules.dispatch
       ../examples/machine.nix
       {
-        burrow.ledger = { enable = true; daemon = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; };
+        burrow.ledger = { enable = true; daemon = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; };
         burrow.events = { host = "example.org"; secretFile = "/run/secrets/burrow-webhook"; };
       }
     ] ++ modules;

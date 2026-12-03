@@ -8,6 +8,7 @@ let
   package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
   settings = {
     overlay = "${stateDir}/settings/overlay.json";
+    pipeline = config.burrow.pipeline.file;
     inherit (cfg) allowed;
     legacyRoles = if config.burrow.proj.enable or false then "${config.users.users.${user}.home}/.config/proj" else null;
     legacyEnginesLock = if (config.burrow.proj.enable or false) && (config.burrow.proj.engines.door.enable or false)
@@ -101,20 +102,23 @@ in {
   config = lib.mkMerge [ {
     burrow.settings = { effective = settings; file = tracked; command = "${package}/bin/burrow-settings"; };
     environment.systemPackages = [ command ];
-    systemd.tmpfiles.rules = [
-      "d ${stateDir}/settings 0755 ${user} - -"
-      "d ${cfg.plugins.dir} 0755 ${user} - -"
-    ];
+    # The settings directory itself is the switch's (pipeline.nix).
+    systemd.tmpfiles.rules = [ "d ${cfg.plugins.dir} 0755 ${user} - -" ];
   } (lib.mkIf cfg.door.enable {
     assertions = [ { assertion = cfg.door.authors != [ ] && cfg.door.repo != ""; message = "The settings door requires a repository and authorized authors."; } ];
     systemd.tmpfiles.rules = [ "d ${stateDir}/settings-door 0700 ${user} - -" ];
-    # This timer is independent of the pipeline and its event dispatcher.
+    # This timer is independent of the pipeline and its event dispatcher:
+    # the switch's own door, essential, so the off switch works with the
+    # pipeline down. Each pass asks GitHub only whether the list changed.
+    burrow.timerReason.burrow-settings-door = "the off switch has to work with the pipeline and its events down; an unchanged list costs a not-modified answer (burrow#1693)";
     systemd.timers.burrow-settings-door = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = { OnBootSec = "10s"; OnUnitInactiveSec = "30s"; };
     };
     systemd.services.burrow-settings-door = {
       description = "Change operational settings without the pipeline";
+      burrow.pipeline.layer = "essential";
       restartIfChanged = false;
       # Oneshot with no Restart= and a 30s timer: don't let systemd's default
       # 5-starts-in-10s limit refuse repeated manual or test invocations.

@@ -88,7 +88,7 @@ fn failed(what: &str) -> impl Fn(Errno) -> Refused + '_ {
 
 /// A path's directory, opened without following a link as its last
 /// component, and its last component; `None` with no such directory.
-fn place(path: &Path) -> Result<Option<(OwnedFd, CString)>, Refused> {
+pub(crate) fn place(path: &Path) -> Result<Option<(OwnedFd, CString)>, Refused> {
     let shown = path.display().to_string();
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(Refused::Refused(format!(
@@ -105,7 +105,7 @@ fn place(path: &Path) -> Result<Option<(OwnedFd, CString)>, Refused> {
     Ok(Some((parent, name)))
 }
 
-fn dir_flags() -> OFlags {
+pub(crate) fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
@@ -264,7 +264,7 @@ fn acl(dir: &OwnedFd) -> Result<bool, Errno> {
 }
 
 /// Make `dir` `owner`'s, with `mode` and no ACL.
-fn own(dir: &OwnedFd, owner: Owner, mode: u32) -> Result<(), Errno> {
+pub(crate) fn own(dir: &OwnedFd, owner: Owner, mode: u32) -> Result<(), Errno> {
     for name in [ACCESS, DEFAULT] {
         match fs::fremovexattr(dir, name) {
             Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
@@ -420,7 +420,7 @@ fn tree(src: &OwnedFd, dst: &OwnedFd, owner: Owner, at: &Path) -> Result<(), Ref
     Ok(())
 }
 
-fn own_file(file: &std::fs::File, owner: Owner, mode: Mode) -> Result<(), Errno> {
+pub(crate) fn own_file(file: &std::fs::File, owner: Owner, mode: Mode) -> Result<(), Errno> {
     fs::fchown(
         file,
         Some(Uid::from_raw(owner.uid)),
@@ -432,13 +432,14 @@ fn own_file(file: &std::fs::File, owner: Owner, mode: Mode) -> Result<(), Errno>
 /// Remove the directory `name` in `parent` and all it holds, never
 /// through a link. One pass: what's made in it meanwhile leaves it there,
 /// and says so.
-fn remove(parent: &OwnedFd, name: &CStr) -> Result<(), Errno> {
+pub(crate) fn remove(parent: &OwnedFd, name: &CStr) -> Result<(), Errno> {
     let dir = match fs::openat(parent, name, dir_flags(), Mode::empty()) {
         Ok(dir) => dir,
         // A link, or a file: the name alone goes.
         Err(Errno::LOOP | Errno::NOTDIR) => return fs::unlinkat(parent, name, AtFlags::empty()),
         Err(e) => return Err(e),
     };
+    let _ = fs::fchmod(&dir, Mode::from_raw_mode(0o700));
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(&dir)? {
         let name = entry?.file_name().to_owned();

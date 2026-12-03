@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 burrow-events = { path = "../burrow-events" }
+burrow-process = { path = "../burrow-process" }
 burrow-watchdog = { path = "../burrow-watchdog" }
 serde.workspace = true
 serde_json.workspace = true

@@ -31,8 +31,15 @@ let
       }
     ];
   };
+  # Refusal and host-mode checks exercise modules/engines/antigravity.nix
+  # rather than the sandbox images; turning burrow.agents off there keeps
+  # NixOS's systemd assertions from re-evaluating every microVM guest on
+  # each extendModules variant.
+  noAgents = machine.extendModules {
+    modules = [ { burrow.agents.enable = pkgs.lib.mkForce false; } ];
+  };
   # `mcp` in capabilities is refused: the plugin hands the CLI no servers.
-  withMcp = machine.extendModules {
+  withMcp = noAgents.extendModules {
     modules = [
       {
         burrow.engines.antigravity.capabilities = [
@@ -47,7 +54,7 @@ let
     !a.assertion
     && pkgs.lib.hasPrefix "burrow.engines.antigravity: `mcp` can't be in capabilities" a.message
   ) withMcp.config.assertions;
-  withHomeFile = machine.extendModules {
+  withHomeFile = noAgents.extendModules {
     modules = [
       {
         burrow.engines.antigravity = {
@@ -99,7 +106,7 @@ let
   badHomePathsRefused = builtins.all (
     bad:
     let
-      badMachine = machine.extendModules {
+      badMachine = noAgents.extendModules {
         modules = [
           {
             burrow.engines.antigravity = {

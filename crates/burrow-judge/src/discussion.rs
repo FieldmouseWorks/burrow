@@ -67,7 +67,9 @@ impl Discussion {
         let said = |c: &ThreadComment| {
             format!(
                 "{} wrote:\n{}\n",
-                c.author.as_deref().unwrap_or("(someone deleted)"),
+                c.author
+                    .as_ref()
+                    .map_or("(someone deleted)", |u| u.login.as_str()),
                 burrow_brief::quote(&c.body)
             )
         };
@@ -98,11 +100,11 @@ impl Discussion {
 /// anyone the flow reads verdicts from is never issued again.
 pub fn highest_generation(
     comments: &[conary_github::api::Comment],
-    authors: &std::collections::BTreeSet<String>,
+    authors: &conary_github::account::Accounts,
 ) -> u64 {
     comments
         .iter()
-        .filter(|c| c.user.as_ref().is_some_and(|u| authors.contains(&u.login)))
+        .filter(|c| authors.has(c.user.as_ref()))
         .flat_map(|c| c.body.as_deref().unwrap_or("").lines())
         .filter_map(|line| {
             let rest = line

@@ -20,18 +20,22 @@
 //! evaluated and realised in a heavy slot. A `Run` recipe is its command line (a program and its
 //! arguments, as the flow's settings give it), in a fresh clone of the
 //! commit, in a fence of its own.
+use crate::blame::{self, Blame};
 use crate::fence::Fence;
+use crate::inputs;
 use crate::plugin::Bench;
 use crate::verdict;
 use conary_github::flow::Recipe;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Condvar, Mutex};
 
 /// A proof that passed, or inputs ready with no slot needed.
 pub const PASSED: u8 = 0;
@@ -84,6 +88,62 @@ pub fn note(bench: Bench, id: &str, text: &str) {
     if let Ok(log) = OpenOptions::new().append(true).open(bench.log(id)) {
         let _ = writeln!(&log, "burrow-proof: {text}");
     }
+}
+
+/// The words a run's worker holds one heavy slot in, from its first nix
+/// call to its end (`heavy ... --`, as the module renders them, with the
+/// machine's `--nix-jobs`): a `Build` recipe's run, on a machine with
+/// heavy, when it isn't `in_slot` already. None: it works as it is, and a
+/// run whose spec doesn't read says so in [`work`].
+pub fn slot(bench: Bench, id: &str, in_slot: bool) -> Option<Vec<String>> {
+    if in_slot {
+        return None;
+    }
+    let heavy = bench.heavy?;
+    let spec: Spec = serde_json::from_slice(&fs::read(bench.run(id).join(SPEC)).ok()?).ok()?;
+    matches!(spec.recipe, Recipe::Build(_)).then(|| heavy.to_vec())
+}
+
+/// A held worker's exits are its own plus this, which neither heavy nor
+/// a shell gives (heavy fails with 1, 2, 75, 126, 127 or a signal's), so
+/// heavy's own failing is never read as the worker's verdict.
+pub const HELD: u8 = 40;
+
+/// What tells a worker it's held, so it exits [`held`].
+pub const HELD_ENV: &str = "BURROW_PROOF_HELD";
+
+/// A worker's exit as it leaves: plus [`HELD`] when [`hold`] started it.
+pub fn held(code: u8, is_held: bool) -> u8 {
+    if is_held { HELD + code } else { code }
+}
+
+/// `exe work CONFIG ID` again, under `heavy` (from [`slot`]), which holds
+/// its slot until that ends: its exit, when it's one of the worker's own
+/// (as [`held`] gives it), and else [`BROKE`] (heavy's own failing, or a
+/// signal), said in its log.
+pub fn hold(bench: Bench, id: &str, heavy: &[String], exe: &Path, config: &Path) -> u8 {
+    let Some((program, words)) = heavy.split_first() else {
+        return BROKE;
+    };
+    let status = Command::new(program)
+        .args(words)
+        .arg(exe)
+        .arg("work")
+        .arg(config)
+        .arg(id)
+        .env(HELD_ENV, "1")
+        .stdin(Stdio::null())
+        .status();
+    let why = match status {
+        Ok(s) => match s.code().and_then(|c| u8::try_from(c).ok()) {
+            Some(c) if (HELD..=HELD + BROKE).contains(&c) => return c - HELD,
+            Some(c) => format!("its heavy slot ended with {c}, not one of its worker's own exits"),
+            None => format!("its heavy slot ended {s}"),
+        },
+        Err(e) => format!("can't take a heavy slot: {e}"),
+    };
+    note(bench, id, &why);
+    BROKE
 }
 
 /// Run `id`'s work on `bench`, each command fenced by `fence`: its exit.
@@ -153,7 +213,13 @@ fn within(cfg: &Worker, id: &str, fence: &mut dyn Fence) -> u8 {
         (Recipe::Build(attr), mode) => match derivation(cfg, &spec, &mirror, attr, &log) {
             Ok(drv) if mode == Mode::Proof => realise(cfg, &drv, &log),
             Ok(drv) => prepare(cfg, &drv, &log),
-            Err(why) => {
+            // The PR's own flake doesn't evaluate: the proof's verdict.
+            // A prepare never gives one; it's ready, and the proof decides.
+            Err((why, Blame::Pr)) if mode == Mode::Proof => {
+                note(&format!("its evaluation failed: {why}"));
+                FAILED
+            }
+            Err((why, _)) => {
                 note(&why);
                 BROKE
             }
@@ -191,38 +257,195 @@ fn nix_program(cfg: &Worker, program: &str) -> PathBuf {
     cfg.nix.unwrap_or(Path::new("/")).join(program)
 }
 
+#[derive(Clone, Copy)]
+struct EvalWatch<'a> {
+    lease: &'a burrow_process::eval_reserve::LeaseGuard,
+    room: &'a (dyn Fn() -> Result<i128, String> + Sync),
+    headroom: i128,
+}
+
+fn watch_eval_pressure(
+    pid: u32,
+    watch: EvalWatch<'_>,
+    state: &(Mutex<bool>, Condvar),
+    peak: &Mutex<i128>,
+    pressure_stop: &Mutex<Option<String>>,
+) {
+    let (lock, cvar) = state;
+    let mut reaped = lock.lock().unwrap();
+    while !*reaped {
+        drop(reaped);
+        let h = burrow_process::eval_reserve::read_tree_rss_bytes(pid);
+        {
+            let mut p = peak.lock().unwrap();
+            *p = (*p).max(h);
+        }
+        watch.lease.update_actual(h);
+        let stop_msg = match (watch.room)() {
+            Ok(room) if room < watch.headroom => Some(format!(
+                "stopped under memory pressure ({} MiB free < {} MiB floor, rss {} MiB)",
+                room >> 20,
+                watch.headroom >> 20,
+                h >> 20,
+            )),
+            _ => None,
+        };
+        reaped = lock.lock().unwrap();
+        if *reaped {
+            break;
+        }
+        if let Some(msg) = stop_msg {
+            *pressure_stop.lock().unwrap() = Some(msg);
+            burrow_process::kill_tree(pid);
+            break;
+        }
+        let (g, _) = cvar
+            .wait_timeout(reaped, std::time::Duration::from_millis(200))
+            .unwrap();
+        reaped = g;
+    }
+}
+
+fn wait_child_observed(
+    child: &mut Child,
+    state: &(Mutex<bool>, Condvar),
+    watched: bool,
+) -> std::io::Result<ExitStatus> {
+    if !watched {
+        let res = child.wait();
+        *state.0.lock().unwrap() = true;
+        state.1.notify_all();
+        return res;
+    }
+    loop {
+        let waited = {
+            let mut reaped = state.0.lock().unwrap();
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Ok(status))
+                }
+                Err(e) => {
+                    *reaped = true;
+                    state.1.notify_all();
+                    Some(Err(e))
+                }
+                Ok(None) => None,
+            }
+        };
+        if let Some(res) = waited {
+            return res;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// What `command` printed, its errors going to `log`, or why it failed:
 /// how it exited, and the line of its errors that says why.
-pub(crate) fn read(mut command: Command, log: &File) -> Result<String, String> {
+pub(crate) fn read(command: Command, log: &File) -> Result<String, String> {
+    output(command, log)
+        .map(|(printed, _)| printed)
+        .map_err(|f| f.why)
+}
+
+/// A command that failed: why, in a line, its exit code (none: a signal,
+/// or it didn't start) and the end of what it said ([`stream`]).
+pub(crate) struct Failed {
+    pub why: String,
+    pub code: Option<i32>,
+    pub said: String,
+}
+
+/// What `command` printed and the end of what it said, which goes to
+/// `log` whole as it says it, or how it failed.
+fn output(command: Command, log: &File) -> Result<(String, String), Failed> {
+    output_with_lease(command, log, None)
+}
+
+fn output_with_lease(
+    mut command: Command,
+    log: &File,
+    watch: Option<EvalWatch<'_>>,
+) -> Result<(String, String), Failed> {
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let failed = |e: std::io::Error| format!("{program}: {e}");
+    let failed = |e: std::io::Error| Failed {
+        why: format!("{program}: {e}"),
+        code: None,
+        said: String::new(),
+    };
+    if watch.is_some() {
+        command.process_group(0);
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
+    let pid = child.id();
     // Its errors go to the log as it says them, and only their end is
     // kept: a PR's flake may say any amount.
     let errors = child.stderr.take();
     let to = log.try_clone().map_err(failed)?;
-    let said = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
-    let mut printed = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut printed).map_err(failed)?;
+    let err_thread = std::thread::spawn(move || errors.map(|e| stream(e, to)).unwrap_or_default());
+    let state = (Mutex::new(false), Condvar::new());
+    let peak = Mutex::new(burrow_process::eval_reserve::read_tree_rss_bytes(pid));
+    let pressure_stop = Mutex::new(None::<String>);
+    let (stdout_res, said, wait_res) = std::thread::scope(|scope| {
+        let tracker = watch.map(|w| {
+            let state = &state;
+            let peak = &peak;
+            let pressure_stop = &pressure_stop;
+            scope.spawn(move || watch_eval_pressure(pid, w, state, peak, pressure_stop))
+        });
+        let mut printed = Vec::new();
+        let stdout_res = if let Some(mut out) = child.stdout.take() {
+            out.read_to_end(&mut printed).map(|_| printed)
+        } else {
+            Ok(printed)
+        };
+        let wait_res = wait_child_observed(&mut child, &state, watch.is_some());
+        if let Some(t) = tracker {
+            let _ = t.join();
+        }
+        let said = err_thread.join().unwrap_or_default();
+        (stdout_res, said, wait_res)
+    });
+    let peak_bytes = *peak.lock().unwrap();
+    let pressure = pressure_stop.into_inner().unwrap();
+    let printed = stdout_res.map_err(failed);
+    let status = wait_res.map_err(failed);
+    let succeeded =
+        pressure.is_none() && printed.is_ok() && status.as_ref().is_ok_and(|s| s.success());
+    if let Some(w) = watch
+        && (succeeded || peak_bytes > burrow_process::eval_reserve::RESERVE)
+    {
+        w.lease.record_peak(peak_bytes);
     }
-    let status = child.wait().map_err(failed)?;
-    let said = said.join().unwrap_or_default();
-    if !status.success() {
-        return Err(match last_error(&said) {
-            Some(line) => format!("{program} {status}: {line}"),
-            None => format!("{program} {status}"),
+    if let Some(msg) = pressure {
+        return Err(Failed {
+            why: format!("{program}: {msg}"),
+            code: None,
+            said,
         });
     }
-    Ok(String::from_utf8_lossy(&printed).trim().to_owned())
+    let printed = printed?;
+    let status = status?;
+    if !status.success() {
+        return Err(Failed {
+            why: match last_error(&said) {
+                Some(line) => format!("{program} {status}: {line}"),
+                None => format!("{program} {status}"),
+            },
+            code: status.code(),
+            said,
+        });
+    }
+    Ok((String::from_utf8_lossy(&printed).trim().to_owned(), said))
 }
 
 /// How much of what a command says is kept for why it failed.
@@ -276,17 +499,57 @@ fn derivation(
     mirror: &Path,
     attr: &str,
     log: &File,
-) -> Result<String, String> {
+) -> Result<String, (String, Blame)> {
+    let pool = burrow_process::eval_reserve::Pool::machine_for_key(format!(
+        "proof:{}:{}",
+        spec.repo, spec.check
+    ));
+    let cap = burrow_process::eval_reserve::host_room_and_capacity()
+        .ok()
+        .and_then(|(_, c)| c);
+    let headroom = burrow_process::eval_reserve::watch_floor(cap, true);
+    derivation_in(
+        cfg.bench,
+        &cfg.home,
+        spec,
+        mirror,
+        attr,
+        log,
+        &pool,
+        || burrow_process::eval_reserve::host_room_and_capacity().map(|(r, _)| r),
+        headroom,
+        burrow_process::eval_reserve::max_wait(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derivation_in(
+    bench: Bench<'_>,
+    home: &Path,
+    spec: &Spec,
+    mirror: &Path,
+    attr: &str,
+    log: &File,
+    pool: &burrow_process::eval_reserve::Pool,
+    room_fn: impl Fn() -> Result<i128, String> + Sync,
+    headroom: i128,
+    wait: std::time::Duration,
+) -> Result<String, (String, Blame)> {
+    let cfg = Worker {
+        bench,
+        home: home.to_path_buf(),
+    };
+    let machine = |why: String| (why, Blame::Machine);
     let at = mirror
         .to_str()
         .filter(|p| p.bytes().all(crate::plain))
-        .ok_or_else(|| format!("{} isn't a plain path", mirror.display()))?;
+        .ok_or_else(|| machine(format!("{} isn't a plain path", mirror.display())))?;
     if attr.is_empty()
         || !attr
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
-        return Err(format!("{attr:?} isn't a flake attribute"));
+        return Err(machine(format!("{attr:?} isn't a flake attribute")));
     }
     let flake = format!(
         "git+file://{at}?ref=refs/proof/{head}&rev={head}",
@@ -294,7 +557,7 @@ fn derivation(
     );
     let url = format!("{flake}#{attr}.drvPath");
     let argv = [
-        nix_program(cfg, "nix").to_string_lossy().into_owned(),
+        nix_program(&cfg, "nix").to_string_lossy().into_owned(),
         "--extra-experimental-features".into(),
         "nix-command flakes".into(),
         "eval".into(),
@@ -311,11 +574,33 @@ fn derivation(
         "--no-update-lock-file".into(),
         url,
     ];
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lease = pool
+        .acquire_blocking(&room_fn, headroom, &stop, wait)
+        .map_err(|e| machine(format!("eval reservation failed: {e}")))?;
     // Named in what it says by its commit, not the run's folder: why it
-    // failed is the producer's to pass on (producer.rs).
-    let drv = read(heavy(cfg, &argv), log).map_err(|why| why.replace(&flake, &spec.head))?;
+    // failed is the producer's to pass on (producer.rs). Whose failing it
+    // is, the PR's or the machine's, is the blame table's (blame.rs).
+    let (drv, _) = output_with_lease(
+        heavy(&cfg, &argv),
+        log,
+        lease.as_ref().map(|lease| EvalWatch {
+            lease,
+            room: &room_fn,
+            headroom,
+        }),
+    )
+    .map_err(|f| {
+        (
+            f.why.replace(&flake, &spec.head),
+            blame::eval(f.code, &f.said),
+        )
+    })?;
+    drop(lease);
     if !drv.starts_with('/') || !drv.ends_with(".drv") {
-        return Err(format!("{attr} evaluated to {drv:?}, not a derivation"));
+        return Err(machine(format!(
+            "{attr} evaluated to {drv:?}, not a derivation"
+        )));
     }
     Ok(drv)
 }
@@ -357,50 +642,106 @@ fn invalid(cfg: &Worker, paths: &[String], log: &File) -> Result<Vec<String>, St
 }
 
 /// Ready the derivation: [`PASSED`] when its outputs are all built
-/// already, so proving it needs no slot; else its inputs built in a heavy
-/// slot, and [`FAILED`], ready for a proof that needs one.
+/// already, so proving it needs no slot; else what prepare builds ahead of
+/// it ([`ahead`]: no VM test) built, and [`FAILED`], ready for a proof that
+/// needs one. Anything failing is [`BROKE`], which the producer answers
+/// as ready all the same: the proof decides.
 fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
     let ready = || -> Result<u8, String> {
         let outs = outputs(cfg, &[drv.to_owned()], log)?;
         if invalid(cfg, &outs, log)?.is_empty() {
             return Ok(PASSED);
         }
-        let mut c = nix(cfg, "nix-store");
-        c.args(["--query", "--references", drv]);
-        let inputs: Vec<String> = read(c, log)?
-            .split_whitespace()
-            .filter(|p| p.ends_with(".drv"))
-            .map(str::to_owned)
-            .collect();
-        let unbuilt = invalid(cfg, &outputs(cfg, &inputs, log)?, log)?;
-        if unbuilt.is_empty() {
+        let built = ahead(cfg, drv, log)?;
+        if built.is_empty() {
             return Ok(FAILED);
         }
         let realise = [
             nix_program(cfg, "nix-store").to_string_lossy().into_owned(),
             "--realise".into(),
         ];
-        let mut c = heavy(cfg, &[&realise[..], &inputs[..]].concat());
-        let (out, err) = (log.try_clone(), log.try_clone());
-        let (Ok(out), Ok(err)) = (out, err) else {
-            return Err("can't hand its build its log".into());
-        };
-        let status = c
-            .stdout(out)
-            .stderr(err)
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(FAILED)
-        } else {
-            Err(format!("its inputs didn't build: {status}"))
-        }
+        let mut c = heavy(cfg, &[&realise[..], &built[..]].concat());
+        c.stdout(Stdio::null());
+        output(c, log)
+            .map(|_| FAILED)
+            .map_err(|f| format!("its inputs didn't build: {}", f.why))
     };
     ready().unwrap_or_else(|why| {
         let _ = writeln!(&mut &*log, "burrow-proof: not ready: {why}");
         BROKE
     })
 }
+
+/// The derivations prepare builds ahead of `drv`'s proof: those of its
+/// unbuilt inputs that are no VM derivation and hold none
+/// ([`crate::inputs`]), as a dry run and the store's own description of
+/// each say.
+fn ahead(cfg: &Worker, drv: &str, log: &File) -> Result<Vec<String>, String> {
+    let pending = dry_run(cfg, drv, log)?;
+    let store = Path::new(drv)
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| format!("{drv} isn't in a store"))?;
+    let listed: Vec<&String> = pending.iter().collect();
+    let mut shown = BTreeMap::new();
+    for batch in listed.chunks(SHOW_BATCH) {
+        let mut c = nix(cfg, "nix");
+        c.args([
+            "--extra-experimental-features",
+            "nix-command",
+            "derivation",
+            "show",
+        ])
+        .args(batch);
+        shown.extend(inputs::entries(&read(c, log)?, store)?);
+    }
+    inputs::select(&[drv.to_owned()], &pending, &shown, store)
+}
+
+/// What a dry run of `drv` says it would build, read a line at a time as
+/// it says it (to `log` as well), however long its plan: never only the
+/// end of it, which [`output`] keeps.
+fn dry_run(cfg: &Worker, drv: &str, log: &File) -> Result<BTreeSet<String>, String> {
+    let mut c = nix(cfg, "nix-store");
+    c.args([
+        "--realise",
+        "--dry-run",
+        "--option",
+        "substitute",
+        "false",
+        drv,
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let failed = |e: std::io::Error| format!("nix-store: {e}");
+    let mut child = c.spawn().map_err(failed)?;
+    let mut plan = inputs::Plan::default();
+    let mut error = None;
+    if let Some(said) = child.stderr.take() {
+        let mut to = log.try_clone().map_err(failed)?;
+        for line in BufReader::new(said).split(b'\n') {
+            let Ok(line) = line else { break };
+            let _ = to.write_all(&line).and_then(|()| to.write_all(b"\n"));
+            let text = String::from_utf8_lossy(&line);
+            plan.line(&text);
+            if text.trim_start().starts_with("error:") {
+                error = Some(text.trim().to_owned());
+            }
+        }
+    }
+    let status = child.wait().map_err(failed)?;
+    if !status.success() {
+        return Err(match error {
+            Some(line) => format!("nix-store {status}: {line}"),
+            None => format!("nix-store {status}"),
+        });
+    }
+    Ok(plan.pending)
+}
+
+/// Derivations a `nix derivation show` is asked for at once, well under
+/// the argument limit.
+const SHOW_BATCH: usize = 500;
 
 /// The derivation realised in a heavy slot: [`PASSED`] once its outputs
 /// are valid, [`FAILED`] when a builder in its closure ran and failed.
@@ -456,7 +797,13 @@ fn realise(cfg: &Worker, drv: &str, log: &File) -> u8 {
         };
     }
     match failed(&said, |drv| fs::read_to_string(drv)) {
-        Ok(true) => FAILED,
+        Ok(true) => {
+            note(&format!(
+                "its build failed: {}",
+                last_error(&said).unwrap_or("a builder in it failed")
+            ));
+            FAILED
+        }
         Ok(false) => {
             note(&format!(
                 "the build failed with {status}, but no builder did"

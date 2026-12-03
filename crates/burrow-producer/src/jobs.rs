@@ -75,6 +75,9 @@ pub struct Proj {
     pub jobs: PathBuf,
     /// The role its jobs run as, as the role map names it.
     pub role: String,
+    /// The pipeline layer its jobs are in (`proj run --layer`): its
+    /// producer's, so proj parks them below that and no further.
+    pub layer: burrow_settings::pipeline::Layer,
     /// The App its jobs act on GitHub as, if the machine has one.
     pub app: Option<String>,
     /// How long a job's turn may run, and go quiet, as proj takes them.
@@ -104,7 +107,16 @@ impl Proj {
 
 impl Jobs for Proj {
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String> {
-        let mut args = vec!["run", "--pipeline", "--role", &self.role, "--key", key];
+        let mut args = vec![
+            "run",
+            "--pipeline",
+            "--role",
+            &self.role,
+            "--layer",
+            self.layer.name(),
+            "--key",
+            key,
+        ];
         if let Some(app) = &self.app {
             args.extend(["--app", app]);
         }

@@ -861,3 +861,75 @@ fn a_switch_told_unless_pending_leaves_a_pending_one_be() {
     assert_eq!(m.running(), two);
     assert_eq!(m.state("pending"), Some(format!("{two}\n")));
 }
+
+#[test]
+fn an_early_state_error_after_stopping_the_timer_rearms_the_earlier_revert() {
+    let arm = |m: &Machine| {
+        format!(
+            "--unit=box-revert --on-active=10min --timer-property=AccuracySec=1s --property=Type=oneshot --property=ManagedOOMPreference=omit --setenv=PATH={} {} --revert-to {}\n",
+            unit_path(),
+            m.me(),
+            m.sys("one")
+        )
+    };
+
+    // Each case stops the earlier pending switch's revert timer and then
+    // fails before arming the new one: the scope guard must re-arm the
+    // earlier revert timer so the unconfirmed system is never left unguarded.
+    for case in [
+        "before-read-revert-failed-dir",
+        "remove-activation-ran-dir",
+        "write-prev-dir",
+        "write-pending-readonly",
+    ] {
+        let m = Machine::switched(false);
+        let (one, two, three) = (m.sys("one"), m.sys("two"), m.system("three", Some(300)));
+        match case {
+            "before-read-revert-failed-dir" => {
+                fs::create_dir(m.path("state/revert-failed")).unwrap();
+            }
+            "remove-activation-ran-dir" => {
+                fs::create_dir(m.path("state/activation-ran")).unwrap();
+            }
+            "write-prev-dir" => {
+                fs::remove_file(m.path("state/prev")).unwrap();
+                fs::create_dir(m.path("state/prev")).unwrap();
+            }
+            "write-pending-readonly" => {
+                burrow_test::permissions(m.path("state/pending"), 0o444);
+            }
+            _ => unreachable!(),
+        }
+        let out = m.switch(&["--toplevel", &three]);
+        assert_eq!(out.status.code(), Some(1), "{case}: {:?}", said(&out));
+        let err = said(&out).2;
+        assert!(
+            err.contains(&format!(
+                "{two} is still pending: it reverts in 10min unless you run box-confirm\n"
+            )),
+            "{case}: {err}"
+        );
+        // The old timer was stopped and then re-armed for `one`.
+        assert!(
+            m.fake("systemctl").starts_with("stop box-revert.timer\n"),
+            "{case}"
+        );
+        assert_eq!(m.fake("systemd-run"), arm(&m), "{case}");
+        assert_eq!(
+            fs::read_to_string(m.path("fake/timer-state"))
+                .unwrap()
+                .trim(),
+            "waiting",
+            "{case}: revert timer must be active again"
+        );
+        assert_eq!(m.fake("switch-to-configuration"), "", "{case}");
+        assert_eq!(m.running(), two, "{case}");
+        assert_eq!(m.state("pending"), Some(format!("{two}\n")), "{case}");
+        if case != "write-prev-dir" {
+            assert_eq!(m.state("prev"), Some(format!("{one}\n")), "{case}");
+        }
+        if case == "write-pending-readonly" {
+            burrow_test::permissions(m.path("state/pending"), 0o644);
+        }
+    }
+}

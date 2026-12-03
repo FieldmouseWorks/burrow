@@ -98,8 +98,8 @@ fn source(job: &Job) -> Result<Option<(String, String)>, String> {
             .ok_or_else(|| format!("proj: {}'s inbox issue is invalid", job.id));
     }
     if job.file(JobFile::InboxIssue).exists() {
-        let source =
-            read(&crate::ask::host_path(job, "source")).or_else(|| read(&job.file(JobFile::Link)));
+        let source = read(&crate::ask::host_path(job, "source"))
+            .or_else(|| crate::job::Schedule::peek(job).ok().and_then(|s| s.link));
         return source
             .as_deref()
             .and_then(crate::github::target)

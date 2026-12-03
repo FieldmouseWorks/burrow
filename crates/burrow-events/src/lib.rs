@@ -53,6 +53,7 @@ pub mod line;
 pub mod outbox;
 pub mod passes;
 pub mod routes;
+pub mod stop;
 pub mod taken;
 
 use std::sync::mpsc;

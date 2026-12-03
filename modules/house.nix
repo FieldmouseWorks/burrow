@@ -98,6 +98,7 @@ in
       inherit wake;
     };
     systemd.services = lib.genAttrs [ "house-sync" "house-sync@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "house-sync: ${if name == "house-sync" then "every repo's" else "%I's"} house blocks, as burrow has them";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

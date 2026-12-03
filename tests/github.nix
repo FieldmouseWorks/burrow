@@ -197,7 +197,7 @@ pkgs.testers.runNixOSTest {
   name = "github";
 
   nodes.machine = { config, ... }: {
-    imports = [ self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.github ];
     burrow.github.apps.workers = {
       id = 7; accountId = 8;
       slug = "sam-workers";

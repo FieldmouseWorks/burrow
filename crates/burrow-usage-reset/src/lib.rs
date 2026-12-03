@@ -10,6 +10,7 @@
 
 pub mod claude;
 pub mod meter;
+pub mod notify;
 pub mod pass;
 pub mod store;
 

@@ -21,7 +21,7 @@ fn the_plugin_passes_conarys_check_with_no_producer() {
     .unwrap();
     let config = d.join("judge.json");
     let cfg = serde_json::json!({
-        "socket": d.join("none.sock"), "controller": "flow",
+        "socket": d.join("none.sock"), "controller": "flow", "pipeline": "",
         "producer": "machine-judge", "credential": "judge-key", "seal": "judge-seal",
         "flow": d.join("flow"), "flow_key": d.join("flow-key"),
         "settings": {"overlay": overlay},

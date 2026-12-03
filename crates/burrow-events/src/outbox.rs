@@ -20,7 +20,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,9 @@ pub struct Outbox {
     /// Deliveries held so far, which the forwarder waits on.
     held: Mutex<u64>,
     wake: Condvar,
+    /// A stop asked of the forwarder ([`Outbox::stop`]), and whether it has.
+    stopping: AtomicBool,
+    stopped: AtomicBool,
 }
 
 impl Outbox {
@@ -158,6 +161,8 @@ impl Outbox {
             rounds: AtomicU64::new(0),
             held: Mutex::new(0),
             wake: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }))
     }
 
@@ -235,21 +240,48 @@ impl Outbox {
         }
     }
 
-    /// Send what's held to conaryd, for as long as the service runs: the
-    /// oldest first, each until conaryd answers 2xx. With no answer at all,
+    /// Stop the forwarder and wait up to `within` for it to end: whether
+    /// it did. One in the middle of a send may take longer; what it holds
+    /// is on disk, and sending it again is safe (conaryd keeps its ids), so
+    /// the service can go without it.
+    pub fn stop(&self, within: Duration) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        self.wake.notify_all();
+        let (_held, waited) = self
+            .wake
+            .wait_timeout_while(held, within, |_| !self.stopped.load(Ordering::SeqCst))
+            .unwrap_or_else(|p| p.into_inner());
+        !waited.timed_out()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Send what's held to conaryd until the service stops: the oldest
+    /// first, each until conaryd answers 2xx. With no answer at all,
     /// nothing goes until a retry finds conaryd again; a delivery conaryd
-    /// answers otherwise waits on its own, and the rest go on.
+    /// answers otherwise waits on its own, and the rest go on. A stop
+    /// ([`Outbox::stop`]) ends it between sends and in any wait.
     pub fn forward(&self) {
+        self.forward_until_stopped();
+        let _held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
+    }
+
+    fn forward_until_stopped(&self) {
         let mut retries: BTreeMap<String, Retry> = BTreeMap::new();
         // conaryd not answering: when to try again, and why.
         let mut down: Option<Retry> = None;
-        loop {
+        while !self.stopping() {
             self.rounds.fetch_add(1, Ordering::Relaxed);
             let seen = *self.held.lock().unwrap_or_else(|p| p.into_inner());
             let names = self.names();
             retries.retain(|n, _| names.binary_search(n).is_ok());
             for name in &names {
-                if down.as_ref().is_some_and(|d| d.at > Instant::now()) {
+                if self.stopping() || down.as_ref().is_some_and(|d| d.at > Instant::now()) {
                     break;
                 }
                 if retries.get(name).is_some_and(|r| r.at > Instant::now()) {
@@ -323,18 +355,28 @@ impl Outbox {
             // conaryd not answering: until the retry, whatever comes in.
             // Otherwise until a delivery waiting on its own is due, or a
             // new one comes.
+            let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(d) = &down {
-                std::thread::sleep(d.at.saturating_duration_since(now_i));
+                let wait = d.at.saturating_duration_since(now_i);
+                drop(
+                    self.wake
+                        .wait_timeout_while(held, wait, |_| !self.stopping()),
+                );
                 continue;
             }
-            let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
             match retries.values().map(|r| r.at).min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(Instant::now());
-                    drop(self.wake.wait_timeout_while(held, wait, |n| *n == seen));
+                    drop(
+                        self.wake
+                            .wait_timeout_while(held, wait, |n| *n == seen && !self.stopping()),
+                    );
                 }
                 None => {
-                    drop(self.wake.wait_while(held, |n| *n == seen));
+                    drop(
+                        self.wake
+                            .wait_while(held, |n| *n == seen && !self.stopping()),
+                    );
                 }
             }
         }

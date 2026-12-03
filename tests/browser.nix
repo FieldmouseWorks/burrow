@@ -100,7 +100,7 @@ let
   '';
 
   browserMachine = extra: { lib, ... }: {
-    imports = [ self.nixosModules.browser extra ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.browser extra ];
     burrow.browser = {
       enable = true;
       viewer.interfaces = [ "eth1" ];

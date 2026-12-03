@@ -11,7 +11,7 @@ fn the_plugin_passes_conarys_check_with_no_producer() {
     let d = dir.path();
     let config = d.join("proof.json");
     let cfg = serde_json::json!({
-        "socket": d.join("none.sock"), "controller": "flow",
+        "socket": d.join("none.sock"), "controller": "flow", "pipeline": "",
         "producer": "machine-proof", "credential": "proof-key",
         "flow": d.join("flow"), "gh": "gh", "git": "git",
         "github": "https://github.com", "state": d.join("state"),

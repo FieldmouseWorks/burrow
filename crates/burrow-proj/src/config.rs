@@ -12,6 +12,10 @@ pub struct Config {
     pub settings: Option<burrow_settings::Config>,
     #[serde(default)]
     pub policy_unit: Option<String>,
+    /// System service units allowed to assign an admission layer via
+    /// `proj run --layer`, mapped to each unit's own pipeline layer.
+    #[serde(default)]
+    pub layer_units: BTreeMap<String, burrow_settings::pipeline::Layer>,
     #[serde(default)]
     pub agent_tool: Option<PathBuf>,
     #[serde(default)]
@@ -544,7 +548,7 @@ pub(crate) mod tests {
     /// Tests that exercise publication must supply their own file and receiver.
     pub(crate) fn example() -> Value {
         json!({
-            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[]},
+            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": burrow_test::pipeline_jobs()},
             "projects": "/data/dev/src",
             "jobs": "/data/dev/jobs",
             "scratch": "/data/dev/scratch",

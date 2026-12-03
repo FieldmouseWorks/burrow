@@ -19,7 +19,7 @@
 //! `nix-daemon`, ends the run with nothing kept of it, and the next run
 //! tests it again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -48,16 +48,10 @@ impl Run<'_> {
         let cfg = self.cfg;
         let logs = cfg.state.join("logs");
         let head = self.git(&["rev-parse", "HEAD"])?;
+        let covered = self.covered_by_train(&head);
         for c in self.checks.clone() {
             let log = logs.join(format!("check-{c}.log"));
-            let r = match self.memo.result_of(&c, &head) {
-                Some(r) => r,
-                None => {
-                    let r = self.twice(&c, &head, &log)?;
-                    self.memo.record(&c, &head, r)?;
-                    r
-                }
-            };
+            let r = self.run_one_check(&c, &head, &log, &covered)?;
             let key = format!("check-{c}");
             if r == Verdict::Pass {
                 settled(cfg, &key, &format!("The VM test {c} passes again."));
@@ -137,6 +131,49 @@ impl Run<'_> {
             return Ok(());
         }
         self.check_untested_vulns()
+    }
+
+    /// Ask `cn gate-reuse covers` which un-memoized checks are already
+    /// attested on `head`'s exact tree by the merge train. Skipped on
+    /// `--force`, on local uncommitted-to-main bumps (`self.changed`), and
+    /// whenever `covers` is unconfigured.
+    fn covered_by_train(&self, head: &str) -> BTreeMap<String, String> {
+        if self.memo.force || self.changed || self.cfg.covers.is_none() {
+            return BTreeMap::new();
+        }
+        let pending: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|c| self.memo.result_of(c, head).is_none())
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return BTreeMap::new();
+        }
+        let Some(tree) = self.memo.tree(head) else {
+            return BTreeMap::new();
+        };
+        crate::covers::covered(self.cfg, head, &tree, &pending)
+    }
+
+    fn run_one_check(
+        &self,
+        c: &str,
+        head: &str,
+        log: &Path,
+        covered: &BTreeMap<String, String>,
+    ) -> Result<Verdict, End> {
+        if let Some(run) = covered.get(c) {
+            println!("{c}: covered by train's attested gate ({run}); skipping VM test");
+            self.memo.record(c, head, Verdict::Pass)?;
+            return Ok(Verdict::Pass);
+        }
+        if let Some(r) = self.memo.result_of(c, head) {
+            return Ok(r);
+        }
+        let r = self.twice(c, head, log)?;
+        self.memo.record(c, head, r)?;
+        Ok(r)
     }
 
     fn check_untested_vulns(&mut self) -> Step {

@@ -16,7 +16,8 @@ const MADE: &str = "sandbox";
 /// A file of the call's: that sandbox's work was brought back.
 const SAVED: &str = "saved";
 
-/// The call's clone, ready to share.
+/// The call's clone, ready to share. Any failure before setup completes rolls
+/// back the newly created ZFS dataset and snapshot.
 pub(crate) fn make(
     agent: &Agent,
     call: &Path,
@@ -25,13 +26,13 @@ pub(crate) fn make(
     git_metadata: bool,
 ) -> Result<(Sandbox, PathBuf), String> {
     let cfg = agent.cfg;
-    let (_, id, dir) = new::clone(agent, &workspace.project)?;
+    let created = new::clone_guarded(agent, &workspace.project)?;
+    let (id, dir) = (created.id.clone(), created.dir.clone());
     let at = |name: &str| dir.join(name);
     write_line(&at(sandbox::PROJECT), &workspace.project)?;
     write_line(&at(sandbox::PLUGIN), engine)?;
     write_line(&at(sandbox::TTL_DAYS), "7")?;
     touch(&at(sandbox::LAST_USED))?;
-    write_line(&call.join(MADE), &id)?;
     let mut chown = vec![
         format!("{}:kvm", cfg.user),
         dir.to_string_lossy().into_owned(),
@@ -65,6 +66,8 @@ pub(crate) fn make(
     if git_metadata {
         confine::sanitize(agent, &clone.join(".git"))?;
     }
+    write_line(&call.join(MADE), &id)?;
+    created.disarm();
     Ok((sandbox, clone))
 }
 
@@ -132,5 +135,47 @@ mod tests {
         let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
         assert_eq!(end(&agent, &call), Ok(()));
         assert!(sandbox.is_dir() && !call.join(SAVED).exists());
+    }
+
+    #[test]
+    fn workspace_make_rolls_back_zfs_clone_on_setup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let zfs_log = dir.path().join("zfs.log");
+        burrow_test::executable(
+            bin.join("zfs"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = create ]; then mkdir -p \"{}\"; fi\n",
+                zfs_log.display(),
+                dir.path().join("agents/${2#*/}").display()
+            ),
+        );
+        burrow_test::executable(bin.join("chown"), "#!/bin/sh\nexit 1\n");
+        let mut cfg = crate::new::tests::config(dir.path());
+        fs::create_dir_all(&cfg.root).unwrap();
+        cfg.path = bin.display().to_string();
+        let call = dir.path().join("call");
+        fs::create_dir(&call).unwrap();
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        let ws = Workspace {
+            project: "web".into(),
+            mount: "/src/web".into(),
+            workdir: "/src/web".into(),
+        };
+        assert!(make(&agent, &call, "claude", &ws, false).is_err());
+        assert!(!call.join(MADE).exists());
+        let logged = fs::read_to_string(&zfs_log).unwrap();
+        assert_eq!(
+            logged.lines().collect::<Vec<_>>(),
+            [
+                "snapshot rpool/safe/data@agent-web-1",
+                "create rpool/agents/web-1",
+                "clone rpool/safe/data@agent-web-1 rpool/agents/web-1/data",
+                "destroy -r rpool/agents/web-1",
+                "destroy rpool/safe/data@agent-web-1",
+            ]
+        );
     }
 }

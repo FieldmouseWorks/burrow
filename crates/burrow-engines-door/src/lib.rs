@@ -177,10 +177,13 @@ fn handle_issue(
         body,
         reason: reason.into(),
     };
-    let tmp = receipt.with_extension("next");
+    // Durable before the reply: a crash after it is answered from the
+    // receipt, never a second `use back`.
     let bytes = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
-    stored(&tmp, fs::write(&tmp, bytes))?;
-    stored(&receipt, fs::rename(&tmp, &receipt))?;
+    stored(
+        &receipt,
+        burrow_process::durable::write_private(&receipt, bytes),
+    )?;
     door.reply(api, issue.number, &pending.body, reason)?;
     Ok(())
 }

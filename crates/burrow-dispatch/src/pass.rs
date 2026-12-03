@@ -79,7 +79,7 @@ fn execute_move(
 
 pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     let dir = &cfg.state_dir;
-    let st: State = load(dir, "state.json");
+    let st: State = load(dir, "state.json")?;
     let was = watch::read(&dir.join("watch.json"))
         .map(|(_, items)| items)
         .unwrap_or_default();
@@ -245,13 +245,22 @@ pub fn status(cfg: &Config, world: &dyn World, now: f64) -> String {
         };
     }
     let dir = &cfg.state_dir;
-    let st: State = load(dir, "state.json");
+    let mut state_err = None;
+    let st: State = load(dir, "state.json").unwrap_or_else(|e| {
+        state_err = Some(format!("its state can't be read, so no pass runs: {e}"));
+        State::default()
+    });
     let was = watch::read(&dir.join("watch.json"))
         .map(|(_, items)| items)
         .unwrap_or_default();
     let snap = snapshot::take(cfg, world);
     let d = decide(cfg, &snap, &st, &was, now);
-    render(cfg, &snap, &st, &d, true)
+    let body = render(cfg, &snap, &st, &d, state_err.is_none());
+    match state_err {
+        Some(err) if body.is_empty() => err,
+        Some(err) => format!("{err}\n{body}"),
+        None => body,
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -443,7 +452,7 @@ pub(crate) mod tests {
 
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), ["kick watchdog"]);
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({"": t + 300.0}));
         let (at, items) = watch::read(&dir.path().join("watch.json")).unwrap();
         assert_eq!(
@@ -461,14 +470,14 @@ pub(crate) mod tests {
         let kept: State = serde_json::from_str(&did[1]).unwrap();
         assert_eq!(kept.restarts["ci"], [t + 300.0]);
         assert_eq!(did.len(), 2);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.restarts["ci"], [t + 300.0]);
         assert_eq!(st.log.len(), 1);
         assert_eq!(
             (st.log[0].what.as_str(), st.log[0].result.as_str()),
             ("restart ci", "ok")
         );
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({"": t + 600.0}));
         w.peek = None;
 
@@ -476,7 +485,7 @@ pub(crate) mod tests {
         w.fails = Some("Access denied".into());
         w.units.insert("ci".into(), idle(t + 300.0));
         run(&cfg, &w, t + 600.0).unwrap();
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.restarts["ci"], [t + 300.0, t + 600.0]);
         assert_eq!(st.log[1].result, "Access denied");
 
@@ -491,7 +500,7 @@ pub(crate) mod tests {
                 .1
                 .is_empty()
         );
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({}));
     }
 
@@ -537,7 +546,7 @@ pub(crate) mod tests {
                 w.w.did.borrow().iter().all(|d| !d.starts_with("restart")),
                 "{why}"
             );
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert!(st.restarts.is_empty(), "{why}");
             assert_eq!(st.log[0].result, format!("not made: {why}"));
         }
@@ -577,7 +586,7 @@ pub(crate) mod tests {
                 "kick watchdog"
             ]
         );
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(
             (st.log[0].what.as_str(), st.log[0].result.as_str()),
             ("start fresh runner 1793293200-0", "ok")
@@ -603,7 +612,7 @@ pub(crate) mod tests {
         w.did.borrow_mut().clear();
         run(&cfg, &w, t + 600.0).unwrap();
         assert!(w.did.borrow().iter().all(|d| !d.starts_with("stop")));
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.log.last().unwrap().result, "not made: it's at a job");
     }
 
@@ -733,7 +742,7 @@ pub(crate) mod tests {
             }
             run(&cfg, &w, t).unwrap();
             assert!(w.did.borrow().is_empty(), "{result}");
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert!(st.cancels.is_empty(), "{result}");
             assert_eq!(st.log.last().unwrap().result, result);
         }
@@ -759,7 +768,7 @@ pub(crate) mod tests {
             w.did.borrow_mut().clear();
             run(&cfg, &w, t).unwrap();
             assert_eq!(*w.did.borrow(), ["cancel sam/r#1"], "{i}");
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert_eq!(st.log.last().unwrap().result, "ok", "{i}");
         }
 
@@ -767,7 +776,7 @@ pub(crate) mod tests {
         w.fails = Some("HTTP 403: Resource not accessible by integration".into());
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), ["cancel sam/r#1"]);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.cancels["sam/r#1"], t);
         assert_eq!(
             (
@@ -837,7 +846,7 @@ pub(crate) mod tests {
                 w.moves.insert(two.into(), (one.into(), became));
                 run(&cfg, &w, t).unwrap();
                 assert!(w.did.borrow().is_empty(), "{was}: {result}");
-                let st: State = load(dir.path(), "state.json");
+                let st: State = load(dir.path(), "state.json").unwrap();
                 assert!(st.cancels.is_empty(), "{was}: {result}");
                 assert_eq!(st.log.last().unwrap().result, result, "{was}");
             }
@@ -945,7 +954,7 @@ pub(crate) mod tests {
         let t = 1_794_656_000.0;
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), [format!("cancel sam/r#{stuck}")]);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(
             st.cancels.keys().collect::<Vec<_>>(),
             [&format!("sam/r#{stuck}")]
@@ -957,5 +966,22 @@ pub(crate) mod tests {
                  https://github.com/sam/r/actions/runs/{next} checks fceda93, which came after it"
             )
         );
+    }
+
+    #[test]
+    fn status_shows_snapshot_when_state_dir_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-state");
+        let mut cfg = config(&missing);
+        if let Some(d) = cfg.deploy.as_mut() {
+            d.held.insert(
+                "sam/pin".into(),
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+            );
+        }
+        let report = super::status(&cfg, &Fake::default(), 1_793_293_200.0);
+        assert!(report.contains("its state can't be read, so no pass runs:"));
+        assert!(report.contains("sam/pin: held at eeeeeee by the flake's own rev"));
+        assert!(!report.contains("would "), "{report}");
     }
 }

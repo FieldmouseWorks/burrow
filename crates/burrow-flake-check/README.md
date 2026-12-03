@@ -13,7 +13,11 @@ job's memory lasts: what one holds isn't known before it runs (`memory.rs`
 says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
 evaluate again alone once the rest have (#1484), and runs one fewer side by
-side for the rest of the run. A negative evaluation
+side for the rest of the run. The negative compares every check's
+derivation in its two trees from one evaluation of each tree, one tree after
+the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
+every check where that evaluation fails as a whole, is evaluated apart as
+above. A negative evaluation
 failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
 That store gets each input that can be fetched, one by one, so an unrelated
 host's outage can't decide the PR (#1212); a second try that reaches for an
@@ -111,7 +115,7 @@ bug. Anything else about a timeout can't tell (#1212).
 ## A check that flakes
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
-keeps the contract in [docs/flaky-tests.md](../../docs/flaky-tests.md#what-a-gate-does)
+keeps the contract in [docs/CANON.md](../../docs/CANON.md#what-a-gate-does)
 for its checks (`src/flaky.rs`); unset, it builds as it always did. After
 the build fails, a check whose own derivation is the one left to build (its
 `nix-store --realise --dry-run` names it alone) is built once more on its

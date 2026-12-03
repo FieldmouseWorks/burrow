@@ -1,4 +1,4 @@
-# Engine plugins in the sandbox, for real (docs/engines.md, "A plugin's
+# Engine plugins in the sandbox, for real (docs/CANON.md, "A plugin's
 # sandbox"): a host VM runs the example plugin (crates/burrow-example-plugin)
 # through Conary's own runner, from inside a proj job so the host's services
 # are the real ones, and checks both halves of each grant: it works when

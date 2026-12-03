@@ -1,5 +1,5 @@
 //! flaky: the GitHub side of quarantining flaky tests. The rules, and what a
-//! gate does, are burrow's docs/flaky-tests.md.
+//! gate does, are burrow's docs/CANON.md, "Flaky tests".
 
 pub mod actions;
 pub mod filing;

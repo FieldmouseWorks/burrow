@@ -56,7 +56,7 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
     /// The PR this child carries to landing, `OWNER/REPO#N`: the child is
-    /// done once it merges, however the child is closed (docs/task-planning.md).
+    /// done once it merges, however the child is closed (docs/CANON.md#task-planning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carries: Option<String>,
     pub title: String,

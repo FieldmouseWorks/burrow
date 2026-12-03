@@ -227,7 +227,7 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
         }
         save(&evals.join(format!("{i}.log")), log)?;
         result
-    });
+    })?;
     let mut ok = true;
     let mut targets = Vec::new();
     for (i, r) in mine.iter().zip(results) {
@@ -246,7 +246,26 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
             }
         }
     }
-    Ok(build::gated(flaky, None, &targets, &roots)? && ok)
+    let passed = build::gated(flaky, None, &targets, &roots)? && ok;
+    if passed {
+        evaluated(
+            mine.iter()
+                .filter(|&&i| entries[i].check)
+                .filter_map(|&i| entries[i].name.clone()),
+        )?;
+    }
+    Ok(passed)
+}
+/// The checks a gate that passed evaluated, for its attestation to name
+/// (`checks.json` in the runner's temp, which the subject step reads,
+/// #1691): their bare names, as `skipped` and `build-skip` give them,
+/// sorted. A gate that didn't pass writes none, and its predicate says
+/// nothing of them.
+fn evaluated(names: impl Iterator<Item = String>) -> Result<()> {
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names.dedup();
+    save(&temp().join("checks.json"), serde_json::to_vec(&names)?)
 }
 /// `args` for a nix command on the flake, which with gate-reuse may not
 /// change its lock file: the pass it attests is the tree's, so the inputs
@@ -259,8 +278,23 @@ pub(crate) fn locked<'a>(args: &[&'a str]) -> Vec<&'a str> {
     }
     v
 }
-#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+/// Without eval-apart, the gate is `nix flake check`, which evaluates every
+/// check the plan names (skipped ones with `--no-build`), so a pass lists
+/// them all.
 fn whole(skip: &str, flaky: Option<&Flaky>) -> Result<bool> {
+    let mut checks = None;
+    let passed = flake_check(skip, flaky, &mut checks)?;
+    if let (true, Some(checks)) = (passed, checks) {
+        evaluated(checks.into_iter())?;
+    }
+    Ok(passed)
+}
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+fn flake_check(
+    skip: &str,
+    flaky: Option<&Flaky>,
+    checks: &mut Option<Vec<String>>,
+) -> Result<bool> {
     let work = Work::new("roots")?;
     let roots = &work.0;
     let mut unbuildable = false;
@@ -277,6 +311,13 @@ fn whole(skip: &str, flaky: Option<&Flaky>) -> Result<bool> {
         if plan.nix_config {
             return Err(failed("flake has nixConfig"));
         }
+        *checks = Some(
+            plan.entries
+                .iter()
+                .filter(|e| e.check)
+                .filter_map(|e| e.name.clone())
+                .collect(),
+        );
         Ok((args, plan))
     })();
     let plan = match plan {
@@ -428,7 +469,7 @@ pub fn gate() -> Result<bool> {
     } else {
         None
     };
-    // A second try for a flaky check (docs/flaky-tests.md, flaky.rs).
+    // A second try for a flaky check (docs/CANON.md, "Flaky tests"; flaky.rs).
     let flaky = Flaky::from_env();
     if var("APART") == "true" {
         apart(&var("SKIP"), legs, leg, flaky.as_ref())

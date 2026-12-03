@@ -310,7 +310,7 @@ fn a_judge_owed_with_its_reasons_unrecorded_is_shown_the_heads_ci() {
             json!({"id": 2, "name": "conary/judgment", "status": "completed", "conclusion": "success"}),
         ];
         p.statuses = vec![
-            json!({"context": "lint", "state": "success", "creator": {"login": "alice", "type": "User"}}),
+            json!({"context": "lint", "state": "success", "creator": burrow_github::fake::actor("alice")}),
             json!({"context": "review-settled", "state": "success"}),
         ];
     });

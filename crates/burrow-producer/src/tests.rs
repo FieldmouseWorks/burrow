@@ -113,7 +113,7 @@ fn describe_and_the_fixtures_are_answered_with_no_producer() {
 fn work_goes_to_the_producer_and_its_error_fails_the_plugin() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
-    let server = Server::bind(&socket, me()).unwrap();
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let p = plugin(&socket);
     let t = thread::spawn(move || {
         server
@@ -132,12 +132,60 @@ fn work_goes_to_the_producer_and_its_error_fails_the_plugin() {
     t.join().unwrap();
 }
 
+// Below the producer's layer each request is refused, saying why, and its
+// handler never runs; at the layer it answers. A level that can't be read
+// is `off`.
+#[test]
+fn below_its_layer_nothing_is_asked() {
+    use burrow_settings::pipeline::{Layer, Level, seed};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let pipeline = dir.path().join("pipeline.json");
+    let gate = crate::serve::Gate {
+        pipeline: pipeline.clone(),
+        layer: Layer::Proofs,
+    };
+    let server = Server::bind(&socket, me(), gate).unwrap();
+    let p = plugin(&socket);
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    let t = thread::spawn(move || {
+        for _ in 0..4 {
+            let counted = counted.clone();
+            server
+                .once(&move |_: Request, _: &Work| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(answer("done".into()))
+                })
+                .unwrap();
+        }
+    });
+    let refused = |level: &str| {
+        let why = ask(&p, &job(REPO)).unwrap_err();
+        assert!(
+            why.contains(&format!(
+                "the pipeline is at {level}, below the proofs layer"
+            )),
+            "{why}"
+        );
+    };
+    refused("off");
+    seed(&pipeline, Level::Train).unwrap();
+    refused("train");
+    std::fs::write(&pipeline, "{").unwrap();
+    refused("off");
+    seed(&pipeline, Level::Proofs).unwrap();
+    assert_eq!(ask(&p, &job(REPO)).unwrap()["summary"], "done");
+    t.join().unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn only_the_controller_may_ask() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
     let other = Controller(me().0 + 1);
-    let server = Server::bind(&socket, other).unwrap();
+    let server = Server::bind(&socket, other, crate::serve::Gate::open()).unwrap();
     let asked = Arc::new(AtomicU32::new(0));
     let counted = asked.clone();
     let t = thread::spawn(move || {
@@ -188,7 +236,7 @@ fn conclusions(api: &Fake) -> Vec<String> {
 fn a_panicking_producer_fails_its_plugin_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
-    let server = Server::bind(&socket, me()).unwrap();
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let serving = thread::spawn(move || {
         let _ = server.once(&|_: Request, _: &Work| -> Result<Response, String> {
             panic!("the producer broke")
@@ -209,7 +257,7 @@ fn the_socket_lets_any_user_connect_for_the_peer_check_to_refuse() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
-    let _server = Server::bind(&socket, me()).unwrap();
+    let _server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o666);
 }
@@ -219,7 +267,7 @@ fn a_closed_connection_stops_the_work_and_publishes_no_success() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
     let pid = dir.path().join("pid");
-    let server = Server::bind(&socket, me()).unwrap();
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
     let github = Arc::new(Mutex::new(github()));
     let (gh, written, kept) = (github.clone(), pid.clone(), records.clone());
@@ -438,7 +486,7 @@ fn a_published_result_survives_a_crash_before_its_end_was_kept() {
 fn every_request_runs_its_handler_and_answers_only_with_what_it_returned() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("p.sock");
-    let server = Server::bind(&socket, me()).unwrap();
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let runs = Arc::new(AtomicU32::new(0));
     let counted = runs.clone();
     let t = thread::spawn(move || {
@@ -835,4 +883,203 @@ fn a_key_is_its_producers_alone_by_its_mode_and_by_its_acl() {
     // An ACL that doesn't read as one is no answer.
     assert!(others_may_read(0o400, 1000, Some(&[1, 0, 0, 0]), 1000).is_err());
     assert!(others_may_read(0o400, 1000, Some(&systemd[..10]), 1000).is_err());
+}
+
+#[test]
+fn end_of_and_reconcile_and_distinguish_published_from_withdrawn_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::open(&dir.path().join("records")).unwrap();
+    let signer = Signer::for_tests("kit", SECRET);
+    let mut api = github();
+    api.on(
+        "POST",
+        "repos/acme/widget/check-runs",
+        (0..4).map(|_| ok(201, json!({"id": 7}), &[])).collect(),
+    )
+    .on(
+        "GET",
+        &format!(
+            "repos/acme/widget/commits/{HEAD}/check-runs?check_name=proof&filter=all&per_page=100"
+        ),
+        (0..4)
+            .map(|_| ok(200, json!({"check_runs": []}), &[]))
+            .collect(),
+    );
+
+    let unfinished: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    let mut withdrawn: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    publish::withdraw(&mut api, &records, &mut withdrawn).unwrap();
+
+    let mut already_published: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    publish::start(&mut api, &records, &mut already_published).unwrap();
+    records.keep(&mut already_published, proof(true)).unwrap();
+    records.commit(&mut already_published).unwrap();
+    publish::publish(&mut api, &records, &signer, &mut already_published).unwrap();
+
+    let mut committed: Record<sign::Proof> = records.begin(proof(true).target()).unwrap();
+    records.keep(&mut committed, proof(true)).unwrap();
+    records.commit(&mut committed).unwrap();
+
+    assert_eq!(records.end_of(unfinished.id()).unwrap(), None);
+    assert_eq!(
+        records.end_of(withdrawn.id()).unwrap(),
+        Some(End::Withdrawn)
+    );
+    assert_eq!(
+        records.end_of(already_published.id()).unwrap(),
+        Some(End::Published)
+    );
+    assert_eq!(
+        records.end_of("00000000000000000000000000000000").unwrap(),
+        None
+    );
+    assert_eq!(
+        records.end_of("../escape").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    let finished =
+        publish::reconcile_and::<sign::Proof>(&mut api, &records, &signer, &mut |is_published| {
+            assert!(!is_published(unfinished.id()).unwrap());
+            assert!(!is_published(withdrawn.id()).unwrap());
+            assert!(is_published(already_published.id()).unwrap());
+            assert!(is_published(committed.id()).unwrap());
+            assert!(!is_published("00000000000000000000000000000000").unwrap());
+            Ok(())
+        })
+        .unwrap();
+    // Both `unfinished` (withdrawn) and `committed` (published) finished during reconcile.
+    assert_eq!(finished, 2);
+}
+
+#[test]
+fn complete_around_commit_wraps_durable_commit_and_skips_abandoned() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let server = Arc::new(Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap());
+    let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
+    let gh = Arc::new(Mutex::new(github()));
+
+    // 1. Valid record wraps durable `commit`, uncommitted before and committed after, before `End::Published`.
+    let (s1, r1, gh1) = (server.clone(), records.clone(), gh.clone());
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits1 = hits.clone();
+    let t1 = thread::spawn(move || {
+        s1.once(&|_: Request, work: &Work| {
+            let mut api = gh1.lock().unwrap();
+            let mut rec = r1.begin(proof(true).target()).map_err(|e| e.to_string())?;
+            publish::start(&mut *api, &r1, &mut rec)?;
+            r1.keep(&mut rec, proof(true))?;
+            let rec_id = rec.id().to_owned();
+            let signer = Signer::for_tests("proofs", SECRET);
+            publish::complete_around_commit(&mut *api, &r1, &signer, work, &mut rec, |commit| {
+                *hits1.lock().unwrap() += 1;
+                let before = r1.unfinished::<sign::Proof>().unwrap();
+                let found_before = before.iter().find(|r| r.id() == rec_id).unwrap();
+                assert!(!found_before.committed());
+                commit()?;
+                let after = r1.unfinished::<sign::Proof>().unwrap();
+                let found_after = after.iter().find(|r| r.id() == rec_id).unwrap();
+                assert!(found_after.committed());
+                assert_eq!(found_after.end(), None);
+                Ok(())
+            })?;
+            assert_eq!(rec.end(), Some(End::Published));
+            Ok(answer("ok".into()))
+        })
+        .unwrap();
+    });
+    assert_eq!(ask(&plugin(&socket), &job(REPO)).unwrap()["summary"], "ok");
+    t1.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+
+    // 2. Abandoned uncommitted record withdraws and never invokes `around_commit`.
+    let (s2, r2, gh2) = (server, records, gh);
+    let ready = dir.path().join("ready");
+    let ready_w = ready.clone();
+    let hits2 = hits.clone();
+    let t2 = thread::spawn(move || {
+        s2.once(&|_: Request, work: &Work| {
+            std::fs::write(&ready_w, b"").unwrap();
+            while !work.abandoned() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut api = gh2.lock().unwrap();
+            let mut rec = r2.begin(proof(true).target()).map_err(|e| e.to_string())?;
+            publish::start(&mut *api, &r2, &mut rec)?;
+            r2.keep(&mut rec, proof(true))?;
+            let signer = Signer::for_tests("proofs", SECRET);
+            let res = publish::complete_around_commit(
+                &mut *api,
+                &r2,
+                &signer,
+                work,
+                &mut rec,
+                |commit| {
+                    *hits2.lock().unwrap() += 1;
+                    commit()
+                },
+            );
+            assert!(res.is_err());
+            assert_eq!(rec.end(), Some(End::Withdrawn));
+            Ok(answer("abandoned".into()))
+        })
+        .unwrap();
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .write_all(format!("{}\n", job(REPO)).as_bytes())
+        .unwrap();
+    while !ready.exists() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(stream);
+    t2.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+}
+
+#[test]
+fn complete_around_commit_rejects_uncommitted_hook_without_patching() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
+    let records = Arc::new(Records::open(&dir.path().join("records")).unwrap());
+    let gh = Arc::new(Mutex::new(github()));
+    let hits = Arc::new(Mutex::new(0usize));
+
+    let (r_t, gh_t, hits_t) = (records, gh.clone(), hits.clone());
+    let t = thread::spawn(move || {
+        server
+            .once(&|_: Request, work: &Work| {
+                let mut api = gh_t.lock().unwrap();
+                let mut rec = r_t.begin(proof(true).target()).map_err(|e| e.to_string())?;
+                publish::start(&mut *api, &r_t, &mut rec)?;
+                r_t.keep(&mut rec, proof(true))?;
+                let signer = Signer::for_tests("proofs", SECRET);
+                let err = publish::complete_around_commit(
+                    &mut *api,
+                    &r_t,
+                    &signer,
+                    work,
+                    &mut rec,
+                    |_| {
+                        *hits_t.lock().unwrap() += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert!(err.contains("was not committed"), "{err}");
+                assert!(!rec.committed());
+                assert_eq!(rec.end(), None);
+                Ok(answer("uncommitted".into()))
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        ask(&plugin(&socket), &job(REPO)).unwrap()["summary"],
+        "uncommitted"
+    );
+    t.join().unwrap();
+    assert_eq!(*hits.lock().unwrap(), 1);
+    assert!(gh.lock().unwrap().asked("PATCH").is_empty());
 }

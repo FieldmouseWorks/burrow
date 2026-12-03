@@ -200,7 +200,9 @@ impl Checkpoint {
 }
 
 fn census(job: &Job) -> io::Result<Option<fs::File>> {
-    if crate::record::unstuck(job) {
+    if crate::record::unstuck_checked(job)
+        .map_err(|e| io::Error::other(format!("couldn't read the job's schedule: {e}")))?
+    {
         return Ok(None);
     }
     let file = fs::File::create(job.cfg.jobs.join(".slots/.admission-lock"))?;

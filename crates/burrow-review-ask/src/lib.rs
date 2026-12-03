@@ -34,9 +34,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use burrow_fix::verdict::{self, CONNECTOR, Verdict, login, ts};
 use burrow_github::{Api, call, encode, query};
-use burrow_upkeep::flaky::login;
-use burrow_upkeep::verdict::{self, CONNECTOR, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -253,7 +252,7 @@ fn look(cfg: &Config, p: &Value, head: &str) -> Result<u64, String> {
     // An ask in hand is the connector's 👀 on the PR or a comment since it
     // last posted anything on the PR: once it's done, it posts, and swaps
     // its 👀 for a 👍.
-    let time = |v: &Value| v.as_str().map_or(Ok(0.0), burrow_upkeep::ts);
+    let time = |v: &Value| v.as_str().map_or(Ok(0.0), ts);
     let mut last = 0.0f64;
     for (v, at) in comments
         .iter()

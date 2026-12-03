@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use burrow_engine_antigravity::STRIPPED_ENV;
 use burrow_engine_antigravity::config::{
     CONFIG_ENV, Config, CredentialMode, DEFAULT_CREDENTIAL_HOME_PATH, EFFORTS, ENGINE, Effort,
     ModelSpec, OutputFormat,
 };
+use burrow_process::scrub::{FORBIDDEN_ANTHROPIC_ENV, FORBIDDEN_GITHUB_ENV};
 use conary_core::plugin::{
     Answer, CONTRACT, Choice, Context, Execution, Identity, Kind, Limits, Negotiated, Next, Plugin,
     Request, Task,
@@ -103,11 +103,12 @@ fi
     let mut child = Command::new(burrow_test::program!("burrow-engine-antigravity"))
         .arg(&cfg_path)
         .env("BURROW_AG_TEST_IN", "isolated-antigravity-secret")
-        .env("GH_TOKEN", "ghp_must_never_leak")
-        .env("GITHUB_TOKEN", "ghp_must_never_leak_2")
-        .env("GH_TOKEN_SOCKET", "/run/gh-token/workers.sock")
-        .env("CLAUDE_CODE_OAUTH_TOKEN", "claude_must_never_leak")
-        .env("ANTHROPIC_API_KEY", "sk-ant-must-never-leak")
+        .envs(
+            FORBIDDEN_GITHUB_ENV
+                .iter()
+                .chain(FORBIDDEN_ANTHROPIC_ENV)
+                .map(|v| (v, "must_never_leak")),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -123,7 +124,8 @@ fi
     );
 
     let dumped_env = fs::read_to_string(&env_dump).unwrap();
-    for forbidden in STRIPPED_ENV {
+    // All eleven: every GitHub and every Anthropic credential.
+    for forbidden in FORBIDDEN_GITHUB_ENV.iter().chain(FORBIDDEN_ANTHROPIC_ENV) {
         assert!(
             !dumped_env
                 .lines()

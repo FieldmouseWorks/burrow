@@ -7,7 +7,7 @@
 //! gate that does to judge: skipped, which counts for nothing.
 
 use super::{Repo, WANTS_2};
-use crate::harness::{read, repo_file};
+use crate::harness::{read, repo_file, write};
 
 /// The PR every case here makes: a code change, and a new version of the
 /// test t reads.
@@ -303,6 +303,91 @@ fn a_test_of_a_crate_the_base_has_still_runs() {
     assert_eq!(ran.code, 1, "{}", ran.out);
     assert_eq!(ran.result(), "pass", "{}", ran.out);
     assert!(ran.list("unrun").is_empty(), "{}", ran.out);
+}
+
+/// Whole-tree source scanners (`testFiles = [ ]`, like `secrets` and
+/// `guidance`) and whole-tree checks scoped to their own test file (like
+/// `flake-gate`) change derivation for any new test file, but cannot count a
+/// new-feature test absent from the base as passing (#699); leaving one
+/// undeclared falsely turns the same PR red.
+#[test]
+fn unrelated_source_scanners_cannot_count_a_new_test_as_passing() {
+    for (flake_gate_extra, expected_code, expected_result, expected_unrun) in [
+        (
+            r#"{ testFiles = [ "tests/flake-gate.sh" ]; }"#,
+            0,
+            "skipped",
+            vec!["tests/dashboard.nix"],
+        ),
+        ("{ }", 1, "pass", vec![]),
+    ] {
+        let r = Repo::new();
+        let system = &r.g.system;
+        write(
+            &r.origin.join("flake.nix"),
+            &format!(
+                r#"{{
+  outputs = {{ self }}:
+    let
+      system = "{system}";
+      drv = name: deps: derivation {{ inherit name system; builder = "/bin/sh"; args = [ "-c" "echo ${{toString deps}} > $out" ]; }};
+    in
+    {{
+      checks.${{system}} = {{
+        secrets = drv "secrets" [ self ] // {{ testFiles = [ ]; }};
+        flake_gate = drv "flake-gate" [ self ] // {flake_gate_extra};
+      }};
+    }};
+}}
+"#
+            ),
+        );
+        r.g.s
+            .git(&r.origin, &["commit", "-qam", "whole-tree scanners"]);
+        let head = r.pr(
+            "dashboard",
+            &[
+                ("lib.txt", Some("2\n")),
+                ("tests/dashboard.nix", Some("# new feature test\n")),
+            ],
+        );
+        let ran = r.run(&head, "", "");
+        assert_eq!(ran.code, expected_code, "{flake_gate_extra}: {}", ran.out);
+        assert_eq!(
+            ran.result(),
+            expected_result,
+            "{flake_gate_extra}: {}",
+            ran.out
+        );
+        assert_eq!(
+            ran.list("checks"),
+            ["flake_gate", "secrets"],
+            "{flake_gate_extra}: {}",
+            ran.out
+        );
+        assert_eq!(
+            ran.list("unrun"),
+            expected_unrun,
+            "{flake_gate_extra}: {}",
+            ran.out
+        );
+        assert!(
+            ran.out
+                .contains("2 of 2 checks evaluated in one go in base")
+                && ran
+                    .out
+                    .contains("2 of 2 checks evaluated in one go in negative"),
+            "{flake_gate_extra}: {}",
+            ran.out
+        );
+        if expected_result == "skipped" {
+            assert!(
+                ran.calls.iter().all(|c| !c.contains("/one/")),
+                "{flake_gate_extra}: {:?}",
+                ran.calls
+            );
+        }
+    }
 }
 
 /// t over a workspace in tests/: package a and fixtures beside it, and

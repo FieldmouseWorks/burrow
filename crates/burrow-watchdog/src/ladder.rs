@@ -28,7 +28,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         mut resting,
         withdraw,
         limit,
-    } = load(dir, "state.json");
+    } = load(dir, "state.json")?;
     // A hold #428's watchdog kept for itself: proj's, machine-wide, now.
     // Kept to hand over again if proj didn't take it.
     let limit = limit.filter(|&t| t > now).filter(|t| {
@@ -378,6 +378,17 @@ fn out_of_usage(world: &dyn World, now: f64) -> Option<(f64, String)> {
 /// The job's id, when one could start. Its end kicks the next pass, which
 /// acts on what the job did (--owned).
 fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<String> {
+    // A job is the `jobs` layer's (docs/CANON.md, The pipeline switch):
+    // below it none starts, and the owner hears in its place once
+    // escalateAfter has passed, as when none could.
+    let level = cfg.settings.as_ref().map_or(
+        burrow_settings::pipeline::Level::Off,
+        burrow_settings::Config::level,
+    );
+    if !level.admits(burrow_settings::pipeline::Level::Jobs) {
+        println!("no job: the pipeline is at {level}, below the jobs layer");
+        return None;
+    }
     let (timeout, idle) = (
         format!("{}m", cfg.job_timeout),
         format!("{}m", cfg.job_idle),
@@ -497,7 +508,7 @@ pub fn snooze(
     now: f64,
 ) -> Result<String, String> {
     let key = if key == "-" { "" } else { key };
-    let mut saved: State = load(&cfg.state_dir, "state.json");
+    let mut saved: State = load(&cfg.state_dir, "state.json")?;
     let hit: Vec<&mut Stall> = saved
         .stalls
         .values_mut()
@@ -536,8 +547,13 @@ pub fn snooze(
 /// What each source waits on and how far each stall has gone, changing
 /// nothing.
 pub fn status(cfg: &Config, now: f64) -> String {
-    let saved: State = load(&cfg.state_dir, "state.json");
     let mut out = Vec::new();
+    // Status changes nothing, so a state it can't read is said, and the
+    // watch files are still shown; a pass stops on it until it's fixed.
+    let saved: State = load(&cfg.state_dir, "state.json").unwrap_or_else(|e| {
+        out.push(format!("its state can't be read, so no pass runs: {e}"));
+        State::default()
+    });
     for (name, src) in &cfg.sources {
         let Some((at, items)) = watched(src) else {
             out.push(format!("{name}: no watch file yet"));
@@ -593,4 +609,88 @@ pub fn status(cfg: &Config, now: f64) -> String {
         ));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::config::{Config, Source};
+    use crate::world::World;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct CountingWorld(Cell<usize>);
+
+    impl World for CountingWorld {
+        fn proj(&self, _args: &[&str]) -> (bool, String) {
+            self.0.set(self.0.get() + 1);
+            (true, String::new())
+        }
+
+        fn kick(&self, _path: &str) {
+            self.0.set(self.0.get() + 1);
+        }
+
+        fn notify(&self, _args: &[&str]) -> Option<i32> {
+            self.0.set(self.0.get() + 1);
+            Some(0)
+        }
+    }
+
+    #[test]
+    fn run_fails_closed_when_state_dir_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = dir.path().join("steward.json");
+        let now = 1_800_000_000.0;
+        fs::write(
+            &watch,
+            serde_json::json!({
+                "at": now,
+                "items": {
+                    "sam/r#7": {
+                        "what": "PR #7",
+                        "link": null,
+                        "phase": "waiting for CI",
+                        "since": now - 7200.0,
+                        "due": now - 60.0,
+                        "kick": null
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            settings: None,
+            state_dir: dir.path().join("missing-state"),
+            sources: BTreeMap::from([(
+                "autoland".into(),
+                Source {
+                    file: watch,
+                    about: "the PR steward".into(),
+                    look: "journalctl -u autoland.".into(),
+                    kick: Some("autoland".into()),
+                    stale: None,
+                },
+            )]),
+            proj: PathBuf::from("/nonexistent/proj"),
+            project: "homelab".into(),
+            job_timeout: 60,
+            job_idle: 20,
+            app: None,
+            kick: "http://127.0.0.1:0/kick".into(),
+            escalate_after: 7200.0,
+            steward_kick: Some("autoland".into()),
+            labels: None,
+            notify: String::new(),
+            owner: "Sam".into(),
+            host: "box".into(),
+        };
+        let world = CountingWorld(Cell::new(0));
+        let err = run(&cfg, &world, now).unwrap_err();
+        assert!(err.contains("missing-state"), "{err}");
+        assert_eq!(world.0.get(), 0, "no side effects should occur");
+    }
 }

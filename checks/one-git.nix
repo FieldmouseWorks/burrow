@@ -38,7 +38,11 @@ let
     { pkgs, config, ... }: { a = pkgs.git-lfs; b = "pkgs.git, in a string"; c = config.programs.git.package; d = pkgs.gitty; }
   '';
 in
-pkgs.runCommand "one-git-check" { nativeBuildInputs = [ pkgs.nix ]; } ''
+pkgs.runCommand "one-git-check" {
+  nativeBuildInputs = [ pkgs.nix ];
+  # It scans Nix files under modules/ and lib/ and runs no tests.
+  passthru.testFiles = [ ];
+} ''
   export NIX_STATE_DIR=$TMPDIR/state NIX_LOG_DIR=$TMPDIR/log HOME=$TMPDIR
   # How often FILE, parsed, selects `git` from `pkgs`: the parser prints
   # each select as `(pkgs).git`, whatever its spelling in the file.

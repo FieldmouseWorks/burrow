@@ -1,6 +1,7 @@
 //! Starting a handler's passes as they come due.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,81 @@ fn tell(name: &str, h: &Handler, pass: &Pass, scope: &Scope) -> Option<PathBuf> 
         Err(e) => {
             eprintln!("{name}: {}: {e}", f.display());
             None
+        }
+    }
+}
+
+fn told_unit_active(h: &Handler, file_name: &OsStr, units: &impl Units) -> bool {
+    if !h.per_repo {
+        return false;
+    }
+    let Some(name) = file_name.to_str() else {
+        return false;
+    };
+    [Some(name), name.strip_suffix(".new")]
+        .into_iter()
+        .flatten()
+        .filter(|instance| !instance.is_empty())
+        .any(|instance| {
+            matches!(
+                units
+                    .state(&format!("{}@{instance}.service", h.unit))
+                    .as_str(),
+                "activating" | "active"
+            )
+        })
+}
+
+/// Remove what each told handler's passes were told (`tell`), skipping
+/// passes that are still actively running so an in-flight unit never sees
+/// its scope file removed underneath it.
+pub fn forget_told(handlers: &Handlers, lines: &Lines, units: &impl Units) -> bool {
+    let mut all = true;
+    for (name, h) in handlers.iter() {
+        let Some(dir) = &h.issue_dir else { continue };
+        let keep: HashSet<OsString> = lines
+            .get(name)
+            .map(|line| {
+                line.active()
+                    .iter()
+                    .filter_map(|p| h.issue_file(p))
+                    .flat_map(|f| [f.clone(), f.with_extension("new")])
+                    .filter_map(|f| f.file_name().map(OsString::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("{name}: {}: {e}", dir.display());
+                all = false;
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if keep.contains(&file_name) || told_unit_active(h, &file_name, units) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && let Err(e) = fs::remove_file(entry.path())
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("{name}: {}: {e}", entry.path().display());
+                all = false;
+            }
+        }
+    }
+    all
+}
+
+/// A pass never starts on a closed line (the service stopping): its
+/// thread waits there for the process to end, as a listener's does.
+fn closed(line: &Line) {
+    if line.closed() {
+        loop {
+            std::thread::park();
         }
     }
 }
@@ -194,6 +270,10 @@ pub fn serve(
         line.wakes(&booked(wake));
     }
     loop {
+        if once && line.closed() {
+            return;
+        }
+        closed(line);
         if once && yields.held(line.since(now())) {
             return;
         }
@@ -218,13 +298,36 @@ pub fn serve(
                 refresh();
                 continue;
             }
+            // Below its layer it's spent too, however it was asked for: a
+            // level raised again kicks a full pass (modules/events.nix'
+            // switched units start with their layer's target).
+            if let Some(why) = h.held() {
+                eprintln!("{name}: {pass} skipped: {why}");
+                line.done(&pass, true, now());
+                refresh();
+                continue;
+            }
             let unit = h.unit(&pass);
             // One already running (from before this service started, say)
             // began before this pass was due, and asking for it again only
             // waits for that one: so it runs again once that one is done.
+            // Track this wait as active so a concurrent stop drains it and
+            // does not delete any told scope file underneath it.
+            let Some(waiting) = line.start(&pass) else {
+                line.untake(&pass);
+                for (pass, _) in ready.by_ref() {
+                    line.untake(&pass);
+                }
+                if once {
+                    return;
+                }
+                closed(line);
+                unreachable!();
+            };
             if units.state(&unit) == "activating" {
                 units.start(&unit);
             }
+            drop(waiting);
             // Yielding is at every pass's start: the line it yields to may
             // have got work due before this pass while the one before ran
             // (or one yielding to it started a pass). What hasn't started
@@ -238,6 +341,17 @@ pub fn serve(
                 refresh();
                 break;
             }
+            let Some(active) = line.start(&pass) else {
+                line.untake(&pass);
+                for (pass, _) in ready.by_ref() {
+                    line.untake(&pass);
+                }
+                if once {
+                    return;
+                }
+                closed(line);
+                unreachable!();
+            };
             match &scope {
                 Scope::All => eprintln!("{name}: {pass}"),
                 Scope::Issues(ns) => {
@@ -250,6 +364,7 @@ pub fn serve(
             if let Some(f) = told {
                 let _ = fs::remove_file(f);
             }
+            drop(active);
             if let Some(again) = line.done(&pass, ok, now()) {
                 eprintln!(
                     "{name}: {pass} failed; again in {}s",
@@ -673,6 +788,32 @@ mod tests {
             *fake.started.borrow(),
             ["autoland.service", "autoland.service"]
         );
+    }
+
+    // Below its layer no pass starts, however it came due, and it's spent:
+    // the level's raise kicks a full pass. At its layer it runs again.
+    #[test]
+    fn below_its_layer_nothing_starts() {
+        use burrow_settings::pipeline::{Layer, Level, seed};
+        let (dir, mut h, fake) = setup();
+        h.layer = Layer::Jobs;
+        h.pipeline = dir.path().join("pipeline.json");
+        // No gap between passes: each round's are due at once.
+        let line = Line::new(0.0);
+        for level in [None, Some(Level::Review)] {
+            if let Some(level) = level {
+                seed(&h.pipeline, level).unwrap();
+            }
+            line.event(Pass::Full, -100.0);
+            line.event(Pass::repo("sam/r"), -100.0);
+            serve("autoland", &h, &line, &ALONE, &fake, true, || {});
+            assert!(fake.started.borrow().is_empty(), "{level:?}");
+            assert!(line.due().is_empty(), "{level:?}");
+        }
+        seed(&h.pipeline, Level::Jobs).unwrap();
+        line.event(Pass::Full, -100.0);
+        serve("autoland", &h, &line, &ALONE, &fake, true, || {});
+        assert_eq!(*fake.started.borrow(), ["autoland.service"]);
     }
 
     // A pass that failed (killed at its timeout, say) runs again a minute

@@ -58,7 +58,19 @@ pub struct Config {
     pub projects: Option<PathBuf>,
     #[serde(default)]
     pub jobs: Option<PathBuf>,
+    /// burrow-settings and the flake's tracked settings document, for
+    /// `settings`; None where the settings module isn't on.
+    #[serde(default)]
+    pub settings: Option<SettingsTool>,
     pub tools: Tools,
+}
+
+/// What `settings` runs: `COMMAND CONFIG show`, which only reads.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsTool {
+    pub command: PathBuf,
+    pub config: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]

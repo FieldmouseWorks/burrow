@@ -127,9 +127,10 @@ fn push(git_ref: &str, legs: u64, reuse: bool, hit: V) -> Ctx {
 
 const MAIN: &str = "refs/heads/main";
 
-/// Off unless asked, and no caller burrow ships turns it on; then a push to
-/// the default branch asks, and nothing else does: not a train's candidate
-/// (whose attestation the train counts), not a PR, not a manual run.
+/// Off by default in `flake-check.yml` and in the project template callers;
+/// burrow's own callers enable `gate-reuse` against the machine's lookup
+/// (Conary#388). Only a push to the default branch asks, never a train's
+/// candidate (whose attestation the train counts), a PR, or a manual run.
 #[test]
 fn off_by_default_and_only_a_default_branch_push_asks() {
     let wf = wf();
@@ -139,8 +140,6 @@ fn off_by_default_and_only_a_default_branch_push_asks() {
     assert_eq!(inputs["gate-reuse-lookup"]["type"], "string");
     assert_eq!(inputs["gate-reuse-lookup"]["default"], "");
     for caller in [
-        ".github/workflows/flake.yml",
-        ".github/workflows/flake-retarget.yml",
         "templates/project/.github/workflows/flake.yml",
         "templates/project/.github/workflows/flake-retarget.yml",
     ] {
@@ -151,6 +150,28 @@ fn off_by_default_and_only_a_default_branch_push_asks() {
                     && job["with"].get("gate-reuse-lookup").is_none(),
                 "{caller}: {name:?} turns gate-reuse on"
             );
+        }
+    }
+    for caller in [
+        ".github/workflows/flake.yml",
+        ".github/workflows/flake-retarget.yml",
+    ] {
+        let jobs = workflow(caller)["jobs"].clone();
+        for (name, job) in jobs.as_mapping().unwrap() {
+            if job["uses"]
+                .as_str()
+                .is_some_and(|u| u.contains("/flake-check.yml"))
+            {
+                assert_eq!(
+                    job["with"]["gate-reuse"], true,
+                    "{caller}: {name:?} must enable gate-reuse"
+                );
+                assert_eq!(
+                    job["with"]["gate-reuse-lookup"],
+                    "https://remi.fieldmouseworks.com/conary/gate-reuse",
+                    "{caller}: {name:?} must set gate-reuse-lookup"
+                );
+            }
         }
     }
     let reuse = &wf["jobs"]["reuse"];
@@ -253,7 +274,7 @@ fn a_hit_with_one_leg_builds_nothing() {
 /// each leg's gate, from the workflow's own commit, and its file step after
 /// it, before the result is signed. Never on a hit, which builds nothing,
 /// and never unless asked: a caller that grants no issues write is left as
-/// it was (docs/flaky-tests.md).
+/// it was (docs/CANON.md#flaky-tests).
 #[test]
 fn flaky_runs_around_the_gate_only_when_asked() {
     let wf = wf();

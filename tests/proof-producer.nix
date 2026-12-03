@@ -44,13 +44,13 @@ pkgs.testers.runNixOSTest {
   name = "proof-producer";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     burrow.ledger = {
       enable = true;
       package = cn;
       owners = [ "acme" ];
       anchorRepo = "acme/ledger";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       controllerUser = "conary-flow";
     };
     burrow.events.enable = lib.mkForce false;
@@ -212,6 +212,10 @@ pkgs.testers.runNixOSTest {
             "! test -e ${state}/records",
             f"! touch {folder('c2')}/forged",
             "! cat /run/credentials/autoland-proof.service/proof-key",
+            "! test -r /var/lib/burrow-eval",
+            "! test -w /var/lib/burrow-eval",
+            "test -S /run/burrow-eval/reserve.sock",
+            "! rm -f /run/burrow-eval/reserve.sock",
             f"test -r {folder('c2')}/repo.git/HEAD",
         ])]}) == 0, printed("c2")
         stop("c2")

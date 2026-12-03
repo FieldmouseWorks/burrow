@@ -28,11 +28,11 @@ pub fn bin() -> &'static Path {
             ),
             (
                 "grub-editenv",
-                "#!/bin/sh\necho \"$*\" >>\"$FAKE/grub-editenv\"\nif [ -e \"$FAKE/truncate-editenv\" ] && [ \"$2\" != create ]; then : >\"$1\"; exit 1; fi\n[ ! -e \"$FAKE/fail-editenv-$2\" ] || exit 1\nd=${1%/grub/*}\n[ ! -e \"$FAKE/fail-editenv-$2-${d##*/}\" ] || exit 1\ncase \"$2\" in\n  create) : >\"$1\" ;;\n  set) echo \"$3\" >>\"$1\" ;;\n  unset) echo \"-$3\" >>\"$1\" ;;\nesac\n",
+                "#!/bin/sh\necho \"$*\" >>\"$FAKE/grub-editenv\"\nif [ -e \"$FAKE/editenv-hook\" ]; then BOOT_PID=$PPID sh \"$FAKE/editenv-hook\" \"$@\"; fi\nif [ -e \"$FAKE/truncate-editenv\" ] && [ \"$2\" != create ]; then : >\"$1\"; exit 1; fi\n[ ! -e \"$FAKE/fail-editenv-$2\" ] || exit 1\nd=${1%/grub/*}\n[ ! -e \"$FAKE/fail-editenv-$2-${d##*/}\" ] || exit 1\ncase \"$2\" in\n  create) : >\"$1\" ;;\n  set) echo \"$3\" >>\"$1\" ;;\n  unset) echo \"-$3\" >>\"$1\" ;;\nesac\n",
             ),
             (
                 "systemctl",
-                "#!/bin/sh\necho \"$*\" >>\"$FAKE/systemctl\"\ncase \"$*\" in\n  --user*list-units*) cat \"$FAKE/jobs\" 2>/dev/null; exit 0 ;;\n  *ci-runner.service*) cat \"$FAKE/runners\" 2>/dev/null; exit 0 ;;\n  *box-update.service*) cat \"$FAKE/update\" 2>/dev/null; exit 0 ;;\n  list-units*) cat \"$FAKE/sandboxes\" 2>/dev/null; exit 0 ;;\n  \"-q is-active sshd.service\") [ ! -e \"$FAKE/sshd-down\" ] ;;\n  is-system-running) [ -e \"$FAKE/stopping\" ] && { echo stopping; exit 1; }; echo running ;;\n  reboot)\n    if [ -e \"$FAKE/reboot-hook\" ]; then sh \"$FAKE/reboot-hook\"; fi\n    if [ -e \"$FAKE/signal-reboot\" ]; then kill -TERM $$; fi\n    [ ! -e \"$FAKE/fail-reboot\" ]\n    ;;\nesac\n",
+                "#!/bin/sh\necho \"$*\" >>\"$FAKE/systemctl\"\ncase \"$*\" in\n  --user*list-units*) cat \"$FAKE/jobs\" 2>/dev/null; exit 0 ;;\n  *ci-runner.service*) cat \"$FAKE/runners\" 2>/dev/null; exit 0 ;;\n  *box-backup.service*) cat \"$FAKE/backup\" 2>/dev/null; exit 0 ;;\n  *box-update.service*) cat \"$FAKE/update\" 2>/dev/null; exit 0 ;;\n  list-units*) cat \"$FAKE/sandboxes\" 2>/dev/null; exit 0 ;;\n  \"-q is-active sshd.service\")\n    if [ -e \"$FAKE/sshd-hook\" ]; then BOOT_PID=$PPID sh \"$FAKE/sshd-hook\"; fi\n    [ ! -e \"$FAKE/sshd-down\" ]\n    ;;\n  is-system-running) [ -e \"$FAKE/stopping\" ] && { echo stopping; exit 1; }; echo running ;;\n  reboot)\n    if [ -e \"$FAKE/reboot-hook\" ]; then sh \"$FAKE/reboot-hook\"; fi\n    if [ -e \"$FAKE/signal-reboot\" ]; then kill -TERM $$; fi\n    [ ! -e \"$FAKE/fail-reboot\" ]\n    ;;\nesac\n",
             ),
             ("journalctl", "#!/bin/sh\ncat \"$FAKE/events\"\n"),
             (

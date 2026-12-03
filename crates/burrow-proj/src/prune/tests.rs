@@ -538,3 +538,38 @@ fn a_pass_reads_a_months_lines_once() {
     assert!(!store.passed(&two, &mut seen).unwrap());
     assert!(store.passed(&two, &mut BTreeMap::new()).unwrap());
 }
+
+#[test]
+fn lowering_prune_after_days_invalidates_kept_back_deadlines() {
+    let mut r = rig();
+    let id = ended(&r, 20, 10);
+    let first = pass_now(&r);
+    assert_eq!(first.pruned, 0);
+    assert_eq!(first.kept.get(&Why::Recent), Some(&1));
+    assert!(r.cfg.jobs.join(&id).is_dir());
+
+    // Previously kept back under 14 days; shortening retention must re-evaluate immediately.
+    r.cfg.prune_after_days = 7;
+    let second = pass_now(&r);
+    assert_eq!(second.pruned, 1);
+    assert_eq!(second.not_due, 0);
+    assert!(!r.cfg.jobs.join(&id).exists());
+}
+
+#[test]
+fn read_log_returns_kept_summary_when_pruned() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    pass_now(&r);
+    for raw in [false, true] {
+        match crate::cmd::read_log(&r.cfg, &id, None, raw, crate::host_jobs::View::Owner) {
+            crate::cmd::LogOut::Bytes(bytes) => {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains(&id), "{text}");
+                assert!(text.contains("was pruned on"), "{text}");
+            }
+            crate::cmd::LogOut::QuietErr(e) => panic!("unexpected quiet err: {e}"),
+            crate::cmd::LogOut::Fail(f) => panic!("unexpected fail: {:?}", f.say),
+        }
+    }
+}

@@ -103,6 +103,11 @@ impl Config {
     /// The sweep over `only`, or over every repo and the notices: what it
     /// exits with.
     pub fn run(&self, only: Option<&str>) -> u8 {
+        let layer = burrow_settings::pipeline::Layer::Jobs;
+        if let Err(why) = burrow_settings::pipeline::admit(&self.pipeline, layer) {
+            say(&format!("{}: no pass: {why}", self.name));
+            return 0;
+        }
         match self.sweep(only) {
             Ok(true) => 0,
             Ok(false) => 1,

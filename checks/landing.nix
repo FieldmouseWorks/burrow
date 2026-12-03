@@ -98,12 +98,16 @@ let
     (if flow.environment.CONARY_EVENTS_CONFIG != "${on.burrow.stateDir}/landing/conaryd-events.json" then "conaryd doesn't read the events file burrow-landing writes" else null)
     (if flow.environment.MALLOC_ARENA_MAX or null != "2" then "conaryd's flow keeps an allocator arena for every pass's thread (#1681)" else null)
     (if !(lib.elem given flow.unitConfig.ConditionPathExists) then "conaryd starts with no repo given it, and fails on credentials a machine that gives it none needn't have" else null)
-    (if flow.serviceConfig.KillMode != "process" then "a restart of conaryd kills the flow's workers" else null)
+    (if flow.serviceConfig.KillMode != "mixed" then "conaryd's flow doesn't end lingering workers when its service stops" else null)
+    (if flow.serviceConfig.TimeoutStopSec != "30s" then "conaryd's flow stop timeout doesn't fit inside the 120s pipeline full-stop budget" else null)
     (if lib.any (lib.hasInfix "landing-released") on.systemd.paths.burrow-landing.pathConfig.PathChanged then "burrow-landing still waits on the steward's release marker" else null)
     (if !(lib.elem "${on.burrow.stateDir}/landing/conaryd-started" on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear conaryd start again without a repo it let go of" else null)
     (if !(lib.hasInfix "conaryd-started" units.conary-flow-given.script) || on.systemd.paths.conary-flow-given.pathConfig.PathChanged != "${on.burrow.stateDir}/landing/conaryd-events.serial" then "conaryd's restart isn't recorded by publication, so a free lock would count as its release" else null)
     (if lib.toInt (toString (driver.unitConfig.StartLimitBurst or 5)) < 20 then "a handover's burst of starts can hit burrow-landing's start limit, and fail its path unit" else null)
-    (if !(on.systemd.timers ? burrow-landing) || driver.serviceConfig.Restart != "on-failure" then "a failed or missed run of burrow-landing isn't run again" else null)
+    (if (on.systemd."timers" ? burrow-landing) || driver.serviceConfig.Restart != "on-failure" then "burrow-landing keeps its dead 5m backstop timer or drops on-failure restart" else null)
+    (let lh = (handlers on).landing or null; in
+      if lh == null || lh.unit != "burrow-landing" || lh.perRepo || lh.events != [ ] || lh.wake != "${on.burrow.stateDir}/landing/wake.json"
+      then "burrow-landing isn't registered with burrow-events for wake deadlines" else null)
     (if !(flow.serviceConfig ? ExecStartPre) then "conaryd reads the hooks' secret untrimmed" else null)
     (if !(lib.elem on.burrow.settings.effective.overlay on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear the setting change" else null)
     (if !(lib.elem on.burrow.updates.renovate.runLock on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear a run of Renovate end" else null)
@@ -196,6 +200,10 @@ in pkgs.runCommand "landing-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
     || fail "burrow-landing hands a repo over while a run of Renovate that may merge there is under way"
   jq -e '.conaryd.given == "${given}"' ${lib.last (lib.splitString " " driver.serviceConfig.ExecStart)} >/dev/null \
     || fail "burrow-landing doesn't keep the marker conaryd starts on, so it starts with no repo given it"
+  jq -e --arg data "${on.burrow.ledger.flow.data}" --arg started "${on.burrow.stateDir}/landing/conaryd-started" --arg wake "${on.burrow.stateDir}/landing/wake.json" --arg kick "${on.burrow.events.kick}/landing" \
+    '.data == $data and .conaryd.started == $started and .wake == $wake and .kick == $kick' \
+    ${lib.last (lib.splitString " " driver.serviceConfig.ExecStart)} >/dev/null \
+    || fail "burrow-landing config misses conaryd drain or wake/kick fields"
   jq '. + {bogus: 1}' ${template} > key.json
   jq '.repos = "sam/homelab"' ${template} > type.json
   ! ${flowFiles} events key.json || fail "an events file with a key Conary doesn't know was taken"

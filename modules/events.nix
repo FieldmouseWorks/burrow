@@ -13,6 +13,8 @@ inputs:
 let
   cfg = config.burrow.events;
   inherit (lib) mkOption types;
+  # Where a handler's layer comes from, by default: its unit's.
+  units' = config.systemd.services;
 
   # Deliveries come in only where GitHub can reach the machine.
   hooked = cfg.host != null;
@@ -23,6 +25,8 @@ let
   forwarding = cfg.landing.record != null && cfg.landing.forward != null;
   configFile = pkgs.writeText "burrow-events.json" (builtins.toJSON {
     inherit (cfg) kickPort;
+    # The pipeline switch: below a handler's layer it gets nothing.
+    pipeline = config.burrow.pipeline.file;
     deliveries = hooked;
     # Who lands each repo (Conary#313): the record burrow-landing keeps,
     # read again at every delivery, kick and pass.
@@ -33,7 +37,7 @@ let
       outbox = if forwarding then cfg.landing.outbox else null;
     };
     handlers = lib.mapAttrs (name: h: {
-      inherit (h) events unit wake ownStatuses ownLabels pullRequestActions perRepo repos pushes branches issueTitles gap yieldTo landing;
+      inherit (h) events unit layer wake ownStatuses ownLabels pullRequestActions perRepo repos pushes branches issueTitles gap yieldTo landing;
       issueDir = if h.issueNumbers then "${issueDir}/${name}" else null;
     }) cfg.handlers;
   });
@@ -115,7 +119,7 @@ in
         the one repo its instance names (`%I` is OWNER/REPO), unless `perRepo`
         is off.
       '';
-      type = types.attrsOf (types.submodule {
+      type = types.attrsOf (types.submodule ({ config, ... }: {
         options = {
           events = mkOption {
             type = types.listOf types.str;
@@ -124,6 +128,18 @@ in
           unit = mkOption {
             type = types.str;
             description = "The units' name, without @ or .service.";
+          };
+          layer = mkOption {
+            type = types.enum [ "essential" "train" "proofs" "review" "jobs" ];
+            default = let l = units'.${config.unit}.burrow.pipeline.layer or null; in if l != null then l else "jobs";
+            defaultText = lib.literalExpression ''config.systemd.services.''${unit}.burrow.pipeline.layer (or "jobs" when unclassified)'';
+            description = ''
+              The pipeline layer its passes are in (modules/pipeline.nix): below
+              it, burrow-events starts none of them and takes no delivery, kick
+              or wake-up for it. Its unit's own layer, unless a unit with a
+              life of its own apart from the events (one run by hand too) says
+              otherwise here.
+            '';
           };
           perRepo = mkOption {
             type = types.bool;
@@ -274,7 +290,7 @@ in
             '';
           };
         };
-      });
+      }));
     };
 
     landing = {
@@ -383,6 +399,7 @@ in
     # Holds what GitHub sends while burrow-events is down for a switch, a
     # new secret or a crash: GitHub never sends again one that was refused.
     systemd.sockets.${socket} = lib.mkIf hooked {
+      burrow.pipeline.layer = "train";
       description = "burrow-events: where GitHub's deliveries wait for it";
       wantedBy = [ "sockets.target" ];
       socketConfig = {
@@ -392,12 +409,16 @@ in
     };
 
     systemd.services.burrow-events = {
+      burrow.pipeline.layer = "train";
       description = "burrow-events: a pass on each GitHub event, kick or wake-up";
       # A switch stops a changed service's socket along with it, unless the
       # switch only restarts the service.
       stopIfChanged = lib.mkIf hooked false;
       requires = lib.optional hooked "${socket}.socket";
-      after = [ "network.target" ] ++ lib.optional hooked "${socket}.socket";
+      # burrow-events starts every handler's pass via polkit as soon as it
+      # starts; ordering after polkit avoids boot-time D-Bus timeouts under load.
+      wants = [ "polkit.service" ];
+      after = [ "network.target" "polkit.service" ] ++ lib.optional hooked "${socket}.socket";
       wantedBy = [ "multi-user.target" ];
       path = [ config.systemd.package ];
       environment.EVENTS_CONFIG = "${configFile}";
@@ -416,7 +437,9 @@ in
         RuntimeDirectoryMode = lib.mkIf (told != { }) "0755";
         ProtectSystem = "strict";
         ReadWritePaths = lib.mkIf forwarding [ cfg.landing.outbox ];
-        ProtectHome = true;
+        # stateDir (pipeline.json, wake files, landing record) may live under
+        # or symlink into /home; ProtectSystem = "strict" keeps /home read-only.
+        ProtectHome = "read-only";
         PrivateTmp = true;
         NoNewPrivileges = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
@@ -436,10 +459,12 @@ in
     # full pass already running, which read the old one and would start
     # nothing new if asked again while it runs.
     systemd.paths.burrow-events-secret = lib.mkIf hooked {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig.PathChanged = cfg.secretFile;
     };
     systemd.services.burrow-events-secret = lib.mkIf hooked {
+      burrow.pipeline.layer = "train";
       description = "burrow-events: restart for a new webhook secret";
       # It waits out the handlers' passes, so a switch leaves it be too.
       restartIfChanged = false;
@@ -456,6 +481,7 @@ in
     # to do asks GitHub for little: one listing, a few points. With no
     # handlers there's nothing to pass over.
     systemd.services.burrow-events-catch-up = lib.mkIf (cfg.handlers != { }) {
+      burrow.pipeline.layer = "train";
       description = "burrow-events: a full pass of every handler, for what no event reported";
       path = [ pkgs.curl ];
       script = kickAll;
@@ -464,7 +490,9 @@ in
         User = "burrow-events";
       };
     };
+    burrow.timerReason.burrow-events-catch-up = lib.mkIf (cfg.handlers != { }) "a delivery GitHub couldn't make is never sent again, and no event says one was lost";
     systemd.timers.burrow-events-catch-up = lib.mkIf (cfg.handlers != { }) {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "timers.target" ];
       timerConfig.OnCalendar = "hourly";
     };
@@ -511,6 +539,7 @@ in
       }) told)
       (lib.mapAttrs' (name: h: lib.nameValuePair "burrow-events-switched-${name}" {
       description = "burrow-events: a full pass of ${name} when a switch changes it";
+      burrow.pipeline.layer = h.layer;
       wantedBy = [ "multi-user.target" ];
       after = [ "burrow-events.service" ];
       restartTriggers = map (u: config.systemd.units.${u}.unit) ([ "${h.unit}.service" ] ++ lib.optional h.perRepo "${h.unit}@.service");

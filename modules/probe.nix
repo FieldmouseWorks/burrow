@@ -2,7 +2,7 @@
 # issues and answered there within seconds, with no Claude
 # (crates/burrow-probe). Label an issue `probe` in `repo`, as one of
 # `authors`, with a question a line (`memory`, `units`, `journal UNIT SINCE
-# UNTIL`, `crashes EXE [SINCE]`, `queue`, `why OWNER/REPO#N`, `deployed`,
+# UNTIL`, `crashes EXE [SINCE]`, `queue`, `settings`, `why OWNER/REPO#N`, `deployed`,
 # `contains REPO COMMIT`, `hotspots OWNER/REPO [SINCE]`, `usage [SINCE] [--totals]`, `oom [SINCE]`): the
 # repo's issue event starts burrow-probe.service through burrow-events, which posts the answers
 # in one comment and closes the issue. Reopen it to ask again.
@@ -35,6 +35,11 @@ let
     proj = null;
     projects = config.burrow.projectsDir;
     jobs = if config.burrow.proj.enable or false then config.burrow.proj.jobsDir else null;
+    # `settings` runs `burrow-settings TRACKED show`, which only reads: where
+    # the settings module is in the machine (this one doesn't import it).
+    settings =
+      let s = config.burrow.settings or { }; in
+      if s ? command && s ? file then { inherit (s) command; config = s.file; } else null;
     tools = {
       git = lib.getExe config.programs.git.package;
       journalctl = "${config.systemd.package}/bin/journalctl";
@@ -123,8 +128,9 @@ in
           "hardware-watchdog-link.service"
           "nix-daemon.service"
           "systemd-oomd.service"
+          "rustup-update.service"
         ];
-        defaultText = lib.literalExpression ''[ "''${config.burrow.prefix}-*.service" "burrow-*.service" "autoland-*.service" "renovate.service" "renovate@*.service" "renovate-sweep.service" "renovate-sweep@*.service" "renovate-sweep-key.service" "proj-*.service" "house-sync.service" "house-sync@*.service" "cargo-follow.service" "cargo-follow@*.service" "conaryd.service" "advisory-watch.service" "firmware-*.service" "agent-*.service" "agents-*.service" "prune-pre-snapshots.service" "zfs-delegate-*.service" "rust-cache-*.service" "hardware-watchdog-link.service" "nix-daemon.service" "systemd-oomd.service" ]'';
+        defaultText = lib.literalExpression ''[ "''${config.burrow.prefix}-*.service" "burrow-*.service" "autoland-*.service" "renovate.service" "renovate@*.service" "renovate-sweep.service" "renovate-sweep@*.service" "renovate-sweep-key.service" "proj-*.service" "house-sync.service" "house-sync@*.service" "cargo-follow.service" "cargo-follow@*.service" "conaryd.service" "advisory-watch.service" "firmware-*.service" "agent-*.service" "agents-*.service" "prune-pre-snapshots.service" "zfs-delegate-*.service" "rust-cache-*.service" "hardware-watchdog-link.service" "nix-daemon.service" "systemd-oomd.service" "rustup-update.service" ]'';
         description = ''
           The system units whose journals a probe may read (globs: `*`, `?`,
           `[...]`). Keep off any whose log can hold a secret: the scrubber only
@@ -133,7 +139,7 @@ in
       };
       userUnits = mkOption {
         type = types.listOf types.str;
-        default = [ "proj-*.service" "autoland-*.service" "rustup-update.service" ];
+        default = [ "proj-*.service" "autoland-*.service" ];
         description = "The same, for `burrow.user`'s own units (`journalctl --user-unit`).";
       };
     };
@@ -184,6 +190,7 @@ in
     ];
 
     systemd.services.burrow-probe = {
+      burrow.pipeline.layer = "essential";
       description = "burrow-probe: answer the probe issues in ${cfg.repo}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

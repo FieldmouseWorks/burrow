@@ -888,7 +888,7 @@ fn apply_protocol_next(cfg: &Config, job: &Job, next: &Next) {
                 about: None,
             };
             if crate::ask::record_asking(job, &rec, Some(question)).is_ok() {
-                let _ = fs::remove_file(job.file(JobFile::AwaitNext));
+                let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
                 let _ = crate::ask::declare(job, "ask");
             }
         }
