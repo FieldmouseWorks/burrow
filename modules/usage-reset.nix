@@ -57,6 +57,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.burrow.claude.enable or false;
+        message = "burrow.usageReset watches Claude Code's weekly usage meter and requires burrow.claude.enable = true.";
+      }
+    ];
     burrow.proj.meters = lib.mkDefault meters;
     burrow.events.handlers.usage-reset = {
       # Nothing on GitHub: its own wake-ups, and the hourly catch-up.

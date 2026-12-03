@@ -21,6 +21,7 @@ pkgs.testers.runNixOSTest {
       watchdog.enable = true;
       proj = {
         enable = true;
+        claude.enable = true;
         maxJobs = lib.mkDefault 1;
         pipelineSlots = 0;
         maxJobsPerProject = 1;

@@ -94,7 +94,7 @@ in
   # Waits for Claude to have a config: making one would read as logged in. A
   # change stops the old unit, which removes the old servers, and starts the
   # new one, which adds the new.
-  config = lib.mkIf (servers != { }) {
+  config = lib.mkIf (servers != { } && (config.burrow.claude.enable or false)) {
     systemd.services.burrow-claude-mcp = {
       burrow.pipeline.layer = "essential";
       description = "Give Claude Code burrow's MCP servers";

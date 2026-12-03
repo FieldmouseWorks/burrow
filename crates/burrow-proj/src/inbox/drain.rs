@@ -270,14 +270,18 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// The label the drain hands issues on with, its engine's: None while
-    /// the drain is off, or no label names its engine.
+    /// The label the drain hands issues on with: either the configured label
+    /// key directly (e.g. `agent`), or the label whose fallback engine matches
+    /// `drain`. None while the drain is off or no label matches.
     pub(super) fn drain_label(&self) -> Option<String> {
-        let engine = self.inbox.triage.as_ref()?.drain.as_deref()?;
+        let target = self.inbox.triage.as_ref()?.drain.as_deref()?;
+        if self.inbox.labels.contains_key(target) {
+            return Some(target.to_owned());
+        }
         self.inbox
             .labels
             .iter()
-            .find(|(_, e)| e.as_str() == engine)
+            .find(|(_, e)| e.as_str() == target)
             .map(|(l, _)| l.clone())
     }
 

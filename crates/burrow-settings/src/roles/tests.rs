@@ -756,3 +756,37 @@ fn removed_configured_plugin_rejects_persisted_route_and_allows_recovery() {
     assert!(!view.in_force.offers.contains_key("antigravity"));
     assert_eq!(view.in_force.route("fix", None).engine, "claude");
 }
+
+#[test]
+fn solo_non_claude_engines_seed_default_routes_models_and_offers() {
+    let (_d, mut cfg) = rig();
+    cfg.engines = vec!["antigravity".into()];
+
+    let view = cfg.role_view().unwrap();
+    assert_eq!(view.set, (true, true, true));
+    assert_eq!(view.in_force.route("*", None).engine, "antigravity");
+    assert_eq!(view.in_force.route("triage", None).engine, "antigravity");
+    assert!(view.in_force.models.contains_key("* antigravity"));
+    assert!(!view.in_force.models.contains_key("* claude"));
+    assert!(!view.in_force.models.contains_key("* claude-api"));
+    assert_eq!(
+        view.in_force.offers.keys().collect::<Vec<_>>(),
+        vec!["antigravity"]
+    );
+
+    let summary = cfg.engines().unwrap();
+    assert!(summary.contains("* antigravity\n"), "{summary}");
+    assert!(!summary.contains("* claude"), "{summary}");
+
+    for bad in ["role fix claude", "offer claude models m"] {
+        let err = set(&cfg, bad).unwrap_err();
+        assert!(err.contains("unknown engine claude"), "{bad}: {err}");
+    }
+
+    set(&cfg, "offer antigravity models ag-m1").unwrap();
+    set(&cfg, "offer antigravity efforts high").unwrap();
+    set(&cfg, "model fix antigravity ag-m1 high").unwrap();
+    let saved = set(&cfg, "engines save ag").unwrap();
+    assert!(saved.contains("* ag\n"), "{saved}");
+    assert!(saved.contains("* antigravity\n"), "{saved}");
+}

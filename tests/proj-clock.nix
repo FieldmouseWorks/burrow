@@ -73,6 +73,7 @@ pkgs.testers.runNixOSTest {
       watchdog.enable = true;
       proj = {
         enable = true;
+        claude.enable = true;
         minFreeMemory = 0;
         stallAfterMinutes = 30;
       };
