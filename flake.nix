@@ -96,6 +96,7 @@
             (nixpkgs.lib.optionalAttrs (name == "builds") { burrow.builds = { host = "example.org"; repos = [ "sam/homelab" ]; }; burrow.ledger = { enable = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; }; burrow.github = { machinery = "workers"; apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; }; }; })
             (nixpkgs.lib.optionalAttrs (builtins.elem name [ "events" "autoland" ]) { burrow.events = { host = "example.org"; secretFile = "/run/secrets/burrow-webhook"; }; })
             (nixpkgs.lib.optionalAttrs (name == "antigravity") { burrow.engines.antigravity = { enable = true; package = antigravityStandIn; }; })
+            (nixpkgs.lib.optionalAttrs (name == "usage-reset") { burrow.claude.enable = true; })
             # github has no switch: it's on with an App to serve.
             (if name == "settings" || name == "antigravity" then { }
              else if name == "github" then { burrow.github.apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; }; }

@@ -507,7 +507,11 @@ impl Config {
                 plugged(format!("inbox.labels.{label}"), engine)?;
             }
             if let Some(drain) = inbox.triage.as_ref().and_then(|t| t.drain.as_deref()) {
-                plugged("inbox.triage.drain".into(), drain)?;
+                if let Some(engine) = inbox.labels.get(drain) {
+                    plugged(format!("inbox.triage.drain ({drain})"), engine)?;
+                } else {
+                    plugged("inbox.triage.drain".into(), drain)?;
+                }
             }
         }
         Ok(())
@@ -707,6 +711,39 @@ pub(crate) mod tests {
         inbox.triage = Some(triage("claude"));
         cfg.check_config().unwrap();
         cfg.inbox.as_mut().unwrap().triage = Some(triage("unplugged"));
+        let err = cfg.check_config().unwrap_err();
+        assert!(
+            err.contains("inbox.triage.drain: no engine plugin"),
+            "{err}"
+        );
+
+        inbox_triage_label_key_check();
+    }
+
+    #[test]
+    fn check_config_accepts_inbox_label_key_for_drain() {
+        inbox_triage_label_key_check();
+    }
+
+    fn inbox_triage_label_key_check() {
+        let mut cfg: Config = serde_json::from_value(example()).unwrap();
+        cfg.plugins.clear();
+        cfg.plugins.insert("antigravity".into(), "/bin/sh".into());
+        cfg.settings.as_mut().unwrap().engines = vec!["antigravity".into()];
+        let inbox = cfg.inbox.as_mut().unwrap();
+        inbox.labels.clear();
+        inbox.labels.insert("agent".into(), "antigravity".into());
+        let triage = |drain: &str| {
+            serde_json::from_value(json!({
+                "ownerLabel": "needs-owner", "owner": null, "skip": [],
+                "atOnce": 1, "drain": drain, "drainJobs": 1,
+            }))
+            .unwrap()
+        };
+        inbox.triage = Some(triage("agent"));
+        cfg.check_config().unwrap();
+
+        cfg.inbox.as_mut().unwrap().triage = Some(triage("missing"));
         let err = cfg.check_config().unwrap_err();
         assert!(
             err.contains("inbox.triage.drain: no engine plugin"),

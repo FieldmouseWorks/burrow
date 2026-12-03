@@ -19,11 +19,15 @@ let
     conaryd = lib.attrByPath [ "burrow" "landing" "conaryd" ] [ ] config;
     pipelineRepos = lib.unique (lib.attrByPath [ "burrow" "autoland" "pipelineRepos" ] [ ] config ++ lib.attrByPath [ "burrow" "autoland" "leadRepos" ] [ ] config);
     engines = lib.unique (
-      [ "claude" "claude-api" ]
+      lib.optionals ((config.burrow.claude.enable or false) || (config.burrow.proj.claude.enable or false)) [ "claude" "claude-api" ]
       ++ lib.attrNames (
         lib.filterAttrs (_: e: (e.plugin or null) != null) (config.burrow.agents.engines or { })
       )
       ++ lib.attrNames (config.burrow.proj.plugins or { })
+      ++ lib.optional (
+        (config.burrow.engines.antigravity.enable or false)
+        && (config.burrow.engines.antigravity.host.enable or false)
+      ) "antigravity"
     );
     owners = cfg.owners;
     pluginsDir = cfg.plugins.dir;

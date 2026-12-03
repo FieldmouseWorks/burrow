@@ -87,6 +87,7 @@ pkgs.testers.runNixOSTest {
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       minFreeMemory = 0;
       inherit gh;
     };

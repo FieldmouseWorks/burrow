@@ -63,6 +63,10 @@ let
     }
   ) cfg.extraSettings;
 
+  sharedGuidance =
+    cfg.enable
+    || (config.burrow.engines.antigravity.enable or false)
+    || (config.burrow.proj.enable or false);
   robot = config.burrow.robot.enable or false;
 
   # The ways work gets done here, cheapest first (docs/front-door.md), as far
@@ -345,7 +349,8 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkMerge [
+  (lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
     burrow.tools.claude-guard = guard.claude;
 
@@ -402,7 +407,9 @@ in
     '';
 
     # Logins and history live in ~/.claude.
+  })
 
+  (lib.mkIf sharedGuidance {
     burrow.claude.machineMd = lib.mkMerge [
       (lib.mkOrder 600 (
         ''
@@ -465,11 +472,9 @@ in
         bad defaults, unparseable output), patch it with a Nix overlay in the flake
         (`nixpkgs.overlays`, patch files under `patches/`), switch, and send the patch
         upstream when it's useful beyond ${hostName}. Don't build a wrapper, shim or
-        retry loop around something you could fix.
-
-        Claude Code is the exception: it's closed source, so it gets wrapped and
-        configured (burrow's modules/engines/anthropic.nix), not patched.
+        retry loop around something you could fix.${lib.optionalString cfg.enable "\n\nClaude Code is the exception: it's closed source, so it gets wrapped and\nconfigured (burrow's modules/engines/anthropic.nix), not patched."}
       '')
     ];
-  };
+  })
+  ];
 }

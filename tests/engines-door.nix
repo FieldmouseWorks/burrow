@@ -20,6 +20,7 @@ pkgs.testers.runNixOSTest {
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       inherit gh;
       engines.door = {
         enable = true;

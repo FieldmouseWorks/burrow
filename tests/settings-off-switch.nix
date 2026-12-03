@@ -50,6 +50,7 @@ in pkgs.testers.runNixOSTest {
       };
       proj = {
         enable = true;
+        claude.enable = true;
         inherit (stand-ins) gh;
         maxJobs = 1; pipelineSlots = 0; minFreeMemory = 0;
         inbox = { enable = true; planning = false; authors = [ { login = "sam"; id = 1; } ]; };

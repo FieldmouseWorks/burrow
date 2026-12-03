@@ -60,3 +60,53 @@ fn an_unlisted_repo_can_still_be_triaged() {
         "triage still attempts sorting with the stand-in launcher"
     );
 }
+
+#[test]
+fn drain_accepts_label_key_and_resolves_engine_from_owner_role() {
+    let mut b = Box::new();
+    b.cfg.plugins.clear();
+    b.cfg.plugins.insert("antigravity".into(), "/bin/sh".into());
+    b.cfg
+        .plugins
+        .insert("other-engine".into(), "/bin/sh".into());
+    let settings = burrow_settings::Config {
+        overlay: b.path("settings-overlay.json"),
+        pipeline: burrow_test::pipeline_jobs(),
+        allowed: vec!["sam/box".into()],
+        engines: vec!["antigravity".into(), "other-engine".into()],
+        ..Default::default()
+    };
+    settings
+        .command(
+            &["role".into(), "inbox".into(), "other-engine".into()],
+            "test",
+        )
+        .unwrap();
+    b.cfg.settings = Some(settings);
+    let inbox = b.cfg.inbox.as_mut().unwrap();
+    inbox.labels.clear();
+    inbox.labels.insert("agent".into(), "antigravity".into());
+    inbox.owner_role = Some("inbox".into());
+    inbox.triage.as_mut().unwrap().drain = Some("antigravity".into());
+    assert_eq!(b.pass().drain_label().as_deref(), Some("agent"));
+
+    b.cfg.inbox.as_mut().unwrap().triage.as_mut().unwrap().drain = Some("agent".into());
+    let pipeline = found("sam/box", 8, "sam", &["ready"], "2026-11-01T00:00:00Z");
+    let pass = b.pass();
+    assert_eq!(pass.drain_label().as_deref(), Some("agent"));
+    assert!(matches!(
+        pass.admission("agent", &pipeline, "sam/box", 0),
+        Ok(ref engine) if engine == "other-engine"
+    ));
+
+    b.pass()
+        .note_ready("sam/box", std::slice::from_ref(&pipeline))
+        .unwrap();
+    on_github(&b, &pipeline);
+    b.pass().drain().unwrap();
+    assert!(
+        b.log().contains("issues/8/labels -f labels[]=agent"),
+        "{}",
+        b.log()
+    );
+}

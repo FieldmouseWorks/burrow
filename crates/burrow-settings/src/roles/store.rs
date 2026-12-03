@@ -4,7 +4,8 @@
 //! rollback.
 
 use super::{
-    InForce, Offer, Roles, Setups, active, apply, default_offers_for, status, valid_setup,
+    InForce, Offer, Roles, Setups, active, apply, default_models, default_offers,
+    default_offers_for, default_routes, status, valid_setup,
 };
 use crate::{Config, live, now};
 use serde::{Deserialize, Serialize};
@@ -141,13 +142,14 @@ impl Config {
             &doc.plugins,
             &doc.removed_fallbacks,
         )?;
+        let set = (
+            !doc.routing.roles.is_empty() || in_force.roles != default_routes(),
+            !doc.routing.models.is_empty() || in_force.models != default_models(),
+            !doc.offers.is_empty() || in_force.offers != default_offers(),
+        );
         Ok(View {
             in_force,
-            set: (
-                !doc.routing.roles.is_empty(),
-                !doc.routing.models.is_empty() || !doc.plugins.is_empty(),
-                !doc.offers.is_empty() || !doc.plugins.is_empty(),
-            ),
+            set,
             setups: (!doc.setups.saved.is_empty()).then(|| {
                 serde_json::json!({
                     "active": active(&doc.routing, &doc.setups),
@@ -176,7 +178,13 @@ impl Config {
             &doc.removed_fallbacks,
         )?;
         let active = active(&doc.routing, &doc.setups);
-        Ok(status(active.as_deref(), &doc.routing, &doc.setups))
+        Ok(status(
+            active.as_deref(),
+            &doc.routing,
+            &doc.setups,
+            &self.engines,
+            &doc.plugins,
+        ))
     }
 
     /// What the request with RECEIPT was answered, once its change is

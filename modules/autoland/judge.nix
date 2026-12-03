@@ -511,8 +511,8 @@ in
           # managed settings and CLAUDE.md, which are for authoring).
           TemporaryFileSystem = [
             "${stateDir}:ro"
-            "/etc/claude-code:ro"
           ]
+          ++ lib.optionals (config.burrow.claude.enable or false) [ "/etc/claude-code:ro" ]
           ++ [ "${config.burrow.projectsDir}:ro" ];
           BindPaths = [ "${state}/looks/%i" ];
           # No network of its own: its one way out is its folder's gate, and

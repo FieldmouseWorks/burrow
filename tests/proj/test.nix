@@ -47,6 +47,7 @@ pkgs.testers.runNixOSTest {
       watchdog.enable = true;
       proj = {
         enable = true;
+        claude.enable = true;
         # Two slots for anyone, one more for pipeline jobs alone, and no cap
         # that binds before the slots run out (proj's pick tests have those).
         maxJobs = 3;

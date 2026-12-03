@@ -53,6 +53,7 @@ in pkgs.testers.runNixOSTest {
     burrow.updates = { enable = true; origin = "https://github.com/sam/box"; };
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       inherit gh;
       inbox = { enable = true; authors = [ { login = "sam"; id = 1; } ]; };
     };
