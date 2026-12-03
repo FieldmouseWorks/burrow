@@ -163,7 +163,82 @@ fn a_retried_request_cannot_raise_over_a_newer_level() {
         panic!("expected pipeline state");
     };
     let key = crate::receipt_key(&receipt).unwrap();
-    assert!(state.receipts.contains_key(&key), "{state:?}");
+    assert!(state.receipts.iter().any(|r| r.key == key), "{state:?}");
+}
+
+#[test]
+fn door_receipt_history_is_bounded_and_stays_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let total = RECEIPT_LIMIT + 10;
+    for i in 0..total {
+        let receipt = dir.path().join(format!("issue-{i}"));
+        let level_arg = if i % 2 == 0 { "jobs" } else { "off" };
+        let args = ["pipeline".to_string(), level_arg.into()];
+        cfg.request(&receipt, &args, "github").unwrap();
+    }
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state");
+    };
+    assert!(std::fs::metadata(&cfg.pipeline).unwrap().len() <= LIMIT);
+    assert_eq!(state.receipts.len(), RECEIPT_LIMIT);
+    for evicted in 0..10 {
+        let key = crate::receipt_key(&dir.path().join(format!("issue-{evicted}"))).unwrap();
+        assert!(
+            !state.receipts.iter().any(|r| r.key == key),
+            "expected oldest receipt issue-{evicted} to be evicted"
+        );
+    }
+    let latest_receipt = dir.path().join(format!("issue-{}", total - 1));
+    let latest_key = crate::receipt_key(&latest_receipt).unwrap();
+    assert!(state.receipts.iter().any(|r| r.key == latest_key));
+    let before = cfg.level();
+    let flipped = if before == Level::Jobs { "off" } else { "jobs" };
+    say(&cfg, &format!("pipeline {flipped}")).unwrap();
+    let expected = cfg.level();
+    let args = [
+        "pipeline".to_string(),
+        if before == Level::Jobs { "jobs" } else { "off" }.into(),
+    ];
+    cfg.request(&latest_receipt, &args, "github").unwrap();
+    assert_eq!(cfg.level(), expected);
+
+    // Trigger byte-cap pruning with a large --why while retaining the latest receipt.
+    let big_why = "w".repeat(56 * 1024);
+    let big_receipt = dir.path().join("issue-big");
+    let big_args = [
+        "pipeline".to_string(),
+        "train".into(),
+        "--why".into(),
+        big_why.clone(),
+    ];
+    cfg.request(&big_receipt, &big_args, "github").unwrap();
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state");
+    };
+    assert!(std::fs::metadata(&cfg.pipeline).unwrap().len() <= LIMIT);
+    assert!(state.receipts.len() < RECEIPT_LIMIT);
+    let big_key = crate::receipt_key(&big_receipt).unwrap();
+    assert!(state.receipts.iter().any(|r| r.key == big_key));
+    say(&cfg, "pipeline off").unwrap();
+    cfg.request(&big_receipt, &big_args, "github").unwrap();
+    assert_eq!(cfg.level(), Level::Off);
+
+    // An oversized single request must fail cleanly without corrupting pipeline.json.
+    let oversized_why = "x".repeat(LIMIT as usize);
+    let oversized_receipt = dir.path().join("issue-oversized");
+    let oversized_args = [
+        "pipeline".to_string(),
+        "jobs".into(),
+        "--why".into(),
+        oversized_why,
+    ];
+    assert!(
+        cfg.request(&oversized_receipt, &oversized_args, "github")
+            .is_err()
+    );
+    assert!(matches!(read(&cfg.pipeline), Reading::Set(_)));
+    assert_eq!(cfg.level(), Level::Off);
 }
 
 #[test]

@@ -6,7 +6,6 @@
 //! and a level that's missing, unreadable or malformed is `off`: no reader
 //! ever runs on a level it couldn't read.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -120,6 +119,15 @@ pub fn admit(path: &Path, layer: Layer) -> Result<(), String> {
     }
 }
 
+/// One door request's idempotency record, kept in insertion order so the
+/// oldest entries are evicted first to keep `pipeline.json` within [`LIMIT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Receipt {
+    pub key: String,
+    pub answer: String,
+}
+
 /// The persisted switch, as `pipeline.json` holds it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -138,8 +146,8 @@ pub struct State {
     /// Receipts for door requests that changed this switch, published
     /// atomically with the level itself so a crash cannot commit a level
     /// without its idempotency record or vice versa.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub receipts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<Receipt>,
 }
 
 /// What a read of the switch found.
@@ -164,6 +172,29 @@ impl Reading {
 
 /// The most a level file can be: a level and a sentence or two.
 const LIMIT: u64 = 64 * 1024;
+const RECEIPT_LIMIT: usize = 128;
+
+/// Prune oldest door receipts first so `pipeline.json` stays within
+/// `RECEIPT_LIMIT` entries and `LIMIT` bytes, keeping the latest receipt when
+/// `keep_latest` is true.
+fn encode_bounded(state: &mut State, keep_latest: bool) -> Result<Vec<u8>, String> {
+    if state.receipts.len() > RECEIPT_LIMIT {
+        let excess = state.receipts.len() - RECEIPT_LIMIT;
+        state.receipts.drain(..excess);
+    }
+    let min_keep = usize::from(keep_latest);
+    loop {
+        let body = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        if body.len() as u64 <= LIMIT {
+            return Ok(body);
+        }
+        if state.receipts.len() > min_keep {
+            state.receipts.remove(0);
+        } else {
+            return Err(format!("pipeline state exceeds {LIMIT} bytes"));
+        }
+    }
+}
 
 /// Read up to LIMIT bytes from a regular file at PATH. Parent directory
 /// symlinks (such as a stateDir under /home) are followed, matching
@@ -220,6 +251,9 @@ pub fn level(path: &Path) -> Level {
 /// holds the settings lock: [`crate::Config::command`] is the one writer.
 pub fn write(path: &Path, state: &State) -> Result<(), String> {
     let body = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    if body.len() as u64 > LIMIT {
+        return Err(format!("{}: state exceeds {LIMIT} bytes", path.display()));
+    }
     burrow_process::durable::write_public(path, body)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -235,7 +269,7 @@ pub fn seed(path: &Path, level: Level) -> Result<(), String> {
             actor: "seed".into(),
             reason: String::new(),
             drain: true,
-            receipts: BTreeMap::new(),
+            receipts: Vec::new(),
         },
     )
 }
@@ -357,8 +391,9 @@ impl crate::Config {
             }
         };
         if let Some(key) = receipt
-            && let Some(body) = state.receipts.get(key).cloned()
+            && let Some(entry) = state.receipts.iter().find(|r| r.key == key)
         {
+            let body = entry.answer.clone();
             sync_file(&self.pipeline)?;
             return Ok(body);
         }
@@ -373,10 +408,15 @@ impl crate::Config {
             on(level)
         );
         if let Some(key) = receipt {
-            state.receipts.insert(key.into(), answer.clone());
+            state.receipts.push(Receipt {
+                key: key.into(),
+                answer: answer.clone(),
+            });
         }
+        let body = encode_bounded(&mut state, receipt.is_some())?;
         append_log(&self.overlay.with_extension("log"), actor, args, level)?;
-        write(&self.pipeline, &state)?;
+        burrow_process::durable::write_public(&self.pipeline, body)
+            .map_err(|e| format!("{}: {e}", self.pipeline.display()))?;
         Ok(answer)
     }
 }
