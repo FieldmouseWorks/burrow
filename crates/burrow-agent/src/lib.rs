@@ -34,6 +34,7 @@
 //! A sandbox nobody has used for 7 days is saved (agent fetch) and deleted by
 //! `agent gc`; one left running unused for a day is stopped first.
 
+pub mod admission;
 pub mod confine;
 pub mod git_config;
 pub mod list;
@@ -91,6 +92,24 @@ pub struct Config {
     pub sudo: PathBuf,
     /// What running an engine's plugin takes of the machine.
     pub plugins: PluginHost,
+    /// MiB of RAM each microVM is configured with (`burrow.agents.memory`).
+    #[serde(default = "default_memory")]
+    pub memory: u64,
+    /// Optional total MiB budget across all concurrent microVMs
+    /// (`burrow.agents.maxMemory`).
+    #[serde(default)]
+    pub max_memory: Option<u64>,
+    /// Optional maximum concurrent microVMs (`burrow.agents.maxVms`).
+    #[serde(default)]
+    pub max_vms: Option<usize>,
+    /// Trusted machine-wide evaluation reservation coordinator socket when
+    /// `burrow.evalReserve.enable` is on (`/run/burrow-eval/reserve.sock`).
+    #[serde(default)]
+    pub eval_reserve_socket: Option<PathBuf>,
+    /// Root-owned runtime directory (`0700`, outside the `kvm`-writable `root`)
+    /// holding `.vm-lock` and `.vm-leases.json` (`/run/burrow-agent`).
+    #[serde(default)]
+    pub admission_dir: Option<PathBuf>,
     /// Where the programs it runs by name are: zfs, git, ssh, ssh-keygen,
     /// socat, systemctl, runuser, setpriv, bwrap, timeout, install and
     /// chown. Ahead of the PATH it was given.
@@ -218,6 +237,8 @@ pub struct Agent<'a> {
     exe: PathBuf,
     config: PathBuf,
     path: OsString,
+    #[cfg(test)]
+    pub(crate) meminfo_override: Option<PathBuf>,
 }
 
 impl<'a> Agent<'a> {
@@ -233,6 +254,8 @@ impl<'a> Agent<'a> {
             exe,
             config: config.to_owned(),
             path,
+            #[cfg(test)]
+            meminfo_override: None,
         })
     }
 
@@ -365,9 +388,42 @@ pub fn read(path: &Path) -> Result<String, String> {
     Ok(text.trim_end_matches('\n').to_owned())
 }
 
+/// Default per-sandbox RAM in MiB, matching `burrow.agents.memory`.
+fn default_memory() -> u64 {
+    8192
+}
+
 /// Writes `text` and a newline, as `echo TEXT >FILE` did.
 pub fn write_line(path: &Path, text: &str) -> Result<(), String> {
     fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Atomically and durably replaces `path` with `bytes` (mode 0644), syncing
+/// both the staged file and its parent directory so a crash never leaves a
+/// half-written record.
+pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut staged = tempfile::Builder::new()
+        .prefix(".state-")
+        .tempfile_in(dir)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .and_then(|()| staged.write_all(bytes))
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    staged
+        .persist(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// `touch FILE`: there, and modified now.

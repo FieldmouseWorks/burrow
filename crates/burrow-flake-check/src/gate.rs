@@ -8,25 +8,25 @@ use serde::{Deserialize, Serialize};
 /// reads a leg's name has a cap of its own.
 pub const MAX_LEGS: usize = 12;
 #[derive(Deserialize)]
-struct Plan {
+pub(crate) struct Plan {
     #[serde(default)]
-    other: Vec<String>,
+    pub(crate) other: Vec<String>,
     #[serde(default)]
-    unknown: Vec<String>,
+    pub(crate) unknown: Vec<String>,
     #[serde(default)]
-    entries: Vec<PlanEntry>,
+    pub(crate) entries: Vec<PlanEntry>,
     #[serde(default, rename = "nixConfig")]
     nix_config: bool,
 }
 #[derive(Deserialize)]
-struct PlanEntry {
-    what: String,
+pub(crate) struct PlanEntry {
+    pub(crate) what: String,
     #[serde(default)]
-    check: bool,
+    pub(crate) check: bool,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    nixos: bool,
+    pub(crate) nixos: bool,
 }
 #[derive(Debug, PartialEq, Serialize)]
 struct AnnotatedEntry {
@@ -39,9 +39,9 @@ struct AnnotatedEntry {
     mine: bool,
 }
 #[derive(Deserialize)]
-struct EvalOut {
+pub(crate) struct EvalOut {
     #[serde(default)]
-    drv: Option<String>,
+    pub(crate) drv: Option<String>,
 }
 #[derive(Deserialize)]
 struct FlakeMetadata {
@@ -97,7 +97,7 @@ fn plan_args(url: &str, system: &str, skip: &str) -> Vec<String> {
         ),
     ]
 }
-fn evaluate(flake: &Path, system: &str, entry: &str) -> Command {
+pub(crate) fn evaluate(flake: &Path, system: &str, entry: &str) -> Command {
     cmd(
         "nix",
         &[
@@ -113,6 +113,7 @@ fn evaluate(flake: &Path, system: &str, entry: &str) -> Command {
         ],
     )
 }
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<bool> {
     let system = system()?;
     let work = Work::new("eval-apart")?;
@@ -176,8 +177,12 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
     let evals = work.join("evals");
     fs::create_dir(&evals)?;
     let side = memory::side();
-    println!("{} outputs to evaluate, {side} side by side", mine.len());
-    let results = memory::parallel(&mine, side, |&i, slot| -> Result<Option<Check>> {
+    println!(
+        "{} outputs to evaluate, {} side by side",
+        mine.len(),
+        side.get()
+    );
+    let results = memory::parallel(&mine, &side, |&i, slot| -> Result<Option<Check>> {
         let entry = &entries[i];
         let what = &entry.what;
         let mut log = format!("evaluating {what}\n");
@@ -222,7 +227,7 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
         }
         save(&evals.join(format!("{i}.log")), log)?;
         result
-    });
+    })?;
     let mut ok = true;
     let mut targets = Vec::new();
     for (i, r) in mine.iter().zip(results) {
@@ -241,7 +246,26 @@ fn apart(skip: &str, legs: usize, leg: usize, flaky: Option<&Flaky>) -> Result<b
             }
         }
     }
-    Ok(build::gated(flaky, None, &targets, &roots)? && ok)
+    let passed = build::gated(flaky, None, &targets, &roots)? && ok;
+    if passed {
+        evaluated(
+            mine.iter()
+                .filter(|&&i| entries[i].check)
+                .filter_map(|&i| entries[i].name.clone()),
+        )?;
+    }
+    Ok(passed)
+}
+/// The checks a gate that passed evaluated, for its attestation to name
+/// (`checks.json` in the runner's temp, which the subject step reads,
+/// #1691): their bare names, as `skipped` and `build-skip` give them,
+/// sorted. A gate that didn't pass writes none, and its predicate says
+/// nothing of them.
+fn evaluated(names: impl Iterator<Item = String>) -> Result<()> {
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names.dedup();
+    save(&temp().join("checks.json"), serde_json::to_vec(&names)?)
 }
 /// `args` for a nix command on the flake, which with gate-reuse may not
 /// change its lock file: the pass it attests is the tree's, so the inputs
@@ -254,7 +278,23 @@ pub(crate) fn locked<'a>(args: &[&'a str]) -> Vec<&'a str> {
     }
     v
 }
+/// Without eval-apart, the gate is `nix flake check`, which evaluates every
+/// check the plan names (skipped ones with `--no-build`), so a pass lists
+/// them all.
 fn whole(skip: &str, flaky: Option<&Flaky>) -> Result<bool> {
+    let mut checks = None;
+    let passed = flake_check(skip, flaky, &mut checks)?;
+    if let (true, Some(checks)) = (passed, checks) {
+        evaluated(checks.into_iter())?;
+    }
+    Ok(passed)
+}
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+fn flake_check(
+    skip: &str,
+    flaky: Option<&Flaky>,
+    checks: &mut Option<Vec<String>>,
+) -> Result<bool> {
     let work = Work::new("roots")?;
     let roots = &work.0;
     let mut unbuildable = false;
@@ -271,6 +311,13 @@ fn whole(skip: &str, flaky: Option<&Flaky>) -> Result<bool> {
         if plan.nix_config {
             return Err(failed("flake has nixConfig"));
         }
+        *checks = Some(
+            plan.entries
+                .iter()
+                .filter(|e| e.check)
+                .filter_map(|e| e.name.clone())
+                .collect(),
+        );
         Ok((args, plan))
     })();
     let plan = match plan {
@@ -422,7 +469,7 @@ pub fn gate() -> Result<bool> {
     } else {
         None
     };
-    // A second try for a flaky check (docs/flaky-tests.md, flaky.rs).
+    // A second try for a flaky check (docs/CANON.md, "Flaky tests"; flaky.rs).
     let flaky = Flaky::from_env();
     if var("APART") == "true" {
         apart(&var("SKIP"), legs, leg, flaky.as_ref())

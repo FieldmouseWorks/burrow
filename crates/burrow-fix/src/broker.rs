@@ -44,7 +44,7 @@ use burrow_github::{Api, call, pages};
 use burrow_producer::jobs::{self, Jobs};
 use burrow_producer::serve::Work;
 use conary_core::plugin::{
-    Answer, Context, Executed, FixResult, Identity, Next, Request, Response, Task, version,
+    Answer, Context, Executed, FixResult, Identity, Next, Problem, Request, Response, Task, version,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -183,19 +183,15 @@ impl Held<'_> {
             kept: false,
             handed,
         };
-        fs::write(&kept, entry.write()).map_err(|e| format!("{}: {e}", kept.display()))
+        burrow_process::durable::write_private(&kept, entry.write())
+            .map_err(|e| format!("{}: {e}", kept.display()))
     }
 
     /// Its job wouldn't stop: the PR stays held by its job's key, kept on
     /// disk too, so no second fix starts beside it until that job is
     /// stopped, here or after a restart ([`Broker::hold`]).
     fn keep(self) {
-        let entry = Entry {
-            job: self.job.clone(),
-            kept: true,
-            ..Entry::default()
-        };
-        let _ = fs::write(self.broker.kept(&self.job), entry.write());
+        self.broker.keep(&self.job);
         if let Ok(mut live) = self.broker.live.lock() {
             live.insert(self.pr.clone(), Live::Kept(self.job.clone()));
         }
@@ -227,15 +223,14 @@ fn followup_of(
     if issue["state"] != "open" {
         return Err("isn't open".into());
     }
-    match issue["user"]["login"].as_str() {
-        Some(login) if accounts.opened(login) => {}
-        by => {
-            return Err(format!(
-                "was opened by {}, not by one of {:?}, the accounts a follow-up is opened as",
-                by.unwrap_or("no one GitHub names"),
-                accounts.followup
-            ));
-        }
+    if !accounts.opened(&issue["user"]) {
+        return Err(format!(
+            "was opened by {}, not by one of {}, the accounts a follow-up is opened as",
+            issue["user"]["login"]
+                .as_str()
+                .unwrap_or("no one GitHub names"),
+            accounts.openers()
+        ));
     }
     if !issue["body"]
         .as_str()
@@ -301,6 +296,24 @@ impl Broker {
         self.cfg.state.join("live").join(key.replace('/', "+"))
     }
 
+    /// Keep `job` on disk as one that wouldn't stop, durably, so a restart
+    /// still stops it before its PR's next job. Held in memory whatever
+    /// comes of the write; one that fails is said.
+    fn keep(&self, job: &str) {
+        let kept = self.kept(job);
+        let entry = Entry {
+            job: job.to_owned(),
+            kept: true,
+            ..Entry::default()
+        };
+        if let Err(e) = burrow_process::durable::write_private(&kept, entry.write()) {
+            eprintln!(
+                "{}: {e}: {job} is held only until the broker restarts",
+                kept.display()
+            );
+        }
+    }
+
     /// At startup: hold each PR whose job was live when the broker stopped,
     /// as it was held before. A job a request was waiting on is re-adopted,
     /// never stopped: it's a proj job, still at work or ended, and the
@@ -314,9 +327,30 @@ impl Broker {
             .lock()
             .map_err(|_| "the broker's lock is poisoned")?;
         for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
+            let entry = entry.map_err(|e| e.to_string())?;
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            // A write a crash cut short, never renamed into place.
+            if name.starts_with('.') {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = Entry::read(&text);
+            let mut entry = Entry::read(&text);
+            // One with no job in it (written before writes were whole) is
+            // still a hold, kept by its file's name: its job is stopped
+            // before the PR's next starts, never forgotten.
+            if entry.job.is_empty() {
+                eprintln!(
+                    "{}: no job in it; held as one that wouldn't stop",
+                    path.display()
+                );
+                entry = Entry {
+                    job: name.replace('+', "/"),
+                    kept: true,
+                    ..Entry::default()
+                };
+            }
             let pr = pr_of(&entry.job).to_owned();
             live.insert(
                 pr,
@@ -355,12 +389,10 @@ impl Broker {
         }
     }
 
-    /// One request's fix, or its stuck-role job ([`Broker::handle_job`]):
-    /// its answer, or why there's none.
-    pub fn handle(&self, request: Request, work: &Work) -> Result<Response, String> {
-        if matches!(request.task, Task::Job { .. }) {
-            return self.handle_job(request, work);
-        }
+    fn validate_fix_request<'a>(
+        &self,
+        request: &'a Request,
+    ) -> Result<(&'a str, u64, &'a str, &'a [Problem]), String> {
         if version(&request.contract).is_none_or(|v| v < 4) {
             return Err(format!(
                 "{} names no PR: a fix needs conary-plugin v4",
@@ -391,11 +423,21 @@ impl Broker {
             &jobs::offered(&self.cfg.settings, &self.cfg.role)?,
             request.execution.as_ref().and_then(|e| e.choice.as_ref()),
         )?;
+        Ok((repo, *pr, head, problems))
+    }
+
+    /// One request's fix, or its stuck-role job ([`Broker::handle_job`]):
+    /// its answer, or why there's none.
+    pub fn handle(&self, request: Request, work: &Work) -> Result<Response, String> {
+        if matches!(request.task, Task::Job { .. }) {
+            return self.handle_job(request, work);
+        }
+        let (repo, pr, head, problems) = self.validate_fix_request(&request)?;
         let asks = asked(&(head, problems))?;
-        let (now, branch) = self.pr(repo, *pr)?;
-        let current = (now == *head).then_some(head.as_str());
+        let (now, branch) = self.pr(repo, pr)?;
+        let current = (now == head).then_some(head);
         let mut held = self.hold(
-            key(repo, *pr),
+            key(repo, pr),
             &format!("a fix of {repo}#{pr}"),
             &asks,
             current,
@@ -411,7 +453,7 @@ impl Broker {
                         "{repo}#{pr}'s head is {now}, not the {head} the fix was asked for"
                     ));
                 }
-                let task = brief::task(repo, *pr, head, &branch, problems, &self.cfg.jobs);
+                let task = brief::task(repo, pr, head, &branch, problems, &self.cfg.jobs);
                 held.record(head, &asks, None)?;
                 // Stopped before the answer is let go of, so no fix is left
                 // at work for a request that's over: a start that read as
@@ -431,7 +473,7 @@ impl Broker {
             .answers(&id)?
             .ok_or_else(|| format!("the fix job {id} left no answers"))?;
         let (result, answers) = Said::read(&said)?.settle(problems)?;
-        let now = self.pr(repo, *pr)?.0;
+        let now = self.pr(repo, pr)?.0;
         match &result {
             FixResult::Pushed { head: pushed } if *pushed != now => {
                 return Err(format!(
@@ -439,7 +481,7 @@ impl Broker {
                 ));
             }
             FixResult::Pushed { head: pushed } => self.pushed_on(repo, head, pushed)?,
-            FixResult::Unchanged if now != *head => {
+            FixResult::Unchanged if now != head => {
                 return Err(format!(
                     "the fix job pushed nothing, and the PR's head moved from {head} to {now}"
                 ));
@@ -537,12 +579,7 @@ impl Broker {
         // A superseded job that wouldn't stop holds its PR as any kept job
         // does: stopped before the PR's next job starts.
         if let Some((job, e)) = kept {
-            let entry = Entry {
-                job: job.clone(),
-                kept: true,
-                ..Entry::default()
-            };
-            let _ = fs::write(self.kept(&job), entry.write());
+            self.keep(&job);
             live.insert(key, Live::Kept(job.clone()));
             return Err(format!(
                 "{what} is at work already, on a head the PR has moved past, and its job {job} won't stop: {e}"
@@ -592,12 +629,10 @@ impl Broker {
         Ok(())
     }
 
-    /// One request for the stuck role: its answer, or why there's none.
-    pub fn handle_job(&self, request: Request, work: &Work) -> Result<Response, String> {
-        let starter = self
-            .stuck
-            .as_deref()
-            .ok_or("the broker serves no job kind: no stuck role is configured")?;
+    fn validate_stuck_request<'a>(
+        &self,
+        request: &'a Request,
+    ) -> Result<(&'a str, &'a str, Ask, &std::path::Path), String> {
         let role = self
             .cfg
             .stuck
@@ -644,14 +679,24 @@ impl Broker {
             &jobs::offered(&self.cfg.settings, role)?,
             choice,
         )?;
-        let pr = ask.pr;
         let flow = self
             .cfg
             .flow
             .as_deref()
             .ok_or("the broker has no flow configurations to read a repo's authors from")?;
+        Ok((repo, prompt, ask, flow))
+    }
+
+    /// One request for the stuck role: its answer, or why there's none.
+    pub fn handle_job(&self, request: Request, work: &Work) -> Result<Response, String> {
+        let starter = self
+            .stuck
+            .as_deref()
+            .ok_or("the broker serves no job kind: no stuck role is configured")?;
+        let (repo, prompt, ask, flow) = self.validate_stuck_request(&request)?;
+        let pr = ask.pr;
         let accounts = discussion::accounts(flow, repo)?;
-        let asks = asked(prompt)?;
+        let asks = asked(&prompt)?;
         let (now, branch) = self.pr(repo, pr)?;
         let mut held = self.hold(
             stuck_key(repo, pr),

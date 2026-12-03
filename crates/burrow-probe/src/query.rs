@@ -32,6 +32,9 @@ pub enum Query {
     },
     /// proj's jobs (`proj status`).
     Queue,
+    /// The operational policy in force, as `settings show` prints it: what
+    /// may run, what's paused and who lands each repo.
+    Settings,
     /// Where an issue stands with proj's inbox, and its job's record
     /// (`proj why OWNER/REPO#N`).
     Why {
@@ -58,7 +61,7 @@ pub enum Query {
 }
 
 /// What the words are, for an answer that couldn't make sense of a line.
-pub const VOCABULARY: &str = "memory | units | crashes EXE [SINCE] | journal UNIT SINCE UNTIL | queue | why OWNER/REPO#N | deployed | contains REPO COMMIT | hotspots OWNER/REPO [SINCE] | usage [SINCE] [--totals] | oom [SINCE], one a line; a time is `now`, `-30s`, `-15m`, `-2h`, `-3d`, `2026-11-01`, `2026-11-01T13:05Z`, `2026-11-01T13:05:30Z` or `@EPOCH`, in UTC";
+pub const VOCABULARY: &str = "memory | units | crashes EXE [SINCE] | journal UNIT SINCE UNTIL | queue | settings | why OWNER/REPO#N | deployed | contains REPO COMMIT | hotspots OWNER/REPO [SINCE] | usage [SINCE] [--totals] | oom [SINCE], one a line; a time is `now`, `-30s`, `-15m`, `-2h`, `-3d`, `2026-11-01`, `2026-11-01T13:05Z`, `2026-11-01T13:05:30Z` or `@EPOCH`, in UTC";
 
 /// The longest a relative time can reach back for journal/system questions.
 const MAX_BACK: i64 = 31 * 24 * 3600;
@@ -225,6 +228,7 @@ impl Query {
                 )),
             },
             "queue" => none(Query::Queue),
+            "settings" => none(Query::Settings),
             "why" => match args {
                 [issue]
                     if issue.rsplit_once('#').is_some_and(|(repo, n)| {
@@ -240,50 +244,9 @@ impl Query {
                 _ => Err(format!("`why` takes one OWNER/REPO#N ({VOCABULARY})")),
             },
             "deployed" => none(Query::Deployed),
-            "contains" => match args {
-                [repo, commit]
-                    if repository(repo)
-                        && (7..=40).contains(&commit.len())
-                        && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                {
-                    Ok(Query::Contains {
-                        repo: repo.to_string(),
-                        commit: commit.to_string(),
-                    })
-                }
-                _ => Err(format!(
-                    "contains expects OWNER/REPO and a 7–40 digit commit ({VOCABULARY})"
-                )),
-            },
-            "hotspots" => match args {
-                [repo] if repository(repo) => Ok(Query::Hotspots {
-                    repo: repo.to_string(),
-                    since: When::Ago(HOTSPOTS_DEFAULT_SINCE),
-                }),
-                [repo, since] if repository(repo) => Ok(Query::Hotspots {
-                    repo: repo.to_string(),
-                    since: When::parse_bounded(since, HOTSPOTS_MAX_BACK)?,
-                }),
-                _ => Err(format!(
-                    "`hotspots` takes OWNER/REPO and an optional time ({VOCABULARY})"
-                )),
-            },
-            "usage" => {
-                let totals = args.iter().filter(|a| **a == "--totals").count();
-                let times: Vec<&&str> = args.iter().filter(|a| **a != "--totals").collect();
-                let since = match times[..] {
-                    [] => When::Ago(18000),
-                    [since] => When::parse(since)?,
-                    _ => return Err(format!("`usage` takes one time at most ({VOCABULARY})")),
-                };
-                if totals > 1 {
-                    return Err(format!("`usage` takes `--totals` once ({VOCABULARY})"));
-                }
-                Ok(Query::Usage {
-                    since,
-                    totals: totals == 1,
-                })
-            }
+            "contains" => Self::parse_contains(args),
+            "hotspots" => Self::parse_hotspots(args),
+            "usage" => Self::parse_usage(args),
             "oom" => match args {
                 [] => Ok(Query::Oom {
                     since: When::Ago(86400),
@@ -306,6 +269,57 @@ impl Query {
             _ => Err(format!("{first:?} isn't a question ({VOCABULARY})")),
         }
     }
+
+    fn parse_contains(args: &[&str]) -> Result<Query, String> {
+        match args {
+            [repo, commit]
+                if repository(repo)
+                    && (7..=40).contains(&commit.len())
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Ok(Query::Contains {
+                    repo: (*repo).to_string(),
+                    commit: (*commit).to_string(),
+                })
+            }
+            _ => Err(format!(
+                "contains expects OWNER/REPO and a 7–40 digit commit ({VOCABULARY})"
+            )),
+        }
+    }
+
+    fn parse_hotspots(args: &[&str]) -> Result<Query, String> {
+        match args {
+            [repo] if repository(repo) => Ok(Query::Hotspots {
+                repo: (*repo).to_string(),
+                since: When::Ago(HOTSPOTS_DEFAULT_SINCE),
+            }),
+            [repo, since] if repository(repo) => Ok(Query::Hotspots {
+                repo: (*repo).to_string(),
+                since: When::parse_bounded(since, HOTSPOTS_MAX_BACK)?,
+            }),
+            _ => Err(format!(
+                "`hotspots` takes OWNER/REPO and an optional time ({VOCABULARY})"
+            )),
+        }
+    }
+
+    fn parse_usage(args: &[&str]) -> Result<Query, String> {
+        let totals = args.iter().filter(|a| **a == "--totals").count();
+        let times: Vec<&&str> = args.iter().filter(|a| **a != "--totals").collect();
+        let since = match times[..] {
+            [] => When::Ago(18000),
+            [since] => When::parse(since)?,
+            _ => return Err(format!("`usage` takes one time at most ({VOCABULARY})")),
+        };
+        if totals > 1 {
+            return Err(format!("`usage` takes `--totals` once ({VOCABULARY})"));
+        }
+        Ok(Query::Usage {
+            since,
+            totals: totals == 1,
+        })
+    }
 }
 
 impl fmt::Display for Query {
@@ -321,6 +335,7 @@ impl fmt::Display for Query {
             Query::Units => f.write_str("units"),
             Query::Crashes { exe, since } => write!(f, "crashes {exe} {}", show(*since)),
             Query::Queue => f.write_str("queue"),
+            Query::Settings => f.write_str("settings"),
             Query::Why { issue } => write!(f, "why {issue}"),
             Query::Contains { repo, commit } => write!(f, "contains {repo} {commit}"),
             Query::Hotspots { repo, since } => write!(f, "hotspots {repo} {}", show(*since)),
@@ -380,6 +395,7 @@ mod tests {
         assert_eq!(Query::parse("memory"), Ok(Query::Memory));
         assert_eq!(Query::parse("  Units "), Ok(Query::Units));
         assert_eq!(Query::parse("queue"), Ok(Query::Queue));
+        assert_eq!(Query::parse("settings"), Ok(Query::Settings));
         assert_eq!(
             Query::parse("why sam/box#7"),
             Ok(Query::Why {
@@ -457,6 +473,8 @@ mod tests {
             "usage --totals --totals",
             "usage -1h -2h --totals",
             "usage -1h --total",
+            "settings pause sam/box",
+            "settings show",
             "why",
             "why sam/box",
             "why sam/box#",
@@ -523,6 +541,7 @@ mod tests {
     fn says_itself_back() {
         for line in [
             "memory",
+            "settings",
             "oom -1d",
             "usage -7d --totals",
             "usage -5h",

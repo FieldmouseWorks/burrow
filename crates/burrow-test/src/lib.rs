@@ -5,13 +5,32 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod checkout;
 mod port;
 pub use port::ClosedPort;
+
+/// The pipeline switch at `jobs` (crates/burrow-settings' pipeline.rs), as
+/// a fixture machine has it: every layer runs. One file in the temporary
+/// directory, the same for every test and written whole by a rename, so
+/// tests running at once never see half of it. A test of a lower level
+/// writes its own.
+pub fn pipeline_jobs() -> PathBuf {
+    const JOBS: &str = r#"{"layer":"jobs","updatedAt":0,"actor":"seed","reason":"","drain":true}"#;
+    let path = std::env::temp_dir().join("burrow-test-pipeline-jobs.json");
+    if fs::read(&path).ok().as_deref() != Some(JOBS.as_bytes()) {
+        // Its own name, so threads and processes writing at once don't share one.
+        static PARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = path.with_extension(format!("{}-{n}.part", std::process::id()));
+        fs::write(&part, JOBS).unwrap();
+        fs::rename(&part, &path).unwrap();
+    }
+    path
+}
 
 /// Install an executable without ever opening it for writing in this process.
 ///

@@ -22,6 +22,7 @@
 //! password file: without it the repository is noise, so its owner keeps a
 //! copy off the box. modules/backup.nix builds the config in.
 
+pub mod child;
 pub mod compare;
 pub mod config;
 pub mod drill;
@@ -76,8 +77,28 @@ impl<'a> Run<'a> {
         c
     }
 
-    /// restic, on the repository, as the live box has it.
-    pub fn restic(&self) -> Command {
+    /// A bounded child program on its PATH, running in its own session via
+    /// `setsid` without a controlling terminal.
+    pub fn detached(&self, program: impl AsRef<OsStr>) -> child::Command {
+        let mut c = child::Command::new(program);
+        c.env("PATH", &self.path);
+        c
+    }
+
+    /// restic, on the repository, as the live box has it (session-isolated).
+    pub fn restic(&self) -> child::Command {
+        let mut c = self.detached("restic");
+        c.envs(restic_env(
+            self.cfg,
+            &self.cfg.state,
+            &self.cfg.password_file,
+        ));
+        c
+    }
+
+    /// restic, on the repository, attached to the caller's session/terminal
+    /// for interactive CLI invocations (`HOST-backup restic ...`).
+    pub fn restic_interactive(&self) -> Command {
         let mut c = self.command("restic");
         c.envs(restic_env(
             self.cfg,
@@ -93,12 +114,12 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The environment restic runs with, its state in `state` and its password
-/// in `password`.
-pub fn restic_env(cfg: &Config, state: &Path, password: &Path) -> Vec<(&'static str, OsString)> {
+/// The environment restic runs with, its state in `state` and its
+/// `RESTIC_PASSWORD_FILE` path in `file`.
+pub fn restic_env(cfg: &Config, state: &Path, file: &Path) -> Vec<(&'static str, OsString)> {
     let mut env = vec![
         ("RESTIC_REPOSITORY", OsString::from(&cfg.repository)),
-        ("RESTIC_PASSWORD_FILE", password.into()),
+        ("RESTIC_PASSWORD_FILE", file.into()),
         ("RESTIC_CACHE_DIR", state.join("cache").into()),
         ("RESTIC_PACK_SIZE", cfg.pack_size.to_string().into()),
         ("RESTIC_COMPRESSION", "auto".into()),
@@ -108,6 +129,8 @@ pub fn restic_env(cfg: &Config, state: &Path, password: &Path) -> Vec<(&'static 
     ];
     if cfg.rclone_config_file.is_some() {
         env.push(("RCLONE_CONFIG", state.join("rclone.conf").into()));
+        env.push(("RCLONE_CONTIMEOUT", "60s".into()));
+        env.push(("RCLONE_TIMEOUT", "5m".into()));
     }
     env
 }

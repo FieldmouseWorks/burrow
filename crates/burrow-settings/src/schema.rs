@@ -574,7 +574,7 @@ pub static SETTINGS: &[Setting] = &[
         &MINUTES,
         Is("60"),
         "autoland",
-        "How long each turn of a steward's Claude job may run.",
+        "How long each turn of a job the flow starts (a fix, a judge look, a proof run) may run: its job_timeout in the flow configuration conaryd reads.",
     ),
     flake(
         "autoland.jobIdleMinutes",
@@ -588,7 +588,14 @@ pub static SETTINGS: &[Setting] = &[
         &MINUTES,
         Is("180"),
         "autoland",
-        "How long a proof build or run the steward does itself may take.",
+        "How long a proof build or run the flow's proof plugin does itself may take, a heavy slot's wait included: its proof_timeout in the flow configuration. A repo may set its own.",
+    ),
+    flake(
+        "autoland.plugins.proof.nixJobs",
+        &Kind::Count { min: 1 },
+        Is("3"),
+        "autoland",
+        "How many derivations a proof's build has Nix build at once in its heavy slot (the VM tests it runs, side by side), each with its part of the slot's threads; 1 is one at a time.",
     ),
     flake(
         "autoland.baselinePerPass",
@@ -602,7 +609,7 @@ pub static SETTINGS: &[Setting] = &[
         &REPOS,
         Is("[]"),
         "autoland",
-        "Repos where the steward asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-review-ask).",
+        "Repos where the flow asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-review-ask): its review_ask.",
     ),
     flake(
         "autoland.askAsOwner.perDay",
@@ -616,7 +623,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&Kind::Object),
         Is("{}"),
         "autoland",
-        "Per-repo overrides (OWNER/NAME) of the steward's rounds, waits and checks.",
+        "Per-repo overrides (OWNER/NAME) of the flow configuration's rounds, waits and checks.",
     ),
     flake(
         "github.machinery",
@@ -633,7 +640,7 @@ pub static SETTINGS: &[Setting] = &[
             from: renovate_app,
         },
         "renovate",
-        "The App Renovate acts as, and spends the allowance of: one of its own keeps a long pass from stalling every other job. Its bot authors Renovate's commits (gitAuthor) and is who the steward knows Renovate's PRs by.",
+        "The App Renovate acts as, and spends the allowance of: one of its own keeps a long pass from stalling every other job. Its bot authors Renovate's commits (gitAuthor) and is who the flow knows Renovate's PRs by (its renovate_login).",
     ),
     // What changes live, in proj's files.
     live(

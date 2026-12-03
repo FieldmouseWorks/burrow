@@ -12,9 +12,12 @@
 //! its maker kept private is never opened to anyone, whatever its name.
 //! Conary makes train with no mode of its own, so under the directory's
 //! default entries both writers reach it, and etags 0700, so no one else
-//! does. Any other directory in it (etags), and what it holds, names no
-//! one, and what it holds gives no class more than the directory lets that
-//! class reach: etags' answers are their owner's alone. Each run checks
+//! does. Any other directory in it (etags, or anything unexpected), or in a
+//! shared directory, is closed to everyone but its owner (no access or
+//! default ACL, no permission bit for group or other), so nothing below it
+//! stays reachable however deep it goes without walking deeper; its regular
+//! files name no one and keep no permission bits outside what its owner can
+//! reach, so etags' answers are their owner's alone. Each run checks
 //! them all, so one a writer was still making when the last run came is
 //! narrowed on the next. It says what the access is, not
 //! what to add to it: no entry names anyone but the controller it has now,
@@ -59,6 +62,7 @@ pub struct Access {
 }
 
 pub mod flow;
+pub mod pauses;
 
 /// The uid `/etc/passwd`'s text `passwd` gives `name`.
 pub fn uid_of(passwd: &str, name: &str) -> Option<u32> {
@@ -80,8 +84,8 @@ pub fn ids_of(passwd: &str, name: &str) -> Option<(u32, u32)> {
 /// One of the directory's entries (or the directory itself, with no name),
 /// held open without following a link.
 #[derive(Debug)]
-pub struct Pinned {
-    pub name: Option<CString>,
+struct Pinned {
+    name: Option<CString>,
     fd: OwnedFd,
 }
 
@@ -94,23 +98,6 @@ impl Pinned {
     fn stat(&self) -> rustix::io::Result<Stat> {
         fs::fstat(&self.fd)
     }
-}
-
-/// The directory `dir` and each of its entries, pinned, or `None` when
-/// there's no ledger yet. An entry gone since it was listed is left out.
-pub fn pin(dir: &Path) -> rustix::io::Result<Option<(Pinned, Vec<Pinned>)>> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match fs::open(dir, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut entries = Vec::new();
-    for_each_pinned(&fd, |entry| {
-        entries.push(entry);
-        Ok(())
-    })?;
-    Ok(Some((Pinned { name: None, fd }, entries)))
 }
 
 /// Visit each entry of the directory open (to read) at `fd`, pinned one at a
@@ -172,21 +159,6 @@ pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
     }) {
         say(format!("{}: {e}", dir.display()));
         failed = true;
-    }
-    failed
-}
-
-/// [`set`], on what [`pin`] holds.
-pub fn apply(
-    access: &Access,
-    dir: &Pinned,
-    entries: &[Pinned],
-    say: &mut dyn FnMut(String),
-) -> bool {
-    let mut failed = false;
-    for p in std::iter::once(dir).chain(entries) {
-        let name = p.name.as_deref().map_or(".".into(), CStr::to_string_lossy);
-        failed |= settle(access, p, In::Ledger, &name, say);
     }
     failed
 }
@@ -264,11 +236,11 @@ fn one(
         (In::Ledger, Some(n), false) => What::File(n.to_bytes()),
     };
     let want = want(access, what, st.st_mode, now.as_ref(), default_now.as_ref());
-    match (&want.access, &now) {
-        (Some(want), now) if now.as_ref() != Some(want) => {
+    match &want.access {
+        Some(want) if now.as_ref() != Some(want) => {
             fs::setxattr(&path, ACCESS, &want.encode(), XattrFlags::empty())?;
         }
-        (None, Some(now)) => unacl(p, Some(now), 0o777)?,
+        None if now.is_some() || want.limit != 0o777 => unacl(p, now.as_ref(), want.limit)?,
         _ => {}
     }
     match (&want.default, &default_now) {
@@ -371,11 +343,13 @@ enum What<'a> {
     SharedFile,
 }
 
-/// The ACLs an entry should have (`None`: none at all).
+/// The ACLs an entry should have (`None`: none at all), and the mode
+/// permission bits it may keep when its access ACL is `None`.
 #[derive(Debug, PartialEq, Eq)]
 struct Want {
     access: Option<Acl>,
     default: Option<Acl>,
+    limit: u32,
 }
 
 /// What `what`, with `mode` and the access and default ACLs it has now,
@@ -387,9 +361,14 @@ fn want(
     now: Option<&Acl>,
     default_now: Option<&Acl>,
 ) -> Want {
+    let limit = match what {
+        What::Dir => 0o700,
+        _ => 0o777,
+    };
     let none = Want {
         access: None,
         default: None,
+        limit,
     };
     let Some(cuid) = access.controller else {
         return none;
@@ -398,6 +377,7 @@ fn want(
     let only = |acl| Want {
         access: Some(acl),
         default: None,
+        limit,
     };
     match what {
         // The controller writes it, and what either writer makes in it
@@ -408,6 +388,7 @@ fn want(
             Want {
                 access: Some(base.with(&[(cuid, rwx)], base.group | rwx)),
                 default: Some(dbase.with(&[(cuid, rwx), (access.owner, rwx)], dbase.group | rwx)),
+                limit,
             }
         }
         What::Dir => none,

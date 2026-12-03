@@ -1,5 +1,5 @@
 //! burrow-keep: picks what a run built for upload to the machine's build
-//! store (`burrow.builds`, crates/burrow-builds; docs/gate-design.md, "One
+//! store (`burrow.builds`, crates/burrow-builds; docs/CANON.md, "One
 //! build store, written by whoever may sign").
 //!
 //! On a hosted runner whose store started empty, every path no one signed

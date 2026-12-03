@@ -24,7 +24,7 @@ use conary_github::attest::service::Producers;
 use conary_github::attest::{Subject, Trust, attested};
 use conary_github::flow::{self, Basis, Revision, SealKey, ThreadComment};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,11 @@ const SEAL: &str = "abababababababababababababababababababababababababababababab
 /// copy, which the producer never reads.
 const FLOW_KEY: &str = "/run/autoland-flow-keys/judge-seal";
 const AUTHOR: &str = "author-session";
+
+/// The toy account `login` names, as GitHub's REST gives it.
+fn user(login: &str) -> conary_github::api::User {
+    serde_json::from_value(burrow_github::fake::actor(login)).unwrap()
+}
 const REVIEWER: &str = "reviewer-session";
 
 /// Settings where the judging role runs Claude's one model at one effort.
@@ -62,7 +67,7 @@ fn settings(dir: &Path) -> burrow_settings::Config {
 /// the seal key `key` gives (`judge_key`, `judge_key_file` or both).
 fn config_with(dir: &Path, key: serde_json::Value) -> Config {
     let mut flow = key;
-    flow["verdict_authors"] = json!([FLOW]);
+    flow["verdict_authors"] = json!([burrow_github::fake::author(FLOW)]);
     let flows = dir.join("flow");
     std::fs::create_dir_all(&flows).unwrap();
     std::fs::write(flows.join("acme/widget.json".replace('/', "_")), "unused").unwrap();
@@ -75,6 +80,7 @@ fn config_with(dir: &Path, key: serde_json::Value) -> Config {
     Config {
         socket: dir.join("judge.sock"),
         controller: "flow".into(),
+        pipeline: std::path::PathBuf::new(),
         producer: PRODUCER.into(),
         credential: "judge-key".into(),
         seal: "judge-seal".into(),
@@ -215,7 +221,12 @@ fn producer(dir: &Path, w: &World, judges: Scripted) -> Producer {
 /// socket, through the plugin, as the flow asks.
 fn through_socket(dir: &Path, p: Producer, request: &Request) -> Result<Value, String> {
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&dir.join("judge.sock"), me).unwrap();
+    let server = Server::bind(
+        &dir.join("judge.sock"),
+        me,
+        burrow_producer::serve::Gate::open(),
+    )
+    .unwrap();
     let serving = thread::spawn(move || {
         server
             .once(&move |request, work: &Work| p.handle(request, work))
@@ -284,7 +295,7 @@ fn ask_with(
 ) -> Result<Value, String> {
     let socket = dir.join("ask.sock");
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&socket, me).unwrap();
+    let server = Server::bind(&socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let mut line = serde_json::to_vec(request).unwrap();
     line.push(b'\n');
     let client = thread::spawn(move || {
@@ -313,7 +324,10 @@ fn ask(dir: &Path, p: &Producer, request: &Request) -> Result<Value, String> {
 fn generations(w: &World) -> u64 {
     let comments: Vec<Comment> =
         serde_json::from_value(json!(w.with(|p| p.comments.clone()))).unwrap();
-    highest_generation(&comments, &BTreeSet::from([FLOW.to_owned()]))
+    highest_generation(
+        &comments,
+        &serde_json::from_value(json!([burrow_github::fake::author(FLOW)])).unwrap(),
+    )
 }
 
 #[test]
@@ -540,7 +554,7 @@ fn a_judgment_overtaken_while_it_was_judged_publishes_nothing() {
     judges.0.lock().unwrap().during = Some(Box::new(move || {
         during.with(|p| {
             p.comments
-                .push(json!({"user": {"login": FLOW, "type": "Bot"},
+                .push(json!({"user": burrow_github::fake::actor(FLOW),
                 "body": "<!-- autoland-judgment:v3 {\"issued\":{\"generation\":2}} -->"}))
         })
     }));
@@ -611,7 +625,7 @@ fn a_stale_head_base_description_or_discussion_is_refused() {
         |p: &mut Pr| {
             p.reviews
                 .push(json!({"id": 10, "state": "COMMENTED", "body": "Another.",
-                "user": {"login": "reviewer", "type": "Bot"}}))
+                "user": burrow_github::fake::actor("reviewer")}))
         },
     ] {
         let w = world();
@@ -635,7 +649,7 @@ fn a_stale_head_base_description_or_discussion_is_refused() {
                 .unwrap()
                 .comments
                 .push(ThreadComment {
-                    author: Some(FLOW.into()),
+                    author: Some(user(FLOW)),
                     body: "Another answer.".into(),
                 })
         },
@@ -726,7 +740,7 @@ fn generations_never_repeat_across_refusals_restarts_and_others_issuances() {
     // A verdict account already posted generation 6 here.
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": FLOW, "type": "Bot"},
+            .push(json!({"user": burrow_github::fake::actor(FLOW),
             "body": "old\n\n<!-- autoland-judgment:v2 {\"issued\":{\"generation\":6}} -->"}))
     });
     let request = |w: &World| judge_request(w, vec![Trigger::Asked]);
@@ -748,7 +762,7 @@ fn generations_never_repeat_across_refusals_restarts_and_others_issuances() {
     // An account that isn't the flow's can't move them.
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": "someone", "type": "User"},
+            .push(json!({"user": burrow_github::fake::actor("someone"),
             "body": "<!-- autoland-judgment:v3 {\"issued\":{\"generation\":99}} -->"}))
     });
     assert_eq!(generations(&w), 9);
@@ -791,7 +805,7 @@ fn a_restart_between_the_comment_and_the_check_run_publishes_the_run_once() {
     records.commit(&mut out).unwrap();
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": FLOW, "type": "Bot"}, "body": body}))
+            .push(json!({"user": burrow_github::fake::actor(FLOW), "body": body}))
     });
     let second = Kept {
         generation: 4,

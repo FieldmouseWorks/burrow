@@ -32,6 +32,7 @@ mod checkout;
 mod derivations;
 mod errors;
 mod legs;
+mod listed;
 mod negative;
 mod outputs;
 mod slots;

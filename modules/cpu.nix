@@ -93,6 +93,7 @@ in
     { burrow.tools.heavy = heavy; }
 
     (lib.mkIf cfg.enable {
+      burrow.evalReserve.enable = true;
       environment.systemPackages = [ heavy ];
       systemd.slices = lib.genAttrs cfg.gates.slices (_: {
         sliceConfig.CPUWeight = cfg.gates.weight;
@@ -123,8 +124,9 @@ in
         It waits in line for a slot (first come, first served, after the
         machine's update), then runs the command with HEAVY_JOBS (its
         share of the threads), CARGO_BUILD_JOBS and RUST_TEST_THREADS set.
-        NIX_CONFIG defaults to max-jobs = 1 and cores = that share, before
-        any caller settings so those win (per-client build limits, not a CPU quota):
+        NIX_CONFIG defaults to max-jobs = 1 and cores = that share
+        (`--nix-jobs N`: N derivations at once, the share divided among them),
+        before any caller settings so those win (per-client build limits, not a CPU quota):
         size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
         Calls inside a slot don't take another. `--all` is for a run that
         has a deadline and must not share the machine (a nightly gate), and

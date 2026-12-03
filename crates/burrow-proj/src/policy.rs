@@ -2,6 +2,7 @@
 //! stop: its brief, session, scratch, question and awaits remain its own.
 use crate::record::{JobFile, TurnFile};
 use crate::{config::Config, job::Job, now, read, swap, systemd};
+use burrow_settings::pipeline::{Layer, Level};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -23,17 +24,32 @@ struct Admission {
     identity: Identity,
     kind: Kind,
     agent: Option<String>,
+    /// The pipeline layer its automated work is in: `jobs` unless its
+    /// starter said (`proj run --layer`, the fix broker's `proofs`). One
+    /// bound before layers were kept is `jobs`.
+    #[serde(default = "jobs")]
+    layer: Layer,
+}
+
+fn jobs() -> Layer {
+    Layer::Jobs
 }
 
 pub(crate) fn path(job: &Job, name: &str) -> std::path::PathBuf {
     crate::ask::host_path(job, &format!("policy-{name}"))
 }
 pub fn bind(job: &Job, identity: Identity, kind: Kind) -> Result<(), String> {
+    bind_in(job, identity, kind, Layer::Jobs)
+}
+
+/// [`bind`], its automated work in `layer`.
+pub fn bind_in(job: &Job, identity: Identity, kind: Kind, layer: Layer) -> Result<(), String> {
     crate::ask::ensure(job)?;
     let record = Admission {
         identity,
         kind,
         agent: crate::job::Request::load(job)?.agent,
+        layer,
     };
     swap(
         &path(job, "admission"),
@@ -98,30 +114,42 @@ fn admission(job: &Job) -> Result<Admission, String> {
     }
 }
 pub fn denied(job: &Job) -> bool {
-    denied_by(job, |repo| {
-        job.cfg
-            .settings
-            .as_ref()
-            .map_or(Err(String::new()), |s| s.decision(repo))
+    let settings = job.cfg.settings.as_ref();
+    denied_by(job, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
     })
 }
 
-/// [`denied`] by the decision `decide` gives for a repository, so a scan can
-/// ask the settings once per repository and judge every job by the same one.
+/// The pipeline's level these settings read: `off` with none, or when it
+/// can't be read.
+pub(crate) fn level(settings: Option<&burrow_settings::Config>) -> Level {
+    settings.map_or(Level::Off, burrow_settings::Config::level)
+}
+
+/// [`denied`] at the pipeline's `level`, by the decision `decide` gives for
+/// a repository, so a scan can ask the settings once per repository and
+/// judge every job by the same one. Below its layer (`jobs`, unless its
+/// starter said) every job but a manual one is denied, local and sorting
+/// ones too (docs/CANON.md, The pipeline switch): the level comes before
+/// any repository's say.
 pub fn denied_by(
     job: &Job,
+    level: Level,
     mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
 ) -> bool {
     let Ok(a) = admission(job) else {
         return true;
     };
+    if !matches!(a.kind, Kind::Manual) && !a.layer.runs_at(level) {
+        return true;
+    }
     let Identity::Repository(repo) = a.identity else {
         return false;
     };
     let Ok(d) = decide(&repo) else {
         return true;
     };
-    d.vacate || matches!(a.kind, Kind::Automated) && !d.allowed
+    d.vacate || matches!(a.kind, Kind::Automated) && !d.admits(a.layer)
 }
 
 /// Bound identity for downstream runtime readers, never mutable job metadata.
@@ -279,11 +307,14 @@ fn overlay(cfg: &Config) -> Result<Vec<u8>, String> {
     }
 }
 
-type Generation = (Vec<u8>, Option<i64>, Option<String>);
+type Generation = (Vec<u8>, Level, Option<i64>, Option<String>);
 
 fn generation(cfg: &Config) -> Result<Generation, String> {
     Ok((
         overlay(cfg)?,
+        // A change of level parks or releases automated work like a
+        // change of the overlay does.
+        level(cfg.settings.as_ref()),
         // A malformed policy is still denied by each admission reader;
         // fingerprint its bytes without preventing vacating.
         cfg.settings
@@ -355,6 +386,7 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
             Err(e) => return Err(e.to_string()),
         }
         settings.scope_until()?.hash(&mut generation);
+        settings.level().name().hash(&mut generation);
     }
     let generation = generation.finish().to_string();
     if read(&cfg.jobs.join(".policy-generation")).as_deref() != Some(&generation) {
@@ -371,6 +403,7 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 fn reconcile_job(
     cfg: &Config,
     id: &str,

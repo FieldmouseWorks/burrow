@@ -14,13 +14,9 @@ use serde::Deserialize;
 
 use crate::command::{DISABLE_CLAUDEAI_MCP_ENV, Grants, McpServer};
 
-/// GitHub credentials that no engine plugin may ever read or forward.
-pub const FORBIDDEN_GITHUB_ENV: &[&str] = &[
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_TOKEN_SOCKET",
-    "GH_ENTERPRISE_TOKEN",
-];
+// GitHub credentials that no engine plugin may ever read or forward, and
+// every Anthropic credential: burrow-process's one scrub list.
+use burrow_process::scrub::{FORBIDDEN_ANTHROPIC_ENV, FORBIDDEN_GITHUB_ENV};
 
 /// Baseline environment variables safe to forward into the harness process.
 const BASELINE_ENV: &[&str] = &[
@@ -136,10 +132,7 @@ pub fn from_env_with_host(
             out_env.remove(name);
         }
     }
-    for &name in crate::api::API_CREDENTIALS
-        .iter()
-        .chain(crate::api::LOGIN_CREDENTIALS)
-    {
+    for &name in FORBIDDEN_ANTHROPIC_ENV {
         out_env.remove(name);
     }
 

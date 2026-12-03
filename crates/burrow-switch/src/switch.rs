@@ -222,7 +222,12 @@ fn switch(
     // lands rather than being interrupted halfway through activating.
     cfg.systemctl_quiet(&["stop", &cfg.timer()]);
     cfg.wait_while(Config::reverting);
+    // From here until the new revert timer is armed, any early return or
+    // unwind re-arms the earlier pending switch's revert (or reverts now if
+    // that won't arm), so an unconfirmed system is never left without one.
+    let mut guard = RevertGuard::new(cfg, me, within, &prev);
     let before = Before::read(cfg)?;
+    guard.before = Some(before);
     cfg.systemctl_quiet(&["reset-failed", &cfg.timer(), &cfg.service()]);
     cfg.remove("revert-failed")?;
     cfg.remove("activation-ran")?;
@@ -230,12 +235,20 @@ fn switch(
     cfg.write("pending", &new)?;
 
     // The revert armed before anything is touched.
-    if let Err(e) = arm(cfg, me, within, &prev) {
-        // Nothing went live.
-        not_armed(cfg, me, within, &prev, &before)?;
-        return Err(e);
-    }
+    arm(cfg, me, within, &prev)?;
+    guard.disarm();
 
+    run_activation(cfg, me, within, window, &new, &prev)
+}
+
+fn run_activation(
+    cfg: &Config,
+    me: &Me,
+    within: &str,
+    window: u64,
+    new: &Path,
+    prev: &Path,
+) -> Result<u8, Broke> {
     // Activating in a unit of its own, so it finishes even if it restarts
     // whatever called it. switch-to-configuration holds the lock the revert
     // needs, so a hung activation would hold off the revert for good: it
@@ -254,15 +267,15 @@ fn switch(
         .arg("--property=TimeoutStopSec=5s")
         .arg(format!(
             "--property=ExecStopPost={}",
-            me.line(&[Path::new("--activation-stopped"), &new])
+            me.line(&[Path::new("--activation-stopped"), new])
         ))
         .arg(&me.exe)
         .arg(&me.config)
         .arg("--activate")
-        .arg(&new)
+        .arg(new)
         .stdin(Stdio::null())
         .status();
-    let ran = cfg.recorded("activation-ran")?.as_deref() == Some(new.as_path());
+    let ran = cfg.recorded("activation-ran")?.as_deref() == Some(new);
     let _ = cfg.remove("activation-ran");
     let prev = prev.display();
     // The timer's gone once the revert has fired or the deadline started
@@ -329,11 +342,56 @@ impl Before {
     }
 }
 
-/// A switch whose revert won't arm, taken back. With nothing unconfirmed
-/// live, nothing's pending. Otherwise what was pending is again, and an
-/// earlier switch that's still live keeps a revert: the one this switch
-/// stopped, armed again with its window, or, when that won't arm either,
-/// the confirmed system put back now, in a unit of its own as an abort's.
+/// Scope guard active between stopping an earlier pending switch's revert
+/// timer and successfully arming the new one. Any early return or panic
+/// restores the earlier state and re-arms its revert (or reverts now).
+struct RevertGuard<'a> {
+    cfg: &'a Config,
+    me: &'a Me,
+    within: &'a str,
+    prev: &'a Path,
+    before: Option<Before>,
+    armed: bool,
+}
+
+impl<'a> RevertGuard<'a> {
+    fn new(cfg: &'a Config, me: &'a Me, within: &'a str, prev: &'a Path) -> Self {
+        Self {
+            cfg,
+            me,
+            within,
+            prev,
+            before: None,
+            armed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for RevertGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            return;
+        }
+        let result = match &self.before {
+            Some(before) => not_armed(self.cfg, self.me, self.within, self.prev, before),
+            None => not_armed_without_before(self.cfg, self.me, self.within, self.prev),
+        };
+        if let Err(Broke(why)) = result {
+            complain(&format!("{}: {why}", self.cfg.switch));
+        }
+    }
+}
+
+/// A switch whose revert won't arm (or which errored after stopping the
+/// earlier revert timer), taken back. With nothing unconfirmed live,
+/// nothing's pending. Otherwise what was pending is again, and an earlier
+/// switch that's still live keeps a revert: the one this switch stopped,
+/// armed again with its window, or, when that won't arm either, the
+/// confirmed system put back now, in a unit of its own as an abort's.
 fn not_armed(
     cfg: &Config,
     me: &Me,
@@ -345,13 +403,25 @@ fn not_armed(
     if running == prev {
         return cfg.remove("pending");
     }
+    // Restore earlier state best-effort: a failing write/remove must never
+    // skip re-arming the revert timer for the unconfirmed running system.
     for (name, was) in [
         ("pending", &before.pending),
         ("revert-failed", &before.revert_failed),
     ] {
-        match was {
-            Some(system) => cfg.write(name, system)?,
-            None => cfg.remove(name)?,
+        let same = cfg
+            .recorded(name)
+            .ok()
+            .is_some_and(|now| now.as_ref() == was.as_ref());
+        if same {
+            continue;
+        }
+        let step = match was {
+            Some(system) => cfg.write(name, system),
+            None => cfg.remove(name),
+        };
+        if let Err(Broke(why)) = step {
+            complain(&format!("{}: {why}", cfg.switch));
         }
     }
     // An earlier switch's revert that had fired and failed already stays
@@ -362,6 +432,33 @@ fn not_armed(
     {
         return Ok(());
     }
+    rearm_or_revert(cfg, me, within, prev, &running)
+}
+
+/// Recovery when `Before::read` itself failed after stopping the timer:
+/// fail-closed for any unconfirmed running system whose pending state isn't
+/// known absent and whose revert isn't already waiting or recorded failed.
+fn not_armed_without_before(cfg: &Config, me: &Me, within: &str, prev: &Path) -> Result<(), Broke> {
+    let running = cfg.running()?;
+    if running == prev {
+        return Ok(());
+    }
+    if matches!(cfg.recorded("pending"), Ok(None))
+        || matches!(cfg.recorded("revert-failed"), Ok(Some(_)))
+        || cfg.show(&cfg.timer(), "SubState") == "waiting"
+    {
+        return Ok(());
+    }
+    rearm_or_revert(cfg, me, within, prev, &running)
+}
+
+fn rearm_or_revert(
+    cfg: &Config,
+    me: &Me,
+    within: &str,
+    prev: &Path,
+    running: &Path,
+) -> Result<(), Broke> {
     let running = running.display();
     if arm(cfg, me, within, prev).is_ok() {
         complain(&format!(
@@ -377,8 +474,10 @@ fn not_armed(
     let _ = revert_now(cfg, me, prev);
     // A revert that ran says itself how it went. One that couldn't start
     // is said as one that didn't get back.
-    if cfg.running()? != prev && cfg.recorded("revert-failed")?.is_none() {
-        cfg.write("revert-failed", prev)?;
+    if cfg.running()? != prev && !matches!(cfg.recorded("revert-failed"), Ok(Some(_))) {
+        if let Err(Broke(why)) = cfg.write("revert-failed", prev) {
+            complain(&format!("{}: {why}", cfg.switch));
+        }
         cfg.journal(
             "err",
             &format!("REVERT FAILED (it couldn't start): still running the unconfirmed {running}"),

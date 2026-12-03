@@ -69,36 +69,244 @@ fn each_derivation_apart() {
     );
 }
 
-/// A failing check fails it.
 /// The outputs are evaluated side by side, as many at once as the step says
-/// it takes (a core each while each has 2G of the memory free to it), and no
-/// more.
+/// it takes, and no more: an unseen flake probes its first output alone to
+/// learn its peak (#1681), and once learned runs all outputs side by side.
 #[test]
 fn outputs_are_evaluated_side_by_side() {
     let g = Gate::new();
-    let r = g.run(
-        &g.flake(EVERY),
+    let flake = g.flake(EVERY);
+    let state = g.s.join("eval-state");
+    fs::create_dir_all(&state).unwrap();
+    let meminfo = g.s.join("meminfo");
+    fs::write(
+        &meminfo,
+        format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+    )
+    .unwrap();
+    let proc = g.s.join("proc");
+    fs::create_dir_all(&proc).unwrap();
+    let env = [
+        ("EVAL_OVERLAP", "1"),
+        ("BURROW_EVAL_STATE_DIR", state.to_str().unwrap()),
+        ("BURROW_EVAL_KEY", "outputs-side-by-side"),
+        ("MEMINFO", meminfo.to_str().unwrap()),
+        ("CGROUP_PROC", proc.to_str().unwrap()),
+    ];
+    let cold = g.run(
+        &flake,
         Run {
             skip: "vm",
-            env: &[("EVAL_OVERLAP", "1")],
+            env: &env,
             ..Run::default()
         },
     );
-    assert_eq!(r.code, 0, "{}", r.out);
-    // Each evaluation held a second, so those started together overlapped.
-    let most = super::lines(&g.s.join("nix.log.overlap"))
+    assert_eq!(cold.code, 0, "{}", cold.out);
+    let cold_most = super::lines(&g.s.join("nix.log.overlap"))
         .iter()
         .map(|n| n.trim().parse::<usize>().unwrap())
         .max();
-    assert_eq!(most, Some(side(&r.out).min(6)), "{}", r.out);
+    assert_eq!(cold_most, Some(side(&cold.out).min(5)), "{}", cold.out);
+
+    // Second run on the same learned key runs all outputs side by side.
+    let warm = g.run(
+        &flake,
+        Run {
+            skip: "vm",
+            env: &env,
+            ..Run::default()
+        },
+    );
+    assert_eq!(warm.code, 0, "{}", warm.out);
+    let warm_most = super::lines(&g.s.join("nix.log.overlap"))
+        .iter()
+        .map(|n| n.trim().parse::<usize>().unwrap())
+        .max();
+    assert_eq!(warm_most, Some(side(&warm.out).min(6)), "{}", warm.out);
 }
+
+/// In a heavy slot (HEAVY_SLOT set), as a job's local run is, or on a
+/// self-hosted runner (RUNNER_ENVIRONMENT), no more than two side by side,
+/// however much the machine has free: other runs grow into that room
+/// (#1681). On GitHub's own runners, or with neither, as many as memory and
+/// cores give. Each run's machine has [`FREE_KB`] free and no cgroup limit,
+/// so the runs compare one figure, not what the machine or the job has free
+/// at each moment.
+#[test]
+fn a_gate_sharing_its_machine_runs_two_at_most() {
+    let run = |env: &[(&str, &str)]| {
+        let g = Gate::new();
+        let meminfo = g.s.join("meminfo");
+        fs::write(
+            &meminfo,
+            format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+        )
+        .unwrap();
+        // No cgroups: a stand-in /proc/self without them, so no job's limit
+        // moves the figure either.
+        let proc = g.s.join("proc");
+        fs::create_dir_all(&proc).unwrap();
+        let env = [
+            env,
+            &[
+                ("EVAL_OVERLAP", "1"),
+                ("MEMINFO", meminfo.to_str().unwrap()),
+                ("CGROUP_PROC", proc.to_str().unwrap()),
+            ],
+        ]
+        .concat();
+        let r = g.run(
+            &g.flake(EVERY),
+            Run {
+                skip: "vm",
+                env: &env,
+                ..Run::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{env:?}: {}", r.out);
+        let most = super::lines(&g.s.join("nix.log.overlap"))
+            .iter()
+            .map(|n| n.trim().parse::<usize>().unwrap())
+            .max()
+            .unwrap();
+        (side(&r.out), most, r.out)
+    };
+    let (alone, _, out) = run(&[]);
+    for env in [
+        ("HEAVY_SLOT", "1"),
+        ("HEAVY_SLOT", "all"),
+        ("RUNNER_ENVIRONMENT", "self-hosted"),
+    ] {
+        let (side, most, out2) = run(&[env]);
+        assert_eq!(side, alone.min(2), "{env:?}: {out}\n{out2}");
+        assert!(most <= 2, "{env:?}: {most} at once: {out2}");
+    }
+    // GitHub's own runners stay uncapped: as many as memory and cores give.
+    let (hosted, _, out2) = run(&[("RUNNER_ENVIRONMENT", "github-hosted")]);
+    assert_eq!(hosted, alone, "{out}\n{out2}");
+}
+
+fn track_overlap_nix(
+    g: &Gate,
+    active_dir: &std::path::Path,
+    overlap_log: &std::path::Path,
+) -> String {
+    let wrap = g.s.join("track");
+    fs::create_dir_all(&wrap).unwrap();
+    crate::harness::executable(
+        &wrap.join("nix"),
+        &format!(
+            r#"if [ "$1" = eval ]; then
+  case "$*" in *"; entry = "*)
+    t="{active}/$$.$RANDOM"
+    : > "$t"
+    n=$(ls -1 "{active}" | wc -l | tr -d ' ')
+    echo "$n" >> "{log}"
+    sleep 0.6
+    rm -f "$t"
+    ;;
+  esac
+fi
+exec "{real}" "$@"
+"#,
+            active = active_dir.display(),
+            log = overlap_log.display(),
+            real = g.s.join("bin/nix").display()
+        ),
+    );
+    format!("{}:{}", wrap.display(), g.s.path_var())
+}
+
+/// Two concurrent gate processes sharing one `BURROW_EVAL_STATE_DIR` draw from
+/// one machine reservation count and together never exceed what fits (#1681).
+#[test]
+fn two_concurrent_gates_share_one_reservation_dir() {
+    let shared = tempfile::tempdir().unwrap();
+    let state = shared.path().join("eval-state");
+    fs::create_dir_all(&state).unwrap();
+    let peak_6g: i128 = 6i128 << 30;
+    fs::write(
+        state.join("peaks.json"),
+        serde_json::json!({
+            "peaks": {
+                "shared-gate:apart": { "recent": [peak_6g], "max": peak_6g, "updated_ms": 1 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 18 GiB machine with 6 GiB expected peak and 2 GiB headroom: at most 2
+    // evaluations fit across the whole machine ((18 - 2) / 6 = 2).
+    let meminfo = shared.path().join("meminfo");
+    let kb_18g: u64 = 18 << 20;
+    fs::write(
+        &meminfo,
+        format!("MemTotal: {kb_18g} kB\nMemAvailable: {kb_18g} kB\n"),
+    )
+    .unwrap();
+    let proc = shared.path().join("proc");
+    let active_dir = shared.path().join("active");
+    fs::create_dir_all(&proc).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    let overlap_log = shared.path().join("combined.overlap");
+
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let (f1, f2) = (g1.flake(EVERY), g2.flake(EVERY));
+    let (p1, p2) = (
+        track_overlap_nix(&g1, &active_dir, &overlap_log),
+        track_overlap_nix(&g2, &active_dir, &overlap_log),
+    );
+
+    let (r1, r2) = std::thread::scope(|s| {
+        let state_s = state.to_str().unwrap();
+        let mem_s = meminfo.to_str().unwrap();
+        let proc_s = proc.to_str().unwrap();
+        let run_one = |g: Gate, f: std::path::PathBuf, p: String| {
+            let env = [
+                ("PATH", p.as_str()),
+                ("BURROW_EVAL_STATE_DIR", state_s),
+                ("BURROW_EVAL_KEY", "shared-gate"),
+                ("MEMINFO", mem_s),
+                ("CGROUP_PROC", proc_s),
+            ];
+            g.run(
+                &f,
+                Run {
+                    skip: "vm",
+                    env: &env,
+                    ..Run::default()
+                },
+            )
+        };
+        let h1 = s.spawn(move || run_one(g1, f1, p1));
+        let h2 = s.spawn(move || run_one(g2, f2, p2));
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_eq!(r1.code, 0, "{}", r1.out);
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    let most = super::lines(&overlap_log)
+        .iter()
+        .map(|n| n.trim().parse::<usize>().unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        most <= 2,
+        "two concurrent gates ran {most} evaluations at once on an 18 GiB machine at 6 GiB/eval"
+    );
+}
+
+/// What the machine has free in [`under`]'s runs, as MEMINFO gives it: so
+/// what a limit leaves is compared with a fixed figure, not with what the
+/// machine has free at that moment, which other runs move.
+const FREE_KB: u64 = 64 << 20;
 
 /// What the gate makes of a stand-in for its job's cgroups: CGROUP is
 /// /proc/self/cgroup (None, one that can't be read: a directory), MOUNTS
 /// /proc/self/mountinfo with `{mnt}` for where the stand-in mounts are, and
 /// FILES each cgroup file there by its path under them (one ending in `/`,
-/// a file that can't be read: a directory, which even root can't). What it
-/// said, and how many it ran side by side.
+/// a file that can't be read: a directory, which even root can't), on a
+/// machine with [`FREE_KB`] free. What it said, and how many it ran side by
+/// side.
 fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (String, usize) {
     let g = Gate::new();
     let proc = g.s.join("proc");
@@ -108,6 +316,11 @@ fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (Str
         Some(cgroup) => fs::write(proc.join("cgroup"), cgroup).unwrap(),
         None => fs::create_dir(proc.join("cgroup")).unwrap(),
     }
+    fs::write(
+        proc.join("meminfo"),
+        format!("MemTotal: {FREE_KB} kB\nMemAvailable: {FREE_KB} kB\n"),
+    )
+    .unwrap();
     fs::write(
         proc.join("mountinfo"),
         mounts.replace("{mnt}", mnt.to_str().unwrap()),
@@ -126,7 +339,10 @@ fn under(cgroup: Option<&str>, mounts: &str, files: &[(String, String)]) -> (Str
         &g.flake(EVERY),
         Run {
             skip: "vm",
-            env: &[("CGROUP_PROC", proc.to_str().unwrap())],
+            env: &[
+                ("CGROUP_PROC", proc.to_str().unwrap()),
+                ("MEMINFO", proc.join("meminfo").to_str().unwrap()),
+            ],
             ..Run::default()
         },
     );

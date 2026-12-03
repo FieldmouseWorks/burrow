@@ -440,11 +440,10 @@ fn output(program: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// FILE, whole: the watchdog never reads half of one.
+/// FILE, whole and durably: the watchdog and the watcher (other users)
+/// never read half of one, and a crash after it's written keeps it.
 fn write(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = file.with_extension("tmp");
-    fs::write(&tmp, bytes)
-        .and_then(|()| fs::rename(&tmp, file))
+    burrow_process::durable::write_public(file, bytes)
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -615,6 +614,17 @@ mod tests {
         };
         write(&file, &serde_json::to_vec(&watch).unwrap()).unwrap();
         assert_eq!(read(&file), Some((5.0, items)));
-        assert!(!dir.path().join("watch.tmp").exists());
+        // Whole, synced, under a staging name of its own that's gone once
+        // it's written, and readable by the watchdog, another user.
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["watch.json"]);
+        let mode = fs::metadata(&file).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o644
+        );
     }
 }

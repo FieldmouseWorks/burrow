@@ -105,6 +105,7 @@ pub struct Decision {
 /// The pass's decision, from what it saw (`snap`), what it kept (`st`) and
 /// its last watch file's items (`was`), which stand for a repo it couldn't
 /// read this time.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn decide(
     cfg: &Config,
     snap: &Snapshot,
@@ -727,7 +728,7 @@ fn up(state: &str) -> bool {
 /// also unfinished, checks past, is moot: it's cancelled, so the later one
 /// gets its place, and the branch gets its result from that one. Having
 /// started protects nothing: a run that can no longer matter is ended by the
-/// machine (docs/gate-design.md). One someone ran again is theirs. Each run
+/// machine (docs/CANON.md, "The CI gate"). One someone ran again is theirs. Each run
 /// is tried once in RECENT, whatever came of it.
 fn moot(repo: &str, runs: &[Run], st: &State, now: f64, d: &mut Decision) {
     let live = |r: &&Run| r.status != "completed";

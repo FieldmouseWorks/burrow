@@ -103,6 +103,11 @@ impl Config {
     /// The sweep over `only`, or over every repo and the notices: what it
     /// exits with.
     pub fn run(&self, only: Option<&str>) -> u8 {
+        let layer = burrow_settings::pipeline::Layer::Jobs;
+        if let Err(why) = burrow_settings::pipeline::admit(&self.pipeline, layer) {
+            say(&format!("{}: no pass: {why}", self.name));
+            return 0;
+        }
         match self.sweep(only) {
             Ok(true) => 0,
             Ok(false) => 1,
@@ -481,6 +486,7 @@ impl Sweep<'_> {
     }
 
     /// One of its Renovate PRs: what it's handed over for, if it is.
+    #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
     fn pr(&mut self, pr: Pr, pass: &mut Pass) -> Result<Option<Handed>, Broke> {
         let (cfg, repo, who) = (self.cfg, self.repo, self.who);
         let n = pr.text("number");

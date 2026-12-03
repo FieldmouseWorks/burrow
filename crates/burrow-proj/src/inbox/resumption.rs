@@ -98,7 +98,9 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
         || dirs(&super::record::files::sorting_root(&inbox.state), "")
             .iter()
             .any(|d| mine(d));
-    if !associated || inbox.triage.is_none() || crate::record::unstuck(job) {
+    let unstuck = crate::record::unstuck_checked(job)
+        .map_err(|e| format!("couldn't read the job's schedule: {e}"))?;
+    if !associated || inbox.triage.is_none() || unstuck {
         return Ok(Resume::Ready(Permit::unlocked()));
     }
     let permit = if HELD.with(Cell::get) {
@@ -133,7 +135,7 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
     let mine = |d: &Path| files::job(d).as_deref() == Some(job.id);
     let drained = dirs(&inbox.state, "");
     if drained.iter().any(|d| mine(d) && files::drained(d))
-        && !crate::record::unstuck(job)
+        && !unstuck
         && drained
             .iter()
             .filter(|d| !mine(d) && pass.draining_record(d))
@@ -144,7 +146,7 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
     }
     let sorting = dirs(&super::record::files::sorting_root(&inbox.state), "");
     if sorting.iter().any(|d| mine(d))
-        && !crate::record::unstuck(job)
+        && !unstuck
         && sorting
             .iter()
             .filter(|d| !mine(d) && pass.holds_sorting_slot(d))

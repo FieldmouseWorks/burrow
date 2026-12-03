@@ -20,6 +20,8 @@ assert burrow.events.handlers.renovate-sweep.wake == "${burrow.stateDir}/renovat
 assert burrow.events.handlers.renovate-sweep.gap <= 20;
 # HOST-update's verdict on a tree (burrow-update's VERDICT) is no failed unit.
 assert systemd.services."${p}-update".serviceConfig.SuccessExitStatus or null == "3";
+# oomd takes the update's hours of work last (#1681).
+assert systemd.services."${p}-update".serviceConfig.ManagedOOMPreference or null == "avoid";
 pkgs.runCommand "tool-configs-check" { } (
   usage (tool "update") "${p}-update [--force | status]"
   + usage (tool "switch") "${p}-switch [FLAKE_DIR | --toplevel PATH | --status | --abort [SYSTEM]] [--allow-downgrade] [--unless-pending]"

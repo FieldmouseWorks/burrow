@@ -17,6 +17,103 @@ use crate::{Config, Train};
 /// The branch its PR comes from, in a train repo.
 pub const BRANCH: &str = "box-update";
 
+/// nix's stand-in, as `bin` says it.
+const NIX: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >>"$HOME/nix.log"
+[ ! -e "$HOME/nix-down" ] || { echo "error: build failed" >&2; exit 1; }
+[ ! -e "$HOME/nix-says-nothing" ] || exit 0
+breaks() {
+  [ -s "$HOME/$1" ] && git -C "$2" show "$3:flake.lock" 2>/dev/null | grep -qF -f "$HOME/$1"
+}
+case "$1 $2" in
+  "flake metadata")
+    printf '{"locks": '
+    cat "$4/flake.lock"
+    echo '}'
+    exit ;;
+  "flake update")
+    [ ! -e "$HOME/unfetchable-$3" ] || { echo "error: unable to download $3" >&2; exit 1; }
+    [ -e "$HOME/upstream-$3" ] || exit 0
+    sed -i "s|^\"$3\": {\"locked\": {\"rev\": \"[0-9a-f]*\"}}|\"$3\": {\"locked\": {\"rev\": \"$(cat "$HOME/upstream-$3")\"}}|" "$5/flake.lock"
+    exit ;;
+esac
+case "$1 $2" in "eval --raw")
+  [ ! -e "$HOME/eval-dies" ] || { rm -f "$HOME/eval-dies"; kill -9 $$; }
+  ref=$(printf '%s\n' "$3" | sed -n 's|^git+file://\([^?]*\)?rev=\([0-9a-f]*\)#checks\.[^.]*\.\(.*\)\.drvPath$|\1 \2 \3|p')
+  [ -n "$ref" ] || exit 9
+  set -- $ref
+  git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null || { echo "error: no commit $2" >&2; exit 1; }
+  drv=${HOME%/home}/store/$(printf '%s\n' "$3" "$(git -C "$1" ls-tree -r "$2" -- flake.lock "checks/$3.nix")" | sha256sum | cut -c1-32)-vm-test-run-$3.drv
+  mkdir -p "$HOME/drvs"
+  echo "$1 $2 $3" >"$HOME/drvs/${drv##*/}"
+  printf '%s' "$drv"
+  exit ;;
+esac
+case "$*" in *'.drv^*')
+  drv=$(printf '%s\n' "$*" | sed -n 's|.* \([^ ]*\.drv\)^\*$|\1|p')
+  read -r dir commit name <"$HOME/drvs/${drv##*/}" || exit 9
+  echo "$name $commit" >>"$HOME/vm-tests"
+  echo "ran $*"
+  echo "a VM test's log" >&2
+  disconnect=
+  if [ -f "$HOME/check-disconnects" ]; then rm -f "$HOME/check-disconnects"; disconnect=1; fi
+  if [ -e "$HOME/after-check" ]; then mv "$HOME/after-check" "$HOME/after-check.now"; sh "$HOME/after-check.now"; rm "$HOME/after-check.now"; fi
+  if [ -n "$disconnect" ]; then
+    echo "error: read of 32768 bytes: Connection reset by peer" >&2
+    exit 1
+  fi
+  if [ -e "$HOME/check-killed" ]; then
+    rm "$HOME/check-killed"
+    printf "error: Cannot build '%s'.\n       Reason: builder failed due to signal 9 (Killed).\n" "$drv" >&2
+    exit 1
+  fi
+  [ ! -e "$HOME/check-dies" ] || { rm -f "$HOME/check-dies"; kill -9 $$; }
+  [ ! -e "$HOME/check-137" ] || { rm -f "$HOME/check-137"; exit 137; }
+  [ ! -e "$HOME/check-says" ] || cat "$HOME/check-says" >&2
+  [ ! -e "$HOME/check-fails" ] || exit 1
+  if [ -e "$HOME/check-flaky" ]; then rm "$HOME/check-flaky"; exit 1; fi
+  ! breaks check-breaks "$dir" "$commit"
+  exit
+esac
+expr= ref= link=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --expr) expr=$2; shift ;;
+    --out-link) link=$2; shift ;;
+    *'#nixosConfigurations.'*) ref=$1 ;;
+  esac
+  shift
+done
+if [ -n "$expr" ]; then
+  dir=$(printf '%s\n' "$expr" | sed -n 's|.*git+file://\([^?]*\)?rev=.*|\1|p')
+  commit=$(printf '%s\n' "$expr" | sed -n 's|.*?rev=\([0-9a-f]*\).*|\1|p')
+  stamp=$(printf '%s\n' "$expr" | sed -n 's|.*mkForce \([^;]*\);.*|\1|p')
+else
+  dir=${ref%%#*}
+  commit=$(git -C "$dir" rev-parse HEAD)
+  stamp="\"$commit\""
+fi
+git -C "$dir" rev-parse "$commit^{tree}" >>"$HOME/built"
+if [ -f "$HOME/build-disconnects" ]; then
+  rm -f "$HOME/build-disconnects"
+  echo "error: read of 32768 bytes: Connection reset by peer" >&2
+  exit 1
+fi
+! breaks build-breaks "$dir" "$commit" || { echo "error: build failed" >&2; exit 1; }
+sys=${HOME%/home}/store/$(printf '%s\n' "$(git -C "$dir" ls-tree "$commit" -- flake.lock system.nix claude-code.json)" "$stamp" | sha256sum | cut -c1-32)-nixos-system
+if [ ! -d "$sys" ]; then
+  mkdir -p "$sys/sw/bin"
+  git -C "$dir" show "$commit:flake.lock" >"$sys/flake.lock" 2>/dev/null || :
+  git -C "$dir" show "$commit:claude-code.json" >"$sys/claude-code.json" 2>/dev/null || rm -f "$sys/claude-code.json"
+  rev=$(printf '%s' "$stamp" | tr -d '"')
+  [ "$rev" != null ] || rev=
+  printf '%s\n' "$rev" >"$sys/revision"
+  ln -s "$(command -v nixos-version)" "$sys/sw/bin/nixos-version"
+fi
+[ -z "$link" ] || ln -sfn "$sys" "$link"
+echo "$sys"
+"#;
+
 /// Shared stand-ins installed by burrow_test. What a run runs as the
 /// machine's user (through runuser, and so PATH) keeps what
 /// a test needs to see under the HOME it runs with, the test's own; what it
@@ -41,12 +138,23 @@ pub const BRANCH: &str = "box-update";
 ///   flake.lock and claude-code.json in it and a sw/bin/nixos-version that
 ///   says its stamp. Each
 ///   tree it builds goes to HOME/built, and one whose flake.lock has a line
-///   of HOME/build-breaks in it doesn't build. A VM test (#checks.) says
+///   of HOME/build-breaks in it doesn't build. A VM test's derivation
+///   (`eval --raw ...#checks.SYSTEM.NAME.drvPath`) is T/store/HASH-vm-test-
+///   run-NAME.drv, HASH of NAME and the commit's flake.lock and
+///   checks/NAME.nix, so a commit that changes neither has the same one;
+///   HOME/drvs/ keeps which commit each was evaluated on, and an evaluation
+///   dies of a signal with HOME/eval-dies there. Built (`DRV^*`), it says
 ///   what it ran on stdout and stderr both, and fails with HOME/check-fails
 ///   there, on a commit whose flake.lock has a line of HOME/check-breaks in
-///   it, or once, with HOME/check-flaky there; it runs HOME/after-check
-///   once when that's there (main moving as it ends, say), which may leave
-///   another for the next VM test. Its flake's metadata is
+///   it, or once, with HOME/check-flaky there; its builder is killed (as an
+///   out-of-memory kill has nix say it) once with HOME/check-killed there,
+///   and nix itself dies of a signal once with HOME/check-dies there (or
+///   exits as a shell or runuser says one, 137, with HOME/check-137); it
+///   says HOME/check-says on stderr, when that's there, as a builder's
+///   output; it
+///   runs HOME/after-check once when that's there (main moving as it ends,
+///   say), which may leave another for the next VM test. Each build of
+///   one goes to HOME/vm-tests as NAME COMMIT. Its flake's metadata is
 ///   WORK/flake.lock's (a lock as `lock` writes one), and `flake update
 ///   INPUT` locks INPUT to HOME/upstream-INPUT's commit, when there is one,
 ///   or fails, with HOME/unfetchable-INPUT there.
@@ -54,7 +162,8 @@ pub const BRANCH: &str = "box-update";
 ///   says so), runs HOME/in-slot once when it's there (what happens while it waits: main moving, say), and
 ///   runs what follows `--`.
 /// - burrow-update stands in for the program itself (CARGO_BIN_EXE_ isn't
-///   a unit test's), doing as `unless-moved` does with plain git.
+///   a unit test's), doing as `vm-test` does with plain git and nix; with
+///   HOME/vm-test-silent there, it exits 0 without saying its derivation.
 /// - proj logs each call to HOME/proj.log and says its job's id, unless
 ///   HOME/proj-down is there: then it fails. A run under a --key whose job
 ///   is at work (HOME/keys/KEY, `/` as `+`, holds its id) joins it: says
@@ -105,82 +214,7 @@ fi
 exec "$@"
 "#,
             ),
-            (
-                "nix",
-                r#"#!/bin/sh
-printf '%s\n' "$*" >>"$HOME/nix.log"
-[ ! -e "$HOME/nix-down" ] || { echo "error: build failed" >&2; exit 1; }
-[ ! -e "$HOME/nix-says-nothing" ] || exit 0
-breaks() {
-  [ -s "$HOME/$1" ] && git -C "$2" show "$3:flake.lock" 2>/dev/null | grep -qF -f "$HOME/$1"
-}
-case "$1 $2" in
-  "flake metadata")
-    printf '{"locks": '
-    cat "$4/flake.lock"
-    echo '}'
-    exit ;;
-  "flake update")
-    [ ! -e "$HOME/unfetchable-$3" ] || { echo "error: unable to download $3" >&2; exit 1; }
-    [ -e "$HOME/upstream-$3" ] || exit 0
-    sed -i "s|^\"$3\": {\"locked\": {\"rev\": \"[0-9a-f]*\"}}|\"$3\": {\"locked\": {\"rev\": \"$(cat "$HOME/upstream-$3")\"}}|" "$5/flake.lock"
-    exit ;;
-esac
-case "$*" in *'#checks.'*)
-  echo "ran $*"
-  echo "a VM test's log" >&2
-  disconnect=
-  if [ -f "$HOME/check-disconnects" ]; then rm -f "$HOME/check-disconnects"; disconnect=1; fi
-  if [ -e "$HOME/after-check" ]; then mv "$HOME/after-check" "$HOME/after-check.now"; sh "$HOME/after-check.now"; rm "$HOME/after-check.now"; fi
-  if [ -n "$disconnect" ]; then
-    echo "error: read of 32768 bytes: Connection reset by peer" >&2
-    exit 1
-  fi
-  [ ! -e "$HOME/check-fails" ] || exit 1
-  if [ -e "$HOME/check-flaky" ]; then rm "$HOME/check-flaky"; exit 1; fi
-  ref=$(printf '%s\n' "$*" | sed -n 's|.*git+file://\([^?]*\)?rev=\([0-9a-f]*\)#.*|\1 \2|p')
-  ! breaks check-breaks ${ref% *} ${ref#* }
-  exit
-esac
-expr= ref= link=
-while [ $# -gt 0 ]; do
-  case $1 in
-    --expr) expr=$2; shift ;;
-    --out-link) link=$2; shift ;;
-    *'#nixosConfigurations.'*) ref=$1 ;;
-  esac
-  shift
-done
-if [ -n "$expr" ]; then
-  dir=$(printf '%s\n' "$expr" | sed -n 's|.*git+file://\([^?]*\)?rev=.*|\1|p')
-  commit=$(printf '%s\n' "$expr" | sed -n 's|.*?rev=\([0-9a-f]*\).*|\1|p')
-  stamp=$(printf '%s\n' "$expr" | sed -n 's|.*mkForce \([^;]*\);.*|\1|p')
-else
-  dir=${ref%%#*}
-  commit=$(git -C "$dir" rev-parse HEAD)
-  stamp="\"$commit\""
-fi
-git -C "$dir" rev-parse "$commit^{tree}" >>"$HOME/built"
-if [ -f "$HOME/build-disconnects" ]; then
-  rm -f "$HOME/build-disconnects"
-  echo "error: read of 32768 bytes: Connection reset by peer" >&2
-  exit 1
-fi
-! breaks build-breaks "$dir" "$commit" || { echo "error: build failed" >&2; exit 1; }
-sys=${HOME%/home}/store/$(printf '%s\n' "$(git -C "$dir" ls-tree "$commit" -- flake.lock system.nix claude-code.json)" "$stamp" | sha256sum | cut -c1-32)-nixos-system
-if [ ! -d "$sys" ]; then
-  mkdir -p "$sys/sw/bin"
-  git -C "$dir" show "$commit:flake.lock" >"$sys/flake.lock" 2>/dev/null || :
-  git -C "$dir" show "$commit:claude-code.json" >"$sys/claude-code.json" 2>/dev/null || rm -f "$sys/claude-code.json"
-  rev=$(printf '%s' "$stamp" | tr -d '"')
-  [ "$rev" != null ] || rev=
-  printf '%s\n' "$rev" >"$sys/revision"
-  ln -s "$(command -v nixos-version)" "$sys/sw/bin/nixos-version"
-fi
-[ -z "$link" ] || ln -sfn "$sys" "$link"
-echo "$sys"
-"#,
-            ),
+            ("nix", NIX),
             (
                 "heavy",
                 r#"#!/bin/sh
@@ -194,14 +228,27 @@ exec "$@"
             (
                 "burrow-update",
                 r#"#!/bin/sh
-[ "$1" = unless-moved ] && [ "$4" = -- ] || exit 9
-work=$2 main=$3
-shift 4
+if [ "$1" = in-slot ]; then
+  shift
+  echo "in a slot"
+  exec nix "$@"
+fi
+[ "$1" = vm-test ] && [ $# = 4 ] || exit 9
+work=$2 main=$3 ref=$4
 echo "in a slot"
 if git -C "$work" fetch -q origin main && now=$(git -C "$work" rev-parse refs/remotes/origin/main); then
   [ "$now" = "$main" ] || { echo "main moved to $now" >&2; exit 1; }
 fi
-exec "$@" >&2
+drv=$(nix eval --raw "$ref.drvPath")
+rc=$?
+[ $rc -le 128 ] || { echo killed; exit 1; }
+[ $rc = 0 ] || exit 1
+[ ! -e "$HOME/vm-test-silent" ] || exit 0
+echo "drv $drv"
+read -r answer
+[ "$answer" != skip ] || exit 0
+[ "$answer" = build ] || { echo "vm-test: the run's answer was $answer" >&2; exit 3; }
+exec nix build --no-link -L --max-jobs 1 "$drv^*" >&2
 "#,
             ),
             (
@@ -441,6 +488,7 @@ impl Machine {
             project: "homelab".into(),
             app: None,
             train: Some(train()),
+            covers: None,
             origin: d.join("origin.git").to_str().unwrap().into(),
             flake: d.join("operator"),
             group: "users".into(),

@@ -96,6 +96,7 @@ in
   # new one, which adds the new.
   config = lib.mkIf (servers != { }) {
     systemd.services.burrow-claude-mcp = {
+      burrow.pipeline.layer = "essential";
       description = "Give Claude Code burrow's MCP servers";
       wantedBy = [ "multi-user.target" ];
       unitConfig.ConditionPathExists = "${home}/.claude.json";
@@ -108,6 +109,7 @@ in
       };
     };
     systemd.paths.burrow-claude-mcp = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${home}/.claude.json";
     };

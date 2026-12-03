@@ -84,7 +84,7 @@ let
     inherit gh;
     owners = [ "sam" ];
     anchorRepo = "sam/homelab";
-    reviewers = [ "steward[bot]" ];
+    reviewers = [ { login = "steward[bot]"; id = 2; } ];
   };
   python = "${pkgs.python3}/bin/python3";
   # A producer's socket as the kit binds it: open to anyone (0666), its
@@ -108,7 +108,7 @@ let
     sys.stdout.write(s.makefile().readline())
   '';
   node = controller: { config, lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = ledger // lib.optionalAttrs controller { controllerUser = "conary-flow"; };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;
@@ -321,9 +321,12 @@ pkgs.testers.runNixOSTest {
             on.fail(f"runuser -u conary-flow -- cat {ledger}/train/h1")
             # Nor can it move an answer out to a name it may write: it never gets in.
             on.fail(f"{as_flow} 'mv {ledger}/train/h1 {ledger}/merge-bases'")
+            assert on.succeed(f"stat -c '%U %a' {ledger}/aside").strip() == "dev 700"
             assert on.succeed(f"getfacl -cps {ledger}/aside {ledger}/aside/*") == ""
-        # Put back, the real train is shared again on the next run.
-        on.succeed(f"mv {ledger}/train {ledger}/etags && mv {ledger}/aside {ledger}/train")
+            on.fail(f"runuser -u conary-flow -- ls {ledger}/aside")
+        # Put back and reopened by its owner (aside was closed as an unshared
+        # directory), the real train is shared again on the next run.
+        on.succeed(f"mv {ledger}/train {ledger}/etags && mv {ledger}/aside {ledger}/train && chmod 755 {ledger}/train")
         rerun_access(on)
         on.succeed(f"runuser -u conary-flow -- {env} cn train repo-a after-swap")
         on.succeed(f"runuser -u dev -- {env} cn train repo-a after-swap-dev")
@@ -342,28 +345,56 @@ pkgs.testers.runNixOSTest {
         assert "private" not in access_said(on), access_said(on)
         on.succeed(f"runuser -u conary-flow -- {env} cn train repo-a opened")
 
-    def keeps_nothing(uid):
-        # Nothing names it, it owns nothing, and it can neither read the
-        # key nor write the ledger, by number, since its user may be gone.
-        assert f":{uid}:" not in on.succeed(f"getfacl -Rcpn {ledger}"), uid
-        assert on.succeed(f"find {ledger} -uid {uid}") == ""
+    def reachable_entries():
+        # Every entry outside a closed (dev 700, no-ACL) directory, plus
+        # etags' answers: every non-shared directory is verified closed so
+        # nothing below it is reachable without walking deeper.
+        entries = [ledger]
+        for parent in [ledger, f"{ledger}/train"]:
+            for name in on.succeed(f"ls -A {parent}").splitlines():
+                p = f"{parent}/{name}"
+                entries.append(p)
+                if p == f"{ledger}/train":
+                    continue
+                if on.succeed(f"stat -c %F {p}").strip() == "directory":
+                    assert on.succeed(f"stat -c '%U %a' {p}").strip() == "dev 700", p
+                    assert on.succeed(f"getfacl -cps {p}") == "", p
+        entries.extend(f"{ledger}/etags/{name}" for name in on.succeed(f"ls -A {ledger}/etags").splitlines())
+        return entries
+
+    def keeps_nothing(uid, closed_nested):
+        # Nothing reachable names it or is owned by it, every non-shared
+        # directory is closed to dev 700 with no ACL, and by number (since
+        # its user may be gone) it can't read the key, write the ledger, or
+        # reach anything below directories it made.
+        paths = " ".join(reachable_entries())
+        assert f":{uid}:" not in on.succeed(f"getfacl -cpn {paths}"), uid
+        assert uid not in on.succeed(f"stat -c %u {paths}").splitlines(), uid
         as_it = f"setpriv --reuid={uid} --regid={uid} --clear-groups"
         on.fail(f"{as_it} cat {ledger}/key")
         on.fail(f"{as_it} sh -c 'echo x >>{ledger}/ops.jsonl'")
-        on.fail(f"{as_it} touch {ledger}/x")
+        on.fail(f"{as_it} touch {ledger}/probe")
         on.fail(f"{as_it} sh -c 'echo x >>{ledger}/train/repo-a.lock'")
-        on.fail(f"{as_it} touch {ledger}/train/x")
+        on.fail(f"{as_it} touch {ledger}/train/probe")
+        for nested_dir, nested_file in closed_nested:
+            on.fail(f"{as_it} ls {nested_dir}")
+            on.fail(f"{as_it} cat {nested_file}")
+            on.fail(f"{as_it} sh -c 'echo x >>{nested_file}'")
+            on.fail(f"{as_it} touch {nested_dir}/new")
 
     with subtest("a controller changed or turned off keeps nothing"):
         old = on.succeed("id -u conary-flow").strip()
-        # The flow renames the anchor in and creates a train lock, so both are
-        # the flow's own.
+        # The flow renames the anchor in, creates a train lock, and makes
+        # nested directories at the top level and under train, each holding a file.
         on.succeed("systemctl start flow@last.service")
         on.succeed(f"runuser -u conary-flow -- {env} cn train moved-repo last-train")
+        on.succeed(f"runuser -u conary-flow -- sh -c 'mkdir -p {ledger}/x/y {ledger}/train/sub/nested && echo top >{ledger}/x/y/f && echo nested >{ledger}/train/sub/nested/f'")
         assert on.succeed(f"stat -c %U {ledger}/anchor").strip() == "conary-flow"
         assert on.succeed(f"stat -c %U {ledger}/train/moved-repo.lock").strip() == "conary-flow"
         on.succeed("/run/booted-system/specialisation/moved/bin/switch-to-configuration test")
         new = on.succeed("id -u conary-flow2").strip()
+        assert on.succeed(f"stat -c '%U %a' {ledger}/x {ledger}/train/sub") == "dev 700\ndev 700\n"
+        assert on.succeed(f"getfacl -cps {ledger}/x {ledger}/train/sub") == ""
         on.succeed("systemctl start flow@moved.service")
         on.succeed(f"runuser -u conary-flow2 -- {env} cn train moved-repo moved-train")
         on.succeed(f"runuser -u conary-flow2 -- {env} cn train retired-repo flow2-train")
@@ -374,18 +405,30 @@ pkgs.testers.runNixOSTest {
             ["conary-flow2", "flow2-train"],
             ["dev", "dev-moved"],
         ], ops(on)
-        keeps_nothing(old)
+        old_nested = [(f"{ledger}/x/y", f"{ledger}/x/y/f"), (f"{ledger}/train/sub/nested", f"{ledger}/train/sub/nested/f")]
+        keeps_nothing(old, old_nested)
+        for nested_dir, nested_file in old_nested:
+            on.fail(f"runuser -u conary-flow2 -- ls {nested_dir}")
+            on.fail(f"runuser -u conary-flow2 -- cat {nested_file}")
+        on.succeed(f"runuser -u conary-flow2 -- sh -c 'mkdir -p {ledger}/x2/y2 {ledger}/train/sub2/nested2 && echo top2 >{ledger}/x2/y2/f && echo nested2 >{ledger}/train/sub2/nested2/f'")
         # A run with the new controller after its lock was made, as the
         # key's own unit may start one after the switch: so the lock below
         # has been through one either way.
         rerun_access(on)
+        on.succeed(f"runuser -u conary-flow2 -- sh -c 'mkdir -p {ledger}/x3/y3 {ledger}/train/sub3/nested3 && echo top3 >{ledger}/x3/y3/f && echo nested3 >{ledger}/train/sub3/nested3/f'")
         on.succeed("/run/booted-system/specialisation/retired/bin/switch-to-configuration test")
         on.succeed("systemctl start burrow-ledger@sam-r.service")
         on.succeed(f"runuser -u dev -- {env} cn train retired-repo dev-retired")
         assert ops(on)[-2:] == [["dev", "sam/r"], ["dev", "dev-retired"]], ops(on)
-        keeps_nothing(old)
-        keeps_nothing(new)
-        assert on.succeed(f"getfacl -Rcps {ledger}") == ""
+        all_nested = old_nested + [
+            (f"{ledger}/x2/y2", f"{ledger}/x2/y2/f"),
+            (f"{ledger}/train/sub2/nested2", f"{ledger}/train/sub2/nested2/f"),
+            (f"{ledger}/x3/y3", f"{ledger}/x3/y3/f"),
+            (f"{ledger}/train/sub3/nested3", f"{ledger}/train/sub3/nested3/f"),
+        ]
+        keeps_nothing(old, all_nested)
+        keeps_nothing(new, all_nested)
+        assert on.succeed(f"getfacl -cps {' '.join(reachable_entries())}") == ""
         assert on.succeed(f"stat -c '%U %a' {ledger}/key").strip() == "dev 600"
         assert on.succeed(f"stat -c '%U %a' {ledger}/train").strip() == "dev 755"
         # Made under train's default entries, it keeps the owning group's x

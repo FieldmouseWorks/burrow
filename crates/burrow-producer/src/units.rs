@@ -47,9 +47,9 @@ pub fn run_id() -> String {
 
 /// The worker's units, through systemctl: `UNIT@ID.service`, which the
 /// module lets the producer's user start and stop and nothing else. The
-/// unit keeps its worker's exit until it's stopped: a recorded verdict
-/// (0 or 1) leaves it active, and anything else fails it, which collects
-/// it.
+/// unit keeps its worker's exit until it's stopped: each exit the module
+/// lists as its success leaves it active, and anything else fails it,
+/// which collects it.
 pub struct Systemd {
     pub systemctl: std::path::PathBuf,
     pub unit: String,
@@ -87,7 +87,7 @@ impl Units for Systemd {
         let shown = self.systemctl(&[
             "show",
             "-p",
-            "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+            "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
             &self.name(id),
         ])?;
         Ok(ended(&shown))
@@ -116,7 +116,8 @@ impl Units for Systemd {
 }
 
 /// How a unit ended, from `systemctl show`: its worker's exit only when it
-/// exited on its own and systemd took that as the unit's success.
+/// exited on its own and systemd took that as the unit's success. A unit
+/// systemd has collected shows its defaults, which say nothing of it.
 pub fn ended(shown: &str) -> Ended {
     let get = |k: &str| {
         shown
@@ -124,6 +125,11 @@ pub fn ended(shown: &str) -> Ended {
             .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
             .unwrap_or_default()
     };
+    if get("LoadState") != "loaded" {
+        return Ended::Broke(
+            "its unit failed and is gone, keeping no exit: killed, timed out, or an exit it isn't to keep".into(),
+        );
+    }
     // ExecMainCode 1 is CLD_EXITED: an exit, not a signal.
     if get("ActiveState") == "active"
         && get("SubState") == "exited"

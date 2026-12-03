@@ -9,11 +9,20 @@ let
     modules = [{ burrow.cpu.heavy = { slots = 1; grace = 3; dir = "/build/heavy"; }; }];
   }).config.burrow.tools.heavy;
   weight = self.nixosConfigurations.example.config.systemd.slices.ci.sliceConfig.CPUWeight;
+  exampleCfg = self.nixosConfigurations.example.config;
   # A gate slice with a dash in its name would be nested: refused.
   nested = (builtins.tryEval (builtins.deepSeq
     (self.nixosConfigurations.example.extendModules { modules = [{ burrow.cpu.gates.slices = [ "nix-builds" ]; }]; }).config.burrow.cpu.gates.slices
     true)).success;
-in pkgs.runCommand "cpu-check" { } ''
+in
+assert exampleCfg.burrow.evalReserve.enable;
+assert exampleCfg.users.users ? burrow-eval;
+assert exampleCfg.users.groups ? burrow-eval;
+assert !(builtins.elem "burrow-eval" exampleCfg.users.users.dev.extraGroups);
+assert exampleCfg.systemd.services ? burrow-eval-reserve;
+assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.StateDirectoryMode == "0700";
+assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.RuntimeDirectoryMode == "0755";
+pkgs.runCommand "cpu-check" { } ''
   [ ${toString weight} = 400 ] || { echo "ci.slice weight ${toString weight}"; exit 1; }
   ${pkgs.lib.optionalString nested "echo 'a nested gate slice (nix-builds) was taken'; exit 1"}
   mkdir -p /build/heavy && : >/build/heavy/slot1 && : >/build/heavy/all && chmod 0444 /build/heavy/slot1 /build/heavy/all

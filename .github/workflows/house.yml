@@ -18,6 +18,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: train-pin
+        name: Check train workflow pin is on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for wf in .github/workflows/flake.yml .github/workflows/flake-retarget.yml; do
+            pin=$(sed -n 's|^[[:space:]]*uses:[[:space:]]*FieldmouseWorks/burrow/\.github/workflows/flake-check\.yml@\([^[:space:]#]*\).*$|\1|p' "$wf")
+            if [ "$(printf '%s\n' "$pin" | wc -l)" -ne 1 ] || [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error file=$wf::train workflow call must pin a 40-char lowercase commit SHA on main, got '${pin}'" >&2
+              exit 1
+            fi
+            status=$(gh api "repos/FieldmouseWorks/burrow/compare/${pin}...main?per_page=1" --jq .status)
+            if [[ "$status" != "identical" && "$status" != "ahead" ]]; then
+              echo "::error file=$wf::train workflow pin ${pin} is not on main (compare status: ${status})" >&2
+              exit 1
+            fi
+          done
       - uses: ./.github/actions/house
         with:
           rust-first-allow: |

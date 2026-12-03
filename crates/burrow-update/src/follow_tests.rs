@@ -226,3 +226,153 @@ fn main_moving_under_the_vm_test_on_main_counts_for_nothing() {
         "no result kept for main it left"
     );
 }
+
+/// The machine running main (nixpkgs a, burrow b), with heavy slots, burrow
+/// at e upstream (a bump's), and main's next landing ready: `file` holding
+/// `text`, which lands as the bump's VM test ends, when burrow upstream
+/// moves on to f.
+fn bump_with_landing(file: &str, text: &str) -> (Machine, String) {
+    let mut m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    m.cfg.heavy = Some(bin().join("heavy"));
+    m.upstream("burrow", &sha('e'));
+    let next = m.path("next");
+    m.git(
+        m.dir.path(),
+        &[
+            "clone",
+            "-q",
+            m.path("origin.git").to_str().unwrap(),
+            "next",
+        ],
+    );
+    let at = next.join(file);
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    fs::write(&at, format!("{text}\n")).unwrap();
+    m.git(&next, &["add", file]);
+    m.git(&next, &["commit", "-qm", "landed"]);
+    let head = m.git(&next, &["rev-parse", "HEAD"]);
+    fs::write(
+        m.home("after-check"),
+        format!(
+            "git -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            next.display(),
+            sha('f'),
+            m.home("upstream-burrow").display()
+        ),
+    )
+    .unwrap();
+    (m, head)
+}
+
+/// The VM tests nix built, as NAME COMMIT.
+fn built(m: &Machine) -> Vec<String> {
+    m.kept("vm-tests").lines().map(String::from).collect()
+}
+
+#[test]
+fn a_bump_main_moved_under_keeps_its_pins_and_its_passes() {
+    let (m, head) = bump_with_landing("README", "notes");
+    assert_eq!(go(&m), 0);
+    // The bump it was testing, on the new main: burrow at e, not f.
+    assert!(
+        said(&m).starts_with("live and confirmed: burrow"),
+        "{}",
+        said(&m)
+    );
+    assert!(locked(&m).contains(&sha('e')) && !locked(&m).contains(&sha('f')));
+    assert_eq!(m.work(&["rev-parse", "HEAD^"]), head, "on the new main");
+    // Its test's derivation is the same: it passed, and isn't built again.
+    assert_eq!(built(&m).len(), 1, "{:?}", built(&m));
+    assert_eq!(tested(&m).len(), 2, "evaluated on both trees");
+    assert!(
+        !m.cfg.state.join("kept-bump").exists(),
+        "done with once live"
+    );
+}
+
+#[test]
+fn a_test_main_moved_changes_is_built_again_with_the_same_pins() {
+    let (m, _) = bump_with_landing("checks/vm.nix", "a test of its own");
+    assert_eq!(go(&m), 0);
+    assert!(locked(&m).contains(&sha('e')) && !locked(&m).contains(&sha('f')));
+    let b = built(&m);
+    assert_eq!(b.len(), 2, "{b:?}");
+    assert_ne!(b[0], b[1]);
+}
+
+#[test]
+fn a_derivation_that_failed_its_test_isnt_tried_again_blindly() {
+    let m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    m.upstream("burrow", &sha('e'));
+    fs::write(
+        m.home("check-breaks"),
+        format!(
+            "\"burrow\": {{\"locked\": {{\"rev\": \"{}\"}}}}\n",
+            sha('e')
+        ),
+    )
+    .unwrap();
+    assert_eq!(go(&m), crate::VERDICT);
+    // Twice with the updates, once on main.
+    assert_eq!(built(&m).len(), 3, "{:?}", built(&m));
+
+    // main moves on with what the test doesn't read, and the test would
+    // pass now: its derivation's failure stands, for its day, and nothing
+    // is built, on the updates or on main.
+    fs::remove_file(m.home("check-breaks")).unwrap();
+    m.landed("README", "notes");
+    assert_eq!(go(&m), crate::VERDICT);
+    assert_eq!(built(&m).len(), 3, "{:?}", built(&m));
+    assert!(said(&m).contains("fails with burrow"), "{}", said(&m));
+    // The log its fix job is pointed at says what failed, from the run that
+    // built it.
+    let log = fs::read_to_string(m.cfg.state.join("logs/check-vm.log")).unwrap();
+    assert!(
+        log.contains("failed its test in the last day; not built again"),
+        "{log}"
+    );
+    assert!(log.contains("ran build --no-link"), "{log}");
+}
+
+#[test]
+fn a_vm_test_killed_keeps_nothing_and_runs_again() {
+    for kill in ["check-killed", "check-dies", "eval-dies"] {
+        let m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+        m.upstream("burrow", &sha('e'));
+        fs::write(m.cfg.state.join("clean-vm"), "2\n").unwrap();
+        fs::write(m.home(kill), "").unwrap();
+        assert_eq!(go(&m), 1, "{kill}");
+        assert_eq!(
+            said(&m),
+            "the VM test vm was killed; nothing is kept of it, and the next run tests it again"
+        );
+        // No result by tree or derivation, no flaky test or job; the bump
+        // is kept for the next run.
+        assert!(!m.cfg.state.join("check-results").exists(), "{kill}");
+        assert!(!m.cfg.state.join("drv-results").exists(), "{kill}");
+        assert_eq!(m.recorded("clean-vm").as_deref(), Some("2"));
+        assert_eq!(m.kept("proj.log"), "");
+        assert!(m.cfg.state.join("kept-bump").exists());
+
+        // The next run, with burrow moved on upstream, tests the same bump
+        // again, and it passes.
+        m.upstream("burrow", &sha('f'));
+        assert_eq!(go(&m), 0, "{kill}");
+        assert!(locked(&m).contains(&sha('e')), "{kill}");
+        assert_eq!(m.recorded("clean-vm").as_deref(), Some("3"));
+    }
+}
+
+#[test]
+fn a_bump_short_of_an_input_isnt_kept() {
+    // burrow won't fetch, so the bump is nixpkgs alone; its test is killed.
+    let m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    m.upstream("nixpkgs", &sha('c'));
+    fs::write(m.home("unfetchable-burrow"), "").unwrap();
+    fs::write(m.home("check-killed"), "").unwrap();
+    assert_eq!(go(&m), 1);
+    assert!(
+        !m.cfg.state.join("kept-bump").exists(),
+        "brought in again, it would say nothing of burrow"
+    );
+}

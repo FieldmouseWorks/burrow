@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use burrow_settings::pipeline::{Level, seed};
+
 fn renovate_run() -> &'static str {
     burrow_test::program!("burrow-renovate")
 }
@@ -156,8 +158,18 @@ struct Machine {
 type Said = (Option<i32>, String, String);
 
 impl Machine {
-    /// As the user, or as the App of `owners`.
+    /// As the user, or as the App of `owners`, on a machine that hands
+    /// nothing over (no landing record): Renovate merges wherever it runs.
     fn new(app: Option<&[&str]>) -> Machine {
+        Machine::with(app, false)
+    }
+
+    /// One whose landing record says where Renovate merges.
+    fn landed(app: Option<&[&str]>) -> Machine {
+        Machine::with(app, true)
+    }
+
+    fn with(app: Option<&[&str]>, landed: bool) -> Machine {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         fs::create_dir(root.join("fake")).unwrap();
@@ -174,10 +186,17 @@ impl Machine {
         m.config(serde_json::json!({
             "name": "renovate-run", "runLock": m.path("fake/lock"), "runs": m.path("runs"),
             "wake": m.path("wake.json"), "app": app,
-            "landing": m.path("owners.json"), "autodiscoverFilter": ["sam/*", "kim/*"],
+            "landing": landed.then(|| m.path("owners.json")), "autodiscoverFilter": ["sam/*", "kim/*"],
+            "pipeline": m.path("pipeline.json"),
             "tools": {"gh": b.join("gh"), "renovate": b.join("renovate"), "covers": b.join("covers")},
         }));
+        m.level(Level::Jobs);
         m
+    }
+
+    /// The pipeline's level, as `settings pipeline LEVEL` leaves it.
+    fn level(&self, level: Level) {
+        seed(&self.path("pipeline.json"), level).unwrap();
     }
 
     /// burrow-landing's record: who holds each repo, and the one a
@@ -578,7 +597,7 @@ fn what_it_cant_lock_or_note_it_says_and_exits_1() {
     let lock = m.path("nowhere/run.lock");
     m.config(serde_json::json!({
         "name": "renovate-run", "runLock": lock, "runs": m.path("runs"), "wake": m.path("wake.json"), "app": null,
-        "landing": null, "autodiscoverFilter": ["sam/*"],
+        "landing": null, "autodiscoverFilter": ["sam/*"], "pipeline": m.path("pipeline.json"),
         "tools": {"gh": bin().join("gh"), "renovate": bin().join("renovate"), "covers": bin().join("covers")},
     }));
     let (code, out, err) = m.run(&[]);
@@ -868,30 +887,40 @@ fn subprocess_quota_evidence_needs_a_live_reset_and_a_normal_failure_exit() {
 
 /// The same config throughout: a handover either way is read at each run.
 #[test]
-fn renovate_merges_only_where_the_steward_lands_by_the_record_at_each_run() {
-    let m = Machine::new(Some(&["sam"]));
+fn renovate_merges_only_where_the_record_names_the_steward_at_each_run() {
+    let m = Machine::landed(Some(&["sam"]));
     let held = |repo: &str| format!("{} --automerge=false (merges held)", filter(repo));
-    // No record yet: every repo is the steward's.
-    assert_eq!(m.run(&["sam/a"]), ok(""));
-    assert_eq!(m.runs(), [filter("sam/a")]);
-    // conaryd's, as GitHub spells it or not; and on its way to conaryd or
-    // back, when neither lands.
+    // No record yet: every repo is nobody's.
+    let (rc, out, err) = m.run(&["sam/a"]);
+    assert_eq!((rc, err.as_str()), (Some(0), ""));
+    assert!(
+        out.contains("owners.json isn't there: Renovate merges nothing"),
+        "{out}"
+    );
+    assert_eq!(m.runs(), [held("sam/a")]);
+    // conaryd's, as GitHub spells it or not; on its way to conaryd or
+    // back, when neither lands; and one it doesn't list, nobody's.
     m.landing(&[
         ("sam/r", "conaryd", None),
         ("sam/a", "steward", Some("conaryd")),
         ("sam/b", "conaryd", Some("steward")),
         ("sam/c", "steward", None),
     ]);
-    for (repo, spelt) in [("sam/r", "Sam/R"), ("sam/a", "sam/a"), ("sam/b", "sam/b")] {
+    for (repo, spelt) in [
+        ("sam/r", "Sam/R"),
+        ("sam/a", "sam/a"),
+        ("sam/b", "sam/b"),
+        ("sam/d", "sam/d"),
+    ] {
         assert_eq!(m.run(&[repo]), ok(""));
         assert_eq!(m.runs(), [held(spelt)], "{repo}");
     }
     assert_eq!(m.run(&["sam/c"]), ok(""));
     assert_eq!(m.runs(), [filter("sam/c")]);
     // A full run asks at each repo's run.
-    m.set("sam-repos", "sam/r\nsam/c\n");
+    m.set("sam-repos", "sam/r\nsam/c\nsam/d\n");
     assert_eq!(m.run(&[]), ok(""));
-    assert_eq!(m.runs(), [held("Sam/R"), filter("sam/c")]);
+    assert_eq!(m.runs(), [held("Sam/R"), filter("sam/c"), held("sam/d")]);
     // Handed back: it merges again, with no new config.
     m.landing(&[("sam/r", "steward", None)]);
     assert_eq!(m.run(&["sam/r"]), ok(""));
@@ -899,8 +928,8 @@ fn renovate_merges_only_where_the_steward_lands_by_the_record_at_each_run() {
 }
 
 #[test]
-fn as_the_user_a_full_run_leaves_out_what_it_may_not_merge_in_for_runs_of_their_own() {
-    let m = Machine::new(None);
+fn as_the_user_a_full_run_merges_nothing_and_leaves_the_stewards_out_for_runs_of_their_own() {
+    let m = Machine::landed(None);
     m.landing(&[
         ("sam/r", "conaryd", None),
         ("kim/q", "steward", Some("conaryd")),
@@ -910,21 +939,47 @@ fn as_the_user_a_full_run_leaves_out_what_it_may_not_merge_in_for_runs_of_their_
     assert_eq!(
         m.runs(),
         [
-            r#"--autodiscover-filter=["sam/*","kim/*","!kim/q","!sam/r"]"#.to_string(),
-            format!("{} --automerge=false (merges held)", filter("kim/q")),
-            format!("{} --automerge=false (merges held)", filter("Sam/R")),
+            r#"--autodiscover-filter=["sam/*","kim/*","!kim/p"] --automerge=false (merges held)"#
+                .to_string(),
+            filter("kim/p"),
         ]
     );
-    // None held: one run over them all, as ever.
-    m.landing(&[("sam/r", "steward", None)]);
+    // No repo the steward's: one run over them all, merging nothing.
+    m.landing(&[("sam/r", "conaryd", None)]);
     assert_eq!(m.run(&[]), ok(""));
-    assert_eq!(m.runs(), [""]);
+    assert_eq!(m.runs(), ["--automerge=false (merges held)"]);
+}
+
+// Below `jobs` no run starts, however it's asked for: it says why and
+// exits 0, and Renovate never runs.
+#[test]
+fn below_jobs_nothing_runs() {
+    for app in [Some(&["sam"][..]), None] {
+        let m = Machine::landed(app);
+        m.landing(&[("sam/c", "steward", None)]);
+        for level in [Level::Off, Level::Train, Level::Review] {
+            m.level(level);
+            for words in [&["sam/c"][..], &[]] {
+                let (rc, out, err) = m.run(words);
+                assert_eq!((rc, err.as_str()), (Some(0), ""), "{level}");
+                assert!(
+                    out.contains(&format!("the pipeline is at {level}")),
+                    "{out}"
+                );
+                assert!(m.runs().is_empty(), "{level}");
+            }
+        }
+        // A level that can't be read is `off`.
+        fs::write(m.path("pipeline.json"), "{").unwrap();
+        assert_eq!(m.run(&["sam/c"]).0, Some(0));
+        assert!(m.runs().is_empty());
+    }
 }
 
 #[test]
 fn a_record_it_cant_read_lets_no_run_merge_and_fails_it() {
     for app in [Some(&["sam"][..]), None] {
-        let m = Machine::new(app);
+        let m = Machine::landed(app);
         fs::write(m.path("owners.json"), "not json").unwrap();
         let words: &[&str] = if app.is_some() { &["sam/a"] } else { &[] };
         let (rc, out, err) = m.run(words);

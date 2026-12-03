@@ -15,7 +15,7 @@ the box; a job holds an agent, and its memory, only for as long as it works.
 2. **Run:** a build, gate or proof whose exit is its verdict. The repo names
    it in `proofBuilds` or `proofRuns`, and conaryd's proof plugin runs it
    on each settled PR's head and posts its status
-   ([the PR flow](repo-baseline.md#the-pr-flow-the-steward), step 7). A job
+   ([the PR flow](CANON.md#31-pr-landing-and-two-pass-review), its evidence). A job
    told to run one command and report, or a `proofJobs` prompt that asks for
    no more, is a run that hasn't been written yet.
 3. **Job:** code or judgment in a project, handed over as an issue
@@ -60,6 +60,9 @@ own, say), in seconds and without starting a Claude.
     include Renovate's full pass (`renovate.service`) and repository passes
     (`renovate@*.service`), so jobs can diagnose their failed runs.
   - `queue`: `proj status`
+  - `settings`: `settings show`, the policy in force: the pipeline's level,
+    what may run, what's paused, and who lands each repo. Read-only; changing it is the settings
+    door's ([settings.md](settings.md))
   - `deployed`: the running and booted systems, the generation, the inputs'
     revisions, and what `HOST-update` last found live
   - `contains REPO COMMIT`: whether a commit is an ancestor of the running
@@ -243,6 +246,10 @@ into project jobs.
   resumes check the issue's live labels too, so parking wins even before the inbox processes the label event.
   Remove `later` and restore an engine label to start a fresh job.
 - **Who:** only `inbox.authors` can hand the box work; everyone else's issues
+  and comments are ignored, labelled or not, except that a labelled issue
+  someone else opened gets one comment saying no job will start. Jobs have
+  the box user's permissions.
+
   Author lists use `{ login = "NAME"; id = ACCOUNT_ID; }`, shared by the inbox,
   engines door, probe and undo door. The positive numeric account ID grants
   access; the login is only a display label. GitHub's authenticated REST
@@ -250,18 +257,14 @@ into project jobs.
   including editors, title changers, commenters and edit deleters. A reused
   login never transfers access. An App's `accountId` is its bot user's ID,
   distinct from its App `id`.
-
-  and comments are ignored, labelled or not, except that a labelled issue
-  someone else opened gets one comment saying no job will start. Claude jobs
-  have the box user's permissions.
 - **Task lists:** a parent split into children moves on as each child is
-  done (burrow's `docs/task-planning.md`). When no pass can tell, an author
+  done ([task planning](CANON.md#task-planning)). When no pass can tell, an author
   records it from the host, never from a job: `proj plan done OWNER/REPO#N
   PR-URL` for a merged PR that landed it some other way, or `proj plan done
   OWNER/REPO#N --no-pr REASON` for a closed child whose record was the
   deliverable.
-- Jobs are headless (`claude -p`).
-  They can't stop to ask mid-turn: they end the turn with their question and
+- Jobs are headless: each turn runs through its engine's plugin, with no
+  terminal. They can't stop to ask mid-turn: they end the turn with their question and
   pick up from your reply.
 - On the box: `proj-inbox status` maps issues to jobs, `proj log ID` shows an
   answer, and `proj why OWNER/REPO#N` (the probe's `why OWNER/REPO#N` off the
@@ -297,7 +300,7 @@ repo, changes nothing, and answers with a verdict the inbox carries out.
 
 An issue whose body a bot maintains (Renovate's Dependency Dashboard, opened
 by a bot account) is labelled `tracker` without a job, and is never split or
-planned: the bot rewrites it every run (docs/task-planning.md).
+planned: the bot rewrites it every run ([task planning](CANON.md#task-planning)).
 
 An answer with no verdict is `later`, saying so. A sorting job that ends with no
 answer at all (its engine refused it, say) leaves the issue as it was: it's

@@ -1,4 +1,4 @@
-//! The build store in flake-check.yml (docs/gate-design.md, stage 1): with
+//! The build store in flake-check.yml (docs/CANON.md, "The CI gate", stage 1): with
 //! the caller's Actions variables naming a store (`BURROW_BUILDS_URL` and
 //! `BURROW_BUILDS_PUBLIC_KEY`), every job that installs Nix probes it
 //! (`soft/builds`, raising `degraded/builds` and building cold if
@@ -520,19 +520,7 @@ fn no_actions_cache_or_kept_builds_in_workflows() {
     }
 }
 
-/// When `soft/builds` passed so Nix configured `fallback = true`, a mid-run
-/// substituter failure recorded in the job's log fails `soft/builds-fallback`
-/// and runs `degraded/builds-fallback`.
-#[test]
-fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
-    let wf = wf();
-    let check = &wf["jobs"]["check"];
-    let fallback = step(check, "builds-fallback");
-    assert_eq!(fallback["continue-on-error"], true);
-    assert_eq!(fallback["name"], "soft/builds-fallback");
-
-    let s = Scratch::default();
-    let log = s.join("flake.log");
+fn assert_builds_fallback_passes(s: &Scratch, fallback: &Value, log: &std::path::Path) {
     for (case, line) in [
         (
             "clean-build",
@@ -567,7 +555,7 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
             ),
         ),
     ] {
-        write(&log, &line);
+        write(log, &line);
         let ok = s.bash(
             script(fallback),
             s.path(),
@@ -575,7 +563,9 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
         );
         assert_eq!(ok.code, 0, "{case} failed builds-fallback: {}", ok.said());
     }
+}
 
+fn assert_builds_fallback_fails(s: &Scratch, fallback: &Value, log: &std::path::Path) {
     for (case, line) in [
         (
             "disabled-cache",
@@ -632,7 +622,7 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
             ),
         ),
     ] {
-        write(&log, &line);
+        write(log, &line);
         let failed = s.bash(
             script(fallback),
             s.path(),
@@ -643,7 +633,7 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
 
     // Trailing slash on BURROW_BUILDS_URL still matches Nix's normalized URL.
     write(
-        &log,
+        log,
         &format!("disabling binary cache '{URL}' for 60 seconds\n"),
     );
     let trailing = s.bash(
@@ -658,6 +648,23 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
         trailing.code, 0,
         "trailing-slash BUILDS passed builds-fallback"
     );
+}
+
+/// When `soft/builds` passed so Nix configured `fallback = true`, a mid-run
+/// substituter failure recorded in the job's log fails `soft/builds-fallback`
+/// and runs `degraded/builds-fallback`.
+#[test]
+fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
+    let wf = wf();
+    let check = &wf["jobs"]["check"];
+    let fallback = step(check, "builds-fallback");
+    assert_eq!(fallback["continue-on-error"], true);
+    assert_eq!(fallback["name"], "soft/builds-fallback");
+
+    let s = Scratch::default();
+    let log = s.join("flake.log");
+    assert_builds_fallback_passes(&s, fallback, &log);
+    assert_builds_fallback_fails(&s, fallback, &log);
 
     // Runs in check, docs, and negative only when soft/builds succeeded and
     // the build step ran; degraded/builds-fallback runs on failure.
@@ -765,17 +772,9 @@ esac
     assert_ne!(fb.code, 0, "docs builds-fallback missed drop:\n{log}");
 }
 
-/// Both `.github/flake-check/run.sh` (runner bootstrap) and the `docs` job's
-/// `build` step retry transient upstream substituter failures across the full
-/// `3 10 25` second backoff window before failing, and stop immediately on a
-/// non-substituter failure.
-#[test]
-fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
-    let wf = wf();
-    let docs = &wf["jobs"]["docs"];
-
-    // 1. run.sh runner bootstrap: fails twice on upstream 503, succeeds on
-    //    attempt 3 (sleeps 3s, 10s); then fails all 4 attempts (sleeps 3s, 10s, 25s).
+/// `run.sh` runner bootstrap retries transient upstream 503s across the `3 10 25`
+/// second backoff window.
+fn assert_run_sh_retries_upstream() {
     for (fail_count, expect_ok, want_sleeps) in [
         (2usize, true, vec!["3", "10"]),
         (10usize, false, vec!["3", "10", "25"]),
@@ -832,11 +831,11 @@ exit 90
         let got_sleeps: Vec<String> = read(&sleeps).lines().map(str::to_owned).collect();
         assert_eq!(got_sleeps, want_sleeps, "run.sh fail_count={fail_count}");
     }
+}
 
-    // 2. docs build step: fails twice on upstream timeout, succeeds on attempt 3
-    //    (sleeps 3s, 10s, builds-fallback stays green); fails all 4 attempts
-    //    (sleeps 3s, 10s, 25s); and stops immediately if attempt 2 fails on a
-    //    non-substituter error.
+/// The `docs` build step retries transient upstream timeouts across `3 10 25`s,
+/// keeps `builds-fallback` green, and stops immediately on a non-substituter failure.
+fn assert_docs_retries_upstream(docs: &yaml_serde::Value) {
     for (mode, expect_ok, want_sleeps) in [
         ("recover-on-3", true, vec!["3", "10"]),
         ("always-503", false, vec!["3", "10", "25"]),
@@ -896,6 +895,49 @@ exit 1
             0,
             "docs mode={mode} falsely triggered builds-fallback: {}",
             fb.said()
+        );
+    }
+}
+
+/// Both `.github/flake-check/run.sh` (runner bootstrap) and the `docs` job's
+/// `build` step retry transient upstream substituter failures across the full
+/// `3 10 25` second backoff window before failing, and stop immediately on a
+/// non-substituter failure.
+#[test]
+fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
+    let wf = wf();
+    assert_run_sh_retries_upstream();
+    assert_docs_retries_upstream(&wf["jobs"]["docs"]);
+}
+
+/// Every `cachix/install-nix-action` step pins an explicit Nix release URL and
+/// SHA-256 checksum aligned with `flake.lock` (I7), rather than inheriting the
+/// action's moving default Nix version.
+#[test]
+fn install_nix_pins_release_url_and_sha256() {
+    let wf = wf();
+    for name in ["reuse", "check", "docs", "negative"] {
+        let install = steps(&wf["jobs"][name])
+            .iter()
+            .find(|s| {
+                s["uses"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("cachix/install-nix-action@"))
+            })
+            .expect(name);
+        let url = install["with"]["install_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: install_url must be pinned"));
+        assert!(
+            url.starts_with("https://releases.nixos.org/nix/nix-") && url.ends_with("/install"),
+            "{name}: unexpected install_url {url:?}"
+        );
+        let sha = install["with"]["install_sha256"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: install_sha256 must be pinned"));
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}: install_sha256 must be 64-char lowercase hex, got {sha:?}"
         );
     }
 }

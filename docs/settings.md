@@ -76,7 +76,37 @@ proj usage back
 ```
 
 `landing` gives the repo's PRs to conaryd to land; a repo it isn't given
-is landed by nobody ([landing.md](landing.md) owns the subject).
+is landed by nobody ([the canon's landing ownership](CANON.md#landing-ownership)
+owns the subject).
+
+## The pipeline switch
+
+One level above every per-repo setting, the canon's
+[pipeline switch](CANON.md#the-pipeline-switch): `off` < `train` < `proofs`
+< `review` < `jobs`, each including the ones below it.
+
+```
+settings pipeline status
+settings pipeline off|train|proofs|review|jobs [--why TEXT]
+settings pipeline stop [--now] [--why TEXT]
+settings pipeline start [LEVEL] [--why TEXT]
+```
+
+`stop` is `off`, giving the flow its bounded drain unless `--now`; `start`
+is `jobs` unless it names a level. The level is kept in `burrow.pipeline.file`
+([modules/pipeline.nix](../modules/pipeline.nix)), written under the settings lock
+and logged with its actor and reason like every other change; one that's
+missing, unreadable or malformed is `off`, and a machine whose level was
+never set is `off`. `settings show`, `status` and the probe say it.
+
+The essential `burrow-pipeline` unit watches it and applies each change: a
+drop writes the flow's machine pause (`cn flow pause --all`, as the flow's
+user) before the targets above the new level stop; a rise starts them and
+lifts that pause. Below its layer, no unit starts, and every actor that
+reads the level (an events handler, a producer, proj's admission and
+watcher, Renovate, the usage reset, the ledger door) does nothing. Below
+`jobs`, admission allows no repo whatever its own setting, and backup and
+the watchdog only tell the owner.
 
 Pipeline scope intersects the effective allow list with `pipelineRepos`
 (including `leadRepos`). It expires at the deadline, or
@@ -89,10 +119,10 @@ unlisted repository, including a newly discovered one, is paused.
 To keep the off switch available when pipeline services are stopped,
 enable `burrow.settings.door` and set its `repo` and authorized `authors`.
 An issue with its configured label (default `settings`) takes one command
-line from above, omitting the `settings` prefix. Use `pipeline TIMESTAMP`
-and `back` for scoped mode. The separate `burrow-settings-door` unit checks
-these requests independently of the inbox, steward, CI, updater and event
-dispatcher. It authenticates the opener and every editor through the shared
+line from above, omitting the `settings` prefix: `pipeline stop` is a full
+stop from GitHub. Use `pipeline TIMESTAMP` and `back` for scoped mode. The separate `burrow-settings-door` unit checks
+these requests independently of the inbox, the flow, CI, the updater and
+the event dispatcher. It authenticates the opener and every editor through the shared
 issue door. Repeated deliveries cannot replay an old allow over a newer
 host pause. It polls independently so it remains reachable during a
 pipeline outage; no paid agent handles these requests.
@@ -166,7 +196,9 @@ its `burrow.run` marker, so a retry after midnight or a renewal is that
 day's and that cycle's spend.
 The probe's `usage` answer shows it, and proj admits every `claude-api` run
 (a turn's first and each retry) through the same function, under one lock
-for the machine ([`engine/api.rs`](../crates/burrow-proj/src/engine/api.rs)):
+for the machine (the `claude-api` engine's plugin,
+[`api.rs`](../crates/burrow-engine-anthropic/src/api.rs), with proj's side in
+[`engine/credit.rs`](../crates/burrow-proj/src/engine/credit.rs)):
 the run is given the room left (above the reserve, and of today's allowance,
 whichever is less) as its `--max-budget-usd`, and its `burrow.run` marker
 records that budget before the lock goes. Until its cost is recorded, the
@@ -201,9 +233,10 @@ proj engines [save NAME [--replace] | use NAME | use back]
 A role key is `ROLE`, `ROLE@OWNER/REPO`, `*` (every role) or
 `*@OWNER/REPO`; the closest one wins: a named role over `*`, a repo's key
 over the bare one, the repo matched case-insensitively. The engines are
-`claude`, on the subscription's login, and `claude-api`, the same Claude
-Code on the API credit (`proj.apiCredit` above). A steward judge follows
-its role like any other.
+those with a plugin: `claude`, on the subscription's login, `claude-api`,
+the same Claude Code on the API credit (`proj.apiCredit` above), and any
+other engine the machine enables (its plugins, [below](#pinned-engine-plugins)).
+The flow's judge and reviewer follow their roles like any other.
 
 A route is an ordered chain: `claude over 95 claude-api` runs the role on
 the subscription, and on the credit once the subscription is short. Each

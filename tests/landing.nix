@@ -31,13 +31,13 @@ pkgs.testers.runNixOSTest {
   name = "landing-flow";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     burrow.ledger = {
       enable = true;
       package = cn;
       owners = [ "acme" ];
       anchorRepo = repo;
-      reviewers = [ "acme-steward[bot]" ];
+      reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
     };
     burrow.events = {
       host = "example.org";
@@ -47,7 +47,7 @@ pkgs.testers.runNixOSTest {
     burrow.autoland = {
       enable = true;
       owners = [ "acme" ];
-      authors = [ "acme" ];
+      authors = [ { login = "acme"; id = 1; } ];
       # Not there until the test puts it there: the credential a machine
       # that gives conaryd nothing needn't have.
       app = { id = 1; accountId = 2; slug = "acme-steward"; keyFile = "/run/keys/steward.pem"; };
@@ -134,5 +134,28 @@ pkgs.testers.runNixOSTest {
         for _ in range(8):
             landing()
         machine.succeed("systemctl -q is-active burrow-landing.path")
+        machine.fail("systemctl cat burrow-landing.timer")
+
+    with subtest("a scoped pipeline hold drops conaryd and wakes through burrow-events when the deadline passes"):
+        machine.wait_for_unit("burrow-events.service")
+        machine.succeed("settings allow ${repo}")
+        machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=120)
+        machine.wait_for_unit("conary-flow.service")
+        deadline = int(machine.succeed("date +%s").strip()) + 15
+        machine.succeed(f"settings pipeline {deadline}")
+        machine.wait_until_succeeds("jq -e '.repos == []' ${landing}/conaryd-events.json", timeout=120)
+        machine.fail("test -e ${landing}/conaryd-given")
+        started_on_serial()
+        machine.fail("systemctl -q is-active conary-flow.service")
+        machine.wait_until_succeeds(
+            f"jq -e '.\"\" == {deadline}' ${landing}/wake.json",
+            timeout=60,
+        )
+        # Do not invoke landing() by hand: burrow-events must wake burrow-landing
+        # at the hold's deadline and clear wake.json once the repo is restored.
+        machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=120)
+        machine.wait_for_unit("conary-flow.service")
+        started_on_serial()
+        machine.succeed("jq -e '. == {}' ${landing}/wake.json")
   '';
 }

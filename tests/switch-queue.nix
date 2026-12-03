@@ -16,7 +16,7 @@ pkgs.testers.runNixOSTest {
   node.pkgsReadOnly = false;
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.switch ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.switch ];
     burrow.switch.enable = true;
     users.users.dev.isNormalUser = true;
 

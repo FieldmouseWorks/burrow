@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 
 pub fn program() -> &'static str {
@@ -28,11 +28,11 @@ pub fn bin() -> &'static Path {
             ),
             (
                 "grub-editenv",
-                "#!/bin/sh\necho \"$*\" >>\"$FAKE/grub-editenv\"\n[ ! -e \"$FAKE/fail-editenv-$2\" ] || exit 1\nd=${1%/grub/grubenv}\n[ ! -e \"$FAKE/fail-editenv-$2-${d##*/}\" ] || exit 1\ncase \"$2\" in\n  create) : >\"$1\" ;;\n  set) echo \"$3\" >>\"$1\" ;;\n  unset) echo \"-$3\" >>\"$1\" ;;\nesac\n",
+                "#!/bin/sh\necho \"$*\" >>\"$FAKE/grub-editenv\"\nif [ -e \"$FAKE/editenv-hook\" ]; then BOOT_PID=$PPID sh \"$FAKE/editenv-hook\" \"$@\"; fi\nif [ -e \"$FAKE/truncate-editenv\" ] && [ \"$2\" != create ]; then : >\"$1\"; exit 1; fi\n[ ! -e \"$FAKE/fail-editenv-$2\" ] || exit 1\nd=${1%/grub/*}\n[ ! -e \"$FAKE/fail-editenv-$2-${d##*/}\" ] || exit 1\ncase \"$2\" in\n  create) : >\"$1\" ;;\n  set) echo \"$3\" >>\"$1\" ;;\n  unset) echo \"-$3\" >>\"$1\" ;;\nesac\n",
             ),
             (
                 "systemctl",
-                "#!/bin/sh\necho \"$*\" >>\"$FAKE/systemctl\"\ncase \"$*\" in\n  --user*list-units*) cat \"$FAKE/jobs\" 2>/dev/null; exit 0 ;;\n  *ci-runner.service*) cat \"$FAKE/runners\" 2>/dev/null; exit 0 ;;\n  *box-update.service*) cat \"$FAKE/update\" 2>/dev/null; exit 0 ;;\n  list-units*) cat \"$FAKE/sandboxes\" 2>/dev/null; exit 0 ;;\n  \"-q is-active sshd.service\") [ ! -e \"$FAKE/sshd-down\" ] ;;\n  reboot) [ ! -e \"$FAKE/fail-reboot\" ] ;;\nesac\n",
+                "#!/bin/sh\necho \"$*\" >>\"$FAKE/systemctl\"\ncase \"$*\" in\n  --user*list-units*) cat \"$FAKE/jobs\" 2>/dev/null; exit 0 ;;\n  *ci-runner.service*) cat \"$FAKE/runners\" 2>/dev/null; exit 0 ;;\n  *box-backup.service*) cat \"$FAKE/backup\" 2>/dev/null; exit 0 ;;\n  *box-update.service*) cat \"$FAKE/update\" 2>/dev/null; exit 0 ;;\n  list-units*) cat \"$FAKE/sandboxes\" 2>/dev/null; exit 0 ;;\n  \"-q is-active sshd.service\")\n    if [ -e \"$FAKE/sshd-hook\" ]; then BOOT_PID=$PPID sh \"$FAKE/sshd-hook\"; fi\n    [ ! -e \"$FAKE/sshd-down\" ]\n    ;;\n  is-system-running) [ -e \"$FAKE/stopping\" ] && { echo stopping; exit 1; }; echo running ;;\n  reboot)\n    if [ -e \"$FAKE/reboot-hook\" ]; then sh \"$FAKE/reboot-hook\"; fi\n    if [ -e \"$FAKE/signal-reboot\" ]; then kill -TERM $$; fi\n    [ ! -e \"$FAKE/fail-reboot\" ]\n    ;;\nesac\n",
             ),
             ("journalctl", "#!/bin/sh\ncat \"$FAKE/events\"\n"),
             (
@@ -95,6 +95,7 @@ impl Machine {
         let b = bin();
         let config = serde_json::json!({
             "boot": "box-boot", "host": "box", "state": m.path("state"),
+            "runState": m.path("run/box-boot"),
             "switchState": m.path("switch"), "user": "sam",
             "booted": m.path("run/booted-system"), "current": m.path("run/current-system"),
             "grubCfg": m.path("boot/grub/grub.cfg"),
@@ -133,8 +134,9 @@ impl Machine {
         sys
     }
 
-    /// The machine booted systems/NAME.
+    /// The machine booted systems/NAME (with a fresh /run).
     pub fn boots(&self, name: &str) {
+        let _ = fs::remove_dir_all(self.path("run/box-boot"));
         let booted = self.path("run/booted-system");
         let _ = fs::remove_file(&booted);
         symlink(self.path("systems").join(name), booted).unwrap();
@@ -166,6 +168,11 @@ impl Machine {
 
     /// HOST-boot with `words`, as anyone but root starts it.
     pub fn run(&self, words: &[&str]) -> Output {
+        self.spawn(words).wait_with_output().unwrap()
+    }
+
+    /// Start HOST-boot with `words` without waiting for it to exit.
+    pub fn spawn(&self, words: &[&str]) -> Child {
         if root() {
             // Everything nobody's, for nobody's run: the machine's state
             // and the stand-ins' logs.
@@ -174,11 +181,13 @@ impl Machine {
         let mut c = Command::new(program());
         c.arg(self.path("config.json"))
             .args(words)
-            .env("FAKE", self.path("fake"));
+            .env("FAKE", self.path("fake"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if root() {
             c.uid(65534).gid(65534);
         }
-        c.output().unwrap()
+        c.spawn().unwrap()
     }
 
     /// How the stand-in `name` was run, since it was last asked.

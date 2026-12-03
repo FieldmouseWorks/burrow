@@ -66,6 +66,33 @@ fn run(dir: &Path, controller: Option<u32>) {
     assert!(!failed, "{said:?}");
 }
 
+/// Pin `dir` and all of its entries at once, for TOCTOU tests that rename
+/// between pinning and settling.
+fn pin(dir: &Path) -> rustix::io::Result<Option<(Pinned, Vec<Pinned>)>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match fs::open(dir, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut entries = Vec::new();
+    for_each_pinned(&fd, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(Some((Pinned { name: None, fd }, entries)))
+}
+
+/// Settle a directory and entries already pinned by [`pin`].
+fn apply(access: &Access, dir: &Pinned, entries: &[Pinned], say: &mut dyn FnMut(String)) -> bool {
+    let mut failed = false;
+    for p in std::iter::once(dir).chain(entries) {
+        let name = p.name.as_deref().map_or(".".into(), CStr::to_string_lossy);
+        failed |= settle(access, p, In::Ledger, &name, say);
+    }
+    failed
+}
+
 fn entries(acl: &Acl) -> Vec<(u16, u32, u16)> {
     acl.0.iter().map(|e| (e.tag, e.id, e.perm)).collect()
 }
@@ -198,10 +225,17 @@ fn the_controller_reads_the_key_writes_the_log_and_no_one_else_gets_either() {
             "{dir_what:?}"
         );
     }
-    // etags names no one, and a file nothing gave an ACL keeps none.
+    // An unshared directory (etags or unexpected) names no one and is closed
+    // to 0700; a file nothing gave an ACL keeps none with no mode narrowing.
+    let closed = Want {
+        access: None,
+        default: None,
+        limit: 0o700,
+    };
     let none = Want {
         access: None,
         default: None,
+        limit: 0o777,
     };
     let etags = Base {
         user: 7,
@@ -209,7 +243,8 @@ fn the_controller_reads_the_key_writes_the_log_and_no_one_else_gets_either() {
         other: 0,
     }
     .with(&[(FLOW, 7)], 7);
-    assert_eq!(wants(flow, What::Dir, 0o40700, Some(&etags)), none);
+    assert_eq!(wants(flow, What::Dir, 0o40700, Some(&etags)), closed);
+    assert_eq!(wants(None, What::Dir, 0o40755, None), closed);
     assert_eq!(wants(flow, What::File(b"key.pub"), 0o100644, None), none);
 }
 
@@ -341,7 +376,8 @@ fn a_controller_changed_or_turned_off_keeps_nothing() {
             wants(None, what, mode, first.as_ref()),
             Want {
                 access: None,
-                default: None
+                default: None,
+                limit: 0o777,
             },
             "{what:?}"
         );
@@ -534,149 +570,6 @@ fn what_etags_holds_is_checked_once_etags_itself_names_no_one() {
     assert_eq!(mode(&dir.join("etags")), 0o700);
 }
 
-#[test]
-#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
-fn train_lock_directory_stays_writable_and_strips_on_retire() {
-    let (_root, dir, _) = ledger();
-    // Pre-existing train directory and lock file before a controller is set.
-    let train = dir.join("train");
-    std::fs::create_dir(&train).unwrap();
-    burrow_test::permissions(&train, 0o755);
-    let existing = train.join("aaaa.lock");
-    std::fs::write(&existing, "").unwrap();
-    burrow_test::permissions(&existing, 0o644);
-    run(&dir, Some(ME()));
-    assert!(
-        entries(&acl(&train, ACCESS).expect("train gets access ACL")).contains(&(USER, ME(), 7))
-    );
-    assert!(
-        entries(&acl(&train, DEFAULT).expect("train gets default ACL")).contains(&(USER, ME(), 7))
-    );
-    let existing_acl = acl(&existing, ACCESS).expect("existing lock gets access ACL");
-    assert!(entries(&existing_acl).contains(&(USER, ME(), 6)));
-    assert_eq!(existing_acl.perm(GROUP_OBJ), Some(4));
-    assert_eq!(existing_acl.perm(MASK), Some(6));
-    // A lock created under train's default ACL stays writable on the next run,
-    // while a directory in train is stripped as one in the ledger is.
-    let created = train.join("bbbb.lock");
-    std::fs::write(&created, "").unwrap();
-    let sub = train.join("sub");
-    std::fs::create_dir(&sub).unwrap();
-    let nested = sub.join("nested");
-    std::fs::write(&nested, "").unwrap();
-    run(&dir, Some(ME()));
-    assert!(
-        entries(&acl(&train, ACCESS).expect("train keeps access ACL")).contains(&(USER, ME(), 7))
-    );
-    assert!(
-        entries(&acl(&train, DEFAULT).expect("train keeps default ACL")).contains(&(USER, ME(), 7))
-    );
-    let created_acl = acl(&created, ACCESS).expect("created lock keeps access ACL");
-    assert!(entries(&created_acl).contains(&(USER, ME(), 6)));
-    assert_eq!(
-        acl(&sub, ACCESS),
-        None,
-        "unexpected subdir in train stripped"
-    );
-    assert_eq!(acl(&sub, DEFAULT), None);
-    assert_eq!(acl(&nested, ACCESS), None);
-    // etags is still stripped.
-    assert_eq!(acl(&dir.join("etags"), ACCESS), None);
-    // Retiring the controller strips train and its lock files cleanly.
-    run(&dir, None);
-    assert_eq!(named(&dir), Vec::<u32>::new());
-    assert_eq!(acl(&train, ACCESS), None);
-    assert_eq!(acl(&train, DEFAULT), None);
-    assert_eq!(mode(&train), 0o755);
-    for lock in [&existing, &created] {
-        assert_eq!(acl(lock, ACCESS), None, "{lock:?}");
-    }
-    assert_eq!(mode(&existing), 0o644);
-    // One made under train's default entries keeps the owning group's x
-    // its default gave it, as a WRITABLE file the flow made does: no
-    // write for anyone but its owner either way.
-    assert_eq!(mode(&created), 0o654);
-}
-
-#[test]
-#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
-fn a_link_in_train_leads_its_access_nowhere() {
-    let (root, dir, outside) = ledger();
-    let train = dir.join("train");
-    std::fs::create_dir(&train).unwrap();
-    symlink(&outside, train.join("evil.lock")).unwrap();
-    symlink(dir.join("key"), train.join("key.lock")).unwrap();
-    run(&dir, Some(ME()));
-    assert_eq!(acl(&outside, ACCESS), None);
-    assert_eq!(mode(&outside), 0o600);
-    assert!(
-        !entries(&acl(&dir.join("key"), ACCESS).unwrap()).contains(&(USER, ME(), 6)),
-        "key stays read-only"
-    );
-    assert!(train.join("evil.lock").is_symlink());
-    assert!(train.join("key.lock").is_symlink());
-    // And train itself as a symlink to a directory outside the ledger.
-    std::fs::remove_dir_all(&train).unwrap();
-    let outside_dir = root.path().join("outside-dir");
-    std::fs::create_dir(&outside_dir).unwrap();
-    burrow_test::permissions(&outside_dir, 0o700);
-    let outside_file = outside_dir.join("secret");
-    std::fs::write(&outside_file, "secret").unwrap();
-    burrow_test::permissions(&outside_file, 0o600);
-    symlink(&outside_dir, &train).unwrap();
-    run(&dir, Some(ME()));
-    assert_eq!(acl(&outside_dir, ACCESS), None);
-    assert_eq!(acl(&outside_dir, DEFAULT), None);
-    assert_eq!(mode(&outside_dir), 0o700);
-    assert_eq!(acl(&outside_file, ACCESS), None);
-    assert_eq!(mode(&outside_file), 0o600);
-    assert!(train.is_symlink());
-    run(&dir, None);
-    assert_eq!(mode(&outside_dir), 0o700);
-    assert_eq!(mode(&outside_file), 0o600);
-}
-
-#[test]
-#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
-fn train_swapped_for_a_link_after_pin_changes_only_what_was_pinned() {
-    let (root, dir, _) = ledger();
-    let train = dir.join("train");
-    std::fs::create_dir(&train).unwrap();
-    let lock = train.join("a.lock");
-    std::fs::write(&lock, "").unwrap();
-    burrow_test::permissions(&lock, 0o644);
-    let kept = root.path().join("kept-lock");
-    std::fs::hard_link(&lock, &kept).unwrap();
-    let outside_dir = root.path().join("outside-dir");
-    std::fs::create_dir(&outside_dir).unwrap();
-    burrow_test::permissions(&outside_dir, 0o700);
-    let outside_file = outside_dir.join("secret");
-    std::fs::write(&outside_file, "secret").unwrap();
-    burrow_test::permissions(&outside_file, 0o600);
-    let (pinned, pins) = pin(&dir).unwrap().unwrap();
-    // Move the real train aside and put a symlink to outside_dir in its place.
-    std::fs::rename(&train, root.path().join("moved-train")).unwrap();
-    symlink(&outside_dir, &train).unwrap();
-    let mut said = Vec::new();
-    assert!(
-        !apply(
-            &Access {
-                owner: ME(),
-                controller: Some(ME())
-            },
-            &pinned,
-            &pins,
-            &mut |l| said.push(l)
-        ),
-        "{said:?}"
-    );
-    assert_eq!(acl(&outside_dir, ACCESS), None);
-    assert_eq!(acl(&outside_dir, DEFAULT), None);
-    assert_eq!(acl(&outside_file, ACCESS), None);
-    let old = acl(&kept, ACCESS).expect("the lock in the pinned train got the access");
-    assert!(entries(&old).contains(&(USER, ME(), 6)));
-}
-
 /// [`set`]'s lines, with whether it failed.
 fn said(dir: &Path, controller: Option<u32>) -> (bool, Vec<String>) {
     let mut said = Vec::new();
@@ -689,81 +582,6 @@ fn said(dir: &Path, controller: Option<u32>) -> (bool, Vec<String>) {
         &mut |l| said.push(l),
     );
     (failed, said)
-}
-
-#[test]
-#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
-fn etags_renamed_to_train_is_never_opened() {
-    let (_root, dir, _) = ledger();
-    // etags as Conary makes it, under the directory's default entries,
-    // with an answer in it, and the train either writer made.
-    run(&dir, Some(ME()));
-    std::fs::remove_dir(dir.join("etags")).unwrap();
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(dir.join("etags"))
-        .unwrap();
-    let answer = dir.join("etags/h1");
-    std::fs::write(&answer, "etag").unwrap();
-    burrow_test::permissions(&answer, 0o600);
-    std::fs::create_dir(dir.join("train")).unwrap();
-    std::fs::write(dir.join("train/a.lock"), "").unwrap();
-    run(&dir, Some(ME()));
-    assert!(
-        acl(&dir.join("train"), DEFAULT).is_some(),
-        "the real train is shared"
-    );
-    // The controller moves the real train aside and etags into its name.
-    std::fs::rename(dir.join("train"), dir.join("aside")).unwrap();
-    std::fs::rename(dir.join("etags"), dir.join("train")).unwrap();
-    let answer = dir.join("train/h1");
-    for pass in ["first", "second"] {
-        run(&dir, Some(ME()));
-        let train = dir.join("train");
-        assert_eq!(
-            acl(&train, ACCESS),
-            None,
-            "{pass}: etags under train's name"
-        );
-        assert_eq!(acl(&train, DEFAULT), None, "{pass}");
-        assert_eq!(mode(&train), 0o700, "{pass}: still private");
-        assert_eq!(
-            acl(&answer, ACCESS),
-            None,
-            "{pass}: its answer names no one"
-        );
-        assert_eq!(mode(&answer), 0o600, "{pass}");
-        // The real train, under another name, is any directory.
-        let aside = dir.join("aside");
-        assert_eq!(acl(&aside, ACCESS), None, "{pass}: the train set aside");
-        assert_eq!(acl(&aside, DEFAULT), None, "{pass}");
-        assert_eq!(acl(&aside.join("a.lock"), ACCESS), None, "{pass}");
-    }
-}
-
-#[test]
-#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
-fn a_private_train_stays_private_and_is_said() {
-    let (_root, dir, _) = ledger();
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(dir.join("train"))
-        .unwrap();
-    let lock = dir.join("train/a.lock");
-    std::fs::write(&lock, "").unwrap();
-    burrow_test::permissions(&lock, 0o644);
-    let (failed, lines) = said(&dir, Some(ME()));
-    // Said, not failed: a failed run fails the switch that ran it.
-    assert!(!failed, "{lines:?}");
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].starts_with("train: private to its owner"),
-        "{lines:?}"
-    );
-    assert_eq!(acl(&dir.join("train"), ACCESS), None);
-    assert_eq!(acl(&dir.join("train"), DEFAULT), None);
-    assert_eq!(mode(&dir.join("train")), 0o700);
-    assert_eq!(acl(&lock, ACCESS), None);
-    // With no controller there's no one it keeps out.
-    assert_eq!(said(&dir, None), (false, vec![]));
 }
 
 fn run_under_nofile_limit(test_name: &str, env_var: &str, dir: &Path, ignored: bool) {
@@ -861,3 +679,5 @@ fn large_directories_with_controller_stay_under_nofile_limit() {
         assert!(entries(&lock).contains(&(USER, ME(), 6)));
     }
 }
+
+mod dirs;

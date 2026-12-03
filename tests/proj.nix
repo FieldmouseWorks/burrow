@@ -247,6 +247,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
   with subtest("a timeout reads as timeout(1) reads it: fractions, and 0 for none"):
       a = proj("run web hello")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {a}' | grep -x done", timeout=120)
+      schedule_path = f"/var/lib/burrow/proj-questions/{a}/schedule"
       for limit, task, st in [
           ("0", "sleep 3", "done"),
           ("1.5h", "hello", "done"),
@@ -255,9 +256,19 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
           ("0.1s", "sleep 0.5", "timed out after 0.1s"),
           ("soon", "hello", "failed"),
       ]:
-          machine.succeed(f"echo {limit} >/data/dev/jobs/{a}/timeout")
+          schedule = json.loads(machine.succeed(f"cat {schedule_path}"))
+          schedule["timeout"] = limit
+          machine.succeed(f"printf '%s' {shlex.quote(json.dumps(schedule))} >{schedule_path}")
           proj(f'reply {a} "{task}"')
           machine.wait_until_succeeds(f"su - dev -c 'proj state {a}' | grep -x '{st}'", timeout=120)
+          if limit == "0.1s":
+              # The timeout is its starter's: one the job writes into its own
+              # files changes nothing, and the published copy is put back.
+              machine.succeed(f"echo 0 >/data/dev/jobs/{a}/timeout")
+              proj(f'reply {a} "sleep 0.5"')
+              turn = machine.succeed(f"cat /data/dev/jobs/{a}/turns").strip()
+              machine.wait_until_succeeds(f"grep -x 'timed out after 0.1s' /data/dev/jobs/{a}/{turn}.outcome", timeout=120)
+              machine.succeed(f"grep -x 0.1s /data/dev/jobs/{a}/timeout")
 
   with subtest("a job run --since dates from then, and only a time not after now will do"):
       s = proj("run --since 1700000000 web silent")

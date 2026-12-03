@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::machine::{Machine, ok, queued, said};
 
@@ -12,8 +12,8 @@ fn a_trial_reboots_once_into_its_menu_entry() {
     assert_eq!(m.state("boot-trying"), Some(format!("{}\n", m.sys("two"))));
     let title = "NixOS - All configurations>NixOS - two";
     let (boot, fallback) = (
-        m.path("boot/grub/grubenv"),
-        m.path("boot-fallback/grub/grubenv"),
+        m.path("boot/grub/grubenv.tmp"),
+        m.path("boot-fallback/grub/grubenv.tmp"),
     );
     // Each grubenv made first, and none where there's no GRUB.
     assert_eq!(
@@ -24,6 +24,10 @@ fn a_trial_reboots_once_into_its_menu_entry() {
             f = fallback.display()
         )
     );
+    assert!(m.path("boot/grub/grubenv").exists());
+    assert!(m.path("boot-fallback/grub/grubenv").exists());
+    assert!(!boot.exists());
+    assert!(!fallback.exists());
     assert_eq!(
         m.fake("journal"),
         format!("-t box-boot -p warning rebooting once into: {title}\n")
@@ -32,10 +36,15 @@ fn a_trial_reboots_once_into_its_menu_entry() {
     assert!(systemctl.ends_with("\nreboot\n"), "{systemctl}");
     // The box was idle: it asked.
     assert!(systemctl.starts_with("--user -M sam@ list-units --plain --no-legend --state=active,activating,deactivating,reloading proj-*.service autoland-proof-*.service\nlist-units --plain --no-legend --state=active,activating,deactivating,reloading microvm@*.service\n"), "{systemctl}");
-    // The trial stays queued until the boot after settles it, and a grubenv
-    // there already is used as it is.
+    // The trial stays queued until the boot after settles it; a second trial
+    // in the same boot leaves grubenv alone, and after a reboot an existing
+    // grubenv is used as it is.
     assert!(m.state("boot-trial").is_some());
-    m.run(&["trial"]);
+    assert_eq!(said(&m.run(&["trial"])), ok("reboot already underway\n"));
+    assert_eq!(m.fake("grub-editenv"), "");
+    assert_eq!(m.fake("systemctl"), "");
+    m.boots("one");
+    assert_eq!(said(&m.run(&["trial"])), ok(""));
     assert_eq!(
         m.fake("grub-editenv"),
         format!(
@@ -177,7 +186,7 @@ fn a_trial_not_in_the_menu_or_that_cant_be_set_reboots_nothing() {
     assert_eq!(m.state("boot-trying"), None);
     let editenv = m.fake("grub-editenv");
     for grub in ["boot", "boot-fallback"] {
-        let env = m.path(grub).join("grub/grubenv");
+        let env = m.path(grub).join("grub/grubenv.tmp");
         assert!(
             editenv.contains(&format!("{} unset next_entry\n", env.display())),
             "{editenv}"
@@ -196,8 +205,8 @@ fn a_trial_not_in_the_menu_or_that_cant_be_set_reboots_nothing() {
 fn a_trial_a_grubenv_wont_let_go_of_is_still_checked_as_one() {
     let m = queued();
     let (boot, fallback) = (
-        m.path("boot/grub/grubenv"),
-        m.path("boot-fallback/grub/grubenv"),
+        m.path("boot/grub/grubenv.tmp"),
+        m.path("boot-fallback/grub/grubenv.tmp"),
     );
     let unset = |env: &Path| format!("{} unset next_entry\n", env.display());
     // Set in /boot, refused in /boot-fallback: taken back from both.
@@ -249,11 +258,12 @@ fn a_trial_a_grubenv_wont_let_go_of_is_still_checked_as_one() {
 fn a_later_trial_waits_while_a_grubenv_may_boot_an_older_one() {
     let m = queued();
     let (boot, fallback) = (
-        m.path("boot/grub/grubenv"),
-        m.path("boot-fallback/grub/grubenv"),
+        m.path("boot/grub/grubenv.tmp"),
+        m.path("boot-fallback/grub/grubenv.tmp"),
     );
     m.run(&["trial"]);
-    // Two didn't come up, and /boot-fallback won't let it go.
+    // Two didn't come up (watchdog reset back to one), and /boot-fallback won't let it go.
+    m.boots("one");
     m.set("fail-editenv-unset-boot-fallback", "");
     m.run(&["check"]);
     assert_eq!(m.state("boot-failed"), Some(m.bits("two")));
@@ -361,6 +371,12 @@ fn update_and_runner_work_postpone_until_the_completion_retry() {
             "box-update.service loaded activating start x\n",
         ),
         (
+            "busyUnits",
+            "box-backup.service",
+            "backup",
+            "box-backup.service loaded activating start x\n",
+        ),
+        (
             "runners",
             "ci-runner.service",
             "runners",
@@ -425,4 +441,196 @@ fn what_a_postponed_trial_logs_requests_no_other_attempt() {
             .count(),
         1
     );
+}
+
+#[test]
+fn concurrent_trials_only_reboot_and_edit_grubenv_once() {
+    let m = queued();
+    m.set(
+        "reboot-hook",
+        "touch \"$FAKE/in-reboot\"\nwhile [ ! -e \"$FAKE/release-reboot\" ]; do sleep 0.01; done\n",
+    );
+    let mut first = m.spawn(&["trial"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !m.path("fake/in-reboot").exists() {
+        if first.try_wait().unwrap().is_some() {
+            panic!(
+                "first trial exited before reboot: {:?}",
+                said(&first.wait_with_output().unwrap())
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first trial never reached reboot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut second = m.spawn(&["trial", "--force"]);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "second trial did not wait on boot-lock"
+    );
+    m.set("release-reboot", "");
+    assert_eq!(said(&first.wait_with_output().unwrap()), ok(""));
+    assert_eq!(
+        said(&second.wait_with_output().unwrap()),
+        ok("reboot already underway\n")
+    );
+    let editenv = m.fake("grub-editenv");
+    assert_eq!(editenv.matches(" set next_entry=").count(), 2, "{editenv}");
+    let systemctl = m.fake("systemctl");
+    assert_eq!(
+        systemctl.lines().filter(|&l| l == "reboot").count(),
+        1,
+        "{systemctl}"
+    );
+}
+
+#[test]
+fn a_failed_reboot_clears_the_sentinel_while_a_killed_one_keeps_it() {
+    let m = queued();
+    // Synchronous failure clears the sentinel so a retry can proceed.
+    m.set("fail-reboot", "");
+    assert_eq!(said(&m.run(&["trial"])).0, Some(1));
+    assert!(!m.path("run/box-boot/rebooting").exists());
+    fs::remove_file(m.path("fake/fail-reboot")).unwrap();
+    m.fake("grub-editenv");
+    m.fake("systemctl");
+    // Killed by a signal (e.g. SIGTERM during shutdown) keeps the sentinel
+    // so a concurrent trial never re-edits grubenv.
+    m.set("signal-reboot", "");
+    assert_eq!(said(&m.run(&["trial"])).0, Some(1));
+    assert!(m.path("run/box-boot/rebooting").exists());
+    m.fake("grub-editenv");
+    m.fake("systemctl");
+    for words in [
+        &["trial"][..],
+        &["trial", "--deadline"],
+        &["trial", "--force"],
+    ] {
+        assert_eq!(
+            said(&m.run(words)),
+            ok("reboot already underway\n"),
+            "{words:?}"
+        );
+    }
+    assert_eq!(m.fake("grub-editenv"), "");
+    assert_eq!(m.fake("systemctl"), "");
+    // A fresh boot clears /run, so a trial can run again.
+    fs::remove_file(m.path("fake/signal-reboot")).unwrap();
+    m.boots("one");
+    assert_eq!(said(&m.run(&["trial"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+}
+
+#[test]
+fn a_killed_grub_editenv_leaves_grubenv_intact() {
+    let m = queued();
+    let boot = m.path("boot/grub/grubenv");
+    let fallback = m.path("boot-fallback/grub/grubenv");
+    let intact = "# GRUB Environment Block\nintact\n";
+    fs::write(&boot, intact).unwrap();
+    fs::write(&fallback, intact).unwrap();
+    // Simulate grub-editenv opening its target with O_TRUNC and dying before writing.
+    m.set("truncate-editenv", "");
+    assert_eq!(said(&m.run(&["trial"])).0, Some(1));
+    assert_eq!(fs::read_to_string(&boot).unwrap(), intact);
+    assert_eq!(fs::read_to_string(&fallback).unwrap(), intact);
+    assert!(!m.path("boot/grub/grubenv.tmp").exists());
+    assert!(!m.path("boot-fallback/grub/grubenv.tmp").exists());
+}
+
+#[test]
+fn a_trial_does_not_touch_grubenv_when_the_system_is_stopping() {
+    let m = queued();
+    m.set("stopping", "");
+    for words in [
+        &["trial"][..],
+        &["trial", "--deadline"],
+        &["trial", "--force"],
+    ] {
+        assert_eq!(
+            said(&m.run(words)),
+            ok("system is shutting down; trial postponed\n"),
+            "{words:?}"
+        );
+    }
+    assert_eq!(m.state("boot-trying"), None);
+    assert_eq!(m.fake("grub-editenv"), "");
+    assert!(!m.fake("systemctl").contains("reboot"));
+}
+
+#[test]
+fn watch_does_not_kick_a_trial_while_rebooting() {
+    let m = queued();
+    fs::create_dir_all(m.path("run/box-boot")).unwrap();
+    fs::write(m.path("run/box-boot/rebooting"), "").unwrap();
+    m.set(
+        "events",
+        r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","USER_UNIT":"proj-1.service","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"init.scope"}
+"#,
+    );
+    let out = m.run(&["watch"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(m.fake("systemctl"), "");
+}
+
+#[test]
+fn a_check_reboot_also_blocks_a_concurrent_trial_until_the_next_boot() {
+    let m = queued();
+    m.run(&["trial"]);
+    m.boots("two");
+    m.set("sshd-down", "");
+    assert_eq!(said(&m.run(&["check"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+    // Another trial queued during that shutdown must wait instead of editing grubenv.
+    m.system("three", "k3", "i1", "quiet");
+    m.menu(&["one", "two", "three"]);
+    fs::write(m.path("state/boot-trial"), format!("{}\n", m.sys("three"))).unwrap();
+    m.fake("grub-editenv");
+    m.fake("systemctl");
+    assert_eq!(
+        said(&m.run(&["trial", "--force"])),
+        ok("reboot already underway\n")
+    );
+    assert_eq!(m.fake("grub-editenv"), "");
+    assert_eq!(m.fake("systemctl"), "");
+    // After the reboot clears /run, the queued trial runs normally.
+    m.boots("one");
+    assert_eq!(said(&m.run(&["trial"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+}
+
+#[test]
+fn a_held_heavy_slot_postpones_a_trial_until_released_or_forced() {
+    for lock_name in ["slot1", "all"] {
+        let m = queued();
+        let heavy = m.path("heavy");
+        fs::create_dir_all(&heavy).unwrap();
+        fs::write(heavy.join("slot1"), "").unwrap();
+        fs::write(heavy.join("slot2"), "").unwrap();
+        fs::write(heavy.join("all"), "").unwrap();
+        let path = m.path("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["heavyDir"] = serde_json::json!(heavy);
+        fs::write(&path, config.to_string()).unwrap();
+
+        let held = File::open(heavy.join(lock_name)).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        for words in [&["trial"][..], &["trial", "--deadline"]] {
+            assert_eq!(
+                said(&m.run(words)),
+                ok("work running; trial postponed\n"),
+                "{lock_name} {words:?}"
+            );
+        }
+        assert!(!m.fake("systemctl").contains("reboot"), "{lock_name}");
+        assert_eq!(m.state("boot-trying"), None, "{lock_name}");
+
+        drop(held);
+        assert_eq!(said(&m.run(&["trial"])), ok(""), "{lock_name}");
+        assert!(m.fake("systemctl").ends_with("reboot\n"), "{lock_name}");
+    }
 }

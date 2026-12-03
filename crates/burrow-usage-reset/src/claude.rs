@@ -10,6 +10,7 @@
 //! Claude Code has its last word on it.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -20,6 +21,29 @@ use serde_json::Value;
 
 use crate::meter::Window;
 use crate::pass::{Account, Reading, Reset};
+
+mod refresh_lock;
+
+/// Install the `SIGTERM` handler so unit stop settles `.oauth_refresh.lock`.
+pub fn install_stop_handler() -> Result<(), String> {
+    refresh_lock::install_stop_handler()
+}
+
+/// Whether `SIGTERM` has asked this pass to stop.
+pub fn stopping() -> bool {
+    refresh_lock::stopping()
+}
+
+/// Wait until any active Claude Code login refresh lock has cleared.
+pub fn settle_refresh_lock() {
+    refresh_lock::settle_on(refresh_lock::folder().as_deref());
+}
+
+/// Record the pipeline switch path so shutdown distinguishes a pipeline stop
+/// (`< jobs`) from a normal stop while `jobs` is active.
+pub fn set_pipeline(path: PathBuf) {
+    refresh_lock::set_pipeline(path);
+}
 
 /// How long Claude Code has to answer, or to show the next screen.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -59,6 +83,9 @@ impl Account for ClaudeCode {
     }
 
     fn reset(&mut self, keep: &mut dyn FnMut() -> Result<(), String>) -> Reset {
+        if refresh_lock::stopping() {
+            return Reset::NotPressed("interrupted by SIGTERM".to_owned());
+        }
         let tmux = Tmux {
             bin: self.tmux.clone(),
         };
@@ -72,7 +99,13 @@ impl Account for ClaudeCode {
 /// shown to be fresh (read_fresh).
 pub fn read_usage(claude: &Path, dir: &Path) -> Result<Reading, String> {
     read_fresh(&mut copied_at, &mut crate::now, &mut || {
-        ask_usage(claude, dir, TIMEOUT, None)
+        ask_usage(
+            claude,
+            dir,
+            TIMEOUT,
+            None,
+            refresh_lock::folder().as_deref(),
+        )
     })
     .map_err(Unread::said)
 }
@@ -117,14 +150,26 @@ pub fn check_login(claude: &Path, dir: &Path) -> Result<(), Unshown> {
     let log = logs.path().join("claude.log");
     login_within(
         LOGIN_BUDGET,
-        &mut copied_at,
+        &mut || {
+            if refresh_lock::stopping() {
+                Err("interrupted by SIGTERM".to_owned())
+            } else {
+                copied_at()
+            }
+        },
         &mut crate::now,
         &mut || start.elapsed(),
-        &mut thread::sleep,
+        &mut refresh_lock::sleep_until_stopped,
         &mut |left| {
             // Each asking's log on its own: an earlier one's says nothing.
             let _ = std::fs::remove_file(&log);
-            ask_usage(claude, dir, left, Some(&log))
+            ask_usage(
+                claude,
+                dir,
+                left,
+                Some(&log),
+                refresh_lock::folder().as_deref(),
+            )
         },
         &mut || String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned(),
     )
@@ -291,12 +336,14 @@ fn usage_statuses(log: &str) -> Vec<u16> {
 
 /// Claude Code's answer to `get_usage`, without the scan of local
 /// transcripts the meter has no use for. It makes no model call. With a
-/// LOG, Claude Code writes its debug log there.
+/// LOG, Claude Code writes its debug log there. Its own folder (FOLDER) is
+/// where it keeps its login's refresh lock, which it's never killed holding.
 fn ask_usage(
     claude: &Path,
     dir: &Path,
     timeout: Duration,
     log: Option<&Path>,
+    folder: Option<&Path>,
 ) -> Result<Value, String> {
     {
         let mut command = Command::new(claude);
@@ -318,6 +365,7 @@ fn ask_usage(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("{}: {e}", claude.display()))?;
         let request = r#"{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}"#;
@@ -341,22 +389,36 @@ fn ask_usage(
                 }
             });
         }
+        let started = Instant::now();
         let answer = sent.and_then(|_| {
-            rx.recv_timeout(timeout).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => format!(
-                    "Claude Code didn't answer get_usage in {}s",
-                    timeout.as_secs()
-                ),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    "Claude Code exited before it answered get_usage".to_owned()
+            loop {
+                if refresh_lock::stopping() {
+                    return Err("interrupted by SIGTERM".to_owned());
                 }
-            })
+                let Some(left) = timeout
+                    .checked_sub(started.elapsed())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(format!(
+                        "Claude Code didn't answer get_usage in {}s",
+                        timeout.as_secs()
+                    ));
+                };
+                match rx.recv_timeout(left.min(refresh_lock::STOP_POLL)) {
+                    Ok(v) => break Ok(v),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Claude Code exited before it answered get_usage".to_owned());
+                    }
+                }
+            }
         });
         if let Some(log) = log
             && answer.as_ref().is_ok_and(|a| unfetched(&a["response"]))
         {
             let answered = Instant::now();
             while answered.elapsed() < LOGGED
+                && !refresh_lock::stopping()
                 && endpoint_failure(&String::from_utf8_lossy(
                     &std::fs::read(log).unwrap_or_default(),
                 ))
@@ -365,8 +427,9 @@ fn ask_usage(
                 thread::sleep(LOG_POLL);
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        // Killed at once, before it writes its copy of the meter
+        // (read_fresh), unless it's refreshing the login then (#1699).
+        refresh_lock::stop_child(&mut child, folder);
         let answer = answer?;
         if answer["subtype"] != "success" {
             return Err(format!(
@@ -896,11 +959,20 @@ impl Tmux {
         let start = Instant::now();
         let mut last = String::new();
         while start.elapsed() < TIMEOUT {
+            if refresh_lock::stopping() {
+                return Err("interrupted by SIGTERM".to_owned());
+            }
             last = self.screen()?;
             if let Some(t) = seen(&last) {
                 return Ok(t);
             }
-            thread::sleep(POLL);
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < POLL {
+                if refresh_lock::stopping() {
+                    return Err("interrupted by SIGTERM".to_owned());
+                }
+                thread::sleep(refresh_lock::STOP_POLL);
+            }
         }
         let tail: Vec<&str> = last
             .lines()
@@ -913,7 +985,15 @@ impl Tmux {
         ))
     }
 
+    /// Freezes each pane process, confirms `.oauth_refresh.lock` is free before
+    /// terminating it, and then shuts down the tmux server (#1699).
     fn kill(&self) {
+        let folder = refresh_lock::folder();
+        if let Ok(out) = self.run(&["list-panes", "-a", "-F", "#{pane_pid}"]) {
+            refresh_lock::stop_pane_pids(&out, folder.as_deref());
+        } else {
+            refresh_lock::settle_on(folder.as_deref());
+        }
         let _ = self.run(&["kill-server"]);
     }
 }

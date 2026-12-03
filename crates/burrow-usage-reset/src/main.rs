@@ -1,6 +1,7 @@
 //! burrow-usage-reset, as modules/usage-reset.nix runs it: one pass, with
 //! USAGE_RESET_CONFIG naming its config. It books its own next pass in its
-//! wake file, which burrow-events reads.
+//! wake file, which burrow-events reads. Below the pipeline's `jobs` level a
+//! pass does nothing and books nothing: the level's raise starts the next.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::{env, fs};
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 
+use burrow_settings::pipeline::Layer;
 use burrow_usage_reset::claude::ClaudeCode;
 use burrow_usage_reset::meter::{METERED, Meter};
 use burrow_usage_reset::now;
@@ -31,6 +33,8 @@ struct Config {
     meters: PathBuf,
     /// HOST-notify, or "" for the journal only.
     notify: String,
+    /// The pipeline switch (modules/pipeline.nix).
+    pipeline: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -44,10 +48,16 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
+    burrow_usage_reset::claude::install_stop_handler()?;
     let path = env::var_os("USAGE_RESET_CONFIG").ok_or("USAGE_RESET_CONFIG isn't set")?;
     let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
     let cfg: Config =
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
+    burrow_usage_reset::claude::set_pipeline(cfg.pipeline.clone());
+    if let Err(why) = burrow_settings::pipeline::admit(&cfg.pipeline, Layer::Jobs) {
+        eprintln!("burrow-usage-reset: no pass: {why}");
+        return Ok(());
+    }
 
     let state_file = cfg.state_dir.join("state.json");
     let state = match load(&state_file) {
@@ -89,6 +99,10 @@ fn run() -> Result<(), String> {
         now,
         &local_time(now),
     );
+    if burrow_usage_reset::claude::stopping() {
+        burrow_usage_reset::claude::settle_refresh_lock();
+        return Err("stopped by SIGTERM".to_owned());
+    }
 
     save(&state_file, &outcome.state)?;
     write(
@@ -100,6 +114,7 @@ fn run() -> Result<(), String> {
     for notice in outcome.notices {
         tell(&cfg.notify, notice);
     }
+    burrow_usage_reset::notify::ready();
     Ok(())
 }
 

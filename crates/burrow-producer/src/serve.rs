@@ -4,17 +4,45 @@
 //! long as its connection: the plugin sends its request and then nothing,
 //! so the connection ending means the plugin is gone (killed, past its
 //! deadline, cancelled), and its work is stopped and answers nothing.
+//! Nor below the producer's pipeline layer: each request reads the level
+//! first, and one below the layer is refused ([`Gate`]).
 use crate::wire::{self, Reply};
+use burrow_settings::pipeline::{Layer, admit};
 use conary_core::plugin::{Request, Response};
 use rustix::net::sockopt::socket_peercred;
 use std::io::{self, BufReader, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The pipeline layer a producer is in, and where the level is read
+/// (docs/CANON.md, The pipeline switch): every request reads it, and one
+/// below the layer is refused with why. A level that can't be read is
+/// `off`.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub pipeline: PathBuf,
+    pub layer: Layer,
+}
+
+impl Gate {
+    /// A gate that never closes: an `essential` producer's.
+    pub fn open() -> Self {
+        Self {
+            pipeline: PathBuf::new(),
+            layer: Layer::Essential,
+        }
+    }
+
+    /// Ok at a level that runs its layer, or why not.
+    pub fn admit(&self) -> Result<(), String> {
+        admit(&self.pipeline, self.layer)
+    }
+}
 
 /// The one account the flow runs its plugins as, which no authoring
 /// session shares (B3), by its uid.
@@ -77,14 +105,16 @@ impl<T: Fn(Request, &Work) -> Result<Response, String> + Send + Sync> Handler fo
 pub struct Server {
     listener: UnixListener,
     controller: Controller,
+    gate: Arc<Gate>,
 }
 
 impl Server {
     /// Listen at `path`, in place of any socket a stopped producer left
     /// there, for `controller` only. Anyone may connect: the peer check is
     /// the gate, so the socket's mode is set to let the controller, another
-    /// user, reach it whatever the umask.
-    pub fn bind(path: &Path, controller: Controller) -> io::Result<Self> {
+    /// user, reach it whatever the umask. Each request is let through
+    /// `gate` first.
+    pub fn bind(path: &Path, controller: Controller, gate: Gate) -> io::Result<Self> {
         use std::os::unix::fs::FileTypeExt;
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -102,6 +132,7 @@ impl Server {
         Ok(Self {
             listener,
             controller,
+            gate: Arc::new(gate),
         })
     }
 
@@ -130,8 +161,8 @@ impl Server {
                 }
                 Err(e) => return Err(e),
             };
-            let (handler, controller) = (handler.clone(), self.controller);
-            thread::spawn(move || connection(stream, controller, &*handler));
+            let (handler, controller, gate) = (handler.clone(), self.controller, self.gate.clone());
+            thread::spawn(move || connection(stream, controller, &gate, &*handler));
         }
         Ok(())
     }
@@ -139,12 +170,12 @@ impl Server {
     /// Serve the next connection on this thread, to its end.
     pub fn once(&self, handler: &dyn Handler) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        connection(stream, self.controller, handler);
+        connection(stream, self.controller, &self.gate, handler);
         Ok(())
     }
 }
 
-fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler) {
+fn connection(stream: UnixStream, controller: Controller, gate: &Gate, handler: &dyn Handler) {
     match socket_peercred(&stream) {
         Ok(cred) if cred.uid.as_raw() == controller.0 => {}
         Ok(cred) => {
@@ -157,6 +188,9 @@ fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler)
             );
         }
         Err(e) => return refuse(&stream, format!("its peer can't be told: {e}")),
+    }
+    if let Err(why) = gate.admit() {
+        return refuse(&stream, why);
     }
     let Ok(read) = stream.try_clone() else {
         return refuse(&stream, "the connection can't be watched".into());

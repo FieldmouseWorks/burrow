@@ -760,14 +760,15 @@ pub(crate) fn lock(cfg: &Config) -> Result<crate::held::Held, String> {
 }
 
 /// Non-blocking lock attempt on `jobs/.usage.lock` for callers holding another lock.
-pub(crate) fn try_lock(cfg: &Config) -> io::Result<File> {
-    let f = File::create(cfg.jobs.join(".usage.lock"))?;
-    f.try_lock().map_err(io::Error::from)?;
-    Ok(f)
+/// `WouldBlock` when it's held. A [`crate::held::Held`], so it's let go on
+/// drop even while a child another thread forked still has the file open.
+pub(crate) fn try_lock(cfg: &Config) -> io::Result<crate::held::Held> {
+    crate::held::Held::try_lock(File::create(cfg.jobs.join(".usage.lock"))?)?
+        .ok_or_else(|| io::ErrorKind::WouldBlock.into())
 }
 
 /// Bounded wait on `jobs/.usage.lock` for callers holding no other lock.
-pub(crate) fn wait_lock(cfg: &Config) -> io::Result<File> {
+pub(crate) fn wait_lock(cfg: &Config) -> io::Result<crate::held::Held> {
     let deadline = Instant::now() + CONTENTION;
     loop {
         match try_lock(cfg) {

@@ -28,8 +28,8 @@ in {
     };
     authors = mkOption {
       type = types.listOf types.str;
-      default = config.burrow.autoland.authors or [ ];
-      defaultText = lib.literalExpression "config.burrow.autoland.authors";
+      default = map (a: a.login) (config.burrow.autoland.authors or [ ]);
+      defaultText = lib.literalExpression "map (a: a.login) config.burrow.autoland.authors";
       description = "Whose pull-request runs may supply degradation keys and links to the fix job. A run counts only when its PR author is listed and GitHub associates the run with that PR by immutable PR identity and repository IDs. Event actors never substitute for PR authorship.";
     };
     prThreshold = mkOption {
@@ -54,6 +54,7 @@ in {
       gap = 120;
     };
     systemd.services.burrow-degradations = {
+      burrow.pipeline.layer = "jobs";
       description = "Read repeated Actions degradations into the stall watchdog";
       restartIfChanged = false;
       path = [ config.burrow.github.machineGh ];

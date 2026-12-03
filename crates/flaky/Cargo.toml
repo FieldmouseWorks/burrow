@@ -1,6 +1,6 @@
 [package]
 name = "flaky"
-description = "The GitHub side of quarantining flaky tests (burrow's docs/flaky-tests.md)"
+description = "The GitHub side of quarantining flaky tests (burrow's docs/CANON.md, Flaky tests)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

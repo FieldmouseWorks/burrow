@@ -403,8 +403,22 @@ fn slots_inherit_defaults_and_keep_caller_overrides() {
                 config.push_str("\nmax-jobs = 2\ncores = 1");
             }
             let mut env = vec![("NIX_CONFIG", config.as_str())];
+            let meminfo = t.g.s.join("meminfo");
+            let proc = t.g.s.join("proc");
             if nested {
-                env.extend([("HEAVY_SLOT", "all"), ("HEAVY_JOBS", "4")]);
+                let kb_16g: u64 = 16 << 20;
+                fs::write(
+                    &meminfo,
+                    format!("MemTotal: {kb_16g} kB\nMemAvailable: {kb_16g} kB\n"),
+                )
+                .unwrap();
+                fs::create_dir_all(&proc).unwrap();
+                env.extend([
+                    ("HEAVY_SLOT", "all"),
+                    ("HEAVY_JOBS", "4"),
+                    ("MEMINFO", meminfo.to_str().unwrap()),
+                    ("CGROUP_PROC", proc.to_str().unwrap()),
+                ]);
             }
             let r = t.run(
                 &t.vms,

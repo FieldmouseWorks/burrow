@@ -1,4 +1,4 @@
-//! The build store's runner-side rules (docs/gate-design.md, stage 1):
+//! The build store's runner-side rules (docs/CANON.md, "The CI gate", stage 1):
 //! a run that may write the store (BUILDS, from the caller's Actions
 //! variable, never an input) gets [`NIX_CONFIG`], so a flake's own
 //! `nixConfig` can't add a substituter, trust a key, or drop the sandbox.

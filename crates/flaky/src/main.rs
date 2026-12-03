@@ -1,5 +1,5 @@
 //! flaky: the GitHub side of quarantining flaky tests (burrow's
-//! docs/flaky-tests.md). It talks to GitHub through gh, with GH_TOKEN or
+//! docs/CANON.md#flaky-tests). It talks to GitHub through gh, with GH_TOKEN or
 //! gh's own login.
 
 use std::process::ExitCode;

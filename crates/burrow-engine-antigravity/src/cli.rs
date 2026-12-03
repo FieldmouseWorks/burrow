@@ -21,21 +21,10 @@ use crate::normalize::{
 };
 use crate::schema::Schema;
 
-/// Cross-engine credentials that must NEVER leak into the `antigravity` child,
-/// whether running in a sandbox or on the host.
-pub const CROSS_ENGINE_STRIPPED_ENV: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
-
-/// Environment variables that must NEVER leak into a sandboxed `antigravity`
-/// child (`host_mode = false`): GitHub tokens and other engines' credentials.
-pub const STRIPPED_ENV: &[&str] = &[
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_TOKEN_SOCKET",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-];
+// What never leaks into the `antigravity` child is burrow-process's one
+// scrub list: every Anthropic credential always, on the host too, and every
+// GitHub credential in a sandbox (`host_mode = false`).
+use burrow_process::scrub::{FORBIDDEN_ANTHROPIC_ENV, FORBIDDEN_GITHUB_ENV};
 
 /// Concrete parameters for one headless `antigravity` CLI invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,6 +447,83 @@ fn materialize_home_file(
     Ok(target)
 }
 
+fn prepare_file_credential(
+    config: &Config,
+    target_name: Option<&str>,
+    secret_value: Option<&str>,
+    secrets: Vec<String>,
+) -> Result<PreparedCredential, String> {
+    let Some(name) = target_name else {
+        return Ok(PreparedCredential {
+            env_var: None,
+            secrets,
+            _tempdir: None,
+            cleanup_home_file: None,
+        });
+    };
+    if let Some(path) = &config.credential_file {
+        return Ok(PreparedCredential {
+            env_var: Some((name.to_owned(), path.as_os_str().to_os_string())),
+            secrets,
+            _tempdir: None,
+            cleanup_home_file: None,
+        });
+    }
+    let Some(val) = secret_value else {
+        return Ok(PreparedCredential {
+            env_var: None,
+            secrets,
+            _tempdir: None,
+            cleanup_home_file: None,
+        });
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("antigravity-cred-")
+        .tempdir()
+        .map_err(|e| format!("failed to create isolated credential dir: {e}"))?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to secure credential dir: {e}"))?;
+    let file_path = dir.path().join("credential");
+    fs::write(&file_path, val)
+        .map_err(|e| format!("failed to write isolated credential file: {e}"))?;
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to secure credential file: {e}"))?;
+    Ok(PreparedCredential {
+        env_var: Some((name.to_owned(), file_path.into_os_string())),
+        secrets,
+        _tempdir: Some(dir),
+        cleanup_home_file: None,
+    })
+}
+
+fn prepare_home_file_credential(
+    config: &Config,
+    home: Option<&Path>,
+    cleanup_home_file: bool,
+    secret_value: Option<&str>,
+    secrets: Vec<String>,
+) -> Result<PreparedCredential, String> {
+    validate_credential_home_path(&config.credential_home_path)?;
+    let Some(val) = secret_value else {
+        return Ok(PreparedCredential {
+            env_var: None,
+            secrets,
+            _tempdir: None,
+            cleanup_home_file: None,
+        });
+    };
+    let home =
+        home.ok_or_else(|| "credential_mode \"home-file\" requires HOME to be set".to_owned())?;
+    materialize_home_file(home, &config.credential_home_path, val)?;
+    Ok(PreparedCredential {
+        env_var: None,
+        secrets,
+        _tempdir: None,
+        cleanup_home_file: cleanup_home_file
+            .then(|| (home.to_path_buf(), config.credential_home_path.clone())),
+    })
+}
+
 fn materialize_machine_plugin(home: &Path, plugin_dir: &Path) -> Result<(), String> {
     if !plugin_dir.is_dir() {
         return Ok(());
@@ -574,70 +640,150 @@ fn prepare_credential(
             })
         }
         CredentialMode::File => {
-            let Some(name) = target_name else {
-                return Ok(PreparedCredential {
-                    env_var: None,
-                    secrets,
-                    _tempdir: None,
-                    cleanup_home_file: None,
-                });
-            };
-            if let Some(path) = &config.credential_file {
-                return Ok(PreparedCredential {
-                    env_var: Some((name.to_owned(), path.as_os_str().to_os_string())),
-                    secrets,
-                    _tempdir: None,
-                    cleanup_home_file: None,
-                });
+            prepare_file_credential(config, target_name, secret_value.as_deref(), secrets)
+        }
+        CredentialMode::HomeFile => prepare_home_file_credential(
+            config,
+            home,
+            cleanup_home_file,
+            secret_value.as_deref(),
+            secrets,
+        ),
+    }
+}
+
+fn process_failed(message: String) -> TurnOutput {
+    TurnOutput {
+        error: Some(RunError::ProcessFailed {
+            exit_code: None,
+            signal: None,
+            message,
+        }),
+        ..TurnOutput::default()
+    }
+}
+
+/// In host mode, always run in a private `$HOME` (regardless of credential
+/// mode) so interactive desktop or T3 userdata in the real `$HOME` is never
+/// read or overwritten. When `PROJ_ENGINE_HOME` is provided by `burrow-proj`,
+/// persist that per-job directory across turns so `--conversation` resumes
+/// find prior Antigravity session state; otherwise use a per-turn tempdir.
+fn prepare_isolated_host_home(
+    config: &Config,
+    invocation: &Invocation,
+    orig_home: Option<&Path>,
+) -> Result<Option<IsolatedHostHome>, String> {
+    if !config.host_mode || invocation.home_dir.is_some() {
+        return Ok(None);
+    }
+    let persistent = std::env::var_os(HOST_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = persistent {
+        prepare_persistent_host_home(&dir, orig_home).map(|d| Some(IsolatedHostHome::Persistent(d)))
+    } else {
+        tempfile::Builder::new()
+            .prefix("antigravity-host-home-")
+            .tempdir()
+            .and_then(|dir| {
+                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+                Ok(dir)
+            })
+            .map(|d| Some(IsolatedHostHome::Temp(d)))
+            .map_err(|e| format!("failed to create isolated host HOME: {e}"))
+    }
+}
+
+fn configure_command_env(
+    command: &mut Command,
+    config: &Config,
+    effective_home: Option<&Path>,
+    isolated_host_home: bool,
+    orig_home: Option<&Path>,
+    prepared: &PreparedCredential,
+) {
+    if let Some(home) = effective_home {
+        command.env("HOME", home);
+        if isolated_host_home && let Some(real_home) = orig_home {
+            let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| real_home.join(".config"));
+            if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+                let gitconfig = real_home.join(".gitconfig");
+                let xdg_gitconfig = xdg_config_home.join("git").join("config");
+                if gitconfig.is_file() {
+                    command.env("GIT_CONFIG_GLOBAL", gitconfig);
+                } else if xdg_gitconfig.is_file() {
+                    command.env("GIT_CONFIG_GLOBAL", xdg_gitconfig);
+                }
             }
-            let Some(val) = &secret_value else {
-                return Ok(PreparedCredential {
-                    env_var: None,
-                    secrets,
-                    _tempdir: None,
-                    cleanup_home_file: None,
-                });
-            };
-            let dir = tempfile::Builder::new()
-                .prefix("antigravity-cred-")
-                .tempdir()
-                .map_err(|e| format!("failed to create isolated credential dir: {e}"))?;
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("failed to secure credential dir: {e}"))?;
-            let file_path = dir.path().join("credential");
-            fs::write(&file_path, val)
-                .map_err(|e| format!("failed to write isolated credential file: {e}"))?;
-            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("failed to secure credential file: {e}"))?;
-            Ok(PreparedCredential {
-                env_var: Some((name.to_owned(), file_path.into_os_string())),
-                secrets,
-                _tempdir: Some(dir),
-                cleanup_home_file: None,
-            })
+            if ["GH_CONFIG_DIR"]
+                .iter()
+                .chain(FORBIDDEN_GITHUB_ENV)
+                .all(|key| std::env::var_os(key).filter(|v| !v.is_empty()).is_none())
+            {
+                let gh_config = xdg_config_home.join("gh");
+                if gh_config.is_dir() {
+                    command.env("GH_CONFIG_DIR", gh_config);
+                }
+            }
+            if std::env::var_os("CARGO_HOME").is_none() {
+                let cargo_home = real_home.join(".cargo");
+                if cargo_home.is_dir() {
+                    command.env("CARGO_HOME", cargo_home);
+                }
+            }
         }
+    }
+
+    for var in FORBIDDEN_ANTHROPIC_ENV {
+        command.env_remove(var);
+    }
+    if !config.host_mode {
+        for var in FORBIDDEN_GITHUB_ENV {
+            command.env_remove(var);
+        }
+    }
+    command.env_remove(HOST_HOME_ENV);
+    match config.credential_mode {
         CredentialMode::HomeFile => {
-            validate_credential_home_path(&config.credential_home_path)?;
-            let Some(val) = &secret_value else {
-                return Ok(PreparedCredential {
-                    env_var: None,
-                    secrets,
-                    _tempdir: None,
-                    cleanup_home_file: None,
-                });
-            };
-            let home = home.ok_or_else(|| {
-                "credential_mode \"home-file\" requires HOME to be set".to_owned()
-            })?;
-            materialize_home_file(home, &config.credential_home_path, val)?;
-            Ok(PreparedCredential {
-                env_var: None,
-                secrets,
-                _tempdir: None,
-                cleanup_home_file: cleanup_home_file
-                    .then(|| (home.to_path_buf(), config.credential_home_path.clone())),
-            })
+            if let Some(src_env) = &config.credential_env {
+                command.env_remove(src_env);
+            }
+            if let Some(target_env) = &config.target_credential_env {
+                command.env_remove(target_env);
+            }
         }
+        CredentialMode::Env | CredentialMode::File => {
+            if let Some(src_env) = &config.credential_env
+                && config.target_credential_env.as_deref() != Some(src_env.as_str())
+            {
+                command.env_remove(src_env);
+            }
+        }
+    }
+    if let Some((key, val)) = &prepared.env_var {
+        command.env(key, val);
+    }
+}
+
+/// In `stream-json` input mode, deliver the prompt as a single NDJSON
+/// `{"event":"user","message":{"content":...}}` line on stdin (which
+/// `stream_unless` closes immediately on write, and binds to `/dev/null`
+/// when empty). In single-shot `json`/`text` mode, `--print=<prompt>` carries
+/// the prompt and stdin stays `/dev/null`.
+fn build_stdin_payload(invocation: &Invocation) -> Option<Vec<u8>> {
+    if uses_stream_json_stdin(invocation) && !invocation.prompt.is_empty() {
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "event": "user",
+            "message": { "content": invocation.prompt },
+        }))
+        .expect("stream-json user prompt serialization cannot fail");
+        line.push(b'\n');
+        Some(line)
+    } else {
+        None
     }
 }
 
@@ -671,67 +817,16 @@ pub fn run_invocation_streaming(
         .transpose()
     {
         Ok(schema) => schema,
-        Err(why) => {
-            return TurnOutput {
-                error: Some(RunError::ProcessFailed {
-                    exit_code: None,
-                    signal: None,
-                    message: why,
-                }),
-                ..TurnOutput::default()
-            };
-        }
+        Err(why) => return process_failed(why),
     };
     let orig_home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    // In host mode, always run in a private `$HOME` (regardless of credential
-    // mode) so interactive desktop or T3 userdata in the real `$HOME` is never
-    // read or overwritten. When `PROJ_ENGINE_HOME` is provided by `burrow-proj`,
-    // persist that per-job directory across turns so `--conversation` resumes
-    // find prior Antigravity session state; otherwise use a per-turn tempdir.
-    let isolated_host_home = if config.host_mode && invocation.home_dir.is_none() {
-        let persistent = std::env::var_os(HOST_HOME_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        if let Some(dir) = persistent {
-            match prepare_persistent_host_home(&dir, orig_home.as_deref()) {
-                Ok(dir) => Some(IsolatedHostHome::Persistent(dir)),
-                Err(message) => {
-                    return TurnOutput {
-                        error: Some(RunError::ProcessFailed {
-                            exit_code: None,
-                            signal: None,
-                            message,
-                        }),
-                        ..TurnOutput::default()
-                    };
-                }
-            }
-        } else {
-            match tempfile::Builder::new()
-                .prefix("antigravity-host-home-")
-                .tempdir()
-                .and_then(|dir| {
-                    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-                    Ok(dir)
-                }) {
-                Ok(dir) => Some(IsolatedHostHome::Temp(dir)),
-                Err(e) => {
-                    return TurnOutput {
-                        error: Some(RunError::ProcessFailed {
-                            exit_code: None,
-                            signal: None,
-                            message: format!("failed to create isolated host HOME: {e}"),
-                        }),
-                        ..TurnOutput::default()
-                    };
-                }
-            }
-        }
-    } else {
-        None
-    };
+    let isolated_host_home =
+        match prepare_isolated_host_home(config, invocation, orig_home.as_deref()) {
+            Ok(dir) => dir,
+            Err(message) => return process_failed(message),
+        };
     let effective_home = invocation
         .home_dir
         .clone()
@@ -742,129 +837,32 @@ pub fn run_invocation_streaming(
         .is_some_and(IsolatedHostHome::is_persistent);
     let prepared = match prepare_credential(config, resolved_home.as_deref(), cleanup_home_file) {
         Ok(p) => p,
-        Err(why) => {
-            return TurnOutput {
-                error: Some(RunError::ProcessFailed {
-                    exit_code: None,
-                    signal: None,
-                    message: why,
-                }),
-                ..TurnOutput::default()
-            };
-        }
+        Err(why) => return process_failed(why),
     };
 
     if let (Some(plugin_dir), Some(home)) = (&config.machine_plugin_dir, resolved_home.as_deref())
         && let Err(why) = materialize_machine_plugin(home, plugin_dir)
     {
-        return TurnOutput {
-            error: Some(RunError::ProcessFailed {
-                exit_code: None,
-                signal: None,
-                message: why,
-            }),
-            ..TurnOutput::default()
-        };
+        return process_failed(why);
     }
 
     let mut command = Command::new(&config.binary);
     command
         .args(build_args(invocation))
         .current_dir(&invocation.workdir);
-
-    if let Some(home) = &effective_home {
-        command.env("HOME", home);
-        if isolated_host_home.is_some()
-            && let Some(real_home) = &orig_home
-        {
-            let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| real_home.join(".config"));
-            if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
-                let gitconfig = real_home.join(".gitconfig");
-                let xdg_gitconfig = xdg_config_home.join("git").join("config");
-                if gitconfig.is_file() {
-                    command.env("GIT_CONFIG_GLOBAL", gitconfig);
-                } else if xdg_gitconfig.is_file() {
-                    command.env("GIT_CONFIG_GLOBAL", xdg_gitconfig);
-                }
-            }
-            if [
-                "GH_CONFIG_DIR",
-                "GH_TOKEN_SOCKET",
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_ENTERPRISE_TOKEN",
-                "GITHUB_ENTERPRISE_TOKEN",
-            ]
-            .iter()
-            .all(|key| std::env::var_os(key).filter(|v| !v.is_empty()).is_none())
-            {
-                let gh_config = xdg_config_home.join("gh");
-                if gh_config.is_dir() {
-                    command.env("GH_CONFIG_DIR", gh_config);
-                }
-            }
-            if std::env::var_os("CARGO_HOME").is_none() {
-                let cargo_home = real_home.join(".cargo");
-                if cargo_home.is_dir() {
-                    command.env("CARGO_HOME", cargo_home);
-                }
-            }
-        }
-    }
-
-    let stripped = if config.host_mode {
-        CROSS_ENGINE_STRIPPED_ENV
-    } else {
-        STRIPPED_ENV
-    };
-    for var in stripped {
-        command.env_remove(var);
-    }
-    command.env_remove(HOST_HOME_ENV);
-    match config.credential_mode {
-        CredentialMode::HomeFile => {
-            if let Some(src_env) = &config.credential_env {
-                command.env_remove(src_env);
-            }
-            if let Some(target_env) = &config.target_credential_env {
-                command.env_remove(target_env);
-            }
-        }
-        CredentialMode::Env | CredentialMode::File => {
-            if let Some(src_env) = &config.credential_env
-                && config.target_credential_env.as_deref() != Some(src_env.as_str())
-            {
-                command.env_remove(src_env);
-            }
-        }
-    }
-    if let Some((key, val)) = &prepared.env_var {
-        command.env(key, val);
-    }
+    configure_command_env(
+        &mut command,
+        config,
+        effective_home.as_deref(),
+        isolated_host_home.is_some(),
+        orig_home.as_deref(),
+        &prepared,
+    );
 
     let deadline = config
         .deadline_secs
         .map(|secs| Instant::now() + Duration::from_secs(secs));
-    // In `stream-json` input mode, deliver the prompt as a single NDJSON
-    // `{"event":"user","message":{"content":...}}` line on stdin (which
-    // `stream_unless` closes immediately on write, and binds to `/dev/null`
-    // when empty). In single-shot `json`/`text` mode, `--print=<prompt>` carries
-    // the prompt and stdin stays `/dev/null`.
-    let stdin_payload: Option<Vec<u8>> =
-        if uses_stream_json_stdin(invocation) && !invocation.prompt.is_empty() {
-            let mut line = serde_json::to_vec(&serde_json::json!({
-                "event": "user",
-                "message": { "content": invocation.prompt },
-            }))
-            .expect("stream-json user prompt serialization cannot fail");
-            line.push(b'\n');
-            Some(line)
-        } else {
-            None
-        };
+    let stdin_payload = build_stdin_payload(invocation);
     let secrets: Vec<&str> = prepared.secrets.iter().map(String::as_str).collect();
     let mut forwarder = StreamForwarder::for_continuation(invocation.conversation.as_deref());
     let mut on_stdout_line = |line: &str| {
@@ -897,13 +895,6 @@ pub fn run_invocation_streaming(
         Err(err) if err.reason == "command exceeded its time limit" => {
             partial_turn_output(&err.stdout, RunError::TimedOut, &secrets)
         }
-        Err(err) => TurnOutput {
-            error: Some(RunError::ProcessFailed {
-                exit_code: None,
-                signal: None,
-                message: crate::normalize::scrub(&err.reason, &secrets),
-            }),
-            ..TurnOutput::default()
-        },
+        Err(err) => process_failed(crate::normalize::scrub(&err.reason, &secrets)),
     }
 }

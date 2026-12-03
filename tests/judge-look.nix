@@ -103,7 +103,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.autoland
+      (import ./pipeline-on.nix { }) self.nixosModules.autoland
       self.nixosModules.agents
       self.nixosModules.antigravity
       self.nixosModules.ledger
@@ -121,7 +121,7 @@ pkgs.testers.runNixOSTest {
       package = cn;
       owners = [ "acme" ];
       anchorRepo = "acme/ledger";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       controllerUser = "conary-flow";
     };
     burrow.events.enable = lib.mkForce false;

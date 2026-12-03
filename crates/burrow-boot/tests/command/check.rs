@@ -58,10 +58,12 @@ fn after_a_boot_its_bits_are_proven_once_and_next_entry_cleared() {
     assert!(
         editenv.ends_with(&format!(
             "{} unset next_entry\n",
-            m.path("boot-fallback/grub/grubenv").display()
+            m.path("boot-fallback/grub/grubenv.tmp").display()
         )),
         "{editenv}"
     );
+    assert!(m.path("boot-fallback/grub/grubenv").exists());
+    assert!(!m.path("boot-fallback/grub/grubenv.tmp").exists());
     assert_eq!(said(&m.run(&["check"])), ok(""));
     assert_eq!(m.state("boot-proven"), Some(m.bits("one")));
     // No trial: nothing else.
@@ -289,4 +291,75 @@ fn a_passed_trial_a_grubenv_keeps_is_settled_once() {
     assert_eq!(said(&m.run(&["check"])), ok(""));
     assert_eq!(m.state("boot-trying"), None);
     assert_eq!(m.state("boot-proven"), Some(m.bits("two")));
+}
+
+#[test]
+fn a_check_interrupted_while_forgetting_a_failed_trial_already_recorded_it_failed() {
+    let m = queued();
+    m.run(&["trial"]);
+    m.boots("one");
+    m.fake("grub-editenv");
+    m.fake("systemctl");
+    // Two did not come up; booted one. Snapshot boot-failed and kill check
+    // as soon as grub-editenv tries to unset next_entry (simulating a crash
+    // before forgetting the trial completes).
+    let state = m.path("state");
+    m.set(
+        "editenv-hook",
+        &format!(
+            "cp \"{}/boot-failed\" \"$FAKE/failed-before-unset\"\n\
+             [ ! -e \"{}/boot-trial\" ] && : >\"$FAKE/trial-gone-before-unset\"\n\
+             kill -KILL \"$BOOT_PID\"\n",
+            state.display(),
+            state.display()
+        ),
+    );
+    let out = m.run(&["check"]);
+    assert!(
+        !out.status.success(),
+        "expected killed check: {:?}",
+        said(&out)
+    );
+    // The failed verdict and unqueue were already persisted BEFORE grub-editenv ran.
+    assert_eq!(
+        fs::read_to_string(m.path("fake/failed-before-unset")).unwrap(),
+        m.bits("two")
+    );
+    assert!(m.path("fake/trial-gone-before-unset").exists());
+    assert_eq!(m.state("boot-failed"), Some(m.bits("two")));
+    assert_eq!(m.state("boot-trial"), None);
+    // A subsequent trial or default never boots the failed kernel again.
+    fs::remove_file(m.path("fake/editenv-hook")).unwrap();
+    let out = m.run(&["default", &m.sys("two")]);
+    assert!(said(&out).2.ends_with("'s kernel failed to boot before\n"));
+    assert_eq!(m.state("boot-trial"), None);
+    assert_eq!(said(&m.run(&["trial", "--force"])), ok("no trial queued\n"));
+}
+
+#[test]
+fn a_check_interrupted_before_sshd_verdict_has_not_forgotten_boot_trying() {
+    let m = queued();
+    m.run(&["trial"]);
+    m.boots("two");
+    m.set("sshd-down", "");
+    m.fake("systemctl");
+    // Kill check while inspecting sshd (before any verdict is decided).
+    m.set("sshd-hook", "kill -KILL \"$BOOT_PID\"\n");
+    let out = m.run(&["check"]);
+    assert!(
+        !out.status.success(),
+        "expected killed check: {:?}",
+        said(&out)
+    );
+    // boot-trying must still be present so the next check settles the failed
+    // trial instead of mistaking it for a normal boot and proving it.
+    assert_eq!(m.state("boot-trying"), Some(format!("{}\n", m.sys("two"))));
+    assert_eq!(m.state("boot-proven"), Some(String::new()));
+    // The next check settles two as failed and reboots out of it.
+    fs::remove_file(m.path("fake/sshd-hook")).unwrap();
+    assert_eq!(said(&m.run(&["check"])), ok(""));
+    assert_eq!(m.state("boot-failed"), Some(m.bits("two")));
+    assert_eq!(m.state("boot-proven"), Some(String::new()));
+    assert_eq!(m.state("boot-trying"), None);
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
 }

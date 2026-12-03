@@ -3,7 +3,8 @@
 # URL it follows and what changes there are inert; a push to either repo's
 # default branch starts a pass over that repo's follows, which opens (or
 # refreshes) one PR moving the pin when something past it counts, and opens
-# none when nothing does. The steward lands it like any other.
+# none when nothing does. It lands like any other, and keeps its head from
+# its review to its merge (`frozen`, below).
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -24,9 +25,23 @@ let
     inherit (cfg) manifests;
     work = stateDir;
     inherit wake;
-    # A PR the train carries keeps its head: a new one would throw away the
-    # candidate it rides in, gate and all.
-    frozen = lib.optional (autoland.enable or false) autoland.labels.waiting.train.name;
+    # A PR on its way keeps its head. One the train carries: a new head would
+    # throw away the candidate it rides in, gate and all. And one still being
+    # reviewed, built or checked: each new head starts all of that over, so an
+    # upstream that lands more often than they take would keep the pin from
+    # ever moving. What's past its head goes in the next PR, which the push
+    # that lands this one opens. One sent back for a fix isn't kept: it needs
+    # a new head anyway.
+    frozen = lib.optionals (autoland.enable or false) (
+      map (stage: autoland.labels.waiting.${stage}.name) [
+        "review"
+        "ci"
+        "proofSlot"
+        "proof"
+        "train"
+        "merge"
+      ]
+    );
     # Follow PRs in pipeline repos carry fixes the rest of the queue waits on,
     # so they go first in the proof/landing line.
     first = if autoland.enable or false then autoland.labels.first else null;
@@ -91,6 +106,7 @@ in
     };
     systemd.tmpfiles.rules = [ "d ${stateDir} 0755 ${user} ${config.users.users.${user}.group} -" ];
     systemd.services = lib.genAttrs [ "cargo-follow" "cargo-follow@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "cargo-follow: ${if name == "cargo-follow" then "every manifest's" else "%I's"} Cargo pins at the head they follow";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

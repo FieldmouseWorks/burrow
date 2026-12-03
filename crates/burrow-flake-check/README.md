@@ -8,11 +8,16 @@ it. `plan.rs` owns the Nix expression used to plan and evaluate outputs.
 The runner uses `serde` and `serde_json` for JSON, and invokes git, Nix and,
 where installed, heavy. Each evaluation
 has its own Nix process; evaluations finish and derivations are rooted before
-builds start. They run side by side, a core and 2G each, as long as the
+builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory.rs`
 says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
-evaluate again alone once the rest have (#1484). A negative evaluation
+evaluate again alone once the rest have (#1484), and runs one fewer side by
+side for the rest of the run. The negative compares every check's
+derivation in its two trees from one evaluation of each tree, one tree after
+the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
+every check where that evaluation fails as a whole, is evaluated apart as
+above. A negative evaluation
 failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
 That store gets each input that can be fetched, one by one, so an unrelated
 host's outage can't decide the PR (#1212); a second try that reaches for an
@@ -110,7 +115,7 @@ bug. Anything else about a timeout can't tell (#1212).
 ## A check that flakes
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
-keeps the contract in [docs/flaky-tests.md](../../docs/flaky-tests.md#what-a-gate-does)
+keeps the contract in [docs/CANON.md](../../docs/CANON.md#what-a-gate-does)
 for its checks (`src/flaky.rs`); unset, it builds as it always did. After
 the build fails, a check whose own derivation is the one left to build (its
 `nix-store --realise --dry-run` names it alone) is built once more on its
@@ -289,3 +294,30 @@ fails softly (`degraded/gate-reuse`).
 
 Nothing on a machine runs this, so it has no NixOS option: a caller turns
 it on with the workflow's two inputs.
+
+## Planning a run
+
+`burrow-flake-check plan` (`src/planner/`) is a pure function of a flake tree
+and the store (the local store and an optional configured build store), usable
+without GitHub or workflow YAML:
+
+- Evaluates every flake output once under `eval-apart` isolation and
+  `memory.rs` memory budgeting, recording per-output (`outputs[].eval_ms`,
+  `checks[].eval_ms`) and total `plan` evaluation time (`timing.eval_ms`,
+  `timing.discovery_ms`, `timing.store_query_ms`) separately from build time
+  and runner queue wait.
+- Queries the local store, the configured build store (`--build-store` /
+  `BUILDS_SUBSTITUTER` / `BUILDS`), and active substituters to classify every
+  check as `cached` (with `cache_source` and optional `built_by` run metadata
+  when store provenance is present), `build` (with its exact `cold_drvs`), or
+  `skipped`.
+- Extracts shared cold derivations (`shared_cold`, needed by more than one
+  check and held by no store) in topological order for the plan job to build
+  and upload before any leg starts, and excludes them from all per-leg work.
+- Shares out remaining checks across `min(leg_derivations_to_build, max_legs)`
+  legs using cost-weighted LPT bin-packing (configurable via `--max-legs` or
+  `BURROW_MAX_LEGS`, including large caps such as 32–40+; 0 legs when nothing
+  needs building, 1 leg for a single changed check, disjoint across all legs).
+- Emits canonical sorted-key JSON (`burrow-flake-plan/v1`, to `--out` or
+  stdout) and its SHA-256 plan digest (`--digest-out` or summary output) so
+  downstream legs and join can verify derivations and tree identity.

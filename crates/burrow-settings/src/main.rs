@@ -8,7 +8,7 @@ fn main() -> ExitCode {
         }
         if args.len() < 2 {
             return Err(
-                "usage: burrow-settings CONFIG COMMAND... | burrow-settings reference".into(),
+                "usage: burrow-settings CONFIG COMMAND... | burrow-settings DOOR door | burrow-settings APPLY pipeline-watch | burrow-settings reference".into(),
             );
         }
         let path = args.remove(0);
@@ -18,6 +18,12 @@ fn main() -> ExitCode {
                     .map_err(|e| e.to_string())?;
             burrow_github::deferred::configured(|api| burrow_settings::door::pass(api, &cfg))?;
             return Ok(String::new());
+        }
+        if args == ["pipeline-watch"] {
+            let cfg: burrow_settings::pipeline::apply::Config =
+                serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            return burrow_settings::pipeline::apply::watch(&cfg);
         }
         let cfg: Config = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;

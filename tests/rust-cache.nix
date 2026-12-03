@@ -98,7 +98,7 @@ pkgs.testers.runNixOSTest {
   name = "rust-cache";
 
   nodes.machine = {
-    imports = [ self.nixosModules.rust-cache ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.rust-cache ];
     burrow.rustCache = {
       enable = true;
       users = [ "ci" ];

@@ -64,7 +64,7 @@ pkgs.testers.runNixOSTest {
   name = "probe";
 
   nodes.machine = { pkgs, ... }: {
-    imports = [ self.nixosModules.probe ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.probe ];
     users.users.dev = {
       isNormalUser = true;
       uid = 1001;

@@ -152,6 +152,12 @@ impl Repo {
         if let Some(said) = c.said {
             write(&runner_temp.join("gate-result"), said);
         }
+        if let Some(checks) = c.checks {
+            write(&runner_temp.join("checks.json"), checks);
+        }
+        if let Some(gate) = c.gate {
+            write(&runner_temp.join("gate.json"), gate);
+        }
         let curl_log = runner_temp.join("curl.log");
         write(&curl_log, "");
         let sha = self.rev("HEAD");
@@ -228,6 +234,10 @@ struct Case<'a> {
     pr_head: Option<&'a str>,
     /// How the flaky action's file step ended (empty: it didn't run).
     filed: &'a str,
+    /// The checks the gate listed as evaluated (checks.json), if it did.
+    checks: Option<&'a str>,
+    /// The gate's identity (gate.json, gate-reuse's), if the run has one.
+    gate: Option<&'a str>,
 }
 
 impl Default for Case<'_> {
@@ -242,6 +252,8 @@ impl Default for Case<'_> {
             merge_base: "",
             pr_head: None,
             filed: "",
+            checks: None,
+            gate: None,
         }
     }
 }
@@ -320,6 +332,53 @@ fn a_push_attests_with_its_own_token() {
     assert_eq!(p["log"]["artifact"], a.outputs["log"].as_str());
 }
 
+/// A gate that passed names the checks it evaluated (#1691), sorted, as
+/// the gate listed them; one that listed none says nothing of them (the
+/// push above). The list is beside the gate's identity, not in it, so
+/// gate-reuse's key is the same with it as without: the two predicates
+/// differ in `checks` alone.
+#[test]
+fn a_pass_names_the_checks_it_evaluated() {
+    let r = Repo::new();
+    let gate = r#"{"workflow":{"repository":"o/w","commit":"c"},"inputs":{"legs":1}}"#;
+    let with = r.run(Case {
+        checks: Some(r#"["vm","a"]"#),
+        gate: Some(gate),
+        ..Case::default()
+    });
+    let without = r.run(Case {
+        gate: Some(gate),
+        ..Case::default()
+    });
+    let predicate_of = |a: &Attested| {
+        assert_eq!(a.code, 0, "{}", a.said);
+        let (statement, _) = statement_of(a.attested.as_deref().expect("an attestation"));
+        predicate(&statement, 2)
+    };
+    let (mut with, without) = (predicate_of(&with), predicate_of(&without));
+    assert_eq!(with["checks"], serde_json::json!(["a", "vm"]));
+    assert!(without.get("checks").is_none(), "{without}");
+    assert_eq!(
+        with["gate"],
+        serde_json::from_str::<serde_json::Value>(gate).unwrap()
+    );
+    with.as_object_mut().unwrap().remove("checks");
+    with["log"] = without["log"].clone();
+    assert_eq!(with, without);
+    // An empty list is a list: a gate that evaluated no check says so.
+    let none = r.run(Case {
+        checks: Some("[]"),
+        ..Case::default()
+    });
+    assert_eq!(predicate_of(&none)["checks"], serde_json::json!([]));
+    // A list it can't read is no pass to sign.
+    let bad = r.run(Case {
+        checks: Some(r#"{"a":1}"#),
+        ..Case::default()
+    });
+    assert!(bad.code != 0 && bad.attested.is_none(), "{}", bad.said);
+}
+
 /// A gate a check failed is attested too, as failed.
 #[test]
 fn a_failed_gate_attests_a_fail() {
@@ -364,7 +423,7 @@ fn a_gate_that_didnt_say_fail_attests_an_error() {
 }
 
 /// A pass whose flaky checks' report wasn't filed is an error: an
-/// unrecorded flake is one nobody fixes (docs/flaky-tests.md). Filed, or
+/// unrecorded flake is one nobody fixes (docs/CANON.md#flaky-tests). Filed, or
 /// with no flaky steps, it's a pass.
 #[test]
 fn a_pass_whose_flaky_report_wasnt_filed_attests_an_error() {
@@ -543,7 +602,10 @@ fn with_legs_the_gate_job_attests_for_them() {
     );
     assert_eq!(
         leg_up["with"],
-        yaml("{name: '${{ steps.leg.outputs.name }}', path: '${{ runner.temp }}/flake.log'}")
+        yaml(
+            "{name: '${{ steps.leg.outputs.name }}', \
+             path: \"${{ runner.temp }}/flake.log\\n${{ runner.temp }}/checks.json\\n\"}"
+        )
     );
     let outputs: String = (1..=max_legs())
         .map(|k| format!("leg-{k}: '${{{{ steps.leg.outputs.leg-{k} }}}}'\n"))
@@ -629,12 +691,17 @@ struct Legs<'a> {
     no_plan: Option<usize>,
     /// What legs' gates left in their gate-result.
     said: &'a [(usize, &'a str)],
+    /// The checks each leg listed as evaluated: none for a leg not named.
+    checks: &'a [(usize, &'a str)],
+    /// Whose list of checks is changed after the leg wrote it.
+    tamper_checks: Option<usize>,
 }
 
 /// Each leg's step, then the gate job's, as GitHub gives it the legs'
 /// combined outputs and their artifacts: its exit code, what it said and the
 /// log it leaves to attest.
-fn legs(r: &Repo, l: Legs) -> (i32, String, String, String) {
+#[expect(clippy::too_many_lines, reason = "legacy test")]
+fn legs(r: &Repo, l: Legs) -> (i32, String, String, String, Option<String>) {
     let wf = workflow(".github/workflows/flake-check.yml");
     let leg_step = step(&wf["jobs"]["check"], "leg");
     let verdict = step(&wf["jobs"]["gate"], "gate");
@@ -646,6 +713,9 @@ fn legs(r: &Repo, l: Legs) -> (i32, String, String, String) {
         write(&leg_temp.join("flake.log"), LOGS[k - 1]);
         if let Some((_, said)) = l.said.iter().find(|(j, _)| *j == k) {
             write(&leg_temp.join("gate-result"), said);
+        }
+        if let Some((_, checks)) = l.checks.iter().find(|(j, _)| *j == k) {
+            write(&leg_temp.join("checks.json"), checks);
         }
         if l.no_plan != Some(k) {
             let plan = if l.other_plan == Some(k) {
@@ -715,6 +785,13 @@ fn legs(r: &Repo, l: Legs) -> (i32, String, String, String) {
             &runner_temp.join("legs").join(name).join("flake.log"),
             &(read(&leg_temp.join("flake.log")) + tampered),
         );
+        if leg_temp.join("checks.json").exists() {
+            let tampered = if l.tamper_checks == Some(k) { " " } else { "" };
+            write(
+                &runner_temp.join("legs").join(name).join("checks.json"),
+                &(read(&leg_temp.join("checks.json")) + tampered),
+            );
+        }
     }
     let (legs, outputs) = (
         LEGS.to_string(),
@@ -736,11 +813,13 @@ fn legs(r: &Repo, l: Legs) -> (i32, String, String, String) {
     } else {
         String::new()
     };
+    let checks = runner_temp.join("checks.json");
     (
         ran.code,
         ran.said(),
         read(&runner_temp.join("flake.log")),
         result,
+        checks.exists().then(|| read(&checks)),
     )
 }
 
@@ -756,9 +835,51 @@ fn all_logs() -> String {
 fn with_legs_the_gate_job_passes_when_every_leg_did() {
     let r = Repo::new();
     r.merge_a_pr();
-    let (code, said, log, _) = legs(&r, Legs::default());
+    let (code, said, log, _, _) = legs(&r, Legs::default());
     assert_eq!(code, 0, "{said}");
     assert_eq!(log, all_logs());
+}
+
+/// With legs, the gate's list of checks is every leg's together, sorted,
+/// each list held to the digest its leg gave (#1691): a leg whose share has
+/// no check lists none, and a leg that listed none (it didn't pass, or
+/// wrote no list) leaves the gate's predicate saying nothing of them.
+#[test]
+fn with_legs_the_gate_lists_every_legs_checks() {
+    let r = Repo::new();
+    r.merge_a_pr();
+    let every = [(1, r#"["c","a"]"#), (2, "[]"), (3, r#"["b"]"#)];
+    let (code, said, _, _, checks) = legs(
+        &r,
+        Legs {
+            checks: &every,
+            ..Legs::default()
+        },
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(checks.as_deref(), Some("[\"a\",\"b\",\"c\"]\n"), "{said}");
+    let (code, said, _, _, checks) = legs(
+        &r,
+        Legs {
+            checks: &every[..2],
+            ..Legs::default()
+        },
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(checks, None, "{said}");
+    let (code, said, _, _, checks) = legs(
+        &r,
+        Legs {
+            checks: &every,
+            tamper_checks: Some(3),
+            ..Legs::default()
+        },
+    );
+    assert!(
+        code != 0 && said.contains("leg 3 of 3: its checks here aren't the ones it listed"),
+        "{code} {said}"
+    );
+    assert_eq!(checks, None, "{said}");
 }
 
 /// A failed leg, a leg's log missing, changed or for another commit, or legs
@@ -834,7 +955,7 @@ fn a_leg_that_failed_or_cant_be_held_to_its_log_fails_the_gate_job() {
             true,
         ),
     ] {
-        let (code, said, log, _) = legs(&r, l);
+        let (code, said, log, _, _) = legs(&r, l);
         assert!(code != 0 && said.contains(why), "{why}: {code} {said}");
         if own_logs {
             assert_eq!(log, all_logs(), "{why}");
@@ -894,10 +1015,10 @@ fn with_legs_only_a_legs_failed_check_is_a_fail() {
             "error leg 2 of 3 checked 0000",
         ),
     ] {
-        let (code, said, _, result) = legs(&r, l);
+        let (code, said, _, result, _) = legs(&r, l);
         assert_ne!(code, 0, "{want}: {said}");
         assert!(result.starts_with(want), "{want}: {result} {said}");
     }
-    let (code, said, _, result) = legs(&r, Legs::default());
+    let (code, said, _, result, _) = legs(&r, Legs::default());
     assert!(code == 0 && result.is_empty(), "{said} {result}");
 }

@@ -172,6 +172,34 @@ impl Records {
         self.change(record, |k| k.end = Some(end))
     }
 
+    /// How record `id` ended on disk, if its file exists and has ended.
+    /// Returns `Ok(None)` when the record file does not exist or has not ended.
+    pub(crate) fn end_of(&self, id: &str) -> io::Result<Option<End>> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid record id {id:?}"),
+            ));
+        }
+        #[derive(Deserialize)]
+        struct EndOnly {
+            end: Option<End>,
+        }
+        let path = self.dir.join(format!("{id}.json"));
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let parsed: EndOnly = serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        })?;
+        Ok(parsed.end)
+    }
+
     /// Every record that hasn't ended, oldest id first, for startup to
     /// finish. One that doesn't read is an error, never left out.
     pub(crate) fn unfinished<T: DeserializeOwned>(&self) -> io::Result<Vec<Record<T>>> {

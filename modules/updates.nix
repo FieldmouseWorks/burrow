@@ -6,7 +6,7 @@
 #     switch with the dead man's switch, health-check, confirm, push to main.
 #     Breakage reverts itself and goes to a Claude job.
 #   - Renovate: dependency PRs for every repo you own, merged on green CI
-#     where conaryd doesn't land (docs/landing.md);
+#     where conaryd doesn't land (docs/CANON.md, "Landing ownership");
 #     renovate-sweep gives the stuck ones to a Claude job. A repo's push to
 #     its default branch, or its Renovate PRs moving or finishing CI, start
 #     both for that repo (burrow.events); all of them go hourly, for the
@@ -30,7 +30,6 @@ let
   account = config.users.users.${user};
   system = pkgs.stdenv.hostPlatform.system;
   update = "${prefix}-update";
-  health = "${prefix}-health";
   project = baseNameOf config.burrow.flake;
   # The origin's parts, as git reads a URL: scheme://[user@]host[:port]/path,
   # or scp-style [user@]host:path. Its host is compared as DNS compares one
@@ -67,6 +66,7 @@ let
   # nothing here pushes to its main, and what would goes up as a PR. GitHub
   # reads names whatever their case, so autoland's repos are matched that way.
   autoland = lib.attrByPath [ "burrow" "autoland" ] { } config;
+  ledger = lib.attrByPath [ "burrow" "ledger" ] { } config;
   autolandRepo = lib.findFirst (n: githubRepo != null && lib.toLower n == lib.toLower githubRepo) null
     (lib.attrNames (autoland.repos or { }));
   train = cfg.enable && autolandRepo != null && (autoland.enable or false)
@@ -86,39 +86,12 @@ let
     HOST = config.networking.hostName;
     DIR = stateDir;
     CHANNEL = "nixos-${config.system.nixos.release}";
-    USER_UID = toString account.uid;
     BOOT = if config.burrow.switch.trialBoot.enable then "${prefix}-boot" else "";
     NOTIFY = "${prefix}-notify";
     # The autoland steward's commit status, which renovate-sweep doesn't count as CI.
     SETTLED = config.burrow.autoland.context or "review-settled";
   };
 
-  # HOST-health (crates/burrow-health), with its config built in. Its checks
-  # are in /etc/HEALTHD, one for each of burrow.updates.health.
-  healthD = "burrow/health.d";
-  healthRunner = "burrow/health";
-  healthConfig = pkgs.writeText "health.json" (builtins.toJSON {
-    name = health;
-    dir = "/etc/${healthD}";
-    required = cfg.requiredHealth;
-    explains = cfg.healthExplains;
-    inherit user;
-    systemctl = lib.getExe' config.systemd.package "systemctl";
-    checkTimeout = 90;
-    # claude-login may wait out two copies of the meter before it asks
-    # (crates/burrow-usage-reset's LOGIN_BUDGET, 140s).
-    checkTimeouts = lib.optionalAttrs (config.burrow.claude.enable or false) {
-      claude-login = 150;
-    };
-    settle = 20;
-  });
-  healthTool = pkgs.runCommand health {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = health;
-  } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-health}/bin/burrow-health $out/bin/${health} \
-      --add-flags ${healthConfig}
-  '';
   # HOST-update (crates/burrow-update, whose config.rs says what each of
   # these is), with its config built in. What it runs as root it runs by
   # path; what it runs as the user (git, gh, nix, proj, Claude Code) goes
@@ -146,6 +119,16 @@ let
       # Its PR is how pipeline fixes reach the machine: first in the line.
       first = autoland.labels.first;
     } else null;
+    covers = if cfg.trustTrainChecks
+      && githubRepo != null
+      && (ledger.enable or false)
+      && (ledger.gateReuse.enable or false)
+    then {
+      cn = "${ledger.package}/bin/cn";
+      config = "${ledger.gateReuse.configFile}";
+      ledger = ledger.dir;
+      repo = githubRepo;
+    } else null;
     inherit (cfg) origin checks;
     flake = config.burrow.flake;
     owner = config.burrow.owner;
@@ -163,7 +146,7 @@ let
       boot = if tools ? boot then lib.getExe tools.boot else null;
       # After activation, compare with the health runner and required checks
       # of the system now live, rather than this updater's old store closure.
-      health = "/etc/${healthRunner}";
+      health = cfg.healthRunner;
       notify = lib.getExe tools.notify;
       vulnix = lib.getExe pkgs.vulnix;
       curl = lib.getExe pkgs.curl;
@@ -310,8 +293,10 @@ let
       inherit (cfg.renovate) owners;
       ghToken = "${tools.gh-token}/bin/gh-token";
     };
-    # Renovate merges only where conaryd doesn't land.
+    # Renovate merges only where the record names the steward.
     landing = landingRecord;
+    # Below `jobs` a run does nothing.
+    pipeline = config.burrow.pipeline.file;
     # A full run as the user leaves out the repos it may not merge in.
     inherit (renovateSettings) autodiscoverFilter;
     tools = {
@@ -338,6 +323,7 @@ let
     # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
     steward = null;
     landing = landingRecord;
+    pipeline = config.burrow.pipeline.file;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.
@@ -365,19 +351,6 @@ let
     makeBinaryWrapper ${inputs.self.packages.${system}.burrow-renovate}/bin/burrow-renovate-sweep \
       $out/bin/renovate-sweep --add-flags ${renovateSweepConfig}
   '';
-
-  # The ZFS pools the machine needs imported, as NixOS's zfs module decides
-  # it: the ones its file systems mount from (a pool only noauto mounts use
-  # can be away), and the ones it imports besides, by name or GUID. ZFS support
-  # alone, with none, has none to check.
-  zfsPools = lib.unique (map (fs: lib.head (lib.splitString "/" fs.device))
-    (lib.filter (fs: fs.fsType == "zfs" && !lib.elem "noauto" fs.options) config.system.build.fileSystems)
-    ++ config.boot.zfs.extraPools);
-
-  # What the health checks may call, beyond the system's own PATH.
-  checkPath = lib.makeBinPath ((with pkgs; [ coreutils systemd curl jq getent util-linux gnugrep ])
-    ++ lib.optional config.services.tailscale.enable config.services.tailscale.package
-    ++ lib.optional (zfsPools != [ ]) config.boot.zfs.package);
 
   # Renovate's settings for every repo (a repo's own renovate.json can add to
   # them). Checked by renovate-config-validator at build time.
@@ -444,7 +417,7 @@ let
 in
 {
   imports = [
-    ./updates/health-options.nix
+    { key = "burrow/health"; imports = [ (import ./health.nix inputs) ]; }
     (import ./common.nix inputs)
     (import ./updates/renovate-identity.nix inputs)
     (import ./updates/follow.nix inputs)
@@ -500,6 +473,18 @@ in
         update goes ahead and a Claude job fixes the test. One that fails on
         main as well holds updates back unless they fix a CVSS 7+ vulnerability
         in what runs now; those go live under the switch and health check.
+      '';
+    };
+
+    trustTrainChecks = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Ask `cn gate-reuse covers` whether the merge train already attested a
+        passing gate covering the configured VM checks on the exact tree,
+        skipping covered checks before switching (burrow#1686). Off by default;
+        turn on only once no local user can plant a VM test output in the Nix
+        store and burrow.ledger.gateReuse is enabled for the flake's repo.
       '';
     };
 
@@ -641,22 +626,6 @@ in
   };
 
   config = lib.mkMerge [
-  # Always built and installed, so heartbeat runs the same checks whether or
-  # not updates is on (without it, only the ones other modules add).
-  {
-    burrow.tools.health = healthTool;
-    # Stable across a prefix/hostname change and when updates are disabled.
-    # The updater's old process must compare with the target's required checks.
-    environment.etc = { "${healthRunner}".source = lib.getExe healthTool; } // lib.mapAttrs'
-      (name: cmd: lib.nameValuePair "${healthD}/${name}" {
-        source = pkgs.writeShellScript "health-${name}" ''
-          export PATH=${checkPath}:/run/wrappers/bin:/run/current-system/sw/bin
-          ${cmd}
-        '';
-      })
-      cfg.health;
-  }
-
   (lib.mkIf cfg.enable (lib.mkMerge [
     {
       assertions = [
@@ -668,6 +637,10 @@ in
           assertion = origin.onGithub -> githubRepo != null;
           message = "burrow.updates.origin (${cfg.origin}) is on GitHub, but not as https://github.com/OWNER/NAME, git@github.com:OWNER/NAME or ssh://git@github.com/OWNER/NAME, so which repo it is (and whether its PRs land through a train) can't be read.";
         }
+        {
+          assertion = cfg.trustTrainChecks -> (githubRepo != null && (ledger.enable or false) && (ledger.gateReuse.enable or false));
+          message = "burrow.updates.trustTrainChecks needs burrow.updates.origin on GitHub and burrow.ledger.gateReuse enabled.";
+        }
       ];
 
       # It deploys through the switch, hands problems to proj jobs and tells
@@ -676,40 +649,28 @@ in
       burrow.proj.enable = true;
       burrow.notify.enable = true;
 
+      # The update pipeline's own checks; the host's are HOST-health's own
+      # (health.nix), installed with updates off too.
       burrow.updates.health = lib.mapAttrs (_: lib.mkDefault) ({
         proj-config = let proj = "${config.burrow.tools.proj}/bin/proj"; in ''
           if [ "$(id -un)" = ${user} ]; then ${proj} check-config
           else runuser -u ${user} -- env HOME=${account.home} ${proj} check-config; fi
         '';
-        nix-daemon = "systemctl -q is-active nix-daemon.socket";
-        user-manager = "systemctl -q is-active user@${vars.USER_UID}.service";
-        dns = "getent hosts github.com";
-        github = "curl -fsS -o /dev/null --max-time 15 https://github.com";
-      } // lib.optionalAttrs config.services.openssh.enable {
-        sshd = "systemctl -q is-active sshd.service";
-      } // lib.optionalAttrs config.services.tailscale.enable {
-        tailscale = "tailscale status --json | jq -e '.BackendState == \"Running\"'";
       } // lib.optionalAttrs config.burrow.events.enable {
-        # What starts every handler's pass: down, nothing on GitHub moves anything here.
-        events = "systemctl -q is-active burrow-events.service";
-      } // lib.optionalAttrs (zfsPools != [ ]) {
-        # A degraded mirror keeps running on one disk, quietly, until the other
-        # goes. A pool that isn't there fails too, and so does zpool failing,
-        # whatever it printed first. A GUID (pool names start with a letter) is
-        # whichever imported pool has it, whatever its name.
-        zfs = ''
-          healthy() {
-            local out
-            [ -n "$1" ] && out=$(zpool status -x "$1") && grep -qxF "pool '$1' is healthy" <<<"$out"
-          }
-          named() {
-            local pools guid name
-            pools=$(zpool list -H -o guid,name) || return 1
-            while read -r guid name; do if [ "$guid" = "$1" ]; then echo "$name"; fi; done <<<"$pools"
-          }
-        '' + lib.concatMapStrings (p: if builtins.match "[0-9]+" p != null
-          then "name=$(named ${p}) && healthy \"$name\" || exit 1\n"
-          else "healthy ${lib.escapeShellArg p} || exit 1\n") zfsPools;
+        # What starts every handler's pass: required while the train layer is
+        # on, and the switch daemon itself must stay up at every level.
+        events = let
+          settings = "${config.burrow.settings.command} ${config.burrow.settings.file}";
+        in ''
+          systemctl -q is-active burrow-pipeline.service || exit 1
+          status=$(${settings} pipeline status) || exit 1
+          layers=''${status##*$'\n'}
+          case "$layers" in
+            "Layers: train on,"*) systemctl -q is-active burrow-events.service ;;
+            "Layers: train off,"*) ;;
+            *) exit 1 ;;
+          esac
+        '';
       } // lib.optionalAttrs (config.burrow.claude.enable or false) {
         # As the user, the way the operator runs it (runuser is root's only).
         claude = ''
@@ -731,7 +692,7 @@ in
         '';
       });
 
-      environment.systemPackages = [ updateTool healthTool ];
+      environment.systemPackages = [ updateTool tools.health ];
       burrow.tools.update = updateTool;
 
       # VM tests run in the Nix build sandbox, as nixbld users; let them at KVM.
@@ -739,7 +700,13 @@ in
         KERNEL=="kvm", GROUP="kvm", MODE="0666"
       '';
 
-      systemd.services.${update} = online // {
+      systemd.services.${update} = {
+        # Automatic runs belong to the train layer so lowering the pipeline
+        # stops an in-flight run and blocks queued starts; the hand-run
+        # HOST-update command stays essential.
+        burrow.pipeline.layer = "train";
+        after = online.after ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
+        wants = online.wants ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         description = "Update the system: bump, build, test, switch, confirm";
         # Its own switch must not stop it halfway.
         restartIfChanged = false;
@@ -758,6 +725,8 @@ in
           # systemd forgets an extended timeout at each daemon-reload, the
           # run's own switch's included (tests/update-limit.nix).
           TimeoutStartSec = "infinity";
+          # Bound stopping an in-flight run when lowering the pipeline below train.
+          TimeoutStopSec = "30s";
           Nice = 10;
         };
       };
@@ -805,6 +774,7 @@ in
     (lib.mkIf cfg.advisories.enable {
       environment.systemPackages = [ advisoryWatch pkgs.vulnix pkgs.osv-scanner ];
       systemd.services.advisory-watch = online // {
+        burrow.pipeline.layer = "jobs";
         description = "Look for new vulnerabilities in what the system and its projects run";
         # A switch leaves a running one be (see burrow.switch's check).
         restartIfChanged = false;
@@ -815,7 +785,9 @@ in
           Nice = 10;
         };
       };
+      burrow.timerReason.advisory-watch = "advisories are published elsewhere, with no event that reaches this machine";
       systemd.timers.advisory-watch = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnBootSec = "20min";
@@ -829,13 +801,16 @@ in
       environment.systemPackages = [ firmwareCheck ];
       services.fwupd.enable = true;
       systemd.services.firmware-check = online // {
+        burrow.pipeline.layer = "essential";
         description = "Look for firmware updates (installing them is the owner's call)";
         serviceConfig = {
           Type = "oneshot";
           ExecStart = lib.getExe firmwareCheck;
         };
       };
+      burrow.timerReason.firmware-check = "vendors publish firmware with no event that reaches this machine";
       systemd.timers.firmware-check = {
+        burrow.pipeline.layer = "essential";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnCalendar = "daily";
@@ -844,13 +819,16 @@ in
         };
       };
       systemd.services.firmware-review = {
+        burrow.pipeline.layer = "jobs";
         description = "Monthly look at vendor firmware that LVFS doesn't carry";
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "${lib.getExe firmwareCheck} --review";
         };
       };
+      burrow.timerReason.firmware-review = "a review of what the daily check found, on a day the owner chose";
       systemd.timers.firmware-review = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnCalendar = "monthly";
@@ -920,6 +898,7 @@ in
       # (renovate@) the one its instance names. One at a time, however
       # started: they share the clones.
       systemd.services = lib.genAttrs [ "renovate" "renovate@" ] (name: online // {
+        burrow.pipeline.layer = "jobs";
         description = if name == "renovate" then "Renovate: dependency PRs for every repo" else "Renovate: dependency PRs for %I";
         environment = {
           RENOVATE_CONFIG_FILE = renovateConfig;
@@ -935,6 +914,7 @@ in
           Nice = 10;
         };
       }) // lib.genAttrs [ "renovate-sweep" "renovate-sweep@" ] (name: {
+        burrow.pipeline.layer = "jobs";
         description = "Hand stuck Renovate PRs to a Claude job${lib.optionalString (name == "renovate-sweep@") " (%I)"}";
         # The full one sees what the full Renovate pass left; both read the
         # flow's live configs for repos conaryd lands.
@@ -952,6 +932,7 @@ in
         # (autoland/shadow.nix) and runs this each time it starts. Not
         # RemainAfterExit: a key deleted since is made again.
         renovate-sweep-key = {
+          burrow.pipeline.layer = "train";
           description = "Make renovate-sweep's seal key, if it has none";
           serviceConfig = {
             Type = "oneshot";
@@ -971,22 +952,23 @@ in
 
     (lib.mkIf cfg.rustup.enable {
       # Rust toolchains live in ~/.rustup, outside Nix; keep them current.
-      systemd.user.services.rustup-update = {
+      systemd.services.rustup-update = online // {
+        burrow.pipeline.layer = "jobs";
         description = "rustup update";
-        unitConfig = {
-          ConditionUser = user;
-          ConditionPathIsDirectory = "%h/.rustup/toolchains";
-        };
+        unitConfig.ConditionPathIsDirectory = "${account.home}/.rustup/toolchains";
         path = [ pkgs.rustup ];
         serviceConfig = {
           Type = "oneshot";
+          User = user;
           ExecStart = "${pkgs.rustup}/bin/rustup update";
           Nice = 10;
+          TimeoutStopSec = "30s";
         };
       };
-      systemd.user.timers.rustup-update = {
+      burrow.timerReason.rustup-update = "rustup publishes toolchains upstream with no event that reaches this machine";
+      systemd.timers.rustup-update = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
-        unitConfig.ConditionUser = user;
         timerConfig = {
           OnCalendar = "daily";
           Persistent = true;

@@ -7,6 +7,8 @@ mod gate;
 mod memory;
 mod negative;
 mod plan;
+mod planner;
+mod reserve;
 mod reuse;
 mod snapshot;
 mod source;
@@ -252,9 +254,12 @@ fn root(drv: &str, to: &Path) -> Result<()> {
 struct Work(PathBuf);
 impl Work {
     fn new(prefix: &str) -> Result<Self> {
+        Self::new_in(&temp(), prefix)
+    }
+    fn new_in(base: &Path, prefix: &str) -> Result<Self> {
         Ok(Self(PathBuf::from(string(cmd(
             "mktemp",
-            &["-d", s(&temp().join(format!("{prefix}.XXXXXX")))],
+            &["-d", s(&base.join(format!("{prefix}.XXXXXX")))],
         ))?)))
     }
 }
@@ -315,6 +320,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if mode == "plan" {
+        let args: Vec<String> = env::args().skip(2).collect();
+        if let Err(e) = planner::cli(&args) {
+            eprintln!("plan: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     if mode == "--worker" {
         builds::announce_bootstrap_drop();

@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "subcommand dispatch")]
 fn run(agent: &Agent, w: &[String]) -> Result<(), Stop> {
     let cfg = agent.cfg;
     let word = w.first().map_or("ls", String::as_str);
@@ -185,6 +186,7 @@ fn run(agent: &Agent, w: &[String]) -> Result<(), Stop> {
         "start" => {
             agent.as_root(w)?;
             let sb = Sandbox::find(cfg, &id("start ID")?)?;
+            let _vm_lease = burrow_agent::admission::acquire(agent, Some(&sb.unit()))?;
             remove(&sb.file(sandbox::REMOVED))?;
             touch(&sb.file(sandbox::LAST_USED))?;
             sb.write_args(agent)?;

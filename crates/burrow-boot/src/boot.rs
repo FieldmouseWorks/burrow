@@ -10,6 +10,9 @@
 //!   another system waits until they have
 //! - boot-lock: held while a word changes any of these, so the trial an
 //!   event starts and the one the daily timer starts take turns
+//! - rebooting (in `run_state`, cleared on reboot): present once a reboot
+//!   has been initiated in this boot, so concurrent trials do not re-edit
+//!   grubenv during shutdown
 //!
 //! What it says goes to stdout, and to stderr when it refused something;
 //! what the owner should hear about also goes to the journal and HOST-notify.
@@ -32,6 +35,12 @@ const DEFAULT: &str = "boot-default";
 pub(crate) const TRIAL: &str = "boot-trial";
 const TRYING: &str = "boot-trying";
 const LOCK: &str = "boot-lock";
+const REBOOTING: &str = "rebooting";
+
+/// Whether a reboot has already been initiated in this boot.
+pub(crate) fn rebooting(cfg: &Config) -> bool {
+    cfg.run_state.join(REBOOTING).exists()
+}
 
 /// How long work running can put a queued trial off, in seconds: two
 /// days. Only the daily timer's start (`trial --deadline`) goes past it.
@@ -155,6 +164,10 @@ impl<'a> Boot<'a> {
     }
 
     fn trial(&self, busy: Busy) -> Result<u8, Broke> {
+        if rebooting(self.cfg) {
+            say("reboot already underway");
+            return Ok(0);
+        }
         let Some(new) = self.read(TRIAL)? else {
             say("no trial queued");
             return Ok(0);
@@ -191,6 +204,11 @@ impl<'a> Boot<'a> {
         // Never with an unconfirmed switch live: a reboot would decide it.
         if self.cfg.switch_state.join("pending").exists() {
             say("a switch is pending; trial postponed");
+            return Ok(0);
+        }
+        // Never into a shutdown already underway (e.g. an external reboot).
+        if self.stopping() {
+            say("system is shutting down; trial postponed");
             return Ok(0);
         }
         let grub_cfg = &self.cfg.grub_cfg;
@@ -254,12 +272,6 @@ impl<'a> Boot<'a> {
         let booted = canonical(&cfg.booted)?;
         let trying = self.read(TRYING)?;
         let mut ok = true;
-        // GRUB clears next_entry itself; make sure, so a missed clear never
-        // loops.
-        let cleared = self
-            .editenv(&["unset".as_ref(), "next_entry".as_ref()])
-            .and_then(|()| remove(&self.file(TRYING)));
-        noted(&mut ok, &cfg.boot, cleared);
         let mut passed = false;
         if let Some(trying) = &trying {
             // What an earlier check made of it, if one did.
@@ -269,7 +281,9 @@ impl<'a> Boot<'a> {
             };
             if proven {
                 // It passed: what's left of it boots a proven system.
+                self.clear_trying(&mut ok);
             } else if failed {
+                self.clear_trying(&mut ok);
                 if booted == *trying {
                     self.journal(
                         "err",
@@ -287,6 +301,8 @@ impl<'a> Boot<'a> {
                     return Ok(if ok { 0 } else { 1 });
                 }
             }
+        } else {
+            self.clear_trying(&mut ok);
         }
         // This kernel, initrd and command line work here.
         let bits = bits(&booted)?;
@@ -294,6 +310,7 @@ impl<'a> Boot<'a> {
             self.add(PROVEN, &bits)?;
         }
         if passed {
+            self.clear_trying(&mut ok);
             self.make_default(&booted)?;
             self.unqueue()?;
             self.journal(
@@ -310,6 +327,15 @@ impl<'a> Boot<'a> {
         Ok(if ok { 0 } else { 1 })
     }
 
+    /// GRUB clears next_entry itself; make sure, so a missed clear never
+    /// loops. Forget `boot-trying` only once every grubenv has let go.
+    fn clear_trying(&self, ok: &mut bool) {
+        let cleared = self
+            .editenv(&["unset".as_ref(), "next_entry".as_ref()])
+            .and_then(|()| remove(&self.file(TRYING)));
+        noted(ok, &self.cfg.boot, cleared);
+    }
+
     /// The trial of `trying` settled as `booted` came up: whether it
     /// passed. One that didn't is never tried again, and one without sshd
     /// is rebooted out of.
@@ -319,12 +345,16 @@ impl<'a> Boot<'a> {
         if came_up && self.sshd_active() {
             return Ok(true);
         }
+        // Record the verdict before forgetting the trial, so a crash
+        // between them cannot leave the failed kernel unrecorded and boot
+        // it once more.
         noted(
             ok,
             &cfg.boot,
             bits(trying).and_then(|b| self.add(FAILED, &b)),
         );
         noted(ok, &cfg.boot, self.unqueue());
+        self.clear_trying(ok);
         let (t, b) = (trying.display(), booted.display());
         if !came_up {
             self.journal(
@@ -397,7 +427,10 @@ impl<'a> Boot<'a> {
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| writeln!(f, "{bits}"))
+            .and_then(|mut f| {
+                writeln!(f, "{bits}")?;
+                f.sync_all()
+            })
             .map_err(|e| at(&path, e))
     }
 
@@ -434,6 +467,9 @@ impl<'a> Boot<'a> {
 
     /// All work a reboot would cut off. Failed inspection postpones too.
     fn busy(&self) -> bool {
+        if self.cfg.heavy_busy() {
+            return true;
+        }
         let list = |user: bool, patterns: &[String]| -> Option<String> {
             let mut cmd = Command::new(&self.cfg.tools.systemctl);
             if user {
@@ -495,9 +531,22 @@ impl<'a> Boot<'a> {
             .is_ok_and(|s| s.success())
     }
 
+    /// Whether systemd is already shutting down (for example an admin's
+    /// `reboot` or `poweroff`), so a trial does not edit grubenv into a
+    /// shutdown.
+    fn stopping(&self) -> bool {
+        Command::new(&self.cfg.tools.systemctl)
+            .arg("is-system-running")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "stopping")
+    }
+
     /// `args` in each grubenv beside a GRUB (in /boot, and a mirrored
-    /// /boot-fallback), made first if it's missing. Each is tried, even
-    /// after one fails: what failed, said together.
+    /// /boot-fallback), made first if it's missing. Edits go through a
+    /// sibling temp file and atomic rename so a killed `grub-editenv`
+    /// (which opens grubenv with O_TRUNC) never leaves it truncated. Each
+    /// is tried, even after one fails: what failed, said together.
     fn editenv(&self, args: &[&OsStr]) -> Result<(), Broke> {
         let editenv = &self.cfg.tools.grub_editenv;
         let mut failed = Vec::new();
@@ -507,13 +556,29 @@ impl<'a> Boot<'a> {
                 continue;
             }
             let env = grub.join("grubenv");
-            let made = if env.exists() {
+            let tmp = grub.join("grubenv.tmp");
+            let edited = (|| -> Result<(), Broke> {
+                remove(&tmp)?;
+                match fs::copy(&env, &tmp) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        ran(editenv, [tmp.as_os_str(), "create".as_ref()])?;
+                    }
+                    Err(e) => return Err(at(&env, e)),
+                }
+                ran(editenv, [&[tmp.as_os_str()][..], args].concat())?;
+                fs::File::open(&tmp)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| at(&tmp, e))?;
+                fs::rename(&tmp, &env).map_err(|e| at(&env, e))?;
+                if let Ok(dir) = fs::File::open(&grub) {
+                    let _ = dir.sync_all();
+                }
                 Ok(())
-            } else {
-                ran(editenv, [env.as_os_str(), "create".as_ref()])
-            };
-            let edited = made.and_then(|()| ran(editenv, [&[env.as_os_str()][..], args].concat()));
+            })();
             if let Err(Broke(why)) = edited {
+                let _ = remove(&tmp);
+                let _ = remove(&grub.join("grubenv.tmp.new"));
                 failed.push(why);
             }
         }
@@ -525,7 +590,36 @@ impl<'a> Boot<'a> {
     }
 
     fn reboot(&self) -> Result<(), Broke> {
-        ran(&self.cfg.tools.systemctl, ["reboot"])
+        fs::create_dir_all(&self.cfg.run_state).map_err(|e| at(&self.cfg.run_state, e))?;
+        let sentinel = self.cfg.run_state.join(REBOOTING);
+        fs::write(&sentinel, b"").map_err(|e| at(&sentinel, e))?;
+        match Command::new(&self.cfg.tools.systemctl)
+            .arg("reboot")
+            .stdin(Stdio::null())
+            .status()
+        {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => {
+                // Clear the sentinel only when systemctl actually exited with an
+                // error: if a signal (such as SIGTERM during the shutdown it just
+                // started) killed it, keep the sentinel so concurrent invocations
+                // still see the reboot is underway.
+                if s.code().is_some() {
+                    let _ = remove(&sentinel);
+                }
+                Err(Broke(format!(
+                    "{} reboot: {s}",
+                    self.cfg.tools.systemctl.display()
+                )))
+            }
+            Err(e) => {
+                let _ = remove(&sentinel);
+                Err(Broke(format!(
+                    "{} reboot: {e}",
+                    self.cfg.tools.systemctl.display()
+                )))
+            }
+        }
     }
 
     /// `line`, in the journal at `priority`, tagged as HOST-boot; on stderr

@@ -19,7 +19,7 @@ let
       burrow.autoland.shadow = [ "Sam/HomeLab" "sam/plain" ];
       burrow.autoland.repos."sam/homelab" = { trainNegative = "negative"; trainSize = 3; };
       burrow.autoland.repos."sam/plain" = {
-        settleDelay = 2; codex = false; proofSlots = 1;
+        settleDelay = 2; review = "none"; proofSlots = 1;
         proofRuns.gate = "make check"; proofBuilds.vm = "checks.x86_64-linux.vm";
       };
       burrow.github.machinery = lib.mkIf (!machinery) (lib.mkForce null);
@@ -139,8 +139,8 @@ let
     taken = lib.any (lib.hasInfix "burrow-events is already someone else's") failed;
     producerNeedsController = !uncontrolled.success && controlled.burrow.ledger.flow.controller == "conary-flow"
       && machine.burrow.ledger.flow.controller == null;
-    # Conary's token command, conaryd's: burrow-upkeep's, with the App's key.
-    token = builtins.match "/nix/store/[^ ]+/bin/burrow-upkeep /nix/store/[^ ]+-burrow-upkeep[.]json token --bare" machine.burrow.autoland.flow.token != null
+    # Conary's token command, conaryd's: gh-token's, with the App's key.
+    token = builtins.match "/nix/store/[^ ]+/bin/gh-token token --app-id 123456 --slug sams-steward --bare" machine.burrow.autoland.flow.token != null
       && lib.any (lib.hasPrefix "app-key:") machine.burrow.autoland.flow.credentials;
     waitingStagesMapped = builtins.attrNames machine.burrow.autoland.labels.waiting == expectedWaitingStages;
   };
@@ -208,19 +208,19 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
   jq -e '.evidence == null and (.settings.train | not)' ${withApp.plain} >/dev/null || fail "plain has evidence with no train negative"
   jq -e '.settings.settle_delay == 120 and .settings.reviewers == [] and .settings.proof_slots == 1
     and .settings.proofs == {gate: {Run: [.settings.proofs.gate.Run[0], "-c", "make check"]}, vm: {Build: "checks.x86_64-linux.vm"}}
-    and .settings.review_authors == ["chatgpt-codex-connector[bot]"] and .settings.people == ["sam"]
+    and .settings.review_authors == [{"login": "chatgpt-codex-connector[bot]", "id": 199175422}] and .settings.people == [{"login": "sam", "id": 1}]
     and .settings.flow_authors == [.settings.verdict_authors[0]]
-    and (.settings.flow_authors[0] | endswith("[bot]"))
+    and .settings.flow_authors == [{"login": "sams-steward[bot]", "id": 123457}]
     and .settings.judge_engines == []
     and .settings.priority_labels == {first: "high"}
     and .settings.stall_after == {high: 1800, medium: 7200, low: 7200}
     and .settings.bot_emails == ["49699333+dependabot[bot]@users.noreply.github.com"]' \
     ${withApp.plain} >/dev/null || fail "plain's settings aren't the steward's: $(jq -c .settings ${withApp.plain})"
-  jq -e '.trusted_authors == ["sam", "dependabot[bot]", "renovate[bot]", "sam-workers[bot]"]
-    and .settings.verdict_authors == ["sams-steward[bot]", "sam-workers[bot]"]' ${withApp.plain} >/dev/null \
+  jq -e '.trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}]
+    and .settings.verdict_authors == [{"login": "sams-steward[bot]", "id": 123457}, {"login": "sam-workers[bot]", "id": 3}] and .settings.job_login == {"login": "sam-workers[bot]", "id": 3}' ${withApp.plain} >/dev/null \
     || fail "with a machinery App, not the steward's authors, bots and verdict authors: $(jq -c '{trusted_authors, verdict_authors: .settings.verdict_authors}' ${withApp.plain})"
-  jq -e '.trusted_authors == ["sam", "dependabot[bot]", "renovate[bot]"] and .settings.people == ["sam"]
-    and .settings.verdict_authors == ["sams-steward[bot]", "sam"]' ${noApp.plain} >/dev/null \
+  jq -e '.trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}] and .settings.people == [{"login": "sam", "id": 1}]
+    and .settings.verdict_authors == [{"login": "sams-steward[bot]", "id": 123457}, {"login": "sam", "id": 1}] and .settings.job_login == null' ${noApp.plain} >/dev/null \
     || fail "without one, not the steward's authors, bots and verdict authors: $(jq -c '{trusted_authors, verdict_authors: .settings.verdict_authors}' ${noApp.plain})"
   # Conary's own types: the configs rendered, and the class policy. The
   # loader reads each key a config names by its file (renovate-sweep's, as

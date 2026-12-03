@@ -14,17 +14,7 @@ fn which(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no {name} on PATH"))
 }
 
-#[test]
-fn reuse_handles_json_without_jq() {
-    let dir = tempfile::tempdir().unwrap();
-    // Construct a minimal PATH containing only the tools `reuse` legitimately
-    // invokes, with no `jq` binary present anywhere on PATH.
-    let bin = dir.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    for tool in ["curl", "sha256sum", "mktemp", "chmod"] {
-        symlink(which(tool), bin.join(tool)).unwrap();
-    }
-
+fn spawn_reuse_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -85,6 +75,21 @@ fn reuse_handles_json_without_jq() {
             .unwrap();
         }
     });
+    (addr, server)
+}
+
+#[test]
+fn reuse_handles_json_without_jq() {
+    let dir = tempfile::tempdir().unwrap();
+    // Construct a minimal PATH containing only the tools `reuse` legitimately
+    // invokes, with no `jq` binary present anywhere on PATH.
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for tool in ["curl", "sha256sum", "mktemp", "chmod"] {
+        symlink(which(tool), bin.join(tool)).unwrap();
+    }
+
+    let (addr, server) = spawn_reuse_server();
 
     let runner_temp = dir.path().join("temp");
     fs::create_dir_all(&runner_temp).unwrap();

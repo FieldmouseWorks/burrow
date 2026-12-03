@@ -20,9 +20,66 @@ use crate::world::World;
 /// How many of its moves the log keeps.
 pub const LOG: usize = 100;
 
+fn execute_move(
+    cfg: &Config,
+    world: &dyn World,
+    snap: &Snapshot,
+    dir: &std::path::Path,
+    state: &mut State,
+    m: &Move,
+    now: f64,
+) -> Result<String, String> {
+    let result = match still(cfg, world, m) {
+        Err(why) => format!("not made: {why}"),
+        Ok(()) => {
+            // Kept before it's made, whatever comes of it, so a pass cut
+            // short (its timeout, a crash) still counts it.
+            match m {
+                Move::Runner { unit, .. } => {
+                    state.restarts.entry(unit.clone()).or_default().push(now);
+                }
+                Move::Cancel { repo, run, .. } => {
+                    state.cancels.insert(format!("{repo}#{run}"), now);
+                }
+                Move::PrivateFresh { .. }
+                | Move::Fresh { .. }
+                | Move::Retire { .. }
+                | Move::Halt { .. } => {}
+            }
+            save(dir, "state.json", state)?;
+            let done = match m {
+                Move::Runner { unit, verb, .. } => world.restart(unit, verb),
+                Move::Cancel { repo, run, .. } => world.cancel(repo, *run),
+                Move::Fresh { instance, .. } => match &cfg.fresh {
+                    Some(f) => world.fresh(f, instance),
+                    None => Err("the machine has no fresh runners".into()),
+                },
+                Move::PrivateFresh { repo, instance, .. } => {
+                    match snap
+                        .private
+                        .iter()
+                        .find(|(f, _)| f.repository.as_ref() == Some(repo))
+                    {
+                        Some((f, _)) => world.fresh(f, instance),
+                        None => Err("private repository was not discovered".into()),
+                    }
+                }
+                Move::Retire { unit, .. } => world.restart(unit, "stop"),
+                // What starts it first: stopped while that's up, it's
+                // started again.
+                Move::Halt {
+                    unit, reg, stop, ..
+                } => halt::stop(cfg, world, unit, reg, stop),
+            };
+            done.map_or_else(|e| e, |()| "ok".to_owned())
+        }
+    };
+    Ok(result)
+}
+
 pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     let dir = &cfg.state_dir;
-    let st: State = load(dir, "state.json");
+    let st: State = load(dir, "state.json")?;
     let was = watch::read(&dir.join("watch.json"))
         .map(|(_, items)| items)
         .unwrap_or_default();
@@ -47,51 +104,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         mut state,
     } = decide(cfg, &snap, &st, &was, now);
     for m in moves {
-        let result = match still(cfg, world, &m) {
-            Err(why) => format!("not made: {why}"),
-            Ok(()) => {
-                // Kept before it's made, whatever comes of it, so a pass cut
-                // short (its timeout, a crash) still counts it.
-                match &m {
-                    Move::Runner { unit, .. } => {
-                        state.restarts.entry(unit.clone()).or_default().push(now);
-                    }
-                    Move::Cancel { repo, run, .. } => {
-                        state.cancels.insert(format!("{repo}#{run}"), now);
-                    }
-                    Move::PrivateFresh { .. }
-                    | Move::Fresh { .. }
-                    | Move::Retire { .. }
-                    | Move::Halt { .. } => {}
-                }
-                save(dir, "state.json", &state)?;
-                let done = match &m {
-                    Move::Runner { unit, verb, .. } => world.restart(unit, verb),
-                    Move::Cancel { repo, run, .. } => world.cancel(repo, *run),
-                    Move::Fresh { instance, .. } => match &cfg.fresh {
-                        Some(f) => world.fresh(f, instance),
-                        None => Err("the machine has no fresh runners".into()),
-                    },
-                    Move::PrivateFresh { repo, instance, .. } => {
-                        match snap
-                            .private
-                            .iter()
-                            .find(|(f, _)| f.repository.as_ref() == Some(repo))
-                        {
-                            Some((f, _)) => world.fresh(f, instance),
-                            None => Err("private repository was not discovered".into()),
-                        }
-                    }
-                    Move::Retire { unit, .. } => world.restart(unit, "stop"),
-                    // What starts it first: stopped while that's up, it's
-                    // started again.
-                    Move::Halt {
-                        unit, reg, stop, ..
-                    } => halt::stop(cfg, world, unit, reg, stop),
-                };
-                done.map_or_else(|e| e, |()| "ok".to_owned())
-            }
-        };
+        let result = execute_move(cfg, world, &snap, dir, &mut state, &m, now)?;
         println!("{} ({}): {result}", m.what(), m.why());
         state.log.push(Done {
             at: now,
@@ -232,13 +245,22 @@ pub fn status(cfg: &Config, world: &dyn World, now: f64) -> String {
         };
     }
     let dir = &cfg.state_dir;
-    let st: State = load(dir, "state.json");
+    let mut state_err = None;
+    let st: State = load(dir, "state.json").unwrap_or_else(|e| {
+        state_err = Some(format!("its state can't be read, so no pass runs: {e}"));
+        State::default()
+    });
     let was = watch::read(&dir.join("watch.json"))
         .map(|(_, items)| items)
         .unwrap_or_default();
     let snap = snapshot::take(cfg, world);
     let d = decide(cfg, &snap, &st, &was, now);
-    render(cfg, &snap, &st, &d, true)
+    let body = render(cfg, &snap, &st, &d, state_err.is_none());
+    match state_err {
+        Some(err) if body.is_empty() => err,
+        Some(err) => format!("{err}\n{body}"),
+        None => body,
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -275,10 +297,7 @@ fn render(cfg: &Config, snap: &Snapshot, st: &State, d: &Decision, planned: bool
     out.trim_end().to_owned()
 }
 
-fn seen(out: &mut String, cfg: &Config, snap: &Snapshot) {
-    if snap.switching {
-        out.push_str("a switch is in flight\n");
-    }
+fn seen_runners(out: &mut String, cfg: &Config, snap: &Snapshot) {
     for (unit, r) in &cfg.runners {
         let Some(s) = snap.runners.get(unit) else {
             let _ = writeln!(out, "{unit} ({}): couldn't read its repo", r.repo);
@@ -314,6 +333,13 @@ fn seen(out: &mut String, cfg: &Config, snap: &Snapshot) {
             Registered::Unchecked | Registered::Listed => {}
         }
     }
+}
+
+fn seen(out: &mut String, cfg: &Config, snap: &Snapshot) {
+    if snap.switching {
+        out.push_str("a switch is in flight\n");
+    }
+    seen_runners(out, cfg, snap);
     for (f, pool) in &snap.private {
         match pool {
             Ok(p) => {
@@ -426,7 +452,7 @@ pub(crate) mod tests {
 
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), ["kick watchdog"]);
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({"": t + 300.0}));
         let (at, items) = watch::read(&dir.path().join("watch.json")).unwrap();
         assert_eq!(
@@ -444,14 +470,14 @@ pub(crate) mod tests {
         let kept: State = serde_json::from_str(&did[1]).unwrap();
         assert_eq!(kept.restarts["ci"], [t + 300.0]);
         assert_eq!(did.len(), 2);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.restarts["ci"], [t + 300.0]);
         assert_eq!(st.log.len(), 1);
         assert_eq!(
             (st.log[0].what.as_str(), st.log[0].result.as_str()),
             ("restart ci", "ok")
         );
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({"": t + 600.0}));
         w.peek = None;
 
@@ -459,7 +485,7 @@ pub(crate) mod tests {
         w.fails = Some("Access denied".into());
         w.units.insert("ci".into(), idle(t + 300.0));
         run(&cfg, &w, t + 600.0).unwrap();
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.restarts["ci"], [t + 300.0, t + 600.0]);
         assert_eq!(st.log[1].result, "Access denied");
 
@@ -474,7 +500,7 @@ pub(crate) mod tests {
                 .1
                 .is_empty()
         );
-        let wake: serde_json::Value = load(dir.path(), "wake.json");
+        let wake: serde_json::Value = load(dir.path(), "wake.json").unwrap();
         assert_eq!(wake, json!({}));
     }
 
@@ -520,7 +546,7 @@ pub(crate) mod tests {
                 w.w.did.borrow().iter().all(|d| !d.starts_with("restart")),
                 "{why}"
             );
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert!(st.restarts.is_empty(), "{why}");
             assert_eq!(st.log[0].result, format!("not made: {why}"));
         }
@@ -560,7 +586,7 @@ pub(crate) mod tests {
                 "kick watchdog"
             ]
         );
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(
             (st.log[0].what.as_str(), st.log[0].result.as_str()),
             ("start fresh runner 1793293200-0", "ok")
@@ -586,7 +612,7 @@ pub(crate) mod tests {
         w.did.borrow_mut().clear();
         run(&cfg, &w, t + 600.0).unwrap();
         assert!(w.did.borrow().iter().all(|d| !d.starts_with("stop")));
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.log.last().unwrap().result, "not made: it's at a job");
     }
 
@@ -651,6 +677,7 @@ pub(crate) mod tests {
     // been run again, since the pass's look, whose later run was cancelled,
     // or either of which can't be looked at again, isn't.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "legacy test")]
     fn cancel() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
@@ -715,7 +742,7 @@ pub(crate) mod tests {
             }
             run(&cfg, &w, t).unwrap();
             assert!(w.did.borrow().is_empty(), "{result}");
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert!(st.cancels.is_empty(), "{result}");
             assert_eq!(st.log.last().unwrap().result, result);
         }
@@ -741,7 +768,7 @@ pub(crate) mod tests {
             w.did.borrow_mut().clear();
             run(&cfg, &w, t).unwrap();
             assert_eq!(*w.did.borrow(), ["cancel sam/r#1"], "{i}");
-            let st: State = load(dir.path(), "state.json");
+            let st: State = load(dir.path(), "state.json").unwrap();
             assert_eq!(st.log.last().unwrap().result, "ok", "{i}");
         }
 
@@ -749,7 +776,7 @@ pub(crate) mod tests {
         w.fails = Some("HTTP 403: Resource not accessible by integration".into());
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), ["cancel sam/r#1"]);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(st.cancels["sam/r#1"], t);
         assert_eq!(
             (
@@ -819,7 +846,7 @@ pub(crate) mod tests {
                 w.moves.insert(two.into(), (one.into(), became));
                 run(&cfg, &w, t).unwrap();
                 assert!(w.did.borrow().is_empty(), "{was}: {result}");
-                let st: State = load(dir.path(), "state.json");
+                let st: State = load(dir.path(), "state.json").unwrap();
                 assert!(st.cancels.is_empty(), "{was}: {result}");
                 assert_eq!(st.log.last().unwrap().result, result, "{was}");
             }
@@ -927,7 +954,7 @@ pub(crate) mod tests {
         let t = 1_794_656_000.0;
         run(&cfg, &w, t).unwrap();
         assert_eq!(*w.did.borrow(), [format!("cancel sam/r#{stuck}")]);
-        let st: State = load(dir.path(), "state.json");
+        let st: State = load(dir.path(), "state.json").unwrap();
         assert_eq!(
             st.cancels.keys().collect::<Vec<_>>(),
             [&format!("sam/r#{stuck}")]
@@ -939,5 +966,22 @@ pub(crate) mod tests {
                  https://github.com/sam/r/actions/runs/{next} checks fceda93, which came after it"
             )
         );
+    }
+
+    #[test]
+    fn status_shows_snapshot_when_state_dir_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-state");
+        let mut cfg = config(&missing);
+        if let Some(d) = cfg.deploy.as_mut() {
+            d.held.insert(
+                "sam/pin".into(),
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+            );
+        }
+        let report = super::status(&cfg, &Fake::default(), 1_793_293_200.0);
+        assert!(report.contains("its state can't be read, so no pass runs:"));
+        assert!(report.contains("sam/pin: held at eeeeeee by the flake's own rev"));
+        assert!(!report.contains("would "), "{report}");
     }
 }

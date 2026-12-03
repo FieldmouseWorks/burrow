@@ -24,7 +24,16 @@ use crate::{Fail, io_fail, now, read, swap, usage};
 /// couldn't start, is looked at again.
 const RETRY: i64 = 300;
 
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
+    // proj-watch is in the `jobs` layer: below it, a look started anyhow
+    // (by hand, or one queued before the level fell) does nothing and books
+    // nothing again. The level's raise kicks it.
+    let level = crate::policy::level(cfg.settings.as_ref());
+    if !level.admits(burrow_settings::pipeline::Level::Jobs) {
+        eprintln!("proj-watch: the pipeline is at {level}, below the jobs layer: no look");
+        return Ok(());
+    }
     let lock = PathBuf::from(format!("{}.lock", cfg.wake.display()));
     let pass = OpenOptions::new()
         .append(true)

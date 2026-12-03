@@ -260,6 +260,7 @@ in
       wake = "${dir}/wake.json";
     };
     systemd.services.burrow-dispatch = {
+      burrow.pipeline.layer = "essential";
       description = "burrow-dispatch: keep the runners and the deploy every PR waits on moving";
       # gh as the machinery's App, or the user's own login without one.
       path = [ config.burrow.github.machineGh config.systemd.package ];

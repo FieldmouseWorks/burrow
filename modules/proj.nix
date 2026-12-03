@@ -190,6 +190,7 @@ let
     inherit vmPlugins;
     settings = config.burrow.settings.effective;
     policyUnit = "proj-policy.service";
+    inherit (cfg) layerUnits;
     # The configured sandbox wrapper; without sandboxes there are no VM jobs to stop.
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
     usagePaid = cfg.usage.paid;
@@ -254,6 +255,7 @@ let
     # emergency pool continue. Only the current scheduler uses the new
     # census lock. Type=notify makes the lock, not process startup, readiness.
     proj-retry-barrier = {
+      burrow.pipeline.layer = "essential";
       description = "Fence retained proj schedulers during deployment";
       wantedBy = [ "multi-user.target" ];
       restartIfChanged = false;
@@ -270,6 +272,7 @@ let
       };
     };
     proj-retry-transfer = {
+      burrow.pipeline.layer = "essential";
       description = "Transfer retained proj retries to the deployed scheduler";
       wantedBy = [ "multi-user.target" ];
       requires = [ "proj-retry-barrier.service" ];
@@ -310,6 +313,16 @@ in
       internal = true;
       readOnly = true;
       description = "The slice of the user's manager each job's unit runs in.";
+    };
+    layerUnits = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.enum [ "train" "proofs" "review" "jobs" ]);
+      default = { };
+      internal = true;
+      description = ''
+        System service units (`NAME.service`) allowed to assign a job's
+        pipeline layer via `proj run --layer`, mapped to each unit's own
+        `burrow.pipeline.layer` (never below it).
+      '';
     };
     usage.paid = lib.mkOption {
       type = lib.types.bool;
@@ -649,7 +662,16 @@ in
     } {
       assertion = replacedPlugins == [ ];
       message = "burrow.proj.plugins adds engines; ${lib.concatStringsSep ", " replacedPlugins} already has its plugin wired (claude and claude-api, or burrow.agents.engines), which it would replace.";
-    }];
+    }] ++ lib.mapAttrsToList (unit: layer: let
+      name = lib.removeSuffix ".service" unit;
+      service = config.systemd.services.${name} or null;
+    in {
+      assertion = lib.hasSuffix ".service" unit
+        && service != null
+        && (service.enable or false)
+        && (service.burrow.pipeline.layer or null) == layer;
+      message = "burrow.proj.layerUnits.${unit}: must name an enabled systemd service whose burrow.pipeline.layer is ${layer}.";
+    }) cfg.layerUnits;
     # Claude Code too, for when burrow.claude (which also installs it) is off.
     environment.systemPackages = [ proj config.burrow.claude.package ];
     environment.etc.${settingsFile}.text = builtins.toJSON (import ./settings/tracked.nix { inherit lib options; });
@@ -675,10 +697,15 @@ in
 
     burrow.tools.proj = proj;
     systemd.paths.burrow-settings-reconcile = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay "/run/current-system" ];
+      # The level too: below `jobs` every automated job parks, and at it
+      # they're released (burrow-proj's policy.rs).
+      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay config.burrow.pipeline.file ];
     };
+    burrow.timerReason.burrow-settings-reconcile = "a backstop for what its path and wake events miss: a job unit started under an older policy (burrow#1693 traces it to an event)";
     systemd.timers.burrow-settings-reconcile = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = { OnBootSec = "1s"; OnUnitInactiveSec = "30s"; };
     };
@@ -687,6 +714,7 @@ in
       # refuses role settings, so the units that start or switch turns wait
       # on it; admission's own overlay stays readable throughout.
       proj-settings-migrate = {
+        burrow.pipeline.layer = "essential";
         description = "Move proj's old roles and models files into the settings";
         restartIfChanged = false;
         wantedBy = [ "multi-user.target" ];
@@ -704,13 +732,20 @@ in
         };
       };
       burrow-settings-reconcile = {
+        burrow.pipeline.layer = "essential";
         description = "Vacate and restore repository work from live settings";
+        # Run at boot and on each switch once multi-user.target starts (after
+        # systemd has reloaded and user managers have finished re-executing),
+        # rather than from a path watch on /run/current-system that fires mid-switch.
+        wantedBy = [ "multi-user.target" ];
+        after = [ "linger-users.service" ];
         restartIfChanged = false;
         serviceConfig = policyService // {
           User = user;
         };
       };
     } // lib.genAttrs [ "proj-watch" "proj-watch@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "Resume proj jobs whose awaited PRs and issues changed${lib.optionalString (name == "proj-watch@") " in %I"}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -740,12 +775,14 @@ in
     # instance name: a job's id is its project's folder name, spaces, `%` and
     # all.
     systemd.user.services.proj-policy = {
+      burrow.pipeline.layer = "essential";
       description = "Reconcile repository work when admission capacity changes";
       restartIfChanged = false;
       unitConfig.ConditionUser = user;
       serviceConfig = policyService;
     };
     systemd.user.services."proj-ended@" = {
+      burrow.pipeline.layer = "essential";
       description = "The end of a turn of proj job %I";
       unitConfig.ConditionUser = user;
       environment.PROJ_ENDED = "%I";
@@ -844,6 +881,7 @@ in
       "d ${stateDir}/engines-door 0755 ${user} ${config.users.users.${user}.group} -"
     ];
     systemd.services.burrow-engines-door = {
+      burrow.pipeline.layer = "essential";
       description = "Switch saved engine setups from issues in ${cfg.engines.door.repo}";
       requires = [ "proj-settings-migrate.service" ];
       after = [ "network-online.target" "proj-settings-migrate.service" ];
@@ -896,6 +934,7 @@ in
       wake = inboxDrainWake;
     };
     systemd.services = lib.genAttrs [ "proj-inbox" "proj-inbox@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "Hand GitHub issues labelled ${lib.concatStringsSep ", " (lib.attrNames cfg.inbox.labels)} to proj jobs${lib.optionalString (name == "proj-inbox@") " in %I"}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -906,6 +945,7 @@ in
       };
     }) // {
       proj-inbox-drain = {
+        burrow.pipeline.layer = "jobs";
         description = "Hand a ready GitHub issue to an idle slot (proj-inbox's drain)";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];

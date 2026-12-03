@@ -41,6 +41,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let layer = burrow_settings::pipeline::Layer::Train;
+    if let Err(why) = burrow_settings::pipeline::admit(&cfg.pipeline, layer) {
+        eprintln!("burrow-ledger-door: no pass: {why}");
+        return ExitCode::SUCCESS;
+    }
     match deferred::configured(|api| pass(api, &cfg, &Run(&cfg))) {
         Ok(Some(done)) => {
             for n in &done.answered {

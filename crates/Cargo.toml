@@ -56,7 +56,6 @@ members = [
     "burrow-test",
     "burrow-units",
     "burrow-update",
-    "burrow-upkeep",
     "burrow-usage-reset",
     "burrow-watchdog",
     "burrow-workflows",
@@ -79,8 +78,8 @@ publish = false
 base64 = "0.23.1"
 # Conary's own types: one rev for every crate, so a bump moves them all, a
 # crate a branch adds meanwhile too.
-conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
-conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
+conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "bee6799c97802cdb322efc34bf3f94d2dbcf1f2d" }
+conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "bee6799c97802cdb322efc34bf3f94d2dbcf1f2d" }
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -107,3 +106,4 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+too_many_lines = "warn"

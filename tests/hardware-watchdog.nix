@@ -11,7 +11,7 @@
 { self, pkgs }:
 let
   machine = identity: {
-    imports = [ self.nixosModules.ops ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ops ];
     burrow.ops = { enable = true; watchdogIdentity = identity; };
     boot.initrd.systemd.enable = true;
     boot.initrd.kernelModules = [ "softdog" ];

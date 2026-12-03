@@ -1,7 +1,7 @@
 //! burrow-update CONFIG [--force | status]: HOST-update (lib.rs), as
 //! modules/updates.nix builds it in with its config. And, with no config,
-//! `burrow-update unless-moved WORK MAIN -- COMMAND...`, which a VM test
-//! runs through in its heavy slot, as the user (follow.rs).
+//! `burrow-update vm-test WORK MAIN REFERENCE`, which a VM test runs
+//! through in its heavy slot, as the user (check.rs).
 //!
 //!   HOST-update            one run; burrow-events starts one for each push
 //!                          to main (or a watched input), and hourly
@@ -22,8 +22,9 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use burrow_update::follow::{UNLESS_MOVED, unless_moved};
+use burrow_update::check::{VM_TEST, vm_test};
 use burrow_update::limit::WORK_LIMIT;
+use burrow_update::running::{IN_SLOT_RUN, in_slot_run};
 use burrow_update::{Config, is_commit, run, status};
 
 /// The word a HOST-update that isn't root starts again with, through sudo.
@@ -57,21 +58,22 @@ fn parse(words: &[String]) -> Option<(bool, Word)> {
 fn main() -> ExitCode {
     // As the user, in a heavy slot: never through sudo, and no config.
     let raw: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
-    if raw.first().is_some_and(|w| w == UNLESS_MOVED) {
+    if raw.first().is_some_and(|w| w == IN_SLOT_RUN) {
+        return ExitCode::from(in_slot_run(&raw[1..]));
+    }
+    if raw.first().is_some_and(|w| w == VM_TEST) {
         return match &raw[1..] {
-            [work, main, dashes, command @ ..]
-                if dashes == "--"
-                    && !command.is_empty()
-                    && main.to_str().is_some_and(is_commit) =>
+            [work, main, reference]
+                if main.to_str().is_some_and(is_commit) && reference.to_str().is_some() =>
             {
-                ExitCode::from(unless_moved(
+                ExitCode::from(vm_test(
                     Path::new(work),
                     &main.to_string_lossy(),
-                    command,
+                    &reference.to_string_lossy(),
                 ))
             }
             _ => {
-                eprintln!("usage: burrow-update {UNLESS_MOVED} WORK MAIN -- COMMAND...");
+                eprintln!("usage: burrow-update {VM_TEST} WORK MAIN REFERENCE");
                 ExitCode::from(2)
             }
         };

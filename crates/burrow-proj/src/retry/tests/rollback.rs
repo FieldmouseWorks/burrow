@@ -156,8 +156,14 @@ fn legacy_refusals_stay_in_the_cohort_when_queue_publication_is_delayed() {
         );
         assert!(!r.cfg.jobs.join("fresh/took").exists());
         burrow_test::executable(&r.cfg.tools.systemd_run, launcher);
-        sleep(Duration::from_secs(2));
-        pass(&r.cfg).unwrap();
+        // `fresh` polls `.usage.lock` on its own 2s cadence, and the failed
+        // pass above imposed a 2s launch backoff (`RETRY`), so retry `pass` on
+        // `WouldBlock` just as `watch` does.
+        until(|| match pass(&r.cfg) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("retry transfer pass failed: {e}"),
+        });
         until(|| {
             let count = took(&r.cfg);
             assert!(count <= 2, "reset budget bypassed: {count}");

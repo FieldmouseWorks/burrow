@@ -9,11 +9,14 @@
 //!   without one main fails too
 //! - live.rs: live, with the dead man's switch, healthy and confirmed
 //! - bump.rs: what's new upstream, brought into the clone and committed
-//! - memo.rs: what a run remembers of trees it built and tested
+//! - memo.rs: what a run remembers of trees it built and tested, and of
+//!   the VM tests' derivations
+//! - kept.rs: the bump a run was testing, kept for the run after it
 //! - running.rs: what the machine runs, against what HEAD builds, and what
 //!   a run found live
 //! - push.rs: what went live, onto main
-//! - check.rs: a VM test, in a heavy slot where the machine has them
+//! - check.rs: a VM test, in a heavy slot where the machine has them,
+//!   built unless the memo has its derivation's result
 //! - limit.rs: the time a run has to work in, which its waits for slots
 //!   don't use up
 //! - follow.rs: main looked at again before each VM test and the switch,
@@ -29,16 +32,18 @@ use std::process::{Command, Stdio};
 use burrow_github::Gh;
 
 mod bump;
-mod check;
+pub mod check;
 pub mod config;
+mod covers;
 mod dispatch;
-pub mod follow;
+mod follow;
+mod kept;
 pub mod limit;
 mod live;
 mod memo;
 mod push;
 pub mod run;
-mod running;
+pub mod running;
 pub mod status;
 mod train;
 mod vm_checks;
@@ -47,7 +52,7 @@ mod vm_checks;
 #[path = "testing_tests.rs"]
 mod testing;
 
-pub use config::{Config, Train};
+pub use config::{Config, Covers, Train};
 
 /// Something a run needed broke: it stops there, says why and exits 1.
 #[derive(Debug, PartialEq, Eq)]

@@ -15,7 +15,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "engines-door";
   nodes.machine = { config, ... }: {
-    imports = [ self.nixosModules.proj ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj ];
     users.users.dev.isNormalUser = true;
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
