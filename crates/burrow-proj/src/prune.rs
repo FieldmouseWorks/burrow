@@ -371,6 +371,35 @@ struct Look {
     inbox: BTreeSet<String>,
 }
 
+/// Settles any interrupted prunes from an earlier pass.
+fn finish_aside(cfg: &Config, report: &mut Report) {
+    let jobs_aside = cfg.jobs.join(ASIDE);
+    match fs::read_dir(&jobs_aside) {
+        Ok(entries) => {
+            for e in entries {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(err) => {
+                        report
+                            .failed
+                            .push(format!("{}: {err}", jobs_aside.display()));
+                        continue;
+                    }
+                };
+                let id = e.file_name().to_string_lossy().into_owned();
+                if !id.starts_with(STUCK)
+                    && let Err(e) = settle(cfg, &id)
+                {
+                    report.failed.push(format!("{id}: {e}"));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => report.failed.push(format!("{}: {e}", jobs_aside.display())),
+    }
+    finish(&crate::ask::control_root(cfg).join(ASIDE), report);
+}
+
 /// One pass: prunes what has aged out. `dry` only says what it would do:
 /// it takes no lock and writes nothing of its own.
 pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
@@ -385,19 +414,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
     let store = Store::new(cfg);
     let mut report = Report::default();
     if !dry {
-        // A pass that stopped partway left a job's folder set aside: its
-        // marker. Its scratch and control folder go first, then the marker.
-        if let Ok(entries) = fs::read_dir(cfg.jobs.join(ASIDE)) {
-            for e in entries.filter_map(Result::ok) {
-                let id = e.file_name().to_string_lossy().into_owned();
-                if !id.starts_with(STUCK)
-                    && let Err(e) = settle(cfg, &id)
-                {
-                    report.failed.push(format!("{id}: {e}"));
-                }
-            }
-        }
-        finish(&crate::ask::control_root(cfg).join(ASIDE), &mut report);
+        finish_aside(cfg, &mut report);
     }
     let look = Look {
         cutoff,
@@ -543,12 +560,22 @@ fn settle(cfg: &Config, id: &str) -> io::Result<()> {
     let root = crate::ask::control_root(cfg);
     let control = root.join(id);
     let control_aside = root.join(ASIDE);
-    if control.is_dir() {
+    if control.try_exists()? {
         fs::create_dir_all(&control_aside)?;
         fs::rename(&control, control_aside.join(id))?;
     }
     let mut report = Report::default();
-    finish(&control_aside, &mut report);
+    let enumerated = finish(&control_aside, &mut report);
+    if !enumerated || control_aside.join(id).try_exists().unwrap_or(true) {
+        return Err(io::Error::other(
+            report.failed.first().cloned().unwrap_or_else(|| {
+                format!(
+                    "{}: control aside still present",
+                    control_aside.join(id).display()
+                )
+            }),
+        ));
+    }
     let marker = cfg.jobs.join(ASIDE).join(id);
     if let Err(err) = fs::remove_dir_all(&marker) {
         report.failed.push(format!("{}: {err}", marker.display()));
@@ -581,12 +608,27 @@ pub fn read_job<T>(
 }
 
 /// Removes what's set aside in `aside`. One that can't be removed is left
-/// there, renamed [`STUCK`], and not tried again.
-fn finish(aside: &Path, report: &mut Report) {
-    let Ok(entries) = fs::read_dir(aside) else {
-        return;
+/// there, renamed [`STUCK`], and not tried again. Returns whether `aside` was
+/// enumerated without read errors (or did not exist).
+fn finish(aside: &Path, report: &mut Report) -> bool {
+    let entries = match fs::read_dir(aside) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            report.failed.push(format!("{}: {e}", aside.display()));
+            return false;
+        }
     };
-    for e in entries.filter_map(Result::ok) {
+    let mut enumerated = true;
+    for e in entries {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                report.failed.push(format!("{}: {err}", aside.display()));
+                enumerated = false;
+                continue;
+            }
+        };
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with(STUCK) {
             continue;
@@ -596,6 +638,7 @@ fn finish(aside: &Path, report: &mut Report) {
             let _ = fs::rename(e.path(), aside.join(format!("{STUCK}{name}")));
         }
     }
+    enumerated
 }
 
 /// The jobs an inbox record names (a `job` file anywhere in its state). Any

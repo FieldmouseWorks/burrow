@@ -573,3 +573,27 @@ fn read_log_returns_kept_summary_when_pruned() {
         }
     }
 }
+
+#[test]
+fn unreadable_control_aside_preserves_prune_marker_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    stopped_after_setting_aside(&r, &id);
+    let control_aside = control(&r, ASIDE);
+    fs::create_dir_all(&control_aside).unwrap();
+    fs::rename(control(&r, &id), control_aside.join(&id)).unwrap();
+    fs::set_permissions(&control_aside, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let first = pass(&r.cfg, false).unwrap();
+    fs::set_permissions(&control_aside, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!first.failed.is_empty());
+    assert!(r.cfg.jobs.join(ASIDE).join(&id).is_dir());
+    assert!(control_aside.join(&id).is_dir());
+
+    pass_now(&r);
+    assert!(!r.cfg.jobs.join(ASIDE).join(&id).exists());
+    assert!(!control_aside.join(&id).exists());
+}
