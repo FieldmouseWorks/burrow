@@ -14,6 +14,25 @@ let
   nested = (builtins.tryEval (builtins.deepSeq
     (self.nixosConfigurations.example.extendModules { modules = [{ burrow.cpu.gates.slices = [ "nix-builds" ]; }]; }).config.burrow.cpu.gates.slices
     true)).success;
+  threadsOwned = (self.nixosConfigurations.example.extendModules {
+    modules = [{ burrow.cpu = { enable = true; threads = 12; heavy.slots = 2; }; }];
+  }).config;
+  failed = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
+  overBudget = failed (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.cpu = { enable = true; threads = 12; };
+      nix.settings = { max-jobs = 4; cores = 4; };
+    }];
+  }).config;
+  autoMaxJobs = failed (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.cpu = { enable = true; threads = 12; };
+      nix.settings.max-jobs = "auto";
+    }];
+  }).config;
+  smallBox = (self.nixosConfigurations.example.extendModules {
+    modules = [{ burrow.cpu = { enable = true; threads = 2; heavy.slots = 3; }; }];
+  }).config;
 in
 assert exampleCfg.burrow.evalReserve.enable;
 assert exampleCfg.users.users ? burrow-eval;
@@ -22,6 +41,14 @@ assert !(builtins.elem "burrow-eval" exampleCfg.users.users.dev.extraGroups);
 assert exampleCfg.systemd.services ? burrow-eval-reserve;
 assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.StateDirectoryMode == "0700";
 assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.RuntimeDirectoryMode == "0755";
+assert threadsOwned.nix.settings.max-jobs == 2;
+assert threadsOwned.nix.settings.cores == 6;
+assert failed threadsOwned == [ ];
+assert builtins.any (m: pkgs.lib.hasInfix "nix.settings.max-jobs" m) overBudget;
+assert builtins.any (m: pkgs.lib.hasInfix "nix.settings.max-jobs" m) autoMaxJobs;
+assert smallBox.nix.settings.max-jobs == 2;
+assert smallBox.nix.settings.cores == 1;
+assert failed smallBox == [ ];
 pkgs.runCommand "cpu-check" { } ''
   [ ${toString weight} = 400 ] || { echo "ci.slice weight ${toString weight}"; exit 1; }
   ${pkgs.lib.optionalString nested "echo 'a nested gate slice (nix-builds) was taken'; exit 1"}
