@@ -72,13 +72,15 @@ in pkgs.runCommand "autoland-reviewer-check" { nativeBuildInputs = [ pkgs.jq ]; 
   done
   # The connector's repo: Codex's posts, its adapter, the owner's door.
   jq -e '.settings.reviewers == ["codex"] and .settings.review_adapter == "codex"
+    and .settings.review_shape == "rounds"
     and .settings.review_authors == [{"login": "chatgpt-codex-connector[bot]", "id": 199175422}]
     and .review_ask.repos == ["sam/homelab", "sam/plain"]' $a/homelab.json >/dev/null \
     || fail "the connector's repo isn't read as the connector's: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $a/homelab.json)"
   # A repo nobody reviews waits for no one.
-  jq -e '.settings.reviewers == []' $a/plain.json >/dev/null || fail "a repo whose review is none waits for a reviewer"
+  jq -e '.settings.reviewers == [] and .settings.review_shape == "rounds"' $a/plain.json >/dev/null || fail "a repo whose review is none waits for a reviewer"
   # The reviewer's repo: its App's posts alone, Conary's protocol, no door.
   jq -e '.settings.reviewers == ["conary"] and .settings.review_adapter == "conary"
+    and .settings.review_shape == "two_pass"
     and .settings.review_authors == [{"login": "sams-reviewer[bot]", "id": 123458}]
     and (has("review_ask") | not)' $a/reviewed.json >/dev/null \
     || fail "the reviewer's repo isn't read as the reviewer's: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $a/reviewed.json)"
