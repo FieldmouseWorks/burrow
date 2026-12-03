@@ -212,10 +212,12 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
       queued = int(machine.succeed(f"stat -c %Y /data/dev/jobs/{c}/prompt.1"))
       assert w[c]["phase"] == "turn 1 is waiting in line for a slot" and w[c]["due"] == queued + 7200, w[c]
       assert "/kick/watchdog" in machine.succeed("cat /tmp/kicks").split()
-      # A turn's end changes what it waits on, and kicks it too.
+      # A turn's end changes what it waits on, and kicks both the watchdog
+      # and proj-prune.
       machine.succeed("truncate -s 0 /tmp/kicks")
       proj(f"stop {a}")
       assert a not in waits() and "/kick/watchdog" in machine.succeed("cat /tmp/kicks").split()
+      machine.wait_until_succeeds("grep -x /kick/proj-prune /tmp/kicks", timeout=30)
       machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
       proj(f"stop {b}")
       waits(lambda w: a not in w and b not in w and c not in w)
