@@ -60,6 +60,17 @@ in
       };
     };
 
+    threads = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        Hardware thread count of this host. When set with `burrow.cpu.enable`,
+        `burrow.cpu` owns `nix.settings.max-jobs` and `nix.settings.cores` from
+        the heavy slot share so unslotted Nix builds stay within host threads
+        (burrow#1607).
+      '';
+    };
+
     heavy = {
       slots = lib.mkOption {
         type = lib.types.ints.positive;
@@ -92,51 +103,65 @@ in
     # Always built, so the check can build one of its own.
     { burrow.tools.heavy = heavy; }
 
-    (lib.mkIf cfg.enable {
-      burrow.evalReserve.enable = true;
-      environment.systemPackages = [ heavy ];
-      systemd.slices = lib.genAttrs cfg.gates.slices (_: {
-        sliceConfig.CPUWeight = cfg.gates.weight;
-      });
-      # Read-only to everyone, so runners under ProtectSystem=strict lock them too.
-      systemd.tmpfiles.rules = [ "d ${cfg.heavy.dir} 0755 root root -" ]
-        ++ map (i: "f ${cfg.heavy.dir}/slot${toString i} 0444 root root -") (lib.range 1 cfg.heavy.slots)
-        # The turn a `heavy --all` run holds while it waits for every slot.
-        ++ [ "f ${cfg.heavy.dir}/all 0444 root root -" ];
+    (lib.mkIf cfg.enable (lib.mkMerge [
+      {
+        burrow.evalReserve.enable = true;
+        environment.systemPackages = [ heavy ];
+        systemd.slices = lib.genAttrs cfg.gates.slices (_: {
+          sliceConfig.CPUWeight = cfg.gates.weight;
+        });
+        # Read-only to everyone, so runners under ProtectSystem=strict lock them too.
+        systemd.tmpfiles.rules = [ "d ${cfg.heavy.dir} 0755 root root -" ]
+          ++ map (i: "f ${cfg.heavy.dir}/slot${toString i} 0444 root root -") (lib.range 1 cfg.heavy.slots)
+          # The turn a `heavy --all` run holds while it waits for every slot.
+          ++ [ "f ${cfg.heavy.dir}/all 0444 root root -" ];
 
-      burrow.claude.machineMd = lib.mkOrder 720 ''
-        ## Heavy work
+        burrow.claude.machineMd = lib.mkOrder 720 ''
+          ## Heavy work
 
-        Wrap multi-core runs (gates, full test suites, VM tests, large builds) in `heavy -- COMMAND...` so jobs share the box cleanly (${toString cfg.heavy.slots} slots; see `/etc/burrow/machine-reference.md` for flags).
-      '';
+          Wrap multi-core runs (gates, full test suites, VM tests, large builds) in `heavy -- COMMAND...` so jobs share the box cleanly (${toString cfg.heavy.slots} slots; see `/etc/burrow/machine-reference.md` for flags).
+        '';
 
-      burrow.claude.referenceMd = lib.mkOrder 720 ''
-        ## Heavy work: take a slot
+        burrow.claude.referenceMd = lib.mkOrder 720 ''
+          ## Heavy work: take a slot
 
-        Wrap anything that keeps several cores busy for minutes (a gate, a
-        full test suite, a VM test, a replay, a large build) in `heavy`:
+          Wrap anything that keeps several cores busy for minutes (a gate, a
+          full test suite, a VM test, a replay, a large build) in `heavy`:
 
-            heavy -- COMMAND...               run it in one of ${toString cfg.heavy.slots} machine-wide slots
-            heavy --wait 600 -- COMMAND...    give up (exit 75) after 10 minutes
-            heavy --all -- COMMAND...         take every slot: the machine to itself
-            heavy status                      which slots are busy
+              heavy -- COMMAND...               run it in one of ${toString cfg.heavy.slots} machine-wide slots
+              heavy --wait 600 -- COMMAND...    give up (exit 75) after 10 minutes
+              heavy --all -- COMMAND...         take every slot: the machine to itself
+              heavy status                      which slots are busy
 
-        It waits in line for a slot (first come, first served, after the
-        machine's update), then runs the command with HEAVY_JOBS (its
-        share of the threads), CARGO_BUILD_JOBS and RUST_TEST_THREADS set.
-        NIX_CONFIG defaults to max-jobs = 1 and cores = that share
-        (`--nix-jobs N`: N derivations at once, the share divided among them),
-        before any caller settings so those win (per-client build limits, not a CPU quota):
-        size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
-        Calls inside a slot don't take another. `--all` is for a run that
-        has a deadline and must not share the machine (a nightly gate), and
-        holds every other heavy run off until it ends, so keep it to those.
+          It waits in line for a slot (first come, first served, after the
+          machine's update), then runs the command with HEAVY_JOBS (its
+          share of the threads), CARGO_BUILD_JOBS and RUST_TEST_THREADS set.
+          NIX_CONFIG defaults to max-jobs = 1 and cores = that share
+          (`--nix-jobs N`: N derivations at once, the share divided among them),
+          before any caller settings so those win (per-client build limits, not a CPU quota):
+          size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
+          Calls inside a slot don't take another. `--all` is for a run that
+          has a deadline and must not share the machine (a nightly gate), and
+          holds every other heavy run off until it ends, so keep it to those.
 
-        Gates (${
-          if cfg.gates.slices == [ ] then "none here yet" else lib.concatMapStringsSep ", " (s: "${s}.slice") cfg.gates.slices
-        }) also outweigh every Claude for CPU, so a job's build yields to them.
-        A repo's own queue still decides which of its jobs goes next.
-      '';
-    })
+          Gates (${
+            if cfg.gates.slices == [ ] then "none here yet" else lib.concatMapStringsSep ", " (s: "${s}.slice") cfg.gates.slices
+          }) also outweigh every Claude for CPU, so a job's build yields to them.
+          A repo's own queue still decides which of its jobs goes next.
+        '';
+      }
+      (lib.mkIf (cfg.threads != null) {
+        nix.settings.max-jobs = lib.mkDefault (lib.min cfg.heavy.slots cfg.threads);
+        nix.settings.cores = lib.mkDefault (lib.max 1 (cfg.threads / cfg.heavy.slots));
+        assertions = [(let
+          maxJobs = config.nix.settings.max-jobs or null;
+          cores = config.nix.settings.cores or null;
+          fmt = v: if v == null then "unset" else toString v;
+        in {
+          assertion = builtins.isInt maxJobs && builtins.isInt cores && maxJobs >= 1 && cores >= 1 && maxJobs * cores <= cfg.threads;
+          message = "burrow.cpu: nix.settings.max-jobs (${fmt maxJobs}) * nix.settings.cores (${fmt cores}) must be positive integers <= burrow.cpu.threads (${toString cfg.threads})";
+        })];
+      })
+    ]))
   ];
 }
