@@ -19,8 +19,10 @@ use std::time::SystemTime;
 
 use rustix::fs::{self, AtFlags, Mode, OFlags, RawDir, ResolveFlags};
 
+#[cfg(test)]
+pub use burrow_process::state_reads::copy;
 pub use burrow_process::state_reads::{
-    Dir, append, bytes, copy, directory, open, prefix, remove, remove_durable,
+    Dir, append, bytes, directory, open, prefix, remove, remove_durable,
 };
 
 #[cfg(test)]

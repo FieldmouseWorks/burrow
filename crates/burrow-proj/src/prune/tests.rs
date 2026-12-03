@@ -566,9 +566,22 @@ fn lowering_prune_after_days_invalidates_kept_back_deadlines() {
 
 #[test]
 fn read_log_returns_kept_summary_when_pruned() {
+    use std::io::Read;
+
     let r = rig();
     let id = ended(&r, 20, 19);
+    let mut live_stream =
+        match crate::cmd::read_log(&r.cfg, &id, None, true, crate::host_jobs::View::Owner) {
+            crate::cmd::LogOut::Stream(file) => file,
+            crate::cmd::LogOut::Bytes(_) => panic!("expected raw live log stream"),
+            crate::cmd::LogOut::QuietErr(e) => panic!("unexpected quiet err: {e}"),
+            crate::cmd::LogOut::Fail(f) => panic!("unexpected fail: {:?}", f.say),
+        };
     pass_now(&r);
+    let mut live_bytes = Vec::new();
+    live_stream.read_to_end(&mut live_bytes).unwrap();
+    assert_eq!(live_bytes, b"{}\n");
+
     for raw in [false, true] {
         match crate::cmd::read_log(&r.cfg, &id, None, raw, crate::host_jobs::View::Owner) {
             crate::cmd::LogOut::Bytes(bytes) => {
@@ -576,6 +589,7 @@ fn read_log_returns_kept_summary_when_pruned() {
                 assert!(text.contains(&id), "{text}");
                 assert!(text.contains("was pruned on"), "{text}");
             }
+            crate::cmd::LogOut::Stream(_) => panic!("expected kept summary after prune"),
             crate::cmd::LogOut::QuietErr(e) => panic!("unexpected quiet err: {e}"),
             crate::cmd::LogOut::Fail(f) => panic!("unexpected fail: {:?}", f.say),
         }
@@ -640,4 +654,41 @@ fn append_repairs_incomplete_jsonl_tail() {
     for l in raw.lines() {
         serde_json::from_str::<Pruned>(l).unwrap();
     }
+}
+
+#[test]
+fn active_end_hook_keeps_job_from_pruning() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    fs::write(
+        r.tmp.path().join("up"),
+        format!("{}\n", Job::new(&r.cfg, &id).end_unit()),
+    )
+    .unwrap();
+
+    let report = pass_now(&r);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.kept.get(&Why::Up), Some(&1));
+    assert!(r.cfg.jobs.join(&id).is_dir());
+}
+
+#[test]
+fn pruned_archive_and_records_use_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let month = started(&id).unwrap().1;
+    pass_now(&r);
+
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let store_dir = r.cfg.jobs.join(DIR);
+    assert_eq!(mode(&store_dir), 0o700);
+    assert_eq!(mode(&r.cfg.jobs.join(ASIDE)), 0o700);
+    assert_eq!(
+        mode(&store_dir.join(format!("pruned-{month}.jsonl"))),
+        0o600
+    );
+    assert_eq!(mode(&store_dir.join(".lock")), 0o600);
+    assert_eq!(mode(&store_dir.join(KEPT_BACK)), 0o600);
 }

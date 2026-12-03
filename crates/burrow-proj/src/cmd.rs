@@ -355,6 +355,12 @@ fn log(cfg: &Config, args: &[String], view: View) -> Result<(), Fail> {
             let _ = io::stdout().lock().write_all(&bytes);
             Ok(())
         }
+        LogOut::Stream(mut file) => match io::copy(&mut file, &mut io::stdout().lock()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                Err(Fail::new(1, format!("proj: stdout: {e}")))
+            }
+            _ => Ok(()),
+        },
         LogOut::QuietErr(text) => {
             put(&text);
             Err(Fail::quiet(1))
@@ -365,6 +371,7 @@ fn log(cfg: &Config, args: &[String], view: View) -> Result<(), Fail> {
 
 pub(crate) enum LogOut {
     Bytes(Vec<u8>),
+    Stream(File),
     QuietErr(String),
     Fail(Fail),
 }
@@ -391,9 +398,8 @@ pub(crate) fn read_log(
             };
             if raw {
                 let stream = job.turn_file(&n, TurnFile::Jsonl);
-                let mut out = Vec::new();
-                return match crate::state_reads::copy(&stream, &mut out) {
-                    Ok(_) => LogOut::Bytes(out),
+                return match crate::state_reads::open(&stream) {
+                    Ok(file) => LogOut::Stream(file),
                     Err(e) => LogOut::Fail(io_fail(&stream, e)),
                 };
             }

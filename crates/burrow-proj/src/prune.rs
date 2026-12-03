@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,18 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     fs::File::open(path)?.sync_all()
 }
 
+/// Creates `path` with owner-only (`0700`) permissions, tightening any existing
+/// directory mode, and reports whether `path` did not yet exist.
+fn ensure_private_dir(path: &Path) -> io::Result<bool> {
+    let created = !path.exists();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(created)
+}
+
 /// The kept record: a file a month of JSON lines, and its lock, which the
 /// pass and a correction take to write.
 struct Store {
@@ -211,20 +224,20 @@ impl Store {
     }
 
     fn lock(&self) -> io::Result<Held> {
-        let created = !self.dir.exists();
-        fs::create_dir_all(&self.dir)?;
+        let created = ensure_private_dir(&self.dir)?;
         if created {
             sync_dir(&self.dir)?;
             if let Some(parent) = self.dir.parent() {
                 sync_dir(parent)?;
             }
         }
-        Held::lock(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.dir.join(".lock"))?,
-        )
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.dir.join(".lock"))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Held::lock(f)
     }
 
     /// Job `id`'s latest line, if it has one.
@@ -251,6 +264,7 @@ impl Store {
     fn append(&self, line: &Pruned, _held: &Held) -> io::Result<()> {
         let (_, month) = started(&line.id)
             .ok_or_else(|| io::Error::other(format!("{}: no date in its id", line.id)))?;
+        ensure_private_dir(&self.dir)?;
         let path = self.dir.join(format!("pruned-{month}.jsonl"));
         let created = !path.exists();
         let mut f = OpenOptions::new()
@@ -258,7 +272,9 @@ impl Store {
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         let len = f.metadata()?.len();
         let clean_len = if len == 0 {
             0
@@ -327,12 +343,12 @@ impl Store {
     }
 
     fn keep_back(&self, age: i64, jobs: &BTreeMap<String, i64>) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        ensure_private_dir(&self.dir)?;
         let body = serde_json::to_string(&KeptBack {
             age,
             jobs: jobs.clone(),
         })?;
-        crate::swap(&self.dir.join(KEPT_BACK), &body)
+        crate::state_reads::write(self.dir.join(KEPT_BACK), body.as_bytes())
     }
 }
 
@@ -542,7 +558,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
 /// Whether `job` is pruned now, or kept back and till when. Only reads.
 fn judge(job: &Job, look: &Look) -> Verdict {
     let soon = look.now + HOUR;
-    if look.up.contains(&job.unit()) {
+    if look.up.contains(&job.unit()) || look.up.contains(&job.end_unit()) {
         return Verdict::Keep(Why::Up, soon);
     }
     let watched = [".waits", ".waits-held"]
@@ -594,7 +610,7 @@ fn prune(
         }
     }
     let aside = cfg.jobs.join(ASIDE);
-    fs::create_dir_all(&aside)?;
+    ensure_private_dir(&aside)?;
     fs::rename(&job.dir, aside.join(job.id))?;
     drop(held);
     settle(cfg, job.id)
@@ -610,7 +626,7 @@ fn settle(cfg: &Config, id: &str) -> io::Result<()> {
     let control = root.join(id);
     let control_aside = root.join(ASIDE);
     if control.try_exists()? {
-        fs::create_dir_all(&control_aside)?;
+        ensure_private_dir(&control_aside)?;
         fs::rename(&control, control_aside.join(id))?;
     }
     let mut report = Report::default();
