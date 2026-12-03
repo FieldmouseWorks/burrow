@@ -52,7 +52,7 @@ impl Box {
                 actor: "host".into(),
                 reason: "a test".into(),
                 drain: true,
-                receipts: Default::default(),
+                receipt: None,
             },
         )
         .unwrap();

@@ -6,8 +6,9 @@
 //! and a level that's missing, unreadable or malformed is `off`: no reader
 //! ever runs on a level it couldn't read.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub mod apply;
 
@@ -119,8 +120,9 @@ pub fn admit(path: &Path, layer: Layer) -> Result<(), String> {
     }
 }
 
-/// One door request's idempotency record, kept in insertion order so the
-/// oldest entries are evicted first to keep `pipeline.json` within [`LIMIT`].
+/// One door request's idempotency record, committed atomically inside
+/// `pipeline.json` and archived into `pipeline.receipts.json` under the
+/// settings lock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Receipt {
@@ -143,11 +145,12 @@ pub struct State {
     /// (its machine pause, then up to a minute to vacate) before its unit
     /// stops. `stop --now` skips the wait, never the pause.
     pub drain: bool,
-    /// Receipts for door requests that changed this switch, published
-    /// atomically with the level itself so a crash cannot commit a level
-    /// without its idempotency record or vice versa.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receipts: Vec<Receipt>,
+    /// Receipt for the door request that committed this state, published
+    /// atomically with the level itself and archived into `pipeline.receipts.json`
+    /// under the settings lock so `pipeline.json` stays O(1) while no handled
+    /// open-issue receipt is ever evicted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
 }
 
 /// What a read of the switch found.
@@ -172,27 +175,35 @@ impl Reading {
 
 /// The most a level file can be: a level and a sentence or two.
 const LIMIT: u64 = 64 * 1024;
-const RECEIPT_LIMIT: usize = 128;
 
-/// Prune oldest door receipts first so `pipeline.json` stays within
-/// `RECEIPT_LIMIT` entries and `LIMIT` bytes, keeping the latest receipt when
-/// `keep_latest` is true.
-fn encode_bounded(state: &mut State, keep_latest: bool) -> Result<Vec<u8>, String> {
-    if state.receipts.len() > RECEIPT_LIMIT {
-        let excess = state.receipts.len() - RECEIPT_LIMIT;
-        state.receipts.drain(..excess);
+fn receipts_path(pipeline: &Path) -> PathBuf {
+    pipeline.with_extension("receipts.json")
+}
+
+fn write_receipts(path: &Path, receipts: &BTreeMap<String, String>) -> Result<(), String> {
+    let body = serde_json::to_vec(receipts).map_err(|e| e.to_string())?;
+    burrow_process::durable::write_public(path, body)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn archive_receipt(
+    path: &Path,
+    receipts: &mut BTreeMap<String, String>,
+    receipt: &Receipt,
+) -> Result<(), String> {
+    if !receipts.contains_key(&receipt.key) {
+        receipts.insert(receipt.key.clone(), receipt.answer.clone());
+        write_receipts(path, receipts)?;
     }
-    let min_keep = usize::from(keep_latest);
-    loop {
-        let body = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-        if body.len() as u64 <= LIMIT {
-            return Ok(body);
-        }
-        if state.receipts.len() > min_keep {
-            state.receipts.remove(0);
-        } else {
-            return Err(format!("pipeline state exceeds {LIMIT} bytes"));
-        }
+    Ok(())
+}
+
+fn recover_host_receipt(path: &Path, state: &mut State) {
+    if let Some(last) = state.receipt.clone()
+        && let Ok(mut receipts) = crate::live::read::<BTreeMap<String, String>>(path)
+        && archive_receipt(path, &mut receipts, &last).is_ok()
+    {
+        state.receipt = None;
     }
 }
 
@@ -269,7 +280,7 @@ pub fn seed(path: &Path, level: Level) -> Result<(), String> {
             actor: "seed".into(),
             reason: String::new(),
             drain: true,
-            receipts: Vec::new(),
+            receipt: None,
         },
     )
 }
@@ -390,13 +401,24 @@ impl crate::Config {
                 State::default()
             }
         };
-        if let Some(key) = receipt
-            && let Some(entry) = state.receipts.iter().find(|r| r.key == key)
-        {
-            let body = entry.answer.clone();
-            sync_file(&self.pipeline)?;
-            return Ok(body);
-        }
+        let receipts_file = receipts_path(&self.pipeline);
+        let mut door_receipts = match receipt {
+            Some(key) => {
+                let mut receipts: BTreeMap<String, String> = crate::live::read(&receipts_file)?;
+                if let Some(last) = &state.receipt {
+                    archive_receipt(&receipts_file, &mut receipts, last)?;
+                }
+                if let Some(body) = receipts.get(key).cloned() {
+                    sync_file(&self.pipeline)?;
+                    return Ok(body);
+                }
+                Some(receipts)
+            }
+            None => {
+                recover_host_receipt(&receipts_file, &mut state);
+                None
+            }
+        };
         let was = state.layer;
         state.layer = level;
         state.updated_at = u64::try_from(crate::now()).unwrap_or_default();
@@ -407,16 +429,27 @@ impl crate::Config {
             "The pipeline is {level} (it was {was}). Layers on: {}.",
             on(level)
         );
-        if let Some(key) = receipt {
-            state.receipts.push(Receipt {
-                key: key.into(),
-                answer: answer.clone(),
-            });
+        let committed_receipt = receipt.map(|key| Receipt {
+            key: key.into(),
+            answer: answer.clone(),
+        });
+        if let Some(ref entry) = committed_receipt {
+            state.receipt = Some(entry.clone());
         }
-        let body = encode_bounded(&mut state, receipt.is_some())?;
+        let body = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
+        if body.len() as u64 > LIMIT {
+            return Err(format!(
+                "{}: state exceeds {LIMIT} bytes",
+                self.pipeline.display()
+            ));
+        }
         append_log(&self.overlay.with_extension("log"), actor, args, level)?;
         burrow_process::durable::write_public(&self.pipeline, body)
             .map_err(|e| format!("{}: {e}", self.pipeline.display()))?;
+        if let (Some(receipts), Some(entry)) = (door_receipts.as_mut(), committed_receipt.as_ref())
+        {
+            archive_receipt(&receipts_file, receipts, entry)?;
+        }
         Ok(answer)
     }
 }

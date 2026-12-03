@@ -156,72 +156,68 @@ fn a_retried_request_cannot_raise_over_a_newer_level() {
         !cfg.overlay.exists(),
         "receipt is committed atomically inside pipeline.json"
     );
-    say(&cfg, "pipeline off").unwrap();
-    cfg.request(&receipt, &jobs, "github").unwrap();
-    assert_eq!(cfg.level(), Level::Off);
     let Reading::Set(state) = read(&cfg.pipeline) else {
         panic!("expected pipeline state");
     };
     let key = crate::receipt_key(&receipt).unwrap();
-    assert!(state.receipts.iter().any(|r| r.key == key), "{state:?}");
+    assert_eq!(
+        state.receipt.as_ref().map(|r| r.key.as_str()),
+        Some(key.as_str())
+    );
+    let archive: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(receipts_path(&cfg.pipeline)).unwrap()).unwrap();
+    assert!(archive.contains_key(&key), "{archive:?}");
+    say(&cfg, "pipeline off").unwrap();
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state after host write");
+    };
+    assert!(state.receipt.is_none());
+    cfg.request(&receipt, &jobs, "github").unwrap();
+    assert_eq!(cfg.level(), Level::Off);
 }
 
 #[test]
-fn door_receipt_history_is_bounded_and_stays_readable() {
+fn door_receipts_keep_pipeline_small_and_never_evict_open_requests() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
-    let total = RECEIPT_LIMIT + 10;
-    for i in 0..total {
+    let oldest_receipt = dir.path().join("issue-0");
+    cfg.request(
+        &oldest_receipt,
+        &["pipeline".into(), "jobs".into()],
+        "github",
+    )
+    .unwrap();
+    for i in 1..=200 {
         let receipt = dir.path().join(format!("issue-{i}"));
-        let level_arg = if i % 2 == 0 { "jobs" } else { "off" };
+        let level_arg = if i % 2 == 0 { "off" } else { "train" };
         let args = ["pipeline".to_string(), level_arg.into()];
         cfg.request(&receipt, &args, "github").unwrap();
     }
     let Reading::Set(state) = read(&cfg.pipeline) else {
         panic!("expected pipeline state");
     };
-    assert!(std::fs::metadata(&cfg.pipeline).unwrap().len() <= LIMIT);
-    assert_eq!(state.receipts.len(), RECEIPT_LIMIT);
-    for evicted in 0..10 {
-        let key = crate::receipt_key(&dir.path().join(format!("issue-{evicted}"))).unwrap();
-        assert!(
-            !state.receipts.iter().any(|r| r.key == key),
-            "expected oldest receipt issue-{evicted} to be evicted"
-        );
-    }
-    let latest_receipt = dir.path().join(format!("issue-{}", total - 1));
+    assert!(std::fs::metadata(&cfg.pipeline).unwrap().len() < 4 * 1024);
+    let latest_receipt = dir.path().join("issue-200");
     let latest_key = crate::receipt_key(&latest_receipt).unwrap();
-    assert!(state.receipts.iter().any(|r| r.key == latest_key));
-    let before = cfg.level();
-    let flipped = if before == Level::Jobs { "off" } else { "jobs" };
-    say(&cfg, &format!("pipeline {flipped}")).unwrap();
-    let expected = cfg.level();
-    let args = [
-        "pipeline".to_string(),
-        if before == Level::Jobs { "jobs" } else { "off" }.into(),
-    ];
-    cfg.request(&latest_receipt, &args, "github").unwrap();
-    assert_eq!(cfg.level(), expected);
+    assert_eq!(
+        state.receipt.as_ref().map(|r| r.key.as_str()),
+        Some(latest_key.as_str())
+    );
 
-    // Trigger byte-cap pruning with a large --why while retaining the latest receipt.
-    let big_why = "w".repeat(56 * 1024);
-    let big_receipt = dir.path().join("issue-big");
-    let big_args = [
-        "pipeline".to_string(),
-        "train".into(),
-        "--why".into(),
-        big_why.clone(),
-    ];
-    cfg.request(&big_receipt, &big_args, "github").unwrap();
-    let Reading::Set(state) = read(&cfg.pipeline) else {
-        panic!("expected pipeline state");
-    };
-    assert!(std::fs::metadata(&cfg.pipeline).unwrap().len() <= LIMIT);
-    assert!(state.receipts.len() < RECEIPT_LIMIT);
-    let big_key = crate::receipt_key(&big_receipt).unwrap();
-    assert!(state.receipts.iter().any(|r| r.key == big_key));
     say(&cfg, "pipeline off").unwrap();
-    cfg.request(&big_receipt, &big_args, "github").unwrap();
+    cfg.request(
+        &oldest_receipt,
+        &["pipeline".into(), "jobs".into()],
+        "github",
+    )
+    .unwrap();
+    assert_eq!(cfg.level(), Level::Off);
+    cfg.request(
+        &latest_receipt,
+        &["pipeline".into(), "off".into()],
+        "github",
+    )
+    .unwrap();
     assert_eq!(cfg.level(), Level::Off);
 
     // An oversized single request must fail cleanly without corrupting pipeline.json.
@@ -238,6 +234,97 @@ fn door_receipt_history_is_bounded_and_stays_readable() {
             .is_err()
     );
     assert!(matches!(read(&cfg.pipeline), Reading::Set(_)));
+    assert_eq!(cfg.level(), Level::Off);
+}
+
+#[test]
+fn crash_recovery_archives_or_preserves_unarchived_pipeline_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+
+    // Crash recovery with an intact archive: pipeline.json holds an unarchived
+    // receipt; host mutation archives it into pipeline.receipts.json first.
+    let crash_receipt = dir.path().join("issue-crash-1");
+    let crash_key = crate::receipt_key(&crash_receipt).unwrap();
+    write(
+        &cfg.pipeline,
+        &State {
+            layer: Level::Jobs,
+            updated_at: 1,
+            actor: "github:crash".into(),
+            reason: String::new(),
+            drain: true,
+            receipt: Some(Receipt {
+                key: crash_key.clone(),
+                answer:
+                    "The pipeline is jobs (it was off). Layers on: train, proofs, review, jobs."
+                        .into(),
+            }),
+        },
+    )
+    .unwrap();
+    say(&cfg, "pipeline off").unwrap();
+    let archive: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(receipts_path(&cfg.pipeline)).unwrap()).unwrap();
+    assert!(archive.contains_key(&crash_key), "{archive:?}");
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state");
+    };
+    assert!(state.receipt.is_none());
+    cfg.request(
+        &crash_receipt,
+        &["pipeline".into(), "jobs".into()],
+        "github",
+    )
+    .unwrap();
+    assert_eq!(cfg.level(), Level::Off);
+
+    // Crash recovery when the archive is corrupt: door fails closed, host
+    // stop still succeeds and preserves the unarchived receipt until repair.
+    let crash_receipt_2 = dir.path().join("issue-crash-2");
+    let crash_key_2 = crate::receipt_key(&crash_receipt_2).unwrap();
+    write(
+        &cfg.pipeline,
+        &State {
+            layer: Level::Jobs,
+            updated_at: 2,
+            actor: "github:crash2".into(),
+            reason: String::new(),
+            drain: true,
+            receipt: Some(Receipt {
+                key: crash_key_2.clone(),
+                answer:
+                    "The pipeline is jobs (it was off). Layers on: train, proofs, review, jobs."
+                        .into(),
+            }),
+        },
+    )
+    .unwrap();
+    std::fs::write(receipts_path(&cfg.pipeline), "{").unwrap();
+    assert!(
+        cfg.request(
+            &crash_receipt_2,
+            &["pipeline".into(), "jobs".into()],
+            "github"
+        )
+        .is_err()
+    );
+    say(&cfg, "pipeline off").unwrap();
+    assert_eq!(cfg.level(), Level::Off);
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state");
+    };
+    assert_eq!(
+        state.receipt.as_ref().map(|r| r.key.as_str()),
+        Some(crash_key_2.as_str())
+    );
+    std::fs::remove_file(receipts_path(&cfg.pipeline)).unwrap();
+    cfg.request(
+        &crash_receipt_2,
+        &["pipeline".into(), "jobs".into()],
+        "github",
+    )
+    .unwrap();
     assert_eq!(cfg.level(), Level::Off);
 }
 
