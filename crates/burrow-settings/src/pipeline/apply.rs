@@ -106,6 +106,60 @@ fn is_pipeline_target(unit: &str) -> bool {
     unit.starts_with("pipeline-") && unit.ends_with(".target")
 }
 
+/// Split a `systemctl show --value` unit list on ASCII whitespace while
+/// unquoting double-quoted C-escaped entries (such as systemd template
+/// instances containing `\x2d`).
+fn parse_systemd_unit_list(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut token = String::new();
+        if c == '"' {
+            chars.next();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '\\' => token.push('\\'),
+                            '"' => token.push('"'),
+                            'n' => token.push('\n'),
+                            't' => token.push('\t'),
+                            'r' => token.push('\r'),
+                            other => {
+                                token.push('\\');
+                                token.push(other);
+                            }
+                        }
+                    } else {
+                        token.push('\\');
+                    }
+                } else {
+                    token.push(ch);
+                }
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch.is_ascii_whitespace() {
+                    break;
+                }
+                token.push(ch);
+                chars.next();
+            }
+        }
+        if !token.is_empty() {
+            out.push(token);
+        }
+    }
+    out
+}
+
 /// Members of the inactive-bound pipeline targets (`ConsistsOf`), split into
 /// activation triggers (`.path`, `.timer`, `.socket`) and remaining units.
 /// Stopping triggers before removing `/run/burrow/layer-*` avoids
@@ -125,14 +179,14 @@ fn layer_members(cfg: &Config, layers: &[Level]) -> Result<(Vec<String>, Vec<Str
     let mut seen = BTreeSet::new();
     let mut triggers = Vec::new();
     let mut rest = Vec::new();
-    for unit in out.split_ascii_whitespace() {
-        if is_pipeline_target(unit) || !seen.insert(unit.to_owned()) {
+    for unit in parse_systemd_unit_list(&out) {
+        if is_pipeline_target(&unit) || !seen.insert(unit.clone()) {
             continue;
         }
-        if is_trigger_unit(unit) {
-            triggers.push(unit.to_owned());
+        if is_trigger_unit(&unit) {
+            triggers.push(unit);
         } else {
-            rest.push(unit.to_owned());
+            rest.push(unit);
         }
     }
     Ok((triggers, rest))
