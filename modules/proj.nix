@@ -724,6 +724,15 @@ in
       wantedBy = [ "timers.target" ];
       timerConfig = { OnBootSec = "1s"; OnUnitInactiveSec = "30s"; };
     };
+    burrow.timerReason.proj-prune = "ended job folders age out with time even while the pipeline and its events are off; no event says one aged out";
+    systemd.timers.proj-prune = {
+      burrow.pipeline.layer = "essential";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        Persistent = true;
+      };
+    };
     systemd.services = {
       # Once: the settings record that they took them. Until then proj
       # refuses role settings, so the units that start or switch turns wait
@@ -787,7 +796,9 @@ in
     users.users.${user}.linger = lib.mkDefault true;
 
     # A finished job's folders, once they've aged out (prune.rs): kicked at
-    # each turn's end (proj _ended), and by the events catch-up.
+    # each turn's end (proj _ended) and by the events catch-up, with
+    # proj-prune.timer running daily as an essential backstop while the
+    # pipeline and its events service are off.
     burrow.events.handlers.proj-prune = {
       events = [ ];
       repos = [ ];

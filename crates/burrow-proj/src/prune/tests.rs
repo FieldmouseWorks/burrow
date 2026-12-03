@@ -692,3 +692,34 @@ fn pruned_archive_and_records_use_private_permissions() {
     assert_eq!(mode(&store_dir.join(".lock")), 0o600);
     assert_eq!(mode(&store_dir.join(KEPT_BACK)), 0o600);
 }
+
+#[test]
+fn unreadable_watchdog_markers_keep_job_from_pruning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let waits = r.cfg.jobs.join(".waits");
+    fs::write(&waits, "not a directory").unwrap();
+
+    let report = pass_now(&r);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.kept.get(&Why::Unread), Some(&1));
+    assert!(r.cfg.jobs.join(&id).is_dir());
+
+    let r2 = rig();
+    let id2 = ended(&r2, 20, 19);
+    let waits_held = r2.cfg.jobs.join(".waits-held");
+    fs::create_dir_all(&waits_held).unwrap();
+    fs::set_permissions(&waits_held, fs::Permissions::from_mode(0o000)).unwrap();
+    if matches!(
+        fs::symlink_metadata(waits_held.join(&id2)),
+        Err(ref e) if e.kind() != io::ErrorKind::NotFound
+    ) {
+        let report2 = pass_now(&r2);
+        assert_eq!(report2.pruned, 0);
+        assert_eq!(report2.kept.get(&Why::Unread), Some(&1));
+        assert!(r2.cfg.jobs.join(&id2).is_dir());
+    }
+    fs::set_permissions(&waits_held, fs::Permissions::from_mode(0o700)).unwrap();
+}

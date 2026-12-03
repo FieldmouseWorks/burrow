@@ -561,11 +561,12 @@ fn judge(job: &Job, look: &Look) -> Verdict {
     if look.up.contains(&job.unit()) || look.up.contains(&job.end_unit()) {
         return Verdict::Keep(Why::Up, soon);
     }
-    let watched = [".waits", ".waits-held"]
-        .iter()
-        .any(|d| job.cfg.jobs.join(d).join(job.id).exists());
-    if watched {
-        return Verdict::Keep(Why::Watched, soon);
+    for d in [".waits", ".waits-held"] {
+        match fs::symlink_metadata(job.cfg.jobs.join(d).join(job.id)) {
+            Ok(_) => return Verdict::Keep(Why::Watched, soon),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return Verdict::Keep(Why::Unread, soon),
+        }
     }
     if look.inbox.contains(job.id) {
         return Verdict::Keep(Why::Inbox, soon);
