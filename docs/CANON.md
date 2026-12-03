@@ -447,10 +447,10 @@ boundary: adding or swapping a provider touches one plugin or adapter and
 its module, never the scheduler, the inbox, settings or the landing flow.
 Conary pins no engine, model or effort, and `conary-plugin` v5 is the
 contract: every proj role, the judge's looks and the machine reviewer run
-through it, and the engine crates (one per provider) are the plugins. What
-is still shaped to one provider: host sessions rely on its managed settings
-and its hook format for the guard, so a host path for another harness needs a
-thin adapter into `burrow-guard`'s engine-agnostic decisions.
+through it, and the engine crates (one per provider) are the plugins. Host
+sessions adapt each harness's settings and `PreToolUse` hook format into
+`burrow-guard`'s engine-agnostic decisions (`claude-guard` and
+`antigravity-guard`).
 
 #### A plugin's grants
 
