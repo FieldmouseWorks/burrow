@@ -657,8 +657,20 @@ in
           else runuser -u ${user} -- env HOME=${account.home} ${proj} check-config; fi
         '';
       } // lib.optionalAttrs config.burrow.events.enable {
-        # What starts every handler's pass: down, nothing on GitHub moves anything here.
-        events = "systemctl -q is-active burrow-events.service";
+        # What starts every handler's pass: required while the train layer is
+        # on, and the switch daemon itself must stay up at every level.
+        events = let
+          settings = "${config.burrow.settings.command} ${config.burrow.settings.file}";
+        in ''
+          systemctl -q is-active burrow-pipeline.service || exit 1
+          status=$(${settings} pipeline status) || exit 1
+          layers=''${status##*$'\n'}
+          case "$layers" in
+            "Layers: train on,"*) systemctl -q is-active burrow-events.service ;;
+            "Layers: train off,"*) ;;
+            *) exit 1 ;;
+          esac
+        '';
       } // lib.optionalAttrs (config.burrow.claude.enable or false) {
         # As the user, the way the operator runs it (runuser is root's only).
         claude = ''
