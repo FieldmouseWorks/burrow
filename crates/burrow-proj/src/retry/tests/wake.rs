@@ -188,6 +188,15 @@ fn a_large_prune_wakes_the_watcher_a_few_times_at_most() {
         ] {
             fs::write(job.dir.join(name), text).unwrap();
         }
+        std::fs::File::options()
+            .write(true)
+            .open(job.dir.join("1.outcome"))
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::try_from(ended).unwrap()),
+            )
+            .unwrap();
         crate::ask::ensure(&job).unwrap();
         fs::write(
             crate::ask::host_path(&job, "history"),

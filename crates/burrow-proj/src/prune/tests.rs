@@ -75,6 +75,14 @@ fn ended(r: &Rig, started: i64, ended: i64) -> String {
     fs::write(job.dir.join("engine-home/deep/big"), "bytes").unwrap();
     crate::ask::ensure(&job).unwrap();
     let end = now() - ended * DAY;
+    fs::File::options()
+        .write(true)
+        .open(job.dir.join("1.outcome"))
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(end).unwrap()),
+        )
+        .unwrap();
     fs::write(
         crate::ask::host_path(&job, "history"),
         format!(
@@ -596,4 +604,18 @@ fn unreadable_control_aside_preserves_prune_marker_for_retry() {
     pass_now(&r);
     assert!(!r.cfg.jobs.join(ASIDE).join(&id).exists());
     assert!(!control_aside.join(&id).exists());
+}
+
+#[test]
+fn newer_turn_marker_beats_stale_history_end() {
+    let r = rig();
+    let id = ended(&r, 20, 19);
+    let job = Job::new(&r.cfg, &id);
+    fs::write(job.dir.join("turns"), "2\n").unwrap();
+    fs::write(job.dir.join("2.outcome"), "done\n").unwrap();
+
+    let report = pass_now(&r);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.kept.get(&Why::Recent), Some(&1));
+    assert!(r.cfg.jobs.join(&id).is_dir());
 }
