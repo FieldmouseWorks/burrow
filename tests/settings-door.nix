@@ -35,7 +35,7 @@ in pkgs.testers.runNixOSTest {
   # switch-to-configuration with an overlay.
   node.pkgsReadOnly = false;
   nodes.machine = { config, lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.updates ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; }) ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.updates ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; }) ];
     burrow.claude.package = pkgs.hello;
     burrow.events = { host = "example.org"; secretFile = "/run/secrets/webhook"; };
     burrow.autoland = {

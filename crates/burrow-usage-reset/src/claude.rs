@@ -39,6 +39,12 @@ pub fn settle_refresh_lock() {
     refresh_lock::settle_on(refresh_lock::folder().as_deref());
 }
 
+/// Record the pipeline switch path so shutdown distinguishes a pipeline stop
+/// (`< jobs`) from a normal stop while `jobs` is active.
+pub fn set_pipeline(path: PathBuf) {
+    refresh_lock::set_pipeline(path);
+}
+
 /// How long Claude Code has to answer, or to show the next screen.
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the debug log is looked at while waiting on it.

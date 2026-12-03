@@ -187,11 +187,11 @@ mod tests {
         let outbox = record.with_file_name("outbox");
         let cfg: Config = serde_json::from_value(json!({
             "deliveries": false,
-            "kickPort": 0,
+            "kickPort": 0, "pipeline": "",
             "landing": {"record": record, "forward": forward, "outbox": outbox},
             "handlers": {
-                "autoland": {"events": ["pull_request", "push"], "unit": "autoland", "landing": true},
-                "inbox": {"events": ["pull_request"], "unit": "proj-inbox"},
+                "autoland": {"events": ["pull_request", "push"], "unit": "autoland", "layer": "essential", "landing": true},
+                "inbox": {"events": ["pull_request"], "unit": "proj-inbox", "layer": "essential"},
             },
         }))
         .unwrap();
@@ -560,8 +560,8 @@ mod tests {
     #[test]
     fn no_landing_config_is_the_steward_everywhere() {
         let cfg: Config = serde_json::from_value(json!({
-            "deliveries": false, "kickPort": 0,
-            "handlers": {"autoland": {"events": ["push"], "unit": "autoland", "landing": true}},
+            "deliveries": false, "kickPort": 0, "pipeline": "",
+            "handlers": {"autoland": {"events": ["push"], "unit": "autoland", "layer": "essential", "landing": true}},
         }))
         .unwrap();
         let cfg = cfg.wire();

@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use burrow_settings::pipeline::{Level, seed};
 use serde_json::{Value, json};
 
 fn sweep() -> &'static str {
@@ -370,6 +371,7 @@ impl Machine {
             "owner": "Sam", "settled": "review-settled", "steward": self.steward, "app": app,
             "renovate": self.renovate,
             "renovateRun": 7200, "held": ["hold", "needs-owner"],
+            "pipeline": self.path("pipeline.json"),
             "tools": {"gh": b.join("gh"), "git": b.join("git"), "proj": b.join("proj"),
                       "notify": b.join("notify"), "lockWait": b.join("lock-wait")},
         });
@@ -380,6 +382,10 @@ impl Machine {
         }
         if let Some(flow) = &self.flow {
             config["flow"] = json!(flow);
+        }
+        // The pipeline at `jobs`, unless a test set it first.
+        if !self.path("pipeline.json").exists() {
+            seed(&self.path("pipeline.json"), Level::Jobs).unwrap();
         }
         let path = self.path("config.json");
         fs::write(&path, config.to_string()).unwrap();

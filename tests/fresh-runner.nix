@@ -55,7 +55,7 @@ pkgs.testers.runNixOSTest {
   name = "fresh-runner";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.dispatch ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.dispatch ];
     users.users.dev.isNormalUser = true;
     environment.systemPackages = [ (pkgs.writeShellScriptBin "machine-tool" "exit 0") ];
     burrow.dispatch = {

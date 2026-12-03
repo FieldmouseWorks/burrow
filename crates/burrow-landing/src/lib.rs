@@ -117,7 +117,9 @@ pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let configured = settings.landing_owners()?;
     let admission = settings.snapshot()?;
-    let allowed = |repo: &str| admission.decision(repo).allowed;
+    // The repo's own setting: the level gates conaryd by its layer and its
+    // machine pause, never by taking repos off its events file.
+    let allowed = |repo: &str| admission.repo_allowed(repo);
     let mut record = Record::read(&path)?;
     let template: Option<Runtime> = cfg
         .conaryd
@@ -196,7 +198,7 @@ pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
         .repos
         .iter()
         .filter(|(_, h)| h.lands(Owner::Conaryd))
-        .filter_map(|(repo, _)| admission.decision(repo).retry_at)
+        .filter_map(|(repo, _)| admission.repo_retry_at(repo))
         .filter_map(|t| u64::try_from(t).ok())
         .min();
     book_wake(cfg, wake_at)?;

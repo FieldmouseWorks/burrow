@@ -293,8 +293,10 @@ let
       inherit (cfg.renovate) owners;
       ghToken = "${tools.gh-token}/bin/gh-token";
     };
-    # Renovate merges only where conaryd doesn't land.
+    # Renovate merges only where the record names the steward.
     landing = landingRecord;
+    # Below `jobs` a run does nothing.
+    pipeline = config.burrow.pipeline.file;
     # A full run as the user leaves out the repos it may not merge in.
     inherit (renovateSettings) autodiscoverFilter;
     tools = {
@@ -321,6 +323,7 @@ let
     # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
     steward = null;
     landing = landingRecord;
+    pipeline = config.burrow.pipeline.file;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.
@@ -686,6 +689,10 @@ in
       '';
 
       systemd.services.${update} = {
+        # Automatic runs belong to the train layer so lowering the pipeline
+        # stops an in-flight run and blocks queued starts; the hand-run
+        # HOST-update command stays essential.
+        burrow.pipeline.layer = "train";
         after = online.after ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         wants = online.wants ++ lib.optionals config.burrow.evalReserve.enable [ "burrow-eval-reserve.service" ];
         description = "Update the system: bump, build, test, switch, confirm";
@@ -706,6 +713,8 @@ in
           # systemd forgets an extended timeout at each daemon-reload, the
           # run's own switch's included (tests/update-limit.nix).
           TimeoutStartSec = "infinity";
+          # Bound stopping an in-flight run when lowering the pipeline below train.
+          TimeoutStopSec = "30s";
           Nice = 10;
         };
       };
@@ -753,6 +762,7 @@ in
     (lib.mkIf cfg.advisories.enable {
       environment.systemPackages = [ advisoryWatch pkgs.vulnix pkgs.osv-scanner ];
       systemd.services.advisory-watch = online // {
+        burrow.pipeline.layer = "jobs";
         description = "Look for new vulnerabilities in what the system and its projects run";
         # A switch leaves a running one be (see burrow.switch's check).
         restartIfChanged = false;
@@ -763,7 +773,9 @@ in
           Nice = 10;
         };
       };
+      burrow.timerReason.advisory-watch = "advisories are published elsewhere, with no event that reaches this machine";
       systemd.timers.advisory-watch = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnBootSec = "20min";
@@ -777,13 +789,16 @@ in
       environment.systemPackages = [ firmwareCheck ];
       services.fwupd.enable = true;
       systemd.services.firmware-check = online // {
+        burrow.pipeline.layer = "essential";
         description = "Look for firmware updates (installing them is the owner's call)";
         serviceConfig = {
           Type = "oneshot";
           ExecStart = lib.getExe firmwareCheck;
         };
       };
+      burrow.timerReason.firmware-check = "vendors publish firmware with no event that reaches this machine";
       systemd.timers.firmware-check = {
+        burrow.pipeline.layer = "essential";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnCalendar = "daily";
@@ -792,13 +807,16 @@ in
         };
       };
       systemd.services.firmware-review = {
+        burrow.pipeline.layer = "jobs";
         description = "Monthly look at vendor firmware that LVFS doesn't carry";
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "${lib.getExe firmwareCheck} --review";
         };
       };
+      burrow.timerReason.firmware-review = "a review of what the daily check found, on a day the owner chose";
       systemd.timers.firmware-review = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnCalendar = "monthly";
@@ -868,6 +886,7 @@ in
       # (renovate@) the one its instance names. One at a time, however
       # started: they share the clones.
       systemd.services = lib.genAttrs [ "renovate" "renovate@" ] (name: online // {
+        burrow.pipeline.layer = "jobs";
         description = if name == "renovate" then "Renovate: dependency PRs for every repo" else "Renovate: dependency PRs for %I";
         environment = {
           RENOVATE_CONFIG_FILE = renovateConfig;
@@ -883,6 +902,7 @@ in
           Nice = 10;
         };
       }) // lib.genAttrs [ "renovate-sweep" "renovate-sweep@" ] (name: {
+        burrow.pipeline.layer = "jobs";
         description = "Hand stuck Renovate PRs to a Claude job${lib.optionalString (name == "renovate-sweep@") " (%I)"}";
         # The full one sees what the full Renovate pass left; both read the
         # flow's live configs for repos conaryd lands.
@@ -900,6 +920,7 @@ in
         # (autoland/shadow.nix) and runs this each time it starts. Not
         # RemainAfterExit: a key deleted since is made again.
         renovate-sweep-key = {
+          burrow.pipeline.layer = "train";
           description = "Make renovate-sweep's seal key, if it has none";
           serviceConfig = {
             Type = "oneshot";
@@ -919,22 +940,23 @@ in
 
     (lib.mkIf cfg.rustup.enable {
       # Rust toolchains live in ~/.rustup, outside Nix; keep them current.
-      systemd.user.services.rustup-update = {
+      systemd.services.rustup-update = online // {
+        burrow.pipeline.layer = "jobs";
         description = "rustup update";
-        unitConfig = {
-          ConditionUser = user;
-          ConditionPathIsDirectory = "%h/.rustup/toolchains";
-        };
+        unitConfig.ConditionPathIsDirectory = "${account.home}/.rustup/toolchains";
         path = [ pkgs.rustup ];
         serviceConfig = {
           Type = "oneshot";
+          User = user;
           ExecStart = "${pkgs.rustup}/bin/rustup update";
           Nice = 10;
+          TimeoutStopSec = "30s";
         };
       };
-      systemd.user.timers.rustup-update = {
+      burrow.timerReason.rustup-update = "rustup publishes toolchains upstream with no event that reaches this machine";
+      systemd.timers.rustup-update = {
+        burrow.pipeline.layer = "jobs";
         wantedBy = [ "timers.target" ];
-        unitConfig.ConditionUser = user;
         timerConfig = {
           OnCalendar = "daily";
           Persistent = true;

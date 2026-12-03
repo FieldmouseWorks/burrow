@@ -399,6 +399,7 @@ dependencies = [
 name = "burrow-backup"
 version = "0.0.0"
 dependencies = [
+ "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
  "rustix",
@@ -792,6 +793,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-door",
  "burrow-github",
+ "burrow-settings",
  "jiff 1.0.3",
  "serde",
  "serde_json",
@@ -905,6 +907,7 @@ dependencies = [
  "burrow-github",
  "burrow-process",
  "burrow-producer",
+ "burrow-settings",
  "burrow-test",
  "conary-core",
  "conary-github",
@@ -1002,9 +1005,11 @@ dependencies = [
  "burrow-door",
  "burrow-github",
  "burrow-grants",
+ "burrow-process",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1070,6 +1075,7 @@ dependencies = [
 name = "burrow-usage-reset"
 version = "0.0.0"
 dependencies = [
+ "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",
  "rustix",

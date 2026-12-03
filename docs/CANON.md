@@ -159,8 +159,8 @@ that builds the check where none exists today.
 | I1 | **One full-stop switch, turned on in layers.** One persisted level says which layers may run. Every unit is in exactly one layer or is `essential`. `off` stops every pipeline unit and every machine-account GitHub write within 120 s, and touches no essential. | S4 | Added in P1: `burrow.pipeline.layer` on every unit with an evaluation check that none is unclassified, and a VM test that walks the levels both ways with the revert timer still armed at `off`. |
 | I2 | **Resource and concurrency admission.** Every evaluation, build, VM test, cargo run and model session counts against one budget held by S3. Peak evaluation memory is reserved per evaluation started, never sampled. `max-jobs × cores ≤ threads`. | S3 | Today: the cpu and proj-slots checks. Added in P1: an evaluation-budget VM test (burrow#1681), the toplevel through heavy (burrow#1607). |
 | I3 | **Crash safety, bounded state, no stale locks.** Every lock is a flock the kernel releases, waited on with a bound. Every record is written and synced before the act it records. Every store has retention. A restarted producer or broker re-adopts its live runs. | each store's owner | Today: Conary's persistence tests, the switch's revert tests. Added in P2: a producer-restart VM test, proj retention, a size watch on the update state. |
-| I4 | **Event-driven.** No timer without an owner and a stated reason. Every change wakes its reader. An idle pass costs O(live), never O(history). | each unit's owner | Today: the house `timers` rule on every PR, and a warning for a Nix timer that adds no `timerReason`. Added in P1: every timer carries `burrow.timerReason`, checked at evaluation against an allow list, and an idle-CPU gate. |
-| I5 | **Fail-closed evidence and reads.** Only attested check runs and producer-signed statements count; a status never stands in for one. A read that fails is unknown, never green. An unreadable level, pause or landing record means stop. A reviewer that errors posts nothing. | S1, S2, S4 | Today: Conary's flow and reuse tests; an unreadable pause stops every flow decision. Added in P1: an unreadable level reads as `off`, in the switch's VM test; a missing landing record holds Renovate. |
+| I4 | **Event-driven.** No timer without an owner and a stated reason. Every change wakes its reader. An idle pass costs O(live), never O(history). | each unit's owner | Today: the house `timers` rule on every PR, and every timer a burrow module declares carries `burrow.timerReason`, checked at evaluation (modules/pipeline.nix). Added in P1: an idle-CPU gate. |
+| I5 | **Fail-closed evidence and reads.** Only attested check runs and producer-signed statements count; a status never stands in for one. A read that fails is unknown, never green. An unreadable level, pause or landing record means stop. A reviewer that errors posts nothing. | S1, S2, S4 | Today: Conary's flow and reuse tests; an unreadable pause stops every flow decision; an unreadable level reads as `off`, in the switch's VM test (`checks.pipeline-switch`); a missing landing record holds Renovate. |
 | I6 | **Bounded loops.** Two review passes, at most two fix rounds, three strikes, two lost jobs, one uncertain recovery. A loop that runs out goes to the judge or files an issue. Only R2 or a one-way door waits on the owner. | S1 | Today: the flow's rounds, strikes and deadlines. Added in P2: Conary simulation tests of the two-pass shape (burrow#1695). |
 | I7 | **One set of pins.** burrow and the machine's flake hold the same nixpkgs and rust-overlay revisions; one Conary revision feeds both the crates and the package; one git; pinned CI versions. | S5 | Today: the one-git, ledger-pin and proof-producer checks. Added in P1: a machine-flake check that fails when the lock revisions differ. |
 | I8 | **One owner per rule.** A PR that gives a rule its owner deletes the copies it replaces, and every crate names its owner in §1. | all | Today: [burrow-house's canon test](../crates/burrow-house/tests/canon.rs) and the reviewers' house rules. |
@@ -217,13 +217,20 @@ that builds the check where none exists today.
   the steward's handover half of the landing record, and the landing
   backstop timer (the hold books its own wake at its deadline).
 
-**Today**, until P1, a full stop takes three levers, each documented where
-it lives: `settings pause OWNER/REPO` for every repo ([settings.md](settings.md)),
-the flow's own `cn flow pause OWNER/REPO --reason TEXT` (run as the flow's
-user with the flow's data directory: as anyone else it writes a pause the
-flow never reads), and `proj usage hold` for new engine turns. Units still
-have to be stopped by hand. Hand landing is the owner's, or the operator's
-under standing authority.
+**Today** the level, its targets and two of the chokepoints are in:
+`settings pipeline LEVEL|stop|start|status` and the door's `pipeline ...`
+set and read it ([settings.md](settings.md)); the essential `burrow-pipeline`
+unit ([modules/pipeline.nix](../modules/pipeline.nix)) applies it at boot and
+at each change, writing the flow's machine pause (`cn flow pause --all`) on a
+drop below `train`; and every unit a burrow module declares names its layer,
+checked at evaluation. The actors' entry checks are in for the events
+handlers, settings' admission decision, proj's watcher, Renovate, the
+producers (the fix broker's re-adopted jobs included), the judge, the usage
+reset, the ledger door, and backup's and the watchdog's jobs. Not yet:
+Conary's own side (a plugin whose layer is off read as `no_plugin`, `cn
+train`'s check) and the retirements. A machine first deployed with the switch
+is `off` until `settings pipeline LEVEL` turns it on. Hand landing is the
+owner's, or the operator's under standing authority.
 
 ## 3. The four loops
 

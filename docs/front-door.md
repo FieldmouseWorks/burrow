@@ -60,8 +60,8 @@ own, say), in seconds and without starting a Claude.
     include Renovate's full pass (`renovate.service`) and repository passes
     (`renovate@*.service`), so jobs can diagnose their failed runs.
   - `queue`: `proj status`
-  - `settings`: `settings show`, the policy in force: what may run, what's
-    paused, and who lands each repo. Read-only; changing it is the settings
+  - `settings`: `settings show`, the policy in force: the pipeline's level,
+    what may run, what's paused, and who lands each repo. Read-only; changing it is the settings
     door's ([settings.md](settings.md))
   - `deployed`: the running and booted systems, the generation, the inputs'
     revisions, and what `HOST-update` last found live

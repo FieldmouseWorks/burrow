@@ -18,7 +18,7 @@ pkgs.testers.runNixOSTest {
   name = "backup";
 
   nodes.machine = { pkgs, ... }: {
-    imports = [ self.nixosModules.backup ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.backup ];
     environment.systemPackages = [ pkgs.restic pkgs.jq pkgs.e2fsprogs ];
     virtualisation.emptyDiskImages = [ 2048 ];
     virtualisation.memorySize = 2048;

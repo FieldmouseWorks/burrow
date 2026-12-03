@@ -306,6 +306,7 @@ in
     };
     tmpfiles = lib.optionalAttrs on { ${live}.d = { mode = "0755"; user = renderUnit; group = renderUnit; }; };
     services = lib.optionalAttrs on { ${renderUnit} = {
+      burrow.pipeline.layer = "train";
       description = "autoland: render the flow's configs with each role's live choice";
       wantedBy = [ "multi-user.target" ];
       # No start limit: a few role changes in a row are a few starts, and
@@ -322,6 +323,7 @@ in
       };
     }; };
     paths = lib.optionalAttrs on { ${renderUnit} = {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig.PathChanged = [ rolesFile ];
     }; };
@@ -333,6 +335,7 @@ in
     again = seals ? major-seal;
   in {
     paths = lib.optionalAttrs again { ${keysAgain} = {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig = { PathChanged = [ seals.major-seal ]; Unit = "${keysAgain}.service"; };
     }; };
@@ -341,6 +344,7 @@ in
       # on the new key: conaryd's and the shadow's, which read it at each
       # pass anyway. Nothing when it isn't up: its start takes the key.
       ${keysAgain} = {
+        burrow.pipeline.layer = "train";
         description = "autoland: the flow's seal keys, taken again for renovate-sweep's new one";
         serviceConfig = {
           Type = "oneshot";
@@ -348,6 +352,7 @@ in
         };
       };
     } // lib.optionalAttrs (seals != { }) { ${keysUnit} = {
+      burrow.pipeline.layer = "train";
       description = "autoland: the flow's seal keys, for its controller alone";
       wantedBy = [ "multi-user.target" ];
       # renovate-sweep's key made, if it has none, before it's taken.

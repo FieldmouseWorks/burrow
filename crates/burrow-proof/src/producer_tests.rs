@@ -173,7 +173,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn config(d: &Path) -> Config {
     serde_json::from_value(json!({
-        "socket": d.join("producer.sock"), "controller": "flow",
+        "socket": d.join("producer.sock"), "controller": "flow", "pipeline": "",
         "producer": PRODUCER, "credential": "proof-key",
         "flow": d.join("flow"), "gh": "gh", "git": "git",
         "github": format!("file://{}", d.join("github").display()),
@@ -284,7 +284,8 @@ impl Rig {
     /// Serve `n` connections in the background.
     fn serve(&self, n: usize) -> thread::JoinHandle<()> {
         let me = Controller(rustix::process::getuid().as_raw());
-        let server = Server::bind(&self.cfg.socket, me).unwrap();
+        let server =
+            Server::bind(&self.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
         let producer = self.producer.clone();
         thread::spawn(move || {
             let handler = |r: Request, w: &Work| producer.handle(r, w);
@@ -1431,7 +1432,7 @@ fn concurrent_build_prepares_for_one_repo_serialize_and_abandon_cleanly() {
         s.ends = [Ended::Exited(PASSED), Ended::Exited(PASSED)].into();
     }
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let server = Server::bind(&r.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let producer = r.producer.clone();
     thread::spawn(move || {
         let _ = server.serve(move |req: Request, w: &Work| producer.handle(req, w));
@@ -1543,7 +1544,7 @@ fn concurrent_fetches_for_same_repo_serialize_mirror_init() {
         .unwrap(),
     );
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&cfg.socket, me).unwrap();
+    let server = Server::bind(&cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let served = producer.clone();
     thread::spawn(move || {
         let _ = server.serve(move |req: Request, w: &Work| served.handle(req, w));
@@ -1634,7 +1635,7 @@ fn run_evidence_is_retained_until_strike_persists_and_reconcile_recounts_it() {
     // up runs/<id> once each strike is saved on disk.
     r.script(&vec![Ended::Exited(BROKE); (strikes::LIMIT - 1) as usize]);
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let server = Server::bind(&r.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let served_p = restarted.clone();
     let t = thread::spawn(move || {
         let handler = |req: Request, w: &Work| served_p.handle(req, w);
@@ -1726,7 +1727,7 @@ fn prepare_evidence_is_retained_on_strike_failure_and_cleaned_when_saved() {
     // run folder immediately after saving the strike.
     r.script(&[Ended::Exited(BROKE)]);
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let server = Server::bind(&r.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let served_p = restarted.clone();
     let t = thread::spawn(move || {
         let handler = |req: Request, w: &Work| served_p.handle(req, w);
@@ -1919,6 +1920,7 @@ fn reconcile_clears_strikes_and_does_not_count_published_run_folder() {
     let server = Server::bind(
         &r.cfg.socket,
         Controller(rustix::process::getuid().as_raw()),
+        burrow_producer::serve::Gate::open(),
     )
     .unwrap();
     let served_p = restarted.clone();
@@ -2339,7 +2341,7 @@ fn reconcile_preserves_strike_from_earlier_started_in_flight_run_after_failed_cl
     let gate = Arc::new(Gate::default());
     r.units.0.lock().unwrap().gate = Some(gate.clone());
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let server = Server::bind(&r.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let producer = r.producer.clone();
     thread::spawn(move || {
         let _ = server.serve(move |req: Request, w: &Work| producer.handle(req, w));
@@ -2430,7 +2432,7 @@ fn reconcile_preserves_strike_from_earlier_started_in_flight_run_after_failed_cl
 
 fn ask_producer(producer: Arc<Producer>, cfg: &Config, req: Value) -> Result<Value, String> {
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&cfg.socket, me).unwrap();
+    let server = Server::bind(&cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let served = thread::spawn(move || {
         server.once(&|r, w| producer.handle(r, w)).unwrap();
     });
@@ -2770,7 +2772,7 @@ fn reconcile_preserves_later_strike_when_committed_patch_fails_under_broke_error
     r.script(&[Ended::Exited(PASSED), Ended::Broke("oom".into())]);
 
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&r.cfg.socket, me).unwrap();
+    let server = Server::bind(&r.cfg.socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let served = producer.clone();
     thread::spawn(move || {
         let _ = server.serve(move |req: Request, w: &Work| served.handle(req, w));

@@ -298,6 +298,15 @@ pub fn serve(
                 refresh();
                 continue;
             }
+            // Below its layer it's spent too, however it was asked for: a
+            // level raised again kicks a full pass (modules/events.nix'
+            // switched units start with their layer's target).
+            if let Some(why) = h.held() {
+                eprintln!("{name}: {pass} skipped: {why}");
+                line.done(&pass, true, now());
+                refresh();
+                continue;
+            }
             let unit = h.unit(&pass);
             // One already running (from before this service started, say)
             // began before this pass was due, and asking for it again only
@@ -779,6 +788,32 @@ mod tests {
             *fake.started.borrow(),
             ["autoland.service", "autoland.service"]
         );
+    }
+
+    // Below its layer no pass starts, however it came due, and it's spent:
+    // the level's raise kicks a full pass. At its layer it runs again.
+    #[test]
+    fn below_its_layer_nothing_starts() {
+        use burrow_settings::pipeline::{Layer, Level, seed};
+        let (dir, mut h, fake) = setup();
+        h.layer = Layer::Jobs;
+        h.pipeline = dir.path().join("pipeline.json");
+        // No gap between passes: each round's are due at once.
+        let line = Line::new(0.0);
+        for level in [None, Some(Level::Review)] {
+            if let Some(level) = level {
+                seed(&h.pipeline, level).unwrap();
+            }
+            line.event(Pass::Full, -100.0);
+            line.event(Pass::repo("sam/r"), -100.0);
+            serve("autoland", &h, &line, &ALONE, &fake, true, || {});
+            assert!(fake.started.borrow().is_empty(), "{level:?}");
+            assert!(line.due().is_empty(), "{level:?}");
+        }
+        seed(&h.pipeline, Level::Jobs).unwrap();
+        line.event(Pass::Full, -100.0);
+        serve("autoland", &h, &line, &ALONE, &fake, true, || {});
+        assert_eq!(*fake.started.borrow(), ["autoland.service"]);
     }
 
     // A pass that failed (killed at its timeout, say) runs again a minute

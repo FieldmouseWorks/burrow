@@ -52,6 +52,13 @@ pub struct Door<'a> {
     pub what: &'a str,
 }
 
+/// The door's open issues, and the etag to ask again with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub issues: Vec<Issue>,
+    pub etag: Option<String>,
+}
+
 /// One open issue at the door, as its list gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -64,21 +71,46 @@ pub struct Issue {
 impl Door<'_> {
     /// The open issues with the label, oldest first: PRs aren't issues.
     pub fn issues(&self, api: &mut dyn Api) -> Result<Vec<Issue>, Error> {
+        Ok(self
+            .issues_since(api, None)?
+            .map_or_else(Vec::new, |l| l.issues))
+    }
+
+    /// [`Door::issues`], asked only if the list changed since the read that
+    /// gave ETAG: None when GitHub answers "not modified", which costs no
+    /// quota. The listing's own etag comes back only when it was one page,
+    /// since a later page's changes don't change the first's.
+    pub fn issues_since(
+        &self,
+        api: &mut dyn Api,
+        etag: Option<&str>,
+    ) -> Result<Option<Listing>, Error> {
         let repo = self.repo;
         let mut items = Vec::new();
-        let mut page = Some(format!(
+        let first = format!(
             "repos/{repo}/issues?state=open&labels={}&sort=created&direction=asc&per_page=100",
             encode(self.label)
-        ));
-        while let Some(path) = page {
-            let r = call(api, "GET", &path, None, None)?;
-            page = r.next(&path);
-            match r.json()? {
+        );
+        let r = call(api, "GET", &first, None, etag)?;
+        if r.status == 304 {
+            return Ok(None);
+        }
+        let mut page = r.next(&first);
+        let tag = page
+            .is_none()
+            .then(|| r.header("etag").map(str::to_owned))
+            .flatten();
+        let mut response = r;
+        loop {
+            match response.json()? {
                 Value::Array(more) => items.extend(more),
                 _ => return Err(format!("GitHub's list of {repo}'s issues isn't a list").into()),
             }
+            let Some(path) = page.take() else { break };
+            response = call(api, "GET", &path, None, None)?;
+            page = response.next(&path);
         }
-        Ok(items
+        let issues = items
             .iter()
             .filter(|i| i.get("pull_request").is_none())
             .filter_map(|i| {
@@ -92,7 +124,8 @@ impl Door<'_> {
                         .to_owned(),
                 })
             })
-            .collect())
+            .collect();
+        Ok(Some(Listing { issues, etag: tag }))
     }
 
     pub fn is_author(&self, id: Option<u64>) -> bool {

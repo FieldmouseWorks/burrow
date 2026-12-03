@@ -118,6 +118,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer;
         credential = "proof-key";
         flow = autoland.flowConfigs;
@@ -201,6 +203,7 @@ in
     systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
 
     systemd.services.autoland-proof = {
+      burrow.pipeline.layer = "proofs";
       description = "Conary's proof producer: the flow's proofs, run and signed";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each
@@ -226,6 +229,7 @@ in
     # One run's work: its exit, kept until the producer stops it, is the
     # verdict (crates/burrow-proof, work.rs).
     systemd.services."${worker}@" = {
+      burrow.pipeline.layer = "proofs";
       description = "A proof producer's run %i";
       # Its producer, which alone reads how it ended: a run outliving it
       # is no one's.

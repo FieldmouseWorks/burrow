@@ -36,6 +36,38 @@ fn waits() {
 // once; looked at again once the kicked pass has had time. Still stuck: one
 // Claude job, ahead of the line, in the machine's project, kicking the
 // watchdog when its turn ends. Moving again: forgotten.
+// Below `jobs` a stall the machine has (no repo's) starts no job, however
+// long it stands: once escalateAfter has passed, the owner hears instead.
+// A repo's isn't one at all then: its work is stopped on purpose.
+#[test]
+fn below_jobs_no_job_starts_and_the_owner_hears() {
+    let m = Machine::new();
+    let pipeline = &m.cfg.settings.as_ref().unwrap().pipeline;
+    burrow_settings::pipeline::seed(pipeline, burrow_settings::pipeline::Level::Review).unwrap();
+    m.write(
+        &m.steward,
+        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+        T,
+    );
+    let stuck = named(
+        "proj job homelab-3",
+        "turn 1 is running",
+        T - 3.0 * H,
+        T - MIN,
+    );
+    m.write(&m.line, json!({"homelab-3": stuck}), T);
+    let (_, stalls) = m.run(T);
+    assert_eq!(stalls.len(), 1, "{stalls:?}");
+    assert!(m.runs().is_empty());
+    m.run(T + RETRY);
+    assert!(m.runs().is_empty());
+    m.run(T + 7200.0);
+    assert!(m.runs().is_empty());
+    let got = m.escalated();
+    let [entry] = &got[..] else { panic!("{got:?}") };
+    assert_eq!(entry[0], ESCALATED);
+}
+
 #[test]
 fn kick_then_job() {
     let m = Machine::new();

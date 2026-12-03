@@ -36,6 +36,27 @@ pub const STOP_POLL: Duration = POLL;
 const EXTEND_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often `EXTEND_TIMEOUT_USEC` is resent while waiting out `.oauth_refresh.lock`.
 const EXTEND_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum lock wait when `SIGTERM` arrives under a pipeline stop (`< jobs`),
+/// keeping shutdown inside the unit's 30s `TimeoutStopSec` budget.
+const PIPELINE_STOP_BUDGET: Duration = Duration::from_secs(20);
+
+static PIPELINE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Record the pipeline switch path so shutdown can tell a `jobs` stop apart
+/// from a pipeline stop (`< jobs`).
+pub fn set_pipeline(path: PathBuf) {
+    let _ = PIPELINE.set(path);
+}
+
+fn pipeline_stop_budget() -> Option<Duration> {
+    stopping()
+        .then(|| PIPELINE.get())
+        .flatten()
+        .filter(|p| {
+            burrow_settings::pipeline::admit(p, burrow_settings::pipeline::Layer::Jobs).is_err()
+        })
+        .map(|_| PIPELINE_STOP_BUDGET)
+}
 
 struct Extender<'a> {
     last: Option<Duration>,
@@ -166,7 +187,15 @@ pub fn stop(
         last: None,
         notify: &mut noop,
     };
-    stop_limit(process, held, elapsed, Some(LONGEST), sleep, &mut extender)
+    stop_limit(
+        process,
+        held,
+        elapsed,
+        Some(LONGEST),
+        sleep,
+        &mut extender,
+        &mut || None,
+    )
 }
 
 fn stop_limit(
@@ -176,6 +205,7 @@ fn stop_limit(
     limit: Option<Duration>,
     sleep: &mut dyn FnMut(Duration),
     extender: &mut Extender<'_>,
+    stop_budget: &mut dyn FnMut() -> Option<Duration>,
 ) -> Stopped {
     loop {
         if process.exited() {
@@ -193,10 +223,13 @@ fn stop_limit(
             Pause::Failed => {}
         }
         let now = elapsed();
-        if limit.is_some_and(|bound| now >= bound) {
+        let budget = stop_budget();
+        if budget.is_some_and(|b| now >= b) || limit.is_some_and(|b| now >= b) {
             return Stopped::Left;
         }
-        extender.beat(now);
+        if budget.is_none() {
+            extender.beat(now);
+        }
         sleep(POLL);
     }
 }
@@ -204,7 +237,8 @@ fn stop_limit(
 /// Stop `process` without returning while it is still running inside the unit:
 /// try up to `LONGEST`, report once via `on_bound` if the lock outlasts that
 /// bound, extend systemd's stop timeout periodically while waiting, and wait
-/// until the lock clears or `process` exits.
+/// until the lock clears or `process` exits (unless a pipeline stop budget
+/// expires first).
 fn stop_until_safe(
     process: &mut dyn Process,
     held: &mut dyn FnMut() -> bool,
@@ -212,15 +246,33 @@ fn stop_until_safe(
     sleep: &mut dyn FnMut(Duration),
     on_bound: &mut dyn FnMut(),
     extend: &mut dyn FnMut(),
+    stop_budget: &mut dyn FnMut() -> Option<Duration>,
 ) -> Stopped {
     let mut extender = Extender {
         last: None,
         notify: extend,
     };
-    match stop_limit(process, held, elapsed, Some(LONGEST), sleep, &mut extender) {
+    match stop_limit(
+        process,
+        held,
+        elapsed,
+        Some(LONGEST),
+        sleep,
+        &mut extender,
+        stop_budget,
+    ) {
+        Stopped::Left if stop_budget().is_some() => Stopped::Left,
         Stopped::Left => {
             on_bound();
-            stop_limit(process, held, elapsed, None, sleep, &mut extender)
+            stop_limit(
+                process,
+                held,
+                elapsed,
+                None,
+                sleep,
+                &mut extender,
+                stop_budget,
+            )
         }
         done => done,
     }
@@ -232,13 +284,17 @@ fn settle_limit(
     limit: Option<Duration>,
     sleep: &mut dyn FnMut(Duration),
     extender: &mut Extender<'_>,
+    stop_budget: &mut dyn FnMut() -> Option<Duration>,
 ) -> bool {
     while held() {
         let now = elapsed();
-        if limit.is_some_and(|bound| now >= bound) {
+        let budget = stop_budget();
+        if budget.is_some_and(|b| now >= b) || limit.is_some_and(|b| now >= b) {
             return false;
         }
-        extender.beat(now);
+        if budget.is_none() {
+            extender.beat(now);
+        }
         sleep(POLL);
     }
     true
@@ -256,26 +312,44 @@ pub fn settle(
         last: None,
         notify: &mut noop,
     };
-    settle_limit(held, elapsed, Some(LONGEST), sleep, &mut extender)
+    settle_limit(
+        held,
+        elapsed,
+        Some(LONGEST),
+        sleep,
+        &mut extender,
+        &mut || None,
+    )
 }
 
 /// Wait until the lock clears, reporting once via `on_bound` if it outlasts
-/// `LONGEST` and extending systemd's stop timeout while waiting, so the unit
-/// never finishes or is SIGKILLed while the refresh is still running.
+/// `LONGEST` and extending systemd's stop timeout while waiting, unless a
+/// pipeline stop budget is in force.
 fn settle_until_free(
     held: &mut dyn FnMut() -> bool,
     elapsed: &mut dyn FnMut() -> Duration,
     sleep: &mut dyn FnMut(Duration),
     on_bound: &mut dyn FnMut(),
     extend: &mut dyn FnMut(),
+    stop_budget: &mut dyn FnMut() -> Option<Duration>,
 ) {
     let mut extender = Extender {
         last: None,
         notify: extend,
     };
-    if !settle_limit(held, elapsed, Some(LONGEST), sleep, &mut extender) {
+    if !settle_limit(
+        held,
+        elapsed,
+        Some(LONGEST),
+        sleep,
+        &mut extender,
+        stop_budget,
+    ) {
+        if stop_budget().is_some() {
+            return;
+        }
         on_bound();
-        let _ = settle_limit(held, elapsed, None, sleep, &mut extender);
+        let _ = settle_limit(held, elapsed, None, sleep, &mut extender, stop_budget);
     }
 }
 
@@ -314,6 +388,7 @@ impl Process for Child {
 pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
     let start = Instant::now();
     let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
+    let mut budget = pipeline_stop_budget;
     let stopped = stop_until_safe(
         child,
         &mut || held(folder, SystemTime::now()),
@@ -326,14 +401,23 @@ pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
             )
         },
         &mut extend,
+        &mut budget,
     );
     match stopped {
         Stopped::Exited | Stopped::Killed => {
             let _ = child.wait();
+            stopped
         }
-        Stopped::Left => unreachable!("stop_until_safe only returns exited or killed"),
+        Stopped::Left => {
+            eprintln!(
+                "Pipeline stop budget ({}s) reached while waiting on refresh lock: terminating child",
+                PIPELINE_STOP_BUDGET.as_secs()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            Stopped::Killed
+        }
     }
-    stopped
 }
 
 /// [`settle_until_free`] on the lock in `folder`, on the clock: after our tmux
@@ -342,6 +426,7 @@ pub fn stop_child(child: &mut Child, folder: Option<&Path>) -> Stopped {
 pub fn settle_on(folder: Option<&Path>) {
     let start = Instant::now();
     let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
+    let mut budget = pipeline_stop_budget;
     settle_until_free(
         &mut || held(folder, SystemTime::now()),
         &mut || start.elapsed(),
@@ -353,6 +438,7 @@ pub fn settle_on(folder: Option<&Path>) {
             )
         },
         &mut extend,
+        &mut budget,
     );
 }
 
@@ -376,7 +462,10 @@ mod linux_proc {
     use rustix::io::Errno;
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 
-    use super::{EXTEND_TIMEOUT, LONGEST, Pause, Process, held, parse_proc_stat, stop_until_safe};
+    use super::{
+        EXTEND_TIMEOUT, LONGEST, PIPELINE_STOP_BUDGET, Pause, Process, Stopped, held,
+        parse_proc_stat, pipeline_stop_budget, stop_until_safe,
+    };
 
     fn proc_stat_raw(who: &str) -> Option<(char, i32)> {
         let text = fs::read_to_string(format!("/proc/{who}/stat")).ok()?;
@@ -518,7 +607,8 @@ mod linux_proc {
         let start = Instant::now();
         let mut proc = ExternalProcess::new(pid);
         let mut extend = || crate::notify::extend_timeout(EXTEND_TIMEOUT);
-        let _ = stop_until_safe(
+        let mut budget = pipeline_stop_budget;
+        if stop_until_safe(
             &mut proc,
             &mut || held(folder, SystemTime::now()),
             &mut || start.elapsed(),
@@ -530,7 +620,15 @@ mod linux_proc {
                 )
             },
             &mut extend,
-        );
+            &mut budget,
+        ) == Stopped::Left
+        {
+            eprintln!(
+                "Pipeline stop budget ({}s) reached while waiting on refresh lock: terminating tmux pane",
+                PIPELINE_STOP_BUDGET.as_secs()
+            );
+            proc.kill();
+        }
     }
 }
 
@@ -731,6 +829,7 @@ mod tests {
             &mut |d| clock.set(clock.get() + d),
             &mut || bound_calls.set(bound_calls.get() + 1),
             &mut || extend_times.push(clock.get()),
+            &mut || None,
         );
         assert_eq!(got, Stopped::Killed);
         assert_eq!(bound_calls.get(), 1);
@@ -754,6 +853,7 @@ mod tests {
             &mut |d| clock.set(clock.get() + d),
             &mut || bound_calls.set(bound_calls.get() + 1),
             &mut || extend_times.push(clock.get()),
+            &mut || None,
         );
         assert_eq!(bound_calls.get(), 1);
         assert!(clock.get() >= hold_for);
@@ -761,6 +861,43 @@ mod tests {
             extend_times,
             (0..8).map(|i| EXTEND_INTERVAL * i).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn pipeline_stop_budget_bounds_lock_wait_and_skips_timeout_extension() {
+        let mut fake = Fake::default();
+        fake.lock.set(true);
+        let clock = Cell::new(Duration::ZERO);
+        let bound_calls = Cell::new(0);
+        let mut extend_times = Vec::new();
+        let got = stop_until_safe(
+            &mut fake,
+            &mut || true,
+            &mut || clock.get(),
+            &mut |d| clock.set(clock.get() + d),
+            &mut || bound_calls.set(bound_calls.get() + 1),
+            &mut || extend_times.push(clock.get()),
+            &mut || Some(PIPELINE_STOP_BUDGET),
+        );
+        assert_eq!(got, Stopped::Left);
+        assert_eq!(bound_calls.get(), 0);
+        assert!(extend_times.is_empty());
+        assert_eq!(clock.get(), PIPELINE_STOP_BUDGET);
+
+        let settle_clock = Cell::new(Duration::ZERO);
+        let settle_bounds = Cell::new(0);
+        let mut settle_extends = Vec::new();
+        settle_until_free(
+            &mut || true,
+            &mut || settle_clock.get(),
+            &mut |d| settle_clock.set(settle_clock.get() + d),
+            &mut || settle_bounds.set(settle_bounds.get() + 1),
+            &mut || settle_extends.push(settle_clock.get()),
+            &mut || Some(PIPELINE_STOP_BUDGET),
+        );
+        assert_eq!(settle_bounds.get(), 0);
+        assert!(settle_extends.is_empty());
+        assert_eq!(settle_clock.get(), PIPELINE_STOP_BUDGET);
     }
 
     #[test]

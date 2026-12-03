@@ -23,17 +23,21 @@
 //! that never got Renovate going (its lock, its token) or couldn't be noted fails
 //! whatever the allowance.
 //!
-//! Renovate merges only where the steward lands: burrow-landing's record,
-//! read as each run of Renovate starts (holding the runs' lock), so a
-//! handover either way needs no deploy. In a repo the steward doesn't hold,
-//! a handover to or from it included, only conaryd moves the trunk: its run
-//! has merging forced off and BURROW_RENOVATE_NO_MERGE set, which
-//! Renovate's patched merges (patches/renovate-no-merge.patch) all ask, so
-//! it opens and updates PRs and merges none. A full run as the user leaves
-//! those repos out and gives each a run of its own. A record that can't be
-//! read lets no run merge, and fails the pass. burrow-landing hands a repo
-//! the steward lands over only while no run holds the lock, so a run reads
-//! the record only once it holds it, and never merges past it.
+//! Renovate runs only at the pipeline's `jobs` level (docs/CANON.md, The
+//! pipeline switch): below it a run, however it was started, does nothing.
+//!
+//! Renovate merges only where the record still names the steward:
+//! burrow-landing's record, read as each run of Renovate starts (holding
+//! the runs' lock), so a handover either way needs no deploy. Everywhere
+//! else (a repo the record doesn't list is nobody's, and a missing record
+//! lists none), a handover included, it merges nothing: its run has merging
+//! forced off and BURROW_RENOVATE_NO_MERGE set, which Renovate's patched
+//! merges (patches/renovate-no-merge.patch) all ask, so it opens and
+//! updates PRs and merges none. A full run as the user merges nothing and
+//! leaves the steward's repos out, giving each a run of its own. A record
+//! that can't be read lets no run merge, and fails the pass. burrow-landing
+//! hands a repo the steward lands over only while no run holds the lock, so
+//! a run reads the record only once it holds it, and never merges past it.
 //!
 //! It runs as the user; what it runs, it runs by path (`Config::tools`).
 
@@ -47,6 +51,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use burrow_settings::landing::{Owner, Record};
+use burrow_settings::pipeline::Layer;
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::{FdFlags, fcntl_setfd};
 use serde::Deserialize;
@@ -61,11 +66,23 @@ const NO_MERGE: &str = "BURROW_RENOVATE_NO_MERGE";
 enum Merges {
     /// Wherever it runs.
     Free,
-    /// Nowhere: its repo isn't the steward's, or the record can't be read.
+    /// Nowhere: its repo isn't the steward's, or the record can't be read
+    /// or isn't there.
     Held,
-    /// A run over every repo: everywhere but these, the steward's no
-    /// longer, which it leaves out for runs of their own.
+    /// A run over every repo: nowhere, and leaving these out, the
+    /// steward's, for runs of their own, which merge.
     Without(Vec<String>),
+}
+
+/// Whether the record names the steward for `repo`, with no handover under
+/// way: the one place Renovate merges. A repo it doesn't list is nobody's
+/// here, though the record's own reading gives it the steward: the
+/// steward is gone (burrow#1310), and Renovate never merges by default.
+fn steward(record: &Record, repo: &str) -> bool {
+    record
+        .repos
+        .get(&repo.to_ascii_lowercase())
+        .is_some_and(|holding| holding.lands(Owner::Steward))
 }
 
 /// What modules/updates.nix tells renovate-run.
@@ -90,6 +107,8 @@ pub struct Config {
     /// where the steward doesn't land, Renovate merges nothing. None where
     /// nothing hands landing over (no autoland): Renovate merges everywhere.
     pub landing: Option<PathBuf>,
+    /// The pipeline switch (modules/pipeline.nix): below `jobs` no run.
+    pub pipeline: PathBuf,
     /// Renovate's autodiscoverFilter as deployed, which a full run as the
     /// user narrows to leave out the repos it may not merge in.
     pub autodiscover_filter: Vec<String>,
@@ -129,6 +148,10 @@ impl Config {
 
     /// Renovate over `only`, or over every repo: what it exits with.
     pub fn run(&self, only: Option<&str>) -> u8 {
+        if let Err(why) = burrow_settings::pipeline::admit(&self.pipeline, Layer::Jobs) {
+            say(&format!("{}: no run: {why}", self.name));
+            return 0;
+        }
         let started = now();
         if let Some(repo) = only {
             return match self.one(repo) {
@@ -141,8 +164,8 @@ impl Config {
                 Ok(ran) => ran,
                 Err(held) => (self.held("", &held), Vec::new()),
             };
-            // What it left out, the steward's no longer, each in a run of
-            // its own that merges nothing.
+            // What it left out, the steward's, each in a run of its own,
+            // which merges.
             for repo in &left_out {
                 rc = rc.max(match self.one(repo) {
                     Ok(rc) => rc,
@@ -234,11 +257,21 @@ impl Config {
 
     /// Where a run of Renovate on `repo` (every repo, as the user, when it's
     /// empty) may merge, by burrow-landing's record now; and 1 when the
-    /// record can't be read, which lets it merge nowhere.
+    /// record can't be read, which lets it merge nowhere. A record that
+    /// isn't there lets it merge nowhere either: nobody lands a repo it
+    /// doesn't list.
     fn merges(&self, repo: &str) -> (Merges, u8) {
         let Some(path) = &self.landing else {
             return (Merges::Free, 0);
         };
+        if !path.exists() {
+            say(&format!(
+                "{}: {} isn't there: Renovate merges nothing",
+                self.name,
+                path.display()
+            ));
+            return (Merges::Held, 0);
+        }
         let record = match Record::read(path) {
             Ok(record) => record,
             Err(e) => {
@@ -250,20 +283,20 @@ impl Config {
             }
         };
         if !repo.is_empty() {
-            let free = record.holding(repo).lands(Owner::Steward);
+            let free = steward(&record, repo);
             return (if free { Merges::Free } else { Merges::Held }, 0);
         }
-        let held: Vec<String> = record
+        let stewards: Vec<String> = record
             .repos
-            .iter()
-            .filter(|(_, holding)| !holding.lands(Owner::Steward))
-            .map(|(repo, _)| repo.clone())
+            .keys()
+            .filter(|repo| steward(&record, repo))
+            .cloned()
             .collect();
         (
-            if held.is_empty() {
-                Merges::Free
+            if stewards.is_empty() {
+                Merges::Held
             } else {
-                Merges::Without(held)
+                Merges::Without(stewards)
             },
             0,
         )
@@ -446,6 +479,7 @@ impl Config {
                     "--autodiscover-filter={}",
                     serde_json::Value::from(filter)
                 ));
+                renovate.arg("--automerge=false").env(NO_MERGE, "1");
                 left_out = repos;
             }
         }
@@ -583,7 +617,7 @@ mod tests {
     fn its_config_is_every_setting_and_only_those() {
         let config = serde_json::json!({
             "name": "renovate-run", "runLock": "/r/run.lock", "runs": "/r/runs", "wake": "/r/wake.json",
-            "landing": "/r/owners.json", "autodiscoverFilter": ["sam/*"],
+            "landing": "/r/owners.json", "autodiscoverFilter": ["sam/*"], "pipeline": "/r/pipeline.json",
             "app": {"env": {"GH_TOKEN_SOCKET": "/run/gh-token/w.sock"}, "owners": ["sam"], "ghToken": "/b/gh-token"},
             "tools": {"gh": "/b/gh", "renovate": "/b/renovate", "covers": "/b/covers"},
         });

@@ -243,7 +243,11 @@ fn unheld(
         && !job.file(JobFile::Owned).try_exists()?
         && !crate::policy::path(&job, "park").try_exists()?
         && policies.iter().any(|policy| {
-            crate::policy::denied_by(&job, |repo| {
+            let level = policy.as_ref().map_or(
+                burrow_settings::pipeline::Level::Off,
+                burrow_settings::Snapshot::level,
+            );
+            crate::policy::denied_by(&job, level, |repo| {
                 policy
                     .as_ref()
                     .map(|s| s.decision(repo))

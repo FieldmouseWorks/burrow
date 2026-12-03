@@ -851,3 +851,43 @@ fn assert_live_hop_run_validation(cfg: &crate::config::Config) {
     assert_eq!(req2.model.as_deref(), Some("third-m1"));
     assert_eq!(req2.override_engine.as_deref(), Some("third"));
 }
+
+#[test]
+fn lower_layers_require_a_configured_system_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = keyed(tmp.path(), "not-found");
+    for layer in ["train", "proofs", "review"] {
+        let args: Vec<String> = ["--role", "fix", "--layer", layer, "missing-project", "task"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let fail = run(&cfg, false, &args).unwrap_err();
+        assert_eq!(fail.code, 2, "{layer}: {:?}", fail.say);
+        assert_eq!(
+            fail.say.as_deref(),
+            Some("proj run --layer: only configured system units may assign a layer below jobs")
+        );
+        assert!(!cfg.jobs.exists(), "{layer}: no job created by validation");
+    }
+    let args: Vec<String> = [
+        "--role",
+        "fix",
+        "--layer",
+        "jobs",
+        "missing-project",
+        "task",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let fail = run(&cfg, false, &args).unwrap_err();
+    assert_eq!(fail.code, 1, "{:?}", fail.say);
+    assert_eq!(
+        fail.say,
+        Some(format!(
+            "no such project: {}/missing-project",
+            cfg.projects.display()
+        ))
+    );
+    assert!(!cfg.jobs.exists(), "jobs: no job created by validation");
+}

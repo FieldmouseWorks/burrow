@@ -80,7 +80,7 @@ pkgs.testers.runNixOSTest {
   name = "builds";
 
   nodes.machine = {
-    imports = [ self.nixosModules.builds ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.builds ];
     burrow = {
       builds = {
         enable = true;

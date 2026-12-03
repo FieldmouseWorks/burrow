@@ -24,7 +24,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github self.nixosModules.updates
+      (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github self.nixosModules.updates
       ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; })
     ];
     config = {

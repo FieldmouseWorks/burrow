@@ -31,7 +31,7 @@ pkgs.testers.runNixOSTest {
   name = "landing-flow";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     burrow.ledger = {
       enable = true;
       package = cn;

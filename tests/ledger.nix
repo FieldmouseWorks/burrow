@@ -71,7 +71,7 @@ pkgs.testers.runNixOSTest {
   name = "ledger";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = ledger;
     # The test starts the full pass more often than systemd's start limit
     # lets a unit start.
@@ -83,7 +83,7 @@ pkgs.testers.runNixOSTest {
   };
   # The same, as the machine's own App, with GitHub's App API a stand-in.
   nodes.app = { lib, ... }: {
-    imports = [ self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger self.nixosModules.github ];
     burrow.github = {
       apps.workers = {
         id = 7; accountId = 8;

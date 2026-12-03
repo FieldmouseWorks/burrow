@@ -14,7 +14,7 @@ pkgs.testers.runNixOSTest {
   name = "proj-deployed";
 
   nodes.machine = { config, lib, ... }: {
-    imports = [ self.nixosModules.proj self.nixosModules.watchdog ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj self.nixosModules.watchdog ];
     burrow = {
       claude.package = claude;
       # On, so proj keeps its waits; it never runs here, the test reads them.

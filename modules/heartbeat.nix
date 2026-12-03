@@ -126,6 +126,7 @@ in
 
   config = lib.mkIf cfg.enable (lib.mkMerge [ {
     systemd.services.${name} = {
+      burrow.pipeline.layer = "essential";
       description = "Tell the outside watcher how this machine is";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -146,7 +147,9 @@ in
       longer than the check's grace (a rescue boot, say) alerts ${config.burrow.owner}: tell
       them first.
     '';
+    burrow.timerReason.${name} = "a heartbeat is the passing of time itself: its silence is the alarm";
     systemd.timers.${name} = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "1min";
@@ -156,6 +159,7 @@ in
     };
   } {
     systemd.services = lib.mapAttrs' (slug: url: lib.nameValuePair "${name}-site-${slug}" {
+      burrow.pipeline.layer = "essential";
       description = "Tell the outside watcher that ${url} answers";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -165,7 +169,9 @@ in
         LoadCredential = "ping-key:${cfg.pingKeyFile}";
       };
     }) cfg.sites;
+    burrow.timerReason = lib.mapAttrs' (slug: _: lib.nameValuePair "${name}-site-${slug}" "a site check pings on time so its silence alarms") cfg.sites;
     systemd.timers = lib.mapAttrs' (slug: _: lib.nameValuePair "${name}-site-${slug}" {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "1min";

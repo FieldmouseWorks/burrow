@@ -103,7 +103,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.autoland
+      (import ./pipeline-on.nix { }) self.nixosModules.autoland
       self.nixosModules.agents
       self.nixosModules.antigravity
       self.nixosModules.ledger

@@ -313,6 +313,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer role;
         credential = "judge-key";
         seal = "judge-seal";
@@ -395,6 +397,7 @@ in
 
     systemd.services = {
       ${producer} = {
+        burrow.pipeline.layer = "review";
         description = "Conary's judge producer: the flow's judgments, sealed and signed";
         wantedBy = [ "multi-user.target" ];
         # After the flow's configs are rendered, which it reads at each
@@ -424,6 +427,7 @@ in
       # exit, kept until the producer stops it, is how it came out
       # (crates/burrow-judge, build.rs).
       "${build}@" = {
+        burrow.pipeline.layer = "review";
         description = "A judge producer's build %i, of a head no CI reported on";
         bindsTo = [ "${producer}.service" ];
         after = [ "${producer}.service" ];
@@ -481,6 +485,7 @@ in
       # One judgment's look for a single engine: its own template unit so
       # systemd loads only this engine's login credential into the unit.
       lib.nameValuePair "${look}-${name}@" {
+        burrow.pipeline.layer = "review";
         description = "A judge producer's ${name} look %i";
         # Its producer, which alone reads what it answers: a look outliving it
         # is no one's.

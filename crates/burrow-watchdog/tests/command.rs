@@ -53,10 +53,13 @@ fn command() {
     )
     .unwrap();
     let config = d.join("config.json");
+    let level = burrow_settings::pipeline::Level::Jobs;
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
     fs::write(
         &config,
         json!({
-            "settings": {"overlay":d.join("overlay.json"),"allowed":["sam/r","sam/q"],"pipelineRepos":[]},
+            "settings": {"overlay":d.join("overlay.json"),"allowed":["sam/r","sam/q"],"pipelineRepos":[],
+                         "pipeline": d.join("pipeline.json")},
             "stateDir": state, "proj": d.join("proj"), "project": "homelab", "jobTimeout": 60, "jobIdle": 20,
             "sources": {"autoland": {"file": watch, "about": "the PR steward", "look": "journalctl -u autoland.",
                                      "kick": "autoland", "stale": null}},

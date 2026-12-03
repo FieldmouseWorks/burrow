@@ -146,6 +146,11 @@ pub fn kick(handlers: &Handlers, lines: &Lines, req: &Request) -> u16 {
         return 404;
     }
     let h = &handlers[parts[2]];
+    // Below its layer a kick books nothing: 503, so the kicker hears why.
+    if let Some(why) = h.held() {
+        eprintln!("kick {path} refused: {why}");
+        return 503;
+    }
     let repo = parts[3..].join("/");
     if repo.is_empty() {
         // Due at once: nothing follows a full pass's kick to wait for.
@@ -408,6 +413,35 @@ mod tests {
             ),
             404
         );
+    }
+
+    // Below a handler's layer its kick books nothing and says so: 503.
+    #[test]
+    fn a_kick_below_its_layer_is_refused() {
+        use burrow_settings::pipeline::{Layer, Level, seed};
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = dir.path().join("pipeline.json");
+        let handlers: Handlers = Arc::new(BTreeMap::from([(
+            "inbox".into(),
+            Handler {
+                events: vec!["issues".into()],
+                unit: "proj-inbox".into(),
+                per_repo: true,
+                layer: Layer::Jobs,
+                pipeline: pipeline.clone(),
+                ..Handler::default()
+            },
+        )]));
+        let lines: Lines = Arc::new(BTreeMap::from([("inbox".into(), Line::default())]));
+        let (hs, ls) = (handlers.clone(), lines.clone());
+        let (kicks, _) = listen(0, Arc::new(move |req| kick(&hs, &ls, req))).unwrap();
+        assert_eq!(post(kicks, "/kick/inbox/sam/q", b"", &[]), 503);
+        seed(&pipeline, Level::Review).unwrap();
+        assert_eq!(post(kicks, "/kick/inbox", b"", &[]), 503);
+        assert_eq!(due(&lines, "inbox"), repos(&[]));
+        seed(&pipeline, Level::Jobs).unwrap();
+        assert_eq!(post(kicks, "/kick/inbox/sam/q", b"", &[]), 202);
+        assert_eq!(due(&lines, "inbox"), repos(&["sam/q"]));
     }
 
     fn line(headers: &[(&str, &str)], empty: bool) -> String {

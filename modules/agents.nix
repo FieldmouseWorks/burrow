@@ -106,6 +106,7 @@ let
 
   # filter: the allowlist file, or null for the open proxy.
   proxy = { port, what, filter }: {
+    burrow.pipeline.layer = "essential";
     description = "Egress proxy for agent sandboxes (${what})";
     wantedBy = [ "multi-user.target" ];
     after = [ "network.target" ];
@@ -378,6 +379,7 @@ in
     boot.kernelModules = [ "vhost_vsock" ];
 
     systemd.services.agents-dataset = {
+      burrow.pipeline.layer = "essential";
       description = "Create ${cfg.dataset} for agent sandboxes";
       wantedBy = [ "multi-user.target" ];
       after = [ "zfs-mount.service" ];
@@ -396,11 +398,13 @@ in
 
     # Every microvm@ here is a sandbox; give it its shares.
     systemd.services."microvm@" = {
+      burrow.pipeline.layer = "essential";
       requires = [ "agent-shares@%i.service" ];
       wants = [ "burrow-eval-reserve.service" ];
       after = [ "agent-shares@%i.service" "agents-dataset.service" "burrow-eval-reserve.service" ];
     };
     systemd.services."agent-shares@" = {
+      burrow.pipeline.layer = "essential";
       description = "Shared folders for agent sandbox %i";
       before = [ "microvm@%i.service" ];
       partOf = [ "microvm@%i.service" ];
@@ -421,12 +425,15 @@ in
     # Stop sandboxes nobody has used for a day; save and delete the ones past
     # their expiry (crates/burrow-agent).
     systemd.services.agent-gc = {
+      burrow.pipeline.layer = "essential";
       description = "Stop idle agent sandboxes, delete expired ones";
       after = [ "agents-dataset.service" ];
       serviceConfig.Type = "oneshot";
       script = "${agent}/bin/agent gc";
     };
+    burrow.timerReason.agent-gc = "a sandbox idles out with time; no event says it went idle";
     systemd.timers.agent-gc = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = "hourly";

@@ -106,6 +106,7 @@ in
     };
     systemd.tmpfiles.rules = [ "d ${stateDir} 0755 ${user} ${config.users.users.${user}.group} -" ];
     systemd.services = lib.genAttrs [ "cargo-follow" "cargo-follow@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "cargo-follow: ${if name == "cargo-follow" then "every manifest's" else "%I's"} Cargo pins at the head they follow";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

@@ -24,7 +24,8 @@ let
   link = "hardware-watchdog-${lib.strings.sanitizeDerivationName cfg.watchdogIdentity}";
   device = "/dev/${link}";
   rule = ''SUBSYSTEM=="watchdog", ATTR{identity}=="${cfg.watchdogIdentity}", SYMLINK+="${link}"'';
-  omit = { serviceConfig.ManagedOOMPreference = "omit"; };
+  # The ways in: essential, at every level of the pipeline switch.
+  omit = { serviceConfig.ManagedOOMPreference = "omit"; burrow.pipeline.layer = "essential"; };
   # The ways in and what minds the machine, each keeping MiB back (protect).
   # Each connection's sshd@ runs in system-sshd.slice, so that's where theirs
   # goes.
@@ -147,6 +148,7 @@ in
     # confirm window: activation waits for it while holding the lock the
     # switch's revert needs, so a stalled udev must fail it, not hang it.
     systemd.services.hardware-watchdog-link = lib.mkIf pinned {
+      burrow.pipeline.layer = "essential";
       description = "Name the board's watchdog for systemd";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-udevd.service" ];
@@ -219,7 +221,7 @@ in
     # What the ways in keep back, and system.slice, above them, all of it:
     # a cgroup keeps no more than its parent does.
     systemd.services = lib.mapAttrs' (unit: _:
-      lib.nameValuePair (lib.removeSuffix ".service" unit) { serviceConfig.MemoryLow = "${toString kept}M"; })
+      lib.nameValuePair (lib.removeSuffix ".service" unit) { serviceConfig.MemoryLow = "${toString kept}M"; burrow.pipeline.layer = "essential"; })
       (lib.filterAttrs (unit: _: lib.hasSuffix ".service" unit) keeping);
     systemd.slices = {
       system.sliceConfig.MemoryLow = "${toString (kept * builtins.length (builtins.attrNames keeping))}M";
