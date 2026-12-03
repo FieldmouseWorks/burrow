@@ -443,14 +443,13 @@ fn a_pass_stopped_after_setting_a_folder_aside_is_finished_whole() {
 
 #[test]
 fn an_inbox_that_cannot_be_read_prunes_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let r = rig();
     let id = ended(&r, 20, 19);
     let record = r.tmp.path().join("inbox/sam_web-9");
     fs::create_dir_all(&record).unwrap();
-    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    burrow_test::permissions(&record, 0o000);
     let failed = pass(&r.cfg, false);
-    fs::set_permissions(&record, fs::Permissions::from_mode(0o700)).unwrap();
+    burrow_test::permissions(&record, 0o700);
     assert!(failed.unwrap_err().contains("sam_web-9"));
     assert!(r.cfg.jobs.join(&id).is_dir());
 }
@@ -598,18 +597,16 @@ fn read_log_returns_kept_summary_when_pruned() {
 
 #[test]
 fn unreadable_control_aside_preserves_prune_marker_for_retry() {
-    use std::os::unix::fs::PermissionsExt;
-
     let r = rig();
     let id = ended(&r, 20, 19);
     stopped_after_setting_aside(&r, &id);
     let control_aside = control(&r, ASIDE);
     fs::create_dir_all(&control_aside).unwrap();
     fs::rename(control(&r, &id), control_aside.join(&id)).unwrap();
-    fs::set_permissions(&control_aside, fs::Permissions::from_mode(0o000)).unwrap();
+    burrow_test::permissions(&control_aside, 0o000);
 
     let first = pass(&r.cfg, false).unwrap();
-    fs::set_permissions(&control_aside, fs::Permissions::from_mode(0o700)).unwrap();
+    burrow_test::permissions(&control_aside, 0o700);
 
     assert!(!first.failed.is_empty());
     assert!(r.cfg.jobs.join(ASIDE).join(&id).is_dir());
@@ -695,8 +692,6 @@ fn pruned_archive_and_records_use_private_permissions() {
 
 #[test]
 fn unreadable_watchdog_markers_keep_job_from_pruning() {
-    use std::os::unix::fs::PermissionsExt;
-
     let r = rig();
     let id = ended(&r, 20, 19);
     let waits = r.cfg.jobs.join(".waits");
@@ -711,7 +706,7 @@ fn unreadable_watchdog_markers_keep_job_from_pruning() {
     let id2 = ended(&r2, 20, 19);
     let waits_held = r2.cfg.jobs.join(".waits-held");
     fs::create_dir_all(&waits_held).unwrap();
-    fs::set_permissions(&waits_held, fs::Permissions::from_mode(0o000)).unwrap();
+    burrow_test::permissions(&waits_held, 0o000);
     if matches!(
         fs::symlink_metadata(waits_held.join(&id2)),
         Err(ref e) if e.kind() != io::ErrorKind::NotFound
@@ -721,5 +716,5 @@ fn unreadable_watchdog_markers_keep_job_from_pruning() {
         assert_eq!(report2.kept.get(&Why::Unread), Some(&1));
         assert!(r2.cfg.jobs.join(&id2).is_dir());
     }
-    fs::set_permissions(&waits_held, fs::Permissions::from_mode(0o700)).unwrap();
+    burrow_test::permissions(&waits_held, 0o700);
 }
