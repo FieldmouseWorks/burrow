@@ -604,6 +604,8 @@ dependencies = [
  "burrow-test",
  "conary-core",
  "conary-github",
+ "jiff 1.0.3",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -766,6 +768,7 @@ dependencies = [
 name = "burrow-landing"
 version = "0.0.0"
 dependencies = [
+ "burrow-events",
  "burrow-settings",
  "conary-core",
  "conary-github",
@@ -914,7 +917,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -942,10 +944,10 @@ dependencies = [
 name = "burrow-review-ask"
 version = "0.0.0"
 dependencies = [
+ "burrow-fix",
  "burrow-github",
  "burrow-process",
  "burrow-test",
- "burrow-upkeep",
  "rustix",
  "serde",
  "serde_json",
@@ -1070,26 +1072,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-upkeep"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-github",
- "burrow-house",
- "burrow-process",
- "burrow-test",
- "flaky",
- "gh-token",
- "jiff 1.0.3",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "burrow-usage-reset"
 version = "0.0.0"
 dependencies = [
@@ -1124,7 +1106,6 @@ name = "burrow-workflows"
 version = "0.0.0"
 dependencies = [
  "burrow-test",
- "burrow-upkeep",
  "proc-macro2",
  "regex",
  "serde_json",
@@ -1914,6 +1895,7 @@ dependencies = [
  "burrow-github",
  "burrow-process",
  "burrow-test",
+ "gh-token",
  "ring",
  "rustls-pki-types",
  "serde",

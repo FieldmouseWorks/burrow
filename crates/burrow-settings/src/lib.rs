@@ -183,6 +183,16 @@ impl Snapshot {
         self.config.permits_at(&self.state, repo, self.at)
     }
 
+    /// When a scoped pipeline hold on REPO expires, apart from the pipeline
+    /// level: for a `train`-layer reader (`burrow-landing`) that removes held
+    /// repos from conaryd's events file even when `jobs` is off.
+    pub fn repo_retry_at(&self, repo: &str) -> Option<i64> {
+        let permitted = self.repo_allowed(repo);
+        self.state
+            .pipeline_until
+            .filter(|t| !permitted && *t > self.at)
+    }
+
     pub fn decision(&self, repo: &str) -> Decision {
         // The level first: below `jobs` nothing automated is admitted, and
         // no per-repo allow or scope can say otherwise.
@@ -200,10 +210,7 @@ impl Snapshot {
                         .pipeline_repos
                         .iter()
                         .any(|r| r.eq_ignore_ascii_case(repo))),
-            retry_at: self
-                .state
-                .pipeline_until
-                .filter(|t| jobs && !allowed && *t > self.at),
+            retry_at: jobs.then(|| self.repo_retry_at(repo)).flatten(),
             handed: handed(&self.state, repo),
             landing: self.record.holding(repo),
         }

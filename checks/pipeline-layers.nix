@@ -99,7 +99,7 @@ assert lib.assertMsg (targets.pipeline-jobs.requires == [ "pipeline-review.targe
   && builtins.elem "burrow-events-switched-proj-inbox.service" targets.pipeline-jobs.wants
   && gated s.burrow-events-switched-proj-inbox "jobs")
   "pipeline-layers: the targets don't stack, or don't start their layer";
-assert lib.assertMsg (handlers.update.layer == "train" && handlers.renovate.layer == "jobs" && handlers.probe.layer == "essential")
+assert lib.assertMsg (handlers.update.layer == "train" && handlers.landing.layer == "train" && handlers.renovate.layer == "jobs" && handlers.probe.layer == "essential")
   "pipeline-layers: an events handler's layer isn't its unit's";
 assert lib.assertMsg (every.burrow.pipeline.flow.unit == "conary-flow.service")
   "pipeline-layers: the switch can't reach the flow to pause it";

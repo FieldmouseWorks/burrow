@@ -1,4 +1,4 @@
-//! What Codex last said of a PR's head, read from its GitHub connector's
+//! What the review connector last said of a PR's head, read from its
 //! summary comment and reviews.
 
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ fn nothing_said_is_no_verdict() {
 
 #[test]
 fn a_finished_review_of_the_head_with_nothing_found_is_clean() {
-    let at = crate::ts(T1).unwrap();
+    let at = ts(T1).unwrap();
     assert_eq!(
         of(
             vec![],
@@ -119,10 +119,7 @@ fn a_review_ended_with_no_word_leaves_a_receipts_findings_standing() {
         vec![receipt(connector(), HEAD, &HEAD[..10], T0)],
         vec![summary(connector(), HEAD, "completed", None, T1)],
     );
-    assert_eq!(
-        (v, at, rounds),
-        (Verdict::Findings, crate::ts(T0).unwrap(), 1)
-    );
+    assert_eq!((v, at, rounds), (Verdict::Findings, ts(T0).unwrap(), 1));
 }
 
 #[test]
@@ -199,7 +196,7 @@ fn after(
         comments,
         edited: changed.0.map(Into::into),
         retargeted: changed.1.map(Into::into),
-        pushed: pushed.map(|p| crate::ts(p).unwrap()),
+        pushed: pushed.map(|p| ts(p).unwrap()),
     })
     .unwrap()
 }
@@ -209,8 +206,7 @@ fn a_pr_retargeted_or_edited_after_its_push_is_more_than_codex_can_settle() {
     const T2: &str = "2026-10-24T02:00:00Z";
     let clean = || vec![summary(connector(), HEAD, "completed", Some(false), T2)];
     // After the push, or the same second, or with no word of when it was
-    // pushed: Codex's clean, however late it came (a review begun before the
-    // change can end after it), isn't the PR's.
+    // pushed: the connector's clean, however late it came, isn't the PR's.
     for (changed, pushed) in [
         ((Some(T1), None), Some(T0)),
         ((None, Some(T1)), Some(T0)),

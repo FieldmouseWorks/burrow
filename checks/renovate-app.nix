@@ -5,7 +5,7 @@
 # and nothing Renovate runs names the machinery's; gitAuthor derives to its
 # bot; renovate-sweep's jobs still act as the machinery while it reads
 # Renovate's word by the new bot; and the flow (a repo's flow configuration)
-# and burrow-upkeep's config know Renovate's PRs and commits by that bot while
+# knows Renovate's PRs and commits by that bot while
 # still trusting the machinery's. A gitAuthor naming any other bot, or an App that isn't one of
 # burrow.github.apps, fails evaluation, and so does Renovate as the user
 # beside a machinery App, and a gitAuthor in Renovate's settings that isn't
@@ -43,15 +43,14 @@ let
   # As the user while the machinery is an App: renovate-sweep couldn't tell
   # Renovate's comments.
   asUser = failed (machine [ { burrow.updates.renovate.app = null; } ]);
-  # Each machine's Renovate, its sweep, a repo's flow configuration and
-  # burrow-upkeep's config, as the check reads them.
+  # Each machine's Renovate, its sweep, and a repo's flow configuration,
+  # as the check reads them.
   parts = c: {
     run = c.systemd.services.renovate.serviceConfig.ExecStart;
     sweep = "${lib.head (lib.splitString " " c.systemd.services.renovate-sweep.serviceConfig.ExecStart)}";
     settings = c.systemd.services.renovate.environment.RENOVATE_CONFIG_FILE;
     unit = c.systemd.units."renovate.service".text;
     flow = c.burrow.autoland.flow.file "sam/homelab";
-    upkeep = lib.elemAt (lib.splitString " " c.burrow.autoland.flow.token) 1;
   };
   evals = {
     defaultIsMachinery = base.burrow.updates.renovate.app == "workers";
@@ -92,8 +91,6 @@ in pkgs.runCommand "renovate-app-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   jq -e '.settings.renovate_login == {"login": "sam-workers[bot]", "id": 3} and .settings.renovate_email == "3+sam-workers[bot]@users.noreply.github.com"
     and .trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}]' ${b.flow} >/dev/null \
     || fail "unset, the flow's Renovate: $(jq -c '{settings: (.settings | {renovate_login, renovate_email}), trusted_authors}' ${b.flow})"
-  jq -e '.renovate == "sam-workers[bot]" and .bots == ["dependabot", "renovate", "sam-workers"]' ${b.upkeep} >/dev/null \
-    || fail "unset, burrow-upkeep's Renovate: $(jq -c '{renovate, bots}' ${b.upkeep})"
 
   # Its own App: renovate-run acts as it, and the machinery's App is in
   # nothing Renovate runs.
@@ -112,7 +109,5 @@ in pkgs.runCommand "renovate-app-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}, {"login": "sam-renovate[bot]", "id": 5}]
     and .settings.job_login == {"login": "sam-workers[bot]", "id": 3}' ${a.flow} >/dev/null \
     || fail "the flow's Renovate: $(jq -c '{settings: (.settings | {renovate_login, renovate_email, job_login}), trusted_authors}' ${a.flow})"
-  jq -e '.renovate == "sam-renovate[bot]" and .bots == ["dependabot", "renovate", "sam-workers", "sam-renovate"]' ${a.upkeep} >/dev/null \
-    || fail "burrow-upkeep's Renovate: $(jq -c '{renovate, bots}' ${a.upkeep})"
   touch $out
 ''

@@ -1,5 +1,5 @@
-# The labels the steward reads and puts on PRs (burrow.autoland.labels), and
-# burrow-upkeep keeps in each repo. Part of burrow.autoland, which imports it.
+# The labels the pipeline reads and puts on PRs (burrow.autoland.labels).
+# Part of burrow.autoland, which imports it.
 { config, lib, ... }:
 let
   inherit (lib) mkOption types;
@@ -53,8 +53,7 @@ in
     # status and taken off with it (autoland/prs.py). Its status says the
     # rest: who has it, until when, how many are ahead. A draft and a PR on
     # hold carry none: GitHub's draft mark and the hold label say it.
-    # burrow-upkeep makes each in every repo, with its colour and
-    # description.
+    # Each stage's colour and description.
     waiting =
       lib.mapAttrs
         (stage: d: {

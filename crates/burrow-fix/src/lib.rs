@@ -34,6 +34,7 @@ pub mod brief;
 pub mod broker;
 pub mod discussion;
 pub mod stuck;
+pub mod verdict;
 
 /// What the module tells the plugin and the broker, one file for both.
 #[derive(Debug, Clone, Deserialize)]
