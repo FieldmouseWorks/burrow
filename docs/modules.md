@@ -139,6 +139,11 @@ see [README.md](../README.md).
   GitHub repo, opened by one of `inbox.authors`, becomes a job too: the answer
   comes back as a comment and a reply there continues it; `proj done` closes its issue.
   Automated admission and runtime pauses use [the settings source](settings.md).
+  A job that ended `proj.pruneAfterDays` ago ([reference](settings-reference.md))
+  and holds nothing open is pruned at a turn's end (`proj-prune`): its folders
+  go, and a line of `jobs/.pruned` keeps what it was, which `proj lifecycle`,
+  `state`, `find`, `why` and `log` answer from; `proj pruned ID` shows or
+  corrects it.
   With `inbox.triage`, every other issue the
   authors open is sorted by a job of its own (`ready`, `later`, `tracker`, the
   owner's call, or closed as a duplicate or done), and `triage.drain` hands

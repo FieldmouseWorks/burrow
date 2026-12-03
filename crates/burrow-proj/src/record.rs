@@ -687,6 +687,29 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
     })
 }
 
+/// When it ended, as its own record says: whichever is latest between the
+/// last terminal change noted in history (a stage other than parked, queued
+/// or running) and when its latest turn's end was written down (its outcome,
+/// `_ended`'s mark or a stop). None when nothing says.
+pub(crate) fn end_recorded(job: &Job) -> Option<i64> {
+    let history_end = history(job).last().and_then(|last| {
+        let stage = last.to.split(" (").next().unwrap_or_default();
+        (!stage.is_empty() && !matches!(stage, "parked" | "queued" | "running")).then_some(last.at)
+    });
+    let marker_end = job.turns().and_then(|n| {
+        [
+            kept(job, &n, Kept::Outcome),
+            job.turn_marker(&n, TurnMarker::Ended),
+            job.turn_marker(&n, TurnMarker::Stopped),
+        ]
+        .iter()
+        .filter_map(|p| crate::mtime_nanos(p))
+        .max()
+        .map(|t| t.div_euclid(1_000_000_000))
+    });
+    [history_end, marker_end].into_iter().flatten().max()
+}
+
 /// The history's file, on the host's side of the job.
 fn history_path(job: &Job) -> PathBuf {
     crate::ask::host_path(job, "history")

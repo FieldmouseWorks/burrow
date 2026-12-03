@@ -162,3 +162,58 @@ fn a_busy_usage_lock_is_looked_at_again_when_it_frees() {
     drop(usage);
     until(|| scans(&r) == 2);
 }
+
+#[test]
+fn a_large_prune_wakes_the_watcher_a_few_times_at_most() {
+    let mut r = rig();
+    r.cfg.settings.as_mut().unwrap().overlay = r.tmp.path().join("overlay.json");
+    r.cfg.scratch = r.tmp.path().join("scratch");
+    let when = jiff::Timestamp::from_second(crate::now() - 40 * 86_400)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string();
+    let ended = crate::now() - 30 * 86_400;
+    for i in 0..200 {
+        let id = format!("web-{when}-P{i:03}");
+        let job = Job::new(&r.cfg, &id);
+        fs::create_dir_all(&job.dir).unwrap();
+        for (name, text) in [
+            ("turns", "1\n"),
+            ("1.outcome", "done\n"),
+            ("1.slot", "1\n"),
+            ("1.withdrawable", ""),
+            ("1.queue-order", "x\n"),
+            ("1.jsonl", "{}\n"),
+        ] {
+            fs::write(job.dir.join(name), text).unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(job.dir.join("1.outcome"))
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::try_from(ended).unwrap()),
+            )
+            .unwrap();
+        crate::ask::ensure(&job).unwrap();
+        fs::write(
+            crate::ask::host_path(&job, "history"),
+            format!("{ended}\tqueued\tdone\tits turn ended\n"),
+        )
+        .unwrap();
+    }
+    r.children.push(counted(&r));
+    until(|| scans(&r) >= 1);
+    sleep(Duration::from_secs(1));
+    let before = scans(&r);
+    let report = crate::prune::pass(&r.cfg, false).unwrap();
+    assert_eq!(report.pruned, 200, "{report:?}");
+    sleep(Duration::from_secs(3));
+    let woke = scans(&r) - before;
+    assert!(
+        woke <= 3,
+        "a prune of 200 jobs woke the watcher {woke} times"
+    );
+}

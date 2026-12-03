@@ -184,6 +184,7 @@ pub mod job;
 pub mod pick;
 pub mod planning;
 pub mod probe;
+pub mod prune;
 mod question;
 pub mod record;
 pub mod retry;

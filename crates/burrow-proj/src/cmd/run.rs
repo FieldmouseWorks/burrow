@@ -128,9 +128,16 @@ fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
         Err(e) => return Err(io_fail(&path, e)),
     };
     let job = Job::new(cfg, &id);
-    let _held = job
-        .lock()
-        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+    // A pruned job is the ended job it was: its key stays its own.
+    if crate::prune::gone(cfg, &id).is_some() {
+        return Ok(Some(id));
+    }
+    // Pruned while this waited for its lock: still the ended job it was.
+    let _held = match job.lock() {
+        Ok(held) => held,
+        Err(_) if crate::prune::gone(cfg, &id).is_some() => return Ok(Some(id)),
+        Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
+    };
     if job.turns().is_some() {
         return Ok(Some(id));
     }
@@ -750,6 +757,12 @@ fn resume_one(
 ) -> Result<Sharing, Fail> {
     let job = Job::new(cfg, id);
     let no = if cutoff.is_some() { 3 } else { 1 };
+    if let Some(pruned) = crate::prune::gone(cfg, id) {
+        return Err(Fail::new(
+            no,
+            format!("{id} can't be continued: {}", pruned.says().trim_end()),
+        ));
+    }
     if !filled(&job.file(JobFile::Session)) {
         return Err(Fail::new(
             no,

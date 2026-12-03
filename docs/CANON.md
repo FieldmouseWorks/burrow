@@ -282,6 +282,8 @@ P2 and turns on in P3c.
 | Wake | every change of state asks for one pass; no rescan loop, no reconcile timer |
 | Pause or level drop | vacate the running work, park the queued, keep the sessions; on release, keep order and priority |
 
+A job pruned once it has been over for `proj.pruneAfterDays` ([prune.rs](../crates/burrow-proj/src/prune.rs)) keeps its record as one line of `jobs/.pruned/pruned-YYYY-MM.jsonl`: `proj state`, `lifecycle`, `find`, `why`, and `log` answer from that line, and `proj pruned ID` appends a superseding correction line while the live folder (whenever present) wins.
+
 ### 3.4 Host update and gate reuse
 
 S5 trusts S1 for what S1 attested, on the exact tree.

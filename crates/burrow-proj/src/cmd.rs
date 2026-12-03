@@ -19,6 +19,8 @@ use crate::{Fail, io_fail, now, scratch, slot, systemd, usage, watch};
 mod run;
 mod starter;
 
+#[cfg(test)]
+pub(crate) use run::find;
 pub(crate) use run::key_name;
 pub(crate) use run::reply_answer;
 pub use run::{New, reply, start_job};
@@ -108,13 +110,15 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
         }
         Some("state") => {
             let id = arg(args, 1, "usage: proj state ID")?;
-            put(&format!("{}\n", Job::new(cfg, id).state()));
+            let state =
+                crate::prune::read_job(cfg, id, || Job::new(cfg, id).state(), |p| p.outcome);
+            put(&format!("{state}\n"));
             Ok(())
         }
         Some("lifecycle") => {
             let id = arg(args, 1, "usage: proj lifecycle ID")?;
             let job = Job::new(cfg, id);
-            if !job.dir.is_dir() {
+            if !job.dir.is_dir() && crate::prune::kept(cfg, id).is_none() {
                 return Err(Fail::new(1, format!("no job {id}")));
             }
             let (state, held) = job.lifecycle().map_err(|e| Fail::new(1, e))?;
@@ -139,15 +143,29 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
                 return Ok(());
             }
             let job = Job::new(cfg, id);
-            if !job.dir.is_dir() {
-                return Err(Fail::new(1, format!("no job {id}")));
-            }
-            let record = crate::record::derive(&job);
-            put(&if json {
-                format!("{}\n", record.json(id))
-            } else {
-                view.plain(&record.why(id))
-            });
+            let said = crate::prune::read_job(
+                cfg,
+                id,
+                || {
+                    if !job.dir.is_dir() {
+                        return Err(Fail::new(1, format!("no job {id}")));
+                    }
+                    let record = crate::record::derive(&job);
+                    Ok(if json {
+                        format!("{}\n", record.json(id))
+                    } else {
+                        view.plain(&record.why(id))
+                    })
+                },
+                |pruned| {
+                    Ok(if json {
+                        format!("{}\n", pruned.why_json())
+                    } else {
+                        view.plain(&pruned.says())
+                    })
+                },
+            )?;
+            put(&said);
             Ok(())
         }
         Some("find") => {
@@ -243,6 +261,23 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
         }
         Some("_watch") => watch::look(cfg, args.get(1).map_or("", String::as_str)),
         Some("_ended") => ended(cfg),
+        Some("_prune") => {
+            let dry = match args.get(1).map(String::as_str) {
+                None => false,
+                Some("--dry-run") if args.len() == 2 => true,
+                _ => return Err(Fail::new(2, "usage: proj _prune [--dry-run]")),
+            };
+            let report = crate::prune::pass(cfg, dry).map_err(|e| Fail::new(1, e))?;
+            put(&report.says());
+            match report.failed.first() {
+                None => Ok(()),
+                Some(e) => Err(Fail::new(1, format!("proj _prune: {e}"))),
+            }
+        }
+        Some("pruned") => {
+            put(&crate::prune::command(cfg, &args[1..]).map_err(|e| Fail::new(1, e))?);
+            Ok(())
+        }
         Some("_handover_format") => {
             put(&format!("{}\n", slot::HANDOVER_FORMAT));
             Ok(())
@@ -315,30 +350,66 @@ fn log(cfg: &Config, args: &[String], view: View) -> Result<(), Fail> {
         }
         i += 1;
     }
-    let job = Job::new(cfg, id);
-    // The latest turn's only when no turn was asked for.
-    let n = match n {
-        Some(n) => n,
-        None => job
-            .turns()
-            .ok_or_else(|| Fail::new(1, format!("proj: {id} has no turns")))?,
-    };
-    if raw {
-        let stream = job.turn_file(&n, TurnFile::Jsonl);
-        crate::state_reads::copy(&stream, &mut io::stdout().lock())
-            .map_err(|e| io_fail(&stream, e))?;
-        return Ok(());
-    }
-    match told_as(cfg, id, &n, view) {
-        Ok(text) => {
-            put(&text);
+    match read_log(cfg, id, n.as_deref(), raw, view) {
+        LogOut::Bytes(bytes) => {
+            let _ = io::stdout().lock().write_all(&bytes);
             Ok(())
         }
-        Err(text) => {
+        LogOut::Stream(mut file) => match io::copy(&mut file, &mut io::stdout().lock()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                Err(Fail::new(1, format!("proj: stdout: {e}")))
+            }
+            _ => Ok(()),
+        },
+        LogOut::QuietErr(text) => {
             put(&text);
             Err(Fail::quiet(1))
         }
+        LogOut::Fail(fail) => Err(fail),
     }
+}
+
+pub(crate) enum LogOut {
+    Bytes(Vec<u8>),
+    Stream(File),
+    QuietErr(String),
+    Fail(Fail),
+}
+
+pub(crate) fn read_log(
+    cfg: &Config,
+    id: &str,
+    turn: Option<&str>,
+    raw: bool,
+    view: View,
+) -> LogOut {
+    crate::prune::read_job(
+        cfg,
+        id,
+        || {
+            let job = Job::new(cfg, id);
+            // The latest turn's only when no turn was asked for.
+            let n = match turn {
+                Some(n) => n.to_owned(),
+                None => match job.turns() {
+                    Some(n) => n,
+                    None => return LogOut::Fail(Fail::new(1, format!("proj: {id} has no turns"))),
+                },
+            };
+            if raw {
+                let stream = job.turn_file(&n, TurnFile::Jsonl);
+                return match crate::state_reads::open(&stream) {
+                    Ok(file) => LogOut::Stream(file),
+                    Err(e) => LogOut::Fail(io_fail(&stream, e)),
+                };
+            }
+            match told_as(cfg, id, &n, view) {
+                Ok(text) => LogOut::Bytes(text.into_bytes()),
+                Err(text) => LogOut::QuietErr(text),
+            }
+        },
+        |pruned| LogOut::Bytes(view.plain(&pruned.says()).into_bytes()),
+    )
 }
 
 /// Turn N's answer, and how the turn ended, as `proj log` says them; Err
@@ -784,6 +855,8 @@ fn ended(cfg: &Config) -> Result<(), Fail> {
     let done = finish(cfg, &id);
     crate::snapshot::stream::notify(cfg);
     crate::record::noted(&Job::new(cfg, &id), "its turn ended");
+    // What has aged out goes now that a turn has: no timer needed for it.
+    crate::job::kick(cfg, ["proj-prune".into()]);
     done
 }
 

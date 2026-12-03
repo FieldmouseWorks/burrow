@@ -24,6 +24,7 @@ lib.genAttrs [
   "proj.pipelineSlots"
   "proj.maxJobsPerProject"
   "proj.usageTrickle"
+  "proj.pruneAfterDays"
   "proj.usage.paid"
   "settings.allowed"
   "settings.plugins.fallback"

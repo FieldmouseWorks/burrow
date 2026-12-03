@@ -4,7 +4,7 @@
 //! therefore cannot admit a retained retry while this event consumer moves
 //! its existing turn to the current executable. Running turns and the
 //! emergency pool retain their own locks and continue normally.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
@@ -527,12 +527,20 @@ fn watch_with(cfg: &Config, mut look: impl FnMut(&Config) -> io::Result<Later>) 
     let flags =
         WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::DELETE | WatchFlags::CLOSE_WRITE;
     let mut watched = HashSet::new();
+    // Each watch's folder, by its descriptor, for the events thread.
+    let folders = Arc::new(Mutex::new(HashMap::new()));
     let mut roots = vec![];
     for root in [cfg.jobs.clone(), crate::ask::control_root(cfg)] {
         roots.push(inotify::add_watch(&*fd, &root, flags)?);
         watched.insert(root);
     }
-    events(Arc::clone(&fd), cfg.jobs.clone(), roots, wake.clone());
+    events(
+        Arc::clone(&fd),
+        cfg.jobs.clone(),
+        roots,
+        Arc::clone(&folders),
+        wake.clone(),
+    );
     let waiting = Arc::new(Mutex::new(HashSet::new()));
     loop {
         for path in fs::read_dir(&cfg.jobs)?
@@ -547,7 +555,11 @@ fn watch_with(cfg: &Config, mut look: impl FnMut(&Config) -> io::Result<Later>) 
             )
         {
             if watched.insert(path.clone()) {
-                inotify::add_watch(&*fd, &path, flags)?;
+                let wd = inotify::add_watch(&*fd, &path, flags)?;
+                folders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(wd, path);
             }
         }
         // What woke this look, and whatever came since, is this look's to
@@ -577,13 +589,32 @@ fn watch_with(cfg: &Config, mut look: impl FnMut(&Config) -> io::Result<Later>) 
 /// Reads the watch's events on a thread of its own, waking the watcher for
 /// each one a look could act on; an error ends the watcher. `roots` are the
 /// watches on the jobs folder and the control root, where a job's own
-/// folders are made.
-fn events(fd: Arc<OwnedFd>, jobs: PathBuf, roots: Vec<i32>, wake: mpsc::Sender<io::Result<()>>) {
+/// folders are made; `folders`, every other watch's folder. One from a
+/// folder that's no longer there wakes nothing: a job pruned
+/// ([`crate::prune`]), its folder set aside, has nothing to transfer, and
+/// what its removal deletes (its slot marks, and the watch's own end) would
+/// otherwise wake a look for every job a prune takes.
+fn events(
+    fd: Arc<OwnedFd>,
+    jobs: PathBuf,
+    roots: Vec<i32>,
+    folders: Arc<Mutex<HashMap<i32, PathBuf>>>,
+    wake: mpsc::Sender<io::Result<()>>,
+) {
     std::thread::spawn(move || {
         let mut buf = [MaybeUninit::uninit(); 16384];
         let mut events = inotify::Reader::new(&*fd, &mut buf);
         loop {
             let relevant = match events.next() {
+                Ok(event)
+                    if folders
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&event.wd())
+                        .is_some_and(|folder| !folder.is_dir()) =>
+                {
+                    false
+                }
                 Ok(event) => event.file_name().is_none_or(|name| {
                     let name = name.to_string_lossy();
                     name.ends_with(".slot")

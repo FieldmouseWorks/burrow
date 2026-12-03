@@ -37,6 +37,9 @@ pub struct Config {
     /// Claude concurrency while turns queued before a usage reset drain.
     #[serde(default = "usage_trickle")]
     pub usage_trickle: usize,
+    /// How many days after a job ends its folders are kept (proj.pruneAfterDays).
+    #[serde(default = "prune_after_days")]
+    pub prune_after_days: u32,
     pub pipeline_slots: usize,
     pub max_jobs_per_project: usize,
     /// MiB to spare before another turn starts while one runs.
@@ -522,6 +525,10 @@ fn ask_timeout() -> u64 {
 
 fn usage_trickle() -> usize {
     2
+}
+
+fn prune_after_days() -> u32 {
+    14
 }
 
 fn waiting_owner_label() -> String {
