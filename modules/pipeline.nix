@@ -21,6 +21,10 @@ let
   target = layer: "pipeline-${layer}.target";
   package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
 
+  # RemainAfterExit as systemd reads it: free-form, so a Nix bool or any of
+  # systemd's truthy spellings counts.
+  remains = sc: builtins.elem (lib.toLower (toString (sc.RemainAfterExit or false))) [ "1" "yes" "true" "on" "y" "t" ];
+
   # The layer option every unit takes, and what a layer makes of its unit.
   layered = kind: { config, ... }: {
     options.burrow.pipeline.layer = mkOption {
@@ -90,6 +94,34 @@ let
     lib.optional (u.enable && u.burrow.pipeline.layer == layer && u.wantedBy != [ ] && !lib.hasSuffix "@" n) "${n}.${kinds.${kind}}")
     (builtins.attrNames config.systemd.${kind})) (builtins.attrNames kinds);
   below = layer: { train = [ ]; proofs = [ (target "train") ]; review = [ (target "proofs") ]; jobs = [ (target "review") ]; }.${layer};
+
+  oneshotLayerServices = builtins.filter (n:
+    let
+      u = config.systemd.services.${n};
+      sc = u.serviceConfig;
+    in u.enable
+      && u.burrow.pipeline.layer != null
+      && u.burrow.pipeline.layer != "essential"
+      && (sc.Type or "simple") == "oneshot"
+      && !(remains sc)
+  ) (builtins.attrNames config.systemd.services);
+
+  # Systemd treats SIGTERM as clean termination on every service type except
+  # Type=oneshot: when lowering the switch stops an in-flight pass
+  # (remi-update, renovate, house-sync, proj-inbox), it must deactivate cleanly
+  # instead of landing in failed state and alerting health checks.
+  # RemainAfterExit units (proof/judge workers) stay excluded so a stopped
+  # worker is never mistaken for a finished outcome. Emitted as drop-ins in
+  # systemd.packages to avoid a NixOS attrsOf cycle inside serviceConfig.
+  oneshotStopDropins = pkgs.runCommand "burrow-pipeline-oneshot-stop" {
+    preferLocalBuild = true;
+    allowSubstitutes = false;
+  } (''
+    mkdir -p $out/lib/systemd/system
+  '' + lib.concatMapStrings (n: ''
+    mkdir -p $out/lib/systemd/system/${lib.escapeShellArg "${n}.service.d"}
+    printf '[Service]\nSuccessExitStatus=SIGTERM 143\n' > $out/lib/systemd/system/${lib.escapeShellArg "${n}.service.d/50-burrow-pipeline-stop.conf"}
+  '') oneshotLayerServices);
 
   apply = pkgs.writeText "burrow-pipeline.json" (builtins.toJSON {
     pipeline = cfg.file;
@@ -178,6 +210,8 @@ in
     systemd.tmpfiles.rules = [
       "d ${stateDir}/settings 0755 ${if config.users.users ? ${user} then user else "root"} - -"
     ];
+
+    systemd.packages = lib.optional (oneshotLayerServices != [ ]) oneshotStopDropins;
 
     systemd.targets = lib.listToAttrs (map (layer: lib.nameValuePair "pipeline-${layer}" {
       description = "The pipeline's ${layer} layer";

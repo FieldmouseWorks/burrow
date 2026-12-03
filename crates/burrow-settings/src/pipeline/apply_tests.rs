@@ -95,6 +95,7 @@ fn raising_sets_the_flags_then_starts_the_target() {
     assert_eq!(
         b.ran(),
         [
+            "systemctl show -p ConsistsOf --value pipeline-review.target pipeline-jobs.target",
             "systemctl stop pipeline-review.target",
             "systemctl start --no-block pipeline-proofs.target"
         ]
@@ -115,6 +116,7 @@ fn off_pauses_the_flow_then_stops_every_layer_and_jobs_lifts_its_own_pause() {
     assert_eq!(
         b.ran(),
         [
+            "systemctl show -p ConsistsOf --value pipeline-train.target pipeline-proofs.target pipeline-review.target pipeline-jobs.target",
             "events.json cn flow pause --all --reason burrow pipeline: off, set by host: a test",
             "systemctl stop pipeline-train.target"
         ]
@@ -148,8 +150,12 @@ fn an_unreadable_level_is_off() {
     assert!(said.contains("can't be read"), "{said}");
     assert!(b.flags().is_empty());
     let ran = b.ran();
-    assert!(ran[0].contains("its level unreadable"), "{ran:?}");
-    assert_eq!(ran[1], "systemctl stop pipeline-train.target");
+    assert_eq!(
+        ran[0],
+        "systemctl show -p ConsistsOf --value pipeline-train.target pipeline-proofs.target pipeline-review.target pipeline-jobs.target"
+    );
+    assert!(ran[1].contains("its level unreadable"), "{ran:?}");
+    assert_eq!(ran[2], "systemctl stop pipeline-train.target");
 }
 
 #[test]
@@ -264,4 +270,78 @@ fn pause_and_resume_work_under_a_symlinked_state_dir() {
             .contains(&"events.json cn flow resume --all".to_string())
     );
     assert!(!real.join("flow-paused").exists());
+}
+
+#[test]
+fn lowering_stops_triggers_before_flags_and_pause_and_stops_member_services() {
+    let mut b = Box::new("exit 0");
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    assert_eq!(b.flags().len(), 4);
+    b.ran();
+
+    let log = b.dir.path().join("log");
+    let systemctl = b.dir.path().join("systemctl-members");
+    burrow_test::executable(
+        &systemctl,
+        format!(
+            "#!/bin/sh\necho \"systemctl $*\" >> {}\nif [ \"$1\" = show ]; then\n  echo \"conary-gate-reuse.path conary-gate-reuse.service burrow-events-deliveries-8787.socket pipeline-proofs.target conary-gate-reuse.service\"\nfi\n",
+            log.display()
+        ),
+    );
+    burrow_test::executable(
+        &b.cfg.flow.as_ref().unwrap().cn,
+        format!(
+            "#!/bin/sh\nif [ -z \"$(ls -A {} 2>/dev/null)\" ]; then echo \"flags-empty\" >> {}; fi\nexit 0\n",
+            b.cfg.run.display(),
+            log.display()
+        ),
+    );
+    b.cfg.systemctl = systemctl;
+
+    b.set(Level::Off);
+    apply(&b.cfg).unwrap();
+    assert!(b.flags().is_empty());
+    assert_eq!(
+        b.ran(),
+        [
+            "systemctl show -p ConsistsOf --value pipeline-train.target pipeline-proofs.target pipeline-review.target pipeline-jobs.target",
+            "systemctl stop -- conary-gate-reuse.path burrow-events-deliveries-8787.socket",
+            "events.json cn flow pause --all --reason burrow pipeline: off, set by host: a test",
+            "flags-empty",
+            "systemctl stop pipeline-train.target conary-gate-reuse.service",
+        ]
+    );
+}
+
+#[test]
+fn failed_member_query_still_stops_target_and_returns_err() {
+    let mut b = Box::new("exit 0");
+    b.set(Level::Jobs);
+    apply(&b.cfg).unwrap();
+    b.ran();
+
+    let log = b.dir.path().join("log");
+    let systemctl = b.dir.path().join("systemctl-show-fails");
+    burrow_test::executable(
+        &systemctl,
+        format!(
+            "#!/bin/sh\necho \"systemctl $*\" >> {}\nif [ \"$1\" = show ]; then\n  echo 'dbus unavailable' >&2\n  exit 1\nfi\n",
+            log.display()
+        ),
+    );
+    b.cfg.systemctl = systemctl;
+
+    b.set(Level::Off);
+    let err = apply(&b.cfg).unwrap_err();
+    assert!(err.contains("dbus unavailable"), "{err}");
+    assert!(b.flags().is_empty());
+    assert_eq!(
+        b.ran(),
+        [
+            "systemctl show -p ConsistsOf --value pipeline-train.target pipeline-proofs.target pipeline-review.target pipeline-jobs.target",
+            "events.json cn flow pause --all --reason burrow pipeline: off, set by host: a test",
+            "systemctl stop pipeline-train.target",
+        ]
+    );
 }
