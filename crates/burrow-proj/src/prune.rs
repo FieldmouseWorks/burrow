@@ -192,6 +192,11 @@ struct KeptBack {
     jobs: BTreeMap<String, i64>,
 }
 
+/// Flushes directory entry updates (such as newly created subdirectories or JSONL files).
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
 /// The kept record: a file a month of JSON lines, and its lock, which the
 /// pass and a correction take to write.
 struct Store {
@@ -206,7 +211,14 @@ impl Store {
     }
 
     fn lock(&self) -> io::Result<Held> {
+        let created = !self.dir.exists();
         fs::create_dir_all(&self.dir)?;
+        if created {
+            sync_dir(&self.dir)?;
+            if let Some(parent) = self.dir.parent() {
+                sync_dir(parent)?;
+            }
+        }
         Held::lock(
             OpenOptions::new()
                 .create(true)
@@ -237,12 +249,18 @@ impl Store {
     fn append(&self, line: &Pruned, _held: &Held) -> io::Result<()> {
         let (_, month) = started(&line.id)
             .ok_or_else(|| io::Error::other(format!("{}: no date in its id", line.id)))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join(format!("pruned-{month}.jsonl")))?;
+        let path = self.dir.join(format!("pruned-{month}.jsonl"));
+        let created = !path.exists();
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         f.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())?;
-        f.sync_all()
+        f.sync_all()?;
+        if created {
+            sync_dir(&self.dir)?;
+            if let Some(parent) = self.dir.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        Ok(())
     }
 
     /// The ids a month's file has a pass's line for, read once a pass
