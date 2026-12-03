@@ -109,6 +109,7 @@ fn an_apps_thread_comment_is_read_by_its_rest_login_and_digested_as_the_flow_doe
             resolved: true,
             path: "src/lib.rs".into(),
             line: Some(12),
+            review: None,
             comments: vec![
                 comment("chatgpt-codex-connector[bot]", "P2: the loop never ends"),
                 comment("sam", "It ends on the empty line."),

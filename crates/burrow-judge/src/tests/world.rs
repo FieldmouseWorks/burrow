@@ -55,6 +55,7 @@ pub fn world() -> World {
                 resolved: true,
                 path: "src/lib.rs".into(),
                 line: Some(1),
+                review: None,
                 comments: vec![
                     ThreadComment {
                         author: Some(user("reviewer")),

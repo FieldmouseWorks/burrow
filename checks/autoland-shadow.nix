@@ -119,6 +119,7 @@ let
     major_key = { default = null; why = "a seal key is named by its file, never written in the config"; };
     judge_key_file = { default = null; why = "only a machine with the judge's seal has one, and the example has none"; };
     renovate_run = { default = 7200; why = "undecided, for FieldmouseWorks/burrow#1612: the steward waits Renovate's own timeout (renovateRun)"; };
+    review_blocks = { default = "p2"; why = "two-pass reviews block at Conary's P2 default (P3 goes to the follow-up issue); rounds ignores it"; };
   };
   wiring = {
     # The reviewer's protocol, as `cn` is told it, on every writer of the
@@ -192,7 +193,7 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
       || fail "$f's keys aren't the pinned Conary's, but for those left to its defaults: $(jq -c --slurpfile p pinned.json '{top: keys, missing: ($p[0].settings - (.settings | keys)), extra: ((.settings | keys) - $p[0].settings), stages: (.settings.stage_labels | keys)}' $f)"
     # The settings the pin's defaults changed, at what the old code did:
     # the connector's protocol, and the steward's red-fix branch.
-    jq -e '.settings.review_adapter == "codex" and .settings.red_fix_branch == "autoland/red-"' $f >/dev/null \
+    jq -e '.settings.review_adapter == "codex" and .settings.review_shape == "rounds" and .settings.red_fix_branch == "autoland/red-"' $f >/dev/null \
       || fail "$f's reviewer protocol or red-fix branch isn't burrow's: $(jq -c '.settings | {review_adapter, red_fix_branch}' $f)"
   done
   for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain}; do

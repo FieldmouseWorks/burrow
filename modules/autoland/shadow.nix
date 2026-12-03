@@ -123,11 +123,13 @@ let
           reviewers = [ "codex" ];
           authors = ledger.reviewAuthors;
           adapter = ledger.reviewAdapter;
+          shape = "rounds";
         };
         none = {
           reviewers = [ ];
           authors = ledger.reviewAuthors;
           adapter = ledger.reviewAdapter;
+          shape = "rounds";
         };
         machine = {
           reviewers = [ "conary" ];
@@ -135,6 +137,7 @@ let
           # the flow then counts no one's posts as a review.
           authors = lib.optional (cfg.reviewer.account != null) cfg.reviewer.account;
           adapter = "conary";
+          shape = "two_pass";
         };
       }.${rc.review};
       proofs = lib.mapAttrs (_: j: { Job = j; }) rc.proofJobs
@@ -177,6 +180,7 @@ let
         inherit (review) reviewers;
         review_authors = review.authors;
         review_adapter = review.adapter;
+        review_shape = review.shape;
         # The flow's own account: review-settled, the conary/train status and
         # its answers are read only from it.
         flow_authors = [ accounts.steward ];
