@@ -521,7 +521,10 @@ impl Config {
         if let ["pipeline", rest @ ..] = words.as_slice()
             && let Some(ask) = pipeline::ask(rest)
         {
-            return self.change_pipeline(ask, args, actor, receipt);
+            let key = receipt
+                .map(|r| receipt_key(std::path::Path::new(r)))
+                .transpose()?;
+            return self.change_pipeline(ask, args, actor, key.as_deref());
         }
         if let ["credit", ..] = words.as_slice() {
             let key = receipt

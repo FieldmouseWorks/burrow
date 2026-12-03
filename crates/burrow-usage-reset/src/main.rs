@@ -53,6 +53,7 @@ fn run() -> Result<(), String> {
     let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
     let cfg: Config =
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
+    burrow_usage_reset::claude::set_pipeline(cfg.pipeline.clone());
     if let Err(why) = burrow_settings::pipeline::admit(&cfg.pipeline, Layer::Jobs) {
         eprintln!("burrow-usage-reset: no pass: {why}");
         return Ok(());

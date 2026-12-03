@@ -82,8 +82,11 @@ assert lib.assertMsg (every.systemd.user.services.proj-policy.burrow.pipeline.la
   "pipeline-layers: proj user services must stay essential";
 assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed" && s.conary-flow.serviceConfig.TimeoutStopSec == "30s")
   "pipeline-layers: the flow's workers can outlive its stop or exceed the 120s budget";
-assert lib.assertMsg (s.burrow-update.serviceConfig.TimeoutStopSec == "30s" && s.rustup-update.serviceConfig.TimeoutStopSec == "30s")
-  "pipeline-layers: unit stop can exceed the 120s budget";
+assert lib.assertMsg (lib.all (n: (s.${n}.serviceConfig.TimeoutStopSec or null) == "30s") [
+    "conary-flow" "burrow-update" "rustup-update" "burrow-usage-reset"
+    "burrow-events" "burrow-fix" "autoland-judge" "proj-inbox"
+  ])
+  "pipeline-layers: a layer service stop can exceed the 120s budget";
 assert lib.assertMsg (failed oomdOff == [ ])
   "pipeline-layers: a disabled conditional burrow unit fails classification: ${builtins.toJSON (failed oomdOff)}";
 assert lib.assertMsg (failed customHandler == [ ] && customHandler.burrow.events.handlers.custom.layer == "jobs")

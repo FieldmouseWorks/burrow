@@ -88,13 +88,15 @@ in
         # before exiting 0 (restartIfChanged = false via burrow.events keeps
         # switches from waiting on a running pass). On unit stop or host
         # shutdown, KillMode = "mixed" sends SIGTERM only to the main process
-        # so it can wait for .oauth_refresh.lock to clear before ending Claude
+        # so it waits for .oauth_refresh.lock to clear before ending Claude
         # Code, keeping TimeoutStopSec finite for burrow.switch while
-        # EXTEND_TIMEOUT_USEC extends it if a refresh outlasts 3 minutes.
+        # EXTEND_TIMEOUT_USEC extends it when stopped while the pipeline is at
+        # jobs. On pipeline stop (< jobs), it bounds that wait within this
+        # unit's 30s stop budget without extending systemd's deadline.
         NotifyAccess = "main";
         TimeoutStartSec = "infinity";
         KillMode = "mixed";
-        TimeoutStopSec = "3min";
+        TimeoutStopSec = "30s";
       };
     };
     systemd.tmpfiles.settings.burrow = {

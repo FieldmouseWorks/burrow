@@ -6,6 +6,8 @@
 //! and a level that's missing, unreadable or malformed is `off`: no reader
 //! ever runs on a level it couldn't read.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 
 pub mod apply;
@@ -119,7 +121,7 @@ pub fn admit(path: &Path, layer: Layer) -> Result<(), String> {
 }
 
 /// The persisted switch, as `pipeline.json` holds it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct State {
     pub layer: Level,
@@ -133,6 +135,11 @@ pub struct State {
     /// (its machine pause, then up to a minute to vacate) before its unit
     /// stops. `stop --now` skips the wait, never the pause.
     pub drain: bool,
+    /// Receipts for door requests that changed this switch, published
+    /// atomically with the level itself so a crash cannot commit a level
+    /// without its idempotency record or vice versa.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub receipts: BTreeMap<String, String>,
 }
 
 /// What a read of the switch found.
@@ -228,6 +235,7 @@ pub fn seed(path: &Path, level: Level) -> Result<(), String> {
             actor: "seed".into(),
             reason: String::new(),
             drain: true,
+            receipts: BTreeMap::new(),
         },
     )
 }
@@ -273,11 +281,37 @@ pub fn ask(words: &[&str]) -> Option<Ask> {
     })
 }
 
+fn sync_file(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .and_then(|()| std::fs::File::open(parent)?.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn append_log(log_path: &Path, actor: &str, args: &[String], level: Level) -> Result<(), String> {
+    let mut log = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(log_path)
+        .map_err(|e| e.to_string())?;
+    let mut record = serde_json::Map::new();
+    record.insert("at".into(), serde_json::json!(crate::now()));
+    record.insert("actor".into(), serde_json::json!(actor));
+    record.insert("change".into(), serde_json::json!(args));
+    record.insert("pipeline".into(), serde_json::json!(level));
+    writeln!(log, "{}", serde_json::Value::Object(record)).map_err(|e| e.to_string())?;
+    log.sync_all().map_err(|e| e.to_string())
+}
+
 impl crate::Config {
     /// `settings pipeline ...`: a status read, or the level set under the
-    /// settings lock and logged with its actor, so a door request's receipt
-    /// answers a retry with what it said and never sets its level again over
-    /// a newer one.
+    /// settings lock and logged with its actor, committing any door receipt
+    /// atomically inside `pipeline.json` so a crash cannot persist a level
+    /// change without its idempotency record.
     pub(crate) fn change_pipeline(
         &self,
         ask: Ask,
@@ -296,35 +330,54 @@ impl crate::Config {
         if self.pipeline.as_os_str().is_empty() {
             return Err("this machine's settings name no pipeline switch".into());
         }
-        let was = read(&self.pipeline).level();
-        let answer = crate::live::write_audited(
-            &self.overlay,
-            &self.overlay.with_extension("lock"),
-            &self.overlay.with_extension("log"),
-            actor,
-            receipt,
-            args,
-            |_: &mut crate::Overlay| {
-                let state = State {
-                    layer: level,
-                    updated_at: u64::try_from(crate::now()).unwrap_or_default(),
-                    actor: actor.into(),
-                    reason,
-                    drain,
-                };
-                write(&self.pipeline, &state)?;
-                let mut audit = serde_json::Map::new();
-                audit.insert("pipeline".into(), serde_json::json!(level));
-                Ok(crate::live::Outcome {
-                    answer: Some(format!(
-                        "The pipeline is {level} (it was {was}). Layers on: {}.",
-                        on(level)
-                    )),
-                    audit: Some(audit),
-                })
-            },
-        )?;
-        Ok(answer.unwrap_or_default())
+        let parent = self
+            .overlay
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Some(p) = self.pipeline.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.overlay.with_extension("lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        let mut state = match read(&self.pipeline) {
+            Reading::Set(s) => s,
+            Reading::Missing => State::default(),
+            Reading::Unreadable(why) => {
+                if receipt.is_some() {
+                    return Err(why);
+                }
+                State::default()
+            }
+        };
+        if let Some(key) = receipt
+            && let Some(body) = state.receipts.get(key).cloned()
+        {
+            sync_file(&self.pipeline)?;
+            return Ok(body);
+        }
+        let was = state.layer;
+        state.layer = level;
+        state.updated_at = u64::try_from(crate::now()).unwrap_or_default();
+        state.actor = actor.into();
+        state.reason = reason;
+        state.drain = drain;
+        let answer = format!(
+            "The pipeline is {level} (it was {was}). Layers on: {}.",
+            on(level)
+        );
+        if let Some(key) = receipt {
+            state.receipts.insert(key.into(), answer.clone());
+        }
+        append_log(&self.overlay.with_extension("log"), actor, args, level)?;
+        write(&self.pipeline, &state)?;
+        Ok(answer)
     }
 }
 

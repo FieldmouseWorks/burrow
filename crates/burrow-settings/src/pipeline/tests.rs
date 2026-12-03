@@ -152,8 +152,29 @@ fn a_retried_request_cannot_raise_over_a_newer_level() {
     let jobs = ["pipeline".to_string(), "jobs".into()];
     cfg.request(&receipt, &jobs, "github").unwrap();
     assert_eq!(cfg.level(), Level::Jobs);
+    assert!(
+        !cfg.overlay.exists(),
+        "receipt is committed atomically inside pipeline.json"
+    );
     say(&cfg, "pipeline off").unwrap();
     cfg.request(&receipt, &jobs, "github").unwrap();
+    assert_eq!(cfg.level(), Level::Off);
+    let Reading::Set(state) = read(&cfg.pipeline) else {
+        panic!("expected pipeline state");
+    };
+    let key = crate::receipt_key(&receipt).unwrap();
+    assert!(state.receipts.contains_key(&key), "{state:?}");
+}
+
+#[test]
+fn door_request_fails_closed_on_malformed_pipeline_while_host_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::write(&cfg.pipeline, "{").unwrap();
+    let receipt = dir.path().join("issue-open-cycle");
+    let jobs = ["pipeline".to_string(), "jobs".into()];
+    assert!(cfg.request(&receipt, &jobs, "github").is_err());
+    say(&cfg, "pipeline off").unwrap();
     assert_eq!(cfg.level(), Level::Off);
 }
 

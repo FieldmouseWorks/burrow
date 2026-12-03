@@ -34,10 +34,12 @@ let
       '';
     };
     config = let layer = config.burrow.pipeline.layer; in
-      lib.mkIf (layer != null && layer != "essential") {
+      lib.mkIf (layer != null && layer != "essential") ({
         partOf = [ (target layer) ];
         unitConfig.ConditionPathExists = [ (flag layer) ];
-      };
+      } // lib.optionalAttrs (kind == "service") {
+        serviceConfig.TimeoutStopSec = lib.mkDefault "30s";
+      });
   };
   userLayered = kind: {
     options.burrow.pipeline.layer = mkOption {

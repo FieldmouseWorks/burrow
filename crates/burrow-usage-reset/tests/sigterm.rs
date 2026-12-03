@@ -196,6 +196,64 @@ fn sigterm_waits_for_refresh_lock_before_exiting() {
 }
 
 #[test]
+fn sigterm_under_pipeline_stop_skips_timeout_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let f = setup(d);
+
+    let notify_sock_path = d.join("notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_sock_path).unwrap();
+    notify_sock
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+
+    let mut child = Command::new(burrow_test::program!("burrow-usage-reset"))
+        .env("USAGE_RESET_CONFIG", &f.cfg)
+        .env("CLAUDE_CONFIG_DIR", &f.config_dir)
+        .env("NOTIFY_SOCKET", &notify_sock_path)
+        .spawn()
+        .unwrap();
+
+    wait_until(
+        Instant::now() + Duration::from_secs(5),
+        || f.ready.exists(),
+        "fake claude never signaled readiness",
+    );
+    assert!(f.lock.exists());
+
+    // Lower pipeline below `jobs` before sending SIGTERM, matching pipeline stop.
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), Level::Off).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+
+    let mut buf = [0u8; 256];
+    let recv = notify_sock.recv(&mut buf);
+    assert!(
+        recv.is_err(),
+        "unexpected systemd notification under pipeline stop: {:?}",
+        recv.map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "burrow-usage-reset exited immediately before lock cleared or budget elapsed"
+    );
+
+    fs::write(&f.release, b"go\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "burrow-usage-reset did not exit after lock cleared"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    assert!(!f.lock.exists());
+}
+
+#[test]
 fn claude_login_group_sigterm_waits_for_refresh_lock() {
     let dir = tempfile::tempdir().unwrap();
     let f = setup(dir.path());

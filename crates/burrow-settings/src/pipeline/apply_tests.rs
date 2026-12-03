@@ -52,6 +52,7 @@ impl Box {
                 actor: "host".into(),
                 reason: "a test".into(),
                 drain: true,
+                receipts: Default::default(),
             },
         )
         .unwrap();
@@ -161,7 +162,12 @@ fn a_flow_that_refuses_its_pause_still_stops() {
         b.ran()
             .contains(&"systemctl stop pipeline-train.target".to_string())
     );
-    assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
+    let marker = &b.cfg.flow.as_ref().unwrap().marker;
+    assert!(!marker.exists());
+
+    std::fs::write(marker, "prior pause").unwrap();
+    assert!(apply(&b.cfg).is_err());
+    assert!(marker.exists(), "a pre-existing marker is preserved");
 }
 
 #[test]
@@ -188,7 +194,20 @@ fn a_stalled_flow_pause_times_out_and_still_stops() {
         b.ran()
             .contains(&"systemctl stop pipeline-train.target".to_string())
     );
-    assert!(!b.cfg.flow.as_ref().unwrap().marker.exists());
+    let marker = &b.cfg.flow.as_ref().unwrap().marker;
+    assert!(
+        marker.exists(),
+        "ambiguous pause timeout keeps marker for subsequent resume"
+    );
+
+    burrow_test::executable(&b.cfg.flow.as_ref().unwrap().cn, "#!/bin/sh\nexit 0\n");
+    b.set(Level::Train);
+    apply(&b.cfg).unwrap();
+    assert!(
+        b.ran()
+            .contains(&"events.json cn flow resume --all".to_string())
+    );
+    assert!(!marker.exists());
 }
 
 #[test]

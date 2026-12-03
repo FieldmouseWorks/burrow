@@ -112,17 +112,38 @@ fn workers(procs: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Below `train`: the machine pause, then up to the bound for its workers to
-/// leave. A failed pause is said and the stop goes on: lowering never waits
-/// on the flow past its bound.
+/// Below `train`: record durable pause intent first so an ambiguous timeout or
+/// post-pause failure still lets a later raise lift any committed pause, then
+/// invoke `cn flow pause --all` and drain up to the bound. A failed pause is
+/// said and the stop goes on: lowering never waits on the flow past its bound.
 fn pause(flow: &Flow, why: &str, drain: bool, said: &mut Vec<String>) -> Result<(), String> {
     let reason = format!("{REASON}: {why}");
-    run_bounded(
-        &mut cn(flow, &["flow", "pause", "--all", "--reason", &reason]),
-        Duration::from_secs(flow.pause_seconds),
-    )?;
+    let already_marked = flow.marker.exists();
     burrow_process::durable::write_public(&flow.marker, &reason)
         .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
+    let mut cmd = cn(flow, &["flow", "pause", "--all", "--reason", &reason]);
+    let out = match burrow_process::output(
+        &mut cmd,
+        None,
+        Instant::now() + Duration::from_secs(flow.pause_seconds),
+        OUTPUT_CAP,
+    ) {
+        Ok(out) => out,
+        // Timed out or otherwise ambiguous: keep flow.marker so a raise lifts
+        // any pause `cn` may have already committed.
+        Err(e) => return Err(format!("{:?}: {e}", cmd.get_program())),
+    };
+    if !out.status.success() {
+        if !already_marked {
+            let _ = remove_durable(&flow.marker);
+        }
+        return Err(format!(
+            "{:?} {}: {}",
+            cmd.get_program(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
     said.push("the flow's machine pause written".into());
     if drain {
         let until = Instant::now() + Duration::from_secs(flow.drain_seconds);
