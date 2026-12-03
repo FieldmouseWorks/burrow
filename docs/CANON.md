@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 61 crates; the
+crate arrives with its owner named. Today's workspace has 60 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -94,9 +94,9 @@ what depends on it).
 | Subsystem | Target crate | Today's crates in it | What the fold does |
 |---|---|---|---|
 | S2 | `burrow-producer` | `burrow-producer`, `burrow-brief` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/` |
-| S2 | `burrow-proof` | `burrow-proof` | deletes the steward-era CLI; keeps the producer's prepare and prove |
+| S2 | `burrow-proof` | `burrow-proof` | the producer's prepare and prove (steward-era CLI deleted) |
 | S2 | `burrow-judge` | `burrow-judge`, `burrow-reviewer` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
-| S2 | `burrow-fix` | `burrow-fix`, `burrow-review-ask` | the fix broker; the review-ask door lives here until the connector's reviews end (P3c), then goes |
+| S2 | `burrow-fix` | `burrow-fix`, `burrow-review-ask` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
 | S3 | `burrow-proj` | `burrow-proj`, `burrow-scratch` | proj and its scratch sweeper |
 | S3 | `burrow-heavy` | `burrow-heavy` | slots, plus a cgroup fence and the evaluation budget |
 | S3 | `burrow-agent` | `burrow-agent` | microVM sandboxes, admitted through heavy |
@@ -108,7 +108,7 @@ what depends on it).
 | S4 | `burrow-probe` | `burrow-probe` | the read-only diagnostic door |
 | S4 | `burrow-events` | `burrow-events` | webhook dispatch, gated per handler by the level |
 | S4 | `burrow-dashboard` | `burrow-dashboard` | kept apart for its web dependencies |
-| S4 | `gh-token` | `gh-token` | App tokens; takes upkeep's token code |
+| S4 | `gh-token` | `gh-token` | App tokens, including bare token minting (`token --bare`) |
 | S5 | `burrow-update` | `burrow-update` | HOST-update: `covers`, a drvPath memo, the toplevel in a slot |
 | S5 | `burrow-switch` | `burrow-switch`, `burrow-boot` | switch with an armed revert, and the trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
@@ -128,7 +128,6 @@ Deleted, with what they hold moved first:
 
 | Crate | Goes because | What moves first |
 |---|---|---|
-| `burrow-upkeep` | its steward passes are dead | its token code to `gh-token`, its verdict reader to `burrow-fix` |
 | `burrow-codeql` | a cold build per PR for a fixed language list | the scan, as a step of the CI program |
 | `burrow-browser-close` | a hand-rolled WebSocket client | a few lines in the browser module |
 | `burrow-guidance` | a regex linter over Markdown | the settings reference, generated from the schema and checked as such |
@@ -163,7 +162,7 @@ that builds the check where none exists today.
 | I4 | **Event-driven.** No timer without an owner and a stated reason. Every change wakes its reader. An idle pass costs O(live), never O(history). | each unit's owner | Today: the house `timers` rule on every PR, and a warning for a Nix timer that adds no `timerReason`. Added in P1: every timer carries `burrow.timerReason`, checked at evaluation against an allow list, and an idle-CPU gate. |
 | I5 | **Fail-closed evidence and reads.** Only attested check runs and producer-signed statements count; a status never stands in for one. A read that fails is unknown, never green. An unreadable level, pause or landing record means stop. A reviewer that errors posts nothing. | S1, S2, S4 | Today: Conary's flow and reuse tests; an unreadable pause stops every flow decision. Added in P1: an unreadable level reads as `off`, in the switch's VM test; a missing landing record holds Renovate. |
 | I6 | **Bounded loops.** Two review passes, at most two fix rounds, three strikes, two lost jobs, one uncertain recovery. A loop that runs out goes to the judge or files an issue. Only R2 or a one-way door waits on the owner. | S1 | Today: the flow's rounds, strikes and deadlines. Added in P2: Conary simulation tests of the two-pass shape (burrow#1695). |
-| I7 | **One set of pins.** burrow and the machine's flake hold the same nixpkgs and rust-overlay revisions; one Conary revision feeds both the crates and the package; one git; pinned CI versions. | S5 | Today: the one-git, ledger-pin and proof-run checks. Added in P1: a machine-flake check that fails when the lock revisions differ. |
+| I7 | **One set of pins.** burrow and the machine's flake hold the same nixpkgs and rust-overlay revisions; one Conary revision feeds both the crates and the package; one git; pinned CI versions. | S5 | Today: the one-git, ledger-pin and proof-producer checks. Added in P1: a machine-flake check that fails when the lock revisions differ. |
 | I8 | **One owner per rule.** A PR that gives a rule its owner deletes the copies it replaces, and every crate names its owner in §1. | all | Today: [burrow-house's canon test](../crates/burrow-house/tests/canon.rs) and the reviewers' house rules. |
 
 ### The pipeline switch

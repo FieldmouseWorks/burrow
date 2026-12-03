@@ -29,6 +29,7 @@ let
   # the count conaryd last started on.
   serial = "${dir}/conaryd-events.serial";
   started = "${dir}/conaryd-started";
+  wake = "${dir}/wake.json";
   # There while the events file gives conaryd a repo, holding the count of
   # the publication that put it there: conaryd runs only then
   # (crates/burrow-landing).
@@ -77,10 +78,11 @@ let
   driver = pkgs.writeText "burrow-landing.json" (builtins.toJSON {
     settings = config.burrow.settings.file;
     inherit data;
-    # Without conaryd, a repo the record still gives it (its last one taken
-    # off at a deploy) is handed back once the workers it left have exited.
+    # Without conaryd, a repo the record still gives conaryd (its last one
+    # taken off at a deploy) waits for its remaining workers to exit.
     conaryd = if on then { eventsTemplate = cfg.eventsTemplate; inherit events serial started given; } else null;
-    inherit renovateLock;
+    inherit renovateLock wake;
+    kick = if config.burrow.events.enable then "${config.burrow.events.kick}/landing" else null;
   });
 in
 {
@@ -129,9 +131,8 @@ in
       # deliveries by it.
       burrow.events.landing.record = record;
     }
-    # burrow-landing wherever the ledger is, conaryd or not: a repo the
-    # record gives conaryd is handed back through it even once the last
-    # repo is taken off burrow.landing.conaryd.
+    # burrow-landing wherever the ledger is, conaryd or not: a repo taken
+    # off burrow.landing.conaryd leaves conaryd's events file immediately.
     (lib.mkIf ledger.enable {
       systemd.tmpfiles.settings.burrow.${dir}.d = {
         mode = "0755";
@@ -139,10 +140,19 @@ in
         group = config.users.users.${ledger.flow.user}.group;
       };
 
+      burrow.events.handlers.landing = {
+        events = [ ];
+        repos = [ ];
+        perRepo = false;
+        unit = "burrow-landing";
+        inherit wake;
+        gap = 1;
+      };
+
       systemd.services.burrow-landing = {
-        description = "landing: give each repo's landing to conaryd, or take it off, as its setting says";
-        # And once as the machine starts, carrying on a handover a
-        # shutdown cut short.
+        description = "landing: update who holds each repo's landing, drain conaryd on unlisting, and keep hold wakes";
+        # And once as the machine starts, carrying on any update a shutdown
+        # cut short.
         wantedBy = [ "multi-user.target" ];
         # On the flow's state, carried to its user. A switch that changes
         # the carry's unit stops a running one (burrow.ledger's
@@ -152,14 +162,10 @@ in
         # A switch leaves a running one be: the path unit's next start is
         # the new one, and it goes on from the record.
         restartIfChanged = false;
-        # A handover's own steps (the setting, conaryd's restart on the
-        # publication) start it several times at
+        # A change and Renovate's lock release can start it several times at
         # once, and a start refused by systemd's default limit (five in ten
-        # seconds) fails burrow-landing.path too, which then hears nothing
-        # until the timer's backstop. A publication does start one more run
-        # (through conaryd-started), but that run publishes nothing new, so
-        # a handover ends; the limit stays, well above one, to stop a loop
-        # that wouldn't, loudly.
+        # seconds) fails burrow-landing.path too; the limit stays well above
+        # one to stop an unexpected loop loudly.
         startLimitIntervalSec = 10;
         startLimitBurst = 30;
         # One of the flow's own units, on its state (burrow.ledger keeps
@@ -167,25 +173,19 @@ in
         environment = ledger.flow.env;
         serviceConfig = {
           Type = "oneshot";
-          # The flow's own: it reads conaryd's state, its pass's lock and
-          # its workers' locks, and writes conaryd's events file.
+          # The flow's own: it locks Renovate's run lock, reads conaryd's
+          # pass and worker locks, and writes owners.json, conaryd's events
+          # file, and wake.json.
           User = ledger.flow.user;
           ExecStart = "${package}/bin/burrow-landing ${driver}";
-          # It waits for conaryd's workers in a repo it hands back to
-          # exit, each within its job's or proof's own timeout.
+          # Waits for conaryd's workers in an unlisted repo to exit, each
+          # within its job's or proof's own timeout.
           TimeoutStartSec = "${toString (lib.max autoland.jobTimeoutMinutes autoland.proofTimeoutMinutes + 15)}min";
-          # A run that fails (a pass of conaryd's that didn't end, a file
-          # it couldn't read) goes again from the record.
+          # A run that fails (a file it couldn't read) goes again from the
+          # record.
           Restart = "on-failure";
           RestartSec = "1min";
         };
-      };
-      # The backstop: a pipeline-only hold's end writes nothing, and a run
-      # still waiting on a worker can't hear a change that came meanwhile
-      # until it's done (it then goes again on its own).
-      systemd.timers.burrow-landing = {
-        wantedBy = [ "timers.target" ];
-        timerConfig.OnUnitInactiveSec = "5min";
       };
       systemd.paths.burrow-landing = {
         wantedBy = [ "multi-user.target" ];

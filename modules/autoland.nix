@@ -3,8 +3,7 @@
 # flow configuration (autoland/shadow.nix), the plugins and producers that
 # fix, judge and prove (autoland/{fix,judge,proof}.nix), the owner's review
 # door (autoland/review-ask.nix), the stage labels (autoland/labels.nix), and
-# burrow-upkeep's config, whose `token --bare` is the App's token for conaryd
-# and `cn`.
+# Conary's App token command (`gh-token token --bare`).
 #
 #   ready -> Codex reviews it, through its GitHub connector (the ChatGPT
 #            Codex Connector, on the owner's ChatGPT account, every push;
@@ -28,8 +27,8 @@ let
   inherit (config.burrow.github) machineApp;
   account = config.users.users.${user};
   inherit (lib) mkOption types;
-  # burrow-upkeep: the App's token, and each repo's upkeep as a library.
-  burrowUpkeep = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-upkeep;
+  # gh-token: the App's token for Conary (`token --bare`).
+  ghToken = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.gh-token;
 
   # Who Renovate is (updates/renovate-identity.nix): the App it acts as, or
   # null for the user. The email it commits as, when it has one of its own:
@@ -64,20 +63,12 @@ let
   unknown = lib.concatLists (lib.mapAttrsToList (repo: rc: map (k: "\"${repo}\".${k}")
     (lib.filter (k: !lib.elem k known) (lib.attrNames rc))) cfg.repos);
 
-  # The title Renovate gives each repo's dashboard (its
-  # dependencyDashboardTitle default): the issue burrow-upkeep reads.
-  dashboardTitle = "Dependency Dashboard";
-  # What the flow configurations (autoland/shadow.nix) and burrow-upkeep's
-  # config are rendered from.
+  # What the flow configurations (autoland/shadow.nix) are rendered from.
   settings = {
     renovateEmail = if renovateMatch == null then null else lib.head renovateMatch;
     # The address Dependabot commits as, on every repo: a commit by anyone
     # else on its branch is someone editing it (autoland/shadow.nix).
     dependabotEmail = "${toString dependabot.id}+${dependabot.login}@users.noreply.github.com";
-    inherit (cfg) context rulesets;
-    app = { inherit (cfg.app) id slug; };
-    # burrow-upkeep's: the authors by login.
-    authors = map (a: a.login) cfg.authors;
     # The accounts the flow's settings name, each matched by its id
     # (autoland/shadow.nix): the steward's App's bot, the machinery's and
     # Renovate's (null without an App of their own), the bots whose PRs land
@@ -94,26 +85,11 @@ let
         ++ lib.optional (renovateApp != null) (githubAccount renovateApp.login renovateApp.accountId));
       authors = map (a: githubAccount a.login a.id) cfg.authors;
     };
-    # The bots whose PRs and comments are the authors' too, by their Apps'
-    # slugs: GraphQL's logins for them, REST's without "[bot]". The
-    # machinery's App posts and pushes the pipeline's Claude jobs' work,
-    # and Renovate's App, when it's another, opens its PRs.
-    bots = lib.unique ([ "dependabot" "renovate" ] ++ lib.optional (machineApp != null) machineApp.slug
-      ++ lib.optional (renovateApp != null) renovateApp.slug);
-    stateDir = "${stateDir}/autoland";
     # The key renovate-sweep seals its verdicts on majors with, when it
     # runs here; without it, none counts.
     majorKey = if sweeping then "${stateDir}/renovate-sweep/verdict.key" else null;
-    projectsDir = config.burrow.projectsDir;
-    proj = "${config.burrow.tools.proj}/bin/proj";
-    jobTimeout = cfg.jobTimeoutMinutes;
     # The shell a proofRuns command runs in.
     bash = "${pkgs.bash}/bin/bash";
-    owner = config.burrow.owner;
-    labels = { inherit (cfg.labels) hold owner first batch waiting; };
-    # Whose login Renovate runs as: its App's bot (burrow.updates.renovate.app),
-    # else the user (null: one of `authors`). Its PRs and dashboards are by it.
-    renovate = if renovateApp == null then null else renovateApp.login;
     defaults = {
       inherit (cfg) rounds;
       handoffAfter = cfg.handoffAfterMinutes;
@@ -136,63 +112,14 @@ let
       trainFresh = false;
       trainStallAfter = cfg.trainStallAfterMinutes;
     };
-    # The merge train's status, which a repo's baseline requires while its
-    # train is on and gives up once it's off, the ledger on or not.
-    trainContext = ledger.trainContext;
   };
   # Conary's token command, wherever it runs as the App (conaryd and the
-  # train's `cn`): burrow-upkeep's `token --bare`, which mints
-  # the App's token for the repo Conary adds last, with the App's key
-  # (systemd's credential app-key, which each of those units is given).
-  tokenCommand = "${burrowUpkeep}/bin/burrow-upkeep ${upkeepConfig} token --bare";
-
-  # burrow-upkeep's (crates/burrow-upkeep/src/config.rs): the settings it
-  # shares with the flow, a repo's settings, and its branch watch and two
-  # parts, each null when it's off.
-  upkeepConfig = pkgs.writeText "burrow-upkeep.json" (builtins.toJSON {
-    inherit (settings) stateDir owner proj projectsDir authors bots app jobTimeout renovate;
-    # GitHub's REST API, where the App's own calls go: its tokens
-    # (token.rs) and its webhook (hook.rs).
-    api = "https://api.github.com";
-    # Every hook to burrow-events (hook.rs), and what a repo's sends: what
-    # each of its handlers takes.
-    webhook = {
-      inherit (config.burrow.events) url;
-      events = config.burrow.events.hookEvents;
-    };
-    # Renovate's dashboards, and where a job that ticks a box on one kicks
-    # Renovate to read it.
-    dashboard = if cfg.dashboard.enable then {
-      inherit (cfg.dashboard) waitDays errorDays;
-      title = dashboardTitle;
-      renovateKick = if config.burrow.updates.renovate.enable or false then "${config.burrow.events.kick}/renovate" else null;
-      # When Renovate's runs ended (renovate-run's `runs`,
-      # crates/burrow-renovate), for an error's two runs.
-      renovateRuns = if config.burrow.updates.renovate.enable or false then "${config.burrow.updates.renovate.dir}/runs" else null;
-    } else null;
-    # Quarantined flaky tests, each to a Claude job: the issues titled
-    # `flaky: TEST` (docs/CANON.md#flaky-tests).
-    flaky = if cfg.flaky.enable then { jobTimeout = cfg.flaky.jobTimeoutMinutes; } else null;
-    # What each repo's labels say and its rules require: the flow's
-    # status and the train's, from its App alone, and each repo's own
-    # directPush, ruleset and train over the defaults.
-    settle = {
-      inherit (settings) context trainContext rulesets labels;
-      defaults = { inherit (settings.defaults) directPush ruleset train; };
-      repos = lib.filterAttrs (_: r: r != { })
-        (lib.mapAttrs (_: builtins.intersectAttrs { directPush = null; ruleset = null; train = null; }) cfg.repos);
-    };
-    # The branches never deleted: the machine's globs, each repo's own on
-    # top, and the train's candidates' (cn's to make and delete) in a repo
-    # whose train is on.
-    branches = if cfg.cleanBranches then {
-      keep = cfg.keepBranches;
-      repos = lib.filterAttrs (_: k: k != [ ]) (lib.mapAttrs (_: r: r.keepBranches or [ ]) cfg.repos);
-      train = "conary/*";
-    } else null;
-  });
-  # The hooks' secret and the App's key, which burrow-upkeep reads (hook.rs,
-  # token.rs), and so Conary's token command (tokenCommand).
+  # train's `cn`): gh-token's `token --bare`, which mints the App's token
+  # for the repo Conary adds last, with the App's key (systemd's credential
+  # app-key, which each of those units is given).
+  tokenCommand = "${ghToken}/bin/gh-token token --app-id ${toString cfg.app.id} --slug ${cfg.app.slug} --bare";
+  # The hooks' secret and the App's key, which conary-flow and Conary's token
+  # command (tokenCommand) read.
   credentials = [ "webhook:${config.burrow.events.secretFile}" "app-key:${cfg.app.keyFile}" ];
   # Each shadowed repo's flow configuration, its renderer and the flow's
   # seal keys (autoland/shadow.nix).
@@ -469,7 +396,7 @@ in
         default = (config.burrow.updates.enable or false) && (config.burrow.updates.renovate.enable or false);
         defaultText = lib.literalExpression "burrow.updates.renovate.enable";
         description = ''
-          Watch each repo's Renovate Dependency Dashboard (crates/burrow-upkeep):
+          Watch each repo's Renovate Dependency Dashboard:
           an update that sits on it too long without a PR goes to a Claude job,
           and one still there a day after that job to the stuck issue. Its
           job reads Renovate's journal, so it wants Renovate on this machine.
@@ -504,7 +431,7 @@ in
         Send each repo's quarantined flaky tests (open issues titled `flaky:
         TEST`, labelled `flaky`, that its gate files: docs/CANON.md#flaky-tests) to a
         Claude job that fixes them, and one still open a day after that job to
-        the stuck issue (crates/burrow-upkeep).
+        the stuck issue.
       '';
     };
 
@@ -757,8 +684,7 @@ in
     systemd.services = shadow.keys.services // shadow.renderer.services;
     systemd.paths = shadow.renderer.paths // shadow.keys.paths;
     users = shadow.renderer.users;
-    # burrow-upkeep's state. What the retired review service kept (its
-    # queue, answers, sessions and snapshots) is removed.
+    # Retired autoland state and cache directories removed on tmpfiles pass.
     systemd.tmpfiles.settings.burrow = let
       dir = mode: group: { d = { inherit mode user group; }; };
     in {

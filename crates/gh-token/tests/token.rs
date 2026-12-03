@@ -1,6 +1,5 @@
-//! `burrow-upkeep CONFIG token`, as its callers run it: the steward's
-//! common.py for JSON, and Conary (conaryd's `token_command`, `cn`'s
-//! CONARY_TOKEN_COMMAND) for `--bare`, which splits the command on
+//! `gh-token token`, as its callers run it: Conary (conaryd's `token_command`,
+//! `cn`'s `CONARY_TOKEN_COMMAND`) for `--bare`, which splits the command on
 //! whitespace, adds the repo last and reads one token from stdout, exit 75
 //! being "ask again later" (Conary's conary-github tokens.rs).
 
@@ -11,7 +10,7 @@ use std::process::{Command, Output};
 use gh_token::fake::{self, Fake};
 
 fn program() -> &'static str {
-    burrow_test::program!("burrow-upkeep")
+    burrow_test::program!("gh-token")
 }
 
 /// GitHub as the App sees it: Sam (as GitHub spells the login) on the
@@ -47,61 +46,42 @@ fn github(down: bool, page2_down: bool) -> Fake {
     })
 }
 
-/// The steward's upkeep config on `github`, as autoland.nix writes it, and
-/// the App's key where systemd puts its credentials (`creds`).
-fn steward(dir: &Path, github: &Fake) {
-    let config = serde_json::json!({
-        "stateDir": dir.join("state"),
-        "proj": "proj",
-        "projectsDir": dir.join("projects"),
-        "owner": "Sam",
-        "authors": ["sam"],
-        "bots": ["renovate"],
-        "app": {"slug": "steward", "id": 7},
-        "api": github.url,
-        "webhook": {"url": "https://example.org/burrow/hook", "events": ["push"]},
-        "jobTimeout": 60,
-        "renovate": null,
-        "dashboard": null,
-        "flaky": null,
-        "settle": {
-            "context": "review-settled",
-            "trainContext": "conary/train",
-            "rulesets": true,
-            "labels": {"hold": "hold", "owner": "needs-owner", "first": "first",
-                       "batch": "upstream batch", "waiting": {}},
-            "defaults": {"directPush": false, "ruleset": true, "train": false},
-            "repos": {}
-        },
-        "branches": null
-    });
-    fs::write(dir.join("upkeep.json"), config.to_string()).unwrap();
+/// Write the App's key where systemd puts its credentials (`creds`).
+fn creds(dir: &Path) {
     fs::create_dir_all(dir.join("creds")).unwrap();
     fs::write(dir.join("creds/app-key"), fake::key(true)).unwrap();
 }
 
-/// burrow-upkeep run with `words` after its config.
-fn upkeep(dir: &Path, words: &[&str]) -> Output {
-    let config = dir.join("upkeep.json").display().to_string();
-    let mut argv = vec![program(), config.as_str()];
+/// `gh-token` run with `words`.
+fn gh_token(dir: &Path, github: &Fake, words: &[&str]) -> Output {
+    let mut argv = vec![
+        program(),
+        "token",
+        "--app-id",
+        "7",
+        "--slug",
+        "steward",
+        "--api",
+        &github.url,
+    ];
     argv.extend(words);
     run(dir, &argv)
 }
 
 /// The token command as Conary runs it: split on whitespace, the repo
 /// added last.
-fn conary(dir: &Path, repo: &str) -> Output {
+fn conary(dir: &Path, github: &Fake, repo: &str) -> Output {
     let command = format!(
-        "{} {} token --bare",
+        "{} token --app-id 7 --slug steward --api {} --bare",
         program(),
-        dir.join("upkeep.json").display()
+        github.url
     );
     let mut argv: Vec<&str> = command.split_whitespace().collect();
     argv.push(repo);
     run(dir, &argv)
 }
 
-/// `argv` run as a pass's unit runs it: its credentials given, and no
+/// `argv` run as a systemd unit runs it: its credentials given, and no
 /// proxy.
 fn run(dir: &Path, argv: &[&str]) -> Output {
     let mut c = Command::new(argv[0]);
@@ -128,20 +108,21 @@ fn text(b: &[u8]) -> String {
 fn the_bare_token_is_the_one_token_mints_for_the_repos_owner() {
     let github = github(false, false);
     let dir = tempfile::tempdir().unwrap();
-    steward(dir.path(), &github);
+    creds(dir.path());
     for owner in ["sam", "eve"] {
-        let json = upkeep(dir.path(), &["token", owner]);
+        let json = gh_token(dir.path(), &github, &[owner]);
         assert!(json.status.success(), "{}", text(&json.stderr));
         let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
         let minted = json["token"].as_str().unwrap();
         assert_eq!(minted, format!("ghs_{owner}"));
-        // As Conary runs it, and as the issue has it: the token alone,
-        // the repo's owner's, in any case GitHub's names come in.
+        // As Conary runs it: the token alone, the repo's owner's, in any
+        // case GitHub's names come in.
         for bare in [
-            conary(dir.path(), &format!("{owner}/r")),
-            upkeep(
+            conary(dir.path(), &github, &format!("{owner}/r")),
+            gh_token(
                 dir.path(),
-                &["token", &format!("{}/r", owner.to_uppercase()), "--bare"],
+                &github,
+                &[&format!("{}/r", owner.to_uppercase()), "--bare"],
             ),
         ] {
             assert_eq!(bare.status.code(), Some(0), "{}", text(&bare.stderr));
@@ -167,7 +148,7 @@ fn the_bare_token_is_the_one_token_mints_for_the_repos_owner() {
         3,
         "{asked:?}"
     );
-    // Kept nowhere: the state dir and the rest are the machine user's.
+    // Kept nowhere on disk.
     for e in walk(dir.path()) {
         assert!(
             !text(&fs::read(&e).unwrap()).contains("ghs_"),
@@ -182,10 +163,10 @@ fn github_not_answering_is_exit_75_and_no_token() {
     for (down, page2_down, owner) in [(true, false, "sam"), (false, true, "eve")] {
         let github = github(down, page2_down);
         let dir = tempfile::tempdir().unwrap();
-        steward(dir.path(), &github);
+        creds(dir.path());
         for out in [
-            conary(dir.path(), &format!("{owner}/r")),
-            upkeep(dir.path(), &["token", owner]),
+            conary(dir.path(), &github, &format!("{owner}/r")),
+            gh_token(dir.path(), &github, &[owner]),
         ] {
             assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
             assert_eq!(text(&out.stdout), "");
@@ -198,9 +179,9 @@ fn github_not_answering_is_exit_75_and_no_token() {
 fn none_to_mint_is_a_failure_that_names_the_repo_and_prints_nothing() {
     let github = github(false, false);
     let dir = tempfile::tempdir().unwrap();
-    steward(dir.path(), &github);
+    creds(dir.path());
     // The App isn't on mallory: GitHub's answer, not asked again later.
-    let out = conary(dir.path(), "mallory/r");
+    let out = conary(dir.path(), &github, "mallory/r");
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stdout), "");
     assert!(
@@ -212,7 +193,7 @@ fn none_to_mint_is_a_failure_that_names_the_repo_and_prints_nothing() {
     // asked of GitHub.
     let asked = github.asked().len();
     fs::remove_file(dir.path().join("creds/app-key")).unwrap();
-    let out = conary(dir.path(), "sam/r");
+    let out = conary(dir.path(), &github, "sam/r");
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stdout), "");
     let err = text(&out.stderr);
@@ -227,15 +208,15 @@ fn none_to_mint_is_a_failure_that_names_the_repo_and_prints_nothing() {
 fn bare_takes_one_repo_and_json_one_owner() {
     let github = github(false, false);
     let dir = tempfile::tempdir().unwrap();
-    steward(dir.path(), &github);
+    creds(dir.path());
     for words in [
-        &["token", "sam", "--bare"][..],
-        &["token", "--bare"],
-        &["token", "sam/r", "eve/r", "--bare"],
-        &["token", "sam/r", "--bare", "--bare"],
-        &["token", "sam/../r", "--bare"],
+        &["sam", "--bare"][..],
+        &["--bare"],
+        &["sam/r", "eve/r", "--bare"],
+        &["sam/r", "--bare", "--bare"],
+        &["sam/../r", "--bare"],
     ] {
-        let out = upkeep(dir.path(), words);
+        let out = gh_token(dir.path(), &github, words);
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -244,7 +225,7 @@ fn bare_takes_one_repo_and_json_one_owner() {
         );
         assert_eq!(text(&out.stdout), "");
     }
-    let out = upkeep(dir.path(), &["token", "sam/r"]);
+    let out = gh_token(dir.path(), &github, &["sam/r"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(
         text(&out.stderr).contains("isn't an owner"),

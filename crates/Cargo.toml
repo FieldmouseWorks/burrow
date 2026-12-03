@@ -56,7 +56,6 @@ members = [
     "burrow-test",
     "burrow-units",
     "burrow-update",
-    "burrow-upkeep",
     "burrow-usage-reset",
     "burrow-watchdog",
     "burrow-workflows",
