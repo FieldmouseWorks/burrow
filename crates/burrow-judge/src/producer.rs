@@ -37,7 +37,9 @@
 //! its answer comes from a folder only the producer and that look can
 //! write: no `burrow.user` process, which every authoring session is, can
 //! answer in the judge's place.
+use crate::admission;
 use crate::discussion::{self, current, highest_generation};
+use crate::inflight::{self, Inflight, InflightPhase, InflightStore};
 use crate::{Config, Read};
 use burrow_github::{Api, call};
 use burrow_producer::jobs::Offer;
@@ -48,7 +50,7 @@ use burrow_producer::sign::{Judgment, Signer};
 use conary_core::plugin::{Answer, Context, Provenance, Request, Response, Sessions, Task};
 use conary_github::flow::{Basis, SealKey, Settings};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -68,6 +70,41 @@ pub trait Judges: Send + Sync {
     }
     /// The judge's answer to `request`, for as long as `work` lasts.
     fn judge(&self, request: &Request, work: &Work) -> Result<Response, String>;
+    /// Like [`judge`], persisting phase transitions via `on_phase` and
+    /// optionally resuming a re-adopted [`InflightPhase`] without launching a
+    /// duplicate build or look unit.
+    fn judge_tracked(
+        &self,
+        request: &Request,
+        work: &Work,
+        _on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        _resumed: Option<InflightPhase>,
+    ) -> Result<Response, String> {
+        self.judge(request, work)
+    }
+    /// Inspect and adopt a surviving look/build unit for `inflight` during
+    /// startup reconciliation. Returns `Ok(true)` if live and adopted.
+    fn adopt_inflight(&self, _inflight: &Inflight) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Stop and clean up a previously adopted unit.
+    fn stop_adopted(&self, _phase: &InflightPhase) -> Result<(), String> {
+        Ok(())
+    }
+    /// Stop any loaded look/build units not in `kept_looks`/`kept_builds` and
+    /// remove orphaned `looks/` and `runs/` folders.
+    fn cleanup_orphans(
+        &self,
+        _kept_looks: &HashSet<String>,
+        _kept_builds: &HashSet<String>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+}
+
+struct AdoptedJudgment {
+    inflight: Inflight,
+    record: Record<Judgment>,
 }
 
 pub struct Producer {
@@ -78,6 +115,9 @@ pub struct Producer {
     signer: Signer,
     seal: SealKey,
     records: Records,
+    inflight: InflightStore,
+    /// Re-adopted live judgments from before a restart, keyed by [`pr_key`].
+    adopted: Mutex<HashMap<String, AdoptedJudgment>>,
     /// Every judge session it has accepted, so none judges twice.
     sessions: Sessions,
     /// Held while a generation is allocated.
@@ -136,6 +176,7 @@ impl Producer {
         seal: SealKey,
     ) -> Result<Self, String> {
         let records = Records::open(&cfg.state.join("records")).map_err(|e| e.to_string())?;
+        let inflight = InflightStore::open(&cfg.state.join("inflight"))?;
         Ok(Self {
             cfg,
             read,
@@ -144,24 +185,50 @@ impl Producer {
             signer,
             seal,
             records,
+            inflight,
+            adopted: Mutex::default(),
             sessions: Sessions::default(),
             generations: Mutex::new(()),
             publishing: Mutex::default(),
         })
     }
 
-    /// At startup: finish each judgment a crash interrupted. One whose
-    /// comment may have gone out (committed) gets its comment, posted only
-    /// if it isn't there, and then its check run; any other is withdrawn,
-    /// its generation burned. Nothing is judged again. How many it
-    /// finished.
+    /// At startup: re-adopt live surviving look/build units recorded in
+    /// `inflight/`, stop any orphaned or paused units, finish committed
+    /// judgments (comment if absent, then check run), and withdraw orphaned
+    /// uncommitted records. How many records it finished.
     pub fn reconcile(&self) -> Result<usize, String> {
+        let mut candidates = Vec::new();
+        let mut keep_records = HashSet::new();
+        let mut kept_looks = HashSet::new();
+        let mut kept_builds = HashSet::new();
+        for entry in self.inflight.read_all()? {
+            if admission::repo_admitted(&self.cfg.settings, &entry.repo).is_ok()
+                && self.judges.adopt_inflight(&entry)?
+            {
+                keep_records.insert(entry.record_id.clone());
+                match &entry.phase {
+                    InflightPhase::Looking { look_id, .. } => {
+                        kept_looks.insert(look_id.clone());
+                    }
+                    InflightPhase::Building { build_id, .. } => {
+                        kept_builds.insert(build_id.clone());
+                    }
+                }
+                candidates.push(entry);
+            } else {
+                self.inflight.remove(&entry.id);
+            }
+        }
+        let _ = self.judges.cleanup_orphans(&kept_looks, &kept_builds)?;
+
         let mut api = (self.github)();
         let seal = &self.seal;
-        publish::reconcile_with::<Judgment>(
+        let (finished, mut adopted_records) = publish::reconcile_adopting::<Judgment>(
             &mut *api,
             &self.records,
             &self.signer,
+            &keep_records,
             &mut |api, record| {
                 let j = record
                     .data()
@@ -172,7 +239,36 @@ impl Producer {
                 }
                 Ok(())
             },
-        )
+        )?;
+        let mut adopted = self
+            .adopted
+            .lock()
+            .map_err(|_| "the adopted lock is poisoned")?;
+        for entry in candidates {
+            if let Some(record) = adopted_records.remove(&entry.record_id) {
+                let key = pr_key(&entry.repo, entry.pr);
+                if let Some(mut prev) = adopted.insert(
+                    key,
+                    AdoptedJudgment {
+                        inflight: entry,
+                        record,
+                    },
+                ) {
+                    let _ = self.judges.stop_adopted(&prev.inflight.phase);
+                    self.inflight.remove(&prev.inflight.id);
+                    let _ = publish::withdraw(&mut *api, &self.records, &mut prev.record);
+                }
+            } else {
+                let _ = self.judges.stop_adopted(&entry.phase);
+                self.inflight.remove(&entry.id);
+            }
+        }
+        Ok(finished)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adopted_len(&self) -> usize {
+        self.adopted.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// One request: its answer, or why there's none.
@@ -189,6 +285,23 @@ impl Producer {
         else {
             return Err("the judge judges alone".into());
         };
+        admission::repo_admitted(&self.cfg.settings, repo)?;
+        let req_key = inflight::request_key(&request)?;
+        let pk = pr_key(repo, *pr);
+        let taken = self
+            .adopted
+            .lock()
+            .map_err(|_| "the adopted lock is poisoned")?
+            .remove(&pk);
+        if let Some(mut existing) = taken {
+            if existing.inflight.key == req_key {
+                return self.handle_joined(&request, work, existing);
+            }
+            let _ = self.judges.stop_adopted(&existing.inflight.phase);
+            self.inflight.remove(&existing.inflight.id);
+            let mut api = (self.github)();
+            let _ = publish::withdraw(&mut *api, &self.records, &mut existing.record);
+        }
         // What the plugin offers, read once, now, next to the flow's
         // describe: what ran is held to this, whatever the settings say by
         // the time the look starts or answers.
@@ -241,13 +354,63 @@ impl Producer {
             work,
             record,
             &offer,
+            &req_key,
             (revision, tree, generation),
+            None,
+        )
+    }
+
+    fn handle_joined(
+        &self,
+        request: &Request,
+        work: &Work,
+        mut joined: AdoptedJudgment,
+    ) -> Result<Response, String> {
+        let offer = Offer {
+            engine: joined.inflight.offer_engine.clone(),
+            models: joined.inflight.offer_models.clone(),
+        };
+        let mut api = (self.github)();
+        let flow = match self.cfg.flow(&joined.inflight.repo) {
+            Ok(f) if !f.settings.verdict_authors.is_empty() && self.sealed_alike(&f.settings) => f,
+            Ok(_) => {
+                let _ = self.judges.stop_adopted(&joined.inflight.phase);
+                self.inflight.remove(&joined.inflight.id);
+                let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                return Err(format!(
+                    "the flow in {} no longer accepts this producer's judgments",
+                    joined.inflight.repo
+                ));
+            }
+            Err(why) => {
+                let _ = self.judges.stop_adopted(&joined.inflight.phase);
+                self.inflight.remove(&joined.inflight.id);
+                let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                return Err(why);
+            }
+        };
+        let _ = flow;
+        self.issue(
+            &mut *api,
+            request,
+            work,
+            joined.record,
+            &offer,
+            &joined.inflight.key,
+            (
+                joined.inflight.revision,
+                joined.inflight.tree,
+                joined.inflight.generation,
+            ),
+            Some(joined.inflight.phase),
         )
     }
 
     /// The judgment `record` is for, judged, held to GitHub again and
-    /// published. Until it's committed, an error withdraws it: no check run
-    /// was started for it, and its generation is burned.
+    /// published. Until it's committed, an error withdraws it (unless the
+    /// producer is draining for a deploy restart, which preserves both the
+    /// record and its `inflight` entry for re-adoption).
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
         api: &mut dyn Api,
@@ -255,15 +418,41 @@ impl Producer {
         work: &Work,
         mut record: Record<Judgment>,
         offer: &Offer,
+        req_key: &str,
         judged: (conary_github::flow::Revision, String, u64),
+        resumed: Option<InflightPhase>,
     ) -> Result<Response, String> {
-        let (judgment, response) = match self.judge(request, work, offer, judged) {
-            Ok(done) => done,
-            Err(why) => {
-                let _ = publish::withdraw(api, &self.records, &mut record);
-                return Err(why);
-            }
+        let Task::Judge { repo, pr, .. } = &request.task else {
+            return Err("the judge judges alone".into());
         };
+        let rec_id = record.id().to_owned();
+        let on_phase = |phase: InflightPhase| {
+            self.inflight.write(&Inflight {
+                id: rec_id.clone(),
+                key: req_key.to_owned(),
+                record_id: rec_id.clone(),
+                repo: repo.clone(),
+                pr: *pr,
+                revision: judged.0.clone(),
+                tree: judged.1.clone(),
+                generation: judged.2,
+                offer_engine: offer.engine.clone(),
+                offer_models: offer.models.clone(),
+                phase,
+            })
+        };
+        let (judgment, response) =
+            match self.judge(request, work, offer, judged.clone(), &on_phase, resumed) {
+                Ok(done) => done,
+                Err(why) => {
+                    if !work.draining() {
+                        self.inflight.remove(&rec_id);
+                        let _ = publish::withdraw(api, &self.records, &mut record);
+                    }
+                    return Err(why);
+                }
+            };
+        self.inflight.remove(&rec_id);
         let body = comment(&self.seal, &judgment)?;
         let key = pr_key(&judgment.repo, judgment.pr);
         let (repo, pr, generation) = (judgment.repo.clone(), judgment.pr, judgment.generation);
@@ -280,7 +469,9 @@ impl Producer {
             }),
             None => Ok(()),
         };
-        let superseded = earlier.and_then(|()| self.superseded(&repo, pr, generation));
+        let superseded = earlier
+            .and_then(|()| admission::repo_admitted(&self.cfg.settings, &repo))
+            .and_then(|()| self.superseded(&repo, pr, generation));
         if let Err(why) = superseded {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
@@ -289,7 +480,7 @@ impl Producer {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
         }
-        if work.abandoned() {
+        if work.cancelled() {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err("its request was abandoned: it publishes nothing".into());
         }
@@ -416,6 +607,8 @@ impl Producer {
         work: &Work,
         offer: &Offer,
         (revision, tree, generation): (conary_github::flow::Revision, String, u64),
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        resumed: Option<InflightPhase>,
     ) -> Result<(Judgment, Response), String> {
         let Task::Judge {
             repo,
@@ -429,8 +622,10 @@ impl Producer {
         else {
             return Err("the judge judges alone".into());
         };
-        let answer = self.judges.judge(request, work)?;
-        if work.abandoned() {
+        let answer = self
+            .judges
+            .judge_tracked(request, work, on_phase, resumed)?;
+        if work.cancelled() {
             return Err("its request was abandoned: it publishes nothing".into());
         }
         if answer.contract != request.contract {

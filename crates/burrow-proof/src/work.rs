@@ -57,7 +57,7 @@ pub struct Spec {
     pub recipe: Recipe,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Proof,
@@ -122,13 +122,25 @@ pub fn held(code: u8, is_held: bool) -> u8 {
 /// (as [`held`] gives it), and else [`BROKE`] (heavy's own failing, or a
 /// signal), said in its log.
 pub fn hold(bench: Bench, id: &str, heavy: &[String], exe: &Path, config: &Path) -> u8 {
+    hold_as(bench, id, heavy, exe, "work", config)
+}
+
+/// Like [`hold`], passing `verb` (for example `"work"` or `"build"`) to `exe`.
+pub fn hold_as(
+    bench: Bench,
+    id: &str,
+    heavy: &[String],
+    exe: &Path,
+    verb: &str,
+    config: &Path,
+) -> u8 {
     let Some((program, words)) = heavy.split_first() else {
         return BROKE;
     };
     let status = Command::new(program)
         .args(words)
         .arg(exe)
-        .arg("work")
+        .arg(verb)
         .arg(config)
         .arg(id)
         .env(HELD_ENV, "1")

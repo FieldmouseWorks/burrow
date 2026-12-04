@@ -1083,3 +1083,134 @@ fn complete_around_commit_rejects_uncommitted_hook_without_patching() {
     assert_eq!(*hits.lock().unwrap(), 1);
     assert!(gh.lock().unwrap().asked("PATCH").is_empty());
 }
+
+#[test]
+fn serve_until_drains_cleanly_without_marking_work_abandoned() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("drain.sock");
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
+    let draining = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let saw_draining = Arc::new(AtomicBool::new(false));
+    let saw_abandoned = Arc::new(AtomicBool::new(false));
+
+    let (d_srv, e_srv, sd_srv, sa_srv) = (
+        draining.clone(),
+        entered.clone(),
+        saw_draining.clone(),
+        saw_abandoned.clone(),
+    );
+    let srv = thread::spawn(move || {
+        server
+            .serve_until(
+                move |_: Request, work: &Work| {
+                    e_srv.store(true, Ordering::SeqCst);
+                    while !work.cancelled() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    sd_srv.store(work.draining(), Ordering::SeqCst);
+                    sa_srv.store(work.abandoned(), Ordering::SeqCst);
+                    Err("draining".into())
+                },
+                d_srv,
+            )
+            .unwrap();
+    });
+
+    let mut client = UnixStream::connect(&socket).unwrap();
+    client
+        .write_all(format!("{}\n", job(REPO)).as_bytes())
+        .unwrap();
+    while !entered.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    draining.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&socket);
+    srv.join().unwrap();
+    assert!(saw_draining.load(Ordering::SeqCst));
+    assert!(!saw_abandoned.load(Ordering::SeqCst));
+}
+
+#[test]
+fn reconcile_adopting_keeps_live_uncommitted_records_and_finishes_others() {
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::open(&dir.path().join("records")).unwrap();
+    let signer = Signer::for_tests("proofs", SECRET);
+    let mut api = github();
+
+    let mut live = records.begin::<sign::Proof>(proof(true).target()).unwrap();
+    publish::start(&mut api, &records, &mut live).unwrap();
+    let live_id = live.id().to_owned();
+
+    let mut orphan = records.begin::<sign::Proof>(proof(false).target()).unwrap();
+    publish::start(&mut api, &records, &mut orphan).unwrap();
+
+    let mut committed = records.begin::<sign::Proof>(proof(true).target()).unwrap();
+    publish::start(&mut api, &records, &mut committed).unwrap();
+    records.keep(&mut committed, proof(true)).unwrap();
+    records.commit(&mut committed).unwrap();
+
+    // Even if a committed id appears in `keep`, it is published.
+    let keep = HashSet::from([live_id.clone(), committed.id().to_owned()]);
+    let (finished, adopted) = publish::reconcile_adopting::<sign::Proof>(
+        &mut api,
+        &records,
+        &signer,
+        &keep,
+        &mut |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(finished, 2, "orphan withdrawn + committed published");
+    assert_eq!(adopted.len(), 1);
+    assert!(adopted.contains_key(&live_id));
+    assert_eq!(records.end_of(&live_id).unwrap(), None);
+    assert_eq!(records.end_of(orphan.id()).unwrap(), Some(End::Withdrawn));
+    assert_eq!(
+        records.end_of(committed.id()).unwrap(),
+        Some(End::Published)
+    );
+}
+
+#[test]
+fn unit_state_distinguishes_running_from_finished() {
+    use crate::units::{Ended, UnitState, state};
+    assert_eq!(
+        state(
+            "Job=0\nLoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        ),
+        UnitState::Running
+    );
+    assert_eq!(
+        state(
+            "Job=42\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        ),
+        UnitState::Running
+    );
+    assert_eq!(
+        state(
+            "Job=0\nLoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+        ),
+        UnitState::Finished(Ended::Exited(0))
+    );
+    assert!(matches!(
+        state(
+            "Job=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        ),
+        UnitState::Finished(Ended::Broke(_))
+    ));
+}
+
+#[test]
+fn egress_gate_replaces_stale_socket_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("gate.sock");
+    let _stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    drop(_stale);
+    assert!(sock.exists());
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let gate = crate::egress::Gate::open(&sock, &["api.anthropic.com".into()], dial).unwrap();
+    drop(gate);
+    assert!(!sock.exists());
+}

@@ -13,7 +13,7 @@ use burrow_producer::publish;
 use burrow_producer::records::{Records, Target};
 use burrow_producer::serve::{Controller, Server, Work};
 use burrow_producer::sign::{Proof, Signer};
-use burrow_producer::units::{Ended, Units, ended, run_id};
+use burrow_producer::units::{Ended, UnitState, Units, ended, run_id};
 use conary_core::op::{Outcome, Repo};
 use conary_core::plugin::{Answer, Capabilities, Kind, Model, Offers, Request, Sandbox};
 use conary_github::attest::service::Producers;
@@ -74,8 +74,12 @@ struct Script {
     /// Optional barrier tracking concurrent active/peak unit runs.
     gate: Option<Arc<Gate>>,
     started: Vec<Spec>,
+    started_ids: Vec<String>,
+    waited_ids: Vec<String>,
     stopped: Vec<String>,
     loaded: Vec<String>,
+    /// Per-unit scripted state returned by `inspect`.
+    inspected: std::collections::HashMap<String, UnitState>,
 }
 
 impl Units for Scripted {
@@ -86,6 +90,7 @@ impl Units for Scripted {
                 serde_json::from_slice(&std::fs::read(s.runs.join(id).join(SPEC)).unwrap())
                     .unwrap();
             s.started.push(spec);
+            s.started_ids.push(id.to_owned());
             // The log the producer laid out, written as a worker would.
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
@@ -100,7 +105,7 @@ impl Units for Scripted {
                 g.0 += 1;
                 g.1 = g.1.max(g.0);
                 gate.changed.notify_all();
-                while !g.2 && !work.abandoned() && Instant::now() < until {
+                while !g.2 && !work.cancelled() && Instant::now() < until {
                     let (guard, _) = gate
                         .changed
                         .wait_timeout(g, Duration::from_millis(10))
@@ -109,6 +114,9 @@ impl Units for Scripted {
                 }
                 g.0 -= 1;
                 gate.changed.notify_all();
+            }
+            if work.draining() {
+                return Err("producer is draining for restart".into());
             }
             if work.abandoned() {
                 return Err("the request was abandoned".into());
@@ -122,10 +130,14 @@ impl Units for Scripted {
             }
         }
         if hang {
-            while !work.abandoned() && Instant::now() < until {
+            while !work.cancelled() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(10));
             }
-            return Err("the request was abandoned".into());
+            return Err(if work.draining() {
+                "producer is draining for restart".into()
+            } else {
+                "the request was abandoned".into()
+            });
         }
         let mut s = self.0.lock().unwrap();
         if let Some(err) = s.run_err.take() {
@@ -134,8 +146,41 @@ impl Units for Scripted {
         Ok(s.ends.pop_front().expect("a scripted end"))
     }
 
+    fn wait(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
+        let mut s = self.0.lock().unwrap();
+        s.waited_ids.push(id.to_owned());
+        if s.hang {
+            drop(s);
+            while !work.cancelled() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return Err(if work.draining() {
+                "producer is draining for restart".into()
+            } else {
+                "the request was abandoned".into()
+            });
+        }
+        if let Some(UnitState::Finished(ended)) = s.inspected.get(id).cloned() {
+            return Ok(ended);
+        }
+        Ok(s.ends.pop_front().expect("a scripted end for wait"))
+    }
+
+    fn inspect(&self, id: &str) -> Result<UnitState, String> {
+        let s = self.0.lock().unwrap();
+        if let Some(state) = s.inspected.get(id) {
+            return Ok(state.clone());
+        }
+        if s.loaded.iter().any(|l| l == id) {
+            return Ok(UnitState::Running);
+        }
+        Ok(UnitState::Finished(Ended::Broke("unit not loaded".into())))
+    }
+
     fn stop(&self, id: &str) -> Result<(), String> {
-        self.0.lock().unwrap().stopped.push(id.into());
+        let mut s = self.0.lock().unwrap();
+        s.stopped.push(id.into());
+        s.loaded.retain(|l| l != id);
         Ok(())
     }
 
@@ -2980,6 +3025,151 @@ fn work_derivation_stops_eval_when_host_room_drops_below_headroom() {
         !Path::new(&format!("/proc/{}", bg_pid.trim())).exists()
     });
     assert!(gone, "descendant process {bg_pid} still alive");
+}
+
+#[test]
+fn producer_restart_readopts_live_proof_and_joins_redelivered_request_without_duplicate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "original proof output\n".into();
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(gone, draining.clone());
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+
+    // First producer starts the proof run, then receives a deploy drain mid-run.
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let work1 = work.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work1));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    let err = first.join().unwrap().unwrap_err();
+    assert!(err.contains("draining"), "{err}");
+
+    // Nothing was stopped, withdrawn, or deleted during deploy drain.
+    assert!(r.units.0.lock().unwrap().stopped.is_empty());
+    assert!(r.cfg.run(&original_id).is_dir());
+    assert_eq!(r.runs(), vec![("start gate".into(), None)]);
+
+    // Restarted producer reconciles and re-adopts the live run without stopping it.
+    r.units.0.lock().unwrap().hang = false;
+    r.units
+        .0
+        .lock()
+        .unwrap()
+        .inspected
+        .insert(original_id.clone(), UnitState::Running);
+    r.script(&[Ended::Exited(PASSED)]);
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+    assert!(r.units.0.lock().unwrap().stopped.is_empty());
+
+    // Re-delivered flow request joins the original run, publishes the original
+    // check run with its signed verdict, and starts zero duplicate runs.
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("expected proof answer: {:?}", resp.answer);
+    };
+    assert_eq!(results.len(), 1);
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(
+        r.units.0.lock().unwrap().started_ids,
+        vec![original_id.clone()]
+    );
+    assert_eq!(
+        r.units.0.lock().unwrap().waited_ids,
+        vec![original_id.clone()]
+    );
+    assert_eq!(r.units.0.lock().unwrap().stopped, vec![original_id.clone()]);
+    assert!(!r.cfg.run(&original_id).exists());
+    // Exactly one check run created and completed as signed success.
+    let runs = r.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "success");
+    let text = runs[1].1.as_deref().unwrap();
+    let recipe = Recipe::Run(vec!["bash".into(), "-c".into(), "make gate".into()]);
+    assert_eq!(
+        verify(text, "success", "gate", &r.head, &r.tree, &recipe)
+            .unwrap()
+            .0,
+        Outcome::Pass
+    );
+}
+
+#[test]
+fn producer_restart_readopts_already_exited_proof_unit_on_redelivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "finished while restarting\n".into();
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().is_err());
+
+    // The worker exited with PASSED while the producer was down; RemainAfterExit kept it.
+    r.units.0.lock().unwrap().hang = false;
+    r.units.0.lock().unwrap().inspected.insert(
+        original_id.clone(),
+        UnitState::Finished(Ended::Exited(PASSED)),
+    );
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("{:?}", resp.answer);
+    };
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(r.units.0.lock().unwrap().started_ids.len(), 1);
+    assert_eq!(r.units.0.lock().unwrap().waited_ids, vec![original_id]);
+    let runs = r.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "success");
 }
 
 #[path = "work_tests.rs"]

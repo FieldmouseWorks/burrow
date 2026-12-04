@@ -13,6 +13,8 @@ use burrow_github::{Api, call};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use std::collections::{HashMap, HashSet};
+
 /// Start `record`'s check run, in progress, carrying the record's id as its
 /// `external_id`, so startup can find it again after a crash.
 pub fn start<T: Serialize + Clone>(
@@ -170,9 +172,35 @@ pub fn reconcile_with<T: Signable>(
     signer: &Signer,
     before: &mut Before<'_, T>,
 ) -> Result<usize, String> {
+    let (finished, _) = reconcile_adopting::<T>(api, records, signer, &HashSet::new(), before)?;
+    Ok(finished)
+}
+
+/// Like [`reconcile_with`], except uncommitted records whose ids appear in
+/// `keep` (still owned by live re-adopted runs) are returned in `adopted`
+/// instead of being withdrawn, after recovering any check-run id started
+/// before the restart. Committed records are still finished even if named in
+/// `keep`, and non-kept uncommitted records are still withdrawn.
+pub fn reconcile_adopting<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    before: &mut Before<'_, T>,
+) -> Result<(usize, HashMap<String, Record<T>>), String> {
     let mut finished = 0;
+    let mut adopted = HashMap::new();
     let mut failed = Vec::new();
     for mut record in records.unfinished::<T>().map_err(|e| e.to_string())? {
+        if !record.committed() && keep.contains(record.id()) {
+            match found(api, records, &mut record) {
+                Ok(()) => {
+                    adopted.insert(record.id().to_owned(), record);
+                }
+                Err(e) => failed.push(format!("{}: {e}", record.id())),
+            }
+            continue;
+        }
         let done = found(api, records, &mut record).and_then(|()| {
             if record.committed() {
                 before(api, &record)?;
@@ -187,10 +215,34 @@ pub fn reconcile_with<T: Signable>(
         }
     }
     if failed.is_empty() {
-        Ok(finished)
+        Ok((finished, adopted))
     } else {
         Err(failed.join("; "))
     }
+}
+
+/// Uncommitted records preserved during startup reconciliation for live runs.
+pub type AdoptedRecords<T> = HashMap<String, Record<T>>;
+
+/// Callback invoked after [`reconcile_adopting_and`] finishes startup records.
+pub type AfterAdopting<'a, T> =
+    dyn FnMut(&Published<'_>, AdoptedRecords<T>) -> Result<(), String> + 'a;
+
+/// Like [`reconcile_adopting`], then runs `after` with a lookup reporting
+/// whether a record id ended as [`End::Published`], keeping record reads
+/// confined to startup reconciliation.
+pub fn reconcile_adopting_and<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    after: &mut AfterAdopting<'_, T>,
+) -> Result<usize, String> {
+    let (finished, adopted) =
+        reconcile_adopting::<T>(api, records, signer, keep, &mut |_, _| Ok(()))?;
+    let published = |id: &str| Ok(records.end_of(id)? == Some(End::Published));
+    after(&published, adopted)?;
+    Ok(finished)
 }
 
 pub(crate) fn finish<T: Signable>(

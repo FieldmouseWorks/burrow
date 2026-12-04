@@ -25,9 +25,11 @@ let
   inherit (rCfg.app) slug accountId;
   login = if slug == null then null else "${slug}[bot]";
   # The Apps the reviewer's must not be, by their bots' ids.
-  others = [ cfg.app.accountId ]
-    ++ lib.optional (machineApp != null) machineApp.accountId
-    ++ lib.optional (renovate != null) renovate.accountId;
+  others = [
+    cfg.app.accountId
+  ]
+  ++ lib.optional (machineApp != null) machineApp.accountId
+  ++ lib.optional (renovate != null) renovate.accountId;
   lower = map lib.toLower;
 
   reviewerUser = "autoland-reviewer";
@@ -101,11 +103,10 @@ in
       default = 2;
       description = ''
         Maximum concurrent review looks across repositories (serializing at most
-        one active look per PR). Shared S3 model-session admission under `proj`
-        is tracked alongside `autoland-judge` in `burrow#1605`, because
-        `burrow-proj` currently owns slots only inside `burrow.user`'s user
-        manager and isolated look units run under dedicated system users per
-        `burrow#1186`.
+        one active look per PR). Isolated look units run under dedicated system
+        users with per-engine credentials (`burrow#1186`) while honoring shared
+        S3 usage holds, meters, and settings pause vacating alongside
+        `autoland-judge` (`burrow#1605`).
       '';
     };
 
@@ -168,7 +169,14 @@ in
       type = types.nullOr types.attrs;
       readOnly = true;
       internal = true;
-      default = if slug == null || accountId == null then null else { inherit login; id = accountId; };
+      default =
+        if slug == null || accountId == null then
+          null
+        else
+          {
+            inherit login;
+            id = accountId;
+          };
       description = "The reviewer App's bot as the flow's settings name it: `{ login, id }`, or null without one.";
     };
 
@@ -269,12 +277,21 @@ in
     (lib.mkIf cfg.enable {
       assertions = [
         {
-          assertion = lib.all (r: lib.elem (cfg.repos.${r}.review or "connector") [ "connector" "machine" "none" ]) (lib.attrNames cfg.repos);
+          assertion = lib.all (
+            r:
+            lib.elem (cfg.repos.${r}.review or "connector") [
+              "connector"
+              "machine"
+              "none"
+            ]
+          ) (lib.attrNames cfg.repos);
           message = "burrow.autoland.repos: a repo's review is \"connector\", \"machine\" or \"none\".";
         }
         {
           assertion = machine == [ ] || login != null;
-          message = "burrow.autoland.repos: ${lib.concatStringsSep ", " machine} ${if lib.length machine == 1 then "is" else "are"} reviewed by the machine's own reviewer, and burrow.autoland.reviewer.app.slug names no App for it to post as.";
+          message = "burrow.autoland.repos: ${lib.concatStringsSep ", " machine} ${
+            if lib.length machine == 1 then "is" else "are"
+          } reviewed by the machine's own reviewer, and burrow.autoland.reviewer.app.slug names no App for it to post as.";
         }
         {
           assertion = (slug == null) == (accountId == null);
@@ -283,9 +300,15 @@ in
         {
           # One the steward, a fix job or Renovate posts as could pass its
           # own work as reviewed.
-          assertion = login == null || !(lib.elem login ([ "${cfg.app.slug}[bot]" ]
-            ++ lib.optional (machineApp != null) "${machineApp.slug}[bot]"
-            ++ lib.optional (renovate != null) renovate.login)) && !(lib.elem accountId others);
+          assertion =
+            login == null
+            ||
+              !(lib.elem login (
+                [ "${cfg.app.slug}[bot]" ]
+                ++ lib.optional (machineApp != null) "${machineApp.slug}[bot]"
+                ++ lib.optional (renovate != null) renovate.login
+              ))
+              && !(lib.elem accountId others);
           message = "burrow.autoland.reviewer.app.slug is the steward's, the machinery's or Renovate's App: the reviewer needs an App no other job on the machine posts as.";
         }
         {
@@ -299,7 +322,10 @@ in
           # (burrow.ledger.reviewAdapter): Codex's would misread the
           # reviewer's posts. A repo it reviews has them recorded by the flow,
           # with that repo's own adapter.
-          assertion = accountId == null || ledger.reviewAdapter == "conary" || !(lib.elem accountId (map (a: a.id) ledger.reviewAuthors));
+          assertion =
+            accountId == null
+            || ledger.reviewAdapter == "conary"
+            || !(lib.elem accountId (map (a: a.id) ledger.reviewAuthors));
           message = "burrow.ledger.reviewAuthors has the machine's own reviewer, and burrow.ledger.reviewAdapter is Codex's, which can't read its posts.";
         }
       ];

@@ -24,11 +24,14 @@
 //! judge's place. A head no CI reported on is built first, in units of
 //! their own as burrow-proof's worker runs a proof ([`build`]), and the
 //! look judges what came of it.
+pub mod admission;
 pub mod brief;
 pub mod build;
 pub mod discussion;
 pub use burrow_producer::egress;
+pub mod inflight;
 pub mod look;
+mod look_layout;
 pub mod producer;
 pub mod worker;
 
@@ -111,6 +114,28 @@ pub struct Config {
     /// build's clone and home go, in its unit.
     pub build: String,
     pub trees: PathBuf,
+    /// Heavy slot wrapper command (`heavy --`) for `autoland-judge-build@`
+    /// runs so no judge build runs unslotted when `burrow.cpu.enable` is on.
+    #[serde(default)]
+    pub heavy: Option<Vec<String>>,
+    /// Optional directory holding per-engine usage meter snapshots.
+    #[serde(default)]
+    pub meters: Option<PathBuf>,
+    /// Optional `proj` jobs directory holding `.usage-holds.json` / `.slots/`
+    /// for shared S3 usage-hold and concurrency admission.
+    #[serde(default)]
+    pub usage_holds: Option<PathBuf>,
+    /// Maximum concurrent judge looks across repositories.
+    #[serde(default = "default_parallel")]
+    pub parallel: usize,
+    /// Machine-wide S3 model-session cap (`burrow.proj.maxJobs` when proj is
+    /// enabled); defaults to `parallel` when omitted.
+    #[serde(default)]
+    pub max_jobs: Option<usize>,
+}
+
+fn default_parallel() -> usize {
+    2
 }
 
 impl Config {
@@ -119,18 +144,22 @@ impl Config {
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// What a build's worker reads of it: burrow-proof's, with no Nix, no
-    /// heavy slot and no network, as a build runs a program, offline, and
-    /// nothing else.
+    /// What a build's worker reads of it: burrow-proof's, with no Nix and no
+    /// network, routed through the machine's heavy slot admission when configured.
     pub fn bench(&self) -> burrow_proof::plugin::Bench<'_> {
         burrow_proof::plugin::Bench {
             state: &self.state,
             git: &self.git,
             nix: None,
-            heavy: None,
+            heavy: self.heavy.as_deref(),
             trees: &self.trees,
             offline: true,
         }
+    }
+
+    /// Effective S3 model-session limit shared with `proj`.
+    pub fn effective_max_jobs(&self) -> usize {
+        self.max_jobs.unwrap_or(self.parallel).max(1)
     }
 
     /// A repo's flow configuration, read now.

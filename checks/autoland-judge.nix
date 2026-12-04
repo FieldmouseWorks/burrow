@@ -116,7 +116,8 @@ let
         || lib.hasInfix on.burrow.projectsDir p
       ) look.serviceConfig.BindReadOnlyPaths)
       && look.serviceConfig.BindPaths == [ "${state}/looks/%i" ]
-      && look.bindsTo == [ "autoland-judge.service" ];
+      && look.bindsTo == [ ]
+      && lib.elem "pipeline-review.target" look.partOf;
     # A build is a user of its own too, with no credential, seeing its run's
     # folder alone, with no network and no Nix daemon: nothing it runs gets
     # past the look's gate.
@@ -132,7 +133,8 @@ let
       && build.serviceConfig.BindPaths == [ "${state}/runs/%i" ]
       && build.serviceConfig.Delegate
       && build.serviceConfig.SuccessExitStatus == "1 2"
-      && build.bindsTo == [ "autoland-judge.service" ]
+      && build.bindsTo == [ ]
+      && lib.elem "pipeline-review.target" build.partOf
       && lib.hasSuffix "/bin/burrow-judge build ${configFile} %i" (plain build.serviceConfig.ExecStart);
     # The producer alone starts and stops looks and builds.
     polkit =
@@ -169,6 +171,14 @@ let
       && lib.hasInfix "burrow-engine-anthropic" (plain read.engines.claude.plugin)
       && read.build == "autoland-judge-build"
       && read.trees == "/var/tmp"
+      && on.burrow.cpu.enable
+      &&
+        read.heavy == [
+          "${on.burrow.tools.heavy}/bin/heavy"
+          "--"
+        ]
+      && read.parallel == 2
+      && read.max_jobs == (if on.burrow.proj.enable then on.burrow.proj.maxJobs else 2)
       && read.settings == on.burrow.settings.effective
       && read.state == state
       && read.token != null;

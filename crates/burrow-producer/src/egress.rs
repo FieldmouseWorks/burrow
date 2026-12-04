@@ -113,6 +113,18 @@ impl Gate {
     /// `hosts` on 443 and nothing else.
     /// The look's user reaches it as one of the producer's group.
     pub fn open(path: &Path, hosts: &[String], dial: Dial) -> io::Result<Gate> {
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is there and isn't a socket", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         let hosts: Arc<Vec<String>> =
@@ -219,13 +231,33 @@ pub fn bridge(path: &Path) -> io::Result<String> {
         for c in srv.incoming().flatten() {
             let gate = gate.clone();
             thread::spawn(move || {
-                if let Ok(u) = UnixStream::connect(&gate) {
+                if let Some(u) = connect_gate(&gate) {
                     let _ = splice(c, u, b"");
                 }
             });
         }
     });
     Ok(url)
+}
+
+/// Connect to the producer's egress gate socket, retrying briefly across a
+/// producer restart while the restarted service re-opens the look's gate.
+fn connect_gate(path: &Path) -> Option<UnixStream> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(u) => return Some(u),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 #[cfg(test)]

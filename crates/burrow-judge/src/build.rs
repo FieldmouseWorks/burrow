@@ -31,6 +31,8 @@ use conary_github::flow::{self, Recipe};
 use std::fs;
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How much of the end of a build's log the look is shown, in bytes.
@@ -123,6 +125,30 @@ pub fn unbuildable(flow: &flow::Config, repo: &str, head: &str) -> Result<(), St
     ))
 }
 
+/// Resumed state when joining a re-adopted `autoland-judge-build@` unit after
+/// a producer restart.
+pub struct ResumedBuild {
+    pub build_id: String,
+    pub check: String,
+    pub built: Vec<Built>,
+}
+
+/// Pair of `(cancel, vacated)` flags registered with the pause watcher.
+pub type BuildCancelFlags = (Arc<AtomicBool>, Arc<AtomicBool>);
+
+/// Callback invoked right before starting a build unit to persist inflight
+/// state and register pause vacating.
+pub type BeforeBuildStart<'a> =
+    dyn Fn(&str, &str, &[Built]) -> Result<BuildCancelFlags, String> + 'a;
+
+/// Callback invoked right before starting a build unit (to register pause
+/// vacating and persist inflight metadata) and after it finishes (to
+/// unregister).
+pub struct BuildHooks<'a> {
+    pub before_start: &'a BeforeBuildStart<'a>,
+    pub after_unit: &'a dyn Fn(&str),
+}
+
 /// `repo`'s head `head`, its tree `tree`, built: each check of `flow`'s in
 /// a unit of its own, in turn, for as long as `work` lasts. An error when
 /// one ends with no outcome (the machine failing, a timeout, its request
@@ -134,9 +160,30 @@ pub fn build(
     (repo, head, tree): (&str, &str, &str),
     work: &Work,
 ) -> Result<Vec<Built>, String> {
+    build_tracked(cfg, units, flow, (repo, head, tree), work, None, None)
+}
+
+/// Like [`build`], supporting pause-vacating hooks, durable inflight tracking,
+/// and joining a re-adopted build unit after a producer restart.
+pub fn build_tracked(
+    cfg: &Config,
+    units: &dyn Units,
+    flow: &flow::Config,
+    (repo, head, tree): (&str, &str, &str),
+    work: &Work,
+    resumed: Option<ResumedBuild>,
+    hooks: Option<BuildHooks<'_>>,
+) -> Result<Vec<Built>, String> {
     unbuildable(flow, repo, head)?;
-    let mut built = Vec::new();
-    for (check, how) in plan(flow) {
+    let (mut built, mut resume_target) = match resumed {
+        Some(r) => (r.built, Some((r.build_id, r.check))),
+        None => (Vec::new(), None),
+    };
+    let done_count = built.len();
+    for (idx, (check, how)) in plan(flow).into_iter().enumerate() {
+        if idx < done_count {
+            continue;
+        }
         let came = match how {
             Err(why) => Came::NotRun(why),
             Ok(argv) => {
@@ -148,7 +195,18 @@ pub fn build(
                     check: check.clone(),
                     recipe: Recipe::Run(argv.clone()),
                 };
-                let (outcome, tail) = run(cfg, units, &spec, work)?;
+                let adopted_id = resume_target
+                    .take()
+                    .and_then(|(bid, c)| (c == check).then_some(bid));
+                let (outcome, tail) = run_one(
+                    cfg,
+                    units,
+                    &spec,
+                    &built,
+                    adopted_id.as_deref(),
+                    work,
+                    hooks.as_ref(),
+                )?;
                 Came::Ran {
                     argv,
                     outcome,
@@ -161,25 +219,57 @@ pub fn build(
     Ok(built)
 }
 
-/// One check's build, run to its end and let go of: how it came out, and
-/// the end of its log, read once nothing of it is left running. Its folder
-/// goes either way.
-fn run(
+/// One check's build, run (or joined if `adopted_id` is `Some`) to its end and
+/// let go of: how it came out, and the end of its log, read once nothing of it
+/// is left running. During a producer drain (`work.draining()`), the running
+/// unit and its folder are left untouched for the restarted producer to
+/// re-adopt.
+fn run_one(
     cfg: &Config,
     units: &dyn Units,
     spec: &Spec,
+    built_so_far: &[Built],
+    adopted_id: Option<&str>,
     work: &Work,
+    hooks: Option<&BuildHooks<'_>>,
 ) -> Result<(Outcome, String), String> {
     let bench = cfg.bench();
-    let id = run_id();
-    let ran =
-        burrow_proof::producer::lay(bench, &cfg.mirror(&spec.repo), &id, spec).and_then(|()| {
+    let id = match adopted_id {
+        Some(existing) => existing.to_owned(),
+        None => run_id(),
+    };
+    let (unit_work, _forward_guard, vacated) = match hooks {
+        Some(h) => {
+            let (cancel, vacated) = (h.before_start)(&id, &spec.check, built_so_far)?;
+            let (combined, guard) = combined_work(work, cancel);
+            (combined, Some(guard), Some(vacated))
+        }
+        None => (work.clone(), None, None),
+    };
+    let ran = match adopted_id {
+        Some(_) => {
             let until = Instant::now() + Duration::from_secs(cfg.timeout + 60);
-            units.run(&id, work, until)
-        });
+            units.wait(&id, &unit_work, until)
+        }
+        None => {
+            burrow_proof::producer::lay(bench, &cfg.mirror(&spec.repo), &id, spec).and_then(|()| {
+                let until = Instant::now() + Duration::from_secs(cfg.timeout + 60);
+                units.run(&id, &unit_work, until)
+            })
+        }
+    };
+    if let Some(h) = hooks {
+        (h.after_unit)(&id);
+    }
+    if work.draining() {
+        return Err("producer is draining for restart".into());
+    }
     let stopped = units.stop(&id);
     let tail = tail(&bench.log(&id));
     let _ = fs::remove_dir_all(bench.run(&id));
+    if vacated.is_some_and(|v| v.load(Ordering::SeqCst)) {
+        return Err(format!("{} was paused while building", spec.repo));
+    }
     let check = &spec.check;
     let outcome = match ran.map_err(|why| format!("{check}'s build: {why}"))? {
         Ended::Exited(PASSED) => Outcome::Passed,
@@ -196,6 +286,55 @@ fn run(
     };
     stopped.map_err(|e| format!("{check}'s build wouldn't stop: {e}"))?;
     Ok((outcome, tail?))
+}
+
+/// Stops the parent-to-child cancellation forwarder thread on drop.
+pub(crate) struct ForwardGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Build a [`Work`] whose abandonment reflects either the parent `work` or a
+/// pause-vacate `cancel` flag, while preserving `work.draining()`.
+pub(crate) fn combined_work(parent: &Work, cancel: Arc<AtomicBool>) -> (Work, ForwardGuard) {
+    let draining = Arc::new(AtomicBool::new(parent.draining()));
+    let parent_clone = parent.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let drain_bg = Arc::clone(&draining);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let handle = std::thread::spawn(move || {
+        while !done_bg.load(Ordering::SeqCst) {
+            if parent_clone.draining() {
+                drain_bg.store(true, Ordering::SeqCst);
+                break;
+            }
+            if parent_clone.abandoned() {
+                cancel_bg.store(true, Ordering::SeqCst);
+                break;
+            }
+            if cancel_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    (
+        Work::with_flags(cancel, draining),
+        ForwardGuard {
+            done,
+            handle: Some(handle),
+        },
+    )
 }
 
 /// The last [`TAIL`] bytes of the log at `path`, from a line's start.

@@ -114,10 +114,6 @@ fn serve_producer(cfg: Config) -> Result<(), String> {
         builds,
         Arc::new(dial),
     )?;
-    let stopped = looks.reconcile()?;
-    if stopped > 0 {
-        eprintln!("stopped {stopped} looks and builds whose requests a restart lost");
-    }
     let read = conary(&cfg.api, &cfg.token)?;
     let producer = Arc::new(Producer::new(
         cfg,
@@ -137,22 +133,44 @@ fn serve_producer(cfg: Config) -> Result<(), String> {
 }
 
 /// Build `id`, in its unit: burrow-proof's worker on the producer's bench,
-/// each command fenced in a cgroup of the unit's, entered through this
-/// program. Its exit is how it came out, and anything but a pass or a fail
-/// is the machine failing.
+/// routed through `burrow-heavy` slot admission when configured, each command
+/// fenced in a cgroup of the unit's, entered through this program. Its exit is
+/// how it came out, and anything but a pass or a fail is the machine failing.
 fn build(path: &str, id: &str) -> ExitCode {
-    use burrow_proof::work::{BROKE, work};
+    use burrow_proof::work::{BROKE, HELD_ENV, held, hold_as, note, work};
+    let is_held = std::env::var_os(HELD_ENV).is_some();
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         eprintln!("burrow-judge: {id:?} isn't a build's id");
-        return ExitCode::from(BROKE);
+        return ExitCode::from(held(BROKE, is_held));
     }
-    let code = Config::read(path.as_ref()).and_then(|cfg| {
+    let cfg = match Config::read(path.as_ref()) {
+        Ok(cfg) => cfg,
+        Err(why) => {
+            eprintln!("burrow-judge: {why}");
+            return ExitCode::from(held(BROKE, is_held));
+        }
+    };
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let exe = std::env::current_exe().map_err(|e| format!("which program this is: {e}"))?;
+        let in_slot = std::env::var_os("HEAVY_SLOT").is_some_and(|s| !s.is_empty());
+        if !in_slot && let Some(heavy) = cfg.bench().heavy {
+            return Ok(hold_as(
+                cfg.bench(),
+                id,
+                heavy,
+                &exe,
+                "build",
+                Path::new(path),
+            ));
+        }
         let mut fences = burrow_proof::fence::Cgroups::own(exe)?;
         Ok(work(cfg.bench(), id, &mut fences))
-    });
-    ExitCode::from(code.unwrap_or_else(|why| {
-        eprintln!("burrow-judge: {why}");
-        BROKE
     }))
+    .unwrap_or_else(|_| Err("its worker panicked".to_owned()));
+    let code = code.unwrap_or_else(|why| {
+        eprintln!("burrow-judge: {why}");
+        note(cfg.bench(), id, &why);
+        BROKE
+    });
+    ExitCode::from(held(code, is_held))
 }

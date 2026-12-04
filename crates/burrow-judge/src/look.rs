@@ -25,24 +25,29 @@
 //! producer finds no CI reported on it either. The answer's reasons
 //! record what was built and how it came out. A head the repo's flow
 //! names nothing to build it with is refused: nothing is judged unbuilt.
+use crate::admission::{self, SlotGate, SlotLease, VacateWatcher};
 use crate::brief::Ci;
-use crate::build::{self, Built};
+use crate::build::{self, BuildHooks, Built, ResumedBuild, combined_work};
 use crate::discussion::{Discussion, current};
 use crate::egress::{Dial, Gate};
+use crate::inflight::{BuiltRecord, Inflight, InflightPhase};
+pub use crate::look_layout::lay;
+use crate::look_layout::{git, reported};
 use crate::producer::Judges;
 use crate::{Config, Read, brief};
 use burrow_producer::jobs;
 use burrow_producer::serve::Work;
-use burrow_producer::units::{Ended, Units, run_id};
+use burrow_producer::units::{Ended, UnitState, Units, run_id};
 use conary_core::plugin::{
     Answer, Context, Executed, Identity, Judgment, Request, Response, Task, Trigger,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What's in a look's folder: what it's told, the head and its base, the
@@ -95,17 +100,33 @@ impl Looked {
     }
 }
 
+/// Resources kept alive for a re-adopted live look unit until a re-delivered
+/// request joins it or pause vacating stops it.
+struct AdoptedLook {
+    _gate: Option<Gate>,
+    _lease: SlotLease,
+    vacated: Arc<AtomicBool>,
+}
+
 /// The producer's looks.
 pub struct Looks {
     pub cfg: Config,
     pub read: Read,
     /// Per-engine look unit managers, keyed by engine name, so each engine's
     /// look runs in a systemd unit that loads only that engine's credential.
-    pub units: BTreeMap<String, Box<dyn Units>>,
+    pub units: BTreeMap<String, Arc<dyn Units>>,
     /// The builds' units, for a head no CI reported on.
-    pub builds: Box<dyn Units>,
+    pub builds: Arc<dyn Units>,
     /// How the gates reach the engine's API.
     pub dial: Dial,
+    /// Shared S3 concurrency limiter (`parallel` and `proj.maxJobs`).
+    slots: Arc<SlotGate>,
+    /// Background settings watcher vacating active/adopted looks and builds
+    /// immediately on per-repo or global pause.
+    watcher: VacateWatcher,
+    /// Re-adopted live looks keyed by look id (holds their re-opened egress
+    /// gate and slot lease until joined or vacated).
+    adopted: Arc<Mutex<HashMap<String, AdoptedLook>>>,
 }
 
 impl Config {
@@ -138,39 +159,30 @@ impl Looks {
                 .create(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        let units = units.into_iter().map(|(k, v)| (k, Arc::from(v))).collect();
+        let builds = Arc::from(builds);
+        let slots = Arc::new(SlotGate::new(
+            cfg.parallel,
+            cfg.effective_max_jobs(),
+            cfg.usage_holds.clone(),
+        ));
+        let watcher = VacateWatcher::start(cfg.settings.clone());
         Ok(Self {
             cfg,
             read,
             units,
             builds,
             dial,
+            slots,
+            watcher,
+            adopted: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     /// At startup: stop every look and build a restart left, and clear
     /// their folders (their requests went with them). How many it stopped.
     pub fn reconcile(&self) -> Result<usize, String> {
-        let mut stopped = 0;
-        for units in self.units.values() {
-            let loaded = units.loaded()?;
-            for id in &loaded {
-                units.stop(id)?;
-            }
-            stopped += loaded.len();
-        }
-        let loaded_builds = self.builds.loaded()?;
-        for id in &loaded_builds {
-            self.builds.stop(id)?;
-        }
-        stopped += loaded_builds.len();
-        for dir in ["looks", "runs"] {
-            let dir = self.cfg.state.join(dir);
-            for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-        }
-        Ok(stopped)
+        self.cleanup_orphans(&HashSet::new(), &HashSet::new())
     }
 
     /// `head`'s tree, as the mirror has it once it's fetched.
@@ -296,28 +308,93 @@ impl Looks {
         head: &str,
         base: &str,
         spec: &Spec,
+        built: &[Built],
         engine_cfg: &crate::EngineConfig,
         work: &Work,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        adopted: Option<AdoptedLook>,
     ) -> Result<Looked, String> {
-        let engine_units = self.units.get(&spec.engine).ok_or_else(|| {
-            format!(
-                "no look unit manager is configured for engine {}",
-                spec.engine
-            )
-        })?;
-        let ran = lay(&self.cfg, id, repo, head, base, spec).and_then(|()| {
-            let gate = Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
-                .map_err(|e| format!("its gate: {e}"))?;
-            let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
-            let ended = engine_units.run(id, work, until);
-            drop(gate);
-            ended
-        });
+        let engine_units = self
+            .units
+            .get(&spec.engine)
+            .ok_or_else(|| {
+                format!(
+                    "no look unit manager is configured for engine {}",
+                    spec.engine
+                )
+            })?
+            .clone();
+        let watch_key = format!("look:{id}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let vacated = match &adopted {
+            Some(a) => Arc::clone(&a.vacated),
+            None => Arc::new(AtomicBool::new(false)),
+        };
+        let (unit_work, _forward_guard) = combined_work(work, Arc::clone(&cancel));
+        let stop_units = Arc::clone(&engine_units);
+        let stop_id = id.to_owned();
+        self.watcher.register(
+            watch_key.clone(),
+            repo.to_owned(),
+            Arc::clone(&cancel),
+            Arc::clone(&vacated),
+            Box::new(move || {
+                let _ = stop_units.stop(&stop_id);
+            }),
+        );
+        let ran = match adopted {
+            Some(adopted_look) => {
+                if adopted_look.vacated.load(Ordering::SeqCst) {
+                    Err(format!("{repo} was paused while judging"))
+                } else {
+                    let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+                    let ended = engine_units.wait(id, &unit_work, until);
+                    drop(adopted_look);
+                    ended
+                }
+            }
+            None => {
+                let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+                self.slots
+                    .acquire(
+                        repo,
+                        &self.cfg.settings,
+                        self.cfg.usage_holds.as_deref(),
+                        self.cfg.meters.as_deref(),
+                        &spec.engine,
+                        &unit_work,
+                        until,
+                    )
+                    .and_then(|_lease| {
+                        lay(&self.cfg, id, repo, head, base, spec)?;
+                        on_phase(InflightPhase::Looking {
+                            look_id: id.to_owned(),
+                            engine: spec.engine.clone(),
+                            spec: spec.clone(),
+                            built: built.iter().map(BuiltRecord::from_built).collect(),
+                        })?;
+                        let gate =
+                            Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
+                                .map_err(|e| format!("its gate: {e}"))?;
+                        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+                        let ended = engine_units.run(id, &unit_work, until);
+                        drop(gate);
+                        ended
+                    })
+            }
+        };
+        self.watcher.unregister(&watch_key);
+        if work.draining() {
+            return Err("producer is draining for restart".into());
+        }
         // Stopped, and read, once nothing of it is left running; its folder
         // goes either way.
         let stopped = engine_units.stop(id);
         let said = fs::read(dir.join(ANSWER));
         let _ = fs::remove_dir_all(dir);
+        if vacated.load(Ordering::SeqCst) {
+            return Err(format!("{repo} was paused while judging"));
+        }
         match ran? {
             Ended::Exited(0) => {}
             Ended::Exited(n) => {
@@ -386,11 +463,121 @@ impl Looks {
             },
         })
     }
+    fn build_ci(
+        &self,
+        repo: &str,
+        head: &str,
+        work: &Work,
+        resumed_build: Option<ResumedBuild>,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+    ) -> Result<Ci, String> {
+        let tree = self.tree(repo, head)?;
+        let flow = self.cfg.flow(repo)?;
+        let before_start = |build_id: &str,
+                            check: &str,
+                            built_so_far: &[Built]|
+         -> Result<build::BuildCancelFlags, String> {
+            on_phase(InflightPhase::Building {
+                build_id: build_id.to_owned(),
+                check: check.to_owned(),
+                built: built_so_far.iter().map(BuiltRecord::from_built).collect(),
+            })?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let vacated = Arc::new(AtomicBool::new(false));
+            let stop_builds = Arc::clone(&self.builds);
+            let stop_id = build_id.to_owned();
+            self.watcher.register(
+                format!("build:{build_id}"),
+                repo.to_owned(),
+                Arc::clone(&cancel),
+                Arc::clone(&vacated),
+                Box::new(move || {
+                    let _ = stop_builds.stop(&stop_id);
+                }),
+            );
+            Ok((cancel, vacated))
+        };
+        let after_unit = |build_id: &str| self.watcher.unregister(&format!("build:{build_id}"));
+        Ok(Ci::Built(build::build_tracked(
+            &self.cfg,
+            &*self.builds,
+            &flow,
+            (repo, head, &tree),
+            work,
+            resumed_build,
+            Some(BuildHooks {
+                before_start: &before_start,
+                after_unit: &after_unit,
+            }),
+        )?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_look(
+        &self,
+        contract: &str,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        look_id: String,
+        engine: String,
+        spec: Spec,
+        built: Vec<BuiltRecord>,
+        work: &Work,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+    ) -> Result<Response, String> {
+        admission::repo_admitted(&self.cfg.settings, repo)?;
+        let engine_cfg = self
+            .cfg
+            .engines
+            .get(&engine)
+            .ok_or_else(|| format!("missing judge engine surface for {engine}"))?;
+        let adopted = self
+            .adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&look_id)
+            .ok_or_else(|| format!("adopted look {look_id} is no longer live"))?;
+        let built: Vec<Built> = built.into_iter().map(BuiltRecord::into_built).collect();
+        let dir = self.cfg.look(&look_id);
+        let looked = self.run_look(
+            &look_id,
+            &dir,
+            repo,
+            pr,
+            head,
+            "",
+            &spec,
+            &built,
+            engine_cfg,
+            work,
+            on_phase,
+            Some(adopted),
+        )?;
+        Self::build_response(contract, &spec, &built, looked)
+    }
+    fn take_resumed_build(&self, resumed: Option<InflightPhase>) -> Option<ResumedBuild> {
+        let Some(InflightPhase::Building {
+            build_id,
+            check,
+            built,
+        }) = resumed
+        else {
+            return None;
+        };
+        self.watcher.unregister(&format!("build:{build_id}"));
+        Some(ResumedBuild {
+            build_id,
+            check,
+            built: built.into_iter().map(BuiltRecord::into_built).collect(),
+        })
+    }
 }
 
 impl Judges for Looks {
     /// A head no CI reported on that the repo's flow names nothing to
-    /// build with, or a role/choice a configured engine surface can't run.
+    /// build with, a paused repo / usage-held engine, or a role/choice a
+    /// configured engine surface can't run.
     fn refuses(&self, request: &Request) -> Result<(), String> {
         let Task::Judge {
             repo, head, why, ..
@@ -398,14 +585,31 @@ impl Judges for Looks {
         else {
             return Err("the judge judges alone".into());
         };
+        admission::repo_admitted(&self.cfg.settings, repo)?;
         if why.contains(&Trigger::NoCi) {
             build::unbuildable(&self.cfg.flow(repo)?, repo, head)?;
         }
-        let _ = self.resolve(repo, request)?;
+        let (engine, _, _, _) = self.resolve(repo, request)?;
+        admission::usage_admitted(
+            self.cfg.usage_holds.as_deref(),
+            self.cfg.meters.as_deref(),
+            &engine,
+            admission::now_secs(),
+        )?;
         Ok(())
     }
 
     fn judge(&self, request: &Request, work: &Work) -> Result<Response, String> {
+        self.judge_tracked(request, work, &|_| Ok(()), None)
+    }
+
+    fn judge_tracked(
+        &self,
+        request: &Request,
+        work: &Work,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        resumed: Option<InflightPhase>,
+    ) -> Result<Response, String> {
         crate::held(request)?;
         let Task::Judge {
             repo,
@@ -419,6 +623,28 @@ impl Judges for Looks {
         else {
             return Err("the judge judges alone".into());
         };
+        if let Some(InflightPhase::Looking {
+            look_id,
+            engine,
+            spec,
+            built,
+        }) = resumed
+        {
+            return self.resume_look(
+                &request.contract,
+                repo,
+                *pr,
+                head,
+                look_id,
+                engine,
+                spec,
+                built,
+                work,
+                on_phase,
+            );
+        }
+        let resumed_build = self.take_resumed_build(resumed);
+
         self.refuses(request)?;
         let _ = jobs::chosen(request.execution.as_ref().and_then(|e| e.choice.as_ref()))?;
         let (engine, model, effort, engine_cfg) = self.resolve(repo, request)?;
@@ -431,7 +657,7 @@ impl Judges for Looks {
                 "{repo}#{pr}'s discussion isn't the one the judgment was asked on"
             ));
         }
-        let reported = if why.contains(&Trigger::NoCi) {
+        let reported = if why.contains(&Trigger::NoCi) || resumed_build.is_some() {
             Some(Vec::new())
         } else if why.contains(&Trigger::Started) {
             Some(reported(&*source, &self.cfg.flow(repo)?, repo, head)?)
@@ -441,46 +667,34 @@ impl Judges for Looks {
         drop(source);
 
         self.fetch(repo, head, &pull.base.sha)?;
-        // Built before the look's folder is laid out, so nothing a build
-        // does reaches what the look reads.
         let ci = match reported {
             None => Ci::Green,
             Some(checks) if !checks.is_empty() => Ci::Reported(checks),
-            Some(_) => {
-                let tree = self.tree(repo, head)?;
-                let flow = self.cfg.flow(repo)?;
-                Ci::Built(build::build(
-                    &self.cfg,
-                    &*self.builds,
-                    &flow,
-                    (repo, head, &tree),
-                    work,
-                )?)
-            }
+            Some(_) => self.build_ci(repo, head, work, resumed_build, on_phase)?,
         };
         let built: &[Built] = match &ci {
             Ci::Built(built) => built,
             _ => &[],
         };
-
         let id = run_id();
         let dir = self.cfg.look(&id);
+        let prompt = brief::task(&brief::Judge {
+            repo,
+            pr: *pr,
+            head,
+            base: &pull.base.name,
+            title: &pull.title,
+            body: pull.body.as_deref().unwrap_or(""),
+            why,
+            owner: &self.cfg.owner,
+            discussion: &discussion,
+            dir: &dir,
+            ci: &ci,
+        });
         let spec = Spec {
-            engine: engine.clone(),
+            engine,
             repo: repo.clone(),
-            prompt: brief::task(&brief::Judge {
-                repo,
-                pr: *pr,
-                head,
-                base: &pull.base.name,
-                title: &pull.title,
-                body: pull.body.as_deref().unwrap_or(""),
-                why,
-                owner: &self.cfg.owner,
-                discussion: &discussion,
-                dir: &dir,
-                ci: &ci,
-            }),
+            prompt,
             model,
             effort,
         };
@@ -492,154 +706,169 @@ impl Judges for Looks {
             head,
             &pull.base.sha,
             &spec,
+            built,
             &engine_cfg,
             work,
+            on_phase,
+            None,
         )?;
         Self::build_response(&request.contract, &spec, built, looked)
     }
-}
 
-/// What GitHub reports of CI on `repo`'s head `head`, as Conary's flow
-/// counts it (`flow::ci`): each check run but the judge's own, and each
-/// status but the steward's `review-settled`, the train's and one of the
-/// flow's proofs', with who posted it (anyone who can push can post one).
-fn reported(
-    source: &dyn conary_github::flow::Read,
-    flow: &conary_github::flow::Config,
-    repo: &str,
-    head: &str,
-) -> Result<Vec<String>, String> {
-    let runs = source
-        .check_runs(repo, head)
-        .map_err(|e| format!("{head}'s check runs: {e}"))?;
-    let statuses = source
-        .statuses(repo, head)
-        .map_err(|e| format!("{head}'s statuses: {e}"))?;
-    let runs = runs
-        .into_iter()
-        .filter(|r| r.name != crate::producer::CHECK)
-        .map(|r| format!("{}: {}", r.name, r.conclusion.unwrap_or(r.status)));
-    let not_ci = |context: &str| {
-        let context = context.to_lowercase();
-        context == "review-settled"
-            || context == conary_github::train::CONTEXT
-            || flow
-                .settings
-                .proofs
-                .keys()
-                .any(|p| p.eq_ignore_ascii_case(&context))
-    };
-    let statuses = statuses
-        .into_iter()
-        .filter(|s| !not_ci(&s.context))
-        .map(|s| {
-            let by = s.creator.map_or("no one GitHub names".into(), |u| u.login);
-            format!("{}: {} (a status, posted by {by})", s.context, s.state)
-        });
-    Ok(runs.chain(statuses).collect())
-}
-
-/// git with `args`: what it printed, or why it failed.
-fn git(program: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {}: {}",
-            args.iter()
-                .find(|a| !a.starts_with('-') && !a.contains('/'))
-                .copied()
-                .unwrap_or_default(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Look `id`'s folder, laid out for it from `repo`'s mirror: its spec, the
-/// head and the base checked out, the diff from their merge base to the
-/// head, and an empty answer, the one file the look may write. The rest is
-/// the producer's, which the look's user, in its group, only reads.
-pub fn lay(
-    cfg: &Config,
-    id: &str,
-    repo: &str,
-    head: &str,
-    base: &str,
-    spec: &Spec,
-) -> Result<(), String> {
-    let dir = cfg.look(id);
-    let at = |e: std::io::Error, path: &Path| format!("{}: {e}", path.display());
-    fs::DirBuilder::new()
-        .mode(0o750)
-        .create(&dir)
-        .map_err(|e| at(e, &dir))?;
-    let path = dir.join(SPEC);
-    fs::write(&path, serde_json::to_vec(spec).map_err(|e| e.to_string())?)
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o640)))
-        .map_err(|e| at(e, &path))?;
-    let mirror = cfg.mirror(repo).to_string_lossy().into_owned();
-    for (name, commit) in [(HEAD, head), (BASE, base)] {
-        let tree = dir.join(name);
-        fs::DirBuilder::new()
-            .mode(0o750)
-            .create(&tree)
-            .map_err(|e| at(e, &tree))?;
-        // An index of its own, so looks at once don't share the mirror's.
-        let index = dir.join(format!(".{name}.index"));
-        let out = Command::new(&cfg.git)
-            .arg("--git-dir")
-            .arg(&mirror)
-            .arg("--work-tree")
-            .arg(&tree)
-            // A link is checked out as a file holding where it points: the
-            // look reads the head's text, never what a link in it names.
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.symlinks=false",
-            ])
-            .args(["checkout", "-q", "-f"])
-            .arg(commit)
-            .args(["--", "."])
-            .env("GIT_INDEX_FILE", &index)
-            // LFS files stay their pointers: the look judges text, and the
-            // mirror, fetched by URL, names no endpoint for LFS to fetch
-            // their objects from.
-            .env("GIT_LFS_SKIP_SMUDGE", "1")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("git: {e}"))?;
-        let _ = fs::remove_file(&index);
-        if !out.status.success() {
-            return Err(format!(
-                "{commit} checked out: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+    fn adopt_inflight(&self, inflight: &Inflight) -> Result<bool, String> {
+        if admission::repo_admitted(&self.cfg.settings, &inflight.repo).is_err() {
+            return Ok(false);
+        }
+        match &inflight.phase {
+            InflightPhase::Looking {
+                look_id, engine, ..
+            } => {
+                let Some(engine_units) = self.units.get(engine) else {
+                    return Ok(false);
+                };
+                let Some(engine_cfg) = self.cfg.engines.get(engine) else {
+                    return Ok(false);
+                };
+                let dir = self.cfg.look(look_id);
+                if !dir.is_dir() || !engine_units.loaded()?.iter().any(|id| id == look_id) {
+                    return Ok(false);
+                }
+                let state = engine_units.inspect(look_id)?;
+                let gate = match state {
+                    UnitState::Running => Some(
+                        Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
+                            .map_err(|e| format!("re-open gate for look {look_id}: {e}"))?,
+                    ),
+                    UnitState::Finished(Ended::Exited(0)) => None,
+                    UnitState::Finished(_) => return Ok(false),
+                };
+                let lease = self.slots.reserve_adopted();
+                let vacated = Arc::new(AtomicBool::new(false));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.adopted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        look_id.clone(),
+                        AdoptedLook {
+                            _gate: gate,
+                            _lease: lease,
+                            vacated: Arc::clone(&vacated),
+                        },
+                    );
+                let stop_units = Arc::clone(engine_units);
+                let stop_id = look_id.clone();
+                let adopted_map = Arc::clone(&self.adopted);
+                let clean_dir = dir;
+                self.watcher.register(
+                    format!("look:{look_id}"),
+                    inflight.repo.clone(),
+                    cancel,
+                    vacated,
+                    Box::new(move || {
+                        let _ = stop_units.stop(&stop_id);
+                        adopted_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&stop_id);
+                        let _ = fs::remove_dir_all(&clean_dir);
+                    }),
+                );
+                Ok(true)
+            }
+            InflightPhase::Building { build_id, .. } => {
+                let dir = self.cfg.bench().run(build_id);
+                if !dir.is_dir() || !self.builds.loaded()?.iter().any(|id| id == build_id) {
+                    return Ok(false);
+                }
+                let ok_state = matches!(
+                    self.builds.inspect(build_id)?,
+                    UnitState::Running | UnitState::Finished(Ended::Exited(0..=2))
+                );
+                if !ok_state {
+                    return Ok(false);
+                }
+                let stop_builds = Arc::clone(&self.builds);
+                let stop_id = build_id.clone();
+                let clean_dir = dir;
+                self.watcher.register(
+                    format!("build:{build_id}"),
+                    inflight.repo.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(move || {
+                        let _ = stop_builds.stop(&stop_id);
+                        let _ = fs::remove_dir_all(&clean_dir);
+                    }),
+                );
+                Ok(true)
+            }
         }
     }
-    let diff = git(
-        &cfg.git,
-        &[
-            "--git-dir",
-            &mirror,
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            &format!("{base}...{head}"),
-        ],
-    )?;
-    let path = dir.join(DIFF);
-    fs::write(&path, diff)
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o640)))
-        .map_err(|e| at(e, &path))?;
-    let path = dir.join(ANSWER);
-    fs::write(&path, b"")
-        .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o660)))
-        .map_err(|e| at(e, &path))?;
-    Ok(())
+
+    fn stop_adopted(&self, phase: &InflightPhase) -> Result<(), String> {
+        match phase {
+            InflightPhase::Looking {
+                look_id, engine, ..
+            } => {
+                self.watcher.unregister(&format!("look:{look_id}"));
+                self.adopted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(look_id);
+                if let Some(units) = self.units.get(engine) {
+                    let _ = units.stop(look_id);
+                }
+                let _ = fs::remove_dir_all(self.cfg.look(look_id));
+                Ok(())
+            }
+            InflightPhase::Building { build_id, .. } => {
+                self.watcher.unregister(&format!("build:{build_id}"));
+                let _ = self.builds.stop(build_id);
+                let _ = fs::remove_dir_all(self.cfg.bench().run(build_id));
+                Ok(())
+            }
+        }
+    }
+
+    fn cleanup_orphans(
+        &self,
+        kept_looks: &HashSet<String>,
+        kept_builds: &HashSet<String>,
+    ) -> Result<usize, String> {
+        let mut stopped = 0;
+        for units in self.units.values() {
+            for id in units.loaded()? {
+                if !kept_looks.contains(&id) {
+                    units.stop(&id)?;
+                    stopped += 1;
+                }
+            }
+        }
+        for id in self.builds.loaded()? {
+            if !kept_builds.contains(&id) {
+                self.builds.stop(&id)?;
+                stopped += 1;
+            }
+        }
+        for (dir_name, kept) in [("looks", kept_looks), ("runs", kept_builds)] {
+            let dir = self.cfg.state.join(dir_name);
+            for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !kept.contains(&name) {
+                    if path.is_dir() {
+                        fs::remove_dir_all(&path)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                    } else {
+                        fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                }
+            }
+        }
+        Ok(stopped)
+    }
 }
