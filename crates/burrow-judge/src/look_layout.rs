@@ -1,11 +1,62 @@
-//! Look folder layout (`lay`), mirror git helper, and reported CI inspection
-//! for [`crate::look`].
+//! Look folder layout (`lay`), look spec/answer wire types, mirror git helper,
+//! and reported CI inspection for [`crate::look`].
 use crate::Config;
-use crate::look::{ANSWER, BASE, DIFF, HEAD, SPEC, Spec};
+use conary_core::plugin::Judgment;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// What's in a look's folder: what it's told, the head and its base, the
+/// diff between them, its gate, and its answer.
+pub const SPEC: &str = "spec.json";
+pub const HEAD: &str = "head";
+pub const BASE: &str = "base";
+pub const DIFF: &str = "changes.diff";
+pub const GATE: &str = "gate.sock";
+pub const ANSWER: &str = "answer.json";
+
+/// What a look is: the producer writes it, and the look only reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub engine: String,
+    pub repo: String,
+    pub prompt: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+/// What a look decided, as it leaves it in its answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Looked {
+    pub engine: String,
+    pub verdict: Judgment,
+    pub why: String,
+    /// The engine's own session, and the model it reports it ran.
+    pub session: String,
+    pub model: String,
+}
+
+impl Looked {
+    /// A look's answer, if it reads and says something, by a session.
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let looked: Self = serde_json::from_slice(bytes)
+            .map_err(|e| format!("the judge's look left no answer that reads: {e}"))?;
+        if looked.engine.trim().is_empty() {
+            return Err("the judge's look names no engine".into());
+        }
+        if looked.why.trim().is_empty() {
+            return Err("the judge's look gave no reasons for its verdict".into());
+        }
+        if looked.session.trim().is_empty() {
+            return Err("the judge's look names no session".into());
+        }
+        Ok(looked)
+    }
+}
 
 /// What GitHub reports of CI on `repo`'s head `head`, as Conary's flow
 /// counts it (`flow::ci`): each check run but the judge's own, and each

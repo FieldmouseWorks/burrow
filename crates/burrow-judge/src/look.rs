@@ -31,7 +31,7 @@ use crate::build::{self, BuildHooks, Built, ResumedBuild, combined_work};
 use crate::discussion::{Discussion, current};
 use crate::egress::{Dial, Gate};
 use crate::inflight::{BuiltRecord, Inflight, InflightPhase};
-pub use crate::look_layout::lay;
+pub use crate::look_layout::{ANSWER, BASE, DIFF, GATE, HEAD, Looked, SPEC, Spec, lay};
 use crate::look_layout::{git, reported};
 use crate::producer::Judges;
 use crate::{Config, Read, brief};
@@ -41,7 +41,6 @@ use burrow_producer::units::{Ended, UnitState, Units, run_id};
 use conary_core::plugin::{
     Answer, Context, Executed, Identity, Judgment, Request, Response, Task, Trigger,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -49,56 +48,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// What's in a look's folder: what it's told, the head and its base, the
-/// diff between them, its gate, and its answer.
-pub const SPEC: &str = "spec.json";
-pub const HEAD: &str = "head";
-pub const BASE: &str = "base";
-pub const DIFF: &str = "changes.diff";
-pub const GATE: &str = "gate.sock";
-pub const ANSWER: &str = "answer.json";
-
-/// What a look is: the producer writes it, and the look only reads it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Spec {
-    pub engine: String,
-    pub repo: String,
-    pub prompt: String,
-    pub model: String,
-    pub effort: Option<String>,
-}
-
-/// What a look decided, as it leaves it in its answer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Looked {
-    pub engine: String,
-    pub verdict: Judgment,
-    pub why: String,
-    /// The engine's own session, and the model it reports it ran.
-    pub session: String,
-    pub model: String,
-}
-
-impl Looked {
-    /// A look's answer, if it reads and says something, by a session.
-    pub fn read(bytes: &[u8]) -> Result<Self, String> {
-        let looked: Self = serde_json::from_slice(bytes)
-            .map_err(|e| format!("the judge's look left no answer that reads: {e}"))?;
-        if looked.engine.trim().is_empty() {
-            return Err("the judge's look names no engine".into());
-        }
-        if looked.why.trim().is_empty() {
-            return Err("the judge's look gave no reasons for its verdict".into());
-        }
-        if looked.session.trim().is_empty() {
-            return Err("the judge's look names no session".into());
-        }
-        Ok(looked)
-    }
-}
 
 /// Resources kept alive for a re-adopted live look unit until a re-delivered
 /// request joins it or pause vacating stops it.
@@ -476,12 +425,12 @@ impl Looks {
         let flow = self.cfg.flow(repo)?;
         let resumed_id = resumed_build.as_ref().map(|r| r.build_id.clone());
         let before_start = |build_id: &str,
-                            check: &str,
+                            spec: &burrow_proof::work::Spec,
                             built_so_far: &[Built]|
          -> Result<build::BuildCancelFlags, String> {
             on_phase(InflightPhase::Building {
                 build_id: build_id.to_owned(),
-                check: check.to_owned(),
+                spec: spec.clone(),
                 built: built_so_far.iter().map(BuiltRecord::from_built).collect(),
             })?;
             let cancel = Arc::new(AtomicBool::new(false));
@@ -504,7 +453,12 @@ impl Looks {
             }
             Ok((cancel, vacated))
         };
-        let after_unit = |build_id: &str| self.watcher.unregister(&format!("build:{build_id}"));
+        let after_unit = |build_id: &str| {
+            self.watcher.unregister(&format!("build:{build_id}"));
+            if resumed_id.as_deref() == Some(build_id) {
+                resumed_guard.store(true, Ordering::SeqCst);
+            }
+        };
         Ok(Ci::Built(build::build_tracked(
             &self.cfg,
             &*self.builds,
@@ -613,6 +567,89 @@ impl Looks {
         Ok((pull, discussion, reported))
     }
 
+    fn resumed_look_matches(
+        &self,
+        request: &Request,
+        repo: &str,
+        look_id: &str,
+        spec: &Spec,
+        built: &[BuiltRecord],
+    ) -> bool {
+        let Ok((engine, model, effort, _)) = self.resolve(repo, request) else {
+            return false;
+        };
+        if spec.engine != engine
+            || !spec.repo.eq_ignore_ascii_case(repo)
+            || spec.model != model
+            || spec.effort != effort
+        {
+            return false;
+        }
+        let disk_ok = fs::read(self.cfg.look(look_id).join(SPEC))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Spec>(&b).ok())
+            .is_some_and(|disk| disk == *spec);
+        if !disk_ok {
+            return false;
+        }
+        if !built.is_empty() {
+            let Ok(flow) = self.cfg.flow(repo) else {
+                return false;
+            };
+            let built_vec: Vec<Built> =
+                built.iter().cloned().map(BuiltRecord::into_built).collect();
+            if !build::built_matches_plan(&built_vec, &flow) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_resume_look(
+        &self,
+        request: &Request,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        work: &Work,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        resumed: Option<InflightPhase>,
+    ) -> Result<Result<Response, Option<InflightPhase>>, String> {
+        let Some(InflightPhase::Looking {
+            look_id,
+            engine,
+            spec,
+            built,
+        }) = resumed
+        else {
+            return Ok(Err(resumed));
+        };
+        if self.resumed_look_matches(request, repo, &look_id, &spec, &built) {
+            return self
+                .resume_look(
+                    &request.contract,
+                    repo,
+                    pr,
+                    head,
+                    look_id,
+                    engine,
+                    spec,
+                    built,
+                    work,
+                    on_phase,
+                )
+                .map(Ok);
+        }
+        let _ = self.stop_adopted(&InflightPhase::Looking {
+            look_id,
+            engine,
+            spec,
+            built: Vec::new(),
+        });
+        Ok(Err(None))
+    }
+
     fn take_resumed_build<'a>(
         &'a self,
         work: &'a Work,
@@ -621,14 +658,14 @@ impl Looks {
     ) -> Option<(ResumedBuild, AdoptedCleanupGuard<'a>)> {
         let Some(InflightPhase::Building {
             build_id,
-            check,
+            spec,
             built,
         }) = resumed
         else {
             return None;
         };
         // Keep `"build:{build_id}"` registered in `self.watcher` until
-        // `build_ci` replaces it or `AdoptedCleanupGuard` stops the build on
+        // `build_ci` replaces/discards it or `AdoptedCleanupGuard` stops it on
         // early rejection.
         let guard = AdoptedCleanupGuard {
             looks: self,
@@ -636,14 +673,14 @@ impl Looks {
             handed_off,
             phase: InflightPhase::Building {
                 build_id: build_id.clone(),
-                check: check.clone(),
+                spec: spec.clone(),
                 built: Vec::new(),
             },
         };
         Some((
             ResumedBuild {
                 build_id,
-                check,
+                spec,
                 built: built.into_iter().map(BuiltRecord::into_built).collect(),
             },
             guard,
@@ -718,26 +755,11 @@ impl Judges for Looks {
         else {
             return Err("the judge judges alone".into());
         };
-        if let Some(InflightPhase::Looking {
-            look_id,
-            engine,
-            spec,
-            built,
-        }) = resumed
-        {
-            return self.resume_look(
-                &request.contract,
-                repo,
-                *pr,
-                head,
-                look_id,
-                engine,
-                spec,
-                built,
-                work,
-                on_phase,
-            );
-        }
+        let resumed =
+            match self.try_resume_look(request, repo, *pr, head, work, on_phase, resumed)? {
+                Ok(response) => return Ok(response),
+                Err(rest) => rest,
+            };
         let build_handed_off = AtomicBool::new(false);
         let (resumed_build, _build_guard) =
             match self.take_resumed_build(work, &build_handed_off, resumed) {

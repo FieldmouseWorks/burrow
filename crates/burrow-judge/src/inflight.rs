@@ -90,7 +90,7 @@ impl BuiltRecord {
 pub enum InflightPhase {
     Building {
         build_id: String,
-        check: String,
+        spec: burrow_proof::work::Spec,
         built: Vec<BuiltRecord>,
     },
     Looking {

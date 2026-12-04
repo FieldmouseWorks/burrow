@@ -34,6 +34,8 @@ struct ControlledState {
     inspected: HashMap<String, UnitState>,
     write_answer: Option<Looked>,
     looks_dir: PathBuf,
+    started_specs: Vec<String>,
+    run_exit: Option<u8>,
 }
 
 #[derive(Clone, Default)]
@@ -81,6 +83,9 @@ impl Units for ControlledUnits {
     fn run(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
         let mut s = self.state.0.lock().unwrap();
         s.started.push(id.to_owned());
+        if let Ok(raw) = fs::read_to_string(s.looks_dir.join(id).join("spec.json")) {
+            s.started_specs.push(raw);
+        }
         s.loaded.push(id.to_owned());
         s.active += 1;
         s.peak = s.peak.max(s.active);
@@ -105,7 +110,7 @@ impl Units for ControlledUnits {
             let path = s.looks_dir.join(id).join(ANSWER);
             fs::write(path, serde_json::to_vec(&ans).unwrap()).unwrap();
         }
-        Ok(Ended::Exited(0))
+        Ok(Ended::Exited(s.run_exit.unwrap_or(0)))
     }
 
     fn wait(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
@@ -135,7 +140,7 @@ impl Units for ControlledUnits {
         if let Some(UnitState::Finished(ended)) = s.inspected.get(id).cloned() {
             return Ok(ended);
         }
-        Ok(Ended::Exited(0))
+        Ok(Ended::Exited(s.run_exit.unwrap_or(0)))
     }
 
     fn inspect(&self, id: &str) -> Result<UnitState, String> {
@@ -914,4 +919,109 @@ fn unbacked_adopted_look_backfills_freed_proj_slot_before_admitting_new_look() {
         .expect("backfilled slot 1 must unlock when adopted lease drops");
     let _ = proj_probe1.unlock();
     drop(new_lease);
+}
+
+#[test]
+fn resumed_build_with_changed_recipe_stops_old_unit_and_runs_new_recipe() {
+    let r = rig();
+    let cfg = config(r.dir.path());
+    let flow_path = cfg.flow.join("acme/widget.json");
+    let set_recipe = |cmd: &str| {
+        let mut flow_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&flow_path).unwrap()).unwrap();
+        flow_json["settings"]["proofs"] = json!({"gate": {"Run": ["bash", "-c", cmd]}});
+        fs::write(&flow_path, flow_json.to_string()).unwrap();
+    };
+    set_recipe("old-recipe");
+
+    let look_units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-new-1"));
+    look_units.release_all();
+    let build_units = ControlledUnits {
+        state: Arc::new((
+            Mutex::new(ControlledState {
+                looks_dir: cfg.state.join("runs"),
+                write_answer: None,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        )),
+    };
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let make_producer = |lu: ControlledUnits, bu: ControlledUnits| {
+        let looks = Looks::new(
+            cfg.clone(),
+            read(&r.w),
+            BTreeMap::from([("claude".into(), Box::new(lu) as Box<dyn Units>)]),
+            Box::new(bu),
+            dial.clone(),
+        )
+        .unwrap();
+        Arc::new(
+            Producer::new(
+                cfg.clone(),
+                read(&r.w),
+                github(&r.w),
+                Box::new(looks),
+                Signer::for_tests(PRODUCER, SECRET),
+                seal(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let p1 = make_producer(look_units.clone(), build_units.clone());
+    let req = judge_request(&r.w, vec![Trigger::NoCi]);
+    let draining = Arc::new(AtomicBool::new(false));
+    let work1 = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req1 = req.clone();
+    let t1 = thread::spawn(move || p1.handle(req1, &work1));
+
+    let started = build_units.wait_started(1);
+    let old_build_id = started[0].clone();
+    draining.store(true, Ordering::SeqCst);
+    assert!(t1.join().unwrap().unwrap_err().contains("draining"));
+
+    // Old build unit finished with exit 0 (pass) while the producer restarted.
+    build_units
+        .state
+        .0
+        .lock()
+        .unwrap()
+        .inspected
+        .insert(old_build_id.clone(), UnitState::Finished(Ended::Exited(0)));
+    let p2 = make_producer(look_units.clone(), build_units.clone());
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+
+    // Flow recipe changes before replay; the new recipe fails (exit 1), proving
+    // the old build's exit 0 is NOT accepted as a pass for the new recipe.
+    set_recipe("new-recipe");
+    {
+        let mut s = build_units.state.0.lock().unwrap();
+        s.run_exit = Some(1);
+        s.release = true;
+    }
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let err = p2.handle(req, &work2).unwrap_err();
+    assert!(
+        err.contains("none of whose checks passed"),
+        "look pass must be refused because new recipe failed: {err}"
+    );
+    let s = build_units.state.0.lock().unwrap();
+    assert!(
+        s.waited.is_empty(),
+        "must not join stale build: {:?}",
+        s.waited
+    );
+    assert_eq!(
+        s.started.len(),
+        2,
+        "must launch a fresh build for new recipe"
+    );
+    assert_ne!(s.started[1], old_build_id);
+    assert!(s.started_specs[0].contains("old-recipe"));
+    assert!(s.started_specs[1].contains("new-recipe"));
+    assert_eq!(s.stopped, vec![old_build_id.clone(), s.started[1].clone()]);
+    assert!(s.loaded.is_empty());
 }

@@ -26,7 +26,7 @@
 use crate::Config;
 use burrow_producer::serve::Work;
 use burrow_producer::units::{Ended, Units, run_id};
-use burrow_proof::work::{BROKE, FAILED, Mode, PASSED, Spec};
+use burrow_proof::work::{BROKE, FAILED, Mode, PASSED, SPEC, Spec};
 use conary_github::flow::{self, Recipe};
 use std::fs;
 use std::io::{Read as _, Seek, SeekFrom};
@@ -126,10 +126,12 @@ pub fn unbuildable(flow: &flow::Config, repo: &str, head: &str) -> Result<(), St
 }
 
 /// Resumed state when joining a re-adopted `autoland-judge-build@` unit after
-/// a producer restart.
+/// a producer restart. Carries the full persisted [`Spec`] (repo, head, tree,
+/// check, and exact `argv` recipe) so resume refuses any stale build whose
+/// recipe or target changed.
 pub struct ResumedBuild {
     pub build_id: String,
-    pub check: String,
+    pub spec: Spec,
     pub built: Vec<Built>,
 }
 
@@ -137,16 +139,74 @@ pub struct ResumedBuild {
 pub type BuildCancelFlags = (Arc<AtomicBool>, Arc<AtomicBool>);
 
 /// Callback invoked right before starting a build unit to persist inflight
-/// state and register pause vacating.
+/// state (including the full [`Spec`]) and register pause vacating.
 pub type BeforeBuildStart<'a> =
-    dyn Fn(&str, &str, &[Built]) -> Result<BuildCancelFlags, String> + 'a;
+    dyn Fn(&str, &Spec, &[Built]) -> Result<BuildCancelFlags, String> + 'a;
 
 /// Callback invoked right before starting a build unit (to register pause
-/// vacating and persist inflight metadata) and after it finishes (to
-/// unregister).
+/// vacating and persist inflight metadata) and after it finishes or is
+/// discarded (to unregister).
 pub struct BuildHooks<'a> {
     pub before_start: &'a BeforeBuildStart<'a>,
     pub after_unit: &'a dyn Fn(&str),
+}
+
+/// Whether `built` matches the prefix of `plan(flow)` in both check name and
+/// exact recipe `argv`.
+pub(crate) fn built_matches_prefix(
+    built: &[Built],
+    planned: &[(String, Result<Vec<String>, &'static str>)],
+) -> bool {
+    if built.len() > planned.len() {
+        return false;
+    }
+    built.iter().zip(planned.iter()).all(|(b, (name, how))| {
+        b.check == *name
+            && match (&b.came, how) {
+                (Came::Ran { argv, .. }, Ok(want)) => argv == want,
+                (Came::NotRun(_), Err(_)) => true,
+                _ => false,
+            }
+    })
+}
+
+/// Whether a complete `built` result list matches `plan(flow)` in exact length,
+/// check names, and `argv` recipes.
+pub(crate) fn built_matches_plan(built: &[Built], flow: &flow::Config) -> bool {
+    let planned = plan(flow);
+    built.len() == planned.len() && built_matches_prefix(built, &planned)
+}
+
+/// Whether `resumed` matches the current `plan(flow)`, target `(repo, head,
+/// tree)`, and the on-disk `spec.json` the surviving build unit is executing.
+fn resumed_build_matches(
+    cfg: &Config,
+    resumed: &ResumedBuild,
+    planned: &[(String, Result<Vec<String>, &'static str>)],
+    (repo, head, tree): (&str, &str, &str),
+) -> bool {
+    if !built_matches_prefix(&resumed.built, planned) {
+        return false;
+    }
+    let Some((check, Ok(argv))) = planned.get(resumed.built.len()) else {
+        return false;
+    };
+    let expected = Spec {
+        mode: Mode::Proof,
+        repo: repo.into(),
+        head: head.into(),
+        tree: tree.into(),
+        check: check.clone(),
+        recipe: Recipe::Run(argv.clone()),
+    };
+    if resumed.spec != expected {
+        return false;
+    }
+    let spec_path = cfg.bench().run(&resumed.build_id).join(SPEC);
+    fs::read(&spec_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Spec>(&bytes).ok())
+        .is_some_and(|disk| disk == expected)
 }
 
 /// `repo`'s head `head`, its tree `tree`, built: each check of `flow`'s in
@@ -175,12 +235,26 @@ pub fn build_tracked(
     hooks: Option<BuildHooks<'_>>,
 ) -> Result<Vec<Built>, String> {
     unbuildable(flow, repo, head)?;
+    let planned = plan(flow);
     let (mut built, mut resume_target) = match resumed {
-        Some(r) => (r.built, Some((r.build_id, r.check))),
+        Some(r) if resumed_build_matches(cfg, &r, &planned, (repo, head, tree)) => {
+            (r.built, Some((r.build_id, r.spec)))
+        }
+        Some(stale) => {
+            // The recipe, target, or prior build prefix changed while the
+            // producer was restarting: stop and clean up the surviving unit
+            // before launching a fresh build for the current plan.
+            if let Some(h) = &hooks {
+                (h.after_unit)(&stale.build_id);
+            }
+            units.stop(&stale.build_id)?;
+            let _ = fs::remove_dir_all(cfg.bench().run(&stale.build_id));
+            (Vec::new(), None)
+        }
         None => (Vec::new(), None),
     };
     let done_count = built.len();
-    for (idx, (check, how)) in plan(flow).into_iter().enumerate() {
+    for (idx, (check, how)) in planned.into_iter().enumerate() {
         if idx < done_count {
             continue;
         }
@@ -197,7 +271,7 @@ pub fn build_tracked(
                 };
                 let adopted_id = resume_target
                     .take()
-                    .and_then(|(bid, c)| (c == check).then_some(bid));
+                    .and_then(|(bid, expected)| (expected == spec).then_some(bid));
                 let (outcome, tail) = run_one(
                     cfg,
                     units,
@@ -240,7 +314,7 @@ fn run_one(
     };
     let (unit_work, _forward_guard, vacated) = match hooks {
         Some(h) => {
-            let (cancel, vacated) = (h.before_start)(&id, &spec.check, built_so_far)?;
+            let (cancel, vacated) = (h.before_start)(&id, spec, built_so_far)?;
             let (combined, guard) = combined_work(work, cancel);
             (combined, Some(guard), Some(vacated))
         }
