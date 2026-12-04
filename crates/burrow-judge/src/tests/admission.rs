@@ -461,3 +461,343 @@ fn judge_bench_wires_heavy_slot_command() {
         )
     );
 }
+
+#[test]
+fn rejected_resumed_build_stops_adopted_unit_instead_of_leaving_it_unwatched() {
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir.clone());
+    // Configure a runnable check so a `NoCi` request enters the build phase.
+    let flow_path = cfg.flow.join("acme/widget.json");
+    let mut flow_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&flow_path).unwrap()).unwrap();
+    flow_json["settings"]["proofs"] = json!({"gate": {"Run": ["true"]}});
+    fs::write(&flow_path, flow_json.to_string()).unwrap();
+
+    let look_units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-b1"));
+    let build_units = ControlledUnits {
+        state: Arc::new((
+            Mutex::new(ControlledState {
+                looks_dir: cfg.state.join("runs"),
+                write_answer: None,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        )),
+    };
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let make_producer = |lu: ControlledUnits, bu: ControlledUnits| {
+        let looks = Looks::new(
+            cfg.clone(),
+            read(&r.w),
+            BTreeMap::from([("claude".into(), Box::new(lu) as Box<dyn Units>)]),
+            Box::new(bu),
+            dial.clone(),
+        )
+        .unwrap();
+        Arc::new(
+            Producer::new(
+                cfg.clone(),
+                read(&r.w),
+                github(&r.w),
+                Box::new(looks),
+                Signer::for_tests(PRODUCER, SECRET),
+                seal(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let p1 = make_producer(look_units.clone(), build_units.clone());
+    let req = judge_request(&r.w, vec![Trigger::NoCi]);
+    let draining = Arc::new(AtomicBool::new(false));
+    let work1 = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req1 = req.clone();
+    let t1 = thread::spawn(move || p1.handle(req1, &work1));
+
+    let started = build_units.wait_started(1);
+    let original_build_id = started[0].clone();
+    // Drain producer 1 mid-build: build unit survives for re-adoption.
+    draining.store(true, Ordering::SeqCst);
+    let err = t1.join().unwrap().unwrap_err();
+    assert!(err.contains("draining"), "{err}");
+    assert!(build_units.state.0.lock().unwrap().stopped.is_empty());
+
+    // Restarted producer re-adopts the live build unit.
+    let p2 = make_producer(look_units.clone(), build_units.clone());
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+    assert_eq!(
+        build_units.loaded().unwrap(),
+        vec![original_build_id.clone()]
+    );
+
+    // A usage hold arrives before redelivery so `refuses()` rejects the join.
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": {
+                    "owner": false,
+                    "until": admission::now_secs() + 3600,
+                    "said": "usage cap",
+                    "job": "j1",
+                    "at": admission::now_secs() - 5
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let err = p2.handle(req, &work2).unwrap_err();
+    assert!(err.contains("usage limit"), "{err}");
+    // The rejected resumed build unit must be stopped and cleaned up, never
+    // left running unwatched after its inflight record is removed.
+    assert!(
+        build_units.loaded().unwrap().is_empty(),
+        "rejected resumed build unit stayed active"
+    );
+    assert!(
+        build_units
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .stopped
+            .contains(&original_build_id)
+    );
+    assert!(!cfg.state.join("runs").join(&original_build_id).exists());
+}
+
+#[test]
+fn legacy_usage_json_updates_merge_into_stale_v2_hold_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    let now = admission::now_secs();
+    let future = now + 3600;
+
+    // Valid empty v2 store while a retained pre-change turn wrote an active
+    // refusal into legacy `.usage.json`.
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({"version": 2, "holds": {}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        jobs_dir.join(".usage.json"),
+        json!({
+            "until": future,
+            "said": "rate limit",
+            "job": "j-legacy",
+            "at": now - 5,
+            "back": null,
+            "told": 0,
+            "last": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        admission::usage_admitted(Some(&jobs_dir), None, "claude", now).is_err(),
+        "diverged legacy hold in .usage.json must block claude"
+    );
+    assert!(
+        admission::usage_admitted(Some(&jobs_dir), None, "antigravity", now).is_ok(),
+        "claude-only legacy hold must not block other engines"
+    );
+
+    // Valid v2 store holding an earlier released claude record while legacy
+    // `.usage.json` records a newer active refusal after release.
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": {
+                    "owner": false,
+                    "until": now + 100,
+                    "said": "old limit",
+                    "job": "j-old",
+                    "at": now - 300,
+                    "back": now - 60,
+                    "told": 0,
+                    "last": null
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        admission::usage_admitted(Some(&jobs_dir), None, "claude", now).is_err(),
+        "newer post-release legacy refusal must supersede released v2 record"
+    );
+
+    // Valid empty v2 store while legacy `.usage.json` carries a global owner
+    // pause via `.usage-owner-<hex>` sidecar metadata.
+    let mirror = ".usage-owner-abcdef0123456789";
+    let owner_payload = json!({
+        "until": future,
+        "said": "owner pause",
+        "job": "owner",
+        "at": now - 10,
+        "back": null,
+        "told": 0,
+        "last": future - 1
+    });
+    fs::write(jobs_dir.join(mirror), owner_payload.to_string()).unwrap();
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({"version": 2, "holds": {}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        jobs_dir.join(".usage.json"),
+        json!({
+            "until": future,
+            "said": "owner pause",
+            "job": mirror,
+            "at": now - 10,
+            "back": null,
+            "told": 0,
+            "last": future - 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(admission::usage_admitted(Some(&jobs_dir), None, "claude", now).is_err());
+    assert!(admission::usage_admitted(Some(&jobs_dir), None, "antigravity", now).is_err());
+}
+
+#[test]
+fn slot_gate_holds_exclusive_flock_on_proj_slot_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let slot1 = File::create(slots_dir.join("1")).unwrap();
+    let _slot2 = File::create(slots_dir.join("2")).unwrap();
+
+    // Proj holds slot 1 exclusively.
+    flock(&slot1, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+    let cfg = config(dir.path());
+    let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let lease = gate
+        .acquire(
+            REPO,
+            &cfg.settings,
+            None,
+            None,
+            "claude",
+            &work,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    // Judge's lease must hold an actual exclusive flock on slot 2 so a racing
+    // `proj` turn cannot acquire slot 2 and oversubscribe `max_jobs = 2`.
+    let proj_probe = File::create(slots_dir.join("2")).unwrap();
+    assert!(
+        proj_probe.try_lock().is_err(),
+        "proj must see slot 2 locked while judge holds its lease"
+    );
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
+
+    // Dropping the judge lease unlocks slot 2 immediately.
+    drop(lease);
+    proj_probe
+        .try_lock()
+        .expect("slot 2 must be free after judge lease drops");
+    let _ = proj_probe.unlock();
+    drop(slot1);
+}
+
+#[test]
+fn slot_gate_and_proj_concurrent_race_never_exceeds_max_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _slot1 = File::create(slots_dir.join("1")).unwrap();
+    let _slot2 = File::create(slots_dir.join("2")).unwrap();
+
+    let cfg = config(dir.path());
+    let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir)));
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let bump = |active: &AtomicUsize, peak: &AtomicUsize| {
+        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+    };
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let (g, s, w, a, p) = (
+            Arc::clone(&gate),
+            cfg.settings.clone(),
+            work.clone(),
+            Arc::clone(&active),
+            Arc::clone(&peak),
+        );
+        handles.push(thread::spawn(move || {
+            for _ in 0..4 {
+                let lease = g
+                    .acquire(
+                        REPO,
+                        &s,
+                        None,
+                        None,
+                        "claude",
+                        &w,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                bump(&a, &p);
+                thread::sleep(Duration::from_millis(10));
+                a.fetch_sub(1, Ordering::SeqCst);
+                drop(lease);
+            }
+        }));
+    }
+    for _ in 0..3 {
+        let (sd, a, p) = (slots_dir.clone(), Arc::clone(&active), Arc::clone(&peak));
+        handles.push(thread::spawn(move || {
+            for _ in 0..4 {
+                let held = loop {
+                    let mut got = None;
+                    for i in 1..=2 {
+                        let f = File::create(sd.join(i.to_string())).unwrap();
+                        if f.try_lock().is_ok() {
+                            got = Some(f);
+                            break;
+                        }
+                    }
+                    if let Some(f) = got {
+                        break f;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                bump(&a, &p);
+                thread::sleep(Duration::from_millis(10));
+                a.fetch_sub(1, Ordering::SeqCst);
+                let _ = held.unlock();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "combined proj + judge concurrency exceeded max_jobs=2 (peak={})",
+        peak.load(Ordering::SeqCst)
+    );
+}

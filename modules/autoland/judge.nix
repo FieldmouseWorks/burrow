@@ -339,8 +339,25 @@ in
     };
 
     # Its mirrors and its looks' folders, for each look's user, in its
-    # group, to read the one that's its own.
-    systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
+    # group, to read the one that's its own. When proj is enabled, pre-create
+    # its slot lock files (owned by burrow.user, world-readable 0644) so
+    # autoland-judge can take read-only `flock(LOCK_EX)` reservations on them
+    # without ever writing into burrow.user's jobs directory.
+    systemd.tmpfiles.rules = [
+      "d ${state} 0750 ${producer} ${producer} -"
+    ]
+    ++ lib.optionals (lib.attrByPath [ "burrow" "proj" "enable" ] false config) (
+      let
+        projUser = config.burrow.user;
+        projGroup = config.users.users.${projUser}.group;
+        jobsDir = config.burrow.proj.jobsDir;
+        maxJobs = config.burrow.proj.maxJobs;
+      in
+      [ "d ${jobsDir}/.slots 0755 ${projUser} ${projGroup} -" ]
+      ++ map (i: "f ${jobsDir}/.slots/${toString i} 0644 ${projUser} ${projGroup} -") (
+        lib.range 1 maxJobs
+      )
+    );
 
     systemd.services = {
       ${producer} = {

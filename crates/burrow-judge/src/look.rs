@@ -469,10 +469,12 @@ impl Looks {
         head: &str,
         work: &Work,
         resumed_build: Option<ResumedBuild>,
+        resumed_guard: &AtomicBool,
         on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
     ) -> Result<Ci, String> {
         let tree = self.tree(repo, head)?;
         let flow = self.cfg.flow(repo)?;
+        let resumed_id = resumed_build.as_ref().map(|r| r.build_id.clone());
         let before_start = |build_id: &str,
                             check: &str,
                             built_so_far: &[Built]|
@@ -486,6 +488,8 @@ impl Looks {
             let vacated = Arc::new(AtomicBool::new(false));
             let stop_builds = Arc::clone(&self.builds);
             let stop_id = build_id.to_owned();
+            // Atomically replaces any startup-adopted watcher entry for the
+            // same build id with zero gap in pause watching.
             self.watcher.register(
                 format!("build:{build_id}"),
                 repo.to_owned(),
@@ -495,6 +499,9 @@ impl Looks {
                     let _ = stop_builds.stop(&stop_id);
                 }),
             );
+            if resumed_id.as_deref() == Some(build_id) {
+                resumed_guard.store(true, Ordering::SeqCst);
+            }
             Ok((cancel, vacated))
         };
         let after_unit = |build_id: &str| self.watcher.unregister(&format!("build:{build_id}"));
@@ -526,6 +533,18 @@ impl Looks {
         work: &Work,
         on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
     ) -> Result<Response, String> {
+        let handed_off = AtomicBool::new(false);
+        let _guard = AdoptedCleanupGuard {
+            looks: self,
+            work,
+            handed_off: &handed_off,
+            phase: InflightPhase::Looking {
+                look_id: look_id.clone(),
+                engine: engine.clone(),
+                spec: spec.clone(),
+                built: Vec::new(),
+            },
+        };
         admission::repo_admitted(&self.cfg.settings, repo)?;
         let engine_cfg = self
             .cfg
@@ -538,6 +557,7 @@ impl Looks {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&look_id)
             .ok_or_else(|| format!("adopted look {look_id} is no longer live"))?;
+        handed_off.store(true, Ordering::SeqCst);
         let built: Vec<Built> = built.into_iter().map(BuiltRecord::into_built).collect();
         let dir = self.cfg.look(&look_id);
         let looked = self.run_look(
@@ -556,7 +576,49 @@ impl Looks {
         )?;
         Self::build_response(contract, &spec, &built, looked)
     }
-    fn take_resumed_build(&self, resumed: Option<InflightPhase>) -> Option<ResumedBuild> {
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_pr_context(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        against: &str,
+        context: &str,
+        why: &[Trigger],
+        force_build: bool,
+    ) -> Result<
+        (
+            conary_github::api::PullRequest,
+            Discussion,
+            Option<Vec<String>>,
+        ),
+        String,
+    > {
+        let source = (self.read)()?;
+        let (pull, _) = current(&*source, repo, pr, head, against)?;
+        let discussion = Discussion::read(&*source, repo, pr)?;
+        if discussion.context() != context {
+            return Err(format!(
+                "{repo}#{pr}'s discussion isn't the one the judgment was asked on"
+            ));
+        }
+        let reported = if why.contains(&Trigger::NoCi) || force_build {
+            Some(Vec::new())
+        } else if why.contains(&Trigger::Started) {
+            Some(reported(&*source, &self.cfg.flow(repo)?, repo, head)?)
+        } else {
+            None
+        };
+        Ok((pull, discussion, reported))
+    }
+
+    fn take_resumed_build<'a>(
+        &'a self,
+        work: &'a Work,
+        handed_off: &'a AtomicBool,
+        resumed: Option<InflightPhase>,
+    ) -> Option<(ResumedBuild, AdoptedCleanupGuard<'a>)> {
         let Some(InflightPhase::Building {
             build_id,
             check,
@@ -565,12 +627,45 @@ impl Looks {
         else {
             return None;
         };
-        self.watcher.unregister(&format!("build:{build_id}"));
-        Some(ResumedBuild {
-            build_id,
-            check,
-            built: built.into_iter().map(BuiltRecord::into_built).collect(),
-        })
+        // Keep `"build:{build_id}"` registered in `self.watcher` until
+        // `build_ci` replaces it or `AdoptedCleanupGuard` stops the build on
+        // early rejection.
+        let guard = AdoptedCleanupGuard {
+            looks: self,
+            work,
+            handed_off,
+            phase: InflightPhase::Building {
+                build_id: build_id.clone(),
+                check: check.clone(),
+                built: Vec::new(),
+            },
+        };
+        Some((
+            ResumedBuild {
+                build_id,
+                check,
+                built: built.into_iter().map(BuiltRecord::into_built).collect(),
+            },
+            guard,
+        ))
+    }
+}
+
+/// Stops and cleans up a re-adopted build/look unit if pre-join validation
+/// rejects the request before ownership transfers to `build_tracked`/`run_look`
+/// (unless the producer is draining for another restart).
+struct AdoptedCleanupGuard<'a> {
+    looks: &'a Looks,
+    work: &'a Work,
+    handed_off: &'a AtomicBool,
+    phase: InflightPhase,
+}
+
+impl Drop for AdoptedCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.handed_off.load(Ordering::SeqCst) && !self.work.draining() {
+            let _ = self.looks.stop_adopted(&self.phase);
+        }
     }
 }
 
@@ -643,34 +738,34 @@ impl Judges for Looks {
                 on_phase,
             );
         }
-        let resumed_build = self.take_resumed_build(resumed);
+        let build_handed_off = AtomicBool::new(false);
+        let (resumed_build, _build_guard) =
+            match self.take_resumed_build(work, &build_handed_off, resumed) {
+                Some((r, g)) => (Some(r), Some(g)),
+                None => (None, None),
+            };
 
         self.refuses(request)?;
         let _ = jobs::chosen(request.execution.as_ref().and_then(|e| e.choice.as_ref()))?;
         let (engine, model, effort, engine_cfg) = self.resolve(repo, request)?;
 
-        let source = (self.read)()?;
-        let (pull, _) = current(&*source, repo, *pr, head, against)?;
-        let discussion = Discussion::read(&*source, repo, *pr)?;
-        if discussion.context() != *context {
-            return Err(format!(
-                "{repo}#{pr}'s discussion isn't the one the judgment was asked on"
-            ));
-        }
-        let reported = if why.contains(&Trigger::NoCi) || resumed_build.is_some() {
-            Some(Vec::new())
-        } else if why.contains(&Trigger::Started) {
-            Some(reported(&*source, &self.cfg.flow(repo)?, repo, head)?)
-        } else {
-            None
-        };
-        drop(source);
+        let (pull, discussion, reported) = self.read_pr_context(
+            repo,
+            *pr,
+            head,
+            against,
+            context,
+            why,
+            resumed_build.is_some(),
+        )?;
 
         self.fetch(repo, head, &pull.base.sha)?;
         let ci = match reported {
             None => Ci::Green,
             Some(checks) if !checks.is_empty() => Ci::Reported(checks),
-            Some(_) => self.build_ci(repo, head, work, resumed_build, on_phase)?,
+            Some(_) => {
+                self.build_ci(repo, head, work, resumed_build, &build_handed_off, on_phase)?
+            }
         };
         let built: &[Built] = match &ci {
             Ci::Built(built) => built,

@@ -3,9 +3,10 @@
 //!   failing closed when settings or the pipeline switch are unreadable;
 //! - Usage holds (`jobs/.usage-holds.json` / `.usage.json`) and live meters
 //!   (`burrow_usage_reset::meter::Snapshot`);
-//! - Bounded concurrency under S3 (`parallel` and `proj.maxJobs`, counting
-//!   active `proj` slots via read-only non-blocking `flock` probes so judge
-//!   looks never start unboundedly);
+//! - Bounded concurrency under S3 (`parallel` and `proj.maxJobs`, acquiring
+//!   read-only `flock(LOCK_EX | LOCK_NB)` leases on `jobs/.slots/1..=max_jobs`
+//!   so `proj` and `autoland-judge` serialize atomically without exceeding
+//!   `max_jobs`);
 //! - Active-unit tracking and pause vacating so per-repo pauses, scoped holds,
 //!   and global pipeline drops immediately stop every active or re-adopted
 //!   judge look/build unit (zero wakeups / zero CPU when idle, I4).
@@ -14,7 +15,6 @@ use burrow_producer::serve::Work;
 use burrow_settings::pipeline::Layer;
 use burrow_usage_reset::meter::Snapshot;
 use rustix::fs::{FlockOperation, flock};
-use rustix::io::Errno;
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
@@ -27,6 +27,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HOLDS_FILE: &str = ".usage-holds.json";
 const LEGACY_HOLDS_FILE: &str = ".usage.json";
 const LEGACY_OWNER_PREFIX: &str = ".usage-owner-";
+const LEGACY_ADMISSION_PREFIX: &str = ".usage-release-";
+const ALL_ENGINES: &str = "*";
+const DEFAULT_ENGINE: &str = "claude";
+const LEGACY_API_ENGINE: &str = "claude-api";
+const STORE_VERSION: u32 = 2;
 const SLOT_POLL: Duration = Duration::from_millis(100);
 const VACATE_POLL: Duration = Duration::from_millis(100);
 
@@ -54,23 +59,252 @@ pub fn repo_admitted(settings: &burrow_settings::Config, repo: &str) -> Result<(
     Ok(())
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct HoldRecord {
     #[serde(default)]
     owner: bool,
     until: i64,
+    #[serde(default)]
+    said: String,
     #[serde(default)]
     job: String,
     at: i64,
     #[serde(default)]
     back: Option<i64>,
     #[serde(default)]
+    told: i64,
+    #[serde(default)]
     last: Option<i64>,
+}
+
+impl HoldRecord {
+    fn refused(&self) -> i64 {
+        self.last.unwrap_or(self.at)
+    }
+
+    fn release_cutoff(&self) -> Option<i64> {
+        self.back.map(|back| {
+            if self.owner && back == self.until {
+                back - 1
+            } else {
+                back
+            }
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct HoldStore {
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
     holds: BTreeMap<String, HoldRecord>,
+}
+
+/// Strict pre-change single-hold `.usage.json` record written by retained
+/// pre-change `proj` turns during a deploy overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct LegacySpent {
+    until: i64,
+    #[serde(default)]
+    said: String,
+    #[serde(default)]
+    job: String,
+    at: i64,
+    #[serde(default)]
+    back: Option<i64>,
+    #[serde(default)]
+    told: i64,
+    #[serde(default)]
+    last: Option<i64>,
+}
+
+fn legacy_owner_ref(job: &str) -> bool {
+    job.strip_prefix(LEGACY_OWNER_PREFIX)
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn legacy_owner_mirror_name(engine: &str, s: &HoldRecord) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in engine
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain([0])
+        .chain(s.until.to_le_bytes())
+        .chain(s.at.to_le_bytes())
+        .chain(s.said.as_bytes().iter().copied())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{LEGACY_OWNER_PREFIX}{hash:016x}")
+}
+
+fn legacy_source(holds: &BTreeMap<String, HoldRecord>) -> Option<(&str, &HoldRecord, bool)> {
+    let active_owner = |s: &&HoldRecord| s.owner && s.back.is_none();
+    if let Some(global) = holds.get(ALL_ENGINES).filter(|s| s.back.is_none()) {
+        return Some((ALL_ENGINES, global, global.owner));
+    }
+    if let Some(api) = holds.get(LEGACY_API_ENGINE).filter(active_owner) {
+        return Some((LEGACY_API_ENGINE, api, true));
+    }
+    if let Some(claude) = holds.get(DEFAULT_ENGINE) {
+        return Some((DEFAULT_ENGINE, claude, false));
+    }
+    holds.get(ALL_ENGINES).map(|s| (ALL_ENGINES, s, false))
+}
+
+fn project_legacy(holds: &BTreeMap<String, HoldRecord>) -> Option<LegacySpent> {
+    let (engine, pick, mirror) = legacy_source(holds)?;
+    let job = if mirror {
+        legacy_owner_mirror_name(engine, pick)
+    } else {
+        pick.job.clone()
+    };
+    let last = if pick.owner && pick.back.is_none() {
+        Some(pick.until.saturating_sub(1).max(pick.at))
+    } else {
+        pick.last
+    };
+    Some(LegacySpent {
+        until: pick.until,
+        said: pick.said.clone(),
+        job,
+        at: pick.at,
+        back: pick.back,
+        told: pick.told,
+        last,
+    })
+}
+
+fn legacy_mirror_of(holds: &BTreeMap<String, HoldRecord>) -> Option<(String, String)> {
+    let (engine, pick, mirror) = legacy_source(holds)?;
+    (mirror && engine != ALL_ENGINES)
+        .then(|| (engine.to_owned(), legacy_owner_mirror_name(engine, pick)))
+}
+
+fn decode_legacy(dir: &Path, legacy: LegacySpent) -> (String, HoldRecord) {
+    let mut s = HoldRecord {
+        owner: false,
+        until: legacy.until,
+        said: legacy.said,
+        job: legacy.job,
+        at: legacy.at,
+        back: legacy.back,
+        told: legacy.told,
+        last: legacy.last,
+    };
+    if s.back.is_some()
+        && let Some((cutoff, job)) = s
+            .job
+            .strip_prefix(LEGACY_ADMISSION_PREFIX)
+            .and_then(|r| r.split_once('-'))
+        && cutoff.parse::<i64>().is_ok()
+    {
+        s.job = job.to_owned();
+    }
+    if legacy_owner_ref(&s.job) {
+        if let Ok(bytes) = fs::read(dir.join(&s.job))
+            && let Ok(meta) = serde_json::from_slice::<LegacySpent>(&bytes)
+        {
+            if s.refused() >= meta.until {
+                return (DEFAULT_ENGINE.to_owned(), s);
+            }
+            return (
+                ALL_ENGINES.to_owned(),
+                HoldRecord {
+                    owner: true,
+                    until: meta.until,
+                    said: meta.said,
+                    job: meta.job,
+                    at: meta.at,
+                    back: s.back,
+                    told: s.told,
+                    last: meta.last,
+                },
+            );
+        }
+        // Owner mirror reference whose sidecar is absent: fail closed as `*`.
+        s.owner = true;
+        return (ALL_ENGINES.to_owned(), s);
+    }
+    (DEFAULT_ENGINE.to_owned(), s)
+}
+
+/// Merge an update written to legacy `.usage.json` by a retained pre-change
+/// `proj` turn into the authoritative v2 hold map, matching
+/// `burrow-proj::usage::store::read_store`.
+fn merge_legacy(
+    holds: &mut BTreeMap<String, HoldRecord>,
+    legacy_engine: String,
+    legacy: HoldRecord,
+) {
+    if legacy_engine == ALL_ENGINES {
+        match holds.get(ALL_ENGINES) {
+            None => {
+                holds.insert(ALL_ENGINES.to_owned(), legacy);
+            }
+            Some(cur) if legacy.until > cur.until || legacy.at > cur.at => {
+                holds.insert(ALL_ENGINES.to_owned(), legacy);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if legacy_engine != DEFAULT_ENGINE {
+        if let Some(cur) = holds.get_mut(&legacy_engine) {
+            cur.told = cur.told.max(legacy.told);
+        }
+        return;
+    }
+    if let Some(global) = holds.get_mut(ALL_ENGINES)
+        && global.owner
+        && global.back.is_none()
+        && legacy.refused() < global.until
+    {
+        global.told = global.told.max(legacy.told);
+        return;
+    }
+    match holds.get_mut(DEFAULT_ENGINE) {
+        None => {
+            holds.insert(DEFAULT_ENGINE.to_owned(), legacy);
+        }
+        Some(cur) if cur.owner && cur.back.is_none() => {
+            if legacy.refused() >= cur.until && legacy.back.is_none() {
+                *cur = legacy;
+            } else {
+                cur.told = cur.told.max(legacy.told);
+            }
+        }
+        Some(cur) if cur.back.is_none() => {
+            if legacy.back.is_some() {
+                if legacy.at == cur.at || legacy.back.is_some_and(|b| b >= cur.refused()) {
+                    cur.back = legacy.back;
+                    cur.told = cur.told.max(legacy.told);
+                }
+            } else if legacy.until > cur.until || legacy.refused() > cur.refused() {
+                cur.until = cur.until.max(legacy.until);
+                cur.last = Some(cur.refused().max(legacy.refused()));
+                cur.said = legacy.said;
+                cur.job = legacy.job;
+                cur.told = cur.told.max(legacy.told);
+            } else {
+                cur.told = cur.told.max(legacy.told);
+            }
+        }
+        Some(cur) => {
+            if legacy.back.is_none()
+                && (legacy.at >= cur.back.unwrap_or(0)
+                    || legacy.refused() > cur.release_cutoff().unwrap_or(0)
+                    || legacy.until != cur.until)
+            {
+                *cur = legacy;
+            } else {
+                cur.told = cur.told.max(legacy.told);
+            }
+        }
+    }
 }
 
 fn meter_recovered(meters: Option<&Path>, engine: &str, refused_at: i64, now: i64) -> bool {
@@ -85,30 +319,42 @@ fn read_holds(dir: Option<&Path>) -> BTreeMap<String, HoldRecord> {
     let Some(dir) = dir else {
         return BTreeMap::new();
     };
-    if let Ok(bytes) = fs::read(dir.join(HOLDS_FILE))
-        && let Ok(store) = serde_json::from_slice::<HoldStore>(&bytes)
+    let mut store = fs::read(dir.join(HOLDS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HoldStore>(&bytes).ok())
+        .filter(|s| s.version.is_none_or(|v| v == STORE_VERSION))
+        .map(|s| s.holds);
+
+    let Ok(legacy_bytes) = fs::read(dir.join(LEGACY_HOLDS_FILE)) else {
+        return store.unwrap_or_default();
+    };
+    if store.is_none()
+        && let Ok(v2_legacy) = serde_json::from_slice::<HoldStore>(&legacy_bytes)
+        && v2_legacy.version.is_none_or(|v| v == STORE_VERSION)
     {
-        return store.holds;
+        return v2_legacy.holds;
     }
-    let Ok(bytes) = fs::read(dir.join(LEGACY_HOLDS_FILE)) else {
-        return BTreeMap::new();
+    let Ok(legacy_raw) = serde_json::from_slice::<LegacySpent>(&legacy_bytes) else {
+        return store.unwrap_or_default();
     };
-    if let Ok(store) = serde_json::from_slice::<HoldStore>(&bytes) {
-        return store.holds;
+    if let Some(ref holds) = store
+        && project_legacy(holds).as_ref() == Some(&legacy_raw)
+    {
+        return holds.clone();
     }
-    let Ok(mut legacy) = serde_json::from_slice::<HoldRecord>(&bytes) else {
-        return BTreeMap::new();
+    let mirror = store.as_ref().and_then(legacy_mirror_of);
+    let (mut legacy_engine, legacy_spent) = decode_legacy(dir, legacy_raw);
+    if legacy_engine == ALL_ENGINES
+        && let Some((engine, name)) = mirror
+        && legacy_spent.job == name
+    {
+        legacy_engine = engine;
+    }
+    let Some(ref mut holds) = store else {
+        return BTreeMap::from([(legacy_engine, legacy_spent)]);
     };
-    let is_owner_mirror = legacy
-        .job
-        .strip_prefix(LEGACY_OWNER_PREFIX)
-        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-    if is_owner_mirror {
-        legacy.owner = true;
-        BTreeMap::from([("*".to_owned(), legacy)])
-    } else {
-        BTreeMap::from([("claude".to_owned(), legacy)])
-    }
+    merge_legacy(holds, legacy_engine, legacy_spent);
+    store.unwrap()
 }
 
 /// Check whether `engine` is free of active usage holds and meter exhaustion.
@@ -146,9 +392,45 @@ pub fn usage_admitted(
     Ok(())
 }
 
+/// Held kernel `flock(LOCK_EX)` on one of `jobs/.slots/1..=max_jobs` opened
+/// read-only so `autoland-judge` and `proj` serialize atomically without
+/// `autoland-judge` writing into `burrow.user`'s directory.
+struct HeldSlot(File);
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrently forked child
+        // sharing this open file description cannot keep the slot held.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+enum ProjSlotAttempt {
+    Reserved(HeldSlot),
+    NoneAvailable { existing: usize, busy: usize },
+}
+
+fn try_reserve_proj_slot(jobs_dir: &Path, max_jobs: usize) -> ProjSlotAttempt {
+    let slots_dir = jobs_dir.join(".slots");
+    let mut existing = 0;
+    let mut busy = 0;
+    for i in 1..=max_jobs {
+        let path = slots_dir.join(i.to_string());
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        existing += 1;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return ProjSlotAttempt::Reserved(HeldSlot(file)),
+            Err(_) => busy += 1,
+        }
+    }
+    ProjSlotAttempt::NoneAvailable { existing, busy }
+}
+
 /// Count how many `proj` slots (`jobs/.slots/1..=max_jobs`) are currently held
-/// by active `proj` turns, using non-blocking read-only shared `flock` probes
-/// that release immediately.
+/// by active `proj` turns or judge looks, using non-blocking read-only `flock`
+/// probes that unlock immediately.
 pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
     let slots_dir = jobs_dir.join(".slots");
     let mut busy = 0;
@@ -157,11 +439,11 @@ pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        if matches!(
-            flock(&file, FlockOperation::NonBlockingLockShared),
-            Err(Errno::WOULDBLOCK)
-        ) {
-            busy += 1;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let _ = flock(&file, FlockOperation::Unlock);
+            }
+            Err(_) => busy += 1,
         }
     }
     busy
@@ -169,12 +451,17 @@ pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
 
 struct SlotState {
     active: usize,
+    /// Active judge leases not backed by a kernel `flock` on `jobs/.slots/N`
+    /// (when `jobs_dir` is unconfigured or slot files do not exist yet).
+    unbacked_active: usize,
     next_ticket: u64,
     line: VecDeque<u64>,
 }
 
 /// FIFO concurrency gate bounding judge looks under S3 (`parallel` and
-/// `max_jobs`, accounting for active `proj` slots when configured).
+/// `max_jobs`, holding actual `flock(LOCK_EX)` reservations on `jobs/.slots/N`
+/// when `proj` is configured so `proj` and `autoland-judge` cannot race past
+/// `max_jobs`).
 pub struct SlotGate {
     parallel: usize,
     max_jobs: usize,
@@ -193,6 +480,7 @@ impl SlotGate {
             jobs_dir,
             state: Mutex::new(SlotState {
                 active: 0,
+                unbacked_active: 0,
                 next_ticket: 0,
                 line: VecDeque::new(),
             }),
@@ -200,18 +488,30 @@ impl SlotGate {
         }
     }
 
-    /// Reserve a slot immediately for a re-adopted live look so restarted
+    /// Reserve a slot immediately for a re-adopted live look (taking a kernel
+    /// `flock` on a free `proj` slot file when available) so restarted
     /// producers never exceed concurrency caps while adopted looks still run.
     pub fn reserve_adopted(self: &Arc<Self>) -> SlotLease {
+        let slot = self.jobs_dir.as_deref().and_then(|dir| {
+            match try_reserve_proj_slot(dir, self.max_jobs) {
+                ProjSlotAttempt::Reserved(held) => Some(held),
+                ProjSlotAttempt::NoneAvailable { .. } => None,
+            }
+        });
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.active += 1;
+        if slot.is_none() {
+            s.unbacked_active += 1;
+        }
         SlotLease {
             gate: Arc::clone(self),
+            slot,
         }
     }
 
-    /// Acquire a look slot in FIFO order, re-checking settings admission,
-    /// usage holds, and `work` cancellation while waiting.
+    /// Acquire a look slot in FIFO order, atomically reserving a shared `proj`
+    /// slot file (`flock(LOCK_EX | LOCK_NB)`) when present and re-checking
+    /// settings admission, usage holds, and `work` cancellation while waiting.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         self: &Arc<Self>,
@@ -240,19 +540,31 @@ impl SlotGate {
             }
             repo_admitted(settings, repo)?;
             usage_admitted(usage_holds, meters, engine, now_secs())?;
-            let proj_busy = self
-                .jobs_dir
-                .as_deref()
-                .map_or(0, |d| count_proj_busy_slots(d, self.max_jobs));
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let at_front = s.line.front() == Some(&ticket);
-            if at_front && s.active < self.parallel && proj_busy + s.active < self.max_jobs {
-                s.line.pop_front();
-                s.active += 1;
-                self.changed.notify_all();
-                return Ok(SlotLease {
-                    gate: Arc::clone(self),
-                });
+            if at_front && s.active < self.parallel && s.active < self.max_jobs {
+                let reserved = match self.jobs_dir.as_deref() {
+                    None => Some(None),
+                    Some(dir) => match try_reserve_proj_slot(dir, self.max_jobs) {
+                        ProjSlotAttempt::Reserved(held) => Some(Some(held)),
+                        ProjSlotAttempt::NoneAvailable { existing, busy } => {
+                            (existing < self.max_jobs && busy + s.unbacked_active < self.max_jobs)
+                                .then_some(None)
+                        }
+                    },
+                };
+                if let Some(slot) = reserved {
+                    s.line.pop_front();
+                    s.active += 1;
+                    if slot.is_none() {
+                        s.unbacked_active += 1;
+                    }
+                    self.changed.notify_all();
+                    return Ok(SlotLease {
+                        gate: Arc::clone(self),
+                        slot,
+                    });
+                }
             }
             let now = Instant::now();
             if now >= until {
@@ -282,15 +594,22 @@ impl Drop for TicketGuard<'_> {
     }
 }
 
-/// RAII slot lease releasing a judge look slot on drop.
+/// RAII slot lease releasing a judge look slot (and its held `proj` slot
+/// `flock`, if any) on drop.
 pub struct SlotLease {
     gate: Arc<SlotGate>,
+    slot: Option<HeldSlot>,
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
+        let was_unbacked = self.slot.is_none();
+        drop(self.slot.take());
         let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         s.active = s.active.saturating_sub(1);
+        if was_unbacked {
+            s.unbacked_active = s.unbacked_active.saturating_sub(1);
+        }
         self.gate.changed.notify_all();
     }
 }

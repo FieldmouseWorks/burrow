@@ -179,6 +179,13 @@ let
         ]
       && read.parallel == 2
       && read.max_jobs == (if on.burrow.proj.enable then on.burrow.proj.maxJobs else 2)
+      && (
+        !on.burrow.proj.enable
+        || (
+          lib.elem "d ${on.burrow.proj.jobsDir}/.slots 0755 ${on.burrow.user} ${on.users.users.${on.burrow.user}.group} -" on.systemd.tmpfiles.rules
+          && lib.elem "f ${on.burrow.proj.jobsDir}/.slots/1 0644 ${on.burrow.user} ${on.users.users.${on.burrow.user}.group} -" on.systemd.tmpfiles.rules
+        )
+      )
       && read.settings == on.burrow.settings.effective
       && read.state == state
       && read.token != null;
