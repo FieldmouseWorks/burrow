@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 
+type PrepublishHook = (String, usize, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 struct MockGhState {
     pulls: BTreeMap<String, Value>,
@@ -20,7 +22,8 @@ struct MockGhState {
     issue_comments: BTreeMap<String, Vec<Value>>,
     posts: Vec<(String, Value)>,
     next_id: u64,
-    prepublish_hook: Option<(String, Box<dyn FnOnce() + Send>)>,
+    get_hits: BTreeMap<String, usize>,
+    prepublish_hook: Option<PrepublishHook>,
 }
 
 impl MockGhState {
@@ -104,12 +107,24 @@ impl Api for SharedGh {
     ) -> Result<burrow_github::Response, Failed> {
         let (status, val, hook) = {
             let mut st = self.state.lock().unwrap();
-            let hook =
-                if method == "GET" && st.prepublish_hook.as_ref().is_some_and(|(p, _)| path == p) {
-                    st.prepublish_hook.take().map(|(_, cb)| cb)
+            let hook = if method == "GET" {
+                let hit = {
+                    let c = st.get_hits.entry(path.to_owned()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if st
+                    .prepublish_hook
+                    .as_ref()
+                    .is_some_and(|(p, n, _)| p == path && *n == hit)
+                {
+                    st.prepublish_hook.take().map(|(_, _, cb)| cb)
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
             let res = st.handle(method, path, body);
             if method == "POST" {
                 self.notify.notify_all();
@@ -1178,6 +1193,7 @@ fn service_skips_publish_when_superseded_during_prepublish_checks() {
     let settings_hook = h.cfg.settings.clone();
     h.gh_state.lock().unwrap().prepublish_hook = Some((
         "repos/acme/widget/pulls/1/reviews?per_page=100".into(),
+        1,
         Box::new(move || {
             settings_hook
                 .command(&["role".into(), "review".into(), "claude".into()], "test")
@@ -1230,4 +1246,131 @@ fn service_skips_publish_when_superseded_during_prepublish_checks() {
             .unwrap()
             .contains("Clean after fix.")
     );
+}
+
+#[test]
+fn service_withdraws_when_superseded_during_publish_pending_preflight() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    let svc_hook = Arc::clone(&h.svc);
+    let head = h.head1_sha.clone();
+    let settings_hook = h.cfg.settings.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1".into(),
+        3,
+        Box::new(move || {
+            settings_hook
+                .command(&["role".into(), "review".into(), "claude".into()], "test")
+                .unwrap();
+            assert!(
+                svc_hook
+                    .enqueue(AskRequest {
+                        repo: "acme/widget".into(),
+                        pr: 1,
+                        head: head.clone(),
+                        round: 2,
+                        since: Some(head),
+                    })
+                    .accepted
+            );
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    wait_posts(&h, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.svc.queue.lock().unwrap().running.is_empty()
+        || !h.svc.queue.lock().unwrap().pending.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+
+    let st = h.gh_state.lock().unwrap();
+    assert_eq!(st.posts.len(), 1);
+    assert!(st.posts[0].0.ends_with("/comments"));
+    assert!(
+        st.posts[0].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("Clean after fix.")
+    );
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn service_defers_when_paused_during_publish_pending_preflight() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    let settings_hook = h.cfg.settings.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1".into(),
+        3,
+        Box::new(move || {
+            settings_hook
+                .command(&["pause".into(), "acme/widget".into()], "test")
+                .unwrap();
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.svc.has_deferred_posts.load(Ordering::SeqCst)
+        || !h.svc.queue.lock().unwrap().running.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        1
+    );
+
+    h.cfg
+        .settings
+        .command(&["allow".into(), "acme/widget".into()], "test")
+        .unwrap();
+    wait_posts(&h, 2);
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+    assert_eq!(h.units_log.lock().unwrap().runs.len(), 1);
 }

@@ -51,17 +51,29 @@ impl PendingPost {
     }
 }
 
-/// Terminal disposition of a [`PendingPost`]: ready to remove the disk record.
+/// Result of a live admission/cancellation check performed right before each GitHub write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Proceed,
+    Paused,
+    Cancelled,
+}
+
+/// Terminal or deferred disposition of a [`PendingPost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Posted,
     Withdrawn(String),
+    Deferred,
 }
 
-/// Publish `pending` idempotently. Returns `Ok(Outcome)` once the PR state is
-/// consistent (never orphaned review, never duplicate state comment), or `Err`
-/// on transient/HTTP failure so the caller keeps the pending record for retry.
-pub fn publish_pending(api: &mut dyn Api, pending: &PendingPost) -> Result<Outcome, String> {
+/// Publish `pending` idempotently, checking `check()` immediately before every
+/// GitHub POST so a concurrent pause or supersession prevents stale writes.
+pub fn publish_pending(
+    api: &mut dyn Api,
+    pending: &PendingPost,
+    check: &dyn Fn() -> Decision,
+) -> Result<Outcome, String> {
     if state_comment_already_posted(api, pending)? {
         return Ok(Outcome::Posted);
     }
@@ -87,6 +99,15 @@ pub fn publish_pending(api: &mut dyn Api, pending: &PendingPost) -> Result<Outco
             )));
         }
         if let Some(review) = &pending.plan.review {
+            match check() {
+                Decision::Cancelled => {
+                    return Ok(Outcome::Withdrawn(
+                        "cancelled or superseded before posting".into(),
+                    ));
+                }
+                Decision::Paused => return Ok(Outcome::Deferred),
+                Decision::Proceed => {}
+            }
             call(
                 api,
                 "POST",
@@ -96,6 +117,16 @@ pub fn publish_pending(api: &mut dyn Api, pending: &PendingPost) -> Result<Outco
             )
             .map_err(|e| format!("post review on {}#{}: {e}", pending.repo, pending.pr))?;
         }
+    }
+
+    match check() {
+        Decision::Cancelled => {
+            return Ok(Outcome::Withdrawn(
+                "cancelled or superseded before state comment".into(),
+            ));
+        }
+        Decision::Paused => return Ok(Outcome::Deferred),
+        Decision::Proceed => {}
     }
 
     let state_body = json!({ "body": pending.plan.state });

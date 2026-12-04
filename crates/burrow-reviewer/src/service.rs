@@ -5,7 +5,7 @@ use crate::brief::{Earlier, Look, Pass, brief_pass};
 use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
 use crate::github;
 use crate::post;
-use crate::publish::{self, Outcome, PendingPost};
+use crate::publish::{self, Decision, Outcome, PendingPost};
 use crate::snapshot;
 pub use crate::socket::{ASK_TIMEOUT, AskReply, AskRequest, ask_client, bind_socket};
 use crate::socket::{IO_TIMEOUT, read_bounded_line, send_reply};
@@ -176,6 +176,25 @@ impl Service {
         self.gate.admit().is_ok() && self.repo_permitted(repo).unwrap_or(false)
     }
 
+    fn pending_post_decision(&self, repo: &str, pr: u64) -> Decision {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Decision::Cancelled;
+        }
+        let key = pr_key(repo, pr);
+        let state = self.queue.lock().unwrap();
+        if state.running.contains_key(&key)
+            || state.pending.iter().any(|q| pr_key(&q.repo, q.pr) == key)
+        {
+            return Decision::Cancelled;
+        }
+        drop(state);
+        if !self.can_work_on(repo) {
+            Decision::Paused
+        } else {
+            Decision::Proceed
+        }
+    }
+
     /// Recover after restart: stop stray look units, wipe old look workspaces,
     /// settle leftover durable `posting/*.json` files idempotently, and reload
     /// leftover `queue/*.json` entries (newest per PR, skipping deferred posts).
@@ -232,11 +251,19 @@ impl Service {
                 continue;
             }
             let mut api = (self.api)();
-            match publish::publish_pending(&mut *api, &pending) {
+            match publish::publish_pending(&mut *api, &pending, &|| {
+                self.pending_post_decision(&pending.repo, pending.pr)
+            }) {
                 Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                     let _ = fs::remove_file(&path);
                     if let Some(qid) = &pending.queue_id {
                         let _ = fs::remove_file(self.queue_path(qid));
+                    }
+                }
+                Ok(Outcome::Deferred) => {
+                    any_deferred = true;
+                    if let Some(qid) = &pending.queue_id {
+                        deferred_queue_ids.insert(qid.clone());
                     }
                 }
                 Err(why) => {
@@ -698,9 +725,21 @@ impl Service {
             self.has_deferred_posts.store(true, Ordering::SeqCst);
             return Ok(ExecuteOutcome::Done);
         }
-        match publish::publish_pending(&mut *api, &pending) {
+        match publish::publish_pending(&mut *api, &pending, &|| {
+            if self.cancelled(cancel) {
+                Decision::Cancelled
+            } else if !self.can_work_on(&ask.repo) {
+                Decision::Paused
+            } else {
+                Decision::Proceed
+            }
+        }) {
             Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                 let _ = fs::remove_file(pending_path);
+                Ok(ExecuteOutcome::Done)
+            }
+            Ok(Outcome::Deferred) => {
+                self.has_deferred_posts.store(true, Ordering::SeqCst);
                 Ok(ExecuteOutcome::Done)
             }
             Err(why) => {
