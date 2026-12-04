@@ -3172,5 +3172,124 @@ fn producer_restart_readopts_already_exited_proof_unit_on_redelivery() {
     assert_eq!(runs[1].0, "success");
 }
 
+fn start_and_drain_gate(r: &Rig, req: &Request) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().is_err());
+    original_id
+}
+
+#[test]
+fn producer_restart_stops_and_withdraws_conflicting_adopted_proof_when_recipe_changes() {
+    use std::sync::atomic::AtomicBool;
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "v2 built\n".into();
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+    let original_id = start_and_drain_gate(&r, &req);
+
+    // Restarted producer reconciles and re-adopts the live run for the old recipe.
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.hang = false;
+        s.inspected.insert(original_id.clone(), UnitState::Running);
+    }
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    // Before replay, the repo's recipe for `gate` changes.
+    settings(
+        r.dir.path(),
+        json!({"gate": {"Run": ["bash", "-c", "make gate-v2"]}}),
+    );
+    r.github
+        .0
+        .lock()
+        .unwrap()
+        .on(
+            "GET",
+            &format!("repos/{REPO}/git/commits/{}", r.head),
+            vec![ok(200, json!({"tree": {"sha": r.tree}}), &[])],
+        )
+        .on(
+            "POST",
+            &format!("repos/{REPO}/check-runs"),
+            vec![ok(201, json!({"id": 8}), &[])],
+        )
+        .on(
+            "PATCH",
+            &format!("repos/{REPO}/check-runs/8"),
+            vec![ok(200, json!({}), &[])],
+        );
+    r.script(&[Ended::Exited(PASSED)]);
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("{:?}", resp.answer);
+    };
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(restarted.adopted_len(), 0);
+    let (started_ids, waited_ids, stopped) = {
+        let s = r.units.0.lock().unwrap();
+        (
+            s.started_ids.clone(),
+            s.waited_ids.clone(),
+            s.stopped.clone(),
+        )
+    };
+    assert_eq!(started_ids.len(), 2);
+    let new_id = started_ids[1].clone();
+    assert_ne!(new_id, original_id);
+    assert!(waited_ids.is_empty());
+    assert_eq!(stopped, vec![original_id.clone(), new_id.clone()]);
+    assert!(!r.cfg.run(&original_id).exists());
+    assert!(!r.cfg.run(&new_id).exists());
+
+    // Check run 7 was cancelled, then check run 8 ran and signed for `make gate-v2`.
+    let runs = r.runs();
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "cancelled");
+    assert_eq!(runs[2].0, "start gate");
+    assert_eq!(runs[3].0, "success");
+    let new_recipe = Recipe::Run(vec!["bash".into(), "-c".into(), "make gate-v2".into()]);
+    assert_eq!(
+        verify(
+            runs[3].1.as_deref().unwrap(),
+            "success",
+            "gate",
+            &r.head,
+            &r.tree,
+            &new_recipe,
+        )
+        .unwrap()
+        .0,
+        Outcome::Pass
+    );
+}
+
 #[path = "work_tests.rs"]
 mod work_tests;

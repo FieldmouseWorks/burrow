@@ -26,8 +26,8 @@
 //! Every request runs new work: nothing here is cached, so another commit
 //! with the same tree runs again, and is signed for itself.
 use crate::adopt::{
-    Adopted, Classified, LiveRuns, RECORD, RunKey, classify, read_spec_required, run_event_time,
-    run_record_published, try_write_event_stamp, write_event_stamp,
+    Adopted, Classified, LiveMatch, LiveRuns, RECORD, RunKey, classify, read_spec_required,
+    run_event_time, run_record_published, try_write_event_stamp, write_event_stamp,
 };
 use crate::plugin::{Bench, Config, ENGINE};
 use crate::strikes::Strikes;
@@ -195,6 +195,22 @@ impl Producer {
             },
         )?;
         Ok(finished)
+    }
+
+    fn stop_conflicting_adopted(
+        &self,
+        api: Option<&mut dyn Api>,
+        stale: Adopted,
+    ) -> Result<(), String> {
+        self.units.stop(&stale.id)?;
+        self.remove_run(&stale.id);
+        if let Some(mut record) = stale.record {
+            match api {
+                Some(api) => publish::withdraw(api, &self.records, &mut record)?,
+                None => publish::withdraw(&mut *(self.github)(), &self.records, &mut record)?,
+            }
+        }
+        Ok(())
     }
 
     fn adopt_or_displace(&self, adopted: Adopted) {
@@ -577,15 +593,18 @@ impl Producer {
             recipe: recipe.clone(),
         };
         let run_key = RunKey::from_spec(&spec);
-        let (id, mut record, ran) = match self.live.take(&run_key) {
-            Some(adopted) => {
+        let (id, mut record, ran) = match self.live.take_target(&run_key) {
+            LiveMatch::Join(adopted) => {
                 let record = adopted.record.ok_or_else(|| {
                     format!("{name}: adopted run {} has no proof record", adopted.id)
                 })?;
                 let ran = self.wait_adopted(&adopted.id, work);
                 (adopted.id, record, ran)
             }
-            None => {
+            other => {
+                if let LiveMatch::Conflict(stale) = other {
+                    self.stop_conflicting_adopted(Some(api), stale)?;
+                }
                 let new_id = run_id();
                 let mut record = self
                     .records
@@ -706,12 +725,15 @@ impl Producer {
                 recipe: recipe.clone(),
             };
             let run_key = RunKey::from_spec(&spec);
-            let (id, ran) = match self.live.take(&run_key) {
-                Some(adopted) => {
+            let (id, ran) = match self.live.take_target(&run_key) {
+                LiveMatch::Join(adopted) => {
                     let ran = self.wait_adopted(&adopted.id, work);
                     (adopted.id, ran)
                 }
-                None => {
+                other => {
+                    if let LiveMatch::Conflict(stale) = other {
+                        self.stop_conflicting_adopted(None, stale)?;
+                    }
                     let new_id = run_id();
                     let ran = self.run(&new_id, &spec, None, work);
                     (new_id, ran)

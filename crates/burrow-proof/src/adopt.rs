@@ -200,28 +200,71 @@ pub(crate) fn read_spec_required(run_dir: &Path) -> Result<Spec, String> {
     serde_json::from_slice::<Spec>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Target slot of an adopted run (`(mode, repo, head, check)`): at most one
+/// adopted run may occupy a given target so a replay with a changed recipe or
+/// tree supersedes and cancels the stale adopted run instead of leaving it
+/// orphaned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TargetKey {
+    pub mode: Mode,
+    pub repo: String,
+    pub head: String,
+    pub check: String,
+}
+
+impl TargetKey {
+    pub(crate) fn from_run_key(key: &RunKey) -> Self {
+        Self {
+            mode: key.mode,
+            repo: key.repo.clone(),
+            head: key.head.clone(),
+            check: key.check.clone(),
+        }
+    }
+}
+
+/// Result of looking up a re-adopted run for an incoming request.
+pub(crate) enum LiveMatch {
+    /// Exact match on `(mode, repo, head, tree, check, recipe)`: join the live
+    /// worker unit and its original record.
+    Join(Adopted),
+    /// Conflicting adopted run for the same `(mode, repo, head, check)` with a
+    /// different recipe or tree: must be stopped and withdrawn before launching
+    /// a new run.
+    Conflict(Adopted),
+    /// No adopted run exists for this target.
+    None,
+}
+
 /// Synchronized table of live runs re-adopted at startup, awaiting a
 /// re-delivered flow request to join them instead of launching a duplicate.
 #[derive(Default)]
 pub(crate) struct LiveRuns {
-    adopted: Mutex<HashMap<RunKey, Adopted>>,
+    adopted: Mutex<HashMap<TargetKey, Adopted>>,
 }
 
 impl LiveRuns {
     /// Register an adopted run from startup reconciliation. If an adopted run
-    /// with the same key was already present, returns the displaced one so
-    /// reconciliation can stop and clean it up.
+    /// for the same `(mode, repo, head, check)` was already present, returns
+    /// the displaced one so reconciliation can stop and clean it up.
     pub(crate) fn adopt(&self, adopted: Adopted) -> Option<Adopted> {
-        let key = RunKey::from_spec(&adopted.spec);
+        let key = TargetKey::from_run_key(&RunKey::from_spec(&adopted.spec));
         let mut map = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(key, adopted)
     }
 
-    /// Take a re-adopted run matching `key` so a re-delivered flow request
-    /// joins it instead of launching a duplicate worker unit.
-    pub(crate) fn take(&self, key: &RunKey) -> Option<Adopted> {
+    /// Look up and remove any re-adopted run for `(mode, repo, head, check)`.
+    /// Returns [`LiveMatch::Join`] when the recipe and tree match `key`
+    /// exactly, or [`LiveMatch::Conflict`] when a stale adopted run for the
+    /// same target must be stopped and withdrawn first.
+    pub(crate) fn take_target(&self, key: &RunKey) -> LiveMatch {
+        let target = TargetKey::from_run_key(key);
         let mut map = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(key)
+        match map.remove(&target) {
+            Some(adopted) if RunKey::from_spec(&adopted.spec) == *key => LiveMatch::Join(adopted),
+            Some(stale) => LiveMatch::Conflict(stale),
+            None => LiveMatch::None,
+        }
     }
 
     #[cfg(test)]
