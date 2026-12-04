@@ -238,6 +238,175 @@ fn holds_login_catches_leaks_across_summary_and_all_finding_fields() {
     );
 }
 
+fn test_base_finding() -> Finding {
+    Finding {
+        path: "src/lib.rs".into(),
+        line: Some(12),
+        severity: Severity::P1,
+        title: "Bug here".into(),
+        body: "Breaks invariant".into(),
+        covers: "Fix the bug".into(),
+    }
+}
+
+#[test]
+fn holds_login_catches_token_split_across_fields() {
+    let token = "secret-token-abcdefghijklmnopqrstuvwxyz-012345";
+    let slice = &token[13..37]; // "abcdefghijklmnopqrstuvwx" (24 chars)
+    let base_finding = test_base_finding;
+
+    // 1. Split across title and body (12 + 12 chars, each < 24).
+    let mut f_tb = base_finding();
+    f_tb.title = slice[..12].into();
+    f_tb.body = slice[12..].into();
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_tb],
+                summary: "Clean summary".into(),
+            },
+            token,
+        )
+        .is_some()
+    );
+
+    // 2. Split across summary and finding[0].title with finding[0].path in between.
+    let mut f_st = base_finding();
+    f_st.title = format!("{} issue", &slice[12..]);
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_st],
+                summary: format!("Check {}", &slice[..12]),
+            },
+            token,
+        )
+        .is_some()
+    );
+
+    // 3. Split across 4 fields out-of-order with surrounding prose (6 + 6 + 6 + 6).
+    let mut f_oob = base_finding();
+    f_oob.title = format!("Note: {}.", &slice[6..12]);
+    f_oob.body = format!("Note: {}.", &slice[12..18]);
+    f_oob.covers = format!("Note: {}.", &slice[0..6]);
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_oob],
+                summary: format!("Note: {}.", &slice[18..24]),
+            },
+            token,
+        )
+        .is_some()
+    );
+
+    // 4. Split into 4-char chunks across 6 findings' titles.
+    let chunked_findings: Vec<Finding> = (0..6)
+        .map(|i| {
+            let mut f = base_finding();
+            f.path = format!("src/f{i}.rs");
+            f.title = slice[i * 4..(i + 1) * 4].into();
+            f
+        })
+        .collect();
+    assert!(
+        holds_login(
+            &Answer {
+                findings: chunked_findings,
+                summary: "Clean summary".into(),
+            },
+            token,
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn holds_login_catches_whitespace_and_json_secret_splits() {
+    let token = "secret-token-abcdefghijklmnopqrstuvwxyz-012345";
+    let slice = &token[13..37]; // "abcdefghijklmnopqrstuvwx" (24 chars)
+    let base_finding = test_base_finding;
+    let mut f_ws_inner = base_finding();
+    f_ws_inner.body = format!("prefix\n  {}\t  {}  ", &slice[..12], &slice[12..]);
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_ws_inner],
+                summary: "Clean summary".into(),
+            },
+            token,
+        )
+        .is_some()
+    );
+
+    let mut f_ws_cross = base_finding();
+    f_ws_cross.title = format!("{} ", &slice[..12]);
+    f_ws_cross.body = format!("\n {}", &slice[12..]);
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_ws_cross],
+                summary: "Clean summary".into(),
+            },
+            token,
+        )
+        .is_some()
+    );
+
+    // 6. JSON credential with escaped slash (\/) split across fields after decoding.
+    let json_cred = r#"{"access_token":"ya29.abc\/defghijklmnopqrstuvwxyz012345"}"#;
+    let decoded_slice = "ya29.abc/defghijklmnopqr";
+    let mut f_json = base_finding();
+    f_json.title = format!("Token prefix {}", &decoded_slice[..12]);
+    f_json.body = format!("{} suffix", &decoded_slice[12..]);
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![f_json],
+                summary: "Clean summary".into(),
+            },
+            json_cred,
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn holds_login_allows_shared_prefixes_and_unrelated_json_keys() {
+    let base_finding = || Finding {
+        path: "src/lib.rs".into(),
+        line: Some(12),
+        severity: Severity::P1,
+        title: "Bug here".into(),
+        body: "Breaks invariant".into(),
+        covers: "Fix the bug".into(),
+    };
+
+    let oauth_token = "sk-ant-oat01-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![base_finding()],
+                summary: "it uses sk-ant-oat01- tokens".into(),
+            },
+            oauth_token,
+        )
+        .is_none()
+    );
+
+    let json_cred = r#"{"access_token":"ya29.super-secret-value-9876543210","refresh_token":"1//0g-refresh-secret-value-987654","token_type":"Bearer"}"#;
+    assert!(
+        holds_login(
+            &Answer {
+                findings: vec![base_finding()],
+                summary: "Check access_token, refresh_token, token_type Bearer scrubbing.".into(),
+            },
+            json_cred,
+        )
+        .is_none()
+    );
+}
+
 fn setup_fake_plugin(tmp: &Path) -> (PathBuf, PathBuf) {
     let plugin = tmp.join("fake-plugin");
     let seen_env = tmp.join("seen.txt");

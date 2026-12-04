@@ -56,6 +56,7 @@ pub const JUDGE_SCHEMA_ENV: &str = "BURROW_JUDGE_JSON_SCHEMA";
 pub const ANTIGRAVITY_SCHEMA_ENV: &str = "BURROW_ANTIGRAVITY_JSON_SCHEMA";
 
 const SHOWN: usize = 24;
+const FRAGMENT: usize = 6;
 
 /// Loads a named systemd credential (only the selected engine's login).
 pub type CredentialReader = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
@@ -113,24 +114,214 @@ impl Looked {
     }
 }
 
-/// Refuse to publish an answer if any field quotes a 24-char window (or whole
-/// shorter token) of the engine's isolated login secret.
-pub fn holds_login(ans: &Answer, token: &str) -> Option<String> {
-    let chars: Vec<char> = token.trim().chars().collect();
+struct AnswerViews<'a> {
+    fields: Vec<&'a str>,
+    fields_compact: Vec<String>,
+    combined: Vec<String>,
+    combined_compact: Vec<String>,
+}
+
+impl<'a> AnswerViews<'a> {
+    fn new(ans: &'a Answer) -> Self {
+        let mut fields = Vec::with_capacity(1 + ans.findings.len() * 4);
+        fields.push(ans.summary.as_str());
+        for f in &ans.findings {
+            fields.push(f.path.as_str());
+            fields.push(f.title.as_str());
+            fields.push(f.body.as_str());
+            fields.push(f.covers.as_str());
+        }
+
+        let mut all = String::from(&ans.summary);
+        for f in &ans.findings {
+            all.push_str(&f.path);
+            all.push_str(&f.title);
+            all.push_str(&f.body);
+            all.push_str(&f.covers);
+        }
+        let mut combined = vec![all];
+
+        if !ans.findings.is_empty() {
+            let mut prose = String::from(&ans.summary);
+            let mut findings_first = String::new();
+            let mut findings_prose_first = String::new();
+            for f in &ans.findings {
+                prose.push_str(&f.title);
+                prose.push_str(&f.body);
+                prose.push_str(&f.covers);
+
+                findings_first.push_str(&f.path);
+                findings_first.push_str(&f.title);
+                findings_first.push_str(&f.body);
+                findings_first.push_str(&f.covers);
+
+                findings_prose_first.push_str(&f.title);
+                findings_prose_first.push_str(&f.body);
+                findings_prose_first.push_str(&f.covers);
+            }
+            findings_first.push_str(&ans.summary);
+            findings_prose_first.push_str(&ans.summary);
+            combined.push(prose);
+            combined.push(findings_first);
+            combined.push(findings_prose_first);
+        }
+
+        if ans.findings.len() > 1 {
+            let mut paths = String::new();
+            let mut titles = String::new();
+            let mut bodies = String::new();
+            let mut covers = String::new();
+            for f in &ans.findings {
+                paths.push_str(&f.path);
+                titles.push_str(&f.title);
+                bodies.push_str(&f.body);
+                covers.push_str(&f.covers);
+            }
+            combined.push(paths);
+            combined.push(titles);
+            combined.push(bodies);
+            combined.push(covers);
+        }
+
+        let fields_compact = fields.iter().map(|s| strip_whitespace(s)).collect();
+        let combined_compact = combined.iter().map(|s| strip_whitespace(s)).collect();
+        Self {
+            fields,
+            fields_compact,
+            combined,
+            combined_compact,
+        }
+    }
+}
+
+fn strip_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn collect_secrets(token: &str) -> Vec<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut secrets = vec![trimmed.to_owned()];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        collect_json_secrets(&value, &mut secrets);
+    }
+    secrets
+}
+
+fn collect_json_secrets(value: &serde_json::Value, out: &mut Vec<String>) {
+    const SECRET_KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "token",
+        "api_key",
+        "client_secret",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "apiKey",
+        "clientSecret",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if SECRET_KEYS.contains(&k.as_str())
+                    && let Some(s) = v.as_str()
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                        out.push(trimmed.to_owned());
+                    }
+                } else {
+                    collect_json_secrets(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_window(secret: &[char], run: usize, haystacks: &[String]) -> bool {
+    if run == 0 || secret.len() < run {
+        return false;
+    }
+    let mut window = String::new();
+    secret.windows(run).any(|w| {
+        window.clear();
+        window.extend(w);
+        haystacks.iter().any(|h| h.contains(&window))
+    })
+}
+
+fn covered_by_fragments(secret: &[char], run: usize, min_frag: usize, fields: &[&str]) -> bool {
+    if run < min_frag || secret.len() < run {
+        return false;
+    }
+    let mut covered = vec![false; secret.len()];
+    let mut frag = String::new();
+    for (i, w) in secret.windows(min_frag).enumerate() {
+        frag.clear();
+        frag.extend(w);
+        if fields.iter().any(|field| field.contains(&frag)) {
+            covered[i..i + min_frag].fill(true);
+        }
+    }
+    let mut streak = 0usize;
+    for hit in covered {
+        if hit {
+            streak += 1;
+            if streak >= run {
+                return true;
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    false
+}
+
+fn holds_secret(views: &AnswerViews<'_>, secret: &str) -> bool {
+    let chars: Vec<char> = secret.trim().chars().collect();
     if chars.is_empty() {
-        return None;
+        return false;
     }
     let run = SHOWN.min(chars.len());
-    let windows: Vec<String> = chars.windows(run).map(|w| w.iter().collect()).collect();
-    let contains_secret = |text: &str| windows.iter().any(|w| text.contains(w));
+    if has_window(&chars, run, &views.combined) {
+        return true;
+    }
+    if run >= FRAGMENT * 2 && covered_by_fragments(&chars, run, FRAGMENT, &views.fields) {
+        return true;
+    }
+    let compact: Vec<char> = chars.into_iter().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    let compact_run = SHOWN.min(compact.len());
+    if has_window(&compact, compact_run, &views.combined_compact) {
+        return true;
+    }
+    let compact_refs: Vec<&str> = views.fields_compact.iter().map(String::as_str).collect();
+    compact_run >= FRAGMENT * 2
+        && covered_by_fragments(&compact, compact_run, FRAGMENT, &compact_refs)
+}
 
-    let leaked = contains_secret(&ans.summary)
-        || ans.findings.iter().any(|f| {
-            contains_secret(&f.path)
-                || contains_secret(&f.title)
-                || contains_secret(&f.body)
-                || contains_secret(&f.covers)
-        });
+/// Refuse to publish an answer if its individual or combined fields leak a
+/// 24-char window (or whole shorter token) of the engine's isolated login
+/// secret, including extracted JSON credential values or multi-field splits.
+pub fn holds_login(ans: &Answer, token: &str) -> Option<String> {
+    let secrets = collect_secrets(token);
+    if secrets.is_empty() {
+        return None;
+    }
+    let views = AnswerViews::new(ans);
+    let leaked = secrets.iter().any(|s| holds_secret(&views, s));
     leaked.then(|| "the reviewer's look quoted its own login: it answers nothing".into())
 }
 
