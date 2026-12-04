@@ -14,7 +14,7 @@ use conary_core::plugin::Context;
 use serde::Deserialize;
 
 use super::run::JobSpec;
-use super::{JobOutcome, JobUsage, PluginConfig};
+use super::{JobOutcome, JobUsage, PluginConfig, Refusal, RefusalKind};
 
 /// The read-only tools a judge look is allowed to invoke.
 pub const TOOLS: &str = "Read,Grep,Glob";
@@ -27,7 +27,7 @@ pub const JUDGE_SCHEMA_ENV: &str = "BURROW_JUDGE_JSON_SCHEMA";
 
 /// Claude Code's arguments for a restricted read-only judge look.
 pub fn judge_args(
-    model: &str,
+    model: Option<&str>,
     effort: Option<&str>,
     schema: &str,
     add_dir: Option<&Path>,
@@ -52,7 +52,9 @@ pub fn judge_args(
     if let Some(dir) = add_dir {
         args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
     }
-    args.extend(["--model".into(), model.to_owned()]);
+    if let Some(m) = model {
+        args.extend(["--model".into(), m.to_owned()]);
+    }
     if let Some(e) = effort {
         args.extend(["--effort".into(), e.to_owned()]);
     }
@@ -76,6 +78,7 @@ pub fn execute(
     config: &PluginConfig,
     spec: &JobSpec<'_>,
     env: &dyn Fn(&str) -> Option<String>,
+    now: i64,
 ) -> JobOutcome {
     let fail = |error: String| JobOutcome::Failed {
         session: None,
@@ -88,9 +91,6 @@ pub fn execute(
     if !spec.workdir.is_dir() {
         return fail(format!("workdir {} does not exist", spec.workdir.display()));
     }
-    let Some(model) = spec.model else {
-        return fail("judge mode requires an explicit model".to_owned());
-    };
     let Some(schema) = env(JUDGE_SCHEMA_ENV).filter(|s| !s.trim().is_empty()) else {
         return fail(format!("judge mode requires {JUDGE_SCHEMA_ENV}"));
     };
@@ -101,7 +101,7 @@ pub fn execute(
     let add_dir = env(JUDGE_DIR_ENV)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
-    let args = judge_args(model, spec.effort, &schema, add_dir.as_deref());
+    let args = judge_args(spec.model, spec.effort, &schema, add_dir.as_deref());
 
     let mut cmd = Command::new(config.program());
     cmd.args(&args)
@@ -149,22 +149,60 @@ pub fn execute(
     let _ = writer.join();
 
     if !out.status.success() {
-        let why = parse_output(&out.stdout, model)
+        if let Some(refusal) = classify_refusal(&out.stdout, now) {
+            return JobOutcome::Refused {
+                session: None,
+                refusal,
+                usage: JobUsage::default(),
+            };
+        }
+        let why = parse_output(&out.stdout, spec.model)
             .err()
             .unwrap_or_else(|| "Claude exited unsuccessfully".to_owned());
         return fail(format!("{why} (it exited {})", out.status));
     }
-    match parse_output(&out.stdout, model) {
+    match parse_output(&out.stdout, spec.model) {
         Ok((session, answer)) => JobOutcome::Ok {
             session: Some(session),
             answer,
             usage: JobUsage::default(),
         },
-        Err(why) => fail(format!("{why} (it exited {})", out.status)),
+        Err(why) => {
+            if let Some(refusal) = classify_refusal(&out.stdout, now) {
+                return JobOutcome::Refused {
+                    session: None,
+                    refusal,
+                    usage: JobUsage::default(),
+                };
+            }
+            fail(format!("{why} (it exited {})", out.status))
+        }
     }
 }
 
-fn parse_output(printed: &[u8], expected_model: &str) -> Result<(String, String), String> {
+fn classify_refusal(printed: &[u8], now: i64) -> Option<Refusal> {
+    let text = String::from_utf8_lossy(printed);
+    let last = serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .or_else(|| {
+            text.lines()
+                .rev()
+                .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        })?;
+    let (resets_at, reason) = crate::claude::refused(&last, &text, now)?;
+    let kind = if reason == crate::claude::LOGGED_OUT {
+        RefusalKind::LoginExpired
+    } else {
+        RefusalKind::UsageLimit
+    };
+    Some(Refusal {
+        kind,
+        reason,
+        resets_at,
+    })
+}
+
+fn parse_output(printed: &[u8], expected_model: Option<&str>) -> Result<(String, String), String> {
     let p: Printed = serde_json::from_slice(printed)
         .map_err(|e| format!("Claude printed no result that reads: {e}"))?;
     if p.is_error || p.subtype.as_deref() != Some("success") {
@@ -180,11 +218,20 @@ fn parse_output(printed: &[u8], expected_model: &str) -> Result<(String, String)
         .session_id
         .filter(|s| !s.trim().is_empty())
         .ok_or("Claude's run names no session")?;
-    if !p.model_usage.contains_key(expected_model) {
-        return Err(format!(
-            "Claude ran {:?}, not {expected_model}",
-            p.model_usage.keys().collect::<Vec<_>>()
-        ));
+    match expected_model {
+        Some(expected) => {
+            if !p.model_usage.contains_key(expected) {
+                return Err(format!(
+                    "Claude ran {:?}, not {expected}",
+                    p.model_usage.keys().collect::<Vec<_>>()
+                ));
+            }
+        }
+        None => {
+            if !p.model_usage.keys().any(|k| !k.trim().is_empty()) {
+                return Err("Claude reported no model usage".to_owned());
+            }
+        }
     }
     let answer = serde_json::to_string(&said).map_err(|e| e.to_string())?;
     Ok((session, answer))

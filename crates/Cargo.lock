@@ -959,7 +959,15 @@ name = "burrow-reviewer"
 version = "0.0.0"
 dependencies = [
  "burrow-brief",
+ "burrow-github",
+ "burrow-process",
+ "burrow-producer",
+ "burrow-settings",
  "burrow-test",
+ "burrow-usage-reset",
+ "conary-core",
+ "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

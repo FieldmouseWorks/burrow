@@ -650,7 +650,7 @@ pub fn handle_request_with_stream(
             };
 
             let outcome = if config.judge_mode {
-                judge::execute(config, &spec, env)
+                judge::execute(config, &spec, env, now)
             } else {
                 let grants =
                     match grants::from_env_with_host(env, Path::new(workdir), config.host_mode) {

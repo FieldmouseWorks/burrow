@@ -167,6 +167,10 @@ let
       # whom the owner's door never asks: the flow then asks with its own
       # comment.
       review_ask = { inherit (cfg.askAsOwner.door) command repos; };
+    } // lib.optionalAttrs (cfg.reviewer.door != null && rc.review == "machine") {
+      # The machine's own two-pass reviewer has its own ask door (`burrow-reviewer ask`),
+      # isolated from the owner's door and restricted to repos with `review = "machine"`.
+      review_ask = { inherit (cfg.reviewer.door) command repos; };
     } // {
       settings = {
         inherit (rc) train rounds;
