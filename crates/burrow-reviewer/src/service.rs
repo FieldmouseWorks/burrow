@@ -25,7 +25,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -130,7 +130,6 @@ pub struct Service {
     has_deferred_posts: AtomicBool,
     wake: Condvar,
     shutdown: AtomicBool,
-    seq: AtomicU64,
 }
 
 impl Service {
@@ -180,7 +179,6 @@ impl Service {
             has_deferred_posts: AtomicBool::new(false),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
-            seq: AtomicU64::new(0),
         })
     }
 
@@ -392,7 +390,7 @@ impl Service {
             }
         }
 
-        let id = self.next_hex_id();
+        let id = run_id();
         let queued = QueuedAsk {
             id: id.clone(),
             repo: req.repo.clone(),
@@ -627,7 +625,7 @@ impl Service {
         earlier: &[github::OwnedEarlier],
         cancel: &Arc<AtomicBool>,
     ) -> Result<LookLoopOutcome, String> {
-        let mut look_id = self.next_hex_id();
+        let mut look_id = run_id();
         let mut dir = self.cfg.look(&look_id);
         let mut _look_cleanup = RemoveDirOnDrop(Some(dir.clone()));
         fs::DirBuilder::new()
@@ -729,7 +727,7 @@ impl Service {
     }
 
     fn move_tree_to_new_look(&self, old_dir: &Path) -> Result<(String, RemoveDirOnDrop), String> {
-        let next_id = self.next_hex_id();
+        let next_id = run_id();
         let next_dir = self.cfg.look(&next_id);
         let cleanup = RemoveDirOnDrop(Some(next_dir.clone()));
         fs::DirBuilder::new()
@@ -855,11 +853,6 @@ impl Service {
 
     fn queue_path(&self, id: &str) -> PathBuf {
         self.cfg.state.join("queue").join(format!("{id}.json"))
-    }
-
-    fn next_hex_id(&self) -> String {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("{}{:04x}", run_id(), n & 0xffff)
     }
 }
 

@@ -167,6 +167,14 @@ struct InProcessUnits {
 
 impl Units for InProcessUnits {
     fn run(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
+        assert!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "look id {id:?} must be non-empty ASCII hex"
+        );
+        assert!(
+            "reviewer-".len() + id.len() <= 31,
+            "dynamic username reviewer-{id} exceeds systemd's 31-character limit"
+        );
         let dir = self.looks_dir.join(id);
         let spec_bytes = fs::read(dir.join(SPEC)).map_err(|e| format!("read spec: {e}"))?;
         let spec: Spec = serde_json::from_slice(&spec_bytes).map_err(|e| e.to_string())?;
@@ -1689,4 +1697,22 @@ fn service_recovery_sweep_skips_active_look_pending_post() {
         fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
         0
     );
+}
+
+#[test]
+fn look_unit_ids_fit_systemd_dynamic_user_limit() {
+    let ids: BTreeSet<String> = (0..16).map(|_| run_id()).collect();
+    assert_eq!(ids.len(), 16);
+    for id in ids {
+        assert_eq!(id.len(), 20);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "look id {id:?} must be lowercase ASCII hex"
+        );
+        assert!(
+            "reviewer-".len() + id.len() <= 31,
+            "dynamic username reviewer-{id} exceeds systemd's 31-character limit"
+        );
+    }
 }
