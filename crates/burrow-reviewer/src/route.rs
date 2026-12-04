@@ -341,6 +341,27 @@ pub fn resolve_fallback<U>(
     resolve_for_engine(&in_force, &cfg.role, repo, engine, &cfg.engines, units).map(Some)
 }
 
+/// Validate that `looked` reports the expected engine and a permitted model.
+pub fn validate_looked_model(
+    resolved: &ResolvedRole,
+    looked: &crate::worker::Looked,
+) -> Result<(), String> {
+    let valid_model = match resolved.model.as_deref() {
+        Some(expected) => looked.model.as_deref() == Some(expected),
+        None => looked
+            .model
+            .as_deref()
+            .is_none_or(|m| !m.trim().is_empty() && burrow_settings::roles::plain(m)),
+    };
+    if looked.engine != resolved.engine || !valid_model {
+        return Err(format!(
+            "look answered as {}/{:?} instead of {}/{:?}",
+            looked.engine, looked.model, resolved.engine, resolved.model
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "route_tests.rs"]
 mod tests;

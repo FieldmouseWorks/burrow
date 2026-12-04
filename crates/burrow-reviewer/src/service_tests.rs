@@ -1619,3 +1619,74 @@ fn service_honors_over_route_fallback_on_meter_hold_and_usage_refusal() {
     assert_eq!(seq, vec!["claude", "claude", "antigravity", "claude"]);
     assert_eq!(h.gh_state.lock().unwrap().posts.len(), 3);
 }
+
+#[test]
+fn service_recovery_sweep_skips_active_look_pending_post() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    let posting_dir = h.cfg.state.join("posting");
+    let svc_hook = Arc::clone(&h.svc);
+    let head = h.head1_sha.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1".into(),
+        3,
+        Box::new(move || {
+            let entries: Vec<PathBuf> = fs::read_dir(&posting_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            let active_path = entries[0].clone();
+
+            let stale = PendingPost {
+                id: "stale-look".into(),
+                queue_id: Some("stale-ask-id".into()),
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: head.clone(),
+                account_id: 777,
+                plan: post::plan(
+                    &head,
+                    &Answer {
+                        findings: vec![],
+                        summary: "Stale".into(),
+                    },
+                    &[],
+                )
+                .unwrap(),
+                before_review_id: 0,
+                before_comment_id: 0,
+            };
+            let stale_path = stale.write(&posting_dir).unwrap();
+            svc_hook.settle_pending_posts().unwrap();
+
+            assert!(active_path.is_file());
+            assert!(!stale_path.exists());
+            assert!(svc_hook.has_deferred_posts.load(Ordering::SeqCst));
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    wait_posts(&h, 2);
+
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+}

@@ -108,6 +108,69 @@ fn indent(text: &str, by: &str) -> String {
         .join("\n")
 }
 
+/// Parameters describing the review ask being formatted into a brief prompt.
+pub struct PromptAsk<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub pr: u64,
+    pub head: &'a str,
+    pub since: Option<&'a str>,
+}
+
+/// Build the full pass-1 or pass-2 prompt from the PR metadata, snapshot, and earlier threads.
+pub fn render_prompt(
+    ask: &PromptAsk<'_>,
+    pull: &crate::github::Pull,
+    snap: &crate::snapshot::Snapshot,
+    earlier: &[crate::github::OwnedEarlier],
+) -> String {
+    let reply_slices: Vec<Vec<&str>> = earlier
+        .iter()
+        .map(|e| e.replies.iter().map(String::as_str).collect())
+        .collect();
+    let earlier_refs: Vec<Earlier<'_>> = earlier
+        .iter()
+        .zip(&reply_slices)
+        .map(|(e, r)| Earlier {
+            path: &e.path,
+            line: e.line,
+            said: &e.said,
+            replies: r,
+        })
+        .collect();
+    let pass = match ask.since {
+        Some(s) if s == ask.head => Pass::CheckFix {
+            since: s,
+            has_fix_diff: false,
+        },
+        Some(s) if snap.has_fix_diff => Pass::CheckFix {
+            since: s,
+            has_fix_diff: true,
+        },
+        _ => Pass::Full,
+    };
+    let (repo_owner, _repo_name) = ask.repo.split_once('/').unwrap_or((ask.owner, ask.repo));
+    brief_pass(
+        &Look {
+            owner: if ask.owner.trim().is_empty() {
+                repo_owner
+            } else {
+                ask.owner
+            },
+            repo: ask.repo,
+            number: ask.pr,
+            title: &pull.title,
+            base: &pull.base_ref,
+            body: &pull.body,
+            rules: &snap.rules,
+            house: &snap.house,
+            secret: &snap.secret,
+            earlier: &earlier_refs,
+        },
+        pass,
+    )
+}
+
 #[cfg(test)]
 #[path = "brief_tests.rs"]
 mod tests;

@@ -1,7 +1,7 @@
 //! Queueing, live role resolution, pause-aware scheduling, crash recovery, and
 //! worker execution for `burrow-reviewer serve` and `burrow-reviewer ask`.
 
-use crate::brief::{Earlier, Look, Pass, brief_pass};
+use crate::brief::{PromptAsk, render_prompt};
 use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
 use crate::github;
 use crate::post;
@@ -61,6 +61,7 @@ impl QueuedAsk {
 }
 
 struct RunningLook {
+    ask_id: String,
     head: String,
     round: u64,
     since: Option<String>,
@@ -87,6 +88,7 @@ impl QueueState {
         self.running.insert(
             pr_key(&ask.repo, ask.pr),
             RunningLook {
+                ask_id: ask.id.clone(),
                 head: ask.head.clone(),
                 round: ask.round,
                 since: ask.since.clone(),
@@ -190,19 +192,43 @@ impl Service {
         self.gate.admit().is_ok() && self.repo_permitted(repo).unwrap_or(false)
     }
 
-    fn pending_post_decision(&self, repo: &str, pr: u64) -> Decision {
+    fn is_active_look_post(&self, pending: &PendingPost) -> bool {
+        let Some(qid) = pending.queue_id.as_deref() else {
+            return false;
+        };
+        let key = pr_key(&pending.repo, pending.pr);
+        self.queue
+            .lock()
+            .unwrap()
+            .running
+            .get(&key)
+            .is_some_and(|run| run.ask_id == qid)
+    }
+
+    fn mark_deferred(&self) {
+        let _guard = self.deferred_lock.lock().unwrap();
+        self.has_deferred_posts.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
+    }
+
+    fn pending_post_decision(&self, pending: &PendingPost) -> Decision {
         if self.shutdown.load(Ordering::SeqCst) {
             return Decision::Cancelled;
         }
-        let key = pr_key(repo, pr);
+        let key = pr_key(&pending.repo, pending.pr);
         let state = self.queue.lock().unwrap();
-        if state.running.contains_key(&key)
-            || state.pending.iter().any(|q| pr_key(&q.repo, q.pr) == key)
-        {
+        if let Some(run) = state.running.get(&key) {
+            return if pending.queue_id.as_deref() == Some(run.ask_id.as_str()) {
+                Decision::Paused
+            } else {
+                Decision::Cancelled
+            };
+        }
+        if state.pending.iter().any(|q| pr_key(&q.repo, q.pr) == key) {
             return Decision::Cancelled;
         }
         drop(state);
-        if !self.can_work_on(repo) {
+        if !self.can_work_on(&pending.repo) {
             Decision::Paused
         } else {
             Decision::Proceed
@@ -257,7 +283,7 @@ impl Service {
                     continue;
                 }
             };
-            if !self.can_work_on(&pending.repo) {
+            if self.is_active_look_post(&pending) || !self.can_work_on(&pending.repo) {
                 any_deferred = true;
                 if let Some(qid) = &pending.queue_id {
                     deferred_queue_ids.insert(qid.clone());
@@ -266,7 +292,7 @@ impl Service {
             }
             let mut api = (self.api)();
             match publish::publish_pending(&mut *api, &pending, &|| {
-                self.pending_post_decision(&pending.repo, pending.pr)
+                self.pending_post_decision(&pending)
             }) {
                 Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                     let _ = fs::remove_file(&path);
@@ -641,7 +667,18 @@ impl Service {
         }
         let snap = snap_res?;
 
-        let prompt = build_prompt(&self.cfg.owner, ask, pull, &snap, earlier);
+        let prompt = render_prompt(
+            &PromptAsk {
+                owner: &self.cfg.owner,
+                repo: &ask.repo,
+                pr: ask.pr,
+                head: &ask.head,
+                since: ask.since.as_deref(),
+            },
+            pull,
+            &snap,
+            earlier,
+        );
         let mut tried: Vec<String> = Vec::new();
         loop {
             let spec = Spec {
@@ -663,7 +700,7 @@ impl Service {
             }
             match looked_res {
                 Ok(looked) => {
-                    validate_looked_model(&resolved, &looked)?;
+                    route::validate_looked_model(&resolved, &looked)?;
                     self.refusals.clear(&resolved.engine);
                     drop(watcher);
                     return Ok(LookLoopOutcome::Answered(look_id, looked.answer));
@@ -754,7 +791,7 @@ impl Service {
             return Ok(ExecuteOutcome::Done);
         }
         if !self.can_work_on(&ask.repo) {
-            self.has_deferred_posts.store(true, Ordering::SeqCst);
+            self.mark_deferred();
             return Ok(ExecuteOutcome::Done);
         }
         match publish::publish_pending(&mut *api, &pending, &|| {
@@ -771,11 +808,11 @@ impl Service {
                 Ok(ExecuteOutcome::Done)
             }
             Ok(Outcome::Deferred) => {
-                self.has_deferred_posts.store(true, Ordering::SeqCst);
+                self.mark_deferred();
                 Ok(ExecuteOutcome::Done)
             }
             Err(why) => {
-                self.has_deferred_posts.store(true, Ordering::SeqCst);
+                self.mark_deferred();
                 Err(format!("publish deferred: {why}"))
             }
         }
@@ -875,81 +912,10 @@ impl Drop for PauseWatcher {
     }
 }
 
-fn build_prompt(
-    owner: &str,
-    ask: &QueuedAsk,
-    pull: &github::Pull,
-    snap: &snapshot::Snapshot,
-    earlier: &[github::OwnedEarlier],
-) -> String {
-    let reply_slices: Vec<Vec<&str>> = earlier
-        .iter()
-        .map(|e| e.replies.iter().map(String::as_str).collect())
-        .collect();
-    let earlier_refs: Vec<Earlier<'_>> = earlier
-        .iter()
-        .zip(&reply_slices)
-        .map(|(e, r)| Earlier {
-            path: &e.path,
-            line: e.line,
-            said: &e.said,
-            replies: r,
-        })
-        .collect();
-    let pass = match ask.since.as_deref() {
-        Some(s) if s == ask.head => Pass::CheckFix {
-            since: s,
-            has_fix_diff: false,
-        },
-        Some(s) if snap.has_fix_diff => Pass::CheckFix {
-            since: s,
-            has_fix_diff: true,
-        },
-        _ => Pass::Full,
-    };
-    let (repo_owner, _repo_name) = ask.repo.split_once('/').unwrap_or((owner, &ask.repo));
-    brief_pass(
-        &Look {
-            owner: if owner.trim().is_empty() {
-                repo_owner
-            } else {
-                owner
-            },
-            repo: &ask.repo,
-            number: ask.pr,
-            title: &pull.title,
-            base: &pull.base_ref,
-            body: &pull.body,
-            rules: &snap.rules,
-            house: &snap.house,
-            secret: &snap.secret,
-            earlier: &earlier_refs,
-        },
-        pass,
-    )
-}
-
 fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     fs::write(path, bytes)
         .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
         .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn validate_looked_model(resolved: &ResolvedRole, looked: &Looked) -> Result<(), String> {
-    let valid_model = match resolved.model.as_deref() {
-        Some(expected) => looked.model.as_deref() == Some(expected),
-        None => looked
-            .model
-            .as_deref()
-            .is_none_or(|m| !m.trim().is_empty() && burrow_settings::roles::plain(m)),
-    };
-    if looked.engine != resolved.engine || !valid_model {
-        return Err(format!(
-            "look answered as {}/{:?} instead of {}/{:?}",
-            looked.engine, looked.model, resolved.engine, resolved.model
-        ));
-    }
-    Ok(())
 }
 
 fn now_ns() -> u64 {
