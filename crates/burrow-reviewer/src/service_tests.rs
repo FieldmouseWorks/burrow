@@ -290,10 +290,7 @@ fn write_plugin_script(path: &Path, engine: &str, ans: &Answer) {
     fs::write(&body_file, resp).unwrap();
     executable(
         path,
-        format!(
-            "#!/usr/bin/env bash\ncat >/dev/null\ncat {}\n",
-            body_file.display()
-        ),
+        format!("#!/bin/sh\ncat >/dev/null\ncat {}\n", body_file.display()),
     );
 }
 
@@ -1411,10 +1408,7 @@ fn write_plugin_script_with(
     fs::write(&body_file, resp).unwrap();
     executable(
         path,
-        format!(
-            "#!/usr/bin/env bash\ncat >/dev/null\ncat {}\n",
-            body_file.display()
-        ),
+        format!("#!/bin/sh\ncat >/dev/null\ncat {}\n", body_file.display()),
     );
 }
 
@@ -1611,7 +1605,7 @@ fn service_honors_over_route_fallback_on_meter_hold_and_usage_refusal() {
     let _ = fs::remove_file(meters.join("claude.json"));
     executable(
         &h.cfg.engines["antigravity"].plugin,
-        "#!/usr/bin/env bash\ncat >/dev/null\nexit 2\n",
+        "#!/bin/sh\ncat >/dev/null\nexit 2\n",
     );
     ask_round(3, Some(&h.head1_sha));
 

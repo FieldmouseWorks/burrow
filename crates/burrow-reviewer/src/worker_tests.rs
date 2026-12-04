@@ -262,23 +262,22 @@ fn setup_fake_plugin(tmp: &Path) -> (PathBuf, PathBuf) {
     fs::write(&ok_resp, mk("CLEAN")).unwrap();
     fs::write(&leak_resp, mk("secret-token-0123456789abcdef")).unwrap();
     let script = format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
+        r#"#!/bin/sh
+set -eu
 req="$(cat)"
 {{
   echo "PWD=$PWD"
   echo "JUDGE_DIR=${{BURROW_JUDGE_DIR:-}}"
-  echo "HAS_J_SCHEMA=$([[ -n "${{BURROW_JUDGE_JSON_SCHEMA:-}}" ]] && echo yes || echo no)"
-  echo "HAS_A_SCHEMA=$([[ -n "${{BURROW_ANTIGRAVITY_JSON_SCHEMA:-}}" ]] && echo yes || echo no)"
-  echo "HAS_PROXY=$([[ -n "${{HTTPS_PROXY:-}}" ]] && echo yes || echo no)"
+  echo "HAS_J_SCHEMA=$([ -n "${{BURROW_JUDGE_JSON_SCHEMA:-}}" ] && echo yes || echo no)"
+  echo "HAS_A_SCHEMA=$([ -n "${{BURROW_ANTIGRAVITY_JSON_SCHEMA:-}}" ] && echo yes || echo no)"
+  echo "HAS_PROXY=$([ -n "${{HTTPS_PROXY:-}}" ] && echo yes || echo no)"
   echo "CRED=${{FAKE_CRED:-}}"
   echo "REQ=$req"
 }} > {seen}
-if [[ "${{FAKE_CRED:-}}" == *"leak-now"* ]]; then
-  cat {leak}
-else
-  cat {ok}
-fi
+case "${{FAKE_CRED:-}}" in
+  *leak-now*) cat {leak} ;;
+  *) cat {ok} ;;
+esac
 "#,
         seen = seen_env.display(),
         leak = leak_resp.display(),
@@ -434,7 +433,7 @@ fn worker_look_reports_usage_refusal_on_exit_2() {
     fs::create_dir_all(&home).unwrap();
 
     let plugin = tmp.path().join("usage-refusing-plugin");
-    burrow_test::executable(&plugin, "#!/usr/bin/env bash\ncat >/dev/null\nexit 2\n");
+    burrow_test::executable(&plugin, "#!/bin/sh\ncat >/dev/null\nexit 2\n");
 
     let spec = Spec {
         engine: "claude".into(),
