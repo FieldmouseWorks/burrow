@@ -67,6 +67,8 @@ assert
   == solo.config.environment.etc."burrow/AGENTS.md".text;
 assert !(solo.config.environment.etc ? "claude-code/CLAUDE.md");
 assert !(solo.config.environment.etc ? "claude-code/managed-settings.json");
+assert solo.config.environment.etc ? "burrow/antigravity-plugin/hooks.json";
+assert solo.config.burrow.tools ? antigravity-guard;
 assert !(solo.config.systemd.services ? burrow-claude-mcp);
 assert !(solo.config.systemd.paths ? burrow-claude-mcp);
 assert solo.config.systemd.services ? "autoland-judge-look-antigravity@";

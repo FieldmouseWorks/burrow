@@ -1,12 +1,15 @@
-//! Claude Code's PreToolUse guard, the reversibility classes made a hook:
+//! Reversibility-classed `PreToolUse` guard for host agent sessions (Claude
+//! Code and Antigravity):
 //!
-//! - R0, undoable in seconds: allowed, silently (the default).
+//! - R0, undoable in seconds: allowed, silently in Claude Code or with
+//!   `{"decision":"allow"}` in Antigravity (the default).
 //! - R1, undoable only with a primitive: the primitive first, then allowed.
 //!   A command that deletes or rewrites files gets a ZFS snapshot of the
 //!   undo datasets (undo.rs).
 //! - R2, a one-way door: the owner is asked. The ones a pattern can name
-//!   are `permissions.ask` in modules/engines/anthropic.nix, which ask even under
-//!   bypassPermissions; this asks for the ones a pattern can't: a
+//!   are configured per-engine in `modules/engines/anthropic/r2.nix`
+//!   (`permissions.ask` in Claude Code, `permissions.deny` in headless
+//!   Antigravity); this asks for the ones a pattern can't: a
 //!   force-push or delete of a default branch (push.rs), and firmware and
 //!   Hetzner Robot calls with no undo (doors.rs).
 //!
@@ -36,6 +39,130 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
+
+/// Wire format spoken by `burrow-guard` on stdin/stdout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookFormat {
+    #[default]
+    Claude,
+    Antigravity,
+}
+
+impl HookFormat {
+    /// Parse a `--format` argument (`claude` or `antigravity`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "claude" => Ok(Self::Claude),
+            "antigravity" => Ok(Self::Antigravity),
+            other => Err(format!(
+                "unknown hook format {other:?} (expected claude or antigravity)"
+            )),
+        }
+    }
+
+    /// Decode a `PreToolUse` stdin payload for this harness into a canonical
+    /// [`Hook`]. Fails closed on malformed payloads or missing shell command
+    /// fields so schema drift never bypasses the guard.
+    pub fn parse_hook(self, input: &[u8]) -> Result<Hook, String> {
+        match self {
+            Self::Claude => {
+                serde_json::from_slice(input).map_err(|e| format!("the hook's input: {e}"))
+            }
+            Self::Antigravity => serde_json::from_slice::<AntigravityHook>(input)
+                .map_err(|e| format!("the hook's input: {e}"))?
+                .into_hook(),
+        }
+    }
+
+    /// Output emitted when the guard permits a command without asking (`None`
+    /// for silent allow in Claude Code).
+    #[must_use]
+    pub fn allow(self) -> Option<Value> {
+        match self {
+            Self::Claude => None,
+            Self::Antigravity => Some(antigravity_allow()),
+        }
+    }
+
+    /// Output emitted when the guard requires owner confirmation.
+    #[must_use]
+    pub fn ask(self, question: &str) -> Value {
+        match self {
+            Self::Claude => ask(question),
+            Self::Antigravity => antigravity_ask(question),
+        }
+    }
+
+    /// Output emitted when the guard refuses a command outright.
+    #[must_use]
+    pub fn deny(self, reason: &str) -> Value {
+        match self {
+            Self::Claude => deny(reason),
+            Self::Antigravity => antigravity_deny(reason),
+        }
+    }
+}
+
+/// The hook's input, as Antigravity sends it on stdin (`hooks.md`, camelCase
+/// protojson encoding).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityHook {
+    pub tool_call: Option<AntigravityToolCall>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityToolCall {
+    pub name: Option<String>,
+    pub args: Option<AntigravityToolArgs>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityToolArgs {
+    #[serde(rename = "CommandLine")]
+    pub command_line: Option<String>,
+    #[serde(rename = "Cwd")]
+    pub cwd: Option<String>,
+}
+
+impl AntigravityHook {
+    /// Normalize an Antigravity `PreToolUse` payload into the canonical guard
+    /// [`Hook`].
+    pub fn into_hook(self) -> Result<Hook, String> {
+        let tool_call = self
+            .tool_call
+            .ok_or_else(|| "the hook's input: missing toolCall".to_owned())?;
+        let name = tool_call
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| "the hook's input: missing toolCall.name".to_owned())?;
+        if name == "run_command" {
+            let args = tool_call
+                .args
+                .ok_or_else(|| "run_command missing CommandLine".to_owned())?;
+            let command = args
+                .command_line
+                .ok_or_else(|| "run_command missing CommandLine".to_owned())?;
+            let cwd = args.cwd.filter(|c| !c.is_empty()).or(self.cwd);
+            Ok(Hook {
+                tool_name: Some("Bash".to_owned()),
+                tool_input: Some(Input {
+                    command: Some(command),
+                }),
+                cwd,
+            })
+        } else {
+            Ok(Hook {
+                tool_name: Some(name),
+                tool_input: None,
+                cwd: self.cwd,
+            })
+        }
+    }
+}
 
 /// The hook's input, as Claude Code sends it on stdin: a Bash command. The
 /// rest of its fields are no business of the guard's.
@@ -127,6 +254,31 @@ pub fn deny(reason: &str) -> Value {
             "permissionDecision": "deny",
             "permissionDecisionReason": reason,
         }
+    })
+}
+
+/// Antigravity's answer allowing a tool call to proceed through normal policy.
+#[must_use]
+pub fn antigravity_allow() -> Value {
+    json!({ "decision": "allow" })
+}
+
+/// Antigravity's answer requiring owner confirmation (ignores cached
+/// permissions and prompts interactively; soft-denies in headless runs).
+#[must_use]
+pub fn antigravity_ask(question: &str) -> Value {
+    json!({
+        "decision": "force_ask",
+        "reason": question,
+    })
+}
+
+/// Antigravity's answer refusing a command outright.
+#[must_use]
+pub fn antigravity_deny(reason: &str) -> Value {
+    json!({
+        "decision": "deny",
+        "reason": reason,
     })
 }
 
