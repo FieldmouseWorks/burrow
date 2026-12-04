@@ -318,7 +318,7 @@ fn run(cfg: &Config, mut woken: bool) -> Result<(), String> {
         let deferred = reconcile_pass(cfg, &before)?;
         if before == generation(cfg)? {
             if deferred {
-                crate::policy_wake::retry(cfg);
+                crate::policy_wake::retry(cfg)?;
             } else {
                 crate::policy_wake::settled(cfg, &read_policy(&before))?;
             }

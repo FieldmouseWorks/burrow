@@ -169,19 +169,24 @@ pub(crate) fn arm_expiry(cfg: &Config) -> Result<(), String> {
 /// while, once, while none is booked, backing off while each try leaves
 /// work again, so what stays stuck doesn't become a clock of its own. A pass
 /// that finishes everything starts the count again ([`settled`]).
-pub(crate) fn retry(cfg: &Config) {
+///
+/// One that can't be booked fails the pass, whose unit's restart then comes
+/// back for the work instead: nothing else would.
+pub(crate) fn retry(cfg: &Config) -> Result<(), String> {
     if booked(cfg, RETRY).is_some() {
-        return;
+        return Ok(());
     }
     let tries = tries(cfg, RETRY);
     let after = (RETRY_AFTER << tries.min(10)).min(RETRY_MOST);
     let at = now();
     let unit = format!("proj-policy-retry-{at}");
     if !book(cfg, &unit, after) {
-        eprintln!("proj: couldn't book the policy's retry");
-        return;
+        return Err("could not schedule the policy's retry".into());
     }
+    // Booked: it fires whether or not its note is kept, and a lost note
+    // costs at most one retry more.
     if let Err(e) = swap(&cfg.jobs.join(RETRY), &format!("{at} {unit} {}", tries + 1)) {
         eprintln!("proj: couldn't note the policy's retry: {e}");
     }
+    Ok(())
 }

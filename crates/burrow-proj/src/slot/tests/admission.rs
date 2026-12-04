@@ -569,7 +569,18 @@ fn watch_config(tmp: &TempDir, jobs: &std::path::Path) -> Config {
         &cfg.tools.systemctl,
         "#!/bin/sh\n# As systemd answers for a unit that isn't running.\ncase \"$*\" in\n*is-active*) exit 3 ;;\n*ActiveState*) echo inactive ;;\n*LoadState*) echo not-found ;;\nesac\n",
     );
+    books_policy_wakes(tmp, &mut cfg);
     cfg
+}
+
+/// The user's manager books the policy's own one-shots, which a pass that
+/// leaves work needs (crate::policy_wake::retry), and starts nothing else.
+fn books_policy_wakes(tmp: &TempDir, cfg: &mut Config) {
+    cfg.tools.systemd_run = tmp.path().join("systemd-run");
+    burrow_test::executable(
+        &cfg.tools.systemd_run,
+        "#!/bin/sh\ncase \"$*\" in\n*' _policy_wake') exit 0 ;;\nesac\nexit 1\n",
+    );
 }
 
 fn awaiting<'a>(cfg: &'a Config, id: &'a str, repo: &str) -> Job<'a> {
@@ -835,6 +846,7 @@ fn adoption_cfg(tmp: &TempDir) -> (Config, std::path::PathBuf) {
         &cfg.tools.systemctl,
         "#!/bin/sh\ncase \"$*\" in\n*is-active*) exit 3 ;;\n*ActiveState*) echo inactive ;;\n*LoadState*) echo not-found ;;\nesac\n",
     );
+    books_policy_wakes(tmp, &mut cfg);
     (cfg, jobs)
 }
 

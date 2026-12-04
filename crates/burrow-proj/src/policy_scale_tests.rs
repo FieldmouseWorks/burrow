@@ -456,6 +456,24 @@ fn a_pass_left_unfinished_books_one_retry_and_a_finished_one_none() {
 }
 
 #[test]
+fn a_pass_that_left_work_and_couldnt_book_its_retry_fails() {
+    let (_tmp, cfg, _runs, _booked) = booking_rig();
+    burrow_test::executable(&cfg.tools.systemd_run, "#!/bin/sh\nexit 1\n");
+    job(&cfg, "held", "sam/elsewhere", "done");
+    let held = Job::new(&cfg, "held");
+    crate::policy::mark(&held, "queued", false, Some("a drain slot")).unwrap();
+    let lock = held.lock().unwrap();
+    // Nothing else will come back for it: the policy's unit must, through
+    // its own restart, so the pass says it failed.
+    let err = crate::policy::reconcile_woken(&cfg).unwrap_err();
+    assert!(err.contains("retry"), "{err}");
+    // And left the next start nothing to skip.
+    let _ = fs::remove_file(cfg.jobs.join(".policy-wake"));
+    assert!(crate::policy::reconcile_woken(&cfg).is_err());
+    drop(lock);
+}
+
+#[test]
 fn a_one_shot_wakes_the_policys_unit_and_runs_a_pass_where_none_is() {
     let (_tmp, mut cfg, log) = woken_rig("");
     fs::create_dir_all(&cfg.jobs).unwrap();
