@@ -89,9 +89,27 @@ let
     servedDoorSet = served.burrow.autoland.reviewer.door != null
       && served.burrow.autoland.reviewer.door.repos == [ "sam/reviewed" ];
     servedAppExclusive = served.burrow.github.apps.reviewer.users == [ "autoland-reviewer" ];
-    servedServices = (served.systemd.services ? autoland-reviewer)
+    servedServices =
+      let
+        agLook = served.systemd.services."autoland-reviewer-look-antigravity@";
+      in
+      (served.systemd.services ? autoland-reviewer)
       && (served.systemd.services ? "autoland-reviewer-look-antigravity@")
-      && (served.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.SuccessExitStatus or null) == "2";
+      && (agLook.serviceConfig.SuccessExitStatus or null) == "2"
+      && lib.hasInfix "burrow-look-root-autoland-reviewer" (
+        builtins.unsafeDiscardStringContext agLook.serviceConfig.RootDirectory
+      )
+      && agLook.serviceConfig.MountAPIVFS
+      && agLook.serviceConfig.PrivateDevices
+      && agLook.serviceConfig.TemporaryFileSystem == [
+        "${served.burrow.stateDir}/autoland-reviewer/looks:ro"
+      ]
+      && lib.elem "/nix/store" agLook.serviceConfig.BindReadOnlyPaths
+      && agLook.serviceConfig.BindPaths == [ "${served.burrow.stateDir}/autoland-reviewer/looks/%i" ]
+      && agLook.serviceConfig.PrivateNetwork
+      && agLook.serviceConfig.ProtectHome
+      && agLook.serviceConfig.ProtectProc == "invisible"
+      && agLook.serviceConfig.InaccessiblePaths == [ "-/nix/var/nix/daemon-socket" ];
     # Refusing shared GitHub App users, missing engines, or mismatched App identity.
     sharedAppUser = says "must allow only autoland-reviewer in users"
       (butServed { burrow.github.apps.reviewer.users = [ "sam" "autoland-reviewer" ]; });

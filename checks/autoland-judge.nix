@@ -101,11 +101,20 @@ let
       look.serviceConfig.DynamicUser
       && look.serviceConfig.User == "judge-%i"
       && look.serviceConfig.LoadCredential == [ "judge-login-claude:/run/secrets/judge-claude-token" ]
+      && lib.hasInfix "burrow-look-root-autoland-judge" (plain look.serviceConfig.RootDirectory)
+      && look.serviceConfig.MountAPIVFS
       && look.serviceConfig.PrivateNetwork
       && look.serviceConfig.ProtectHome
+      && look.serviceConfig.PrivateDevices
       && look.serviceConfig.SupplementaryGroups == [ "autoland-judge" ]
-      && lib.elem "${on.burrow.stateDir}:ro" look.serviceConfig.TemporaryFileSystem
-      && lib.elem "/etc/claude-code:ro" look.serviceConfig.TemporaryFileSystem
+      && look.serviceConfig.TemporaryFileSystem == [ "${state}/looks:ro" ]
+      && lib.elem "/nix/store" look.serviceConfig.BindReadOnlyPaths
+      && !(lib.any (
+        p:
+        lib.hasInfix "/etc/claude-code" p
+        || lib.hasInfix on.burrow.stateDir p
+        || lib.hasInfix on.burrow.projectsDir p
+      ) look.serviceConfig.BindReadOnlyPaths)
       && look.serviceConfig.BindPaths == [ "${state}/looks/%i" ]
       && look.bindsTo == [ "autoland-judge.service" ];
     # A build is a user of its own too, with no credential, seeing its run's

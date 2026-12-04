@@ -153,6 +153,43 @@
       }) allEngines;
       lookUnitNames = map (name: "${lookUnitPrefix}-${name}") (lib.attrNames allEngines);
 
+      extraRoFiles =
+        lib.optionals (agBinary != null && !(lib.hasPrefix "/nix/store/" agBinary)) [ agBinary ]
+        ++ lib.optionals (
+          (agCfg.settingsFile or null) != null
+          && !(lib.hasPrefix "/nix/store/" agCfg.settingsFile)
+        ) [ agCfg.settingsFile ];
+
+      lookRoot = pkgs.runCommand "burrow-look-root-${serviceName}" { } ''
+        mkdir -p \
+          "$out/bin" \
+          "$out/dev" \
+          "$out/etc/pki" \
+          "$out/etc/ssl" \
+          "$out/etc/static/ssl" \
+          "$out/etc/zoneinfo" \
+          "$out/home" \
+          "$out/lib64" \
+          "$out/nix/store" \
+          "$out/proc" \
+          "$out/root" \
+          "$out/run" \
+          "$out/sys" \
+          "$out/tmp" \
+          "$out/usr/bin" \
+          "$out/var/tmp" \
+          "$out${state}/looks"
+        printf '127.0.0.1 localhost\n::1 localhost\n' >"$out/etc/hosts"
+        printf 'passwd: files systemd\ngroup: files systemd\nhosts: files\n' >"$out/etc/nsswitch.conf"
+        printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/var/empty:/bin/sh\n' >"$out/etc/passwd"
+        printf 'root:x:0:\nnogroup:x:65534:\n' >"$out/etc/group"
+        touch "$out/etc/localtime" "$out/etc/protocols" "$out/etc/services"
+        ${lib.concatMapStringsSep "\n" (p: ''
+          mkdir -p "$out$(dirname ${lib.escapeShellArg p})"
+          touch "$out${lib.escapeShellArg p}"
+        '') extraRoFiles}
+      '';
+
       lookServices = lib.mapAttrs' (
         name: eng:
         lib.nameValuePair "${lookUnitPrefix}-${name}@" {
@@ -168,14 +205,28 @@
             RemainAfterExit = true;
             DynamicUser = true;
             User = "${userPrefix}-%i";
+            RootDirectory = "${lookRoot}";
+            MountAPIVFS = true;
             ProtectProc = "invisible";
             ProtectHome = true;
+            PrivateDevices = true;
             SupplementaryGroups = [ serviceName ];
-            TemporaryFileSystem = [
-              "${config.burrow.stateDir}:ro"
+            TemporaryFileSystem = [ "${state}/looks:ro" ];
+            BindReadOnlyPaths = [
+              "/nix/store"
+              "-/bin"
+              "-/usr/bin"
+              "-/lib64"
+              "-/etc/ssl"
+              "-/etc/static/ssl"
+              "-/etc/pki"
+              "-/etc/localtime"
+              "-/etc/zoneinfo"
+              "-/etc/protocols"
+              "-/etc/services"
+              "-/run/systemd/userdb"
             ]
-            ++ lib.optionals (config.burrow.claude.enable or false) [ "/etc/claude-code:ro" ]
-            ++ [ "${config.burrow.projectsDir}:ro" ];
+            ++ lib.optionals (name == "antigravity") extraRoFiles;
             BindPaths = [ "${state}/looks/%i" ];
             PrivateNetwork = true;
             InaccessiblePaths = [ "-/nix/var/nix/daemon-socket" ];

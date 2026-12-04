@@ -84,10 +84,20 @@ assert !(solo.config.systemd.paths ? burrow-claude-mcp);
 assert solo.config.systemd.services ? "autoland-judge-look-antigravity@";
 assert !(solo.config.systemd.services ? "autoland-judge-look-claude@");
 assert !(builtins.elem "/etc/claude-code:ro" solo.config.systemd.services."autoland-judge-look-antigravity@".serviceConfig.TemporaryFileSystem);
+assert solo.config.systemd.services."autoland-judge-look-antigravity@".serviceConfig ? RootDirectory;
+assert solo.config.systemd.services."autoland-judge-look-antigravity@".serviceConfig.MountAPIVFS;
+assert solo.config.systemd.services."autoland-judge-look-antigravity@".serviceConfig.TemporaryFileSystem == [
+  "${solo.config.burrow.stateDir}/autoland-judge/looks:ro"
+];
 assert solo.config.systemd.services ? autoland-reviewer;
 assert solo.config.systemd.services ? "autoland-reviewer-look-antigravity@";
 assert !(solo.config.systemd.services ? "autoland-reviewer-look-claude@");
 assert !(builtins.elem "/etc/claude-code:ro" solo.config.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.TemporaryFileSystem);
+assert solo.config.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig ? RootDirectory;
+assert solo.config.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.MountAPIVFS;
+assert solo.config.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.TemporaryFileSystem == [
+  "${solo.config.burrow.stateDir}/autoland-reviewer/looks:ro"
+];
 assert solo.config.burrow.github.apps.reviewer.users == [ "autoland-reviewer" ];
 assert solo.config.burrow.agents.engines ? antigravity;
 assert !(solo.config.burrow.agents.engines ? claude);
