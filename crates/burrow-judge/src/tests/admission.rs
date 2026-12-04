@@ -1192,3 +1192,93 @@ fn restarting_with_lowered_parallel_adopts_up_to_cap_and_stops_excess_looks() {
     );
     assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 1);
 }
+
+#[test]
+fn overflow_proj_slot_above_lowered_max_jobs_counts_toward_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _slot1 = File::create(slots_dir.join("1")).unwrap();
+    let slot2 = File::create(slots_dir.join("2")).unwrap();
+    let slot4 = File::create(slots_dir.join("4")).unwrap();
+
+    // Lowered max_jobs=2 while an older proj turn still holds `.slots/4` AND a
+    // second proj turn holds `.slots/2`: even though `.slots/1` is free, total
+    // active slots already reach max_jobs=2 so admission must be refused and
+    // `.slots/1` must not remain locked.
+    flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
+    flock(&slot4, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
+
+    let cfg = config(dir.path());
+    let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
+    assert!(
+        gate.try_reserve_adopted().is_none(),
+        "must refuse when in-range slot 2 + overflow slot 4 already fill max_jobs=2"
+    );
+    assert_eq!(
+        admission::count_proj_busy_slots(&jobs_dir, 2),
+        2,
+        "rejected candidate lock on slot 1 must be released immediately"
+    );
+
+    // Release slot 2 so only overflow `.slots/4` is held: SlotGate may admit
+    // at most 1 look until `.slots/4` finishes.
+    flock(&slot2, FlockOperation::Unlock).unwrap();
+    drop(slot2);
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 1);
+
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let lease1 = gate
+        .acquire(
+            REPO,
+            &cfg.settings,
+            None,
+            None,
+            "claude",
+            &work,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
+    assert!(
+        gate.try_reserve_adopted().is_none(),
+        "must not adopt a second look while look 1 + overflow slot 4 occupy max_jobs=2"
+    );
+
+    let acquired2 = Arc::new(AtomicUsize::new(0));
+    let (g2, s2, w2, a2) = (
+        Arc::clone(&gate),
+        cfg.settings.clone(),
+        work.clone(),
+        Arc::clone(&acquired2),
+    );
+    let t2 = thread::spawn(move || {
+        let _l = g2
+            .acquire(
+                REPO,
+                &s2,
+                None,
+                None,
+                "claude",
+                &w2,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        a2.fetch_add(1, Ordering::SeqCst);
+    });
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        acquired2.load(Ordering::SeqCst),
+        0,
+        "second look must wait while overflow slot 4 is still held"
+    );
+
+    // Releasing `.slots/4` frees capacity so the second look proceeds.
+    flock(&slot4, FlockOperation::Unlock).unwrap();
+    drop(slot4);
+    t2.join().unwrap();
+    assert_eq!(acquired2.load(Ordering::SeqCst), 1);
+    drop(lease1);
+}

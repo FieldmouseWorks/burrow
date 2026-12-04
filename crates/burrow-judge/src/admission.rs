@@ -453,9 +453,77 @@ impl Drop for HeldSlot {
     }
 }
 
+enum ProbeError {
+    Unreadable,
+}
+
+/// Probe a single slot file with a non-blocking exclusive `flock`, immediately
+/// unlocking if acquired. Returns `Ok(true)` if busy, `Ok(false)` if free or
+/// absent (`NotFound`), and `Err(ProbeError::Unreadable)` on unexpected open
+/// errors so callers fail closed.
+fn probe_slot_busy(path: &Path) -> Result<bool, ProbeError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(ProbeError::Unreadable),
+    };
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            let _ = flock(&file, FlockOperation::Unlock);
+            Ok(false)
+        }
+        Err(_) => Ok(true),
+    }
+}
+
+/// Count busy numbered slot files strictly above `max_jobs` (`jobs/.slots/N`
+/// with `N > max_jobs`) so lowering `proj.maxJobs` while an older `proj` turn
+/// still holds a higher-numbered slot cannot let judge exceed `max_jobs`.
+fn count_overflow_busy_slots(jobs_dir: &Path, max_jobs: usize) -> Result<usize, ProbeError> {
+    let slots_dir = jobs_dir.join(".slots");
+    let entries = match fs::read_dir(&slots_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(ProbeError::Unreadable),
+    };
+    let mut busy = 0;
+    for entry in entries {
+        let entry = entry.map_err(|_| ProbeError::Unreadable)?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(n) = name.parse::<usize>() else {
+            continue;
+        };
+        if n > max_jobs && probe_slot_busy(&entry.path())? {
+            busy += 1;
+        }
+    }
+    Ok(busy)
+}
+
+fn count_in_range_busy_with(
+    jobs_dir: &Path,
+    max_jobs: usize,
+    held_index: usize,
+) -> Result<usize, ProbeError> {
+    let slots_dir = jobs_dir.join(".slots");
+    let mut busy = 1; // `held_index` is already locked by the caller.
+    for i in 1..=max_jobs {
+        if i == held_index {
+            continue;
+        }
+        if probe_slot_busy(&slots_dir.join(i.to_string()))? {
+            busy += 1;
+        }
+    }
+    Ok(busy)
+}
+
 enum ProjSlotAttempt {
-    Reserved(HeldSlot),
+    Reserved { index: usize, slot: HeldSlot },
     NoneAvailable { existing: usize, busy: usize },
+    Unreadable,
 }
 
 fn try_reserve_proj_slot(jobs_dir: &Path, max_jobs: usize) -> ProjSlotAttempt {
@@ -464,37 +532,39 @@ fn try_reserve_proj_slot(jobs_dir: &Path, max_jobs: usize) -> ProjSlotAttempt {
     let mut busy = 0;
     for i in 1..=max_jobs {
         let path = slots_dir.join(i.to_string());
-        let Ok(file) = File::open(&path) else {
-            continue;
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return ProjSlotAttempt::Unreadable,
         };
         existing += 1;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return ProjSlotAttempt::Reserved(HeldSlot(file)),
+            Ok(()) => {
+                return ProjSlotAttempt::Reserved {
+                    index: i,
+                    slot: HeldSlot(file),
+                };
+            }
             Err(_) => busy += 1,
         }
     }
     ProjSlotAttempt::NoneAvailable { existing, busy }
 }
 
-/// Count how many `proj` slots (`jobs/.slots/1..=max_jobs`) are currently held
-/// by active `proj` turns or judge looks, using non-blocking read-only `flock`
-/// probes that unlock immediately.
+/// Count how many `proj` slots (`jobs/.slots/1..=max_jobs` plus any lingering
+/// numbered slot files `> max_jobs`) are currently held by active `proj` turns
+/// or judge looks, using non-blocking read-only `flock` probes that unlock
+/// immediately.
 pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
     let slots_dir = jobs_dir.join(".slots");
     let mut busy = 0;
     for i in 1..=max_jobs {
-        let path = slots_dir.join(i.to_string());
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                let _ = flock(&file, FlockOperation::Unlock);
-            }
-            Err(_) => busy += 1,
+        match probe_slot_busy(&slots_dir.join(i.to_string())) {
+            Ok(true) | Err(ProbeError::Unreadable) => busy += 1,
+            Ok(false) => {}
         }
     }
-    busy
+    busy + count_overflow_busy_slots(jobs_dir, max_jobs).unwrap_or(max_jobs)
 }
 
 type LeaseSlot = Arc<Mutex<Option<HeldSlot>>>;
@@ -514,17 +584,15 @@ struct SlotState {
 impl SlotState {
     /// Attach newly free `jobs/.slots/1..=max_jobs` `flock`s to any unbacked
     /// active leases first, before admitting a new look.
-    fn backfill_unbacked(&mut self, jobs_dir: &Path, max_jobs: usize) -> Option<(usize, usize)> {
+    fn backfill_unbacked(&mut self, jobs_dir: &Path, max_jobs: usize) -> Option<ProjSlotAttempt> {
         while let Some((&lease_id, _)) = self.unbacked_leases.iter().next() {
             match try_reserve_proj_slot(jobs_dir, max_jobs) {
-                ProjSlotAttempt::Reserved(held) => {
+                ProjSlotAttempt::Reserved { slot, .. } => {
                     if let Some(slot_ref) = self.unbacked_leases.remove(&lease_id) {
-                        *slot_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+                        *slot_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
                     }
                 }
-                ProjSlotAttempt::NoneAvailable { existing, busy } => {
-                    return Some((existing, busy));
-                }
+                other => return Some(other),
             }
         }
         None
@@ -539,20 +607,28 @@ impl SlotState {
         if self.active >= parallel || self.active >= max_jobs {
             return None;
         }
-        match jobs_dir {
-            None => Some(None),
-            Some(dir) => {
-                let probe = match self.backfill_unbacked(dir, max_jobs) {
-                    Some((existing, busy)) => ProjSlotAttempt::NoneAvailable { existing, busy },
-                    None => try_reserve_proj_slot(dir, max_jobs),
+        let Some(dir) = jobs_dir else {
+            return Some(None);
+        };
+        let probe = match self.backfill_unbacked(dir, max_jobs) {
+            Some(stopped) => stopped,
+            None => try_reserve_proj_slot(dir, max_jobs),
+        };
+        let Ok(overflow_busy) = count_overflow_busy_slots(dir, max_jobs) else {
+            return None;
+        };
+        match probe {
+            ProjSlotAttempt::Unreadable => None,
+            ProjSlotAttempt::Reserved { index, slot } => {
+                let Ok(in_range_busy) = count_in_range_busy_with(dir, max_jobs, index) else {
+                    return None;
                 };
-                match probe {
-                    ProjSlotAttempt::Reserved(held) => Some(Some(held)),
-                    ProjSlotAttempt::NoneAvailable { existing, busy } => {
-                        let total = busy + self.unbacked_leases.len();
-                        (existing < max_jobs && total < max_jobs).then_some(None)
-                    }
-                }
+                let total = in_range_busy + overflow_busy + self.unbacked_leases.len();
+                (total <= max_jobs).then_some(Some(slot))
+            }
+            ProjSlotAttempt::NoneAvailable { existing, busy } => {
+                let total = busy + overflow_busy + self.unbacked_leases.len();
+                (existing < max_jobs && total < max_jobs).then_some(None)
             }
         }
     }
