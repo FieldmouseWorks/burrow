@@ -228,6 +228,31 @@ pub type AdoptedRecords<T> = HashMap<String, Record<T>>;
 pub type AfterAdopting<'a, T> =
     dyn FnMut(&Published<'_>, AdoptedRecords<T>) -> Result<(), String> + 'a;
 
+/// Lookup reporting how a record id ended on disk (`Published`, `Withdrawn`,
+/// or `None` if unfinished or absent).
+pub type RecordEnd<'a> = dyn Fn(&str) -> std::io::Result<Option<End>> + 'a;
+
+/// Callback invoked after [`reconcile_adopting_with`] finishes startup records.
+pub type AfterReconcile<'a, T> =
+    dyn FnMut(&mut dyn Api, &RecordEnd<'_>, AdoptedRecords<T>) -> Result<(), String> + 'a;
+
+/// Like [`reconcile_adopting`], then runs `after` with `&mut api`, a lookup
+/// reporting how each record id ended on disk, and the preserved uncommitted
+/// records.
+pub fn reconcile_adopting_with<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    before: &mut Before<'_, T>,
+    after: &mut AfterReconcile<'_, T>,
+) -> Result<usize, String> {
+    let (finished, adopted) = reconcile_adopting::<T>(api, records, signer, keep, before)?;
+    let end_of = |id: &str| records.end_of(id);
+    after(api, &end_of, adopted)?;
+    Ok(finished)
+}
+
 /// Like [`reconcile_adopting`], then runs `after` with a lookup reporting
 /// whether a record id ended as [`End::Published`], keeping record reads
 /// confined to startup reconciliation.

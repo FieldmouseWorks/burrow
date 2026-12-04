@@ -43,8 +43,8 @@ use crate::inflight::{self, Inflight, InflightPhase, InflightStore};
 use crate::{Config, Read};
 use burrow_github::{Api, call};
 use burrow_producer::jobs::Offer;
-use burrow_producer::publish;
-use burrow_producer::records::{Record, Records, Target};
+use burrow_producer::publish::{self, RecordEnd};
+use burrow_producer::records::{End, Record, Records, Target};
 use burrow_producer::serve::Work;
 use burrow_producer::sign::{Judgment, Signer};
 use conary_core::plugin::{Answer, Context, Provenance, Request, Response, Sessions, Task};
@@ -229,7 +229,7 @@ impl Producer {
 
         let mut api = (self.github)();
         let seal = &self.seal;
-        let (finished, mut adopted_records) = publish::reconcile_adopting::<Judgment>(
+        let finished = publish::reconcile_adopting_with::<Judgment>(
             &mut *api,
             &self.records,
             &self.signer,
@@ -238,44 +238,55 @@ impl Producer {
                 let j = record
                     .data()
                     .ok_or_else(|| format!("record {} holds no judgment", record.id()))?;
+                let _ = self.promote_claim(&j.repo, j.pr, &j.revision.head, record.id());
                 let body = comment(seal, j)?;
                 if !posted(api, &j.repo, j.pr, &body)? {
                     post(api, &j.repo, j.pr, &body)?;
                 }
                 Ok(())
             },
-        )?;
-        let mut adopted = self
-            .adopted
-            .lock()
-            .map_err(|_| "the adopted lock is poisoned")?;
-        for entry in candidates {
-            if let Some(record) = adopted_records.remove(&entry.record_id) {
-                let key = pr_key(&entry.repo, entry.pr);
-                if let Some(mut prev) = adopted.remove(&key)
-                    && let Err(why) = self.retire_adopted(&mut *api, &mut prev)
-                {
-                    adopted.insert(key, prev);
-                    return Err(why);
+            &mut |api, end_of, mut adopted_records| {
+                self.reconcile_claims(end_of, &keep_records)?;
+                let mut adopted = self
+                    .adopted
+                    .lock()
+                    .map_err(|_| "the adopted lock is poisoned")?;
+                for entry in &candidates {
+                    if let Some(record) = adopted_records.remove(&entry.record_id) {
+                        let key = pr_key(&entry.repo, entry.pr);
+                        if let Some(mut prev) = adopted.remove(&key)
+                            && let Err(why) = self.retire_adopted(api, &mut prev)
+                        {
+                            adopted.insert(key, prev);
+                            return Err(why);
+                        }
+                        adopted.insert(
+                            key,
+                            AdoptedJudgment {
+                                inflight: entry.clone(),
+                                record,
+                            },
+                        );
+                    } else {
+                        self.judges.stop_adopted(&entry.phase)?;
+                        self.inflight.remove(&entry.id);
+                    }
                 }
-                adopted.insert(
-                    key,
-                    AdoptedJudgment {
-                        inflight: entry,
-                        record,
-                    },
-                );
-            } else {
-                self.judges.stop_adopted(&entry.phase)?;
-                self.inflight.remove(&entry.id);
-            }
-        }
+                Ok(())
+            },
+        )?;
         Ok(finished)
     }
 
     fn retire_adopted(&self, api: &mut dyn Api, stale: &mut AdoptedJudgment) -> Result<(), String> {
         self.judges.stop_adopted(&stale.inflight.phase)?;
         publish::withdraw(api, &self.records, &mut stale.record)?;
+        let _ = self.release_claim_for(
+            &stale.inflight.repo,
+            stale.inflight.pr,
+            &stale.inflight.revision.head,
+            stale.record.id(),
+        );
         self.inflight.remove(&stale.inflight.id);
         Ok(())
     }
@@ -518,14 +529,22 @@ impl Producer {
             return Err("its request was abandoned: it publishes nothing".into());
         }
         // The head is this PR's from here on: no other PR's judgment
-        // publishes a run on it.
-        if let Err(why) = self.claim(&repo, pr, &head) {
+        // publishes a run on it. Written as a provisional claim tied to
+        // `record.id()` until `commit()` succeeds, so a crash before commit
+        // rolls back the uncommitted claim at startup without ever disturbing
+        // an already-committed claim.
+        if let Err(why) = self.claim(&repo, pr, &head, record.id()) {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
         }
         // Past here what goes out stands: what fails is finished before this
         // PR's next judgment goes out, or at startup.
-        self.records.commit(&mut record)?;
+        if let Err(why) = self.records.commit(&mut record) {
+            let _ = self.release_claim_for(&repo, pr, &head, record.id());
+            let _ = publish::withdraw(api, &self.records, &mut record);
+            return Err(why);
+        }
+        let _ = self.promote_claim(&repo, pr, &head, record.id());
         let published = post(api, &repo, pr, &body)
             .and_then(|()| publish::complete(api, &self.records, &self.signer, work, &mut record));
         if let Err(why) = published {
@@ -594,14 +613,10 @@ impl Producer {
     /// judgment would no longer verify.
     fn held_by(&self, repo: &str, pr: u64, head: &str) -> Result<(), String> {
         let path = self.head_file(repo, head);
-        let held = match std::fs::read_to_string(&path) {
-            Ok(text) => text
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("{} isn't a PR", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+        let Some(claim) = read_claim(&path)? else {
+            return Ok(());
         };
+        let held = claim.pr();
         if held != pr {
             return Err(format!(
                 "{repo}'s commit {head} carries #{held}'s judgment, and Conary reads one judgment's run a commit: #{pr} needs a commit of its own to be judged"
@@ -612,23 +627,93 @@ impl Producer {
 
     /// `head` made `repo`'s PR `pr`'s, kept before its judgment commits,
     /// unless another PR's it is. Called with the publishing lock held, so
-    /// two PRs on one head can't both claim it.
-    fn claim(&self, repo: &str, pr: u64, head: &str) -> Result<(), String> {
+    /// two PRs on one head can't both claim it. If no claim exists yet,
+    /// writes a provisional claim bound to `record_id` that is promoted on
+    /// commit and rolled back on crash before commit.
+    fn claim(&self, repo: &str, pr: u64, head: &str, record_id: &str) -> Result<(), String> {
         self.held_by(repo, pr, head)?;
         let path = self.head_file(repo, head);
         if path.exists() {
             return Ok(());
         }
-        let dir = path.parent().ok_or("a head file has a directory")?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir)?;
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            file.write_all(pr.to_string().as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&path).map_err(|e| e.error)?;
-            std::fs::File::open(dir)?.sync_all()
+        write_claim(&path, &format!("{pr} {record_id}"))
+    }
+
+    /// Promote a provisional claim bound to `record_id` into a permanent
+    /// committed claim (`"<pr>"`). No-op if already committed or absent.
+    fn promote_claim(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        record_id: &str,
+    ) -> Result<(), String> {
+        let path = self.head_file(repo, head);
+        if matches!(
+            read_claim(&path)?,
+            Some(HeadClaim::Provisional { pr: p, record_id: r }) if p == pr && r == record_id
+        ) {
+            write_claim(&path, &pr.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Remove a provisional claim only if it still belongs to `(pr, record_id)`.
+    /// Committed claims (`"<pr>"`) and claims for other records are never touched.
+    fn release_claim_for(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        record_id: &str,
+    ) -> Result<(), String> {
+        let path = self.head_file(repo, head);
+        if matches!(
+            read_claim(&path)?,
+            Some(HeadClaim::Provisional { pr: p, record_id: r }) if p == pr && r == record_id
+        ) {
+            remove_claim_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile provisional head claims left behind by a crash between
+    /// `claim()` and `commit()`/`promote_claim()`. Committed claims are never
+    /// disturbed; provisional claims whose record ended `Published` are
+    /// promoted, while provisional claims for withdrawn/uncommitted records
+    /// not in `keep_records` are removed.
+    fn reconcile_claims(
+        &self,
+        end_of: &RecordEnd<'_>,
+        keep_records: &HashSet<String>,
+    ) -> Result<(), String> {
+        let dir = self.cfg.state.join("heads");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
-        write().map_err(|e| format!("{}: {e}", path.display()))
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let Some(HeadClaim::Provisional { pr, record_id }) = read_claim(&path)? else {
+                continue;
+            };
+            if keep_records.contains(&record_id) {
+                continue;
+            }
+            match end_of(&record_id).map_err(|e| format!("record {record_id}: {e}"))? {
+                Some(End::Published) => write_claim(&path, &pr.to_string())?,
+                Some(End::Withdrawn) | None => remove_claim_file(&path)?,
+            }
+        }
+        Ok(())
     }
 
     /// A look's judgment of `request`, held to the request, to the
@@ -776,6 +861,74 @@ impl Producer {
         write().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(next)
     }
+}
+
+/// Ownership of a `(repo, head)` claim file under `state/heads/`.
+enum HeadClaim {
+    /// Permanent claim (`"<pr>"`) backed by a committed judgment.
+    Committed(u64),
+    /// Provisional claim (`"<pr> <record_id>"`) written before `Records::commit`
+    /// and promoted once committed; removed at startup if the record was never
+    /// committed.
+    Provisional { pr: u64, record_id: String },
+}
+
+impl HeadClaim {
+    fn pr(&self) -> u64 {
+        match *self {
+            Self::Committed(pr) | Self::Provisional { pr, .. } => pr,
+        }
+    }
+}
+
+fn read_claim(path: &std::path::Path) -> Result<Option<HeadClaim>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut parts = text.split_whitespace();
+    let Some(pr_str) = parts.next() else {
+        return Err(format!("{} isn't a PR", path.display()));
+    };
+    let pr = pr_str
+        .parse::<u64>()
+        .map_err(|_| format!("{} isn't a PR", path.display()))?;
+    match (parts.next(), parts.next()) {
+        (None, None) => Ok(Some(HeadClaim::Committed(pr))),
+        (Some(rec_id), None) => Ok(Some(HeadClaim::Provisional {
+            pr,
+            record_id: rec_id.to_owned(),
+        })),
+        _ => Err(format!("{} isn't a valid head claim", path.display())),
+    }
+}
+
+fn write_claim(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("a head file has a directory")?;
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(content.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn remove_claim_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Whether a comment saying exactly `body` is on `repo`'s PR `pr`.

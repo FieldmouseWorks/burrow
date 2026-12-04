@@ -1412,3 +1412,235 @@ fn pause_vacate_retries_transient_stop_failure_before_releasing_look() {
     assert!(s.stopped.contains(&started[0]));
     assert!(r.w.posted().is_empty());
 }
+
+#[test]
+fn resumed_look_is_refused_and_stopped_when_engine_usage_hold_is_active() {
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir.clone());
+
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-held-1"));
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let make_producer = |u: ControlledUnits| {
+        let looks = Looks::new(
+            cfg.clone(),
+            read(&r.w),
+            BTreeMap::from([("claude".into(), Box::new(u) as Box<dyn Units>)]),
+            Box::new(Builds::new(cfg.clone())),
+            dial.clone(),
+        )
+        .unwrap();
+        Arc::new(
+            Producer::new(
+                cfg.clone(),
+                read(&r.w),
+                github(&r.w),
+                Box::new(looks),
+                Signer::for_tests(PRODUCER, SECRET),
+                seal(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let p1 = make_producer(units.clone());
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let draining = Arc::new(AtomicBool::new(false));
+    let work1 = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req1 = req.clone();
+    let t1 = thread::spawn(move || p1.handle(req1, &work1));
+
+    let started = units.wait_started(1);
+    let look_id = started[0].clone();
+    draining.store(true, Ordering::SeqCst);
+    assert!(t1.join().unwrap().unwrap_err().contains("draining"));
+
+    // Restarted producer re-adopts the surviving look while no hold is active.
+    let p2 = make_producer(units.clone());
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+    assert_eq!(units.loaded().unwrap(), vec![look_id.clone()]);
+
+    // Activate a usage hold for `claude` before flow redelivers the request.
+    let future = admission::now_secs() + 600;
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": { "at": admission::now_secs(), "until": future, "reason": "quota" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Redelivery must refuse under the usage hold, stop the adopted look unit,
+    // clean up its folder and inflight state, and post nothing.
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let err = p2.handle(req, &work2).unwrap_err();
+    assert!(err.contains("usage limit"), "{err}");
+    let s = units.state.0.lock().unwrap();
+    assert!(s.loaded.is_empty(), "held adopted look must be stopped");
+    assert!(s.stopped.contains(&look_id));
+    assert!(s.waited.is_empty(), "must not join held adopted look");
+    drop(s);
+    assert!(!cfg.look(&look_id).exists());
+    let inflight_left: Vec<_> = fs::read_dir(cfg.state.join("inflight")).unwrap().collect();
+    assert!(inflight_left.is_empty(), "inflight entry must be removed");
+    assert!(r.w.posted().is_empty());
+}
+
+fn sample_kept_judgment(head: &str) -> burrow_producer::sign::Judgment {
+    use conary_core::plugin::{Context, Executed, Identity, Provenance};
+    use conary_github::flow::{Basis, Revision};
+    burrow_producer::sign::Judgment {
+        repo: REPO.into(),
+        pr: 5,
+        revision: Revision {
+            head: head.into(),
+            base: "main".into(),
+            description: "desc".into(),
+        },
+        tree: super::TREE.into(),
+        basis: Some(Basis {
+            why: vec![Trigger::Asked],
+            context: "d".repeat(64),
+        }),
+        generation: 1,
+        verdict: Some(Judgment::Pass),
+        reasons: "ok".into(),
+        provenance: Some(Provenance {
+            by: Identity {
+                engine: "claude".into(),
+                session: Some("sess-promoted".into()),
+            },
+            execution: Executed {
+                model: Some("a-model".into()),
+                effort: Some("high".into()),
+                context: Context::Fresh,
+            },
+        }),
+    }
+}
+
+#[test]
+fn startup_reconcile_removes_uncommitted_head_claim_while_preserving_committed_claims() {
+    use burrow_producer::records::{Records, Target};
+    use burrow_producer::sign::Judgment as Kept;
+
+    let r = rig();
+    let cfg = config(r.dir.path());
+    let records = Records::open(&cfg.state.join("records")).unwrap();
+    let heads_dir = cfg.state.join("heads");
+    fs::create_dir_all(&heads_dir).unwrap();
+
+    // 1) Uncommitted claim (crash after claim() before commit()): must be
+    //    removed at startup so PR #6 can be judged on the same head.
+    let head_uncommitted = r.w.with(|p| p.head.clone());
+    let uncommitted_rec = records
+        .begin::<Kept>(Target {
+            repo: REPO.into(),
+            head: head_uncommitted.clone(),
+            check: crate::producer::CHECK.into(),
+        })
+        .unwrap();
+    let uncommitted_claim = heads_dir.join(format!("acme+widget+{head_uncommitted}"));
+    fs::write(&uncommitted_claim, format!("5 {}", uncommitted_rec.id())).unwrap();
+
+    // 2) Already-committed head ("5") with a second uncommitted gen-2 record:
+    //    permanent claim must remain untouched.
+    let head_committed = "b".repeat(40);
+    let _gen2_uncommitted = records
+        .begin::<Kept>(Target {
+            repo: REPO.into(),
+            head: head_committed.clone(),
+            check: crate::producer::CHECK.into(),
+        })
+        .unwrap();
+    let committed_claim = heads_dir.join(format!("acme+widget+{head_committed}"));
+    fs::write(&committed_claim, "5").unwrap();
+
+    // 3) Committed record whose provisional claim had not yet been promoted
+    //    (crash between commit() and promote_claim()): must be promoted to "5".
+    let head_promoted = "c".repeat(40);
+    let mut committed_rec = records
+        .begin::<Kept>(Target {
+            repo: REPO.into(),
+            head: head_promoted.clone(),
+            check: crate::producer::CHECK.into(),
+        })
+        .unwrap();
+    records
+        .keep(&mut committed_rec, sample_kept_judgment(&head_promoted))
+        .unwrap();
+    records.commit(&mut committed_rec).unwrap();
+    let promoted_claim = heads_dir.join(format!("acme+widget+{head_promoted}"));
+    fs::write(&promoted_claim, format!("5 {}", committed_rec.id())).unwrap();
+
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-pr6"));
+    units.release_all();
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let looks = Looks::new(
+        cfg.clone(),
+        read(&r.w),
+        BTreeMap::from([("claude".into(), Box::new(units) as Box<dyn Units>)]),
+        Box::new(Builds::new(cfg.clone())),
+        dial,
+    )
+    .unwrap();
+    let p = Producer::new(
+        cfg.clone(),
+        read(&r.w),
+        github(&r.w),
+        Box::new(looks),
+        Signer::for_tests(PRODUCER, SECRET),
+        seal(),
+    )
+    .unwrap();
+
+    assert_eq!(p.reconcile().unwrap(), 3);
+    assert!(
+        !uncommitted_claim.exists(),
+        "provisional claim for uncommitted record must be rolled back at startup"
+    );
+    assert_eq!(
+        fs::read_to_string(&committed_claim).unwrap(),
+        "5",
+        "already-committed claim must stay intact"
+    );
+    assert_eq!(
+        fs::read_to_string(&promoted_claim).unwrap(),
+        "5",
+        "provisional claim for committed record must be promoted to permanent"
+    );
+
+    // PR #6 sharing `head_uncommitted` is no longer blocked by #5's
+    // uncommitted claim and can now judge and claim the head permanently.
+    let mut pr6_req = judge_request(&r.w, vec![Trigger::Asked]);
+    if let conary_core::plugin::Task::Judge { pr, .. } = &mut pr6_req.task {
+        *pr = 6;
+    }
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = p.handle(pr6_req, &work).unwrap();
+    assert_eq!(resp.by.session.as_deref(), Some("judge-pr6"));
+    assert_eq!(
+        fs::read_to_string(&uncommitted_claim).unwrap(),
+        "6",
+        "PR #6's committed judgment must claim the head permanently"
+    );
+
+    // PR #6 sharing `head_committed` must still be refused by #5's committed claim.
+    let mut pr6_committed = judge_request(&r.w, vec![Trigger::Asked]);
+    if let conary_core::plugin::Task::Judge { pr, head, .. } = &mut pr6_committed.task {
+        *pr = 6;
+        *head = head_committed;
+    }
+    let err = p.handle(pr6_committed, &work).unwrap_err();
+    assert!(
+        err.contains("carries #5's judgment"),
+        "PR #6 must still be blocked by committed claim: {err}"
+    );
+}

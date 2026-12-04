@@ -102,16 +102,7 @@ impl Looks {
         if self.resumed_look_matches(request, repo, &look_id, &spec, &built) {
             return self
                 .resume_look(
-                    &request.contract,
-                    repo,
-                    pr,
-                    head,
-                    look_id,
-                    engine,
-                    spec,
-                    built,
-                    work,
-                    on_phase,
+                    request, repo, pr, head, look_id, engine, spec, built, work, on_phase,
                 )
                 .map(Ok);
         }
@@ -127,7 +118,7 @@ impl Looks {
     #[allow(clippy::too_many_arguments)]
     fn resume_look(
         &self,
-        contract: &str,
+        request: &Request,
         repo: &str,
         pr: u64,
         head: &str,
@@ -150,7 +141,10 @@ impl Looks {
                 built: Vec::new(),
             },
         };
-        admission::repo_admitted(&self.cfg.settings, repo)?;
+        // Recheck full admission (repo pause, pipeline layer, usage holds, and
+        // live route/offers) before joining the adopted look so an engine held
+        // after restart is refused and stopped cleanly.
+        self.refuses(request)?;
         let engine_cfg = self
             .cfg
             .engines
@@ -179,7 +173,7 @@ impl Looks {
             on_phase,
             Some(adopted),
         )?;
-        Self::build_response(contract, &spec, &built, looked)
+        Self::build_response(&request.contract, &spec, &built, looked)
     }
 
     pub(crate) fn take_resumed_build<'a>(
@@ -226,96 +220,112 @@ impl Looks {
         match &inflight.phase {
             InflightPhase::Looking {
                 look_id, engine, ..
-            } => {
-                let Some(engine_units) = self.units.get(engine) else {
-                    return Ok(false);
-                };
-                let Some(engine_cfg) = self.cfg.engines.get(engine) else {
-                    return Ok(false);
-                };
-                let dir = self.cfg.look(look_id);
-                if !dir.is_dir() || !engine_units.loaded()?.iter().any(|id| id == look_id) {
-                    return Ok(false);
-                }
-                let state = engine_units.inspect(look_id)?;
-                if !matches!(
-                    state,
-                    UnitState::Running | UnitState::Finished(Ended::Exited(0))
-                ) {
-                    return Ok(false);
-                }
-                let Some(lease) = self.slots.try_reserve_adopted() else {
-                    return Ok(false);
-                };
-                let gate = matches!(state, UnitState::Running)
-                    .then(|| {
-                        Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
-                            .map_err(|e| format!("re-open gate for look {look_id}: {e}"))
-                    })
-                    .transpose()?;
-                let vacated = Arc::new(AtomicBool::new(false));
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.adopted
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        look_id.clone(),
-                        AdoptedLook {
-                            _gate: gate,
-                            _lease: lease,
-                            vacated: Arc::clone(&vacated),
-                        },
-                    );
-                let stop_units = Arc::clone(engine_units);
-                let stop_id = look_id.clone();
-                let adopted_map = Arc::clone(&self.adopted);
-                let clean_dir = dir;
-                self.watcher.register(
-                    format!("look:{look_id}"),
-                    inflight.repo.clone(),
-                    cancel,
-                    vacated,
-                    Arc::new(move || {
-                        stop_units.stop(&stop_id)?;
-                        adopted_map
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&stop_id);
-                        let _ = fs::remove_dir_all(&clean_dir);
-                        Ok(())
-                    }),
-                );
-                Ok(true)
-            }
+            } => self.adopt_inflight_look(&inflight.repo, look_id, engine),
             InflightPhase::Building { build_id, .. } => {
-                let dir = self.cfg.bench().run(build_id);
-                if !dir.is_dir() || !self.builds.loaded()?.iter().any(|id| id == build_id) {
-                    return Ok(false);
-                }
-                let ok_state = matches!(
-                    self.builds.inspect(build_id)?,
-                    UnitState::Running | UnitState::Finished(Ended::Exited(0..=2))
-                );
-                if !ok_state {
-                    return Ok(false);
-                }
-                let stop_builds = Arc::clone(&self.builds);
-                let stop_id = build_id.clone();
-                let clean_dir = dir;
-                self.watcher.register(
-                    format!("build:{build_id}"),
-                    inflight.repo.clone(),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(move || {
-                        stop_builds.stop(&stop_id)?;
-                        let _ = fs::remove_dir_all(&clean_dir);
-                        Ok(())
-                    }),
-                );
-                Ok(true)
+                self.adopt_inflight_build(&inflight.repo, build_id)
             }
         }
+    }
+
+    fn adopt_inflight_look(&self, repo: &str, look_id: &str, engine: &str) -> Result<bool, String> {
+        if admission::usage_admitted(
+            self.cfg.usage_holds.as_deref(),
+            self.cfg.meters.as_deref(),
+            engine,
+            admission::now_secs(),
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        let Some(engine_units) = self.units.get(engine) else {
+            return Ok(false);
+        };
+        let Some(engine_cfg) = self.cfg.engines.get(engine) else {
+            return Ok(false);
+        };
+        let dir = self.cfg.look(look_id);
+        if !dir.is_dir() || !engine_units.loaded()?.iter().any(|id| id == look_id) {
+            return Ok(false);
+        }
+        let state = engine_units.inspect(look_id)?;
+        if !matches!(
+            state,
+            UnitState::Running | UnitState::Finished(Ended::Exited(0))
+        ) {
+            return Ok(false);
+        }
+        let Some(lease) = self.slots.try_reserve_adopted() else {
+            return Ok(false);
+        };
+        let gate = matches!(state, UnitState::Running)
+            .then(|| {
+                Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
+                    .map_err(|e| format!("re-open gate for look {look_id}: {e}"))
+            })
+            .transpose()?;
+        let vacated = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                look_id.to_owned(),
+                AdoptedLook {
+                    _gate: gate,
+                    _lease: lease,
+                    vacated: Arc::clone(&vacated),
+                },
+            );
+        let stop_units = Arc::clone(engine_units);
+        let stop_id = look_id.to_owned();
+        let adopted_map = Arc::clone(&self.adopted);
+        let clean_dir = dir;
+        self.watcher.register(
+            format!("look:{look_id}"),
+            repo.to_owned(),
+            cancel,
+            vacated,
+            Arc::new(move || {
+                stop_units.stop(&stop_id)?;
+                adopted_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&stop_id);
+                let _ = fs::remove_dir_all(&clean_dir);
+                Ok(())
+            }),
+        );
+        Ok(true)
+    }
+
+    fn adopt_inflight_build(&self, repo: &str, build_id: &str) -> Result<bool, String> {
+        let dir = self.cfg.bench().run(build_id);
+        if !dir.is_dir() || !self.builds.loaded()?.iter().any(|id| id == build_id) {
+            return Ok(false);
+        }
+        let ok_state = matches!(
+            self.builds.inspect(build_id)?,
+            UnitState::Running | UnitState::Finished(Ended::Exited(0..=2))
+        );
+        if !ok_state {
+            return Ok(false);
+        }
+        let stop_builds = Arc::clone(&self.builds);
+        let stop_id = build_id.to_owned();
+        let clean_dir = dir;
+        self.watcher.register(
+            format!("build:{build_id}"),
+            repo.to_owned(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move || {
+                stop_builds.stop(&stop_id)?;
+                let _ = fs::remove_dir_all(&clean_dir);
+                Ok(())
+            }),
+        );
+        Ok(true)
     }
 
     pub(crate) fn stop_adopted_impl(&self, phase: &InflightPhase) -> Result<(), String> {
