@@ -644,7 +644,7 @@ fn read_regular_blob(
     let ls = git_run(
         git,
         Some(mirror),
-        &["ls-tree", "-z", tree_sha, "--", path],
+        &["--literal-pathspecs", "ls-tree", "-z", tree_sha, "--", path],
         &[],
         None,
         GIT_TIMEOUT,
@@ -654,15 +654,25 @@ fn read_regular_blob(
     let Some(first) = entry.split('\0').next().filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let mode = first.split_whitespace().next().unwrap_or("");
+    let Some((meta, entry_path)) = first.split_once('\t') else {
+        return Ok(None);
+    };
+    let mut parts = meta.split(' ');
+    let mode = parts.next().unwrap_or("");
+    let kind = parts.next().unwrap_or("");
+    let oid = parts.next().unwrap_or("");
     // Reject symlinks (120000), subtrees (040000), and gitlinks (160000).
-    if mode != "100644" && mode != "100755" {
+    if (mode != "100644" && mode != "100755")
+        || kind != "blob"
+        || !is_sha(oid)
+        || entry_path != path
+    {
         return Ok(None);
     }
     let bytes = git_run(
         git,
         Some(mirror),
-        &["cat-file", "blob", &format!("{tree_sha}:{path}")],
+        &["cat-file", "blob", oid],
         &[],
         None,
         GIT_TIMEOUT,

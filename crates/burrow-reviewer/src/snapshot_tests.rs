@@ -287,3 +287,77 @@ fn snapshot_ignores_symlink_agents_md_on_base() {
     assert!(snap.rules.is_empty());
     assert!(snap.house.is_empty());
 }
+
+#[test]
+fn snapshot_treats_agents_paths_as_literal_pathspecs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh_root = tmp.path().join("github");
+    let origin = gh_root.join("acme/lit.git");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(
+        tmp.path(),
+        &["clone", &origin.to_string_lossy(), &work.to_string_lossy()],
+    );
+
+    fs::create_dir_all(work.join(":(literal)")).unwrap();
+    fs::write(
+        work.join(":(literal)/AGENTS.md"),
+        "## Code Review Rules\n- Flag literal magic rule\n",
+    )
+    .unwrap();
+    fs::write(work.join(":(literal)/code.rs"), "pub fn a() -> u8 { 1 }\n").unwrap();
+
+    fs::create_dir_all(work.join(":(exclude)")).unwrap();
+    fs::write(work.join(":(exclude)/code.rs"), "pub fn b() -> u8 { 1 }\n").unwrap();
+
+    fs::create_dir_all(work.join("dir*")).unwrap();
+    fs::write(work.join("dir*/code.rs"), "pub fn c() -> u8 { 1 }\n").unwrap();
+
+    fs::create_dir_all(work.join("dir1")).unwrap();
+    fs::write(
+        work.join("dir1/AGENTS.md"),
+        "## Code Review Rules\n- Unrelated glob sibling rule\n",
+    )
+    .unwrap();
+
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "base"]);
+    let base_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    fs::write(work.join(":(literal)/code.rs"), "pub fn a() -> u8 { 2 }\n").unwrap();
+    fs::write(work.join(":(exclude)/code.rs"), "pub fn b() -> u8 { 2 }\n").unwrap();
+    fs::write(work.join("dir*/code.rs"), "pub fn c() -> u8 { 2 }\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "pr"]);
+    let head_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:refs/pull/2/head"]);
+
+    let mirror = tmp.path().join("state/git/acme+lit.git");
+    let lock = tmp.path().join("state/git/acme+lit.lock");
+    let tree = tmp.path().join("look/tree");
+    let snap = prepare(
+        &Request {
+            git: Path::new("git"),
+            github: &format!("file://{}", gh_root.display()),
+            repo: "acme/lit",
+            pr: 2,
+            base_ref: "main",
+            base_sha: &base_sha,
+            head_sha: &head_sha,
+            since_sha: None,
+            look_id: "look-lit",
+            mirror: &mirror,
+            mirror_lock: &lock,
+            skip_paths: &[],
+            tree: &tree,
+        },
+        &|| false,
+    )
+    .unwrap();
+
+    assert!(snap.rules.contains("Flag literal magic rule"));
+    assert!(!snap.rules.contains("Unrelated glob sibling rule"));
+}
