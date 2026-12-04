@@ -145,10 +145,11 @@ pub type BeforeBuildStart<'a> =
 
 /// Callback invoked right before starting a build unit (to register pause
 /// vacating and persist inflight metadata) and after it finishes or is
-/// discarded (to unregister).
+/// discarded (passing `stopped = true` once confirmed stopped or drained, or
+/// `stopped = false` if `stop` failed so pause watching stays active).
 pub struct BuildHooks<'a> {
     pub before_start: &'a BeforeBuildStart<'a>,
-    pub after_unit: &'a dyn Fn(&str),
+    pub after_unit: &'a dyn Fn(&str, bool),
 }
 
 /// Whether `built` matches the prefix of `plan(flow)` in both check name and
@@ -243,11 +244,17 @@ pub fn build_tracked(
         Some(stale) => {
             // The recipe, target, or prior build prefix changed while the
             // producer was restarting: stop and clean up the surviving unit
-            // before launching a fresh build for the current plan.
-            if let Some(h) = &hooks {
-                (h.after_unit)(&stale.build_id);
+            // before unregistering or launching a fresh build for the current
+            // plan.
+            if let Err(e) = units.stop(&stale.build_id) {
+                if let Some(h) = &hooks {
+                    (h.after_unit)(&stale.build_id, false);
+                }
+                return Err(e);
             }
-            units.stop(&stale.build_id)?;
+            if let Some(h) = &hooks {
+                (h.after_unit)(&stale.build_id, true);
+            }
             let _ = fs::remove_dir_all(cfg.bench().run(&stale.build_id));
             (Vec::new(), None)
         }
@@ -332,19 +339,27 @@ fn run_one(
             })
         }
     };
-    if let Some(h) = hooks {
-        (h.after_unit)(&id);
-    }
     if work.draining() {
+        if let Some(h) = hooks {
+            (h.after_unit)(&id, true);
+        }
         return Err("producer is draining for restart".into());
     }
-    let stopped = units.stop(&id);
+    let check = &spec.check;
+    if let Err(e) = units.stop(&id) {
+        if let Some(h) = hooks {
+            (h.after_unit)(&id, false);
+        }
+        return Err(format!("{check}'s build wouldn't stop: {e}"));
+    }
+    if let Some(h) = hooks {
+        (h.after_unit)(&id, true);
+    }
     let tail = tail(&bench.log(&id));
     let _ = fs::remove_dir_all(bench.run(&id));
     if vacated.is_some_and(|v| v.load(Ordering::SeqCst)) {
         return Err(format!("{} was paused while building", spec.repo));
     }
-    let check = &spec.check;
     let outcome = match ran.map_err(|why| format!("{check}'s build: {why}"))? {
         Ended::Exited(PASSED) => Outcome::Passed,
         Ended::Exited(FAILED) => Outcome::Failed,
@@ -358,7 +373,6 @@ fn run_one(
         }
         Ended::Broke(why) => return Err(format!("{check}'s build broke: {why}")),
     };
-    stopped.map_err(|e| format!("{check}'s build wouldn't stop: {e}"))?;
     Ok((outcome, tail?))
 }
 

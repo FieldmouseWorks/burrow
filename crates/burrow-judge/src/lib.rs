@@ -31,8 +31,10 @@ pub mod discussion;
 pub use burrow_producer::egress;
 pub mod inflight;
 pub mod look;
+mod look_adopt;
 mod look_layout;
 pub mod producer;
+mod vacate;
 pub mod worker;
 
 use conary_core::plugin::{Answer, Capabilities, Identity, Judgment, Kind, Sandbox, Task};

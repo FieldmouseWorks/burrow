@@ -11,6 +11,7 @@
 //!   and global pipeline drops immediately stop every active or re-adopted
 //!   judge look/build unit (zero wakeups / zero CPU when idle, I4).
 
+pub use crate::vacate::{VacateAction, VacateWatcher};
 use burrow_producer::serve::Work;
 use burrow_settings::pipeline::Layer;
 use burrow_usage_reset::meter::Snapshot;
@@ -20,9 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOLDS_FILE: &str = ".usage-holds.json";
@@ -34,7 +33,6 @@ const DEFAULT_ENGINE: &str = "claude";
 const LEGACY_API_ENGINE: &str = "claude-api";
 const STORE_VERSION: u32 = 2;
 const SLOT_POLL: Duration = Duration::from_millis(100);
-const VACATE_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
@@ -784,141 +782,5 @@ impl Drop for SlotLease {
         drop(held);
         s.active = s.active.saturating_sub(1);
         self.gate.changed.notify_all();
-    }
-}
-
-/// Callback invoked when pause vacating cancels a registered unit.
-pub type VacateAction = Box<dyn Fn() + Send + Sync>;
-
-struct TrackedUnit {
-    repo: String,
-    cancel: Arc<AtomicBool>,
-    vacated: Arc<AtomicBool>,
-    on_vacate: VacateAction,
-    stopped: bool,
-}
-
-struct WatcherState {
-    shutdown: bool,
-    units: BTreeMap<String, TrackedUnit>,
-}
-
-/// Watches live settings whenever at least one look or build unit is active
-/// (sleeping on a condvar with zero wakeups when idle, I4) and immediately
-/// vacates any unit whose repository is paused or whose layer is lowered.
-pub struct VacateWatcher {
-    shared: Arc<(Mutex<WatcherState>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl VacateWatcher {
-    pub fn start(settings: burrow_settings::Config) -> Self {
-        let shared = Arc::new((
-            Mutex::new(WatcherState {
-                shutdown: false,
-                units: BTreeMap::new(),
-            }),
-            Condvar::new(),
-        ));
-        let bg = Arc::clone(&shared);
-        let thread = thread::spawn(move || {
-            let mut state = bg.0.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if state.shutdown {
-                    return;
-                }
-                if state.units.is_empty() {
-                    state = bg.1.wait(state).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                let check: Vec<(String, String)> = state
-                    .units
-                    .iter()
-                    .filter(|(_, u)| !u.stopped)
-                    .map(|(k, u)| (k.clone(), u.repo.clone()))
-                    .collect();
-                drop(state);
-
-                let mut to_vacate = Vec::new();
-                for (key, repo) in check {
-                    if repo_admitted(&settings, &repo).is_err() {
-                        to_vacate.push(key);
-                    }
-                }
-
-                let mut actions: Vec<(Arc<AtomicBool>, Arc<AtomicBool>, VacateAction)> = Vec::new();
-                state = bg.0.lock().unwrap_or_else(|e| e.into_inner());
-                for key in to_vacate {
-                    if let Some(mut entry) = state.units.remove(&key) {
-                        entry.stopped = true;
-                        actions.push((entry.cancel, entry.vacated, entry.on_vacate));
-                    }
-                }
-                if !actions.is_empty() {
-                    drop(state);
-                    for (cancel, vacated, action) in actions {
-                        vacated.store(true, Ordering::SeqCst);
-                        cancel.store(true, Ordering::SeqCst);
-                        action();
-                    }
-                    state = bg.0.lock().unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                if state.shutdown {
-                    return;
-                }
-                let (next, _) =
-                    bg.1.wait_timeout(state, VACATE_POLL)
-                        .unwrap_or_else(|e| e.into_inner());
-                state = next;
-            }
-        });
-        Self {
-            shared,
-            thread: Some(thread),
-        }
-    }
-
-    /// Register a live unit for pause vacating. Returns a registration token
-    /// (unregistered on drop or via [`VacateWatcher::unregister`]).
-    pub fn register(
-        &self,
-        key: String,
-        repo: String,
-        cancel: Arc<AtomicBool>,
-        vacated: Arc<AtomicBool>,
-        on_vacate: VacateAction,
-    ) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.units.insert(
-            key,
-            TrackedUnit {
-                repo,
-                cancel,
-                vacated,
-                on_vacate,
-                stopped: false,
-            },
-        );
-        self.shared.1.notify_all();
-    }
-
-    /// Remove a unit from pause watching once it has ended or been drained.
-    pub fn unregister(&self, key: &str) {
-        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.units.remove(key);
-    }
-}
-
-impl Drop for VacateWatcher {
-    fn drop(&mut self) {
-        {
-            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            self.shared.1.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
     }
 }

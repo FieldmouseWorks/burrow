@@ -91,6 +91,11 @@ pub trait Judges: Send + Sync {
     fn stop_adopted(&self, _phase: &InflightPhase) -> Result<(), String> {
         Ok(())
     }
+    /// Whether `phase`'s look or build unit is still tracked by pause watching
+    /// (for example because stopping it failed and retries are still active).
+    fn is_tracked(&self, _phase: &InflightPhase) -> bool {
+        false
+    }
     /// Stop any loaded look/build units not in `kept_looks`/`kept_builds` and
     /// remove orphaned `looks/` and `runs/` folders.
     fn cleanup_orphans(
@@ -253,13 +258,12 @@ impl Producer {
                         inflight: entry,
                         record,
                     },
-                ) {
-                    let _ = self.judges.stop_adopted(&prev.inflight.phase);
+                ) && self.judges.stop_adopted(&prev.inflight.phase).is_ok()
+                {
                     self.inflight.remove(&prev.inflight.id);
                     let _ = publish::withdraw(&mut *api, &self.records, &mut prev.record);
                 }
-            } else {
-                let _ = self.judges.stop_adopted(&entry.phase);
+            } else if self.judges.stop_adopted(&entry.phase).is_ok() {
                 self.inflight.remove(&entry.id);
             }
         }
@@ -297,10 +301,11 @@ impl Producer {
             if existing.inflight.key == req_key {
                 return self.handle_joined(&request, work, existing);
             }
-            let _ = self.judges.stop_adopted(&existing.inflight.phase);
-            self.inflight.remove(&existing.inflight.id);
-            let mut api = (self.github)();
-            let _ = publish::withdraw(&mut *api, &self.records, &mut existing.record);
+            if self.judges.stop_adopted(&existing.inflight.phase).is_ok() {
+                self.inflight.remove(&existing.inflight.id);
+                let mut api = (self.github)();
+                let _ = publish::withdraw(&mut *api, &self.records, &mut existing.record);
+            }
         }
         // What the plugin offers, read once, now, next to the flow's
         // describe: what ran is held to this, whatever the settings say by
@@ -374,18 +379,20 @@ impl Producer {
         let flow = match self.cfg.flow(&joined.inflight.repo) {
             Ok(f) if !f.settings.verdict_authors.is_empty() && self.sealed_alike(&f.settings) => f,
             Ok(_) => {
-                let _ = self.judges.stop_adopted(&joined.inflight.phase);
-                self.inflight.remove(&joined.inflight.id);
-                let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                if self.judges.stop_adopted(&joined.inflight.phase).is_ok() {
+                    self.inflight.remove(&joined.inflight.id);
+                    let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                }
                 return Err(format!(
                     "the flow in {} no longer accepts this producer's judgments",
                     joined.inflight.repo
                 ));
             }
             Err(why) => {
-                let _ = self.judges.stop_adopted(&joined.inflight.phase);
-                self.inflight.remove(&joined.inflight.id);
-                let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                if self.judges.stop_adopted(&joined.inflight.phase).is_ok() {
+                    self.inflight.remove(&joined.inflight.id);
+                    let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                }
                 return Err(why);
             }
         };
@@ -426,7 +433,9 @@ impl Producer {
             return Err("the judge judges alone".into());
         };
         let rec_id = record.id().to_owned();
+        let last_phase: Mutex<Option<InflightPhase>> = Mutex::new(resumed.clone());
         let on_phase = |phase: InflightPhase| {
+            *last_phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(phase.clone());
             self.inflight.write(&Inflight {
                 id: rec_id.clone(),
                 key: req_key.to_owned(),
@@ -445,7 +454,12 @@ impl Producer {
             match self.judge(request, work, offer, judged.clone(), &on_phase, resumed) {
                 Ok(done) => done,
                 Err(why) => {
-                    if !work.draining() {
+                    let still_live = last_phase
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|phase| self.judges.is_tracked(phase));
+                    if !work.draining() && !still_live {
                         self.inflight.remove(&rec_id);
                         let _ = publish::withdraw(api, &self.records, &mut record);
                     }

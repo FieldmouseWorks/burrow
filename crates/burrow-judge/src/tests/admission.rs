@@ -27,6 +27,8 @@ struct ControlledState {
     started: Vec<String>,
     waited: Vec<String>,
     stopped: Vec<String>,
+    stop_attempts: usize,
+    stop_failures_left: usize,
     loaded: Vec<String>,
     active: usize,
     peak: usize,
@@ -156,6 +158,12 @@ impl Units for ControlledUnits {
 
     fn stop(&self, id: &str) -> Result<(), String> {
         let mut s = self.state.0.lock().unwrap();
+        s.stop_attempts += 1;
+        if s.stop_failures_left > 0 {
+            s.stop_failures_left -= 1;
+            self.state.1.notify_all();
+            return Err(format!("transient systemctl stop failure for {id}"));
+        }
         s.stopped.push(id.to_owned());
         s.loaded.retain(|l| l != id);
         self.state.1.notify_all();
@@ -1281,4 +1289,126 @@ fn overflow_proj_slot_above_lowered_max_jobs_counts_toward_cap() {
     t2.join().unwrap();
     assert_eq!(acquired2.load(Ordering::SeqCst), 1);
     drop(lease1);
+}
+
+#[test]
+fn vacate_watcher_retries_transient_stop_failure_until_confirmed_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let watcher = admission::VacateWatcher::start(cfg.settings.clone());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let vacated = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let allow_stop = Arc::new(AtomicBool::new(false));
+
+    let a = Arc::clone(&attempts);
+    let allow = Arc::clone(&allow_stop);
+    watcher.register(
+        "look:transient".into(),
+        REPO.into(),
+        Arc::clone(&cancel),
+        Arc::clone(&vacated),
+        Arc::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            if !allow.load(Ordering::SeqCst) {
+                return Err("transient systemctl stop failure".into());
+            }
+            Ok(())
+        }),
+    );
+
+    cfg.settings
+        .command(&["pause".into(), REPO.into()], "test")
+        .unwrap();
+
+    // Wait for at least two failed stop attempts; unit must remain tracked
+    // with neither `vacated` nor `cancel` set while stop is still failing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while attempts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "watcher must retry failed stop"
+    );
+    assert!(
+        watcher.is_tracked("look:transient"),
+        "unit must remain tracked in VacateWatcher while stop fails"
+    );
+    assert!(
+        !vacated.load(Ordering::SeqCst),
+        "vacated must stay false until stop succeeds"
+    );
+    assert!(
+        !cancel.load(Ordering::SeqCst),
+        "cancel must stay false until stop succeeds"
+    );
+
+    // Allow the next retry to succeed: watcher must set vacated + cancel and
+    // drop the registration.
+    allow_stop.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watcher.is_tracked("look:transient") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!watcher.is_tracked("look:transient"));
+    assert!(vacated.load(Ordering::SeqCst));
+    assert!(cancel.load(Ordering::SeqCst));
+}
+
+#[test]
+fn pause_vacate_retries_transient_stop_failure_before_releasing_look() {
+    let r = rig();
+    let cfg = config(r.dir.path());
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-retry-stop"));
+    units.state.0.lock().unwrap().stop_failures_left = 2;
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let looks = Looks::new(
+        cfg.clone(),
+        read(&r.w),
+        BTreeMap::from([("claude".into(), Box::new(units.clone()) as Box<dyn Units>)]),
+        Box::new(Builds::new(cfg.clone())),
+        dial,
+    )
+    .unwrap();
+    let p = Arc::new(
+        Producer::new(
+            cfg.clone(),
+            read(&r.w),
+            github(&r.w),
+            Box::new(looks),
+            Signer::for_tests(PRODUCER, SECRET),
+            seal(),
+        )
+        .unwrap(),
+    );
+
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let p_bg = Arc::clone(&p);
+    let handle = thread::spawn(move || {
+        let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+        p_bg.handle(req, &work)
+    });
+
+    let started = units.wait_started(1);
+    assert_eq!(started.len(), 1);
+
+    // Pause while the first two stop calls fail transiently: watcher must keep
+    // retrying until the 3rd attempt succeeds, only then releasing the look.
+    cfg.settings
+        .command(&["pause".into(), REPO.into()], "test")
+        .unwrap();
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert!(err.contains("paused"), "{err}");
+    let s = units.state.0.lock().unwrap();
+    assert!(
+        s.stop_attempts >= 3,
+        "expected >= 3 stop attempts (2 failures + success), got {}",
+        s.stop_attempts
+    );
+    assert!(s.loaded.is_empty(), "look unit must be stopped on retry");
+    assert!(s.stopped.contains(&started[0]));
+    assert!(r.w.posted().is_empty());
 }
