@@ -673,14 +673,17 @@ pub(crate) fn earlier_pending(job: &Job) -> bool {
     };
     // A restoration was a park first, so it's in the live index
     // ([`crate::live`]); every folder only before that was ever seeded.
-    let ids = crate::live::indexed(job.cfg).unwrap_or_else(|| {
-        fs::read_dir(&job.cfg.jobs)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect()
-    });
+    let ids = crate::live::indexed(job.cfg)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            fs::read_dir(&job.cfg.jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
     ids.into_iter().any(|id| {
         if id == job.id || id.starts_with('.') {
             return false;

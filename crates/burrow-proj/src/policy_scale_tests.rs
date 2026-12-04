@@ -504,13 +504,16 @@ fn a_turns_end_puts_what_it_left_open_before_the_policy_and_wakes_it() {
     let (_tmp, cfg, _log) = woken_rig("");
     job(&cfg, "settled", "sam/elsewhere", "done");
     crate::policy::reconcile(&cfg).unwrap();
-    assert_eq!(crate::live::indexed(&cfg).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        crate::live::indexed(&cfg).unwrap().unwrap(),
+        Vec::<String>::new()
+    );
     // Its turn ends awaiting a PR, the index seeded long before.
     job(&cfg, "ended", "sam/elsewhere", "done");
     fs::write(Job::new(&cfg, "ended").path("await"), "sam/web#2\t1\t\n").unwrap();
     let _ = fs::remove_file(cfg.jobs.join(".policy-wake"));
     let _ = crate::cmd::finish(&cfg, "ended");
-    assert_eq!(crate::live::indexed(&cfg).unwrap(), ["ended"]);
+    assert_eq!(crate::live::indexed(&cfg).unwrap().unwrap(), ["ended"]);
     assert!(cfg.jobs.join(".policy-wake").exists());
     crate::policy::reconcile_woken(&cfg).unwrap();
     assert!(crate::policy::parked(&Job::new(&cfg, "ended")));

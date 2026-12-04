@@ -15,7 +15,10 @@
 //! The first pass of each deployment and boot walks every folder once to
 //! seed it: a proj from before the index (one a switch reverted to, or a
 //! turn that outlived a switch) keeps none of it. A pass also puts back a
-//! job it finds held open that the index missed.
+//! job it finds held open that the index missed. An index that may have
+//! missed one is never trusted: a seed that couldn't read every folder or
+//! write every entry isn't kept, and an entry a writer couldn't add drops
+//! the seed, so the next pass walks every folder again.
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
@@ -25,27 +28,39 @@ use crate::config::Config;
 use crate::job::Job;
 
 const DIR: &str = ".live";
-const SEEDED: &str = ".seeded";
+/// Beside the index, not in it, so an index that can't be written can
+/// still be dropped ([`track`]).
+const SEEDED: &str = ".live-seeded";
 
 fn named(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('.') && !id.contains('/') && !id.ends_with(".new")
 }
 
-/// Put job `id` in the index: after the change that made it live.
+/// Put job `id` in the index: after the change that made it live. One it
+/// can't be put in drops the seed, so the next pass walks every folder.
 pub(crate) fn track(cfg: &Config, id: &str) {
+    if let Err(e) = index(cfg, id) {
+        eprintln!("proj: couldn't index live job {id}: {e}");
+        match fs::remove_file(cfg.jobs.join(SEEDED)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                eprintln!("proj: couldn't drop the live jobs' index either: {e}");
+            }
+            _ => (),
+        }
+    }
+}
+
+fn index(cfg: &Config, id: &str) -> io::Result<()> {
     if !named(id) {
-        return;
+        return Ok(());
     }
     let dir = cfg.jobs.join(DIR);
     let mark = dir.join(id);
     if mark.exists() {
-        return;
+        return Ok(());
     }
-    if let Err(e) = fs::create_dir_all(&dir).and_then(|()| fs::write(&mark, "")) {
-        // The next pass that walks it finds it all the same: the job's unit
-        // is up, or its end wakes a pass that tracks it again.
-        eprintln!("proj: couldn't index live job {id}: {e}");
-    }
+    fs::create_dir_all(&dir)?;
+    fs::write(&mark, "")
 }
 
 /// The job a unit `list-units` printed runs a turn of, if it's one's:
@@ -73,12 +88,16 @@ pub(crate) fn unit_job(unit: &str) -> Option<String> {
     String::from_utf8(out).ok().filter(|id| named(id))
 }
 
-fn names(dir: &Path) -> impl Iterator<Item = String> {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+/// Every name in `dir` (none when there's no `dir`), or why they couldn't
+/// all be read: a partial list is never taken for the whole.
+fn names(dir: &Path) -> io::Result<Vec<String>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// What the index was seeded for: this proj (its wrapper, which a switch
@@ -90,13 +109,19 @@ fn seeded_for(cfg: &Config) -> String {
 
 /// The indexed jobs, or None until the index is seeded for this proj and
 /// boot.
-pub(crate) fn indexed(cfg: &Config) -> Option<Vec<String>> {
-    let dir = cfg.jobs.join(DIR);
-    (fs::read_to_string(dir.join(SEEDED)).ok()? == seeded_for(cfg)).then(|| {
-        let mut ids: Vec<String> = names(&dir).filter(|n| named(n)).collect();
-        ids.sort();
-        ids
-    })
+pub(crate) fn indexed(cfg: &Config) -> io::Result<Option<Vec<String>>> {
+    match fs::read_to_string(cfg.jobs.join(SEEDED)) {
+        Ok(key) if key == seeded_for(cfg) => (),
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut ids: Vec<String> = names(&cfg.jobs.join(DIR))?
+        .into_iter()
+        .filter(|n| named(n))
+        .collect();
+    ids.sort();
+    Ok(Some(ids))
 }
 
 /// Every job a pass looks at, given the job units `up`: the index (seeded
@@ -104,16 +129,20 @@ pub(crate) fn indexed(cfg: &Config) -> Option<Vec<String>> {
 /// watchdog's waits and the queue name, which a proj from before the index
 /// kept too.
 pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTreeSet<String>> {
-    if indexed(cfg).is_none() {
+    if indexed(cfg)?.is_none() {
         seed(cfg, up)?;
     }
-    let mut ids: BTreeSet<String> = indexed(cfg).unwrap_or_default().into_iter().collect();
+    let mut ids: BTreeSet<String> = indexed(cfg)?
+        .ok_or_else(|| io::Error::other("the live jobs' index wasn't kept as seeded"))?
+        .into_iter()
+        .collect();
     ids.extend(up.iter().filter_map(|u| unit_job(u)));
     for d in [".waits", ".waits-held"] {
-        ids.extend(names(&cfg.jobs.join(d)).filter(|n| named(n)));
+        ids.extend(names(&cfg.jobs.join(d))?.into_iter().filter(|n| named(n)));
     }
     ids.extend(
-        names(&cfg.jobs.join(".queue"))
+        names(&cfg.jobs.join(".queue"))?
+            .into_iter()
             .filter(|n| !n.starts_with('.'))
             .map(|n| crate::slot::job_of(&n).to_owned())
             .filter(|id| named(id)),
@@ -121,18 +150,20 @@ pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTree
     Ok(ids)
 }
 
-/// Walk every folder once, indexing each job that's live.
+/// Walk every folder once, indexing each job that's live. Kept as seeded
+/// only once every folder was read and every entry written: otherwise the
+/// pass fails, and the next walks them all again.
 fn seed(cfg: &Config, up: &HashSet<String>) -> io::Result<()> {
     let key = seeded_for(cfg);
-    let dir = cfg.jobs.join(DIR);
-    fs::create_dir_all(&dir)?;
-    for id in names(&cfg.jobs).filter(|n| named(n)) {
+    fs::create_dir_all(cfg.jobs.join(DIR))?;
+    for id in names(&cfg.jobs)?.into_iter().filter(|n| named(n)) {
         let job = Job::new(cfg, &id);
         if job.dir.is_dir() && (up.contains(&job.unit()) || held(&job)) {
-            track(cfg, &id);
+            index(cfg, &id)?;
         }
     }
-    fs::write(dir.join(SEEDED), key)
+    // A key lost or torn in a crash only seeds it again.
+    fs::write(cfg.jobs.join(SEEDED), key)
 }
 
 /// Whether the job is parked or being restored, holds anything open (or
@@ -209,7 +240,7 @@ mod tests {
         for d in [".live", ".waits", ".waits-held", ".queue"] {
             fs::create_dir_all(cfg.jobs.join(d)).unwrap();
         }
-        fs::write(cfg.jobs.join(".live/.seeded"), seeded_for(&cfg)).unwrap();
+        fs::write(cfg.jobs.join(SEEDED), seeded_for(&cfg)).unwrap();
         fs::write(cfg.jobs.join(".live/parked"), "").unwrap();
         fs::write(cfg.jobs.join(".waits/watched"), "").unwrap();
         fs::write(cfg.jobs.join(".waits/half.new"), "").unwrap();
@@ -248,7 +279,7 @@ mod tests {
         settle(&cfg, "gone", &none);
         // Up since the pass listed its units: asked again, and kept.
         settle(&cfg, "up", &none);
-        let mut left: Vec<_> = names(&cfg.jobs.join(DIR)).collect();
+        let mut left = names(&cfg.jobs.join(DIR)).unwrap();
         left.sort();
         assert_eq!(left, ["up"]);
         // One up in the pass's own list is kept without asking systemd.
@@ -266,23 +297,23 @@ mod tests {
         fs::create_dir_all(cfg.jobs.join("settled")).unwrap();
         fs::create_dir_all(cfg.jobs.join("running")).unwrap();
         let up: HashSet<String> = ["proj-running.service".to_owned()].into();
-        assert!(indexed(&cfg).is_none());
+        assert!(indexed(&cfg).unwrap().is_none());
         candidates(&cfg, &up).unwrap();
-        assert_eq!(indexed(&cfg).unwrap(), ["running"]);
+        assert_eq!(indexed(&cfg).unwrap().unwrap(), ["running"]);
         // Seeded once: a job that turns up later is the writers' to add.
         fs::create_dir_all(cfg.jobs.join("later")).unwrap();
         candidates(&cfg, &HashSet::new()).unwrap();
-        assert_eq!(indexed(&cfg).unwrap(), ["running"]);
+        assert_eq!(indexed(&cfg).unwrap().unwrap(), ["running"]);
         // Another proj (a switch, or one reverted to that kept no index):
         // seeded again, once, finding what it left.
         let mut other = cfg.clone();
         other.me = cfg.me.with_file_name("other-proj");
-        assert!(indexed(&other).is_none());
+        assert!(indexed(&other).unwrap().is_none());
         let park = crate::policy::path(&Job::new(&cfg, "later"), "park");
         fs::create_dir_all(park.parent().unwrap()).unwrap();
         fs::write(park, "{}").unwrap();
         candidates(&other, &HashSet::new()).unwrap();
-        assert_eq!(indexed(&other).unwrap(), ["later", "running"]);
+        assert_eq!(indexed(&other).unwrap().unwrap(), ["later", "running"]);
     }
 
     #[test]
@@ -295,5 +326,62 @@ mod tests {
         fs::create_dir_all(cfg.jobs.join(DIR)).unwrap();
         settle(&cfg, "parked", &HashSet::new());
         assert!(cfg.jobs.join(DIR).join("parked").exists());
+    }
+
+    fn parked(cfg: &Config, id: &str) {
+        let job = Job::new(cfg, id);
+        fs::create_dir_all(crate::policy::path(&job, "park").parent().unwrap()).unwrap();
+        fs::create_dir_all(&job.dir).unwrap();
+        fs::write(crate::policy::path(&job, "park"), "{}").unwrap();
+    }
+
+    #[test]
+    fn a_seed_that_couldnt_read_every_folder_isnt_kept() {
+        let (_tmp, cfg) = rig();
+        parked(&cfg, "parked");
+        burrow_test::permissions(&cfg.jobs, 0o300);
+        if fs::read_dir(&cfg.jobs).is_ok() {
+            burrow_test::permissions(&cfg.jobs, 0o755);
+            return; // running as root: nothing is unreadable
+        }
+        let failed = candidates(&cfg, &HashSet::new());
+        burrow_test::permissions(&cfg.jobs, 0o755);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !cfg.jobs.join(SEEDED).exists(),
+            "an incomplete seed was kept"
+        );
+        // Readable again: the next pass seeds it, and finds the park.
+        let got: Vec<_> = candidates(&cfg, &HashSet::new())
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(got, ["parked"]);
+    }
+
+    #[test]
+    fn an_entry_a_writer_couldnt_add_drops_the_seed() {
+        let (_tmp, cfg) = rig();
+        candidates(&cfg, &HashSet::new()).unwrap();
+        assert!(cfg.jobs.join(SEEDED).exists());
+        parked(&cfg, "parked");
+        let dir = cfg.jobs.join(DIR);
+        burrow_test::permissions(&dir, 0o500);
+        if fs::write(dir.join("probe"), "").is_ok() {
+            burrow_test::permissions(&dir, 0o755);
+            return; // running as root: nothing is unwritable
+        }
+        track(&cfg, "parked");
+        burrow_test::permissions(&dir, 0o755);
+        assert!(
+            !cfg.jobs.join(SEEDED).exists(),
+            "the index was trusted short"
+        );
+        // The next pass walks every folder again, and finds the park.
+        let got: Vec<_> = candidates(&cfg, &HashSet::new())
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(got, ["parked"]);
     }
 }
