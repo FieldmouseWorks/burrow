@@ -845,7 +845,7 @@ fn corrupt_unreadable_or_unsupported_usage_hold_store_fails_closed() {
 }
 
 #[test]
-fn unbacked_adopted_look_backfills_freed_proj_slot_before_admitting_new_look() {
+fn try_reserve_adopted_enforces_proj_slots_and_backfills_unbacked_leases() {
     let dir = tempfile::tempdir().unwrap();
     let jobs_dir = dir.path().join("jobs");
     let slots_dir = jobs_dir.join(".slots");
@@ -853,16 +853,30 @@ fn unbacked_adopted_look_backfills_freed_proj_slot_before_admitting_new_look() {
     let slot1 = File::create(slots_dir.join("1")).unwrap();
     let slot2 = File::create(slots_dir.join("2")).unwrap();
 
-    // Both shared proj slots are busy when a restarted producer adopts a look.
+    // When all max_jobs=2 proj slots are held, adopting a look is refused.
     flock(&slot1, FlockOperation::NonBlockingLockExclusive).unwrap();
     flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let gate_full = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
+    assert!(gate_full.try_reserve_adopted().is_none());
 
+    // When fewer than max_jobs slot files exist yet (existing=1, busy=1),
+    // adopting one unbacked look is allowed; once slot2 exists & is held by
+    // proj and slot1 frees, a new look backfills slot1 onto the adopted lease
+    // first instead of oversubscribing max_jobs=2.
+    drop(slot2);
+    fs::remove_file(slots_dir.join("2")).unwrap();
     let cfg = config(dir.path());
     let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
-    let adopted = gate.reserve_adopted();
+    let adopted = gate
+        .try_reserve_adopted()
+        .expect("1 busy of max_jobs=2 leaves 1 slot");
+    assert!(
+        gate.try_reserve_adopted().is_none(),
+        "second adopted look must be refused once busy + unbacked == max_jobs"
+    );
 
-    // Proj releases slot 1 while still holding slot 2: 1 proj + 1 adopted look
-    // already fills max_jobs=2, so a new look must NOT be admitted.
+    let slot2 = File::create(slots_dir.join("2")).unwrap();
+    flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
     let _ = flock(&slot1, FlockOperation::Unlock);
     drop(slot1);
 
@@ -891,28 +905,19 @@ fn unbacked_adopted_look_backfills_freed_proj_slot_before_admitting_new_look() {
     });
 
     thread::sleep(Duration::from_millis(250));
-    assert_eq!(
-        acquired.load(Ordering::SeqCst),
-        0,
-        "new look must not exceed max_jobs=2 while unbacked adopted look + proj hold capacity"
-    );
-    // The freed slot 1 was backfilled onto the adopted look so proj cannot
-    // take it either while the adopted look is still running.
+    assert_eq!(acquired.load(Ordering::SeqCst), 0);
     let proj_probe1 = File::create(slots_dir.join("1")).unwrap();
     assert!(
         proj_probe1.try_lock().is_err(),
         "slot 1 should be backfilled onto the adopted look"
     );
 
-    // Releasing slot 2 brings combined occupancy below max_jobs=2 so the new
-    // look can acquire slot 2.
     let _ = flock(&slot2, FlockOperation::Unlock);
     drop(slot2);
     let new_lease = t.join().unwrap();
     assert_eq!(acquired.load(Ordering::SeqCst), 1);
     assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
 
-    // Dropping the adopted lease immediately unlocks its backfilled slot 1.
     drop(adopted);
     proj_probe1
         .try_lock()
@@ -1024,4 +1029,166 @@ fn resumed_build_with_changed_recipe_stops_old_unit_and_runs_new_recipe() {
     assert!(s.started_specs[1].contains("new-recipe"));
     assert_eq!(s.stopped, vec![old_build_id.clone(), s.started[1].clone()]);
     assert!(s.loaded.is_empty());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_inflight_look(
+    cfg: &crate::Config,
+    records: &burrow_producer::records::Records,
+    inflight: &crate::inflight::InflightStore,
+    units: &ControlledUnits,
+    pr_num: u64,
+    look_id: &str,
+    head: &str,
+    against: &str,
+    req_key: String,
+) -> (String, String) {
+    use crate::inflight::{Inflight, InflightPhase};
+    use crate::look::{SPEC, Spec};
+    use burrow_producer::records::Target;
+    use burrow_producer::sign::Judgment as Kept;
+    use conary_github::flow::Revision;
+
+    let rec = records
+        .begin::<Kept>(Target {
+            repo: REPO.into(),
+            head: head.into(),
+            check: crate::producer::CHECK.into(),
+        })
+        .unwrap();
+    let look_dir = cfg.look(look_id);
+    fs::create_dir_all(&look_dir).unwrap();
+    let spec = Spec {
+        engine: "claude".into(),
+        repo: REPO.into(),
+        prompt: "Judge".into(),
+        model: "a-model".into(),
+        effort: Some("high".into()),
+    };
+    fs::write(look_dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+    fs::write(look_dir.join(ANSWER), b"").unwrap();
+    inflight
+        .write(&Inflight {
+            id: rec.id().to_owned(),
+            key: req_key,
+            record_id: rec.id().to_owned(),
+            repo: REPO.into(),
+            pr: pr_num,
+            revision: Revision {
+                head: head.into(),
+                base: "main".into(),
+                description: against.into(),
+            },
+            tree: super::TREE.into(),
+            generation: 1,
+            offer_engine: "claude".into(),
+            offer_models: burrow_producer::jobs::offered(&cfg.settings, &cfg.role)
+                .unwrap()
+                .models,
+            phase: InflightPhase::Looking {
+                look_id: look_id.into(),
+                engine: "claude".into(),
+                spec,
+                built: Vec::new(),
+            },
+        })
+        .unwrap();
+    units.state.0.lock().unwrap().loaded.push(look_id.into());
+    (rec.id().to_owned(), look_id.to_owned())
+}
+
+#[test]
+fn restarting_with_lowered_parallel_adopts_up_to_cap_and_stops_excess_looks() {
+    use crate::inflight::{InflightStore, request_key};
+    use burrow_producer::records::Records;
+
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _s1 = File::create(slots_dir.join("1")).unwrap();
+    let _s2 = File::create(slots_dir.join("2")).unwrap();
+
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir.clone());
+    cfg.parallel = 1;
+    cfg.max_jobs = Some(2);
+
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let req_key = request_key(&req).unwrap();
+    let records = Records::open(&cfg.state.join("records")).unwrap();
+    let inflight = InflightStore::open(&cfg.state.join("inflight")).unwrap();
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-cap-1"));
+    let head = r.w.with(|p| p.head.clone());
+    let against = r.w.against();
+
+    let mut seeded = [
+        seed_inflight_look(
+            &cfg, &records, &inflight, &units, 5, "aaaa1111", &head, &against, req_key,
+        ),
+        seed_inflight_look(
+            &cfg,
+            &records,
+            &inflight,
+            &units,
+            6,
+            "bbbb2222",
+            &head,
+            &against,
+            "other-pr-key".into(),
+        ),
+    ];
+    seeded.sort_by(|a, b| a.0.cmp(&b.0));
+    let (kept_id, kept_look) = seeded[0].clone();
+    let (dropped_id, dropped_look) = seeded[1].clone();
+
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let looks = Looks::new(
+        cfg.clone(),
+        read(&r.w),
+        BTreeMap::from([("claude".into(), Box::new(units.clone()) as Box<dyn Units>)]),
+        Box::new(Builds::new(cfg.clone())),
+        dial,
+    )
+    .unwrap();
+    let p = Producer::new(
+        cfg.clone(),
+        read(&r.w),
+        github(&r.w),
+        Box::new(looks),
+        Signer::for_tests(PRODUCER, SECRET),
+        seal(),
+    )
+    .unwrap();
+
+    // Reconcile under parallel=1: keeps only the lowest-id look, withdraws the
+    // excess look's uncommitted record (1 finished), stops its unit, and
+    // cleans up its state.
+    assert_eq!(p.reconcile().unwrap(), 1);
+    assert_eq!(p.adopted_len(), 1);
+    assert_eq!(units.loaded().unwrap(), vec![kept_look.clone()]);
+    assert!(
+        units
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .stopped
+            .contains(&dropped_look)
+    );
+    assert!(cfg.look(&kept_look).is_dir());
+    assert!(!cfg.look(&dropped_look).exists());
+    assert!(
+        cfg.state
+            .join("inflight")
+            .join(format!("{kept_id}.json"))
+            .exists()
+    );
+    assert!(
+        !cfg.state
+            .join("inflight")
+            .join(format!("{dropped_id}.json"))
+            .exists()
+    );
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 1);
 }

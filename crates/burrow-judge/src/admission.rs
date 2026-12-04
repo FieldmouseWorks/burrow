@@ -530,6 +530,33 @@ impl SlotState {
         None
     }
 
+    fn try_reserve_slot(
+        &mut self,
+        jobs_dir: Option<&Path>,
+        parallel: usize,
+        max_jobs: usize,
+    ) -> Option<Option<HeldSlot>> {
+        if self.active >= parallel || self.active >= max_jobs {
+            return None;
+        }
+        match jobs_dir {
+            None => Some(None),
+            Some(dir) => {
+                let probe = match self.backfill_unbacked(dir, max_jobs) {
+                    Some((existing, busy)) => ProjSlotAttempt::NoneAvailable { existing, busy },
+                    None => try_reserve_proj_slot(dir, max_jobs),
+                };
+                match probe {
+                    ProjSlotAttempt::Reserved(held) => Some(Some(held)),
+                    ProjSlotAttempt::NoneAvailable { existing, busy } => {
+                        let total = busy + self.unbacked_leases.len();
+                        (existing < max_jobs && total < max_jobs).then_some(None)
+                    }
+                }
+            }
+        }
+    }
+
     fn record_lease(&mut self, slot: Option<HeldSlot>) -> (u64, LeaseSlot) {
         let id = self.next_lease_id;
         self.next_lease_id += 1;
@@ -574,23 +601,19 @@ impl SlotGate {
         }
     }
 
-    /// Reserve a slot immediately for a re-adopted live look (taking a kernel
-    /// `flock` on a free `proj` slot file when available) so restarted
-    /// producers never exceed concurrency caps while adopted looks still run.
-    pub fn reserve_adopted(self: &Arc<Self>) -> SlotLease {
-        let slot = self.jobs_dir.as_deref().and_then(|dir| {
-            match try_reserve_proj_slot(dir, self.max_jobs) {
-                ProjSlotAttempt::Reserved(held) => Some(held),
-                ProjSlotAttempt::NoneAvailable { .. } => None,
-            }
-        });
+    /// Try to reserve a slot for a re-adopted live look while strictly
+    /// enforcing the current `parallel` and `max_jobs` (`proj` slot) caps.
+    /// Returns `None` when adopting another look would exceed either limit, so
+    /// startup reconciliation stops excess surviving looks cleanly.
+    pub fn try_reserve_adopted(self: &Arc<Self>) -> Option<SlotLease> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = s.try_reserve_slot(self.jobs_dir.as_deref(), self.parallel, self.max_jobs)?;
         let (id, handle) = s.record_lease(slot);
-        SlotLease {
+        Some(SlotLease {
             gate: Arc::clone(self),
             id,
             slot: handle,
-        }
+        })
     }
 
     /// Acquire a look slot in FIFO order, backfilling any unbacked adopted
@@ -626,36 +649,18 @@ impl SlotGate {
             repo_admitted(settings, repo)?;
             usage_admitted(usage_holds, meters, engine, now_secs())?;
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let at_front = s.line.front() == Some(&ticket);
-            if at_front && s.active < self.parallel && s.active < self.max_jobs {
-                let reserved = match self.jobs_dir.as_deref() {
-                    None => Some(None),
-                    Some(dir) => {
-                        let probe = match s.backfill_unbacked(dir, self.max_jobs) {
-                            Some((existing, busy)) => {
-                                ProjSlotAttempt::NoneAvailable { existing, busy }
-                            }
-                            None => try_reserve_proj_slot(dir, self.max_jobs),
-                        };
-                        match probe {
-                            ProjSlotAttempt::Reserved(held) => Some(Some(held)),
-                            ProjSlotAttempt::NoneAvailable { existing, busy } => {
-                                let total = busy + s.unbacked_leases.len();
-                                (existing < self.max_jobs && total < self.max_jobs).then_some(None)
-                            }
-                        }
-                    }
-                };
-                if let Some(slot) = reserved {
-                    s.line.pop_front();
-                    let (id, handle) = s.record_lease(slot);
-                    self.changed.notify_all();
-                    return Ok(SlotLease {
-                        gate: Arc::clone(self),
-                        id,
-                        slot: handle,
-                    });
-                }
+            if s.line.front() == Some(&ticket)
+                && let Some(slot) =
+                    s.try_reserve_slot(self.jobs_dir.as_deref(), self.parallel, self.max_jobs)
+            {
+                s.line.pop_front();
+                let (id, handle) = s.record_lease(slot);
+                self.changed.notify_all();
+                return Ok(SlotLease {
+                    gate: Arc::clone(self),
+                    id,
+                    slot: handle,
+                });
             }
             let now = Instant::now();
             if now >= until {

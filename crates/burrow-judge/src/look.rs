@@ -851,15 +851,21 @@ impl Judges for Looks {
                     return Ok(false);
                 }
                 let state = engine_units.inspect(look_id)?;
-                let gate = match state {
-                    UnitState::Running => Some(
-                        Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
-                            .map_err(|e| format!("re-open gate for look {look_id}: {e}"))?,
-                    ),
-                    UnitState::Finished(Ended::Exited(0)) => None,
-                    UnitState::Finished(_) => return Ok(false),
+                if !matches!(
+                    state,
+                    UnitState::Running | UnitState::Finished(Ended::Exited(0))
+                ) {
+                    return Ok(false);
+                }
+                let Some(lease) = self.slots.try_reserve_adopted() else {
+                    return Ok(false);
                 };
-                let lease = self.slots.reserve_adopted();
+                let gate = matches!(state, UnitState::Running)
+                    .then(|| {
+                        Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
+                            .map_err(|e| format!("re-open gate for look {look_id}: {e}"))
+                    })
+                    .transpose()?;
                 let vacated = Arc::new(AtomicBool::new(false));
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.adopted
