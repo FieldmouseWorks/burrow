@@ -4,7 +4,6 @@ use burrow_producer::egress::{Dial, Gate};
 use conary_core::plugin::Executed;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 fn sample_spec() -> Spec {
@@ -471,7 +470,7 @@ fn worker_look_bridges_gate_sets_env_and_refuses_token_leak() {
     fs::write(dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
     let ans_path = dir.join(ANSWER);
     fs::write(&ans_path, b"").unwrap();
-    fs::set_permissions(&ans_path, fs::Permissions::from_mode(0o660)).unwrap();
+    burrow_test::permissions(&ans_path, 0o660);
 
     let echo_dial: Dial = Arc::new(|_host: &str| {
         let listener = TcpListener::bind("127.0.0.1:0")?;
