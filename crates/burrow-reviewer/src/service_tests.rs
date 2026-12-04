@@ -20,6 +20,7 @@ struct MockGhState {
     issue_comments: BTreeMap<String, Vec<Value>>,
     posts: Vec<(String, Value)>,
     next_id: u64,
+    prepublish_hook: Option<(String, Box<dyn FnOnce() + Send>)>,
 }
 
 impl MockGhState {
@@ -101,14 +102,23 @@ impl Api for SharedGh {
         body: Option<&Value>,
         accept: Option<&str>,
     ) -> Result<burrow_github::Response, Failed> {
-        let (status, val) = {
+        let (status, val, hook) = {
             let mut st = self.state.lock().unwrap();
+            let hook =
+                if method == "GET" && st.prepublish_hook.as_ref().is_some_and(|(p, _)| path == p) {
+                    st.prepublish_hook.take().map(|(_, cb)| cb)
+                } else {
+                    None
+                };
             let res = st.handle(method, path, body);
             if method == "POST" {
                 self.notify.notify_all();
             }
-            res
+            (res.0, res.1, hook)
         };
+        if let Some(cb) = hook {
+            cb();
+        }
         let mut f = Fake::default();
         f.on(method, path, vec![ok(status, val, &[])]);
         f.request(method, path, body, accept)
@@ -1117,4 +1127,107 @@ fn service_reconcile_defers_pending_post_while_paused_until_unpaused() {
     assert!(!pending_file.exists());
     assert!(!q_file.exists());
     assert!(h.units_log.lock().unwrap().runs.is_empty());
+}
+
+#[test]
+fn service_skips_publish_when_superseded_during_prepublish_checks() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    // 1. Direct pre-publish check with cancel=true skips posting and writes no PendingPost.
+    let cancel = AtomicBool::new(true);
+    let ask = QueuedAsk {
+        id: "q01".into(),
+        repo: "acme/widget".into(),
+        pr: 1,
+        head: h.head1_sha.clone(),
+        round: 1,
+        since: None,
+        priority: 2,
+        enqueued_ns: 1,
+    };
+    let outcome = h
+        .svc
+        .publish_look(
+            &ask,
+            "look01".into(),
+            Answer {
+                findings: vec![],
+                summary: "Should not post".into(),
+            },
+            &[crate::files::File {
+                name: "lib.rs".into(),
+                right: BTreeSet::from([1]),
+                left: BTreeSet::new(),
+            }],
+            &cancel,
+        )
+        .unwrap();
+    assert!(matches!(outcome, ExecuteOutcome::Done));
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+
+    // 2. Race window: round 2 supersedes round 1 on the SAME head while round 1
+    //    is inside publish_look reading latest_ids -> stale round 1 skips publish
+    //    and only round 2 posts.
+    let svc_hook = Arc::clone(&h.svc);
+    let head = h.head1_sha.clone();
+    let settings_hook = h.cfg.settings.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1/reviews?per_page=100".into(),
+        Box::new(move || {
+            settings_hook
+                .command(&["role".into(), "review".into(), "claude".into()], "test")
+                .unwrap();
+            assert!(
+                svc_hook
+                    .enqueue(AskRequest {
+                        repo: "acme/widget".into(),
+                        pr: 1,
+                        head: head.clone(),
+                        round: 2,
+                        since: Some(head),
+                    })
+                    .accepted
+            );
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    wait_posts(&h, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.svc.queue.lock().unwrap().running.is_empty()
+        || !h.svc.queue.lock().unwrap().pending.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+
+    let st = h.gh_state.lock().unwrap();
+    assert_eq!(st.posts.len(), 1);
+    assert!(st.posts[0].0.ends_with("/comments"));
+    assert!(
+        st.posts[0].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("Clean after fix.")
+    );
 }

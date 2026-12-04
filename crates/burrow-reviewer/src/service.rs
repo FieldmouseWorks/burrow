@@ -642,7 +642,11 @@ impl Service {
             ));
         }
 
-        self.publish_look(ask, look_id, looked.answer, &files)
+        self.publish_look(ask, look_id, looked.answer, &files, cancel)
+    }
+
+    fn cancelled(&self, cancel: &AtomicBool) -> bool {
+        cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst)
     }
 
     fn publish_look(
@@ -651,7 +655,11 @@ impl Service {
         look_id: String,
         answer: crate::answer::Answer,
         files: &[crate::files::File],
+        cancel: &AtomicBool,
     ) -> Result<ExecuteOutcome, String> {
+        if self.cancelled(cancel) {
+            return Ok(ExecuteOutcome::Done);
+        }
         let plan = post::plan(&ask.head, &answer, files)
             .map_err(|u| format!("unplanned answer: {u:?}"))?;
 
@@ -662,6 +670,9 @@ impl Service {
         }
         let (before_review_id, before_comment_id) =
             github::latest_ids(&mut *api, &ask.repo, ask.pr)?;
+        if self.cancelled(cancel) {
+            return Ok(ExecuteOutcome::Done);
+        }
         if !self.can_work_on(&ask.repo) {
             return Ok(ExecuteOutcome::Parked);
         }
@@ -679,6 +690,10 @@ impl Service {
         };
         let pending_path = pending.write(&self.cfg.state.join("posting"))?;
         let _ = fs::remove_file(self.queue_path(&ask.id));
+        if self.cancelled(cancel) {
+            let _ = fs::remove_file(&pending_path);
+            return Ok(ExecuteOutcome::Done);
+        }
         if !self.can_work_on(&ask.repo) {
             self.has_deferred_posts.store(true, Ordering::SeqCst);
             return Ok(ExecuteOutcome::Done);
