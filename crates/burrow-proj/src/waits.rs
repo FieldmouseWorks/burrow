@@ -345,14 +345,21 @@ fn live(cfg: &Config, id: &str, up: Option<&std::collections::HashSet<String>>) 
     let maybe = up.map_or_else(
         || crate::systemd::active(cfg, &unit),
         |up| up.contains(&unit),
-    ) || crate::record::awaiting(&job)
-        || job.turns().is_some_and(|n| {
-            job.retry_pending(&n) || crate::github_quota::reset(&job, &n).is_some()
-        });
+    ) || may_wait(&job);
     maybe
         && job
             .facts()
             .is_some_and(|f| !f.stopped && job_wait(cfg, &f).is_some())
+}
+
+/// Whether a job may have a wait with no unit up: it awaits something, or
+/// its turn waits on a retry or a GitHub quota reset. The live jobs' index
+/// keeps every such job (crate::live), and [`rewatch_all`] looks for it there.
+pub(crate) fn may_wait(job: &Job) -> bool {
+    crate::record::awaiting(job)
+        || job
+            .turns()
+            .is_some_and(|n| job.retry_pending(&n) || crate::github_quota::reset(job, &n).is_some())
 }
 
 /// [`rewatch`] in the background, never waited for: the watchdog's lock, or

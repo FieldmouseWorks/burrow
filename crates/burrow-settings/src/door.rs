@@ -361,6 +361,53 @@ mod tests {
         );
     }
 
+    /// What the door's 30s timer costs while nothing changes (burrow#1693):
+    /// one conditional GET a pass, answered "not modified" at no quota, and
+    /// nothing read past it or written.
+    #[test]
+    fn an_idle_pass_is_one_not_modified_answer_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DoorConfig {
+            repo: "sam/box".into(),
+            label: "settings".into(),
+            authors: vec![burrow_github::fake::author("sam")],
+            state: dir.path().join("door"),
+            settings: Config {
+                overlay: dir.path().join("overlay.json"),
+                pipeline: dir.path().join("pipeline.json"),
+                ..Default::default()
+            },
+        };
+        let mut gh = Fake::default();
+        gh.on(
+            "GET",
+            "repos/sam/box/issues",
+            vec![
+                ok(200, json!([]), &[("etag", "W/\"one\"")]),
+                ok(304, serde_json::Value::Null, &[]),
+                ok(304, serde_json::Value::Null, &[]),
+            ],
+        );
+        pass(&mut gh, &cfg).unwrap();
+        let listed = cfg.state.join("listed.json");
+        let kept = fs::read(&listed).unwrap();
+        let stamp = fs::metadata(&listed).unwrap().modified().unwrap();
+        for _ in 0..2 {
+            pass(&mut gh, &cfg).unwrap();
+        }
+        assert_eq!(gh.asked("GET").len(), 3, "one GET a pass, no other page");
+        for method in ["POST", "PATCH", "PUT", "DELETE"] {
+            assert!(gh.asked(method).is_empty(), "an idle pass asks no {method}");
+        }
+        assert_eq!(fs::read(&listed).unwrap(), kept);
+        assert_eq!(fs::metadata(&listed).unwrap().modified().unwrap(), stamp);
+        assert!(!cfg.settings.overlay.exists(), "nor changes the settings");
+        assert!(
+            !cfg.settings.reconcile_wake().exists(),
+            "nor wakes the policy"
+        );
+    }
+
     #[test]
     fn a_pr_handed_to_the_steward_is_refused() {
         // The steward is gone (burrow#1310): even its authors' ask hands

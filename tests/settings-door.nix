@@ -78,7 +78,7 @@ in pkgs.testers.runNixOSTest {
     machine.fail("burrow-settings /etc/settings-tracked allows sam/new")
     machine.succeed("touch /var/lib/settings-fixture/pause /var/lib/settings-fixture/limited")
     machine.succeed("systemctl start burrow-settings-door.service")
-    machine.succeed("test $(systemctl show -P Result burrow-settings-door.service) = success; test -s /var/lib/burrow/settings-door/wake.json")
+    machine.succeed("test $(systemctl show -P Result burrow-settings-door.service) = success; test -s /var/lib/burrow/settings-door-wake/wake.json")
     machine.succeed("burrow-settings /etc/settings-tracked allows sam/code")
     machine.succeed("rm /var/lib/settings-fixture/limited")
     machine.wait_until_fails("burrow-settings /etc/settings-tracked allows sam/code", timeout=90)

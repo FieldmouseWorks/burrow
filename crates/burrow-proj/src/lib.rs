@@ -181,6 +181,7 @@ pub mod held;
 pub mod host_jobs;
 pub mod inbox;
 pub mod job;
+mod live;
 pub mod pick;
 pub mod planning;
 pub mod probe;
@@ -358,3 +359,4 @@ mod policy_scale_tests;
 mod regression_569;
 
 pub mod policy;
+mod policy_wake;

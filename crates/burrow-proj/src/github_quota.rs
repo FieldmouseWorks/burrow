@@ -191,6 +191,9 @@ pub(crate) fn park(job: &Job, due: i64) -> Result<(), String> {
     crate::record::mark(job, Marker::Await)
         .write(format!("{LIMIT}\t{}\t{due}\n", now()))
         .map_err(|e| e.to_string())?;
+    // Held open now, whether or not its turn's unit is up: the policy's
+    // to look after (crate::live), after the hold is written.
+    crate::live::track(job.cfg, job.id);
     crate::ask::clear(job);
     crate::ask::clear_declaration(job)?;
     Ok(())

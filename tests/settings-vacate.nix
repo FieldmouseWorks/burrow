@@ -65,7 +65,12 @@ in pkgs.testers.runNixOSTest {
         paths = machine.succeed("systemctl show -P Paths burrow-settings-reconcile.path")
         assert "/run/current-system" not in paths, paths
         assert "multi-user.target" in machine.succeed("systemctl show -P WantedBy burrow-settings-reconcile.service").split()
-        machine.succeed("systemctl stop burrow-settings-reconcile.timer burrow-settings-reconcile.path burrow-settings-reconcile.service")
+        # No clock runs it (burrow#1693): a settings change leaves a wake the
+        # pass removes, so one made as a pass ends starts the next.
+        assert "reconcile.wake" in paths, paths
+        machine.fail("systemctl cat burrow-settings-reconcile.timer")
+        assert "/data/dev/jobs/.policy-wake" in dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P Paths proj-policy.path")
+        machine.succeed("systemctl stop burrow-settings-reconcile.path burrow-settings-reconcile.service")
         dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop proj-policy.service")
         machine.succeed("install -d -o dev -g dev /data/dev/jobs")
         machine.succeed("systemd-run --unit=policy-lock --uid=dev -- ${pkgs.util-linux}/bin/flock /data/dev/jobs/.policy.lock ${pkgs.runtimeShell} -c '${pkgs.coreutils}/bin/touch /tmp/policy-locked; exec ${pkgs.coreutils}/bin/sleep infinity'")
@@ -83,7 +88,7 @@ in pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ActiveState proj-policy.service | grep -x inactive", timeout=30)
         machine.succeed("test $(systemctl show -P Result burrow-settings-reconcile.service) = success")
         assert dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P Result proj-policy.service") == "success"
-        machine.succeed("systemctl start burrow-settings-reconcile.path burrow-settings-reconcile.timer")
+        machine.succeed("systemctl start burrow-settings-reconcile.path")
     def state(j):
         return dev("proj state " + j)
     def eventually(j, expected):
@@ -162,5 +167,29 @@ in pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /data/dev/jobs/"+j+"/session")==sessions[j]
     assert dev("proj state "+ask)=="done" and "[asks]" in dev("proj status 100")
     assert machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")[0]==awaiting[0]
+    # A scope's end releases what it held with no clock but its own: the
+    # one-shot the pass books for it.
+    until=int(machine.succeed("date +%s"))+20
+    dev("settings pipeline "+str(until))
+    scoped=dev("proj run "+opts+"ib fixture-finish")
+    eventually(scoped,"parked")
+    machine.succeed("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user list-timers --all --no-legend 'proj-policy-expiry-*' | grep -q proj-policy-expiry-"+str(until))
+    eventually(scoped,"done")
+    # Idle, at `jobs` and at `off`: nothing starts either policy unit, and
+    # no retry is booked (burrow#1693).
+    def starts():
+        system = machine.succeed("systemctl show -P ExecMainStartTimestampMonotonic burrow-settings-reconcile.service").strip()
+        user = dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ExecMainStartTimestampMonotonic proj-policy.service")
+        return (system, user)
+    for level in ["jobs", "off"]:
+        if level == "off":
+            dev("settings pipeline off")
+        machine.wait_until_succeeds("test $(systemctl show -P ActiveState burrow-settings-reconcile.service) = inactive", timeout=30)
+        machine.wait_until_succeeds("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ActiveState proj-policy.service | grep -qx inactive", timeout=30)
+        machine.sleep(5)
+        before = starts()
+        machine.sleep(60)
+        assert starts() == before, (level, before, starts())
+        machine.fail("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user list-timers --all --no-legend 'proj-policy-retry-*' | grep -q proj-policy-retry")
   '';
 }
