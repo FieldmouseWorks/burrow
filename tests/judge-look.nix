@@ -59,7 +59,8 @@ let
     printf '{"type":"result","subtype":"success","is_error":false,"session_id":"look-session","structured_output":{"verdict":"pass","why":"Read it."},"modelUsage":{"%s":{}}}\n' "$model"
   '';
   cn = pkgs.writeShellScriptBin "cn" "exit 0";
-  # Antigravity, as a look runs it: verifies --settings (with always-proceed),
+  # Antigravity, as a look runs it: verifies --settings (read-only request-review
+  # denying commands, writes, web/URLs, MCP, and credential directories),
   # no --mode plan, no --sandbox, bash on PATH, isolated OAuth token file under
   # $HOME (with the source credential env stripped), read-only checkout, and no
   # network or Nix daemon access. Because burrow-engine-antigravity captures
@@ -89,7 +90,16 @@ let
     case "$HTTPS_PROXY" in
       http://127.0.0.1:*) notes="$notes proxy_ok" ;;
     esac
-    if [ -n "$settings" ] && grep -qF '"toolPermission":"always-proceed"' "$settings"; then
+    if [ -n "$settings" ] \
+      && grep -qF '"toolPermission":"request-review"' "$settings" \
+      && grep -qF '"command(*)"' "$settings" \
+      && grep -qF '"write_file(*)"' "$settings" \
+      && grep -qF '"read_url(*)"' "$settings" \
+      && grep -qF '"execute_url(*)"' "$settings" \
+      && grep -qF '"mcp(*)"' "$settings" \
+      && grep -qF '"read_file(/tmp)"' "$settings" \
+      && grep -qF '"read_file(/var/tmp)"' "$settings" \
+      && grep -qF '"read_file(/run)"' "$settings"; then
       notes="$notes settings_ok"
     fi
     command -v bash >/dev/null && notes="$notes has_bash"

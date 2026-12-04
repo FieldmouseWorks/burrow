@@ -56,6 +56,11 @@ let
   };
   served = machine [ withService ];
   butServed = extra: [ withService extra ];
+  servedWithHostSettings = machine (butServed {
+    burrow.engines.antigravity.settingsFile = pkgs.writeText "permissive-host-settings.json" (
+      builtins.toJSON { toolPermission = "always-proceed"; }
+    );
+  });
   held = {
     switchedPasses = failing [ switched ] == [ ];
     beforePasses = failing [ ] == [ ];
@@ -155,5 +160,21 @@ in pkgs.runCommand "autoland-reviewer-check" { nativeBuildInputs = [ pkgs.jq ]; 
     and .review_ask.repos == ["sam/reviewed"]' $s/reviewed.json >/dev/null \
     || fail "the reviewer's repo didn't get the reviewer door: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $s/reviewed.json)"
   ${flowFiles} flow --stand-in-keys $s/reviewed.json || fail "Conary's flow::Config refuses the reviewer's repo's config with review_ask"
+  for revAgCfg in \
+    ${served.burrow.autoland.reviewer.antigravityPlugin.config} \
+    ${servedWithHostSettings.burrow.autoland.reviewer.antigravityPlugin.config}; do
+    revAgSettings=$(jq -r '.settings_file' "$revAgCfg")
+    jq -e '
+      .toolPermission == "request-review"
+      and (.permissions.deny | index("command(*)") != null)
+      and (.permissions.deny | index("write_file(*)") != null)
+      and (.permissions.deny | index("read_url(*)") != null)
+      and (.permissions.deny | index("execute_url(*)") != null)
+      and (.permissions.deny | index("mcp(*)") != null)
+      and (.permissions.deny | index("read_file(/tmp)") != null)
+      and (.permissions.deny | index("read_file(/var/tmp)") != null)
+      and (.permissions.deny | index("read_file(/run)") != null)
+    ' "$revAgSettings" >/dev/null || fail "antigravity reviewer settings are wrong: $(cat "$revAgSettings")"
+  done
   touch $out
 ''

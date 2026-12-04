@@ -67,13 +67,26 @@
           lib.getExe agCfg.package
         else
           null;
-      defaultAgSettingsFile = pkgs.writeText "burrow-antigravity-${antigravityVariant}-settings.json" (
+      # Isolated PR looks are read-only file inspections (matching Claude's
+      # `Read,Grep,Glob` restriction): fail closed on any non-workspace or new
+      # tool (`request-review`), deny every command, write, web/URL, and MCP
+      # tool so untrusted PR text cannot execute commands or exfiltrate the
+      # login through `HTTPS_PROXY`, and deny `read_file` on `/tmp`, `/var/tmp`,
+      # and `/run` where the materialized `$HOME` login token and systemd
+      # credentials live.
+      lookAgSettingsFile = pkgs.writeText "burrow-antigravity-${antigravityVariant}-settings.json" (
         builtins.toJSON {
-          toolPermission = "always-proceed";
+          toolPermission = "request-review";
           permissions = {
             deny = [
-              "command(systemctl)"
-              "command(sudo systemctl)"
+              "command(*)"
+              "write_file(*)"
+              "read_url(*)"
+              "execute_url(*)"
+              "mcp(*)"
+              "read_file(/tmp)"
+              "read_file(/var/tmp)"
+              "read_file(/run)"
             ];
           };
         }
@@ -87,17 +100,11 @@
           credential_mode = agCfg.credentialMode or "home-file";
           credential_home_path =
             agCfg.credentialHomePath or ".gemini/antigravity-cli/antigravity-oauth-token";
-          settings_file =
-            if (agCfg.settingsFile or null) != null then
-              agCfg.settingsFile
-            else
-              defaultAgSettingsFile;
-          # Headless look runs disable slash commands (`--mode plan` is ignored
-          # with a warning when slash commands are disabled and falls back to
-          # `request-review`, which aborts the turn on the first tool call).
-          # The look systemd unit itself provides OS-level isolation (`DynamicUser`,
-          # `PrivateNetwork`, read-only checkout, no Nix daemon), so Antigravity's
-          # nested `--sandbox` (which cannot resolve NixOS `bash` on PATH) is off.
+          settings_file = lookAgSettingsFile;
+          # Look runs are strictly read-only (`lookAgSettingsFile` denies
+          # commands, writes, web/URLs, MCP, and credential-dir reads) and run
+          # inside an isolated `RootDirectory`, `DynamicUser`, `PrivateNetwork`,
+          # and read-only checkout, so Antigravity's nested `--sandbox` stays off.
           mode = null;
           dangerously_skip_permissions = false;
           sandbox = false;
@@ -154,11 +161,7 @@
       lookUnitNames = map (name: "${lookUnitPrefix}-${name}") (lib.attrNames allEngines);
 
       extraRoFiles =
-        lib.optionals (agBinary != null && !(lib.hasPrefix "/nix/store/" agBinary)) [ agBinary ]
-        ++ lib.optionals (
-          (agCfg.settingsFile or null) != null
-          && !(lib.hasPrefix "/nix/store/" agCfg.settingsFile)
-        ) [ agCfg.settingsFile ];
+        lib.optionals (agBinary != null && !(lib.hasPrefix "/nix/store/" agBinary)) [ agBinary ];
 
       lookRoot = pkgs.runCommand "burrow-look-root-${serviceName}" { } ''
         mkdir -p \

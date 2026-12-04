@@ -211,8 +211,15 @@ pkgs.runCommand "autoland-judge-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   ' "$agCfg" >/dev/null || fail "antigravity judge config is wrong: $(cat "$agCfg")"
   agSettings=$(jq -r '.settings_file' "$agCfg")
   jq -e '
-    .toolPermission == "always-proceed"
-    and (.permissions.deny | index("command(systemctl)") != null)
+    .toolPermission == "request-review"
+    and (.permissions.deny | index("command(*)") != null)
+    and (.permissions.deny | index("write_file(*)") != null)
+    and (.permissions.deny | index("read_url(*)") != null)
+    and (.permissions.deny | index("execute_url(*)") != null)
+    and (.permissions.deny | index("mcp(*)") != null)
+    and (.permissions.deny | index("read_file(/tmp)") != null)
+    and (.permissions.deny | index("read_file(/var/tmp)") != null)
+    and (.permissions.deny | index("read_file(/run)") != null)
   ' "$agSettings" >/dev/null || fail "antigravity judge settings are wrong: $(cat "$agSettings")"
   touch $out
 ''
