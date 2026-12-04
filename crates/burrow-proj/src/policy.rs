@@ -249,6 +249,9 @@ pub fn mark(job: &Job, state: &str, mut first: bool, wait: Option<&str>) -> Resu
         &serde_json::to_string(&record).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // After the park: a pass that takes the job out of its index before
+    // this then sees the park, and one after it sees the job put back.
+    crate::live::track(job.cfg, job.id);
     wake(job.cfg);
     Ok(())
 }
@@ -278,7 +281,20 @@ fn refresh(job: &Job, _held: &crate::held::Held, wait: &str) -> Result<(), Strin
 
 /// Runs in its own independent unit, so vacating the caller cannot kill the
 /// reconciler. All records are committed before stopping any process group.
+/// Always a pass: for a caller that may have freed capacity no wake says
+/// (an inbox pass, as it ends).
 pub fn reconcile(cfg: &Config) -> Result<(), String> {
+    run(cfg, true)
+}
+
+/// `proj _policy`, which its units start on each wake, boot and switch
+/// ([`crate::policy_wake`]): a pass, unless none was woken and nothing it
+/// reads changed since the last that finished.
+pub fn reconcile_woken(cfg: &Config) -> Result<(), String> {
+    run(cfg, false)
+}
+
+fn run(cfg: &Config, mut woken: bool) -> Result<(), String> {
     fs::create_dir_all(&cfg.jobs).map_err(|e| e.to_string())?;
     let lock = fs::File::options()
         .create(true)
@@ -288,11 +304,27 @@ pub fn reconcile(cfg: &Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     loop {
+        // The wakes first, then what they say changed: one raised from here
+        // on ends this pass with a changed generation, or starts the next.
+        woken |= crate::policy_wake::take(cfg);
         let before = generation(cfg)?;
-        reconcile_pass(cfg, &before)?;
+        if !woken && crate::policy_wake::idle(cfg, &read_policy(&before))? {
+            // The scope's one-shot doesn't outlive the user's manager, whose
+            // restart starts this with nothing changed: booked again if gone.
+            return crate::policy_wake::arm_expiry(cfg);
+        }
+        // A pass that fails partway leaves the next one nothing to skip.
+        crate::policy_wake::unsettle(cfg)?;
+        let deferred = reconcile_pass(cfg, &before)?;
         if before == generation(cfg)? {
+            if deferred {
+                crate::policy_wake::retry(cfg)?;
+            } else {
+                crate::policy_wake::settled(cfg, &read_policy(&before))?;
+            }
             return Ok(());
         }
+        woken = true;
     }
 }
 
@@ -307,7 +339,12 @@ fn overlay(cfg: &Config) -> Result<Vec<u8>, String> {
     }
 }
 
-type Generation = (Vec<u8>, Level, Option<i64>, Option<String>);
+type Generation = (Vec<u8>, Level, Option<i64>, bool);
+
+/// What a [`Generation`] says of the policy, its wake left out.
+fn read_policy(generation: &Generation) -> (&[u8], &str, Option<i64>) {
+    (&generation.0, generation.1.name(), generation.2)
+}
 
 fn generation(cfg: &Config) -> Result<Generation, String> {
     Ok((
@@ -320,60 +357,61 @@ fn generation(cfg: &Config) -> Result<Generation, String> {
         cfg.settings
             .as_ref()
             .and_then(|s| s.scope_until().ok().flatten()),
-        read(&cfg.jobs.join(".policy-wake")),
+        // A wake since the pass took them: something it read may have moved.
+        crate::policy_wake::raised(cfg),
     ))
 }
 
-fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), String> {
-    let mut ids: Vec<_> = fs::read_dir(&cfg.jobs)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    ids.sort_by_key(|id| read(&path(&Job::new(cfg, id), "order")).unwrap_or_else(|| id.clone()));
+/// One pass over the live jobs ([`crate::live`]): whether it left work no
+/// event will say it can finish.
+fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<bool, String> {
     // One look at which job units are up, not one per job: a denied job
     // with nothing up and nothing held has nothing to vacate. Taken after
     // this pass's generation, so a unit started under an earlier policy is
-    // either listed here or ends this pass with a changed generation.
+    // either listed here or ends this pass with a changed generation; one
+    // that starts after it finds itself denied and wakes the next
+    // (`turn::exec`).
     let up =
         systemd::up(cfg, "proj-*.service").ok_or("could not list the job units that are up")?;
+    let mut ids: Vec<_> = crate::live::candidates(cfg, &up)
+        .map_err(|e| format!("could not list the live jobs: {e}"))?
+        .into_iter()
+        .collect();
+    ids.sort_by_key(|id| read(&path(&Job::new(cfg, id), "order")).unwrap_or_else(|| id.clone()));
+    // The policy, read once for the pass: every job judged by the same one.
+    let level = level(cfg.settings.as_ref());
+    let policy = cfg.settings.as_ref().map(burrow_settings::Config::snapshot);
+    let decide = |repo: &str| match &policy {
+        Some(Ok(snapshot)) => Ok(snapshot.decision(repo)),
+        Some(Err(e)) => Err(e.clone()),
+        None => Err(String::new()),
+    };
     let mut errors = Vec::new();
+    let mut deferred = false;
     for id in ids {
         let job = Job::new(cfg, &id);
         let was = parked(&job);
-        if let Err(error) = reconcile_job(cfg, &id, release_generation, &up) {
-            errors.push(format!("{id}: {error}"));
+        match reconcile_job(
+            cfg,
+            &id,
+            release_generation,
+            &up,
+            denied_by(&job, level, decide),
+        ) {
+            Ok(left) => deferred |= left,
+            Err(error) => errors.push(format!("{id}: {error}")),
         }
         if parked(&job) != was {
             crate::record::noted(&job, "the policy's pass");
         }
+        crate::live::settle(cfg, &id, &up);
     }
     // What the watchdog watches, its waits as the policy leaves them: a job
     // it denied or parked drops out, and one it released rewatched itself.
     // Never every job there is, which would put back long-finished ones
     // whose waits were settled weeks ago.
-    crate::waits::rewatch_all(cfg);
-    if let Some(until) = cfg
-        .settings
-        .as_ref()
-        .and_then(|s| s.scope_until().ok().flatten())
-        && read(&cfg.jobs.join(".policy-expiry")).as_deref() != Some(&until.to_string())
-    {
-        let ok = systemd::systemd_run(cfg)
-            .args(["--quiet", "--collect"])
-            .arg(format!("--unit=proj-policy-expiry-{until}"))
-            .arg(format!("--on-active={}s", (until - now()).max(1)))
-            .arg("--timer-property=AccuracySec=1s")
-            .arg(&cfg.me)
-            .arg("_policy")
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return Err("could not schedule policy expiry".into());
-        }
-        swap(&cfg.jobs.join(".policy-expiry"), &until.to_string()).map_err(|e| e.to_string())?;
-    }
+    deferred |= !crate::waits::rewatch_all(cfg);
+    crate::policy_wake::arm_expiry(cfg)?;
     use std::hash::{Hash, Hasher};
     let mut generation = std::collections::hash_map::DefaultHasher::new();
     if let Some(settings) = &cfg.settings {
@@ -397,19 +435,22 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
         swap(&cfg.jobs.join(".policy-generation"), &generation).map_err(|e| e.to_string())?;
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(deferred)
     } else {
         Err(errors.join("; "))
     }
 }
 
+/// One job's part of a pass, `denied` as the pass judged it: whether it left
+/// work no event will say it can finish.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 fn reconcile_job(
     cfg: &Config,
     id: &str,
     release_generation: &Generation,
     up: &std::collections::HashSet<String>,
-) -> Result<(), String> {
+    denied: bool,
+) -> Result<bool, String> {
     let job = Job::new(cfg, id);
     if path(&job, "restoring").exists() && !parked(&job) && systemd::gone(cfg, &job.unit()) {
         let rec: Park =
@@ -424,18 +465,19 @@ fn reconcile_job(
         fs::rename(path(&job, "restoring"), path(&job, "park")).map_err(|e| e.to_string())?;
     }
     if job.turns().is_none() {
-        return Ok(());
+        return Ok(false);
     }
-    if denied(&job) {
+    let mut left = false;
+    if denied {
         if !parked(&job) && !up.contains(&job.unit()) && job.holds()?.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Activating and deactivating units can still hold descendants and
         // inherited locks; only a known gone unit has vacated.
         let active = !systemd::gone(cfg, &job.unit());
         if !parked(&job) {
             if !active && job.holds()?.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let state = job.state();
             let first = job.turns().is_some_and(|n| {
@@ -443,9 +485,11 @@ fn reconcile_job(
             });
             mark(&job, &state, first, Some(DENIED))?;
         } else if let Some(held) = job.try_lock().map_err(|e| e.to_string())? {
-            // A stop or a turn start holding it is changing the park; the
-            // next pass says what's left. Vacating never waits for either.
             refresh(&job, &held, DENIED)?;
+        } else {
+            // A stop or a turn start holding it is changing the park; a
+            // later pass says what's left. Vacating never waits for either.
+            left = waits_for(&job).as_deref() != Some(DENIED);
         }
         // stop kills the complete cgroup: inherited job, heavy and engine
         // locks are freed even when descendants ignored TERM.
@@ -463,13 +507,13 @@ fn reconcile_job(
         // generation. Otherwise an unpause mid-pass can release a later
         // job after an earlier one was already skipped under the old pause.
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         // Both can block; a policy change meanwhile ends this pass, and the
         // next one restarts from the front of the order.
         let held = job.lock().map_err(|e| e.to_string())?;
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         // Its place first, from files and the units that are up: a parked
         // job with nowhere to run isn't released this pass, so GitHub isn't
@@ -477,8 +521,10 @@ fn reconcile_job(
         // pass spent the installation's hourly allowance on jobs it couldn't
         // start (two thousand reads an hour with 127 parked).
         let capacity = crate::inbox::resumption::admission(cfg, &job)?;
+        // What frees its place wakes the policy: a turn's end, an unstick,
+        // an inbox pass as it ends.
         if let crate::inbox::resumption::Resume::Waiting(wait) = capacity {
-            return refresh(&job, &held, wait.says());
+            return refresh(&job, &held, wait.says()).map(|()| false);
         }
         match crate::inbox::enrollment::check(&job)? {
             crate::inbox::enrollment::Admission::Ready => (),
@@ -487,17 +533,19 @@ fn reconcile_job(
                 // park left by a stop interrupted before policy cleanup.
                 cancel(&job)?;
                 eprintln!("{message}");
-                return Ok(());
+                return Ok(false);
             }
         }
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         let mut rec: Park =
             serde_json::from_slice(&fs::read(path(&job, "park")).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         if !systemd::gone(cfg, &job.unit()) {
-            return Ok(());
+            // Its end wakes the policy (`proj _ended`); should it never
+            // come, a later pass tries again.
+            return Ok(true);
         }
         shift_waits(&job, &mut rec)?;
         swap(
@@ -548,7 +596,7 @@ fn reconcile_job(
             ["proj-watch".into(), "proj-inbox".into(), "autoland".into()],
         );
     }
-    Ok(())
+    Ok(left)
 }
 
 fn remove_places(cfg: &Config, id: &str) -> Result<(), String> {
@@ -623,21 +671,29 @@ pub(crate) fn earlier_pending(job: &Job) -> bool {
     let Ok(choice) = crate::engine::choice(job.cfg, job) else {
         return true;
     };
-    fs::read_dir(&job.cfg.jobs)
-        .into_iter()
+    // A restoration was a park first, so it's in the live index
+    // ([`crate::live`]); every folder only before that was ever seeded.
+    let ids = crate::live::indexed(job.cfg)
+        .ok()
         .flatten()
-        .flatten()
-        .any(|entry| {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if id == job.id || id.starts_with('.') {
-                return false;
-            }
-            let other = Job::new(job.cfg, &id);
-            path(&other, "restoring").exists()
-                && read(&path(&other, "order")).is_some_and(|earlier| earlier < order)
-                && !denied(&other)
-                && crate::engine::choice(job.cfg, &other).is_ok_and(|c| c.engine == choice.engine)
-        })
+        .unwrap_or_else(|| {
+            fs::read_dir(&job.cfg.jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
+    ids.into_iter().any(|id| {
+        if id == job.id || id.starts_with('.') {
+            return false;
+        }
+        let other = Job::new(job.cfg, &id);
+        path(&other, "restoring").exists()
+            && read(&path(&other, "order")).is_some_and(|earlier| earlier < order)
+            && !denied(&other)
+            && crate::engine::choice(job.cfg, &other).is_ok_and(|c| c.engine == choice.engine)
+    })
 }
 
 fn agent_command(cfg: &Config, verb: &str, id: &str) -> Result<(), String> {
@@ -674,15 +730,23 @@ pub(crate) fn wake(cfg: &Config) {
     let Some(unit) = &cfg.policy_unit else {
         return;
     };
-    if let Err(error) = swap(
-        &cfg.jobs.join(".policy-wake"),
-        &crate::now_nanos().to_string(),
-    ) {
+    if let Err(error) = crate::policy_wake::raise(cfg) {
         eprintln!("proj: could not retain policy wake: {error}");
     }
     let _ = systemd::systemctl(cfg)
         .args(["start", "--no-block", unit])
         .output();
+}
+
+/// A turn starting: one a policy has since denied, after the pass that
+/// change woke had listed the units that were up, wakes the next pass,
+/// which that one missed (burrow#1693). Whether it did.
+pub(crate) fn wake_if_denied(job: &Job) -> bool {
+    let denied = denied(job);
+    if denied {
+        wake(job.cfg);
+    }
+    denied
 }
 
 #[cfg(test)]

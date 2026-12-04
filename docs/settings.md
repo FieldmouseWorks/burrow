@@ -124,8 +124,15 @@ stop from GitHub. Use `pipeline TIMESTAMP` and `back` for scoped mode. The separ
 these requests independently of the inbox, the flow, CI, the updater and
 the event dispatcher. It authenticates the opener and every editor through the shared
 issue door. Repeated deliveries cannot replay an old allow over a newer
-host pause. It polls independently so it remains reachable during a
-pipeline outage; no paid agent handles these requests.
+host pause. It polls on its own 30-second timer so it remains reachable
+during a pipeline outage (burrow-events is in `train`, so at `off` the timer
+is the only reader): 30 seconds is the longest a `pipeline stop` waits then.
+Each poll asks GitHub only whether the list changed (`If-None-Match`); an
+unchanged one is a `304 Not Modified`, which costs no rate limit, so an idle
+poll is one request and no write. On a machine GitHub sends its events to,
+a settings issue's own event also starts a pass within seconds while the
+pipeline runs, and a pass the rate limit held off starts again when it lifts
+(its `BURROW_DOOR_WAKE` file). No paid agent handles these requests.
 
 Writes are serialized, logged with actor and timestamp, synced and
 published atomically. Readers never write their own overlay. This is the
@@ -143,10 +150,18 @@ interrupted turns and reviews continue their native sessions, and proofs
 retain completed checks. Interrupted trusted-tools copies are archived before
 checks get a fresh copy from the configured origin branch. Native review queue entries keep their age and
 priority while releasing reviewer capacity.
-Question and await deadlines advance by the parked duration. The overlay path
-wakes reconciliation immediately, scope expiry books its own wake, and a
-short recovery timer handles a machine restart or interrupted reconciliation.
-Turn completions and inbox admission changes also wake control directly.
+Question and await deadlines advance by the parked duration. No clock runs
+reconciliation (burrow#1693): every settings change leaves a wake file the
+pass removes before it reads the policy (so one made as a pass ends starts
+the next), the overlay and level files are watched themselves, and boot and
+each switch run a pass. Scope expiry books its own one-shot, booked again
+after a reboot. Turn completions, parks, unsticks, a turn that starts after
+its policy denied it, and inbox admission changes wake control directly; a
+failed pass is retried with backoff, and one that left work no event will
+finish books a one-shot retry. A pass looks only at live jobs (parked,
+held open or with a unit up), and one with no wake and nothing changed since
+the last finished pass returns before it looks at any job (during a scope it
+only books the scope's end again if the user's manager lost it).
 
 ### No PR is handed to the steward
 

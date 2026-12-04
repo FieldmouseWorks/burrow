@@ -501,7 +501,50 @@ impl Config {
         self.change(args, actor, Some(&receipt.to_string_lossy()))
     }
 
+    /// Where a change to the policy is said to its reconciler (`proj
+    /// _policy`): a file beside the overlay that each pass removes before it
+    /// reads the policy, watched with `PathExists=` (modules/proj.nix). Left
+    /// there by a change that lands as a pass ends, it starts the next one;
+    /// a path change on a running unit would be dropped (burrow#1693).
+    pub fn reconcile_wake(&self) -> PathBuf {
+        self.overlay.with_file_name("reconcile.wake")
+    }
+
+    /// Raise [`Config::reconcile_wake`]. The change itself is committed:
+    /// failing to say so leaves the overlay and level path watches to.
+    fn wake_reconciler(&self) {
+        let wake = self.reconcile_wake();
+        if let Err(e) = std::fs::write(&wake, now().to_string()) {
+            eprintln!(
+                "settings: could not wake the reconciler at {}: {e}",
+                wake.display()
+            );
+        }
+    }
+
     fn change(
+        &self,
+        args: &[String],
+        actor: &str,
+        receipt: Option<&str>,
+    ) -> Result<String, String> {
+        let said = self.change_settings(args, actor, receipt)?;
+        // What only reads leaves the reconciler be; anything else may have
+        // moved what it reads (an allow or pause, the level, the scope).
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let reads = match words.as_slice() {
+            ["show" | "engines"] | ["engines", "list"] => true,
+            ["plugin", "list" | "show" | "picker" | "verify", ..] => true,
+            ["pipeline", rest @ ..] => pipeline::ask(rest) == Some(pipeline::Ask::Status),
+            _ => false,
+        };
+        if !reads {
+            self.wake_reconciler();
+        }
+        Ok(said)
+    }
+
+    fn change_settings(
         &self,
         args: &[String],
         actor: &str,
@@ -675,6 +718,48 @@ mod tests {
             cfg.allows("sam/box").is_err(),
             "read errors cannot enable work"
         );
+    }
+
+    /// Every change wakes the reconciler through a file that outlives a
+    /// pass already under way (burrow#1693); a read doesn't.
+    #[test]
+    fn a_change_leaves_the_reconciler_a_wake_and_a_read_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            overlay: dir.path().join("overlay.json"),
+            pipeline: dir.path().join("pipeline.json"),
+            ..Default::default()
+        };
+        pipeline::seed(&cfg.pipeline, pipeline::Level::Jobs).unwrap();
+        let wake = cfg.reconcile_wake();
+        assert_eq!(wake, dir.path().join("reconcile.wake"));
+        for read in [
+            &["show"][..],
+            &["pipeline", "status"],
+            &["engines"],
+            &["plugin", "list"],
+        ] {
+            let args: Vec<String> = read.iter().map(|w| (*w).to_owned()).collect();
+            let _ = cfg.command(&args, "test");
+            assert!(!wake.exists(), "{read:?} only reads");
+        }
+        for change in [
+            &["pause", "sam/box"][..],
+            &["allow", "sam/box"],
+            &["pipeline", "train"],
+            &["back"],
+        ] {
+            let args: Vec<String> = change.iter().map(|w| (*w).to_owned()).collect();
+            cfg.command(&args, "test").unwrap();
+            assert!(wake.exists(), "{change:?} changes what the policy reads");
+            fs::remove_file(&wake).unwrap();
+        }
+        // One refused changes nothing, and wakes nothing.
+        assert!(
+            cfg.command(&["pause".into(), "not a repo".into()], "test")
+                .is_err()
+        );
+        assert!(!wake.exists());
     }
 
     #[test]

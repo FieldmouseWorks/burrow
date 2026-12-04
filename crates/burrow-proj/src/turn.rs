@@ -292,6 +292,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     let n = job
         .turns()
         .ok_or_else(|| Fail::new(1, format!("proj: {id} has no turn to run")))?;
+    // Started under a policy that has since denied it, after the pass the
+    // change woke had listed the units that were up: that pass missed it,
+    // so the next one is this turn's to wake (burrow#1693). It's parked
+    // (and stopped) before it can take a slot (slot::took_slot).
+    crate::policy::wake_if_denied(&job);
     // Serialize receipt acceptance with the launcher and watcher. The launcher
     // holds this lock through systemd-run, but never waits for _exec to finish.
     {

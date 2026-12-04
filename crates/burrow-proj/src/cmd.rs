@@ -254,7 +254,16 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             put(&format!("merged under {leader}'s notice\n"));
             Ok(())
         }
-        Some("_policy") => crate::policy::reconcile(cfg).map_err(|e| Fail::new(1, e)),
+        Some("_policy") => crate::policy::reconcile_woken(cfg).map_err(|e| Fail::new(1, e)),
+        // The policy's own one-shots (its scope's end, a retry): a wake its
+        // unit takes, or a pass where none runs it.
+        Some("_policy_wake") => match cfg.policy_unit {
+            Some(_) => {
+                crate::policy::wake(cfg);
+                Ok(())
+            }
+            None => crate::policy::reconcile(cfg).map_err(|e| Fail::new(1, e)),
+        },
         Some("_questions") => {
             put(&serde_json::to_string(&crate::ask::owner_lines(cfg)).unwrap());
             Ok(())
@@ -597,6 +606,9 @@ pub fn halt(cfg: &Config, job: &Job, withdraw: bool) -> Result<(), Fail> {
         kick(cfg, ["proj-watch".into()]);
     }
     rewatch(cfg, &[id]);
+    // A stopped drained or sorting job frees its place, which a parked one
+    // may wait for: no turn's end need say so.
+    crate::policy::wake(cfg);
     if crate::question::needs_watch(job) {
         kick(cfg, ["proj-watch".to_owned()]);
     }
@@ -627,6 +639,8 @@ pub fn unstick(cfg: &Config, id: &str) -> Result<(), Fail> {
     }
     crate::job::Schedule::set_unstick(&job).map_err(|e| Fail::new(1, e))?;
     rewatch(cfg, &[id]);
+    // A park waiting for a drain or sorting slot may go now (resumption).
+    crate::policy::wake(cfg);
     Ok(())
 }
 
@@ -861,6 +875,17 @@ fn ended(cfg: &Config) -> Result<(), Fail> {
 }
 
 pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
+    let done = finish_turn(cfg, id);
+    // What the turn left open (an await, a question, a transfer) the policy
+    // looks after from now on, its unit gone: in its index after what it
+    // left is written, then woken, however the end went, a transfer's early
+    // return or a failure included (crate::live).
+    crate::live::track(cfg, id);
+    crate::policy::wake(cfg);
+    done
+}
+
+fn finish_turn(cfg: &Config, id: &str) -> Result<(), Fail> {
     let job = Job::new(cfg, id);
     if job
         .turns()

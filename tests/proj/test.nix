@@ -152,8 +152,8 @@ pkgs.testers.runNixOSTest {
         # proj.nix: proj kicks the watchdog at every change and proj-prune
         # at every turn's end. /kick/units is burrow-units-watch's, never
         # proj's: it asks for a pass each time pid 1 says a unit started or
-        # finished, which here is burrow-settings-reconcile's timer every
-        # 30 to 70s, and so lands in whatever window a test counts proj's kicks.
+        # finished (burrow-settings-reconcile's, say, on each settings
+        # change), and so lands in whatever window a test counts proj's kicks.
         return [
             k
             for k in machine.succeed("cat /tmp/kicks").split()

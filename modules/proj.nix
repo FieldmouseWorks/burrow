@@ -139,8 +139,13 @@ let
   policyService = {
     Type = "exec";
     ExecStart = "${proj}/bin/proj _policy";
+    # No clock runs the policy (burrow#1693): a failed pass is tried again
+    # here, backing off from 2s to 5min so one that keeps failing doesn't
+    # spin, and never given up on (startLimitIntervalSec = 0 below).
     Restart = "on-failure";
     RestartSec = "2s";
+    RestartSteps = 8;
+    RestartMaxDelaySec = "5min";
   };
 
   # proj-inbox, with the same config, whose inbox part is its own. The turns
@@ -623,18 +628,20 @@ in
     '';
 
     burrow.tools.proj = proj;
+    # What starts the policy's pass, with no clock (burrow#1693): every
+    # settings change leaves reconcile.wake, which the pass removes before it
+    # reads the policy, so one made as a pass ends is still there when the
+    # unit stops and starts it again (a path change on a running unit would
+    # be dropped). The overlay and the level are watched themselves too, for
+    # a change not made through the settings: below `jobs` every automated
+    # job parks, and at it they're released (burrow-proj's policy.rs).
     systemd.paths.burrow-settings-reconcile = {
       burrow.pipeline.layer = "essential";
       wantedBy = [ "multi-user.target" ];
-      # The level too: below `jobs` every automated job parks, and at it
-      # they're released (burrow-proj's policy.rs).
-      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay config.burrow.pipeline.file ];
-    };
-    burrow.timerReason.burrow-settings-reconcile = "a backstop for what its path and wake events miss: a job unit started under an older policy (burrow#1693 traces it to an event)";
-    systemd.timers.burrow-settings-reconcile = {
-      burrow.pipeline.layer = "essential";
-      wantedBy = [ "timers.target" ];
-      timerConfig = { OnBootSec = "1s"; OnUnitInactiveSec = "30s"; };
+      pathConfig = {
+        PathExists = "${dirOf config.burrow.settings.effective.overlay}/reconcile.wake";
+        PathChanged = [ config.burrow.settings.effective.overlay config.burrow.pipeline.file ];
+      };
     };
     burrow.timerReason.proj-prune = "ended job folders age out with time even while the pipeline and its events are off; no event says one aged out";
     systemd.timers.proj-prune = {
@@ -688,6 +695,7 @@ in
         wantedBy = [ "multi-user.target" ];
         after = [ "linger-users.service" ];
         restartIfChanged = false;
+        startLimitIntervalSec = 0;
         serviceConfig = policyService // {
           User = user;
         };
@@ -736,8 +744,18 @@ in
       burrow.pipeline.layer = "essential";
       description = "Reconcile repository work when admission capacity changes";
       restartIfChanged = false;
+      startLimitIntervalSec = 0;
       unitConfig.ConditionUser = user;
       serviceConfig = policyService;
+    };
+    # A job's wake (proj's policy::wake: a park, a turn's end, an unstick)
+    # is a file the pass removes before it looks, so one raised as a pass
+    # ends starts the next once this unit stops.
+    systemd.user.paths.proj-policy = {
+      burrow.pipeline.layer = "essential";
+      wantedBy = [ "default.target" ];
+      unitConfig.ConditionUser = user;
+      pathConfig.PathExists = "${cfg.jobsDir}/.policy-wake";
     };
     systemd.user.services."proj-ended@" = {
       burrow.pipeline.layer = "essential";

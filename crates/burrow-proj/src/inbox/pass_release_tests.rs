@@ -26,9 +26,13 @@ fn drained_pair(fixture: &mut Box) -> PathBuf {
     );
     let launched = fixture.path("launched");
     fixture.cfg.tools.systemd_run = fixture.path("systemd-run");
+    // A turn's launch (`_exec`), not the policy booking a pass of its own.
     burrow_test::executable(
         &fixture.cfg.tools.systemd_run,
-        format!("#!/bin/sh\ntouch '{}'\n", launched.display()),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *' _exec '*) touch '{}';; esac\n",
+            launched.display()
+        ),
     );
     for id in ["waiting", "active"] {
         fixture.job_ending(id, "done", Some("await"), "kept");

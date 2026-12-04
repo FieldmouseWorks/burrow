@@ -119,13 +119,21 @@ fn local(cfg: &Config) -> io::Result<bool> {
     }
     // One systemd census for liveness; settled jobs need no per-job call.
     let up = crate::systemd::up(cfg, "proj-*.service");
-    ids.extend(
-        fs::read_dir(&cfg.jobs)
+    // The live jobs' index (crate::live), not every folder there ever was
+    // (burrow#1693): a job with a unit up or anything held is in it. Every
+    // folder only when systemd can't say what's up.
+    let scan: Vec<String> = match up.as_ref().map(|up| crate::live::candidates(cfg, up)) {
+        Some(Ok(live)) => live.into_iter().collect(),
+        _ => fs::read_dir(&cfg.jobs)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+    };
+    ids.extend(
+        scan.into_iter()
             .filter(|n| !n.starts_with('.') && live(cfg, n, up.as_ref())),
     );
     // Deployment may have changed while discovery was reading job state.

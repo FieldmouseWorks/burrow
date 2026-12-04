@@ -362,6 +362,8 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
         if let Some(inbox) = &cfg.inbox {
             crate::inbox::record::undrain(&inbox.state, job.id);
         }
+        // Its drain place is free: a parked job may wait for it.
+        crate::policy::wake(cfg);
         let schedule_err = match crate::job::Schedule::peek(job) {
             Ok(s) => {
                 crate::job::kick(cfg, s.kick);

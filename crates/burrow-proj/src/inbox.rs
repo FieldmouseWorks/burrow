@@ -88,8 +88,11 @@ pub fn main(cfg: &Config, args: &[String]) -> Result<(), Fail> {
                 "proj-inbox: a pass is still going after ten minutes; nothing forgotten",
             ));
         };
-        let _permit = resumption::Permit::pass(held);
-        return forget(cfg, &inbox.state, repo);
+        let permit = resumption::Permit::pass(held);
+        let result = forget(cfg, &inbox.state, repo);
+        // What it forgot held places parked work may wait for.
+        release_parked(cfg, permit);
+        return result;
     }
     let pass = resumption::Permit::pass(Held::lock(pass).map_err(|e| io_fail(&lock, e))?);
     let mut p = Pass {
