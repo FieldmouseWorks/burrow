@@ -21,12 +21,14 @@
 //!   map, stopped with its request.
 //! - [`units`]: work run as a unit of its own, as a user systemd makes for
 //!   it, which only the producer starts and stops, and how it ended.
+//! - [`egress`]: a look's filtered HTTPS CONNECT egress gate and bridge.
 //! - [`publish`]: a record's check run, completed once: with its signed
 //!   result, or as `cancelled` when its work is abandoned before it's
 //!   committed; and startup reconciliation, which does the same for what a
 //!   crash left.
 
 pub mod credential;
+pub mod egress;
 pub mod jobs;
 pub mod plugin;
 pub mod publish;

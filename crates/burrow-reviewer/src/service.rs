@@ -1,0 +1,803 @@
+//! Queueing, live role resolution, scheduling, and worker execution for
+//! `burrow-reviewer serve` and its `burrow-reviewer ask` socket client.
+
+use crate::brief::{Earlier, Look, Pass, brief_pass};
+use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
+use crate::github;
+use crate::post;
+use crate::publish::{self, Outcome, PendingPost};
+use crate::snapshot;
+use crate::worker::{ANSWER, GATE, Looked, SPEC, Spec, TREE};
+use burrow_github::{Api, repo_name};
+use burrow_process::durable::write_private;
+use burrow_producer::egress::{Dial, Gate};
+use burrow_producer::serve::{Controller, Gate as PipelineGate, Work};
+use burrow_producer::units::{Ended, Units, run_id};
+use burrow_settings::pipeline::Layer;
+use regex::Regex;
+use rustix::net::sockopt::socket_peercred;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Timeout enforced by `burrow-reviewer ask` on socket roundtrip.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Factory creating fresh bounded `burrow-github::Api` clients on demand.
+pub type ApiFactory = Arc<dyn Fn() -> Box<dyn Api> + Send + Sync>;
+
+/// Ask sent by `burrow-reviewer ask` over `Config.socket`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskRequest {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub round: u64,
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
+/// Immediate synchronous reply from the reviewer service to `ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskReply {
+    pub accepted: bool,
+    pub message: String,
+}
+
+impl AskReply {
+    fn ok(msg: impl Into<String>) -> Self {
+        Self {
+            accepted: true,
+            message: msg.into(),
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            accepted: false,
+            message: msg.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueuedAsk {
+    id: String,
+    repo: String,
+    pr: u64,
+    head: String,
+    round: u64,
+    #[serde(default)]
+    since: Option<String>,
+    priority: u8,
+    enqueued_ns: u64,
+}
+
+impl QueuedAsk {
+    fn matches(&self, req: &AskRequest) -> bool {
+        self.repo.eq_ignore_ascii_case(&req.repo)
+            && self.pr == req.pr
+            && self.head == req.head
+            && self.round == req.round
+            && self.since == req.since
+    }
+}
+
+struct RunningLook {
+    head: String,
+    round: u64,
+    since: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    pending: Vec<QueuedAsk>,
+    running: BTreeMap<String, RunningLook>,
+}
+
+impl QueueState {
+    fn take_next(&mut self) -> Option<(QueuedAsk, Arc<AtomicBool>)> {
+        let idx = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !self.running.contains_key(&pr_key(&q.repo, q.pr)))
+            .min_by_key(|(_, q)| (q.priority, q.enqueued_ns))
+            .map(|(i, _)| i)?;
+        let ask = self.pending.swap_remove(idx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running.insert(
+            pr_key(&ask.repo, ask.pr),
+            RunningLook {
+                head: ask.head.clone(),
+                round: ask.round,
+                since: ask.since.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        Some((ask, cancel))
+    }
+}
+
+/// Asynchronous two-pass reviewer daemon with priority scheduling and worker pool.
+pub struct Service {
+    cfg: Config,
+    api: ApiFactory,
+    units: BTreeMap<String, Box<dyn Units>>,
+    dial: Dial,
+    skip_paths: Vec<Regex>,
+    controller: Controller,
+    gate: PipelineGate,
+    queue: Mutex<QueueState>,
+    wake: Condvar,
+    shutdown: AtomicBool,
+    seq: AtomicU64,
+}
+
+impl Service {
+    /// Construct the service using `Controller::named(&cfg.controller)`.
+    pub fn new(
+        cfg: Config,
+        api: ApiFactory,
+        units: BTreeMap<String, Box<dyn Units>>,
+        dial: Dial,
+    ) -> Result<Self, String> {
+        let controller = Controller::named(&cfg.controller)?;
+        Self::with_controller(cfg, api, units, dial, controller)
+    }
+
+    /// Construct the service with an explicit [`Controller`] (used in tests).
+    pub fn with_controller(
+        cfg: Config,
+        api: ApiFactory,
+        units: BTreeMap<String, Box<dyn Units>>,
+        dial: Dial,
+        controller: Controller,
+    ) -> Result<Self, String> {
+        let skip_paths = snapshot::compile_skip_paths(&cfg.skip_paths)?;
+        for sub in ["git", "looks", "queue", "posting"] {
+            let dir = cfg.state.join(sub);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o750)
+                .create(&dir)
+                .map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        let gate = PipelineGate {
+            pipeline: cfg.pipeline.clone(),
+            layer: Layer::Review,
+        };
+        Ok(Self {
+            cfg,
+            api,
+            units,
+            dial,
+            skip_paths,
+            controller,
+            gate,
+            queue: Mutex::new(QueueState::default()),
+            wake: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+        })
+    }
+
+    /// Recover after restart: stop stray look units, wipe old look workspaces,
+    /// settle leftover durable `posting/*.json` files idempotently, and reload
+    /// leftover `queue/*.json` entries (newest per PR).
+    pub fn reconcile(&self) -> Result<(), String> {
+        for units in self.units.values() {
+            for id in units.loaded()? {
+                units.stop(&id)?;
+            }
+        }
+        let looks_dir = self.cfg.state.join("looks");
+        for entry in
+            fs::read_dir(&looks_dir).map_err(|e| format!("{}: {e}", looks_dir.display()))?
+        {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+
+        self.settle_pending_posts()?;
+        self.reload_queue()?;
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn settle_pending_posts(&self) -> Result<(), String> {
+        let dir = self.cfg.state.join("posting");
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for path in files {
+            let pending = match PendingPost::read(&path) {
+                Ok(p) => p,
+                Err(why) => {
+                    eprintln!("burrow-reviewer: unreadable pending post {why}");
+                    continue;
+                }
+            };
+            let mut api = (self.api)();
+            match publish::publish_pending(&mut *api, &pending) {
+                Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
+                    let _ = fs::remove_file(&path);
+                }
+                Err(why) => {
+                    eprintln!("burrow-reviewer: pending post recovery deferred: {why}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reload_queue(&self) -> Result<(), String> {
+        let dir = self.cfg.state.join("queue");
+        let mut by_pr: BTreeMap<String, (QueuedAsk, PathBuf)> = BTreeMap::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(ask) = serde_json::from_slice::<QueuedAsk>(&bytes) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let key = pr_key(&ask.repo, ask.pr);
+            if let Some((prev, prev_path)) = by_pr.get(&key) {
+                if (ask.enqueued_ns, &ask.id) > (prev.enqueued_ns, &prev.id) {
+                    let _ = fs::remove_file(prev_path);
+                    by_pr.insert(key, (ask, path));
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            } else {
+                by_pr.insert(key, (ask, path));
+            }
+        }
+        let mut state = self.queue.lock().unwrap();
+        state.pending = by_pr.into_values().map(|(q, _)| q).collect();
+        Ok(())
+    }
+
+    /// Validate and enqueue a review ask, deduplicating identical requests and
+    /// cancelling superseded running looks for the same PR.
+    pub fn enqueue(&self, req: AskRequest) -> AskReply {
+        if let Err(why) = self.validate_ask(&req) {
+            return AskReply::err(why);
+        }
+        let key = pr_key(&req.repo, req.pr);
+        let mut state = self.queue.lock().unwrap();
+
+        if state
+            .pending
+            .iter()
+            .any(|q| pr_key(&q.repo, q.pr) == key && q.matches(&req))
+        {
+            return AskReply::ok("already queued");
+        }
+        if let Some(run) = state.running.get(&key) {
+            if run.head == req.head && run.round == req.round && run.since == req.since {
+                return AskReply::ok("already running");
+            }
+            run.cancel.store(true, Ordering::SeqCst);
+        }
+
+        let mut i = 0;
+        while i < state.pending.len() {
+            if pr_key(&state.pending[i].repo, state.pending[i].pr) == key {
+                let old = state.pending.swap_remove(i);
+                let _ = fs::remove_file(self.queue_path(&old.id));
+            } else {
+                i += 1;
+            }
+        }
+
+        let id = self.next_hex_id();
+        let queued = QueuedAsk {
+            id: id.clone(),
+            repo: req.repo.clone(),
+            pr: req.pr,
+            head: req.head,
+            round: req.round,
+            since: req.since,
+            priority: self.cfg.priority(&req.repo),
+            enqueued_ns: now_ns(),
+        };
+        let bytes = match serde_json::to_vec(&queued) {
+            Ok(b) => b,
+            Err(e) => return AskReply::err(format!("encode queue entry: {e}")),
+        };
+        if let Err(e) = write_private(self.queue_path(&id), bytes) {
+            return AskReply::err(format!("persist queue entry: {e}"));
+        }
+        state.pending.push(queued);
+        self.wake.notify_one();
+        AskReply::ok("queued")
+    }
+
+    fn validate_ask(&self, req: &AskRequest) -> Result<(), String> {
+        self.gate.admit()?;
+        if !self.cfg.covers(&req.repo) {
+            return Err(format!("{} is not configured for machine review", req.repo));
+        }
+        if !repo_name(&req.repo) {
+            return Err(format!("invalid repository name {:?}", req.repo));
+        }
+        if req.pr == 0 {
+            return Err("pr number must be positive".into());
+        }
+        if !is_sha(&req.head) {
+            return Err(format!("invalid head commit {:?}", req.head));
+        }
+        if req.round == 0 {
+            return Err("review round must be at least 1".into());
+        }
+        if let Some(since) = &req.since
+            && !is_sha(since)
+        {
+            return Err(format!("invalid since commit {:?}", since));
+        }
+        if !self.cfg.settings.decision(&req.repo)?.permitted {
+            return Err(format!("{} is paused in settings", req.repo));
+        }
+        FlowAccounts::read(&self.cfg.flow, &req.repo, self.cfg.account_id)?;
+        Ok(())
+    }
+
+    /// Resolve the live role route for `repo` fresh from settings, requiring a
+    /// configured engine surface, unit manager, and valid offered model/effort.
+    pub fn resolve_role(
+        &self,
+        repo: &str,
+    ) -> Result<(String, String, Option<String>, EngineConfig), String> {
+        let in_force = self.cfg.settings.role_view()?.in_force;
+        let engine = in_force.route(&self.cfg.role, Some(repo)).engine.clone();
+        let eng_cfg = self.cfg.engines.get(&engine).cloned().ok_or_else(|| {
+            format!(
+                "role {} for {repo} routes to {engine}, which has no configured engine surface",
+                self.cfg.role
+            )
+        })?;
+        if !self.units.contains_key(&engine) {
+            return Err(format!(
+                "no look unit manager configured for engine {engine}"
+            ));
+        }
+        let offer = in_force.offers.get(&engine).cloned().unwrap_or_default();
+        let tuning = in_force.tuning(&self.cfg.role, Some(repo), &engine);
+        let model = tuning.model.ok_or_else(|| {
+            format!(
+                "settings name no model for role {} on {engine}",
+                self.cfg.role
+            )
+        })?;
+        if !offer.models.contains(&model) {
+            return Err(format!("{engine} doesn't offer model {model}"));
+        }
+        if let Some(effort) = &tuning.effort
+            && !offer.efforts.contains(effort)
+        {
+            return Err(format!("{engine} doesn't offer effort {effort}"));
+        }
+        Ok((engine, model, tuning.effort, eng_cfg))
+    }
+
+    /// Reconcile, start the worker pool, bind `cfg.socket`, and serve until stopped.
+    pub fn run(self: &Arc<Self>) -> Result<(), String> {
+        self.gate.admit()?;
+        self.reconcile()?;
+        let listener = bind_socket(&self.cfg.socket)
+            .map_err(|e| format!("{}: {e}", self.cfg.socket.display()))?;
+        let workers = self.spawn_workers();
+        let accept_res = self.accept_loop(&listener);
+        self.stop();
+        for w in workers {
+            let _ = w.join();
+        }
+        accept_res
+    }
+
+    /// Spawn worker threads (exposed for integration tests).
+    pub fn spawn_workers(self: &Arc<Self>) -> Vec<thread::JoinHandle<()>> {
+        (0..self.cfg.parallel)
+            .map(|_| {
+                let svc = Arc::clone(self);
+                thread::spawn(move || svc.worker_loop())
+            })
+            .collect()
+    }
+
+    /// Signal workers and listener loop to stop and cancel running looks.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let state = self.queue.lock().unwrap();
+        for r in state.running.values() {
+            r.cancel.store(true, Ordering::SeqCst);
+        }
+        self.wake.notify_all();
+    }
+
+    /// Handle a single accepted Unix socket stream with controller peer check.
+    pub fn handle_connection(&self, mut stream: UnixStream) {
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let uid = match socket_peercred(&stream) {
+            Ok(c) => c.uid.as_raw(),
+            Err(e) => {
+                send_reply(&mut stream, &AskReply::err(format!("peer cred error: {e}")));
+                return;
+            }
+        };
+        if uid != self.controller.uid() {
+            send_reply(
+                &mut stream,
+                &AskReply::err(format!(
+                    "only the flow's controller may ask (uid {uid} rejected)"
+                )),
+            );
+            return;
+        }
+        let line = match read_bounded_line(&stream) {
+            Ok(Some(l)) => l,
+            Ok(None) => return,
+            Err(why) => {
+                send_reply(&mut stream, &AskReply::err(why));
+                return;
+            }
+        };
+        let reply = match serde_json::from_str::<AskRequest>(&line) {
+            Ok(req) => self.enqueue(req),
+            Err(e) => AskReply::err(format!("invalid ask JSON: {e}")),
+        };
+        send_reply(&mut stream, &reply);
+    }
+
+    fn accept_loop(&self, listener: &UnixListener) -> Result<(), String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => self.handle_connection(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("accept: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let (ask, cancel) = {
+                let mut state = self.queue.lock().unwrap();
+                loop {
+                    if self.shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(work) = state.take_next() {
+                        break work;
+                    }
+                    state = self.wake.wait(state).unwrap();
+                }
+            };
+            let key = pr_key(&ask.repo, ask.pr);
+            if let Err(why) = self.execute_ask(&ask, &cancel) {
+                eprintln!("burrow-reviewer: {}#{}: {why}", ask.repo, ask.pr);
+            }
+            let _ = fs::remove_file(self.queue_path(&ask.id));
+            let mut state = self.queue.lock().unwrap();
+            state.running.remove(&key);
+            self.wake.notify_all();
+        }
+    }
+
+    fn execute_ask(&self, ask: &QueuedAsk, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        self.gate.admit()?;
+        if !self.cfg.settings.decision(&ask.repo)?.permitted {
+            return Ok(());
+        }
+        let accounts = FlowAccounts::read(&self.cfg.flow, &ask.repo, self.cfg.account_id)?;
+        let (engine, model, effort, eng_cfg) = self.resolve_role(&ask.repo)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let mut api = (self.api)();
+        let pull = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
+        if !pull.open || pull.head_sha != ask.head {
+            return Ok(());
+        }
+        let files = github::read_files(&mut *api, &ask.repo, ask.pr)?;
+        let earlier = github::read_earlier_threads(&mut *api, &ask.repo, ask.pr, &accounts)?;
+        drop(api);
+
+        let look_id = self.next_hex_id();
+        let dir = self.cfg.look(&look_id);
+        let _look_cleanup = RemoveDirOnDrop(Some(dir.clone()));
+        fs::DirBuilder::new()
+            .mode(0o750)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+
+        let tree = dir.join(TREE);
+        let snap = snapshot::prepare(
+            &snapshot::Request {
+                git: &self.cfg.git,
+                github: &self.cfg.github,
+                repo: &ask.repo,
+                pr: ask.pr,
+                base_ref: &pull.base_ref,
+                base_sha: &pull.base_sha,
+                head_sha: &ask.head,
+                since_sha: ask.since.as_deref(),
+                look_id: &look_id,
+                mirror: &self.cfg.mirror(&ask.repo),
+                mirror_lock: &self.cfg.mirror_lock(&ask.repo),
+                skip_paths: &self.skip_paths,
+                tree: &tree,
+            },
+            &|| cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst),
+        )?;
+
+        let prompt = build_prompt(&self.cfg.owner, ask, &pull, &snap, &earlier);
+        let spec = Spec {
+            engine: engine.clone(),
+            repo: ask.repo.clone(),
+            prompt,
+            model: model.clone(),
+            effort,
+        };
+        write_mode(&dir.join(SPEC), &serde_json::to_vec(&spec).unwrap(), 0o640)?;
+        write_mode(&dir.join(ANSWER), b"", 0o660)?;
+
+        let looked = self.run_unit(&look_id, &dir, &eng_cfg, &spec, cancel)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if looked.engine != engine || looked.model != model {
+            return Err(format!(
+                "look answered as {}/{} instead of {engine}/{model}",
+                looked.engine, looked.model
+            ));
+        }
+
+        let plan = post::plan(&ask.head, &looked.answer, &files)
+            .map_err(|u| format!("unplanned answer: {u:?}"))?;
+
+        let mut api = (self.api)();
+        let pull_now = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
+        if !pull_now.open || pull_now.head_sha != ask.head {
+            return Ok(());
+        }
+        let (before_review_id, before_comment_id) =
+            github::latest_ids(&mut *api, &ask.repo, ask.pr)?;
+        let pending = PendingPost {
+            id: look_id,
+            repo: ask.repo.clone(),
+            pr: ask.pr,
+            head: ask.head.clone(),
+            account_id: self.cfg.account_id,
+            plan,
+            before_review_id,
+            before_comment_id,
+        };
+        let pending_path = pending.write(&self.cfg.state.join("posting"))?;
+        let _ = fs::remove_file(self.queue_path(&ask.id));
+        match publish::publish_pending(&mut *api, &pending) {
+            Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
+                let _ = fs::remove_file(pending_path);
+                Ok(())
+            }
+            Err(why) => Err(format!("publish deferred: {why}")),
+        }
+    }
+
+    fn run_unit(
+        &self,
+        look_id: &str,
+        dir: &Path,
+        eng_cfg: &EngineConfig,
+        spec: &Spec,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Looked, String> {
+        let units = self
+            .units
+            .get(&spec.engine)
+            .ok_or_else(|| format!("missing look units for {}", spec.engine))?;
+        let gate = Gate::open(&dir.join(GATE), &eng_cfg.hosts, self.dial.clone())
+            .map_err(|e| format!("open gate: {e}"))?;
+        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+        let ended = units.run(look_id, &Work::with_flag(cancel.clone()), until);
+        drop(gate);
+        let stopped = units.stop(look_id);
+        let said = fs::read(dir.join(ANSWER));
+        match ended? {
+            Ended::Exited(0) => {}
+            Ended::Exited(n) => return Err(format!("look unit exited {n}")),
+            Ended::Broke(why) => return Err(format!("look unit broke: {why}")),
+        }
+        stopped.map_err(|e| format!("look stop: {e}"))?;
+        let bytes = said.map_err(|e| format!("read answer: {e}"))?;
+        Looked::read(&bytes)
+    }
+
+    fn queue_path(&self, id: &str) -> PathBuf {
+        self.cfg.state.join("queue").join(format!("{id}.json"))
+    }
+
+    fn next_hex_id(&self) -> String {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("{}{:04x}", run_id(), n & 0xffff)
+    }
+}
+
+/// Client called by `burrow-reviewer ask SOCKET REPO PR HEAD`.
+pub fn ask_client(socket: &Path, req: &AskRequest, timeout: Duration) -> Result<AskReply, String> {
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    stream
+        .write_all(&bytes)
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("send ask: {e}"))?;
+    let _ = stream.shutdown(Shutdown::Write);
+    let line =
+        read_bounded_line(&stream)?.ok_or_else(|| "reviewer closed connection".to_string())?;
+    serde_json::from_str(&line).map_err(|e| format!("invalid reply JSON: {e}"))
+}
+
+fn build_prompt(
+    owner: &str,
+    ask: &QueuedAsk,
+    pull: &github::Pull,
+    snap: &snapshot::Snapshot,
+    earlier: &[github::OwnedEarlier],
+) -> String {
+    let reply_slices: Vec<Vec<&str>> = earlier
+        .iter()
+        .map(|e| e.replies.iter().map(String::as_str).collect())
+        .collect();
+    let earlier_refs: Vec<Earlier<'_>> = earlier
+        .iter()
+        .zip(&reply_slices)
+        .map(|(e, r)| Earlier {
+            path: &e.path,
+            line: e.line,
+            said: &e.said,
+            replies: r,
+        })
+        .collect();
+    let pass = match ask.since.as_deref() {
+        Some(s) if s == ask.head => Pass::CheckFix {
+            since: s,
+            has_fix_diff: false,
+        },
+        Some(s) if snap.has_fix_diff => Pass::CheckFix {
+            since: s,
+            has_fix_diff: true,
+        },
+        _ => Pass::Full,
+    };
+    let (repo_owner, _repo_name) = ask.repo.split_once('/').unwrap_or((owner, &ask.repo));
+    brief_pass(
+        &Look {
+            owner: if owner.trim().is_empty() {
+                repo_owner
+            } else {
+                owner
+            },
+            repo: &ask.repo,
+            number: ask.pr,
+            title: &pull.title,
+            base: &pull.base_ref,
+            body: &pull.body,
+            rules: &snap.rules,
+            house: &snap.house,
+            secret: &snap.secret,
+            earlier: &earlier_refs,
+        },
+        pass,
+    )
+}
+
+/// Bind `path` cleanly (`0o666`, peer-cred check is the security gate).
+pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
+
+fn read_bounded_line(stream: &UnixStream) -> Result<Option<String>, String> {
+    let mut reader = BufReader::new(stream.take(MAX_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read socket line: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > MAX_LINE_BYTES {
+        return Err("request exceeded size limit".into());
+    }
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+fn send_reply(stream: &mut UnixStream, reply: &AskReply) {
+    if let Ok(mut bytes) = serde_json::to_vec(reply) {
+        bytes.push(b'\n');
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+    }
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    fs::write(path, bytes)
+        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
+struct RemoveDirOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

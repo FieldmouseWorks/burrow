@@ -8,10 +8,19 @@ publish.workspace = true
 
 [dependencies]
 burrow-brief = { path = "../burrow-brief" }
+burrow-github = { path = "../burrow-github" }
+burrow-process = { path = "../burrow-process" }
+burrow-producer = { path = "../burrow-producer" }
+burrow-settings = { path = "../burrow-settings" }
+conary-core.workspace = true
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
+rustix = { version = "1.1.6", features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
+burrow-github = { path = "../burrow-github", features = ["fake"] }
 burrow-test = { path = "../burrow-test" }
 tempfile.workspace = true
 

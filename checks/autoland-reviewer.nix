@@ -31,6 +31,31 @@ let
   says = what: extras: lib.any (lib.hasInfix what) (failing extras);
   # The switched machine, with one thing more.
   but = extra: [ switched extra ];
+  standIn = pkgs.writeShellScriptBin "antigravity" "exit 0";
+  withService = {
+    burrow.ledger.controllerUser = "conary-flow";
+    burrow.autoland = {
+      shadow = [ "sam/reviewed" ];
+      repos."sam/reviewed".review = "machine";
+      reviewer = {
+        enable = true;
+        githubApp = "reviewer";
+      };
+    };
+    burrow.github.apps.reviewer = {
+      id = 123459;
+      accountId = 123458;
+      slug = "sams-reviewer";
+      keyFile = "/run/secrets/reviewer-app-key";
+    };
+    burrow.engines.antigravity = {
+      enable = true;
+      package = standIn;
+      credentialFile = "/run/secrets/antigravity-reviewer-oauth";
+    };
+  };
+  served = machine [ withService ];
+  butServed = extra: [ withService extra ];
   held = {
     switchedPasses = failing [ switched ] == [ ];
     beforePasses = failing [ ] == [ ];
@@ -59,6 +84,20 @@ let
     # A value that's none of the three.
     otherValue = says "a repo's review is"
       [{ burrow.autoland.repos."sam/other".review = "Machine"; }];
+    # Enabled reviewer service, door, isolated App user list, and look units.
+    servedPasses = failing [ withService ] == [ ];
+    servedDoorSet = served.burrow.autoland.reviewer.door != null
+      && served.burrow.autoland.reviewer.door.repos == [ "sam/reviewed" ];
+    servedAppExclusive = served.burrow.github.apps.reviewer.users == [ "autoland-reviewer" ];
+    servedServices = (served.systemd.services ? autoland-reviewer)
+      && (served.systemd.services ? "autoland-reviewer-look-antigravity@");
+    # Refusing shared GitHub App users, missing engines, or mismatched App identity.
+    sharedAppUser = says "must allow only autoland-reviewer in users"
+      (butServed { burrow.github.apps.reviewer.users = [ "sam" "autoland-reviewer" ]; });
+    noEngines = says "configure at least one reviewer engine"
+      (butServed { burrow.engines.antigravity.enable = lib.mkForce false; });
+    mismatchedApp = says "burrow.autoland.reviewer.app must match"
+      (butServed { burrow.autoland.reviewer.app.slug = "other-reviewer"; });
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) held);
   flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
@@ -86,5 +125,16 @@ in pkgs.runCommand "autoland-reviewer-check" { nativeBuildInputs = [ pkgs.jq ]; 
     || fail "the reviewer's repo isn't read as the reviewer's: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $a/reviewed.json)"
   # Conary's own loader takes it.
   ${flowFiles} flow --stand-in-keys $a/reviewed.json || fail "Conary's flow::Config refuses the reviewer's repo's config"
+  # With the reviewer service enabled, shadow renders review_ask pointing at burrow-reviewer ask.
+  s=${configs served}/sam
+  jq -e '.settings.reviewers == ["conary"] and .settings.review_adapter == "conary"
+    and .settings.review_shape == "two_pass"
+    and .settings.review_authors == [{"login": "sams-reviewer[bot]", "id": 123458}]
+    and (.review_ask.command | length) == 3
+    and (.review_ask.command[0] | endswith("/bin/burrow-reviewer"))
+    and .review_ask.command[1] == "ask"
+    and .review_ask.repos == ["sam/reviewed"]' $s/reviewed.json >/dev/null \
+    || fail "the reviewer's repo didn't get the reviewer door: $(jq -c '{review_ask, s: (.settings | {reviewers, review_adapter, review_authors})}' $s/reviewed.json)"
+  ${flowFiles} flow --stand-in-keys $s/reviewed.json || fail "Conary's flow::Config refuses the reviewer's repo's config with review_ask"
   touch $out
 ''

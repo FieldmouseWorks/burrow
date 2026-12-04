@@ -50,6 +50,11 @@ impl Gate {
 pub struct Controller(pub u32);
 
 impl Controller {
+    /// Numeric user ID of this controller account.
+    pub fn uid(&self) -> u32 {
+        self.0
+    }
+
     /// The account named `name`, as /etc/passwd has it.
     pub fn named(name: &str) -> Result<Self, String> {
         let passwd =
@@ -75,6 +80,12 @@ impl Work {
         Self {
             gone: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A handle backed by a caller-owned cancellation flag, for services
+    /// that manage their own request lifecycle outside [`Server`].
+    pub fn with_flag(gone: Arc<AtomicBool>) -> Self {
+        Self { gone }
     }
 
     /// Whether its connection has ended: the work stops, and publishes

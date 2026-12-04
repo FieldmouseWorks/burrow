@@ -34,12 +34,60 @@ pub struct Review<'a> {
     pub prior: &'a str,
 }
 
+/// Which pass of a two-pass review a look runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pass<'a> {
+    /// First review: inspect the whole PR change.
+    #[default]
+    Full,
+    /// Second review: verify fixes against `since` (with or without new commits).
+    CheckFix { since: &'a str, has_fix_diff: bool },
+}
+
+fn commit_label(since: &str) -> String {
+    let trimmed = since.trim();
+    if !trimmed.is_empty() && trimmed.len() <= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        trimmed.to_owned()
+    } else {
+        quote(trimmed)
+    }
+}
+
 /// The reviewer's brief, whole: what each look at a PR's head is run on, in
 /// a fresh session. What it answers is read whole or not at all
 /// (burrow-reviewer's `answer`), so the fields it's told of here are the
 /// answer's. Everything the PR's author chose (its title, description and
 /// file names) reaches it through [`quote`], in the part it says is quoted.
 pub fn review(r: &Review) -> String {
+    review_pass(r, Pass::Full)
+}
+
+/// The reviewer's brief for `pass`: [`Pass::Full`] for the full PR change, or
+/// [`Pass::CheckFix`] for the second-pass check of fixes since an earlier
+/// reviewed head.
+pub fn review_pass(r: &Review, pass: Pass) -> String {
+    let pass_note = match pass {
+        Pass::Full => String::new(),
+        Pass::CheckFix {
+            since,
+            has_fix_diff: true,
+        } => {
+            let since = commit_label(since);
+            format!(
+                "\n\nThis is the second review, checking the fixes pushed since commit {since} (fix.diff holds the fix's own changes from {since} to this head). Check whether each earlier finding below was fixed completely (holding all of what its fix covers) or whether a reply declining a fix holds against the code, and report any new defect introduced by the changes in fix.diff. Do not re-audit unrelated unchanged code."
+            )
+        }
+        Pass::CheckFix {
+            since,
+            has_fix_diff: false,
+        } => {
+            let since = commit_label(since);
+            format!(
+                "\n\nThis is the second review, at the same commit {since}: the earlier findings were answered without a new push, so no new commits were added. Check only whether each reply to the earlier findings below holds against the code, and re-raise any finding whose reply is wrong and whose defect remains."
+            )
+        }
+    };
     let (secrets, secret) = if r.secret.is_empty() {
         ("", String::new())
     } else {
@@ -59,7 +107,7 @@ pub fn review(r: &Review) -> String {
     format!(
         r#"You review pull request #{number} in {repo} for {owner}. You are its reviewer; it merges itself once you find nothing on its head and CI is green, so what you let through ships.
 
-{layout} Read whatever else you need to judge it: the files it touches, what calls them, their tests. You can't change anything, and don't need to.
+{layout} Read whatever else you need to judge it: the files it touches, what calls them, their tests. You can't change anything, and don't need to.{pass_note}
 
 Report only real defects a careful senior reviewer would block the merge for: bugs, security holes, data loss, races, broken error handling, tests or checks weakened to get green, behaviour changed past what the PR says it does, and anything the repo's Code Review Rules flag. A change that adds a second copy of a rule, a list or a constant that a path in the repository already owns, where it could have called or linked that owner, is one too: P2, or P1 when the two copies can already disagree in ordinary use. Test fixtures, generated files and the house blocks are copies by design, not defects. No style or naming nits, no praise, no "consider" suggestions, no restating the diff, nothing you can't point at in the code. If nothing qualifies, return no findings: that is the usual outcome for a good commit.
 
@@ -101,6 +149,7 @@ Answer with JSON and nothing else: {{"findings": [...], "summary": "one sentence
         owner = r.owner,
         base = r.base,
         layout = r.layout,
+        pass_note = pass_note,
         secrets = secrets,
         secret = secret,
         body = quote(r.body),

@@ -11,9 +11,20 @@ let
   every = (self.nixosConfigurations.example.extendModules {
     modules = [{
       burrow.ledger.controllerUser = "conary-flow";
+      burrow.github.apps.reviewer = {
+        id = 123459;
+        accountId = 123458;
+        slug = "sams-reviewer";
+        keyFile = "/run/secrets/reviewer-app-key";
+      };
       burrow.autoland = {
         shadow = [ "sam/homelab" ];
         askAsOwner.repos = [ "sam/homelab" ];
+        reviewer = {
+          enable = true;
+          githubApp = "reviewer";
+          claudeTokenFile = "/run/secrets/reviewer-claude-token";
+        };
         plugins = {
           fix.enable = true;
           job.enable = true;
@@ -54,7 +65,7 @@ let
   # The actors the canon names, in the layers it names them.
   expected = {
     conary-flow = "train"; burrow-landing = "train"; burrow-events = "train"; burrow-review-ask = "train"; burrow-update = "train";
-    autoland-proof = "proofs"; burrow-fix = "proofs"; autoland-judge = "review";
+    autoland-proof = "proofs"; burrow-fix = "proofs"; autoland-judge = "review"; autoland-reviewer = "review";
     proj-inbox = "jobs"; proj-watch = "jobs"; burrow-watchdog = "jobs"; renovate = "jobs";
     renovate-sweep = "jobs"; cargo-follow = "jobs"; advisory-watch = "jobs"; house-sync = "jobs";
     burrow-usage-reset = "jobs"; firmware-review = "jobs"; rustup-update = "jobs";
@@ -71,7 +82,7 @@ let
 in
 assert lib.assertMsg (failed every == [ ]) "pipeline-layers: the every-actor machine fails: ${builtins.toJSON (failed every)}";
 assert lib.assertMsg (wrong == { }) "pipeline-layers: units out of their canon layer: ${builtins.toJSON (lib.mapAttrs (n: _: if s ? ${n} then layer s.${n} else "missing") wrong)}";
-assert lib.assertMsg (gated s.conary-flow "train" && gated s.burrow-update "train" && gated s.autoland-judge "review" && gated s.proj-inbox "jobs" && gated s.rustup-update "jobs")
+assert lib.assertMsg (gated s.conary-flow "train" && gated s.burrow-update "train" && gated s.autoland-judge "review" && gated s.autoland-reviewer "review" && gated s.proj-inbox "jobs" && gated s.rustup-update "jobs")
   "pipeline-layers: a layer's unit isn't part of its target, or starts without its layer's flag";
 assert lib.assertMsg (gated socket "train" && gated every.systemd.timers.advisory-watch "jobs" && gated every.systemd.timers.rustup-update "jobs")
   "pipeline-layers: a socket or timer can start its layer's work below its level";
@@ -84,7 +95,7 @@ assert lib.assertMsg (s.conary-flow.serviceConfig.KillMode == "mixed" && s.conar
   "pipeline-layers: the flow's workers can outlive its stop or exceed the 120s budget";
 assert lib.assertMsg (lib.all (n: (s.${n}.serviceConfig.TimeoutStopSec or null) == "30s") [
     "conary-flow" "burrow-update" "rustup-update" "burrow-usage-reset"
-    "burrow-events" "burrow-fix" "autoland-judge" "proj-inbox"
+    "burrow-events" "burrow-fix" "autoland-judge" "autoland-reviewer" "proj-inbox"
   ])
   "pipeline-layers: a layer service stop can exceed the 120s budget";
 assert lib.assertMsg (failed oomdOff == [ ])

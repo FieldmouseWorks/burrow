@@ -1,0 +1,298 @@
+//! `burrow-reviewer look CONFIG ID`, a look's worker: runs inside the
+//! per-engine isolated `DynamicUser` + `PrivateNetwork` unit, sees only its
+//! look folder (`spec.json`, read-only `tree/`, `gate.sock`, and pre-created
+//! `answer.json`), and speaks `conary-plugin/v5` (`Task::Job`,
+//! `Context::Fresh`) to the selected engine plugin.
+//!
+//! No provider-specific CLI flags or environment variables live here. The
+//! worker enforces strict JSON schema output, verifies engine/session/fresh
+//! context/model/effort provenance, refuses any answer that quotes the
+//! login token, and writes `answer.json` in place without renaming inside a
+//! parent directory owned by `autoland-reviewer`.
+
+use crate::answer::{self, Answer};
+use crate::config::EngineConfig;
+use burrow_producer::egress;
+use conary_core::plugin::{
+    Answer as PluginAnswer, CONTRACT, Capabilities, Choice, Context, Execution, Identity, Model,
+    Negotiated, Next, Offers, Request, Response, Sandbox, Task,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const SPEC: &str = "spec.json";
+pub const TREE: &str = "tree";
+pub const GATE: &str = "gate.sock";
+pub const ANSWER: &str = "answer.json";
+
+/// Environment variable naming the look's working tree directory.
+pub const JUDGE_DIR_ENV: &str = "BURROW_JUDGE_DIR";
+/// Environment variable carrying the strict JSON schema for structured output.
+pub const JUDGE_SCHEMA_ENV: &str = "BURROW_JUDGE_JSON_SCHEMA";
+/// Explicit Antigravity schema environment variable carrying the same schema.
+pub const ANTIGRAVITY_SCHEMA_ENV: &str = "BURROW_ANTIGRAVITY_JSON_SCHEMA";
+
+const SHOWN: usize = 24;
+
+/// Loads a named systemd credential (only the selected engine's login).
+pub type CredentialReader = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
+
+/// Runtime dependencies for executing a single look unit.
+pub struct Worker {
+    pub engines: BTreeMap<String, EngineConfig>,
+    pub dir: PathBuf,
+    pub home: PathBuf,
+    pub read_credential: CredentialReader,
+}
+
+/// Written by the reviewer service in `SPEC` for the isolated look worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub engine: String,
+    pub repo: String,
+    pub prompt: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+/// Verified look output written to `ANSWER` (`answer.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Looked {
+    pub engine: String,
+    pub answer: Answer,
+    pub session: String,
+    pub model: String,
+}
+
+impl Looked {
+    /// Parse `ANSWER` bytes and re-validate every field of [`Answer`].
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let looked: Self = serde_json::from_slice(bytes)
+            .map_err(|e| format!("the reviewer's look left no answer that reads: {e}"))?;
+        if looked.engine.trim().is_empty() {
+            return Err("the reviewer's look names no engine".into());
+        }
+        if looked.session.trim().is_empty() {
+            return Err("the reviewer's look names no session".into());
+        }
+        if looked.model.trim().is_empty() {
+            return Err("the reviewer's look names no model".into());
+        }
+        let encoded = serde_json::to_string(&looked.answer).map_err(|e| e.to_string())?;
+        answer::read(&encoded).map_err(|e| e.to_string())?;
+        Ok(looked)
+    }
+}
+
+/// Refuse to publish an answer if any field quotes a 24-char window (or whole
+/// shorter token) of the engine's isolated login secret.
+pub fn holds_login(ans: &Answer, token: &str) -> Option<String> {
+    let chars: Vec<char> = token.trim().chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let run = SHOWN.min(chars.len());
+    let windows: Vec<String> = chars.windows(run).map(|w| w.iter().collect()).collect();
+    let contains_secret = |text: &str| windows.iter().any(|w| text.contains(w));
+
+    let leaked = contains_secret(&ans.summary)
+        || ans.findings.iter().any(|f| {
+            contains_secret(&f.path)
+                || contains_secret(&f.title)
+                || contains_secret(&f.body)
+                || contains_secret(&f.covers)
+        });
+    leaked.then(|| "the reviewer's look quoted its own login: it answers nothing".into())
+}
+
+/// Build the `conary-plugin/v5` fresh-session job request sent to the selected
+/// engine plugin.
+pub fn plugin_request(spec: &Spec, workdir: &Path) -> Request {
+    Request {
+        contract: CONTRACT.into(),
+        task: Task::Job {
+            repo: spec.repo.clone(),
+            workdir: workdir.to_string_lossy().into_owned(),
+            prompt: spec.prompt.clone(),
+            model: Some(spec.model.clone()),
+            effort: spec.effort.clone(),
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: spec.engine.clone(),
+                model: Some(spec.model.clone()),
+                effort: spec.effort.clone(),
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: Some(Negotiated {
+            by: Identity {
+                engine: spec.engine.clone(),
+                session: None,
+            },
+            offers: Offers {
+                models: vec![Model {
+                    id: spec.model.clone(),
+                    efforts: spec.effort.iter().cloned().collect(),
+                    context_tokens: None,
+                    max_output_tokens: None,
+                }],
+                capabilities: Capabilities {
+                    sandbox: Sandbox::Brings,
+                    network: true,
+                    devices: vec![],
+                    mcp: false,
+                },
+                meters: vec![],
+            },
+        }),
+    }
+}
+
+/// Validate one `conary-plugin/v5` plugin stdout response against `spec` and
+/// parse its summary whole via [`answer::read`].
+pub fn looked(printed: &[u8], spec: &Spec) -> Result<Looked, String> {
+    let response: Response = serde_json::from_slice(printed)
+        .map_err(|e| format!("{} plugin printed no response that reads: {e}", spec.engine))?;
+    if response.contract != CONTRACT {
+        return Err(format!(
+            "{} plugin answered contract {:?}, not {CONTRACT:?}",
+            spec.engine, response.contract
+        ));
+    }
+    if response.by.engine != spec.engine {
+        return Err(format!(
+            "engine plugin answered as {:?}, not {:?}",
+            response.by.engine, spec.engine
+        ));
+    }
+    let session = response
+        .by
+        .session
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{} plugin run names no session", spec.engine))?;
+    let executed = response
+        .execution
+        .ok_or_else(|| format!("{} plugin returned no execution provenance", spec.engine))?;
+    if executed.context != Context::Fresh {
+        return Err(format!(
+            "{} plugin did not run a fresh session ({:?})",
+            spec.engine, executed.context
+        ));
+    }
+    if executed.model.as_deref() != Some(spec.model.as_str()) {
+        return Err(format!(
+            "{} plugin ran {:?}, not {}",
+            spec.engine, executed.model, spec.model
+        ));
+    }
+    if spec.effort.is_some() && executed.effort != spec.effort {
+        return Err(format!(
+            "{} plugin ran effort {:?}, not {:?}",
+            spec.engine, executed.effort, spec.effort
+        ));
+    }
+    let PluginAnswer::Job { summary, next } = response.answer else {
+        return Err(format!("{} plugin returned a non-job answer", spec.engine));
+    };
+    if !matches!(next, Next::Done) {
+        return Err(format!(
+            "{} plugin did not finish its look ({next:?})",
+            spec.engine
+        ));
+    }
+    let parsed =
+        answer::read(summary.trim()).map_err(|e| format!("{} plugin gave {e}", spec.engine))?;
+    let out = Looked {
+        engine: spec.engine.clone(),
+        answer: parsed,
+        session,
+        model: spec.model.clone(),
+    };
+    Looked::read(&serde_json::to_vec(&out).map_err(|e| e.to_string())?)
+}
+
+impl Worker {
+    /// Run the look once and write the validated answer into pre-created `ANSWER`.
+    pub fn look(&self) -> Result<(), String> {
+        let at = |e: std::io::Error, path: &Path| format!("{}: {e}", path.display());
+        let spec_path = self.dir.join(SPEC);
+        let spec: Spec =
+            serde_json::from_slice(&fs::read(&spec_path).map_err(|e| at(e, &spec_path))?)
+                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+        let engine = self.engines.get(&spec.engine).ok_or_else(|| {
+            format!(
+                "no reviewer engine surface is configured for {}",
+                spec.engine
+            )
+        })?;
+        let token_bytes = (self.read_credential)(&engine.credential)?;
+        let token = String::from_utf8(token_bytes)
+            .map_err(|_| format!("{} login credential isn't UTF-8 text", spec.engine))?;
+        let proxy = egress::bridge(&self.dir.join(GATE)).map_err(|e| format!("its bridge: {e}"))?;
+        let tree = self.dir.join(TREE);
+        if !tree.is_dir() {
+            return Err(format!("look tree {} does not exist", tree.display()));
+        }
+        let schema_str = answer::schema().to_string();
+        let request_bytes = serde_json::to_vec(&plugin_request(&spec, &tree))
+            .map_err(|e| format!("encode plugin request: {e}"))?;
+
+        let mut child = Command::new(&engine.plugin)
+            .current_dir(&tree)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.home)
+            .env("HTTPS_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env(JUDGE_DIR_ENV, &tree)
+            .env(JUDGE_SCHEMA_ENV, &schema_str)
+            .env(ANTIGRAVITY_SCHEMA_ENV, &schema_str)
+            .env(&engine.credential_env, token.trim())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", engine.plugin.display()))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("{} plugin stdin unavailable", spec.engine))?;
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&request_bytes);
+            let _ = stdin.write_all(b"\n");
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{}: {e}", engine.plugin.display()))?;
+        let _ = writer.join();
+        if !out.status.success() {
+            return Err(format!("{} plugin failed ({})", spec.engine, out.status));
+        }
+        let res = looked(&out.stdout, &spec)
+            .map_err(|why| format!("{why} (it exited {})", out.status))?;
+        if let Some(why) = holds_login(&res.answer, &token) {
+            return Err(why);
+        }
+        let ans_path = self.dir.join(ANSWER);
+        fs::write(
+            &ans_path,
+            serde_json::to_vec(&res).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| at(e, &ans_path))
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

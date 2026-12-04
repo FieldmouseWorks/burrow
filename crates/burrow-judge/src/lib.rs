@@ -27,7 +27,7 @@
 pub mod brief;
 pub mod build;
 pub mod discussion;
-pub mod egress;
+pub use burrow_producer::egress;
 pub mod look;
 pub mod producer;
 pub mod worker;

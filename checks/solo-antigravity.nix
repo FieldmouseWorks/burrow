@@ -38,6 +38,16 @@ let
           };
         };
         burrow.ledger.controllerUser = "conary-flow";
+        burrow.github.apps.reviewer = {
+          id = 123459;
+          accountId = 123458;
+          slug = "sams-reviewer";
+          keyFile = "/run/secrets/reviewer-app-key";
+        };
+        burrow.autoland.reviewer = {
+          enable = true;
+          githubApp = "reviewer";
+        };
         burrow.autoland.plugins.judge = {
           enable = true;
           producer = "sam/judge";
@@ -74,6 +84,11 @@ assert !(solo.config.systemd.paths ? burrow-claude-mcp);
 assert solo.config.systemd.services ? "autoland-judge-look-antigravity@";
 assert !(solo.config.systemd.services ? "autoland-judge-look-claude@");
 assert !(builtins.elem "/etc/claude-code:ro" solo.config.systemd.services."autoland-judge-look-antigravity@".serviceConfig.TemporaryFileSystem);
+assert solo.config.systemd.services ? autoland-reviewer;
+assert solo.config.systemd.services ? "autoland-reviewer-look-antigravity@";
+assert !(solo.config.systemd.services ? "autoland-reviewer-look-claude@");
+assert !(builtins.elem "/etc/claude-code:ro" solo.config.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.TemporaryFileSystem);
+assert solo.config.burrow.github.apps.reviewer.users == [ "autoland-reviewer" ];
 assert solo.config.burrow.agents.engines ? antigravity;
 assert !(solo.config.burrow.agents.engines ? claude);
 assert !(solo.config.burrow.agents.engines ? claude-api);

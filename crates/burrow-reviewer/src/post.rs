@@ -12,6 +12,7 @@
 //! one bad position turns the whole review away. Only a PR with no line to
 //! go on at all has no plan, and then nothing is posted.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::answer::{Answer, Finding};
@@ -34,7 +35,7 @@ const NOTES: usize = 20;
 
 /// What goes up for one look, in this order: the review, if there is one,
 /// then the state comment. Each only while the PR's head is still `head`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     /// `POST repos/OWNER/REPO/pulls/N/reviews`'s body.
     pub review: Option<Value>,

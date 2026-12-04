@@ -1,0 +1,199 @@
+# Shared modular look-engine helper for `autoland/judge.nix` and
+# `autoland/reviewer.nix`: wires isolated `claude` (restricted) and
+# `antigravity` (headless) Conary v5 `job` plugins, custom engine overrides,
+# rendered `EngineConfig` entries, and per-engine `DynamicUser` +
+# `PrivateNetwork` look systemd template units in pipeline layer `review`.
+{
+  engineOptionType =
+    { lib, label }:
+    lib.types.attrsOf (
+      lib.types.submodule {
+        options = {
+          plugin = lib.mkOption {
+            type = lib.types.package;
+            description = "Conary v5 `job` plugin package configured for read-only ${label} looks.";
+          };
+          credentialFile = lib.mkOption {
+            type = lib.types.str;
+            description = "Root-readable isolated login credential file loaded into the look unit.";
+          };
+          credentialEnv = lib.mkOption {
+            type = lib.types.str;
+            description = "Environment variable name under which the plugin reads its login.";
+          };
+          hosts = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            description = "Egress host allowlist on port 443 (exact hosts or leading `*.` wildcards).";
+          };
+        };
+      }
+    );
+
+  mk =
+    {
+      inputs,
+      config,
+      lib,
+      pkgs,
+      package,
+      configFile,
+      state,
+      claudeTokenFile,
+      claudeHosts,
+      engines,
+      timeoutMinutes,
+      serviceName,
+      lookUnitPrefix,
+      credentialPrefix,
+      userPrefix,
+      antigravityVariant,
+      lookDescription,
+    }:
+    let
+      claudePlugin = import ../engines/anthropic/plugin.nix {
+        inherit (inputs) self;
+        inherit pkgs lib;
+        mode = "claude";
+        judgeMode = true;
+        program = lib.getExe' config.burrow.claude.package "claude";
+      };
+
+      agCfg = config.burrow.engines.antigravity or { enable = false; };
+      agBinary =
+        if (agCfg.binary or null) != null then
+          agCfg.binary
+        else if (agCfg.package or null) != null then
+          lib.getExe agCfg.package
+        else
+          null;
+      defaultAgSettingsFile = pkgs.writeText "burrow-antigravity-${antigravityVariant}-settings.json" (
+        builtins.toJSON {
+          toolPermission = "always-proceed";
+          permissions = {
+            deny = [
+              "command(systemctl)"
+              "command(sudo systemctl)"
+            ];
+          };
+        }
+      );
+      agConfig = pkgs.writeText "burrow-engine-antigravity-${antigravityVariant}.json" (
+        builtins.toJSON {
+          binary = agBinary;
+          models = [ ];
+          credential_env = agCfg.credentialEnv or "BURROW_ANTIGRAVITY_CREDENTIAL";
+          target_credential_env = agCfg.targetCredentialEnv or null;
+          credential_mode = agCfg.credentialMode or "home-file";
+          credential_home_path =
+            agCfg.credentialHomePath or ".gemini/antigravity-cli/antigravity-oauth-token";
+          settings_file =
+            if (agCfg.settingsFile or null) != null then
+              agCfg.settingsFile
+            else
+              defaultAgSettingsFile;
+          # Headless look runs disable slash commands (`--mode plan` is ignored
+          # with a warning when slash commands are disabled and falls back to
+          # `request-review`, which aborts the turn on the first tool call).
+          # The look systemd unit itself provides OS-level isolation (`DynamicUser`,
+          # `PrivateNetwork`, read-only checkout, no Nix daemon), so Antigravity's
+          # nested `--sandbox` (which cannot resolve NixOS `bash` on PATH) is off.
+          mode = null;
+          dangerously_skip_permissions = false;
+          sandbox = false;
+          disable_slash_commands = true;
+          output_format = "stream-json";
+          deadline_secs = timeoutMinutes * 60;
+          network = true;
+        }
+      );
+      agPluginBin = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engine-antigravity;
+      antigravityPlugin =
+        pkgs.runCommand "burrow-engine-antigravity-${antigravityVariant}"
+          {
+            nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+            meta.mainProgram = "burrow-engine-antigravity-${antigravityVariant}";
+            passthru.config = agConfig;
+          }
+          ''
+            makeBinaryWrapper ${lib.getExe' agPluginBin "burrow-engine-antigravity"} \
+              $out/bin/burrow-engine-antigravity-${antigravityVariant} \
+              --set BURROW_ANTIGRAVITY_CONFIG ${agConfig}
+          '';
+
+      wiredEngines =
+        lib.optionalAttrs (claudeTokenFile != null) {
+          claude = {
+            plugin = claudePlugin;
+            credentialFile = claudeTokenFile;
+            credentialEnv = "CLAUDE_CODE_OAUTH_TOKEN";
+            hosts = claudeHosts;
+          };
+        }
+        //
+          lib.optionalAttrs
+            ((agCfg.enable or false) && (agCfg.credentialFile or null) != null && agBinary != null)
+            {
+              antigravity = {
+                plugin = antigravityPlugin;
+                credentialFile = agCfg.credentialFile;
+                credentialEnv = agCfg.credentialEnv;
+                hosts = agCfg.hosts;
+              };
+            };
+
+      allEngines = wiredEngines // engines;
+      validEngineName = name: builtins.match "[a-z0-9][a-z0-9-]*" name != null;
+      renderedEngines = lib.mapAttrs (name: eng: {
+        plugin = lib.getExe eng.plugin;
+        unit = "${lookUnitPrefix}-${name}";
+        credential = "${credentialPrefix}-${name}";
+        credential_env = eng.credentialEnv;
+        hosts = eng.hosts;
+      }) allEngines;
+      lookUnitNames = map (name: "${lookUnitPrefix}-${name}") (lib.attrNames allEngines);
+
+      lookServices = lib.mapAttrs' (
+        name: eng:
+        lib.nameValuePair "${lookUnitPrefix}-${name}@" {
+          burrow.pipeline.layer = "review";
+          description = "${lookDescription} ${name} look %i";
+          bindsTo = [ "${serviceName}.service" ];
+          after = [ "${serviceName}.service" ];
+          unitConfig.CollectMode = "inactive-or-failed";
+          restartIfChanged = false;
+          path = lib.optionals (name == "antigravity") [ pkgs.bash ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            DynamicUser = true;
+            User = "${userPrefix}-%i";
+            ProtectProc = "invisible";
+            ProtectHome = true;
+            SupplementaryGroups = [ serviceName ];
+            TemporaryFileSystem = [
+              "${config.burrow.stateDir}:ro"
+            ]
+            ++ lib.optionals (config.burrow.claude.enable or false) [ "/etc/claude-code:ro" ]
+            ++ [ "${config.burrow.projectsDir}:ro" ];
+            BindPaths = [ "${state}/looks/%i" ];
+            PrivateNetwork = true;
+            InaccessiblePaths = [ "-/nix/var/nix/daemon-socket" ];
+            LoadCredential = [ "${credentialPrefix}-${name}:${eng.credentialFile}" ];
+            ExecStart = "${lib.getExe package} look ${configFile} %i";
+            TimeoutStartSec = timeoutMinutes * 60;
+            UMask = "0077";
+          };
+        }
+      ) allEngines;
+    in
+    {
+      inherit
+        antigravityPlugin
+        allEngines
+        validEngineName
+        renderedEngines
+        lookUnitNames
+        lookServices
+        ;
+    };
+}
