@@ -6,6 +6,10 @@ use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
 use crate::github;
 use crate::post;
 use crate::publish::{self, Decision, Outcome, PendingPost};
+use crate::queue::{
+    QueueState, QueuedAsk, RemoveDirOnDrop, load_persisted_asks, now_ns, now_secs, posting_files,
+    write_mode,
+};
 use crate::route::{self, Refusals, ResolvedRole};
 use crate::snapshot;
 pub use crate::socket::{ASK_TIMEOUT, AskReply, AskRequest, ask_client, bind_socket};
@@ -19,85 +23,21 @@ use burrow_producer::units::{Ended, Units, run_id};
 use burrow_settings::pipeline::Layer;
 use regex::Regex;
 use rustix::net::sockopt::socket_peercred;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const IDLE_POLL: Duration = Duration::from_millis(200);
 const PAUSE_POLL: Duration = Duration::from_millis(50);
 
 /// Factory creating fresh bounded `burrow-github::Api` clients on demand.
 pub type ApiFactory = Arc<dyn Fn() -> Box<dyn Api> + Send + Sync>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QueuedAsk {
-    id: String,
-    repo: String,
-    pr: u64,
-    head: String,
-    round: u64,
-    #[serde(default)]
-    since: Option<String>,
-    priority: u8,
-    enqueued_ns: u64,
-}
-
-impl QueuedAsk {
-    fn matches(&self, req: &AskRequest) -> bool {
-        self.repo.eq_ignore_ascii_case(&req.repo)
-            && self.pr == req.pr
-            && self.head == req.head
-            && self.round == req.round
-            && self.since == req.since
-    }
-}
-
-struct RunningLook {
-    ask_id: String,
-    head: String,
-    round: u64,
-    since: Option<String>,
-    cancel: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct QueueState {
-    pending: Vec<QueuedAsk>,
-    running: BTreeMap<String, RunningLook>,
-}
-
-impl QueueState {
-    fn take_next(&mut self, admit: impl Fn(&str) -> bool) -> Option<(QueuedAsk, Arc<AtomicBool>)> {
-        let idx = self
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(_, q)| !self.running.contains_key(&pr_key(&q.repo, q.pr)) && admit(&q.repo))
-            .min_by_key(|(_, q)| (q.priority, q.enqueued_ns))
-            .map(|(i, _)| i)?;
-        let ask = self.pending.swap_remove(idx);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.running.insert(
-            pr_key(&ask.repo, ask.pr),
-            RunningLook {
-                ask_id: ask.id.clone(),
-                head: ask.head.clone(),
-                round: ask.round,
-                since: ask.since.clone(),
-                cancel: cancel.clone(),
-            },
-        );
-        Some((ask, cancel))
-    }
-}
 
 enum ExecuteOutcome {
     Done,
@@ -203,6 +143,17 @@ impl Service {
             .is_some_and(|run| run.ask_id == qid)
     }
 
+    fn is_superseded_post(&self, pending: &PendingPost) -> bool {
+        let key = pr_key(&pending.repo, pending.pr);
+        let state = self.queue.lock().unwrap();
+        if let Some(run) = state.running.get(&key) {
+            return pending.queue_id.as_deref() != Some(run.ask_id.as_str());
+        }
+        state.pending.iter().any(|q| {
+            pr_key(&q.repo, q.pr) == key && Some(q.id.as_str()) != pending.queue_id.as_deref()
+        })
+    }
+
     fn mark_deferred(&self) {
         let _guard = self.deferred_lock.lock().unwrap();
         self.has_deferred_posts.store(true, Ordering::SeqCst);
@@ -222,7 +173,9 @@ impl Service {
                 Decision::Cancelled
             };
         }
-        if state.pending.iter().any(|q| pr_key(&q.repo, q.pr) == key) {
+        if state.pending.iter().any(|q| {
+            pr_key(&q.repo, q.pr) == key && Some(q.id.as_str()) != pending.queue_id.as_deref()
+        }) {
             return Decision::Cancelled;
         }
         drop(state);
@@ -234,8 +187,8 @@ impl Service {
     }
 
     /// Recover after restart: stop stray look units, wipe old look workspaces,
-    /// settle leftover durable `posting/*.json` files idempotently, and reload
-    /// leftover `queue/*.json` entries (newest per PR, skipping deferred posts).
+    /// load leftover `queue/*.json` entries (newest per PR) first so supersede
+    /// checks see persisted successors, and settle durable `posting/*.json`.
     pub fn reconcile(&self) -> Result<(), String> {
         for units in self.units.values() {
             for id in units.loaded()? {
@@ -254,22 +207,16 @@ impl Service {
             }
         }
 
-        let deferred_queue_ids = self.settle_pending_posts()?;
-        self.reload_queue(&deferred_queue_ids)?;
+        self.load_persisted_queue()?;
+        self.settle_pending_posts()?;
         self.wake.notify_all();
         Ok(())
     }
 
-    fn settle_pending_posts(&self) -> Result<BTreeSet<String>, String> {
+    fn settle_pending_posts(&self) -> Result<(), String> {
         let _guard = self.deferred_lock.lock().unwrap();
-        let dir = self.cfg.state.join("posting");
-        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        files.sort();
-        let mut deferred_queue_ids = BTreeSet::new();
+        let files = posting_files(&self.cfg.state)?;
+        let mut claimed_queue_ids = BTreeSet::new();
         let mut any_deferred = false;
 
         for path in files {
@@ -281,10 +228,21 @@ impl Service {
                     continue;
                 }
             };
-            if self.is_active_look_post(&pending) || !self.can_work_on(&pending.repo) {
+            if self.is_active_look_post(&pending) {
+                any_deferred = true;
+                continue;
+            }
+            if self.is_superseded_post(&pending) {
+                let _ = fs::remove_file(&path);
+                if let Some(qid) = &pending.queue_id {
+                    let _ = fs::remove_file(self.queue_path(qid));
+                }
+                continue;
+            }
+            if !self.can_work_on(&pending.repo) {
                 any_deferred = true;
                 if let Some(qid) = &pending.queue_id {
-                    deferred_queue_ids.insert(qid.clone());
+                    claimed_queue_ids.insert(qid.clone());
                 }
                 continue;
             }
@@ -296,26 +254,59 @@ impl Service {
                     let _ = fs::remove_file(&path);
                     if let Some(qid) = &pending.queue_id {
                         let _ = fs::remove_file(self.queue_path(qid));
+                        claimed_queue_ids.insert(qid.clone());
                     }
                 }
                 Ok(Outcome::Deferred) => {
                     any_deferred = true;
                     if let Some(qid) = &pending.queue_id {
-                        deferred_queue_ids.insert(qid.clone());
+                        claimed_queue_ids.insert(qid.clone());
                     }
                 }
                 Err(why) => {
                     eprintln!("burrow-reviewer: pending post recovery deferred: {why}");
                     any_deferred = true;
                     if let Some(qid) = &pending.queue_id {
-                        deferred_queue_ids.insert(qid.clone());
+                        claimed_queue_ids.insert(qid.clone());
                     }
                 }
             }
         }
+        if !claimed_queue_ids.is_empty() {
+            let mut state = self.queue.lock().unwrap();
+            state.pending.retain(|q| !claimed_queue_ids.contains(&q.id));
+        }
         self.has_deferred_posts
             .store(any_deferred, Ordering::SeqCst);
-        Ok(deferred_queue_ids)
+        Ok(())
+    }
+
+    fn withdraw_superseded_posts_for(&self, repo: &str, pr: u64, keep_queue_id: &str) {
+        let _guard = self.deferred_lock.lock().unwrap();
+        let Ok(files) = posting_files(&self.cfg.state) else {
+            return;
+        };
+        let key = pr_key(repo, pr);
+        let mut any_remaining = false;
+        for path in files {
+            let Ok(pending) = PendingPost::read(&path) else {
+                any_remaining = true;
+                continue;
+            };
+            if pr_key(&pending.repo, pending.pr) == key
+                && pending.queue_id.as_deref() != Some(keep_queue_id)
+                && !self.is_active_look_post(&pending)
+            {
+                let _ = fs::remove_file(&path);
+                if let Some(qid) = &pending.queue_id {
+                    let _ = fs::remove_file(self.queue_path(qid));
+                }
+            } else {
+                any_remaining = true;
+            }
+        }
+        self.has_deferred_posts
+            .store(any_remaining, Ordering::SeqCst);
     }
 
     fn try_settle_deferred(&self) {
@@ -324,36 +315,9 @@ impl Service {
         }
     }
 
-    fn reload_queue(&self, skip_queue_ids: &BTreeSet<String>) -> Result<(), String> {
-        let dir = self.cfg.state.join("queue");
-        let mut by_pr: BTreeMap<String, (QueuedAsk, PathBuf)> = BTreeMap::new();
-        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(ask) = serde_json::from_slice::<QueuedAsk>(&bytes) else {
-                let _ = fs::remove_file(&path);
-                continue;
-            };
-            if skip_queue_ids.contains(&ask.id) {
-                continue;
-            }
-            let key = pr_key(&ask.repo, ask.pr);
-            if let Some((prev, prev_path)) = by_pr.get(&key) {
-                if (ask.enqueued_ns, &ask.id) > (prev.enqueued_ns, &prev.id) {
-                    let _ = fs::remove_file(prev_path);
-                    by_pr.insert(key, (ask, path));
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
-            } else {
-                by_pr.insert(key, (ask, path));
-            }
-        }
-        let mut state = self.queue.lock().unwrap();
-        state.pending = by_pr.into_values().map(|(q, _)| q).collect();
+    fn load_persisted_queue(&self) -> Result<(), String> {
+        let pending = load_persisted_asks(&self.cfg.state)?;
+        self.queue.lock().unwrap().pending = pending;
         Ok(())
     }
 
@@ -409,6 +373,10 @@ impl Service {
             return AskReply::err(format!("persist queue entry: {e}"));
         }
         state.pending.push(queued);
+        drop(state);
+        if self.has_deferred_posts.load(Ordering::SeqCst) {
+            self.withdraw_superseded_posts_for(&req.repo, req.pr, &id);
+        }
         self.wake.notify_one();
         AskReply::ok("queued")
     }
@@ -901,38 +869,6 @@ impl Drop for PauseWatcher {
         self.stop.1.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
-        }
-    }
-}
-
-fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    fs::write(path, bytes)
-        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(u64::MAX as u128) as u64
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
-}
-
-struct RemoveDirOnDrop(Option<PathBuf>);
-
-impl Drop for RemoveDirOnDrop {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = fs::remove_dir_all(dir);
         }
     }
 }

@@ -929,7 +929,7 @@ fn service_reconciles_stray_units_posting_and_queue_after_restart() {
     let q_old = QueuedAsk {
         id: "0001".into(),
         repo: "acme/widget".into(),
-        pr: 1,
+        pr: 2,
         head: h2.head1_sha.clone(),
         round: 1,
         since: None,
@@ -1715,4 +1715,135 @@ fn look_unit_ids_fit_systemd_dynamic_user_limit() {
             "dynamic username reviewer-{id} exceeds systemd's 31-character limit"
         );
     }
+}
+
+#[test]
+fn service_reconcile_withdraws_superseded_pending_posts() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    let (pending_linked, q_old) = clean_pending_with_queue(&h.head1_sha, "0001");
+    let linked_file = pending_linked.write(&h.cfg.state.join("posting")).unwrap();
+    let old_q_file = h.cfg.state.join("queue/0001.json");
+    write_private(
+        &old_q_file,
+        serde_json::to_vec(&QueuedAsk {
+            enqueued_ns: 10,
+            ..q_old
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r2 = QueuedAsk {
+        id: "0002".into(),
+        repo: "acme/widget".into(),
+        pr: 1,
+        head: h.head1_sha.clone(),
+        round: 2,
+        since: Some(h.head1_sha.clone()),
+        priority: 2,
+        enqueued_ns: 20,
+    };
+    let r2_file = h.cfg.state.join("queue/0002.json");
+    write_private(&r2_file, serde_json::to_vec(&r2).unwrap()).unwrap();
+
+    h.svc.reconcile().unwrap();
+    assert!(!linked_file.exists());
+    assert!(!old_q_file.exists());
+    assert!(r2_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(h.svc.queue.lock().unwrap().pending.len(), 1);
+    assert_eq!(h.svc.queue.lock().unwrap().pending[0].id, "0002");
+
+    let mut unlinked = pending_linked;
+    unlinked.id = "rec02".into();
+    unlinked.queue_id = None;
+    let unlinked_file = unlinked.write(&h.cfg.state.join("posting")).unwrap();
+    h.svc.reconcile().unwrap();
+    assert!(!unlinked_file.exists());
+    assert!(r2_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(h.svc.queue.lock().unwrap().pending[0].id, "0002");
+}
+
+#[test]
+fn service_withdraws_superseded_pending_posts_while_paused() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+    h.cfg
+        .settings
+        .command(&["pause".into(), "acme/widget".into()], "test")
+        .unwrap();
+
+    // 1. Paused reconcile with a newer ask on disk withdraws the older post immediately.
+    let (pending, old_q) = clean_pending_with_queue(&h.head1_sha, "0001");
+    let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
+    let r2 = QueuedAsk {
+        id: "0002".into(),
+        repo: "acme/widget".into(),
+        pr: 1,
+        head: h.head1_sha.clone(),
+        round: 2,
+        since: Some(h.head1_sha.clone()),
+        priority: 2,
+        enqueued_ns: 20,
+    };
+    let r2_file = h.cfg.state.join("queue/0002.json");
+    write_private(&r2_file, serde_json::to_vec(&r2).unwrap()).unwrap();
+
+    h.svc.reconcile().unwrap();
+    assert!(!pending_file.exists());
+    assert!(r2_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(h.svc.queue.lock().unwrap().pending[0].id, "0002");
+
+    // 2. After unpausing, a live superseding enqueue withdraws the paused deferred
+    // post before workers settle it.
+    let _ = fs::remove_file(&r2_file);
+    h.svc.queue.lock().unwrap().pending.clear();
+    let deferred_file = pending.write(&h.cfg.state.join("posting")).unwrap();
+    let old_q_file = h.cfg.state.join("queue/0001.json");
+    write_private(&old_q_file, serde_json::to_vec(&old_q).unwrap()).unwrap();
+    h.svc.reconcile().unwrap();
+    assert!(deferred_file.exists());
+    assert!(old_q_file.exists());
+    assert!(h.svc.queue.lock().unwrap().pending.is_empty());
+
+    h.cfg
+        .settings
+        .command(&["allow".into(), "acme/widget".into()], "test")
+        .unwrap();
+    h.cfg
+        .settings
+        .command(&["role".into(), "review".into(), "claude".into()], "test")
+        .unwrap();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 2,
+                since: Some(h.head1_sha.clone()),
+            })
+            .accepted
+    );
+    assert!(!deferred_file.exists());
+    assert!(!old_q_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+
+    let w = h.svc.spawn_workers();
+    wait_posts(&h, 1);
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert_eq!(h.units_log.lock().unwrap().runs.len(), 1);
+    assert!(
+        h.gh_state.lock().unwrap().posts[0].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("Clean after fix.")
+    );
 }
