@@ -33,6 +33,7 @@ fn blocking_pending() -> PendingPost {
     };
     PendingPost {
         id: "look-1".into(),
+        queue_id: Some("q-1".into()),
         repo: "acme/widget".into(),
         pr: 9,
         head: HEAD.into(),
@@ -50,6 +51,7 @@ fn clean_pending() -> PendingPost {
     };
     PendingPost {
         id: "look-2".into(),
+        queue_id: None,
         repo: "acme/widget".into(),
         pr: 9,
         head: HEAD.into(),

@@ -866,6 +866,7 @@ fn service_reconciles_stray_units_posting_and_queue_after_restart() {
 
     let pending = PendingPost {
         id: "rec01".into(),
+        queue_id: None,
         repo: "acme/widget".into(),
         pr: 1,
         head: h2.head1_sha.clone(),
@@ -934,4 +935,186 @@ fn service_reconciles_stray_units_posting_and_queue_after_restart() {
     assert!(h2.cfg.state.join("queue/0002.json").exists());
     assert_eq!(h2.svc.queue.lock().unwrap().pending.len(), 1);
     assert_eq!(h2.svc.queue.lock().unwrap().pending[0].id, "0002");
+}
+
+fn clean_pending_with_queue(head: &str, queue_id: &str) -> (PendingPost, QueuedAsk) {
+    let pending = PendingPost {
+        id: "rec01".into(),
+        queue_id: Some(queue_id.into()),
+        repo: "acme/widget".into(),
+        pr: 1,
+        head: head.into(),
+        account_id: 777,
+        plan: post::plan(
+            head,
+            &Answer {
+                findings: vec![],
+                summary: "Recovered clean".into(),
+            },
+            &[crate::files::File {
+                name: "lib.rs".into(),
+                right: BTreeSet::from([1]),
+                left: BTreeSet::new(),
+            }],
+        )
+        .unwrap(),
+        before_review_id: 0,
+        before_comment_id: 0,
+    };
+    let queued = QueuedAsk {
+        id: queue_id.into(),
+        repo: "acme/widget".into(),
+        pr: 1,
+        head: head.into(),
+        round: 1,
+        since: None,
+        priority: 2,
+        enqueued_ns: 20,
+    };
+    (pending, queued)
+}
+
+#[test]
+fn service_reconciles_linked_pending_post_and_queue_file_without_rerunning() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+    let (pending, q) = clean_pending_with_queue(&h.head1_sha, "0002");
+    let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
+    let q_file = h.cfg.state.join("queue/0002.json");
+    write_private(&q_file, serde_json::to_vec(&q).unwrap()).unwrap();
+
+    h.svc.reconcile().unwrap();
+    assert!(!pending_file.exists());
+    assert!(!q_file.exists());
+    assert_eq!(h.gh_state.lock().unwrap().posts.len(), 1);
+    assert!(h.svc.queue.lock().unwrap().pending.is_empty());
+}
+
+#[test]
+fn service_retains_queued_work_while_paused_and_resumes_on_unpause() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    h.cfg
+        .settings
+        .command(&["pause".into(), "acme/widget".into()], "test")
+        .unwrap();
+
+    let w = h.svc.spawn_workers();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(fs::read_dir(h.cfg.state.join("queue")).unwrap().count(), 1);
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert!(h.units_log.lock().unwrap().runs.is_empty());
+
+    h.cfg
+        .settings
+        .command(&["allow".into(), "acme/widget".into()], "test")
+        .unwrap();
+    wait_posts(&h, 2);
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert_eq!(fs::read_dir(h.cfg.state.join("queue")).unwrap().count(), 0);
+}
+
+#[test]
+fn service_cancels_in_flight_look_on_pause_retains_queue_and_resumes() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+    let started = Arc::new(AtomicBool::new(false));
+    h.units_log.lock().unwrap().wait_for_cancel = Some(started.clone());
+    let w = h.svc.spawn_workers();
+
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    h.cfg
+        .settings
+        .command(&["pause".into(), "acme/widget".into()], "test")
+        .unwrap();
+    while h.units_log.lock().unwrap().runs.is_empty()
+        || !h.svc.queue.lock().unwrap().running.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(h.units_log.lock().unwrap().runs[0].abandoned);
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(fs::read_dir(h.cfg.state.join("queue")).unwrap().count(), 1);
+
+    h.units_log.lock().unwrap().wait_for_cancel = None;
+    h.cfg
+        .settings
+        .command(&["allow".into(), "acme/widget".into()], "test")
+        .unwrap();
+    wait_posts(&h, 2);
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert_eq!(fs::read_dir(h.cfg.state.join("queue")).unwrap().count(), 0);
+}
+
+#[test]
+fn service_reconcile_defers_pending_post_while_paused_until_unpaused() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+    let (pending, q) = clean_pending_with_queue(&h.head1_sha, "0002");
+    let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
+    let q_file = h.cfg.state.join("queue/0002.json");
+    write_private(&q_file, serde_json::to_vec(&q).unwrap()).unwrap();
+
+    h.cfg
+        .settings
+        .command(&["pause".into(), "acme/widget".into()], "test")
+        .unwrap();
+    h.svc.reconcile().unwrap();
+    assert!(pending_file.exists());
+    assert!(q_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert!(h.svc.queue.lock().unwrap().pending.is_empty());
+
+    let w = h.svc.spawn_workers();
+    thread::sleep(Duration::from_millis(250));
+    assert!(pending_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+
+    h.cfg
+        .settings
+        .command(&["allow".into(), "acme/widget".into()], "test")
+        .unwrap();
+    wait_posts(&h, 1);
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+    assert!(!pending_file.exists());
+    assert!(!q_file.exists());
+    assert!(h.units_log.lock().unwrap().runs.is_empty());
 }

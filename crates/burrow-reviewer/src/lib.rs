@@ -17,4 +17,5 @@ pub mod post;
 pub mod publish;
 pub mod service;
 pub mod snapshot;
+mod socket;
 pub mod worker;

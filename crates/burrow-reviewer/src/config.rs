@@ -201,7 +201,7 @@ impl FlowAccounts {
             .any(|a| a.id == self_account_id)
         {
             return Err(format!(
-                "the flow in {repo} does not include reviewer account {self_account_id} in review_authors"
+                "the flow in {repo} does not include the configured reviewer account in review_authors"
             ));
         }
         let mut trusted_replies = parsed.settings.review_authors.clone();

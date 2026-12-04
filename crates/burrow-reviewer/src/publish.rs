@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct PendingPost {
     pub id: String,
+    #[serde(default)]
+    pub queue_id: Option<String>,
     pub repo: String,
     pub pr: u64,
     pub head: String,

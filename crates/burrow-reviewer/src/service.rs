@@ -1,5 +1,5 @@
-//! Queueing, live role resolution, scheduling, and worker execution for
-//! `burrow-reviewer serve` and its `burrow-reviewer ask` socket client.
+//! Queueing, live role resolution, pause-aware scheduling, crash recovery, and
+//! worker execution for `burrow-reviewer serve` and `burrow-reviewer ask`.
 
 use crate::brief::{Earlier, Look, Pass, brief_pass};
 use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
@@ -7,6 +7,8 @@ use crate::github;
 use crate::post;
 use crate::publish::{self, Outcome, PendingPost};
 use crate::snapshot;
+pub use crate::socket::{ASK_TIMEOUT, AskReply, AskRequest, ask_client, bind_socket};
+use crate::socket::{IO_TIMEOUT, read_bounded_line, send_reply};
 use crate::worker::{ANSWER, GATE, Looked, SPEC, Spec, TREE};
 use burrow_github::{Api, repo_name};
 use burrow_process::durable::write_private;
@@ -17,11 +19,9 @@ use burrow_settings::pipeline::Layer;
 use regex::Regex;
 use rustix::net::sockopt::socket_peercred;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,49 +29,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Timeout enforced by `burrow-reviewer ask` on socket roundtrip.
-pub const ASK_TIMEOUT: Duration = Duration::from_secs(30);
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_LINE_BYTES: usize = 16 * 1024;
+const IDLE_POLL: Duration = Duration::from_millis(200);
+const PAUSE_POLL: Duration = Duration::from_millis(50);
 
 /// Factory creating fresh bounded `burrow-github::Api` clients on demand.
 pub type ApiFactory = Arc<dyn Fn() -> Box<dyn Api> + Send + Sync>;
-
-/// Ask sent by `burrow-reviewer ask` over `Config.socket`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AskRequest {
-    pub repo: String,
-    pub pr: u64,
-    pub head: String,
-    pub round: u64,
-    #[serde(default)]
-    pub since: Option<String>,
-}
-
-/// Immediate synchronous reply from the reviewer service to `ask`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AskReply {
-    pub accepted: bool,
-    pub message: String,
-}
-
-impl AskReply {
-    fn ok(msg: impl Into<String>) -> Self {
-        Self {
-            accepted: true,
-            message: msg.into(),
-        }
-    }
-
-    fn err(msg: impl Into<String>) -> Self {
-        Self {
-            accepted: false,
-            message: msg.into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,12 +73,12 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn take_next(&mut self) -> Option<(QueuedAsk, Arc<AtomicBool>)> {
+    fn take_next(&mut self, admit: impl Fn(&str) -> bool) -> Option<(QueuedAsk, Arc<AtomicBool>)> {
         let idx = self
             .pending
             .iter()
             .enumerate()
-            .filter(|(_, q)| !self.running.contains_key(&pr_key(&q.repo, q.pr)))
+            .filter(|(_, q)| !self.running.contains_key(&pr_key(&q.repo, q.pr)) && admit(&q.repo))
             .min_by_key(|(_, q)| (q.priority, q.enqueued_ns))
             .map(|(i, _)| i)?;
         let ask = self.pending.swap_remove(idx);
@@ -134,6 +96,11 @@ impl QueueState {
     }
 }
 
+enum ExecuteOutcome {
+    Done,
+    Parked,
+}
+
 /// Asynchronous two-pass reviewer daemon with priority scheduling and worker pool.
 pub struct Service {
     cfg: Config,
@@ -144,6 +111,8 @@ pub struct Service {
     controller: Controller,
     gate: PipelineGate,
     queue: Mutex<QueueState>,
+    deferred_lock: Mutex<()>,
+    has_deferred_posts: AtomicBool,
     wake: Condvar,
     shutdown: AtomicBool,
     seq: AtomicU64,
@@ -191,15 +160,25 @@ impl Service {
             controller,
             gate,
             queue: Mutex::new(QueueState::default()),
+            deferred_lock: Mutex::new(()),
+            has_deferred_posts: AtomicBool::new(false),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
             seq: AtomicU64::new(0),
         })
     }
 
+    fn repo_permitted(&self, repo: &str) -> Result<bool, String> {
+        Ok(self.cfg.settings.decision(repo)?.permitted)
+    }
+
+    fn can_work_on(&self, repo: &str) -> bool {
+        self.gate.admit().is_ok() && self.repo_permitted(repo).unwrap_or(false)
+    }
+
     /// Recover after restart: stop stray look units, wipe old look workspaces,
     /// settle leftover durable `posting/*.json` files idempotently, and reload
-    /// leftover `queue/*.json` entries (newest per PR).
+    /// leftover `queue/*.json` entries (newest per PR, skipping deferred posts).
     pub fn reconcile(&self) -> Result<(), String> {
         for units in self.units.values() {
             for id in units.loaded()? {
@@ -218,13 +197,14 @@ impl Service {
             }
         }
 
-        self.settle_pending_posts()?;
-        self.reload_queue()?;
+        let deferred_queue_ids = self.settle_pending_posts()?;
+        self.reload_queue(&deferred_queue_ids)?;
         self.wake.notify_all();
         Ok(())
     }
 
-    fn settle_pending_posts(&self) -> Result<(), String> {
+    fn settle_pending_posts(&self) -> Result<BTreeSet<String>, String> {
+        let _guard = self.deferred_lock.lock().unwrap();
         let dir = self.cfg.state.join("posting");
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -232,28 +212,54 @@ impl Service {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
             .collect();
         files.sort();
+        let mut deferred_queue_ids = BTreeSet::new();
+        let mut any_deferred = false;
+
         for path in files {
             let pending = match PendingPost::read(&path) {
                 Ok(p) => p,
                 Err(why) => {
                     eprintln!("burrow-reviewer: unreadable pending post {why}");
+                    any_deferred = true;
                     continue;
                 }
             };
+            if !self.can_work_on(&pending.repo) {
+                any_deferred = true;
+                if let Some(qid) = &pending.queue_id {
+                    deferred_queue_ids.insert(qid.clone());
+                }
+                continue;
+            }
             let mut api = (self.api)();
             match publish::publish_pending(&mut *api, &pending) {
                 Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                     let _ = fs::remove_file(&path);
+                    if let Some(qid) = &pending.queue_id {
+                        let _ = fs::remove_file(self.queue_path(qid));
+                    }
                 }
                 Err(why) => {
                     eprintln!("burrow-reviewer: pending post recovery deferred: {why}");
+                    any_deferred = true;
+                    if let Some(qid) = &pending.queue_id {
+                        deferred_queue_ids.insert(qid.clone());
+                    }
                 }
             }
         }
-        Ok(())
+        self.has_deferred_posts
+            .store(any_deferred, Ordering::SeqCst);
+        Ok(deferred_queue_ids)
     }
 
-    fn reload_queue(&self) -> Result<(), String> {
+    fn try_settle_deferred(&self) {
+        if let Err(why) = self.settle_pending_posts() {
+            eprintln!("burrow-reviewer: deferred post settle failed: {why}");
+        }
+    }
+
+    fn reload_queue(&self, skip_queue_ids: &BTreeSet<String>) -> Result<(), String> {
         let dir = self.cfg.state.join("queue");
         let mut by_pr: BTreeMap<String, (QueuedAsk, PathBuf)> = BTreeMap::new();
         for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -266,6 +272,9 @@ impl Service {
                 let _ = fs::remove_file(&path);
                 continue;
             };
+            if skip_queue_ids.contains(&ask.id) {
+                continue;
+            }
             let key = pr_key(&ask.repo, ask.pr);
             if let Some((prev, prev_path)) = by_pr.get(&key) {
                 if (ask.enqueued_ns, &ask.id) > (prev.enqueued_ns, &prev.id) {
@@ -361,7 +370,7 @@ impl Service {
         {
             return Err(format!("invalid since commit {:?}", since));
         }
-        if !self.cfg.settings.decision(&req.repo)?.permitted {
+        if !self.repo_permitted(&req.repo)? {
             return Err(format!("{} is paused in settings", req.repo));
         }
         FlowAccounts::read(&self.cfg.flow, &req.repo, self.cfg.account_id)?;
@@ -493,7 +502,7 @@ impl Service {
         Ok(())
     }
 
-    fn worker_loop(&self) {
+    fn worker_loop(self: &Arc<Self>) {
         loop {
             let (ask, cancel) = {
                 let mut state = self.queue.lock().unwrap();
@@ -501,38 +510,66 @@ impl Service {
                     if self.shutdown.load(Ordering::SeqCst) {
                         return;
                     }
-                    if let Some(work) = state.take_next() {
+                    if let Some(work) = state.take_next(|repo| self.can_work_on(repo)) {
                         break work;
                     }
-                    state = self.wake.wait(state).unwrap();
+                    if state.pending.is_empty() && !self.has_deferred_posts.load(Ordering::SeqCst) {
+                        state = self.wake.wait(state).unwrap();
+                    } else {
+                        let (next, _) = self.wake.wait_timeout(state, IDLE_POLL).unwrap();
+                        state = next;
+                        if self.has_deferred_posts.load(Ordering::SeqCst)
+                            && !self.shutdown.load(Ordering::SeqCst)
+                        {
+                            drop(state);
+                            self.try_settle_deferred();
+                            state = self.queue.lock().unwrap();
+                        }
+                    }
                 }
             };
             let key = pr_key(&ask.repo, ask.pr);
-            if let Err(why) = self.execute_ask(&ask, &cancel) {
-                eprintln!("burrow-reviewer: {}#{}: {why}", ask.repo, ask.pr);
-            }
-            let _ = fs::remove_file(self.queue_path(&ask.id));
+            let outcome = self.execute_ask(&ask, &cancel);
             let mut state = self.queue.lock().unwrap();
             state.running.remove(&key);
+            match outcome {
+                Ok(ExecuteOutcome::Parked) => {
+                    if !state.pending.iter().any(|q| pr_key(&q.repo, q.pr) == key) {
+                        state.pending.push(ask);
+                    } else {
+                        let _ = fs::remove_file(self.queue_path(&ask.id));
+                    }
+                }
+                Ok(ExecuteOutcome::Done) => {
+                    let _ = fs::remove_file(self.queue_path(&ask.id));
+                }
+                Err(why) => {
+                    eprintln!("burrow-reviewer: {}#{}: {why}", ask.repo, ask.pr);
+                    let _ = fs::remove_file(self.queue_path(&ask.id));
+                }
+            }
             self.wake.notify_all();
         }
     }
 
-    fn execute_ask(&self, ask: &QueuedAsk, cancel: &Arc<AtomicBool>) -> Result<(), String> {
-        self.gate.admit()?;
-        if !self.cfg.settings.decision(&ask.repo)?.permitted {
-            return Ok(());
+    fn execute_ask(
+        self: &Arc<Self>,
+        ask: &QueuedAsk,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<ExecuteOutcome, String> {
+        if !self.can_work_on(&ask.repo) {
+            return Ok(ExecuteOutcome::Parked);
         }
         let accounts = FlowAccounts::read(&self.cfg.flow, &ask.repo, self.cfg.account_id)?;
         let (engine, model, effort, eng_cfg) = self.resolve_role(&ask.repo)?;
         if cancel.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(ExecuteOutcome::Done);
         }
 
         let mut api = (self.api)();
         let pull = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
         if !pull.open || pull.head_sha != ask.head {
-            return Ok(());
+            return Ok(ExecuteOutcome::Done);
         }
         let files = github::read_files(&mut *api, &ask.repo, ask.pr)?;
         let earlier = github::read_earlier_threads(&mut *api, &ask.repo, ask.pr, &accounts)?;
@@ -546,8 +583,16 @@ impl Service {
             .create(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
 
+        let paused = Arc::new(AtomicBool::new(false));
+        let watcher = PauseWatcher::start(
+            Arc::clone(self),
+            ask.repo.clone(),
+            cancel.clone(),
+            paused.clone(),
+        );
+
         let tree = dir.join(TREE);
-        let snap = snapshot::prepare(
+        let snap_res = snapshot::prepare(
             &snapshot::Request {
                 git: &self.cfg.git,
                 github: &self.cfg.github,
@@ -564,7 +609,11 @@ impl Service {
                 tree: &tree,
             },
             &|| cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst),
-        )?;
+        );
+        if paused.load(Ordering::SeqCst) {
+            return Ok(ExecuteOutcome::Parked);
+        }
+        let snap = snap_res?;
 
         let prompt = build_prompt(&self.cfg.owner, ask, &pull, &snap, &earlier);
         let spec = Spec {
@@ -577,10 +626,15 @@ impl Service {
         write_mode(&dir.join(SPEC), &serde_json::to_vec(&spec).unwrap(), 0o640)?;
         write_mode(&dir.join(ANSWER), b"", 0o660)?;
 
-        let looked = self.run_unit(&look_id, &dir, &eng_cfg, &spec, cancel)?;
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(());
+        let looked_res = self.run_unit(&look_id, &dir, &eng_cfg, &spec, cancel);
+        drop(watcher);
+        if paused.load(Ordering::SeqCst) {
+            return Ok(ExecuteOutcome::Parked);
         }
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(ExecuteOutcome::Done);
+        }
+        let looked = looked_res?;
         if looked.engine != engine || looked.model != model {
             return Err(format!(
                 "look answered as {}/{} instead of {engine}/{model}",
@@ -588,18 +642,33 @@ impl Service {
             ));
         }
 
-        let plan = post::plan(&ask.head, &looked.answer, &files)
+        self.publish_look(ask, look_id, looked.answer, &files)
+    }
+
+    fn publish_look(
+        &self,
+        ask: &QueuedAsk,
+        look_id: String,
+        answer: crate::answer::Answer,
+        files: &[crate::files::File],
+    ) -> Result<ExecuteOutcome, String> {
+        let plan = post::plan(&ask.head, &answer, files)
             .map_err(|u| format!("unplanned answer: {u:?}"))?;
 
         let mut api = (self.api)();
         let pull_now = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
         if !pull_now.open || pull_now.head_sha != ask.head {
-            return Ok(());
+            return Ok(ExecuteOutcome::Done);
         }
         let (before_review_id, before_comment_id) =
             github::latest_ids(&mut *api, &ask.repo, ask.pr)?;
+        if !self.can_work_on(&ask.repo) {
+            return Ok(ExecuteOutcome::Parked);
+        }
+
         let pending = PendingPost {
             id: look_id,
+            queue_id: Some(ask.id.clone()),
             repo: ask.repo.clone(),
             pr: ask.pr,
             head: ask.head.clone(),
@@ -610,12 +679,19 @@ impl Service {
         };
         let pending_path = pending.write(&self.cfg.state.join("posting"))?;
         let _ = fs::remove_file(self.queue_path(&ask.id));
+        if !self.can_work_on(&ask.repo) {
+            self.has_deferred_posts.store(true, Ordering::SeqCst);
+            return Ok(ExecuteOutcome::Done);
+        }
         match publish::publish_pending(&mut *api, &pending) {
             Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                 let _ = fs::remove_file(pending_path);
-                Ok(())
+                Ok(ExecuteOutcome::Done)
             }
-            Err(why) => Err(format!("publish deferred: {why}")),
+            Err(why) => {
+                self.has_deferred_posts.store(true, Ordering::SeqCst);
+                Err(format!("publish deferred: {why}"))
+            }
         }
     }
 
@@ -658,22 +734,53 @@ impl Service {
     }
 }
 
-/// Client called by `burrow-reviewer ask SOCKET REPO PR HEAD`.
-pub fn ask_client(socket: &Path, req: &AskRequest, timeout: Duration) -> Result<AskReply, String> {
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let mut bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    stream
-        .write_all(&bytes)
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("send ask: {e}"))?;
-    let _ = stream.shutdown(Shutdown::Write);
-    let line =
-        read_bounded_line(&stream)?.ok_or_else(|| "reviewer closed connection".to_string())?;
-    serde_json::from_str(&line).map_err(|e| format!("invalid reply JSON: {e}"))
+struct PauseWatcher {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PauseWatcher {
+    fn start(
+        svc: Arc<Service>,
+        repo: String,
+        cancel: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
+    ) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            loop {
+                let guard = stop_bg.0.lock().unwrap();
+                if *guard {
+                    break;
+                }
+                let (guard, _) = stop_bg.1.wait_timeout(guard, PAUSE_POLL).unwrap();
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                if !svc.can_work_on(&repo) {
+                    paused.store(true, Ordering::SeqCst);
+                    cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for PauseWatcher {
+    fn drop(&mut self) {
+        *self.stop.0.lock().unwrap() = true;
+        self.stop.1.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn build_prompt(
@@ -728,50 +835,6 @@ fn build_prompt(
         },
         pass,
     )
-}
-
-/// Bind `path` cleanly (`0o666`, peer-cred check is the security gate).
-pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{} exists and is not a socket", path.display()),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    Ok(listener)
-}
-
-fn read_bounded_line(stream: &UnixStream) -> Result<Option<String>, String> {
-    let mut reader = BufReader::new(stream.take(MAX_LINE_BYTES as u64 + 1));
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read socket line: {e}"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if line.len() > MAX_LINE_BYTES {
-        return Err("request exceeded size limit".into());
-    }
-    Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
-}
-
-fn send_reply(stream: &mut UnixStream, reply: &AskReply) {
-    if let Ok(mut bytes) = serde_json::to_vec(reply) {
-        bytes.push(b'\n');
-        let _ = stream.write_all(&bytes);
-        let _ = stream.flush();
-    }
 }
 
 fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {

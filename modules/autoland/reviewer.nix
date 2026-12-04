@@ -100,7 +100,11 @@ in
       default = 2;
       description = ''
         Maximum concurrent review looks across repositories (serializing at most
-        one active look per PR).
+        one active look per PR). Shared S3 model-session admission under `proj`
+        is tracked alongside `autoland-judge` in `burrow#1605`, because
+        `burrow-proj` currently owns slots only inside `burrow.user`'s user
+        manager and isolated look units run under dedicated system users per
+        `burrow#1186`.
       '';
     };
 
