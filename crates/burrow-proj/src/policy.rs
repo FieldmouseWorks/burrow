@@ -309,7 +309,9 @@ fn run(cfg: &Config, mut woken: bool) -> Result<(), String> {
         woken |= crate::policy_wake::take(cfg);
         let before = generation(cfg)?;
         if !woken && crate::policy_wake::idle(cfg, &read_policy(&before))? {
-            return Ok(());
+            // The scope's one-shot doesn't outlive the user's manager, whose
+            // restart starts this with nothing changed: booked again if gone.
+            return crate::policy_wake::arm_expiry(cfg);
         }
         // A pass that fails partway leaves the next one nothing to skip.
         crate::policy_wake::unsettle(cfg)?;

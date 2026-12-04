@@ -12,7 +12,8 @@
 //!
 //! A pass woken by none of them, with nothing it reads changed since the
 //! last one that finished everything ([`idle`]), returns before it looks
-//! at systemd or any job.
+//! at any job, and at systemd only during a scope, to book its end again
+//! if the user's manager lost it ([`arm_expiry`]).
 use crate::{config::Config, now, read, swap, systemd};
 use std::fs;
 use std::io;

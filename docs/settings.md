@@ -160,7 +160,8 @@ its policy denied it, and inbox admission changes wake control directly; a
 failed pass is retried with backoff, and one that left work no event will
 finish books a one-shot retry. A pass looks only at live jobs (parked,
 held open or with a unit up), and one with no wake and nothing changed since
-the last finished pass returns before it looks at anything.
+the last finished pass returns before it looks at any job (during a scope it
+only books the scope's end again if the user's manager lost it).
 
 ### No PR is handed to the steward
 

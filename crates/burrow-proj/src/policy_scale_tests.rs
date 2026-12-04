@@ -378,6 +378,29 @@ fn the_scopes_end_is_booked_once_after_it_and_again_after_a_reboot() {
 }
 
 #[test]
+fn an_idle_start_books_the_scopes_end_again_once_the_user_manager_lost_it() {
+    let (_tmp, cfg, runs, booked) = booking_rig();
+    let until = crate::now() + 100;
+    fs::write(
+        &cfg.settings.as_ref().unwrap().overlay,
+        format!(r#"{{"pipelineUntil":{until}}}"#),
+    )
+    .unwrap();
+    crate::policy::reconcile_woken(&cfg).unwrap();
+    assert_eq!(calls(&runs).len(), 1, "the pass booked the scope's end");
+    // The user's manager restarts mid-scope: same boot, same policy, so its
+    // start of the policy is idle, and the one-shot is gone with it.
+    fs::remove_file(&booked).unwrap();
+    crate::policy::reconcile_woken(&cfg).unwrap();
+    let booked_runs = calls(&runs);
+    assert_eq!(booked_runs.len(), 2, "{booked_runs:?}");
+    assert!(booked_runs[1].contains(&format!("proj-policy-expiry-{until}-")));
+    // Still booked: an idle start books nothing more.
+    crate::policy::reconcile_woken(&cfg).unwrap();
+    assert_eq!(calls(&runs).len(), 2);
+}
+
+#[test]
 fn a_pass_left_unfinished_books_one_retry_and_a_finished_one_none() {
     let (_tmp, cfg, runs, booked) = booking_rig();
     // A denied, parked job whose lock a stop holds: its park's reason
