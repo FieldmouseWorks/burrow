@@ -18,6 +18,7 @@ use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -184,7 +185,7 @@ fn legacy_mirror_of(holds: &BTreeMap<String, HoldRecord>) -> Option<(String, Str
         .then(|| (engine.to_owned(), legacy_owner_mirror_name(engine, pick)))
 }
 
-fn decode_legacy(dir: &Path, legacy: LegacySpent) -> (String, HoldRecord) {
+fn decode_legacy(dir: &Path, legacy: LegacySpent) -> Result<(String, HoldRecord), String> {
     let mut s = HoldRecord {
         owner: false,
         until: legacy.until,
@@ -205,31 +206,37 @@ fn decode_legacy(dir: &Path, legacy: LegacySpent) -> (String, HoldRecord) {
         s.job = job.to_owned();
     }
     if legacy_owner_ref(&s.job) {
-        if let Ok(bytes) = fs::read(dir.join(&s.job))
-            && let Ok(meta) = serde_json::from_slice::<LegacySpent>(&bytes)
-        {
-            if s.refused() >= meta.until {
-                return (DEFAULT_ENGINE.to_owned(), s);
-            }
-            return (
-                ALL_ENGINES.to_owned(),
-                HoldRecord {
-                    owner: true,
-                    until: meta.until,
-                    said: meta.said,
-                    job: meta.job,
-                    at: meta.at,
-                    back: s.back,
-                    told: s.told,
-                    last: meta.last,
-                },
-            );
+        let meta_path = dir.join(&s.job);
+        let bytes = fs::read(&meta_path).map_err(|e| {
+            format!(
+                "cannot read usage hold metadata {}: {e}",
+                meta_path.display()
+            )
+        })?;
+        let meta: LegacySpent = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "cannot parse usage hold metadata {}: {e}",
+                meta_path.display()
+            )
+        })?;
+        if s.refused() >= meta.until {
+            return Ok((DEFAULT_ENGINE.to_owned(), s));
         }
-        // Owner mirror reference whose sidecar is absent: fail closed as `*`.
-        s.owner = true;
-        return (ALL_ENGINES.to_owned(), s);
+        return Ok((
+            ALL_ENGINES.to_owned(),
+            HoldRecord {
+                owner: true,
+                until: meta.until,
+                said: meta.said,
+                job: meta.job,
+                at: meta.at,
+                back: s.back,
+                told: s.told,
+                last: meta.last,
+            },
+        ));
     }
-    (DEFAULT_ENGINE.to_owned(), s)
+    Ok((DEFAULT_ENGINE.to_owned(), s))
 }
 
 /// Merge an update written to legacy `.usage.json` by a retained pre-change
@@ -315,35 +322,74 @@ fn meter_recovered(meters: Option<&Path>, engine: &str, refused_at: i64, now: i6
         .is_some_and(|m| m.room() && m.requested_at.is_some_and(|req| req > refused_at as f64))
 }
 
-fn read_holds(dir: Option<&Path>) -> BTreeMap<String, HoldRecord> {
-    let Some(dir) = dir else {
-        return BTreeMap::new();
-    };
-    let mut store = fs::read(dir.join(HOLDS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<HoldStore>(&bytes).ok())
-        .filter(|s| s.version.is_none_or(|v| v == STORE_VERSION))
-        .map(|s| s.holds);
+fn parse_hold_store(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, HoldRecord>, String> {
+    let store: HoldStore = serde_json::from_slice(bytes)
+        .map_err(|e| format!("cannot parse usage hold store {}: {e}", path.display()))?;
+    if let Some(version) = store.version
+        && version != STORE_VERSION
+    {
+        return Err(format!(
+            "{}: unsupported usage hold store version {version} (expected {STORE_VERSION})",
+            path.display()
+        ));
+    }
+    Ok(store.holds)
+}
 
-    let Ok(legacy_bytes) = fs::read(dir.join(LEGACY_HOLDS_FILE)) else {
-        return store.unwrap_or_default();
+fn read_holds(dir: Option<&Path>) -> Result<BTreeMap<String, HoldRecord>, String> {
+    let Some(dir) = dir else {
+        return Ok(BTreeMap::new());
+    };
+    let v2_path = dir.join(HOLDS_FILE);
+    let mut store = match fs::read(&v2_path) {
+        Ok(bytes) => Some(parse_hold_store(&v2_path, &bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "cannot read usage hold store {}: {e}",
+                v2_path.display()
+            ));
+        }
+    };
+
+    let legacy_path = dir.join(LEGACY_HOLDS_FILE);
+    let legacy_bytes = match fs::read(&legacy_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(store.unwrap_or_default()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read legacy usage hold {}: {e}",
+                legacy_path.display()
+            ));
+        }
     };
     if store.is_none()
         && let Ok(v2_legacy) = serde_json::from_slice::<HoldStore>(&legacy_bytes)
-        && v2_legacy.version.is_none_or(|v| v == STORE_VERSION)
+        && (v2_legacy.version.is_some() || !v2_legacy.holds.is_empty())
     {
-        return v2_legacy.holds;
+        if let Some(version) = v2_legacy.version
+            && version != STORE_VERSION
+        {
+            return Err(format!(
+                "{}: unsupported usage hold store version {version} (expected {STORE_VERSION})",
+                legacy_path.display()
+            ));
+        }
+        return Ok(v2_legacy.holds);
     }
-    let Ok(legacy_raw) = serde_json::from_slice::<LegacySpent>(&legacy_bytes) else {
-        return store.unwrap_or_default();
-    };
+    let legacy_raw: LegacySpent = serde_json::from_slice(&legacy_bytes).map_err(|e| {
+        format!(
+            "cannot parse legacy usage hold {}: {e}",
+            legacy_path.display()
+        )
+    })?;
     if let Some(ref holds) = store
         && project_legacy(holds).as_ref() == Some(&legacy_raw)
     {
-        return holds.clone();
+        return Ok(holds.clone());
     }
     let mirror = store.as_ref().and_then(legacy_mirror_of);
-    let (mut legacy_engine, legacy_spent) = decode_legacy(dir, legacy_raw);
+    let (mut legacy_engine, legacy_spent) = decode_legacy(dir, legacy_raw)?;
     if legacy_engine == ALL_ENGINES
         && let Some((engine, name)) = mirror
         && legacy_spent.job == name
@@ -351,20 +397,22 @@ fn read_holds(dir: Option<&Path>) -> BTreeMap<String, HoldRecord> {
         legacy_engine = engine;
     }
     let Some(ref mut holds) = store else {
-        return BTreeMap::from([(legacy_engine, legacy_spent)]);
+        return Ok(BTreeMap::from([(legacy_engine, legacy_spent)]));
     };
     merge_legacy(holds, legacy_engine, legacy_spent);
-    store.unwrap()
+    Ok(store.unwrap())
 }
 
 /// Check whether `engine` is free of active usage holds and meter exhaustion.
+/// Fails closed if the usage hold store is unreadable, malformed, or has an
+/// unsupported schema version.
 pub fn usage_admitted(
     usage_holds: Option<&Path>,
     meters: Option<&Path>,
     engine: &str,
     now: i64,
 ) -> Result<(), String> {
-    let holds = read_holds(usage_holds);
+    let holds = read_holds(usage_holds)?;
     if let Some(h) = holds.get("*").filter(|h| h.back.is_none() && h.until > now) {
         return Err(format!(
             "usage is paused across all engines until {}",
@@ -449,13 +497,50 @@ pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
     busy
 }
 
+type LeaseSlot = Arc<Mutex<Option<HeldSlot>>>;
+
 struct SlotState {
     active: usize,
-    /// Active judge leases not backed by a kernel `flock` on `jobs/.slots/N`
-    /// (when `jobs_dir` is unconfigured or slot files do not exist yet).
-    unbacked_active: usize,
+    next_lease_id: u64,
+    /// Active judge leases not yet backed by a kernel `flock` on
+    /// `jobs/.slots/N` (for example an adopted look restarted while all `proj`
+    /// slots were busy). Newly freed `proj` slots backfill these leases first
+    /// so combined `proj` + judge work never exceeds `max_jobs`.
+    unbacked_leases: BTreeMap<u64, LeaseSlot>,
     next_ticket: u64,
     line: VecDeque<u64>,
+}
+
+impl SlotState {
+    /// Attach newly free `jobs/.slots/1..=max_jobs` `flock`s to any unbacked
+    /// active leases first, before admitting a new look.
+    fn backfill_unbacked(&mut self, jobs_dir: &Path, max_jobs: usize) -> Option<(usize, usize)> {
+        while let Some((&lease_id, _)) = self.unbacked_leases.iter().next() {
+            match try_reserve_proj_slot(jobs_dir, max_jobs) {
+                ProjSlotAttempt::Reserved(held) => {
+                    if let Some(slot_ref) = self.unbacked_leases.remove(&lease_id) {
+                        *slot_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+                    }
+                }
+                ProjSlotAttempt::NoneAvailable { existing, busy } => {
+                    return Some((existing, busy));
+                }
+            }
+        }
+        None
+    }
+
+    fn record_lease(&mut self, slot: Option<HeldSlot>) -> (u64, LeaseSlot) {
+        let id = self.next_lease_id;
+        self.next_lease_id += 1;
+        let is_unbacked = slot.is_none();
+        let handle = Arc::new(Mutex::new(slot));
+        self.active += 1;
+        if is_unbacked {
+            self.unbacked_leases.insert(id, Arc::clone(&handle));
+        }
+        (id, handle)
+    }
 }
 
 /// FIFO concurrency gate bounding judge looks under S3 (`parallel` and
@@ -480,7 +565,8 @@ impl SlotGate {
             jobs_dir,
             state: Mutex::new(SlotState {
                 active: 0,
-                unbacked_active: 0,
+                next_lease_id: 0,
+                unbacked_leases: BTreeMap::new(),
                 next_ticket: 0,
                 line: VecDeque::new(),
             }),
@@ -499,19 +585,18 @@ impl SlotGate {
             }
         });
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.active += 1;
-        if slot.is_none() {
-            s.unbacked_active += 1;
-        }
+        let (id, handle) = s.record_lease(slot);
         SlotLease {
             gate: Arc::clone(self),
-            slot,
+            id,
+            slot: handle,
         }
     }
 
-    /// Acquire a look slot in FIFO order, atomically reserving a shared `proj`
-    /// slot file (`flock(LOCK_EX | LOCK_NB)`) when present and re-checking
-    /// settings admission, usage holds, and `work` cancellation while waiting.
+    /// Acquire a look slot in FIFO order, backfilling any unbacked adopted
+    /// leases first, then atomically reserving a shared `proj` slot file
+    /// (`flock(LOCK_EX | LOCK_NB)`) when present and re-checking settings
+    /// admission, usage holds, and `work` cancellation while waiting.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         self: &Arc<Self>,
@@ -545,24 +630,30 @@ impl SlotGate {
             if at_front && s.active < self.parallel && s.active < self.max_jobs {
                 let reserved = match self.jobs_dir.as_deref() {
                     None => Some(None),
-                    Some(dir) => match try_reserve_proj_slot(dir, self.max_jobs) {
-                        ProjSlotAttempt::Reserved(held) => Some(Some(held)),
-                        ProjSlotAttempt::NoneAvailable { existing, busy } => {
-                            (existing < self.max_jobs && busy + s.unbacked_active < self.max_jobs)
-                                .then_some(None)
+                    Some(dir) => {
+                        let probe = match s.backfill_unbacked(dir, self.max_jobs) {
+                            Some((existing, busy)) => {
+                                ProjSlotAttempt::NoneAvailable { existing, busy }
+                            }
+                            None => try_reserve_proj_slot(dir, self.max_jobs),
+                        };
+                        match probe {
+                            ProjSlotAttempt::Reserved(held) => Some(Some(held)),
+                            ProjSlotAttempt::NoneAvailable { existing, busy } => {
+                                let total = busy + s.unbacked_leases.len();
+                                (existing < self.max_jobs && total < self.max_jobs).then_some(None)
+                            }
                         }
-                    },
+                    }
                 };
                 if let Some(slot) = reserved {
                     s.line.pop_front();
-                    s.active += 1;
-                    if slot.is_none() {
-                        s.unbacked_active += 1;
-                    }
+                    let (id, handle) = s.record_lease(slot);
                     self.changed.notify_all();
                     return Ok(SlotLease {
                         gate: Arc::clone(self),
-                        slot,
+                        id,
+                        slot: handle,
                     });
                 }
             }
@@ -598,18 +689,19 @@ impl Drop for TicketGuard<'_> {
 /// `flock`, if any) on drop.
 pub struct SlotLease {
     gate: Arc<SlotGate>,
-    slot: Option<HeldSlot>,
+    id: u64,
+    slot: LeaseSlot,
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
-        let was_unbacked = self.slot.is_none();
-        drop(self.slot.take());
         let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.unbacked_leases.remove(&self.id);
+        let held = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Release the kernel flock before waking waiters so the next waiter
+        // immediately observes the freed slot file.
+        drop(held);
         s.active = s.active.saturating_sub(1);
-        if was_unbacked {
-            s.unbacked_active = s.unbacked_active.saturating_sub(1);
-        }
         self.gate.changed.notify_all();
     }
 }

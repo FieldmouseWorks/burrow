@@ -801,3 +801,117 @@ fn slot_gate_and_proj_concurrent_race_never_exceeds_max_jobs() {
         peak.load(Ordering::SeqCst)
     );
 }
+
+#[test]
+fn corrupt_unreadable_or_unsupported_usage_hold_store_fails_closed() {
+    let now = admission::now_secs();
+
+    // Malformed JSON in `.usage-holds.json` fails closed.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".usage-holds.json"), "{not-json").unwrap();
+    let err = admission::usage_admitted(Some(dir.path()), None, "claude", now).unwrap_err();
+    assert!(err.contains("cannot parse"), "{err}");
+
+    // Unsupported schema version in `.usage-holds.json` fails closed.
+    fs::write(
+        dir.path().join(".usage-holds.json"),
+        json!({"version": 99, "holds": {}}).to_string(),
+    )
+    .unwrap();
+    let err = admission::usage_admitted(Some(dir.path()), None, "claude", now).unwrap_err();
+    assert!(err.contains("unsupported"), "{err}");
+
+    // Unreadable `.usage-holds.json` (directory -> EISDIR) fails closed.
+    fs::remove_file(dir.path().join(".usage-holds.json")).unwrap();
+    fs::create_dir(dir.path().join(".usage-holds.json")).unwrap();
+    let err = admission::usage_admitted(Some(dir.path()), None, "claude", now).unwrap_err();
+    assert!(err.contains("cannot read"), "{err}");
+
+    // Malformed legacy `.usage.json` (even beside a valid empty v2 store) fails closed.
+    let dir2 = tempfile::tempdir().unwrap();
+    fs::write(
+        dir2.path().join(".usage-holds.json"),
+        json!({"version": 2, "holds": {}}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir2.path().join(".usage.json"), "{broken").unwrap();
+    let err = admission::usage_admitted(Some(dir2.path()), None, "claude", now).unwrap_err();
+    assert!(err.contains("cannot parse"), "{err}");
+}
+
+#[test]
+fn unbacked_adopted_look_backfills_freed_proj_slot_before_admitting_new_look() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let slot1 = File::create(slots_dir.join("1")).unwrap();
+    let slot2 = File::create(slots_dir.join("2")).unwrap();
+
+    // Both shared proj slots are busy when a restarted producer adopts a look.
+    flock(&slot1, FlockOperation::NonBlockingLockExclusive).unwrap();
+    flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+    let cfg = config(dir.path());
+    let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
+    let adopted = gate.reserve_adopted();
+
+    // Proj releases slot 1 while still holding slot 2: 1 proj + 1 adopted look
+    // already fills max_jobs=2, so a new look must NOT be admitted.
+    let _ = flock(&slot1, FlockOperation::Unlock);
+    drop(slot1);
+
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let (g, s, w, a) = (
+        Arc::clone(&gate),
+        cfg.settings.clone(),
+        work,
+        Arc::clone(&acquired),
+    );
+    let t = thread::spawn(move || {
+        let lease = g
+            .acquire(
+                REPO,
+                &s,
+                None,
+                None,
+                "claude",
+                &w,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        a.fetch_add(1, Ordering::SeqCst);
+        lease
+    });
+
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        acquired.load(Ordering::SeqCst),
+        0,
+        "new look must not exceed max_jobs=2 while unbacked adopted look + proj hold capacity"
+    );
+    // The freed slot 1 was backfilled onto the adopted look so proj cannot
+    // take it either while the adopted look is still running.
+    let proj_probe1 = File::create(slots_dir.join("1")).unwrap();
+    assert!(
+        proj_probe1.try_lock().is_err(),
+        "slot 1 should be backfilled onto the adopted look"
+    );
+
+    // Releasing slot 2 brings combined occupancy below max_jobs=2 so the new
+    // look can acquire slot 2.
+    let _ = flock(&slot2, FlockOperation::Unlock);
+    drop(slot2);
+    let new_lease = t.join().unwrap();
+    assert_eq!(acquired.load(Ordering::SeqCst), 1);
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
+
+    // Dropping the adopted lease immediately unlocks its backfilled slot 1.
+    drop(adopted);
+    proj_probe1
+        .try_lock()
+        .expect("backfilled slot 1 must unlock when adopted lease drops");
+    let _ = proj_probe1.unlock();
+    drop(new_lease);
+}
