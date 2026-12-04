@@ -361,3 +361,87 @@ fn snapshot_treats_agents_paths_as_literal_pathspecs() {
     assert!(snap.rules.contains("Flag literal magic rule"));
     assert!(!snap.rules.contains("Unrelated glob sibling rule"));
 }
+
+#[test]
+fn snapshot_reads_rules_from_current_base_sha_after_target_advances() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh_root = tmp.path().join("github");
+    let origin = gh_root.join("acme/adv.git");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(
+        tmp.path(),
+        &["clone", &origin.to_string_lossy(), &work.to_string_lossy()],
+    );
+
+    fs::write(
+        work.join("AGENTS.md"),
+        "## House rules\n- Old house\n\n## Code Review Rules\n- Old rule\n",
+    )
+    .unwrap();
+    fs::create_dir_all(work.join("sub")).unwrap();
+    fs::write(work.join("sub/code.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "base1"]);
+    let base1 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    git(&work, &["checkout", "-b", "pr-branch"]);
+    fs::write(
+        work.join("AGENTS.md"),
+        "## House rules\n- PR weakened house\n\n## Code Review Rules\n- PR weakened rule\n",
+    )
+    .unwrap();
+    fs::write(work.join("sub/code.rs"), "pub fn f() -> u8 { 2 }\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "pr head"]);
+    let head_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:refs/pull/3/head"]);
+
+    git(&work, &["checkout", "-B", "main", &base1]);
+    fs::write(
+        work.join("AGENTS.md"),
+        "## House rules\n- Current house\n\n## Code Review Rules\n- Current base rule\n",
+    )
+    .unwrap();
+    fs::write(work.join("unrelated.txt"), "main-only\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "advance main"]);
+    let base2 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    let mirror = tmp.path().join("state/git/acme+adv.git");
+    let lock = tmp.path().join("state/git/acme+adv.lock");
+    let tree = tmp.path().join("look/tree");
+    let snap = prepare(
+        &Request {
+            git: Path::new("git"),
+            github: &format!("file://{}", gh_root.display()),
+            repo: "acme/adv",
+            pr: 3,
+            base_ref: "main",
+            base_sha: &base2,
+            head_sha: &head_sha,
+            since_sha: None,
+            look_id: "look-adv",
+            mirror: &mirror,
+            mirror_lock: &lock,
+            skip_paths: &[],
+            tree: &tree,
+        },
+        &|| false,
+    )
+    .unwrap();
+
+    assert_eq!(snap.base, base1);
+    assert!(snap.rules.contains("Current base rule"));
+    assert!(!snap.rules.contains("Old rule"));
+    assert!(!snap.rules.contains("PR weakened rule"));
+    assert!(snap.house.contains("Current house"));
+    assert!(!snap.house.contains("Old house"));
+
+    let diff = fs::read_to_string(tree.join(DIFF)).unwrap();
+    assert!(diff.contains("sub/code.rs"));
+    assert!(!diff.contains("unrelated.txt"));
+}

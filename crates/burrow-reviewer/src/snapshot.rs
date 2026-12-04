@@ -45,9 +45,10 @@ pub struct Request<'a> {
 pub struct Snapshot {
     /// Merge-base commit checked out at `tree/base`.
     pub base: String,
-    /// PR Code Review Rules read strictly from `base` `AGENTS.md` files.
+    /// PR Code Review Rules read strictly from the current `base_sha`
+    /// `AGENTS.md` files (never the PR head or a stale merge-base).
     pub rules: String,
-    /// House rules read strictly from root `base` `AGENTS.md`.
+    /// House rules read strictly from the current `base_sha` root `AGENTS.md`.
     pub house: String,
     /// Secret paths touched by the PR and omitted from both trees and diffs.
     pub secret: Vec<String>,
@@ -115,7 +116,12 @@ pub fn prepare(req: &Request, stop: &dyn Fn() -> bool) -> Result<Snapshot, Strin
     write_file_bytes(&req.tree.join(DIFF), &changes_diff)?;
 
     let visible_changed = changed_paths(req.git, req.mirror, &base_tree, &head_tree, stop)?;
-    let (rules, house) = read_base_rules(req.git, req.mirror, &base_tree, &visible_changed, stop)?;
+    let rules_tree = if req.base_sha == merge_base {
+        base_tree.clone()
+    } else {
+        write_filtered_tree(req.git, req.mirror, req.base_sha, req.skip_paths, stop)?
+    };
+    let (rules, house) = read_base_rules(req.git, req.mirror, &rules_tree, &visible_changed, stop)?;
 
     Ok(Snapshot {
         base: merge_base,
