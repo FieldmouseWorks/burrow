@@ -505,3 +505,126 @@ fn judge_mode_rejects_nonzero_exit_even_with_success_json() {
     assert_eq!(res.exit_code, EXIT_FAILURE);
     assert!(res.response.is_none());
 }
+
+#[test]
+fn judge_mode_allows_engine_default_model_when_omitted() {
+    use conary_core::plugin::{Capabilities, Negotiated};
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen_args = dir.path().join("seen-args");
+    let claude_bin = dir.path().join("fake-claude-default");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"judge-def\",\"structured_output\":{{\"verdict\":\"pass\",\"why\":\"Default model clean.\"}},\"modelUsage\":{{\"engine-default\":{{\"outputTokens\":1}}}}}}\\n'\n",
+        seen_args.display()
+    );
+    burrow_test::executable(&claude_bin, script);
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    cfg.judge_mode = true;
+
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "BURROW_JUDGE_JSON_SCHEMA",
+            r#"{"type":"object","required":["verdict","why"]}"#.to_owned(),
+        ),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Judge with engine default.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: None,
+                effort: None,
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: Some(Negotiated {
+            by: Identity {
+                engine: "claude".into(),
+                session: None,
+            },
+            offers: Offers {
+                models: vec![],
+                capabilities: Capabilities {
+                    sandbox: Sandbox::Brings,
+                    network: true,
+                    devices: vec![],
+                    mcp: false,
+                },
+                meters: vec![],
+            },
+        }),
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_OK, "stderr: {:?}", res.diagnostic);
+    let resp = res.response.expect("response");
+    assert_eq!(resp.execution.as_ref().unwrap().model, None);
+    let args: Vec<String> = std::fs::read_to_string(&seen_args)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!args.iter().any(|a| a == "--model"), "args: {args:?}");
+
+    // Empty modelUsage is rejected when model is omitted.
+    let empty_bin = dir.path().join("fake-claude-empty-usage");
+    burrow_test::executable(
+        &empty_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"judge-def\",\"structured_output\":{\"verdict\":\"pass\",\"why\":\"Clean.\"},\"modelUsage\":{}}\\n'\n",
+    );
+    cfg.program = Some(empty_bin);
+    let bad = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(bad.exit_code, EXIT_FAILURE);
+    assert!(bad.response.is_none());
+}
+
+#[test]
+fn judge_mode_classifies_usage_limit_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_bin = dir.path().join("fake-claude-usage");
+    burrow_test::executable(
+        &claude_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"is_error\":true,\"api_error\":\"usage_limit_reached\",\"result\":\"Claude AI usage limit reached\"}\\n'\nexit 1\n",
+    );
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    cfg.judge_mode = true;
+
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "BURROW_JUDGE_JSON_SCHEMA",
+            r#"{"type":"object","required":["verdict","why"]}"#.to_owned(),
+        ),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Judge this PR.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: None,
+                effort: None,
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_REFUSED_USAGE);
+    assert!(res.response.is_none());
+}

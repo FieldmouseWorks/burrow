@@ -75,6 +75,14 @@ pub struct Config {
     /// Configured engine surfaces keyed by engine name (`antigravity`,
     /// `claude`, or custom engines).
     pub engines: BTreeMap<String, EngineConfig>,
+    /// Optional directory of fresh per-engine meter snapshots (`<engine>.json`,
+    /// written by `burrow-usage-reset`) used for `over PCT ENGINE` route selection.
+    #[serde(default)]
+    pub meters: Option<PathBuf>,
+    /// Optional directory holding per-engine usage holds (`.usage-holds.json` /
+    /// `.usage.json`, written by `burrow-proj`) read-only for route selection.
+    #[serde(default)]
+    pub usage_holds: Option<PathBuf>,
 }
 
 impl Config {

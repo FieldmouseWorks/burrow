@@ -12,6 +12,7 @@ burrow-github = { path = "../burrow-github" }
 burrow-process = { path = "../burrow-process" }
 burrow-producer = { path = "../burrow-producer" }
 burrow-settings = { path = "../burrow-settings" }
+burrow-usage-reset = { path = "../burrow-usage-reset" }
 conary-core.workspace = true
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
 rustix = { version = "1.1.6", features = ["net"] }

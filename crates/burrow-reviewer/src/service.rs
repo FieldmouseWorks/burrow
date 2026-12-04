@@ -6,10 +6,11 @@ use crate::config::{Config, EngineConfig, FlowAccounts, is_sha, pr_key};
 use crate::github;
 use crate::post;
 use crate::publish::{self, Decision, Outcome, PendingPost};
+use crate::route::{self, Refusals, ResolvedRole};
 use crate::snapshot;
 pub use crate::socket::{ASK_TIMEOUT, AskReply, AskRequest, ask_client, bind_socket};
 use crate::socket::{IO_TIMEOUT, read_bounded_line, send_reply};
-use crate::worker::{ANSWER, GATE, Looked, SPEC, Spec, TREE};
+use crate::worker::{ANSWER, EXIT_REFUSED_USAGE, GATE, Looked, SPEC, Spec, TREE};
 use burrow_github::{Api, repo_name};
 use burrow_process::durable::write_private;
 use burrow_producer::egress::{Dial, Gate};
@@ -101,6 +102,17 @@ enum ExecuteOutcome {
     Parked,
 }
 
+enum LookLoopOutcome {
+    Done,
+    Parked,
+    Answered(String, crate::answer::Answer),
+}
+
+enum UnitError {
+    UsageRefused(String),
+    Failed(String),
+}
+
 /// Asynchronous two-pass reviewer daemon with priority scheduling and worker pool.
 pub struct Service {
     cfg: Config,
@@ -110,6 +122,7 @@ pub struct Service {
     skip_paths: Vec<Regex>,
     controller: Controller,
     gate: PipelineGate,
+    refusals: Refusals,
     queue: Mutex<QueueState>,
     deferred_lock: Mutex<()>,
     has_deferred_posts: AtomicBool,
@@ -159,6 +172,7 @@ impl Service {
             skip_paths,
             controller,
             gate,
+            refusals: Refusals::default(),
             queue: Mutex::new(QueueState::default()),
             deferred_lock: Mutex::new(()),
             has_deferred_posts: AtomicBool::new(false),
@@ -404,42 +418,10 @@ impl Service {
         Ok(())
     }
 
-    /// Resolve the live role route for `repo` fresh from settings, requiring a
-    /// configured engine surface, unit manager, and valid offered model/effort.
-    pub fn resolve_role(
-        &self,
-        repo: &str,
-    ) -> Result<(String, String, Option<String>, EngineConfig), String> {
-        let in_force = self.cfg.settings.role_view()?.in_force;
-        let engine = in_force.route(&self.cfg.role, Some(repo)).engine.clone();
-        let eng_cfg = self.cfg.engines.get(&engine).cloned().ok_or_else(|| {
-            format!(
-                "role {} for {repo} routes to {engine}, which has no configured engine surface",
-                self.cfg.role
-            )
-        })?;
-        if !self.units.contains_key(&engine) {
-            return Err(format!(
-                "no look unit manager configured for engine {engine}"
-            ));
-        }
-        let offer = in_force.offers.get(&engine).cloned().unwrap_or_default();
-        let tuning = in_force.tuning(&self.cfg.role, Some(repo), &engine);
-        let model = tuning.model.ok_or_else(|| {
-            format!(
-                "settings name no model for role {} on {engine}",
-                self.cfg.role
-            )
-        })?;
-        if !offer.models.contains(&model) {
-            return Err(format!("{engine} doesn't offer model {model}"));
-        }
-        if let Some(effort) = &tuning.effort
-            && !offer.efforts.contains(effort)
-        {
-            return Err(format!("{engine} doesn't offer effort {effort}"));
-        }
-        Ok((engine, model, tuning.effort, eng_cfg))
+    /// Resolve the live role route for `repo` fresh from settings, honoring
+    /// configured `over PCT ENGINE` fallbacks, meters, holds, and valid offers.
+    pub fn resolve_role(&self, repo: &str) -> Result<ResolvedRole, String> {
+        route::resolve_initial(&self.cfg, &self.units, &self.refusals, repo, now_secs())
     }
 
     /// Reconcile, start the worker pool, bind `cfg.socket`, and serve until stopped.
@@ -588,7 +570,7 @@ impl Service {
             return Ok(ExecuteOutcome::Parked);
         }
         let accounts = FlowAccounts::read(&self.cfg.flow, &ask.repo, self.cfg.account_id)?;
-        let (engine, model, effort, eng_cfg) = self.resolve_role(&ask.repo)?;
+        let resolved = self.resolve_role(&ask.repo)?;
         if cancel.load(Ordering::SeqCst) {
             return Ok(ExecuteOutcome::Done);
         }
@@ -602,9 +584,26 @@ impl Service {
         let earlier = github::read_earlier_threads(&mut *api, &ask.repo, ask.pr, &accounts)?;
         drop(api);
 
-        let look_id = self.next_hex_id();
-        let dir = self.cfg.look(&look_id);
-        let _look_cleanup = RemoveDirOnDrop(Some(dir.clone()));
+        let (look_id, answer) =
+            match self.run_snapshot_and_look(ask, resolved, &pull, &earlier, cancel)? {
+                LookLoopOutcome::Parked => return Ok(ExecuteOutcome::Parked),
+                LookLoopOutcome::Done => return Ok(ExecuteOutcome::Done),
+                LookLoopOutcome::Answered(id, ans) => (id, ans),
+            };
+        self.publish_look(ask, look_id, answer, &files, cancel)
+    }
+
+    fn run_snapshot_and_look(
+        self: &Arc<Self>,
+        ask: &QueuedAsk,
+        mut resolved: ResolvedRole,
+        pull: &github::Pull,
+        earlier: &[github::OwnedEarlier],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<LookLoopOutcome, String> {
+        let mut look_id = self.next_hex_id();
+        let mut dir = self.cfg.look(&look_id);
+        let mut _look_cleanup = RemoveDirOnDrop(Some(dir.clone()));
         fs::DirBuilder::new()
             .mode(0o750)
             .create(&dir)
@@ -638,38 +637,71 @@ impl Service {
             &|| cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst),
         );
         if paused.load(Ordering::SeqCst) {
-            return Ok(ExecuteOutcome::Parked);
+            return Ok(LookLoopOutcome::Parked);
         }
         let snap = snap_res?;
 
-        let prompt = build_prompt(&self.cfg.owner, ask, &pull, &snap, &earlier);
-        let spec = Spec {
-            engine: engine.clone(),
-            repo: ask.repo.clone(),
-            prompt,
-            model: model.clone(),
-            effort,
-        };
-        write_mode(&dir.join(SPEC), &serde_json::to_vec(&spec).unwrap(), 0o640)?;
-        write_mode(&dir.join(ANSWER), b"", 0o660)?;
+        let prompt = build_prompt(&self.cfg.owner, ask, pull, &snap, earlier);
+        let mut tried: Vec<String> = Vec::new();
+        loop {
+            let spec = Spec {
+                engine: resolved.engine.clone(),
+                repo: ask.repo.clone(),
+                prompt: prompt.clone(),
+                model: resolved.model.clone(),
+                effort: resolved.effort.clone(),
+            };
+            write_mode(&dir.join(SPEC), &serde_json::to_vec(&spec).unwrap(), 0o640)?;
+            write_mode(&dir.join(ANSWER), b"", 0o660)?;
 
-        let looked_res = self.run_unit(&look_id, &dir, &eng_cfg, &spec, cancel);
-        drop(watcher);
-        if paused.load(Ordering::SeqCst) {
-            return Ok(ExecuteOutcome::Parked);
+            let looked_res = self.run_unit(&look_id, &dir, &resolved.config, &spec, cancel);
+            if paused.load(Ordering::SeqCst) {
+                return Ok(LookLoopOutcome::Parked);
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(LookLoopOutcome::Done);
+            }
+            match looked_res {
+                Ok(looked) => {
+                    validate_looked_model(&resolved, &looked)?;
+                    self.refusals.clear(&resolved.engine);
+                    drop(watcher);
+                    return Ok(LookLoopOutcome::Answered(look_id, looked.answer));
+                }
+                Err(UnitError::UsageRefused(why)) => {
+                    self.refusals.record(&resolved.engine, now_secs());
+                    tried.push(resolved.engine.clone());
+                    let Some(next) = route::resolve_fallback(
+                        &self.cfg,
+                        &self.units,
+                        &self.refusals,
+                        &ask.repo,
+                        &tried,
+                        now_secs(),
+                    )?
+                    else {
+                        return Err(why);
+                    };
+                    (look_id, _look_cleanup) = self.move_tree_to_new_look(&dir)?;
+                    dir = self.cfg.look(&look_id);
+                    resolved = next;
+                }
+                Err(UnitError::Failed(why)) => return Err(why),
+            }
         }
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(ExecuteOutcome::Done);
-        }
-        let looked = looked_res?;
-        if looked.engine != engine || looked.model != model {
-            return Err(format!(
-                "look answered as {}/{} instead of {engine}/{model}",
-                looked.engine, looked.model
-            ));
-        }
+    }
 
-        self.publish_look(ask, look_id, looked.answer, &files, cancel)
+    fn move_tree_to_new_look(&self, old_dir: &Path) -> Result<(String, RemoveDirOnDrop), String> {
+        let next_id = self.next_hex_id();
+        let next_dir = self.cfg.look(&next_id);
+        let cleanup = RemoveDirOnDrop(Some(next_dir.clone()));
+        fs::DirBuilder::new()
+            .mode(0o750)
+            .create(&next_dir)
+            .map_err(|e| format!("{}: {e}", next_dir.display()))?;
+        fs::rename(old_dir.join(TREE), next_dir.join(TREE))
+            .map_err(|e| format!("move look tree to fallback {}: {e}", next_dir.display()))?;
+        Ok((next_id, cleanup))
     }
 
     fn cancelled(&self, cancel: &AtomicBool) -> bool {
@@ -756,26 +788,32 @@ impl Service {
         eng_cfg: &EngineConfig,
         spec: &Spec,
         cancel: &Arc<AtomicBool>,
-    ) -> Result<Looked, String> {
+    ) -> Result<Looked, UnitError> {
         let units = self
             .units
             .get(&spec.engine)
-            .ok_or_else(|| format!("missing look units for {}", spec.engine))?;
+            .ok_or_else(|| UnitError::Failed(format!("missing look units for {}", spec.engine)))?;
         let gate = Gate::open(&dir.join(GATE), &eng_cfg.hosts, self.dial.clone())
-            .map_err(|e| format!("open gate: {e}"))?;
+            .map_err(|e| UnitError::Failed(format!("open gate: {e}")))?;
         let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
         let ended = units.run(look_id, &Work::with_flag(cancel.clone()), until);
         drop(gate);
         let stopped = units.stop(look_id);
         let said = fs::read(dir.join(ANSWER));
-        match ended? {
+        match ended.map_err(UnitError::Failed)? {
             Ended::Exited(0) => {}
-            Ended::Exited(n) => return Err(format!("look unit exited {n}")),
-            Ended::Broke(why) => return Err(format!("look unit broke: {why}")),
+            Ended::Exited(code) if code == EXIT_REFUSED_USAGE => {
+                let _ = stopped;
+                return Err(UnitError::UsageRefused(format!(
+                    "look unit exited {code} (usage refused)"
+                )));
+            }
+            Ended::Exited(n) => return Err(UnitError::Failed(format!("look unit exited {n}"))),
+            Ended::Broke(why) => return Err(UnitError::Failed(format!("look unit broke: {why}"))),
         }
-        stopped.map_err(|e| format!("look stop: {e}"))?;
-        let bytes = said.map_err(|e| format!("read answer: {e}"))?;
-        Looked::read(&bytes)
+        stopped.map_err(|e| UnitError::Failed(format!("look stop: {e}")))?;
+        let bytes = said.map_err(|e| UnitError::Failed(format!("read answer: {e}")))?;
+        Looked::read(&bytes).map_err(UnitError::Failed)
     }
 
     fn queue_path(&self, id: &str) -> PathBuf {
@@ -897,12 +935,37 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn validate_looked_model(resolved: &ResolvedRole, looked: &Looked) -> Result<(), String> {
+    let valid_model = match resolved.model.as_deref() {
+        Some(expected) => looked.model.as_deref() == Some(expected),
+        None => looked
+            .model
+            .as_deref()
+            .is_none_or(|m| !m.trim().is_empty() && burrow_settings::roles::plain(m)),
+    };
+    if looked.engine != resolved.engine || !valid_model {
+        return Err(format!(
+            "look answered as {}/{:?} instead of {}/{:?}",
+            looked.engine, looked.model, resolved.engine, resolved.model
+        ));
+    }
+    Ok(())
+}
+
 fn now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         .min(u64::MAX as u128) as u64
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
 }
 
 struct RemoveDirOnDrop(Option<PathBuf>);

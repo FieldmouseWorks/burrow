@@ -15,6 +15,7 @@ pub mod files;
 pub mod github;
 pub mod post;
 pub mod publish;
+pub mod route;
 pub mod service;
 pub mod snapshot;
 mod socket;

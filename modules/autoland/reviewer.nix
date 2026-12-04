@@ -59,6 +59,7 @@ let
     userPrefix = "reviewer";
     antigravityVariant = "reviewer";
     lookDescription = "A machine reviewer's";
+    successExitStatus = "2";
   };
 in
 {
@@ -245,6 +246,12 @@ in
         timeout = rCfg.timeoutMinutes * 60;
         skip_paths = rCfg.skipPaths;
         engines = lookEngines.renderedEngines;
+        meters = lib.attrByPath [ "burrow" "proj" "meters" ] null config;
+        usage_holds =
+          if lib.attrByPath [ "burrow" "proj" "enable" ] false config then
+            lib.attrByPath [ "burrow" "proj" "jobsDir" ] null config
+          else
+            null;
       };
       description = "Runtime configuration JSON read by `burrow-reviewer serve` and `burrow-reviewer look`.";
     };

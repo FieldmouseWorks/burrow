@@ -29,6 +29,25 @@ pub const TREE: &str = "tree";
 pub const GATE: &str = "gate.sock";
 pub const ANSWER: &str = "answer.json";
 
+/// Exit code emitted by plugins and `burrow-reviewer look` when an engine
+/// refuses a run due to exhausted usage or quota limits.
+pub const EXIT_REFUSED_USAGE: u8 = 2;
+
+/// Structured failure returned by [`Worker::look`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookError {
+    UsageRefused(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for LookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UsageRefused(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Environment variable naming the look's working tree directory.
 pub const JUDGE_DIR_ENV: &str = "BURROW_JUDGE_DIR";
 /// Environment variable carrying the strict JSON schema for structured output.
@@ -56,7 +75,8 @@ pub struct Spec {
     pub engine: String,
     pub repo: String,
     pub prompt: String,
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
     pub effort: Option<String>,
 }
 
@@ -67,7 +87,8 @@ pub struct Looked {
     pub engine: String,
     pub answer: Answer,
     pub session: String,
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Looked {
@@ -81,8 +102,10 @@ impl Looked {
         if looked.session.trim().is_empty() {
             return Err("the reviewer's look names no session".into());
         }
-        if looked.model.trim().is_empty() {
-            return Err("the reviewer's look names no model".into());
+        if let Some(m) = &looked.model
+            && (m.trim().is_empty() || !burrow_settings::roles::plain(m))
+        {
+            return Err("the reviewer's look names an invalid model".into());
         }
         let encoded = serde_json::to_string(&looked.answer).map_err(|e| e.to_string())?;
         answer::read(&encoded).map_err(|e| e.to_string())?;
@@ -120,13 +143,13 @@ pub fn plugin_request(spec: &Spec, workdir: &Path) -> Request {
             repo: spec.repo.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
             prompt: spec.prompt.clone(),
-            model: Some(spec.model.clone()),
+            model: spec.model.clone(),
             effort: spec.effort.clone(),
         },
         execution: Some(Execution {
             choice: Some(Choice {
                 engine: spec.engine.clone(),
-                model: Some(spec.model.clone()),
+                model: spec.model.clone(),
                 effort: spec.effort.clone(),
             }),
             context: Context::Fresh,
@@ -137,12 +160,16 @@ pub fn plugin_request(spec: &Spec, workdir: &Path) -> Request {
                 session: None,
             },
             offers: Offers {
-                models: vec![Model {
-                    id: spec.model.clone(),
-                    efforts: spec.effort.iter().cloned().collect(),
-                    context_tokens: None,
-                    max_output_tokens: None,
-                }],
+                models: spec
+                    .model
+                    .iter()
+                    .map(|id| Model {
+                        id: id.clone(),
+                        efforts: spec.effort.iter().cloned().collect(),
+                        context_tokens: None,
+                        max_output_tokens: None,
+                    })
+                    .collect(),
                 capabilities: Capabilities {
                     sandbox: Sandbox::Brings,
                     network: true,
@@ -186,16 +213,39 @@ pub fn looked(printed: &[u8], spec: &Spec) -> Result<Looked, String> {
             spec.engine, executed.context
         ));
     }
-    if executed.model.as_deref() != Some(spec.model.as_str()) {
-        return Err(format!(
-            "{} plugin ran {:?}, not {}",
-            spec.engine, executed.model, spec.model
-        ));
-    }
+    let actual_model = match spec.model.as_deref() {
+        Some(expected) => {
+            if executed.model.as_deref() != Some(expected) {
+                return Err(format!(
+                    "{} plugin ran {:?}, not {expected}",
+                    spec.engine, executed.model
+                ));
+            }
+            Some(expected.to_owned())
+        }
+        None => match executed.model {
+            None => None,
+            Some(actual) => {
+                if actual.trim().is_empty() || !burrow_settings::roles::plain(&actual) {
+                    return Err(format!(
+                        "{} plugin reported invalid model {actual:?}",
+                        spec.engine
+                    ));
+                }
+                Some(actual)
+            }
+        },
+    };
     if spec.effort.is_some() && executed.effort != spec.effort {
         return Err(format!(
             "{} plugin ran effort {:?}, not {:?}",
             spec.engine, executed.effort, spec.effort
+        ));
+    }
+    if executed.effort.is_some() && actual_model.is_none() {
+        return Err(format!(
+            "{} plugin reported effort {:?} without a model",
+            spec.engine, executed.effort
         ));
     }
     let PluginAnswer::Job { summary, next } = response.answer else {
@@ -213,36 +263,42 @@ pub fn looked(printed: &[u8], spec: &Spec) -> Result<Looked, String> {
         engine: spec.engine.clone(),
         answer: parsed,
         session,
-        model: spec.model.clone(),
+        model: actual_model,
     };
     Looked::read(&serde_json::to_vec(&out).map_err(|e| e.to_string())?)
 }
 
 impl Worker {
     /// Run the look once and write the validated answer into pre-created `ANSWER`.
-    pub fn look(&self) -> Result<(), String> {
+    pub fn look(&self) -> Result<(), LookError> {
         let at = |e: std::io::Error, path: &Path| format!("{}: {e}", path.display());
         let spec_path = self.dir.join(SPEC);
-        let spec: Spec =
-            serde_json::from_slice(&fs::read(&spec_path).map_err(|e| at(e, &spec_path))?)
-                .map_err(|e| format!("{}: {e}", spec_path.display()))?;
+        let spec: Spec = serde_json::from_slice(
+            &fs::read(&spec_path).map_err(|e| LookError::Failed(at(e, &spec_path)))?,
+        )
+        .map_err(|e| LookError::Failed(format!("{}: {e}", spec_path.display())))?;
         let engine = self.engines.get(&spec.engine).ok_or_else(|| {
-            format!(
+            LookError::Failed(format!(
                 "no reviewer engine surface is configured for {}",
                 spec.engine
-            )
+            ))
         })?;
-        let token_bytes = (self.read_credential)(&engine.credential)?;
-        let token = String::from_utf8(token_bytes)
-            .map_err(|_| format!("{} login credential isn't UTF-8 text", spec.engine))?;
-        let proxy = egress::bridge(&self.dir.join(GATE)).map_err(|e| format!("its bridge: {e}"))?;
+        let token_bytes = (self.read_credential)(&engine.credential).map_err(LookError::Failed)?;
+        let token = String::from_utf8(token_bytes).map_err(|_| {
+            LookError::Failed(format!("{} login credential isn't UTF-8 text", spec.engine))
+        })?;
+        let proxy = egress::bridge(&self.dir.join(GATE))
+            .map_err(|e| LookError::Failed(format!("its bridge: {e}")))?;
         let tree = self.dir.join(TREE);
         if !tree.is_dir() {
-            return Err(format!("look tree {} does not exist", tree.display()));
+            return Err(LookError::Failed(format!(
+                "look tree {} does not exist",
+                tree.display()
+            )));
         }
         let schema_str = answer::schema().to_string();
         let request_bytes = serde_json::to_vec(&plugin_request(&spec, &tree))
-            .map_err(|e| format!("encode plugin request: {e}"))?;
+            .map_err(|e| LookError::Failed(format!("encode plugin request: {e}")))?;
 
         let mut child = Command::new(&engine.plugin)
             .current_dir(&tree)
@@ -262,34 +318,42 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("{}: {e}", engine.plugin.display()))?;
+            .map_err(|e| LookError::Failed(format!("{}: {e}", engine.plugin.display())))?;
 
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("{} plugin stdin unavailable", spec.engine))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            LookError::Failed(format!("{} plugin stdin unavailable", spec.engine))
+        })?;
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(&request_bytes);
             let _ = stdin.write_all(b"\n");
         });
         let out = child
             .wait_with_output()
-            .map_err(|e| format!("{}: {e}", engine.plugin.display()))?;
+            .map_err(|e| LookError::Failed(format!("{}: {e}", engine.plugin.display())))?;
         let _ = writer.join();
         if !out.status.success() {
-            return Err(format!("{} plugin failed ({})", spec.engine, out.status));
+            if out.status.code() == Some(i32::from(EXIT_REFUSED_USAGE)) {
+                return Err(LookError::UsageRefused(format!(
+                    "{} plugin refused for usage ({})",
+                    spec.engine, out.status
+                )));
+            }
+            return Err(LookError::Failed(format!(
+                "{} plugin failed ({})",
+                spec.engine, out.status
+            )));
         }
         let res = looked(&out.stdout, &spec)
-            .map_err(|why| format!("{why} (it exited {})", out.status))?;
+            .map_err(|why| LookError::Failed(format!("{why} (it exited {})", out.status)))?;
         if let Some(why) = holds_login(&res.answer, &token) {
-            return Err(why);
+            return Err(LookError::Failed(why));
         }
         let ans_path = self.dir.join(ANSWER);
         fs::write(
             &ans_path,
-            serde_json::to_vec(&res).map_err(|e| e.to_string())?,
+            serde_json::to_vec(&res).map_err(|e| LookError::Failed(e.to_string()))?,
         )
-        .map_err(|e| at(e, &ans_path))
+        .map_err(|e| LookError::Failed(at(e, &ans_path)))
     }
 }
 

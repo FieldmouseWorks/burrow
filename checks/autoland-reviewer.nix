@@ -90,7 +90,8 @@ let
       && served.burrow.autoland.reviewer.door.repos == [ "sam/reviewed" ];
     servedAppExclusive = served.burrow.github.apps.reviewer.users == [ "autoland-reviewer" ];
     servedServices = (served.systemd.services ? autoland-reviewer)
-      && (served.systemd.services ? "autoland-reviewer-look-antigravity@");
+      && (served.systemd.services ? "autoland-reviewer-look-antigravity@")
+      && (served.systemd.services."autoland-reviewer-look-antigravity@".serviceConfig.SuccessExitStatus or null) == "2";
     # Refusing shared GitHub App users, missing engines, or mismatched App identity.
     sharedAppUser = says "must allow only autoland-reviewer in users"
       (butServed { burrow.github.apps.reviewer.users = [ "sam" "autoland-reviewer" ]; });

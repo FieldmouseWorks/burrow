@@ -48,6 +48,7 @@
       userPrefix,
       antigravityVariant,
       lookDescription,
+      successExitStatus ? null,
     }:
     let
       claudePlugin = import ../engines/anthropic/plugin.nix {
@@ -182,6 +183,9 @@
             ExecStart = "${lib.getExe package} look ${configFile} %i";
             TimeoutStartSec = timeoutMinutes * 60;
             UMask = "0077";
+          }
+          // lib.optionalAttrs (successExitStatus != null) {
+            SuccessExitStatus = successExitStatus;
           };
         }
       ) allEngines;

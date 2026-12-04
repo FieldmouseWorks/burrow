@@ -2,7 +2,7 @@ use super::*;
 use crate::answer::{Answer, Finding, Severity};
 use crate::config::EngineConfig;
 use crate::post::{RECEIPT, STATE};
-use crate::worker::Worker;
+use crate::worker::{EXIT_REFUSED_USAGE, LookError, Worker};
 use burrow_github::Failed;
 use burrow_github::fake::{Fake, ok};
 use burrow_test::executable;
@@ -140,6 +140,7 @@ impl Api for SharedGh {
     }
 }
 
+#[derive(Clone)]
 struct RecordedRun {
     spec: Spec,
     had_fix_diff: bool,
@@ -214,7 +215,11 @@ impl Units for InProcessUnits {
         };
         Ok(match worker.look() {
             Ok(()) => Ended::Exited(0),
-            Err(why) => {
+            Err(LookError::UsageRefused(why)) => {
+                eprintln!("test worker usage refused: {why}");
+                Ended::Exited(EXIT_REFUSED_USAGE)
+            }
+            Err(LookError::Failed(why)) => {
                 eprintln!("test worker failed: {why}");
                 Ended::Exited(1)
             }
@@ -501,6 +506,8 @@ fn setup_harness(repos: &[&str], lead: &[&str], pipeline_repos: &[&str], uid: u3
         parallel: 1,
         skip_paths: vec![],
         engines: engines.clone(),
+        meters: Some(dir.join("meters")),
+        usage_holds: Some(dir.join("usage-holds")),
     };
 
     let gh_state = Arc::new(Mutex::new(gh_state_init));
@@ -1373,4 +1380,248 @@ fn service_defers_when_paused_during_publish_pending_preflight() {
         0
     );
     assert_eq!(h.units_log.lock().unwrap().runs.len(), 1);
+}
+
+fn write_plugin_script_with(
+    path: &Path,
+    engine: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    ans: &Answer,
+) {
+    let ans_json = serde_json::to_string(ans).unwrap();
+    let resp = serde_json::to_string(&conary_core::plugin::Response {
+        contract: conary_core::plugin::CONTRACT.into(),
+        by: conary_core::plugin::Identity {
+            engine: engine.into(),
+            session: Some(format!("{engine}-sess")),
+        },
+        execution: Some(conary_core::plugin::Executed {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            context: conary_core::plugin::Context::Fresh,
+        }),
+        answer: conary_core::plugin::Answer::Job {
+            summary: ans_json,
+            next: conary_core::plugin::Next::Done,
+        },
+    })
+    .unwrap();
+    let body_file = path.with_extension("custom.resp.json");
+    fs::write(&body_file, resp).unwrap();
+    executable(
+        path,
+        format!(
+            "#!/usr/bin/env bash\ncat >/dev/null\ncat {}\n",
+            body_file.display()
+        ),
+    );
+}
+
+#[test]
+fn service_allows_engine_default_model_null() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    h.cfg
+        .settings
+        .command(&["role".into(), "review".into(), "claude".into()], "test")
+        .unwrap();
+    h.cfg
+        .settings
+        .command(
+            &[
+                "model".into(),
+                "review".into(),
+                "claude".into(),
+                "-".into(),
+                "-".into(),
+            ],
+            "test",
+        )
+        .unwrap();
+    h.cfg
+        .settings
+        .command(&["offer".into(), "claude".into(), "models".into()], "test")
+        .unwrap();
+    h.cfg
+        .settings
+        .command(&["offer".into(), "claude".into(), "efforts".into()], "test")
+        .unwrap();
+
+    // Case 1: plugin reports Executed { model: None, effort: None }.
+    write_plugin_script_with(
+        &h.cfg.engines["claude"].plugin,
+        "claude",
+        None,
+        None,
+        &Answer {
+            findings: vec![],
+            summary: "Default None OK.".into(),
+        },
+    );
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    wait_posts(&h, 1);
+
+    // Case 2: plugin reports Executed { model: Some("engine-default-v1"), effort: None }.
+    write_plugin_script_with(
+        &h.cfg.engines["claude"].plugin,
+        "claude",
+        Some("engine-default-v1"),
+        None,
+        &Answer {
+            findings: vec![],
+            summary: "Default Reported OK.".into(),
+        },
+    );
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 2,
+                since: Some(h.head1_sha.clone()),
+            })
+            .accepted
+    );
+    wait_posts(&h, 2);
+
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+
+    let runs = h.units_log.lock().unwrap().runs.clone();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].spec.engine, "claude");
+    assert_eq!(runs[0].spec.model, None);
+    assert_eq!(runs[1].spec.engine, "claude");
+    assert_eq!(runs[1].spec.model, None);
+}
+
+fn write_fresh_meter(meters: &Path, engine: &str, used: f64) {
+    use burrow_usage_reset::meter::{Snapshot, Window};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    Snapshot {
+        windows: BTreeMap::from([(
+            "five_hour".into(),
+            Window {
+                used,
+                resets_at: now + 3600.0,
+            },
+        )]),
+        credits: false,
+        read_at: now - 5.0,
+        requested_at: Some(now - 10.0),
+    }
+    .record(meters, engine)
+    .unwrap();
+}
+
+#[test]
+fn service_honors_over_route_fallback_on_meter_hold_and_usage_refusal() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    h.cfg
+        .settings
+        .command(
+            &[
+                "role".into(),
+                "review".into(),
+                "antigravity".into(),
+                "over".into(),
+                "95".into(),
+                "claude".into(),
+            ],
+            "test",
+        )
+        .unwrap();
+
+    let meters = h.cfg.meters.as_ref().unwrap();
+    let holds = h.cfg.usage_holds.as_ref().unwrap();
+    fs::create_dir_all(meters).unwrap();
+    fs::create_dir_all(holds).unwrap();
+
+    let ask_round = |round: u64, since: Option<&str>| {
+        assert!(
+            h.svc
+                .enqueue(AskRequest {
+                    repo: "acme/widget".into(),
+                    pr: 1,
+                    head: h.head1_sha.clone(),
+                    round,
+                    since: since.map(str::to_owned),
+                })
+                .accepted
+        );
+        wait_posts(&h, round as usize);
+    };
+
+    // 1. Proactive failover via meters: antigravity at 96%, claude at 20% -> runs claude.
+    write_fresh_meter(meters, "antigravity", 96.0);
+    write_fresh_meter(meters, "claude", 20.0);
+    let w = h.svc.spawn_workers();
+    ask_round(1, None);
+
+    // 2. Proactive failover via .usage-holds.json holding antigravity -> runs claude.
+    let _ = fs::remove_file(meters.join("antigravity.json"));
+    write_fresh_meter(meters, "claude", 20.0);
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fs::write(
+        holds.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "antigravity": {
+                    "owner": false,
+                    "until": now_s + 3600,
+                    "said": "quota exhausted",
+                    "job": "j1",
+                    "at": now_s - 20
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ask_round(2, Some(&h.head1_sha));
+
+    // 3. Reactive failover: clear external holds and meters, antigravity exits 2 -> moves tree to claude.
+    let _ = fs::remove_file(holds.join(".usage-holds.json"));
+    let _ = fs::remove_file(meters.join("claude.json"));
+    executable(
+        &h.cfg.engines["antigravity"].plugin,
+        "#!/usr/bin/env bash\ncat >/dev/null\nexit 2\n",
+    );
+    ask_round(3, Some(&h.head1_sha));
+
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+
+    let runs = h.units_log.lock().unwrap().runs.clone();
+    let seq: Vec<&str> = runs.iter().map(|r| r.spec.engine.as_str()).collect();
+    assert_eq!(seq, vec!["claude", "claude", "antigravity", "claude"]);
+    assert_eq!(h.gh_state.lock().unwrap().posts.len(), 3);
 }

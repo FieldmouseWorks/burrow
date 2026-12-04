@@ -12,7 +12,7 @@ fn sample_spec() -> Spec {
         engine: "antigravity".into(),
         repo: "acme/widget".into(),
         prompt: "Review PR.".into(),
-        model: "model-x".into(),
+        model: Some("model-x".into()),
         effort: Some("high".into()),
     }
 }
@@ -350,7 +350,7 @@ fn worker_look_bridges_gate_sets_env_and_refuses_token_leak() {
     let saved = Looked::read(&fs::read(&ans_path).unwrap()).unwrap();
     assert_eq!(saved.engine, "antigravity");
     assert_eq!(saved.session, "sess-1");
-    assert_eq!(saved.model, "model-x");
+    assert_eq!(saved.model.as_deref(), Some("model-x"));
 
     // 2. Token leak fails closed and leaves ANSWER untouched/empty if cleared.
     fs::write(&ans_path, b"").unwrap();
@@ -361,6 +361,120 @@ fn worker_look_bridges_gate_sets_env_and_refuses_token_leak() {
         read_credential: Box::new(|_| Ok(b"leak-now-secret-token-0123456789abcdef".to_vec())),
     };
     let err = leak_worker.look().unwrap_err();
-    assert!(err.contains("quoted its own login"));
+    assert!(err.to_string().contains("quoted its own login"));
     assert!(fs::read(&ans_path).unwrap().is_empty());
+}
+
+#[test]
+fn looked_handles_engine_default_model_and_rejects_bad_reported_models() {
+    let spec = Spec {
+        engine: "claude".into(),
+        repo: "acme/widget".into(),
+        prompt: "Review PR.".into(),
+        model: None,
+        effort: None,
+    };
+    let req = plugin_request(&spec, Path::new("/tmp/tree"));
+    assert!(req.negotiated.unwrap().offers.models.is_empty());
+
+    let ok = clean_answer_json();
+    let base = || FakeResp {
+        contract: CONTRACT,
+        engine: "claude",
+        session: Some("s1"),
+        context: Context::Fresh,
+        model: None,
+        effort: None,
+        next: Next::Done,
+        summary: ok.clone(),
+    };
+
+    // Accepts Executed { model: None } when spec.model is None.
+    let res_none = looked(&make_response(base()), &spec).unwrap();
+    assert_eq!(res_none.model, None);
+
+    // Accepts Executed { model: Some("default-m") } when spec.model is None.
+    let res_some = looked(
+        &make_response(FakeResp {
+            model: Some("default-m"),
+            ..base()
+        }),
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(res_some.model.as_deref(), Some("default-m"));
+
+    // Rejects blank, malformed model IDs, and effort reported without a model.
+    for bad in [
+        FakeResp {
+            model: Some("   "),
+            ..base()
+        },
+        FakeResp {
+            model: Some("bad model!"),
+            ..base()
+        },
+        FakeResp {
+            model: None,
+            effort: Some("high"),
+            ..base()
+        },
+    ] {
+        assert!(looked(&make_response(bad), &spec).is_err());
+    }
+}
+
+#[test]
+fn worker_look_reports_usage_refusal_on_exit_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("look");
+    let tree = dir.join(TREE);
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&tree).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let plugin = tmp.path().join("usage-refusing-plugin");
+    burrow_test::executable(&plugin, "#!/usr/bin/env bash\ncat >/dev/null\nexit 2\n");
+
+    let spec = Spec {
+        engine: "claude".into(),
+        repo: "acme/widget".into(),
+        prompt: "Review PR.".into(),
+        model: None,
+        effort: None,
+    };
+    fs::write(dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+    fs::write(dir.join(ANSWER), b"").unwrap();
+
+    let echo_dial: Dial = Arc::new(|_host: &str| {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        TcpStream::connect(addr)
+    });
+    let _gate = Gate::open(&dir.join(GATE), &["api.example.com".into()], echo_dial).unwrap();
+
+    let mut engines = BTreeMap::new();
+    engines.insert(
+        "claude".into(),
+        EngineConfig {
+            plugin,
+            unit: "autoland-reviewer-look-claude".into(),
+            credential: "reviewer-login-claude".into(),
+            credential_env: "FAKE_CRED".into(),
+            hosts: vec!["api.example.com".into()],
+        },
+    );
+    let worker = Worker {
+        engines,
+        dir,
+        home,
+        read_credential: Box::new(|_| Ok(b"token".to_vec())),
+    };
+    assert!(matches!(
+        worker.look(),
+        Err(LookError::UsageRefused(msg)) if msg.contains("claude")
+    ));
 }

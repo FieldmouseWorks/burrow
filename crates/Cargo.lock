@@ -964,6 +964,7 @@ dependencies = [
  "burrow-producer",
  "burrow-settings",
  "burrow-test",
+ "burrow-usage-reset",
  "conary-core",
  "regex",
  "rustix",
