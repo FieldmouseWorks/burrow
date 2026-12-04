@@ -66,6 +66,8 @@ struct Script {
     ends: VecDeque<Ended>,
     /// Optional error returned from `Units::run` before producing `Ended`.
     run_err: Option<String>,
+    /// Optional error returned from `Units::stop`.
+    stop_err: Option<String>,
     printed: String,
     /// Whether a run waits until its work is abandoned.
     hang: bool,
@@ -179,6 +181,9 @@ impl Units for Scripted {
 
     fn stop(&self, id: &str) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();
+        if let Some(err) = s.stop_err.clone() {
+            return Err(err);
+        }
         s.stopped.push(id.into());
         s.loaded.retain(|l| l != id);
         Ok(())
@@ -3288,6 +3293,161 @@ fn producer_restart_stops_and_withdraws_conflicting_adopted_proof_when_recipe_ch
         .unwrap()
         .0,
         Outcome::Pass
+    );
+}
+
+#[test]
+fn startup_displacement_failure_retains_displaced_run_dir_and_propagates_error() {
+    let r = rig();
+    let records = Records::open(&r.cfg.state.join("records")).unwrap();
+    let seed = |id: &str, cmd: &str, check_id: u64, stamp: &str| {
+        let dir = r.cfg.run(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = Spec {
+            mode: Mode::Proof,
+            repo: REPO.into(),
+            head: r.head.clone(),
+            tree: r.tree.clone(),
+            check: "gate".into(),
+            recipe: Recipe::Run(vec!["bash".into(), "-c".into(), cmd.into()]),
+        };
+        std::fs::write(dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("event"), stamp).unwrap();
+        let mut rec = records
+            .begin::<Proof>(Target {
+                repo: REPO.into(),
+                head: r.head.clone(),
+                check: "gate".into(),
+            })
+            .unwrap();
+        r.github.0.lock().unwrap().on(
+            "POST",
+            &format!("repos/{REPO}/check-runs"),
+            vec![ok(201, json!({"id": check_id}), &[])],
+        );
+        let mut api = r.github.clone();
+        publish::start(&mut api, &records, &mut rec).unwrap();
+        std::fs::write(dir.join("record"), rec.id()).unwrap();
+        let mut s = r.units.0.lock().unwrap();
+        s.loaded.push(id.into());
+        s.inspected.insert(id.into(), UnitState::Running);
+    };
+
+    seed("run-old", "make gate", 11, "100");
+    seed("run-new", "make gate-v2", 12, "200");
+
+    // Failing to stop the displaced run must keep its directory and LiveRuns
+    // tracking intact and propagate the failure from reconcile().
+    r.units.0.lock().unwrap().stop_err = Some("transient systemctl stop failure".into());
+    let github_clone = r.github.clone();
+    let p1 = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    let err = p1.reconcile().unwrap_err();
+    assert!(err.contains("transient systemctl stop failure"), "{err}");
+    assert!(
+        r.cfg.run("run-old").is_dir(),
+        "displaced run dir must stay intact when stop fails"
+    );
+    assert!(r.cfg.run("run-new").is_dir());
+    assert_eq!(p1.adopted_len(), 1);
+    assert!(
+        r.units
+            .0
+            .lock()
+            .unwrap()
+            .loaded
+            .iter()
+            .any(|id| id == "run-old")
+    );
+
+    // Once stop recovers, a retry of startup reconcile stops & withdraws the
+    // displaced run, deletes its dir, and adopts `run-new`.
+    r.units.0.lock().unwrap().stop_err = None;
+    r.github.0.lock().unwrap().on(
+        "PATCH",
+        &format!("repos/{REPO}/check-runs/11"),
+        vec![ok(200, json!({}), &[])],
+    );
+    let github_clone = r.github.clone();
+    let p2 = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+    assert!(!r.cfg.run("run-old").exists());
+    assert!(r.cfg.run("run-new").is_dir());
+    assert_eq!(r.units.0.lock().unwrap().stopped, vec!["run-old"]);
+}
+
+#[test]
+fn conflicting_replay_retains_adopted_run_when_withdraw_fails() {
+    use std::sync::atomic::AtomicBool;
+    let r = rig();
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+    let original_id = start_and_drain_gate(&r, &req);
+
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.hang = false;
+        s.inspected.insert(original_id.clone(), UnitState::Running);
+    }
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    // Recipe changes, and withdrawing check run 7 fails with 422: the run must
+    // remain tracked in LiveRuns with its directory intact, and no replacement
+    // run may launch.
+    settings(
+        r.dir.path(),
+        json!({"gate": {"Run": ["bash", "-c", "make gate-v2"]}}),
+    );
+    {
+        let mut gh = r.github.0.lock().unwrap();
+        gh.answers.retain(|(m, _, _)| m != "PATCH");
+        gh.on(
+            "GET",
+            &format!("repos/{REPO}/git/commits/{}", r.head),
+            vec![ok(200, json!({"tree": {"sha": r.tree}}), &[])],
+        )
+        .on(
+            "PATCH",
+            &format!("repos/{REPO}/check-runs/7"),
+            vec![ok(422, json!({"message": "withdraw rejected"}), &[])],
+        );
+    }
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    assert!(restarted.handle(req, &work2).is_err());
+    assert_eq!(
+        restarted.adopted_len(),
+        1,
+        "conflicting adopted run must stay in LiveRuns when withdraw fails"
+    );
+    assert!(
+        r.cfg.run(&original_id).is_dir(),
+        "run dir must not be deleted before withdraw succeeds"
+    );
+    assert_eq!(
+        r.units.0.lock().unwrap().started_ids.len(),
+        1,
+        "must not start a replacement run when conflicting cleanup failed"
     );
 }
 

@@ -252,22 +252,32 @@ impl Producer {
         for entry in candidates {
             if let Some(record) = adopted_records.remove(&entry.record_id) {
                 let key = pr_key(&entry.repo, entry.pr);
-                if let Some(mut prev) = adopted.insert(
+                if let Some(mut prev) = adopted.remove(&key)
+                    && let Err(why) = self.retire_adopted(&mut *api, &mut prev)
+                {
+                    adopted.insert(key, prev);
+                    return Err(why);
+                }
+                adopted.insert(
                     key,
                     AdoptedJudgment {
                         inflight: entry,
                         record,
                     },
-                ) && self.judges.stop_adopted(&prev.inflight.phase).is_ok()
-                {
-                    self.inflight.remove(&prev.inflight.id);
-                    let _ = publish::withdraw(&mut *api, &self.records, &mut prev.record);
-                }
-            } else if self.judges.stop_adopted(&entry.phase).is_ok() {
+                );
+            } else {
+                self.judges.stop_adopted(&entry.phase)?;
                 self.inflight.remove(&entry.id);
             }
         }
         Ok(finished)
+    }
+
+    fn retire_adopted(&self, api: &mut dyn Api, stale: &mut AdoptedJudgment) -> Result<(), String> {
+        self.judges.stop_adopted(&stale.inflight.phase)?;
+        publish::withdraw(api, &self.records, &mut stale.record)?;
+        self.inflight.remove(&stale.inflight.id);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -301,10 +311,13 @@ impl Producer {
             if existing.inflight.key == req_key {
                 return self.handle_joined(&request, work, existing);
             }
-            if self.judges.stop_adopted(&existing.inflight.phase).is_ok() {
-                self.inflight.remove(&existing.inflight.id);
-                let mut api = (self.github)();
-                let _ = publish::withdraw(&mut *api, &self.records, &mut existing.record);
+            let mut api = (self.github)();
+            if let Err(why) = self.retire_adopted(&mut *api, &mut existing) {
+                self.adopted
+                    .lock()
+                    .map_err(|_| "the adopted lock is poisoned")?
+                    .insert(pk, existing);
+                return Err(why);
             }
         }
         // What the plugin offers, read once, now, next to the flow's
@@ -379,9 +392,12 @@ impl Producer {
         let flow = match self.cfg.flow(&joined.inflight.repo) {
             Ok(f) if !f.settings.verdict_authors.is_empty() && self.sealed_alike(&f.settings) => f,
             Ok(_) => {
-                if self.judges.stop_adopted(&joined.inflight.phase).is_ok() {
-                    self.inflight.remove(&joined.inflight.id);
-                    let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                if let Err(why) = self.retire_adopted(&mut *api, &mut joined) {
+                    let pk = pr_key(&joined.inflight.repo, joined.inflight.pr);
+                    if let Ok(mut map) = self.adopted.lock() {
+                        map.insert(pk, joined);
+                    }
+                    return Err(why);
                 }
                 return Err(format!(
                     "the flow in {} no longer accepts this producer's judgments",
@@ -389,9 +405,12 @@ impl Producer {
                 ));
             }
             Err(why) => {
-                if self.judges.stop_adopted(&joined.inflight.phase).is_ok() {
-                    self.inflight.remove(&joined.inflight.id);
-                    let _ = publish::withdraw(&mut *api, &self.records, &mut joined.record);
+                if let Err(retire_err) = self.retire_adopted(&mut *api, &mut joined) {
+                    let pk = pr_key(&joined.inflight.repo, joined.inflight.pr);
+                    if let Ok(mut map) = self.adopted.lock() {
+                        map.insert(pk, joined);
+                    }
+                    return Err(retire_err);
                 }
                 return Err(why);
             }

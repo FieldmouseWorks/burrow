@@ -244,13 +244,22 @@ pub(crate) struct LiveRuns {
 }
 
 impl LiveRuns {
-    /// Register an adopted run from startup reconciliation. If an adopted run
-    /// for the same `(mode, repo, head, check)` was already present, returns
-    /// the displaced one so reconciliation can stop and clean it up.
-    pub(crate) fn adopt(&self, adopted: Adopted) -> Option<Adopted> {
+    /// Remove any existing adopted run for `spec`'s target `(mode, repo, head,
+    /// check)` so the caller can stop and withdraw it before installing a
+    /// replacement.
+    pub(crate) fn take_existing_for(&self, spec: &Spec) -> Option<Adopted> {
+        let key = TargetKey::from_run_key(&RunKey::from_spec(spec));
+        let mut map = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key)
+    }
+
+    /// Insert an adopted run into `LiveRuns` (used after any displaced run for
+    /// the same target has been stopped and withdrawn, or to restore a run
+    /// whose stop/withdraw cleanup failed).
+    pub(crate) fn insert(&self, adopted: Adopted) {
         let key = TargetKey::from_run_key(&RunKey::from_spec(&adopted.spec));
         let mut map = self.adopted.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key, adopted)
+        map.insert(key, adopted);
     }
 
     /// Look up and remove any re-adopted run for `(mode, repo, head, check)`.

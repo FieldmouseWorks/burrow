@@ -169,7 +169,7 @@ impl Producer {
                                     id: cand.id.clone(),
                                     spec: cand.spec.clone(),
                                     record: Some(record),
-                                });
+                                })?;
                             } else {
                                 self.units.stop(&cand.id)?;
                                 all_stale.push(cand.path.clone());
@@ -180,7 +180,7 @@ impl Producer {
                                 id: cand.id.clone(),
                                 spec: cand.spec.clone(),
                                 record: None,
-                            });
+                            })?;
                         }
                     }
                 }
@@ -197,30 +197,40 @@ impl Producer {
         Ok(finished)
     }
 
+    fn retire_adopted(&self, api: Option<&mut dyn Api>, stale: &mut Adopted) -> Result<(), String> {
+        self.units.stop(&stale.id)?;
+        if let Some(record) = stale.record.as_mut() {
+            match api {
+                Some(api) => publish::withdraw(api, &self.records, record)?,
+                None => publish::withdraw(&mut *(self.github)(), &self.records, record)?,
+            }
+        }
+        stale.record = None;
+        self.remove_run(&stale.id);
+        Ok(())
+    }
+
     fn stop_conflicting_adopted(
         &self,
         api: Option<&mut dyn Api>,
-        stale: Adopted,
+        mut stale: Adopted,
     ) -> Result<(), String> {
-        self.units.stop(&stale.id)?;
-        self.remove_run(&stale.id);
-        if let Some(mut record) = stale.record {
-            match api {
-                Some(api) => publish::withdraw(api, &self.records, &mut record)?,
-                None => publish::withdraw(&mut *(self.github)(), &self.records, &mut record)?,
-            }
+        if let Err(why) = self.retire_adopted(api, &mut stale) {
+            self.live.insert(stale);
+            return Err(why);
         }
         Ok(())
     }
 
-    fn adopt_or_displace(&self, adopted: Adopted) {
-        if let Some(prev) = self.live.adopt(adopted) {
-            let _ = self.units.stop(&prev.id);
-            if let Some(mut r) = prev.record {
-                let _ = publish::withdraw(&mut *(self.github)(), &self.records, &mut r);
-            }
-            let _ = fs::remove_dir_all(self.cfg.run(&prev.id));
+    fn adopt_or_displace(&self, adopted: Adopted) -> Result<(), String> {
+        if let Some(mut prev) = self.live.take_existing_for(&adopted.spec)
+            && let Err(why) = self.retire_adopted(None, &mut prev)
+        {
+            self.live.insert(prev);
+            return Err(why);
         }
+        self.live.insert(adopted);
+        Ok(())
     }
 
     fn reconcile_stale_run(
