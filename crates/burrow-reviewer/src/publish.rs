@@ -27,6 +27,8 @@ pub struct PendingPost {
     pub repo: String,
     pub pr: u64,
     pub head: String,
+    pub base_sha: String,
+    pub base_ref: String,
     pub account_id: u64,
     pub plan: Plan,
     pub before_review_id: u64,
@@ -96,6 +98,12 @@ pub fn publish_pending(
             return Ok(Outcome::Withdrawn(format!(
                 "{}#{} moved to {} before review posted",
                 pending.repo, pending.pr, pull.head_sha
+            )));
+        }
+        if pull.base_sha != pending.base_sha || pull.base_ref != pending.base_ref {
+            return Ok(Outcome::Withdrawn(format!(
+                "{}#{} base changed to {}@{} before review posted",
+                pending.repo, pending.pr, pull.base_ref, pull.base_sha
             )));
         }
         if let Some(review) = &pending.plan.review {

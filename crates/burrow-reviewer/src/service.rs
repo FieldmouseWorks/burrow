@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 const IDLE_POLL: Duration = Duration::from_millis(200);
 const PAUSE_POLL: Duration = Duration::from_millis(50);
+const MAX_BASE_RETRIES: usize = 1;
 
 /// Factory creating fresh bounded `burrow-github::Api` clients on demand.
 pub type ApiFactory = Arc<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -42,6 +43,12 @@ pub type ApiFactory = Arc<dyn Fn() -> Box<dyn Api> + Send + Sync>;
 enum ExecuteOutcome {
     Done,
     Parked,
+}
+
+enum PublishOutcome {
+    Done,
+    Parked,
+    BaseChanged,
 }
 
 enum LookLoopOutcome {
@@ -558,31 +565,45 @@ impl Service {
         ask: &QueuedAsk,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ExecuteOutcome, String> {
-        if !self.can_work_on(&ask.repo) {
-            return Ok(ExecuteOutcome::Parked);
-        }
-        let accounts = FlowAccounts::read(&self.cfg.flow, &ask.repo, self.cfg.account_id)?;
-        let resolved = self.resolve_role(&ask.repo)?;
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(ExecuteOutcome::Done);
-        }
+        for attempt in 0..=MAX_BASE_RETRIES {
+            if !self.can_work_on(&ask.repo) {
+                return Ok(ExecuteOutcome::Parked);
+            }
+            let accounts = FlowAccounts::read(&self.cfg.flow, &ask.repo, self.cfg.account_id)?;
+            let resolved = self.resolve_role(&ask.repo)?;
+            if self.cancelled(cancel) {
+                return Ok(ExecuteOutcome::Done);
+            }
 
-        let mut api = (self.api)();
-        let pull = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
-        if !pull.open || pull.head_sha != ask.head {
-            return Ok(ExecuteOutcome::Done);
-        }
-        let files = github::read_files(&mut *api, &ask.repo, ask.pr)?;
-        let earlier = github::read_earlier_threads(&mut *api, &ask.repo, ask.pr, &accounts)?;
-        drop(api);
+            let mut api = (self.api)();
+            let pull = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
+            if !pull.open || pull.head_sha != ask.head {
+                return Ok(ExecuteOutcome::Done);
+            }
+            let files = github::read_files(&mut *api, &ask.repo, ask.pr)?;
+            let earlier = github::read_earlier_threads(&mut *api, &ask.repo, ask.pr, &accounts)?;
+            drop(api);
 
-        let (look_id, answer) =
-            match self.run_snapshot_and_look(ask, resolved, &pull, &earlier, cancel)? {
-                LookLoopOutcome::Parked => return Ok(ExecuteOutcome::Parked),
-                LookLoopOutcome::Done => return Ok(ExecuteOutcome::Done),
-                LookLoopOutcome::Answered(id, ans) => (id, ans),
-            };
-        self.publish_look(ask, look_id, answer, &files, cancel)
+            let (look_id, answer) =
+                match self.run_snapshot_and_look(ask, resolved, &pull, &earlier, cancel)? {
+                    LookLoopOutcome::Parked => return Ok(ExecuteOutcome::Parked),
+                    LookLoopOutcome::Done => return Ok(ExecuteOutcome::Done),
+                    LookLoopOutcome::Answered(id, ans) => (id, ans),
+                };
+            match self.publish_look(ask, &pull, look_id, answer, &files, cancel)? {
+                PublishOutcome::Done => return Ok(ExecuteOutcome::Done),
+                PublishOutcome::Parked => return Ok(ExecuteOutcome::Parked),
+                PublishOutcome::BaseChanged if attempt < MAX_BASE_RETRIES => continue,
+                PublishOutcome::BaseChanged => {
+                    eprintln!(
+                        "burrow-reviewer: {}#{}: PR base changed again before publish; discarding look",
+                        ask.repo, ask.pr
+                    );
+                    return Ok(ExecuteOutcome::Done);
+                }
+            }
+        }
+        Ok(ExecuteOutcome::Done)
     }
 
     fn run_snapshot_and_look(
@@ -714,29 +735,34 @@ impl Service {
     fn publish_look(
         &self,
         ask: &QueuedAsk,
+        pull: &github::Pull,
         look_id: String,
         answer: crate::answer::Answer,
         files: &[crate::files::File],
         cancel: &AtomicBool,
-    ) -> Result<ExecuteOutcome, String> {
+    ) -> Result<PublishOutcome, String> {
         if self.cancelled(cancel) {
-            return Ok(ExecuteOutcome::Done);
+            return Ok(PublishOutcome::Done);
         }
-        let plan = post::plan(&ask.head, &answer, files)
-            .map_err(|u| format!("unplanned answer: {u:?}"))?;
 
         let mut api = (self.api)();
         let pull_now = github::read_pull(&mut *api, &ask.repo, ask.pr)?;
         if !pull_now.open || pull_now.head_sha != ask.head {
-            return Ok(ExecuteOutcome::Done);
+            return Ok(PublishOutcome::Done);
         }
+        if pull_now.base_sha != pull.base_sha || pull_now.base_ref != pull.base_ref {
+            return Ok(PublishOutcome::BaseChanged);
+        }
+
+        let plan = post::plan(&ask.head, &answer, files)
+            .map_err(|u| format!("unplanned answer: {u:?}"))?;
         let (before_review_id, before_comment_id) =
             github::latest_ids(&mut *api, &ask.repo, ask.pr)?;
         if self.cancelled(cancel) {
-            return Ok(ExecuteOutcome::Done);
+            return Ok(PublishOutcome::Done);
         }
         if !self.can_work_on(&ask.repo) {
-            return Ok(ExecuteOutcome::Parked);
+            return Ok(PublishOutcome::Parked);
         }
 
         let pending = PendingPost {
@@ -745,6 +771,8 @@ impl Service {
             repo: ask.repo.clone(),
             pr: ask.pr,
             head: ask.head.clone(),
+            base_sha: pull.base_sha.clone(),
+            base_ref: pull.base_ref.clone(),
             account_id: self.cfg.account_id,
             plan,
             before_review_id,
@@ -754,11 +782,11 @@ impl Service {
         let _ = fs::remove_file(self.queue_path(&ask.id));
         if self.cancelled(cancel) {
             let _ = fs::remove_file(&pending_path);
-            return Ok(ExecuteOutcome::Done);
+            return Ok(PublishOutcome::Done);
         }
         if !self.can_work_on(&ask.repo) {
             self.mark_deferred();
-            return Ok(ExecuteOutcome::Done);
+            return Ok(PublishOutcome::Done);
         }
         match publish::publish_pending(&mut *api, &pending, &|| {
             if self.cancelled(cancel) {
@@ -771,11 +799,11 @@ impl Service {
         }) {
             Ok(Outcome::Posted | Outcome::Withdrawn(_)) => {
                 let _ = fs::remove_file(pending_path);
-                Ok(ExecuteOutcome::Done)
+                Ok(PublishOutcome::Done)
             }
             Ok(Outcome::Deferred) => {
                 self.mark_deferred();
-                Ok(ExecuteOutcome::Done)
+                Ok(PublishOutcome::Done)
             }
             Err(why) => {
                 self.mark_deferred();

@@ -38,6 +38,8 @@ fn blocking_pending() -> PendingPost {
         repo: "acme/widget".into(),
         pr: 9,
         head: HEAD.into(),
+        base_sha: BASE.into(),
+        base_ref: "main".into(),
         account_id: BOT_ID,
         plan: plan(HEAD, &ans, &[sample_file()]).unwrap(),
         before_review_id: 50,
@@ -56,6 +58,8 @@ fn clean_pending() -> PendingPost {
         repo: "acme/widget".into(),
         pr: 9,
         head: HEAD.into(),
+        base_sha: BASE.into(),
+        base_ref: "main".into(),
         account_id: BOT_ID,
         plan: plan(HEAD, &ans, &[sample_file()]).unwrap(),
         before_review_id: 50,
@@ -63,18 +67,27 @@ fn clean_pending() -> PendingPost {
     }
 }
 
-fn pull_response(open: bool, head: &str) -> Result<burrow_github::Response, burrow_github::Failed> {
+fn pull_response_with_base(
+    open: bool,
+    head: &str,
+    base_sha: &str,
+    base_ref: &str,
+) -> Result<burrow_github::Response, burrow_github::Failed> {
     ok(
         200,
         json!({
             "state": if open { "open" } else { "closed" },
             "title": "PR",
             "body": "",
-            "base": { "sha": BASE, "ref": "main" },
+            "base": { "sha": base_sha, "ref": base_ref },
             "head": { "sha": head }
         }),
         &[],
     )
+}
+
+fn pull_response(open: bool, head: &str) -> Result<burrow_github::Response, burrow_github::Failed> {
+    pull_response_with_base(open, head, BASE, "main")
 }
 
 #[test]
@@ -180,6 +193,48 @@ fn publish_withdraws_when_pr_moved_or_closed_before_posting() {
         Outcome::Withdrawn(msg) if msg.contains("closed")
     ));
     assert!(gh_closed.asked("POST").is_empty());
+}
+
+#[test]
+fn publish_withdraws_when_pr_base_changes_before_posting() {
+    let mut gh_sha = Fake::default();
+    gh_sha.on(
+        "GET",
+        "repos/acme/widget/issues/9/comments?per_page=100",
+        vec![ok(200, json!([]), &[])],
+    );
+    gh_sha.on(
+        "GET",
+        "repos/acme/widget/pulls/9/reviews?per_page=100",
+        vec![ok(200, json!([]), &[])],
+    );
+    gh_sha.on(
+        "GET",
+        "repos/acme/widget/pulls/9",
+        vec![pull_response_with_base(true, HEAD, MOVED, "main")],
+    );
+    assert!(matches!(
+        publish_pending(&mut gh_sha, &blocking_pending(), &|| Decision::Proceed).unwrap(),
+        Outcome::Withdrawn(msg) if msg.contains("base changed")
+    ));
+    assert!(gh_sha.asked("POST").is_empty());
+
+    let mut gh_ref = Fake::default();
+    gh_ref.on(
+        "GET",
+        "repos/acme/widget/issues/9/comments?per_page=100",
+        vec![ok(200, json!([]), &[])],
+    );
+    gh_ref.on(
+        "GET",
+        "repos/acme/widget/pulls/9",
+        vec![pull_response_with_base(true, HEAD, BASE, "release")],
+    );
+    assert!(matches!(
+        publish_pending(&mut gh_ref, &clean_pending(), &|| Decision::Proceed).unwrap(),
+        Outcome::Withdrawn(msg) if msg.contains("base changed")
+    ));
+    assert!(gh_ref.asked("POST").is_empty());
 }
 
 #[test]

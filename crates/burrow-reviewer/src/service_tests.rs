@@ -907,6 +907,8 @@ fn service_reconciles_stray_units_posting_and_queue_after_restart() {
         repo: "acme/widget".into(),
         pr: 1,
         head: h2.head1_sha.clone(),
+        base_sha: h2.base_sha.clone(),
+        base_ref: "main".into(),
         account_id: 777,
         plan: post::plan(
             &h2.head1_sha,
@@ -974,13 +976,19 @@ fn service_reconciles_stray_units_posting_and_queue_after_restart() {
     assert_eq!(h2.svc.queue.lock().unwrap().pending[0].id, "0002");
 }
 
-fn clean_pending_with_queue(head: &str, queue_id: &str) -> (PendingPost, QueuedAsk) {
+fn clean_pending_with_queue(
+    head: &str,
+    base_sha: &str,
+    queue_id: &str,
+) -> (PendingPost, QueuedAsk) {
     let pending = PendingPost {
         id: "rec01".into(),
         queue_id: Some(queue_id.into()),
         repo: "acme/widget".into(),
         pr: 1,
         head: head.into(),
+        base_sha: base_sha.into(),
+        base_ref: "main".into(),
         account_id: 777,
         plan: post::plan(
             head,
@@ -1015,7 +1023,7 @@ fn clean_pending_with_queue(head: &str, queue_id: &str) -> (PendingPost, QueuedA
 fn service_reconciles_linked_pending_post_and_queue_file_without_rerunning() {
     let uid = rustix::process::getuid().as_raw();
     let h = setup_harness(&["acme/widget"], &[], &[], uid);
-    let (pending, q) = clean_pending_with_queue(&h.head1_sha, "0002");
+    let (pending, q) = clean_pending_with_queue(&h.head1_sha, &h.base_sha, "0002");
     let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
     let q_file = h.cfg.state.join("queue/0002.json");
     write_private(&q_file, serde_json::to_vec(&q).unwrap()).unwrap();
@@ -1122,7 +1130,7 @@ fn service_cancels_in_flight_look_on_pause_retains_queue_and_resumes() {
 fn service_reconcile_defers_pending_post_while_paused_until_unpaused() {
     let uid = rustix::process::getuid().as_raw();
     let h = setup_harness(&["acme/widget"], &[], &[], uid);
-    let (pending, q) = clean_pending_with_queue(&h.head1_sha, "0002");
+    let (pending, q) = clean_pending_with_queue(&h.head1_sha, &h.base_sha, "0002");
     let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
     let q_file = h.cfg.state.join("queue/0002.json");
     write_private(&q_file, serde_json::to_vec(&q).unwrap()).unwrap();
@@ -1156,6 +1164,17 @@ fn service_reconcile_defers_pending_post_while_paused_until_unpaused() {
     assert!(h.units_log.lock().unwrap().runs.is_empty());
 }
 
+fn sample_pull(h: &Harness) -> github::Pull {
+    github::Pull {
+        base_sha: h.base_sha.clone(),
+        base_ref: "main".into(),
+        head_sha: h.head1_sha.clone(),
+        title: "PR".into(),
+        body: String::new(),
+        open: true,
+    }
+}
+
 #[test]
 fn service_skips_publish_when_superseded_during_prepublish_checks() {
     let uid = rustix::process::getuid().as_raw();
@@ -1173,10 +1192,12 @@ fn service_skips_publish_when_superseded_during_prepublish_checks() {
         priority: 2,
         enqueued_ns: 1,
     };
+    let pull = sample_pull(&h);
     let outcome = h
         .svc
         .publish_look(
             &ask,
+            &pull,
             "look01".into(),
             Answer {
                 findings: vec![],
@@ -1190,7 +1211,7 @@ fn service_skips_publish_when_superseded_during_prepublish_checks() {
             &cancel,
         )
         .unwrap();
-    assert!(matches!(outcome, ExecuteOutcome::Done));
+    assert!(matches!(outcome, PublishOutcome::Done));
     assert!(h.gh_state.lock().unwrap().posts.is_empty());
     assert_eq!(
         fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
@@ -1636,6 +1657,7 @@ fn service_recovery_sweep_skips_active_look_pending_post() {
     let posting_dir = h.cfg.state.join("posting");
     let svc_hook = Arc::clone(&h.svc);
     let head = h.head1_sha.clone();
+    let base_sha = h.base_sha.clone();
     h.gh_state.lock().unwrap().prepublish_hook = Some((
         "repos/acme/widget/pulls/1".into(),
         3,
@@ -1653,6 +1675,8 @@ fn service_recovery_sweep_skips_active_look_pending_post() {
                 repo: "acme/widget".into(),
                 pr: 1,
                 head: head.clone(),
+                base_sha: base_sha.clone(),
+                base_ref: "main".into(),
                 account_id: 777,
                 plan: post::plan(
                     &head,
@@ -1722,7 +1746,7 @@ fn service_reconcile_withdraws_superseded_pending_posts() {
     let uid = rustix::process::getuid().as_raw();
     let h = setup_harness(&["acme/widget"], &[], &[], uid);
 
-    let (pending_linked, q_old) = clean_pending_with_queue(&h.head1_sha, "0001");
+    let (pending_linked, q_old) = clean_pending_with_queue(&h.head1_sha, &h.base_sha, "0001");
     let linked_file = pending_linked.write(&h.cfg.state.join("posting")).unwrap();
     let old_q_file = h.cfg.state.join("queue/0001.json");
     write_private(
@@ -1777,7 +1801,7 @@ fn service_withdraws_superseded_pending_posts_while_paused() {
         .unwrap();
 
     // 1. Paused reconcile with a newer ask on disk withdraws the older post immediately.
-    let (pending, old_q) = clean_pending_with_queue(&h.head1_sha, "0001");
+    let (pending, old_q) = clean_pending_with_queue(&h.head1_sha, &h.base_sha, "0001");
     let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
     let r2 = QueuedAsk {
         id: "0002".into(),
@@ -1846,4 +1870,175 @@ fn service_withdraws_superseded_pending_posts_while_paused() {
             .unwrap()
             .contains("Clean after fix.")
     );
+}
+
+#[test]
+fn service_resnapshots_when_pr_base_changes_during_look() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    git(&h.work_dir, &["checkout", "-b", "release", &h.base_sha]);
+    fs::write(h.work_dir.join("notes.txt"), "release base\n").unwrap();
+    git(&h.work_dir, &["add", "notes.txt"]);
+    git(&h.work_dir, &["commit", "-m", "release base"]);
+    let base2 = git(&h.work_dir, &["rev-parse", "HEAD"]);
+    git(&h.work_dir, &["push", "origin", "HEAD:refs/heads/release"]);
+
+    let gh_hook = Arc::clone(&h.gh_state);
+    let settings_hook = h.cfg.settings.clone();
+    let head = h.head1_sha.clone();
+    let base2_hook = base2.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1".into(),
+        1,
+        Box::new(move || {
+            gh_hook.lock().unwrap().pulls.insert(
+                "repos/acme/widget/pulls/1".into(),
+                json!({
+                    "state": "open", "title": "Change lib.rs", "body": "Updates f()",
+                    "base": { "sha": base2_hook, "ref": "release" }, "head": { "sha": head }
+                }),
+            );
+            settings_hook
+                .command(&["role".into(), "review".into(), "claude".into()], "test")
+                .unwrap();
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    wait_posts(&h, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.svc.queue.lock().unwrap().running.is_empty()
+        || !h.svc.queue.lock().unwrap().pending.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
+
+    assert_eq!(h.units_log.lock().unwrap().runs.len(), 2);
+    let st = h.gh_state.lock().unwrap();
+    assert_eq!(st.posts.len(), 1);
+    assert!(st.posts[0].0.ends_with("/comments"));
+    assert!(
+        st.posts[0].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("Clean after fix.")
+    );
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn service_discards_on_repeated_base_change_and_withdraws_stale_pending_post() {
+    let uid = rustix::process::getuid().as_raw();
+    let h = setup_harness(&["acme/widget"], &[], &[], uid);
+
+    git(&h.work_dir, &["checkout", "-b", "release", &h.base_sha]);
+    fs::write(h.work_dir.join("notes.txt"), "release base\n").unwrap();
+    git(&h.work_dir, &["add", "notes.txt"]);
+    git(&h.work_dir, &["commit", "-m", "release base"]);
+    let base2 = git(&h.work_dir, &["rev-parse", "HEAD"]);
+    git(&h.work_dir, &["push", "origin", "HEAD:refs/heads/release"]);
+
+    // 1. Two consecutive base changes while looks run exceed MAX_BASE_RETRIES and discard without posting.
+    let gh_hook1 = Arc::clone(&h.gh_state);
+    let head1 = h.head1_sha.clone();
+    let base2_hook = base2.clone();
+    let orig_base_hook = h.base_sha.clone();
+    h.gh_state.lock().unwrap().prepublish_hook = Some((
+        "repos/acme/widget/pulls/1".into(),
+        1,
+        Box::new(move || {
+            let mut st = gh_hook1.lock().unwrap();
+            st.pulls.insert(
+                "repos/acme/widget/pulls/1".into(),
+                json!({
+                    "state": "open", "title": "Change lib.rs", "body": "Updates f()",
+                    "base": { "sha": base2_hook, "ref": "release" }, "head": { "sha": head1 }
+                }),
+            );
+            let gh_hook2 = Arc::clone(&gh_hook1);
+            let head2 = head1.clone();
+            let orig_base2 = orig_base_hook.clone();
+            st.prepublish_hook = Some((
+                "repos/acme/widget/pulls/1".into(),
+                3,
+                Box::new(move || {
+                    gh_hook2.lock().unwrap().pulls.insert(
+                        "repos/acme/widget/pulls/1".into(),
+                        json!({
+                            "state": "open", "title": "Change lib.rs", "body": "Updates f()",
+                            "base": { "sha": orig_base2, "ref": "main" }, "head": { "sha": head2 }
+                        }),
+                    );
+                }),
+            ));
+        }),
+    ));
+
+    let w = h.svc.spawn_workers();
+    assert!(
+        h.svc
+            .enqueue(AskRequest {
+                repo: "acme/widget".into(),
+                pr: 1,
+                head: h.head1_sha.clone(),
+                round: 1,
+                since: None,
+            })
+            .accepted
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.units_log.lock().unwrap().runs.len() < 2
+        || !h.svc.queue.lock().unwrap().running.is_empty()
+        || !h.svc.queue.lock().unwrap().pending.is_empty()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.units_log.lock().unwrap().runs.len(), 2);
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+    assert_eq!(
+        fs::read_dir(h.cfg.state.join("posting")).unwrap().count(),
+        0
+    );
+    assert_eq!(fs::read_dir(h.cfg.state.join("queue")).unwrap().count(), 0);
+
+    // 2. Crash recovery reconciles and withdraws a persisted PendingPost when the PR base changed.
+    let (mut pending, _) = clean_pending_with_queue(&h.head1_sha, &h.base_sha, "stale-q");
+    pending.queue_id = None;
+    let pending_file = pending.write(&h.cfg.state.join("posting")).unwrap();
+    h.gh_state.lock().unwrap().pulls.insert(
+        "repos/acme/widget/pulls/1".into(),
+        json!({
+            "state": "open", "title": "Change lib.rs", "body": "Updates f()",
+            "base": { "sha": base2, "ref": "release" }, "head": { "sha": h.head1_sha }
+        }),
+    );
+    h.svc.reconcile().unwrap();
+    assert!(!pending_file.exists());
+    assert!(h.gh_state.lock().unwrap().posts.is_empty());
+
+    h.svc.stop();
+    for t in w {
+        t.join().unwrap();
+    }
 }
