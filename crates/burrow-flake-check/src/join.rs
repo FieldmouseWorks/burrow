@@ -8,11 +8,13 @@ use super::*;
 use crate::planner::{CheckStatus, GatePlan, PlannedLeg};
 use crate::result::{
     CheckOutcome, CheckResult, DiskSpace, GateResult, GateVerdict, JobRecord, LEG_CONTRACT,
-    LegCheckOutcome, LegCheckResult, LegResult, LogRef, PlanEvalTiming, RESULT_CONTRACT, Revision,
-    RunTiming, parse_u64, queue_wait_from_env, sha256_file, sha256_hex,
+    LOG_STREAM_BUF_BYTES, LegCheckOutcome, LegCheckResult, LegResult, LogRef, PlanEvalTiming,
+    RESULT_CONTRACT, Revision, RunTiming, parse_u64, queue_wait_from_env, sha256_file,
     write_file_creating_parents,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::time::Instant;
 
 /// Inputs for pure plan + leg joining.
@@ -39,6 +41,7 @@ pub struct JoinInputs {
     pub join_queue_wait_ms: Option<u64>,
     pub join_disk: DiskSpace,
     pub flaky_filed: Option<bool>,
+    pub extra_degradations: Vec<String>,
 }
 
 /// Validate every leg result against the verified plan digest, tree identity,
@@ -215,7 +218,81 @@ fn collect_leg_checks(
     Ok(by_check)
 }
 
-fn combine_logs(
+struct StreamingLogWriter {
+    writer: io::BufWriter<fs::File>,
+    hasher: Sha256,
+    buf: [u8; LOG_STREAM_BUF_BYTES],
+}
+
+impl StreamingLogWriter {
+    fn create(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::File::create(path)
+            .map_err(|e| err(format!("couldn't create {}: {e}", path.display())))?;
+        Ok(Self {
+            writer: io::BufWriter::new(file),
+            hasher: Sha256::new(),
+            buf: [0u8; LOG_STREAM_BUF_BYTES],
+        })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.hasher.update(bytes);
+        self.writer
+            .write_all(bytes)
+            .map_err(|e| err(format!("couldn't write combined log: {e}")))
+    }
+
+    fn stream_file(
+        &mut self,
+        path: &Path,
+        label: &str,
+        prefix_if_nonempty: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut reader = io::BufReader::new(
+            fs::File::open(path)
+                .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?,
+        );
+        let mut prefix = prefix_if_nonempty;
+        loop {
+            let n = reader
+                .read(&mut self.buf)
+                .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            if let Some(p) = prefix.take() {
+                self.hasher.update(p);
+                self.writer
+                    .write_all(p)
+                    .map_err(|e| err(format!("couldn't write combined log: {e}")))?;
+            }
+            self.hasher.update(&self.buf[..n]);
+            self.writer
+                .write_all(&self.buf[..n])
+                .map_err(|e| err(format!("couldn't write combined log: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String> {
+        self.writer
+            .flush()
+            .map_err(|e| err(format!("couldn't flush combined log: {e}")))?;
+        Ok(self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
+pub(crate) fn combine_logs(
     plan_legs: usize,
     shared_log: Option<&Path>,
     leg_logs: &BTreeMap<usize, PathBuf>,
@@ -223,33 +300,25 @@ fn combine_logs(
     verdict: GateVerdict,
     error_msg: Option<&str>,
 ) -> Result<String> {
-    let mut buf = Vec::new();
+    let mut out = StreamingLogWriter::create(log_out)?;
     if let Some(shared) = shared_log
         && shared.is_file()
     {
-        let content = fs::read(shared)?;
-        if !content.is_empty() {
-            buf.extend_from_slice(b"shared cold builds:\n");
-            buf.extend_from_slice(&content);
-        }
+        out.stream_file(shared, "shared log", Some(b"shared cold builds:\n"))?;
     }
     for (&k, path) in leg_logs {
         if plan_legs > 1 {
-            buf.extend_from_slice(format!("leg {k} of {plan_legs}:\n").as_bytes());
+            out.write_bytes(format!("leg {k} of {plan_legs}:\n").as_bytes())?;
         }
-        buf.extend_from_slice(
-            &fs::read(path)
-                .map_err(|e| err(format!("couldn't read leg {k} log {}: {e}", path.display())))?,
-        );
+        out.stream_file(path, &format!("leg {k} log"), None)?;
     }
     if verdict == GateVerdict::Error
         && let Some(why) = error_msg
         && !why.is_empty()
     {
-        buf.extend_from_slice(format!("\nflake-check: error: {why}\n").as_bytes());
+        out.write_bytes(format!("\nflake-check: error: {why}\n").as_bytes())?;
     }
-    write_file_creating_parents(log_out, &buf)?;
-    Ok(sha256_hex(&buf))
+    out.finish()
 }
 
 fn assemble_checks(
@@ -564,9 +633,14 @@ pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
         .filter(|c| c.outcome == CheckOutcome::Flaked)
         .map(|c| c.name.clone())
         .collect();
-    let degradations: Vec<String> = by_leg
-        .values()
-        .flat_map(|lr| lr.degradations.iter().cloned())
+    let degradations: Vec<String> = inputs
+        .extra_degradations
+        .into_iter()
+        .chain(
+            by_leg
+                .values()
+                .flat_map(|lr| lr.degradations.iter().cloned()),
+        )
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -641,6 +715,7 @@ struct JoinCliFlags {
     plan_queue_wait_ms: Option<u64>,
     queue_wait_ms: Option<u64>,
     flaky_filed: Option<bool>,
+    degradations: Vec<String>,
     out: Option<PathBuf>,
     summary_out: Option<PathBuf>,
     predicate_out: Option<PathBuf>,
@@ -706,6 +781,7 @@ fn parse_join_flags(args: &[String]) -> Result<Option<JoinCliFlags>> {
                     _ => return Err(err(format!("--flaky-filed: invalid value {raw:?}"))),
                 };
             }
+            "--degradation" => f.degradations.push(next(&mut i)?),
             "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
             "--summary-out" => f.summary_out = Some(PathBuf::from(next(&mut i)?)),
             "--predicate-out" => f.predicate_out = Some(PathBuf::from(next(&mut i)?)),
@@ -793,6 +869,7 @@ Options:
   --plan-queue-wait-ms <MS>        Plan job runner queue wait in milliseconds
   --queue-wait-ms <MS>             Join job runner queue wait in milliseconds
   --flaky-filed <true|false>       Whether flaky check reports were filed
+  --degradation <KEY>              Degradation key observed outside legs (repeatable)
   --out <PATH>                     Write unified result JSON (`burrow-flake-result/v1`) to PATH
   --summary-out <PATH>             Write GitHub step summary Markdown to PATH
   --predicate-out <PATH>           Write pretty Conary predicate JSON to PATH
@@ -848,6 +925,10 @@ pub fn cli(args: &[String]) -> Result<bool> {
     let shared_build_status = f
         .shared_build_status
         .or_else(|| f.shared_build_error.as_ref().map(|_| GateVerdict::Error));
+    let mut extra_degradations = f.degradations;
+    if builds::was_dropped() {
+        extra_degradations.push(builds::DEGRADED_BUILDS_FALLBACK.to_owned());
+    }
     let result = join_plan(JoinInputs {
         plan_bytes,
         expected_plan_digest: plan_digest,
@@ -870,6 +951,7 @@ pub fn cli(args: &[String]) -> Result<bool> {
         join_queue_wait_ms,
         join_disk,
         flaky_filed: f.flaky_filed,
+        extra_degradations,
     })?;
 
     emit_outputs(

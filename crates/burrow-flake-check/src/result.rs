@@ -6,6 +6,7 @@ use crate::planner::{CacheSource, EvaluatedOutput, SharedColdDrv, StoreInfo, Tre
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+use std::io::Read as _;
 
 /// Schema identifier for per-leg build results written by `burrow-flake-check leg`.
 pub const LEG_CONTRACT: &str = "burrow-flake-leg/v1";
@@ -611,17 +612,31 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Compute lowercase 64-character hex SHA-256 of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
+/// Fixed chunk size used when streaming log files for hashing or combining so
+/// large logs are never buffered whole in memory.
+pub(crate) const LOG_STREAM_BUF_BYTES: usize = 64 * 1024;
 
-/// Compute lowercase 64-character hex SHA-256 of a file on disk.
+/// Compute lowercase 64-character hex SHA-256 of a file on disk by streaming
+/// in fixed-size chunks.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let bytes =
-        fs::read(path).map_err(|e| err(format!("couldn't read {}: {e}", path.display())))?;
-    Ok(sha256_hex(&bytes))
+    let mut file =
+        fs::File::open(path).map_err(|e| err(format!("couldn't read {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; LOG_STREAM_BUF_BYTES];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| err(format!("couldn't read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// Parse an optional non-negative millisecond value from a CLI flag or env var.

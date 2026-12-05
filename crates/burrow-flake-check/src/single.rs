@@ -57,6 +57,7 @@ struct PlannedBuildOutput {
     shared_build_ms: u64,
     shared_build_status: Option<GateVerdict>,
     shared_build_error: Option<String>,
+    degradations: Vec<String>,
     leg_results: Vec<LegResult>,
     leg_logs: BTreeMap<usize, PathBuf>,
     shared_log: Option<PathBuf>,
@@ -155,6 +156,10 @@ fn build_planned_work(
     deadline: Instant,
 ) -> Result<PlannedBuildOutput> {
     let shared_log_path = work_dir.join("shared.log");
+    let mut degradations = Vec::new();
+    if builds::was_dropped() {
+        degradations.push(builds::DEGRADED_BUILDS_FALLBACK.to_owned());
+    }
     let (shared_build_ms, shared_build_status, shared_build_error) =
         if !plan_out.plan.shared_cold.is_empty() {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -167,6 +172,7 @@ fn build_planned_work(
                 opts.build_timeout,
                 rem,
             )?;
+            degradations.extend(outcome.degradations);
             (outcome.duration_ms, Some(outcome.status), outcome.error)
         } else {
             (0, None, None)
@@ -222,6 +228,7 @@ fn build_planned_work(
         shared_build_ms,
         shared_build_status,
         shared_build_error,
+        degradations,
         leg_results,
         leg_logs,
         shared_log,
@@ -306,6 +313,7 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
         join_queue_wait_ms: None,
         join_disk,
         flaky_filed: opts.flaky_filed,
+        extra_degradations: built.degradations,
     })
 }
 

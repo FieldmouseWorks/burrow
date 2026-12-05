@@ -1,7 +1,7 @@
 //! Unit tests for `leg` plan/digest verification, `join` completeness and tree
 //! validation, byte-for-byte Conary attestation predicate equivalence with
 //! `.github/workflows/flake-check.yml`, step summary rendering, and disk parsing.
-use crate::join::{JoinInputs, join_plan};
+use crate::join::{JoinInputs, combine_logs, join_plan};
 use crate::leg::{leg_nix_config, settle_shared_status, verify_leg_plan_bytes};
 use crate::planner::{
     CONTRACT as PLAN_CONTRACT, CacheSource, CheckStatus, EvaluatedOutput, GatePlan, PlanSummary,
@@ -10,7 +10,7 @@ use crate::planner::{
 use crate::result::{
     CheckOutcome, DiskSpace, GateResult, GateVerdict, LEG_CONTRACT, LegCheckOutcome,
     LegCheckResult, LegResult, RESULT_CONTRACT, Revision, parse_df_free_bytes,
-    parse_stat_free_bytes,
+    parse_stat_free_bytes, sha256_file,
 };
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -264,6 +264,7 @@ fn base_join_inputs(bytes: Vec<u8>, digest: String, legs: Vec<LegResult>) -> Joi
             end_free_bytes: Some(19 * 1024 * 1024 * 1024),
         },
         flaky_filed: None,
+        extra_degradations: Vec::new(),
     }
 }
 
@@ -935,4 +936,86 @@ fn disk_parsers_and_leg_nix_config_work() {
     assert!(cfg.contains("timeout = 900"), "{cfg}");
     assert!(cfg.contains("accept-flake-config = false"), "{cfg}");
     assert!(cfg.contains("sandbox = true"), "{cfg}");
+}
+
+#[test]
+fn combine_logs_and_sha256_file_stream_across_multiple_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_p = dir.path().join("shared.log");
+    let empty_shared_p = dir.path().join("empty-shared.log");
+    let leg1_p = dir.path().join("leg-1.log");
+    let leg2_p = dir.path().join("leg-2.log");
+
+    // Exceed LOG_STREAM_BUF_BYTES (64 KiB) per file to exercise multi-chunk streaming.
+    let shared_bytes = b"shared-line\n".repeat(7000);
+    let leg1_bytes = b"leg1-output\n".repeat(7000);
+    let leg2_bytes = b"leg2-output\n".repeat(7000);
+    std::fs::write(&shared_p, &shared_bytes).unwrap();
+    std::fs::write(&empty_shared_p, b"").unwrap();
+    std::fs::write(&leg1_p, &leg1_bytes).unwrap();
+    std::fs::write(&leg2_p, &leg2_bytes).unwrap();
+
+    let mut leg_logs = BTreeMap::new();
+    leg_logs.insert(1, leg1_p);
+    leg_logs.insert(2, leg2_p);
+
+    let out_err = dir.path().join("combined-err.log");
+    let digest = combine_logs(
+        2,
+        Some(&shared_p),
+        &leg_logs,
+        &out_err,
+        GateVerdict::Error,
+        Some("disk full"),
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"shared cold builds:\n");
+    expected.extend_from_slice(&shared_bytes);
+    expected.extend_from_slice(b"leg 1 of 2:\n");
+    expected.extend_from_slice(&leg1_bytes);
+    expected.extend_from_slice(b"leg 2 of 2:\n");
+    expected.extend_from_slice(&leg2_bytes);
+    expected.extend_from_slice(b"\nflake-check: error: disk full\n");
+
+    let actual = std::fs::read(&out_err).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(digest, plan_digest(&expected));
+    assert_eq!(sha256_file(&out_err).unwrap(), digest);
+
+    // Empty shared log must not emit the "shared cold builds:\n" header.
+    let out_pass = dir.path().join("combined-pass.log");
+    let digest_pass = combine_logs(
+        2,
+        Some(&empty_shared_p),
+        &leg_logs,
+        &out_pass,
+        GateVerdict::Pass,
+        None,
+    )
+    .unwrap();
+    let actual_pass = std::fs::read(&out_pass).unwrap();
+    assert!(!actual_pass.starts_with(b"shared cold builds:\n"));
+    assert_eq!(digest_pass, plan_digest(&actual_pass));
+    assert_eq!(sha256_file(&out_pass).unwrap(), digest_pass);
+}
+
+#[test]
+fn join_merges_extra_degradations_with_leg_degradations() {
+    let (plan, bytes, digest) = sample_plan();
+    let b_drv = &plan.checks[2].drv;
+    let c_drv = &plan.checks[3].drv;
+    let l1 = leg_result(&plan, &digest, 1, "b", b_drv, LegCheckOutcome::Built, 1);
+    let l2 = leg_result(&plan, &digest, 2, "c", c_drv, LegCheckOutcome::Built, 1);
+    let mut inputs = base_join_inputs(bytes, digest, vec![l1, l2]);
+    inputs.extra_degradations = vec![crate::builds::DEGRADED_BUILDS_FALLBACK.to_owned()];
+    let res = join_plan(inputs).unwrap();
+    assert_eq!(res.result, GateVerdict::Pass);
+    assert_eq!(res.degradations, vec!["degraded/builds-fallback"]);
+    let summary = res.render_step_summary();
+    assert!(
+        summary.contains("- **Degradations:** `degraded/builds-fallback`"),
+        "{summary}"
+    );
 }

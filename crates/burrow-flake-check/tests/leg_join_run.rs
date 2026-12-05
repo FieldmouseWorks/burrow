@@ -159,6 +159,7 @@ impl RealEnv {
             .env("NIX_STORE_DIR", &self.store)
             .env("XDG_CACHE_HOME", &ns.xdg)
             .env_remove("BUILDS")
+            .env_remove("BUILDS_DROPPED")
             .env_remove("BUILDS_SUBSTITUTER")
             .env_remove("BURROW_BUILDS_PUBLIC_KEY")
             .env_remove("BURROW_MAX_LEGS")
@@ -1141,4 +1142,154 @@ fn single_job_shares_one_deadline_across_shared_and_leg_builds() {
         assert_eq!(c["outcome"], "unrun", "{c}");
         assert_eq!(c["attempts"], 0, "{c}");
     }
+}
+
+#[test]
+fn single_job_propagates_shared_cold_build_store_fallback() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("shared-fallback", &standard_flake_nix(&env.system, &sh));
+    let ns = env.fresh_state();
+    let out_dir = env.root.join("shared-fallback-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Shim `nix` so ONLY the first build attempt of `shared-dep.drv` hits a
+    // build-store substitution failure (before `builds::drop_override` appends
+    // `extra-substituters =`), causing `shared_worker_cli` to drop
+    // `http://builds.invalid` and succeed cold while leg 1 sees no fallback.
+    let real_nix = which("nix");
+    let fake_bin = out_dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    burrow_test::executable(
+        fake_bin.join("nix"),
+        format!(
+            r#"#!{sh}
+if [ "${{1:-}}" = "config" ] && [ "${{2:-}}" = "show" ] && [ "${{3:-}}" = "substituters" ]; then
+  if printf '%s\n' "${{NIX_CONFIG:-}}" | grep -q '^extra-substituters =$'; then
+    echo "https://cache.nixos.org"
+  else
+    echo "https://cache.nixos.org http://builds.invalid"
+  fi
+  exit 0
+fi
+if [ "${{1:-}}" = "build" ]; then
+  for a in "$@"; do
+    case "$a" in
+      *shared-dep.drv*)
+        if ! printf '%s\n' "${{NIX_CONFIG:-}}" | grep -q '^extra-substituters =$'; then
+          echo "warning: disabling binary cache 'http://builds.invalid'" >&2
+          echo "error: some substitutes for the outputs of derivation '$a' failed" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+fi
+exec "{}" "$@"
+"#,
+            real_nix.display()
+        ),
+    );
+
+    let path_with_shim = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let res_p = out_dir.join("result-shared-fallback.json");
+    let sum_p = out_dir.join("summary-shared-fallback.md");
+    let run = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[
+            ("PATH", &path_with_shim),
+            ("BUILDS_SUBSTITUTER", "http://builds.invalid"),
+        ],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--skip",
+            "agents",
+            "--out",
+            res_p.to_str().unwrap(),
+            "--summary-out",
+            sum_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("run.log").to_str().unwrap(),
+        ],
+    );
+    assert_ok("run (shared-cold fallback)", &run);
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "pass", "{res}");
+    assert_eq!(
+        res["degradations"],
+        serde_json::json!(["degraded/builds-fallback"]),
+        "{res}"
+    );
+    assert!(
+        fs::read_to_string(&sum_p)
+            .unwrap()
+            .contains("degraded/builds-fallback")
+    );
+}
+
+#[test]
+fn single_job_propagates_bootstrap_build_store_fallback() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("bootstrap-fallback", &standard_flake_nix(&env.system, &sh));
+    let ns = env.fresh_state();
+    let out_dir = env.root.join("bootstrap-fallback-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Warm the local store first, then run with `BUILDS_DROPPED=1` (bootstrap
+    // fallback) when nothing needs building (0 shared builds, 0 legs).
+    let warm_p = out_dir.join("warm.json");
+    assert_ok(
+        "warm run",
+        &env.bin(
+            &repo,
+            &ns,
+            "",
+            &[],
+            &[
+                "run",
+                "--flake",
+                repo.to_str().unwrap(),
+                "--skip",
+                "agents",
+                "--out",
+                warm_p.to_str().unwrap(),
+            ],
+        ),
+    );
+    let res_p = out_dir.join("result-bootstrap-fallback.json");
+    let run = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[
+            ("BUILDS_DROPPED", "1"),
+            ("BUILDS_SUBSTITUTER", "http://builds.invalid"),
+        ],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--skip",
+            "agents",
+            "--out",
+            res_p.to_str().unwrap(),
+        ],
+    );
+    assert_ok("run (bootstrap fallback)", &run);
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "pass", "{res}");
+    assert_eq!(
+        res["degradations"],
+        serde_json::json!(["degraded/builds-fallback"]),
+        "{res}"
+    );
 }

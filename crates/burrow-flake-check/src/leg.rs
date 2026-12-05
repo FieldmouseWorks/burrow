@@ -35,12 +35,13 @@ pub struct LegOptions {
 
 /// Outcome of building `plan.shared_cold` derivations, preserving the
 /// distinction between a build failure (`Fail`) and an infrastructure or
-/// deadline error (`Error`).
+/// deadline error (`Error`), plus any degradations observed by the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedBuildOutcome {
     pub status: GateVerdict,
     pub error: Option<String>,
     pub duration_ms: u64,
+    pub degradations: Vec<String>,
 }
 
 /// Verified leg slice extracted from a digest-verified [`GatePlan`].
@@ -57,6 +58,26 @@ pub struct VerifiedLeg {
 struct WorkerReport {
     checks: Vec<LegCheckResult>,
     degradations: Vec<String>,
+}
+
+/// Worker-to-parent payload written inside the watched shared-cold build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedWorkerReport {
+    degradations: Vec<String>,
+}
+
+fn current_degradations() -> Vec<String> {
+    let mut degradations = Vec::new();
+    if builds::was_dropped() {
+        degradations.push(builds::DEGRADED_BUILDS_FALLBACK.to_owned());
+    }
+    degradations
+}
+
+fn merge_degradations(mut degradations: Vec<String>) -> Vec<String> {
+    let mut set: BTreeSet<String> = degradations.drain(..).collect();
+    set.extend(current_degradations());
+    set.into_iter().collect()
 }
 
 /// Verify canonical plan bytes against `expected_digest`, optionally check
@@ -226,6 +247,7 @@ pub fn run_shared_cold(
             status: GateVerdict::Pass,
             error: None,
             duration_ms: 0,
+            degradations: current_degradations(),
         });
     }
     if let Some(parent) = log_path.parent()
@@ -233,6 +255,8 @@ pub fn run_shared_cold(
     {
         fs::create_dir_all(parent)?;
     }
+    let work = Work::new_in(&temp_base(), "flake-shared")?;
+    let report_path = work.0.join("shared-report.json");
     let mut log_file = fs::File::create(log_path)
         .map_err(|e| err(format!("couldn't create {}: {e}", log_path.display())))?;
     let mut worker_args = vec![
@@ -242,6 +266,8 @@ pub fn run_shared_cold(
         s(plan_path).to_owned(),
         "--plan-digest".to_owned(),
         planner::plan_digest(&bytes),
+        "--worker-report".to_owned(),
+        s(&report_path).to_owned(),
     ];
     if let Some(r) = roots_dir {
         worker_args.extend(["--roots-dir".to_owned(), s(r).to_owned()]);
@@ -261,10 +287,15 @@ pub fn run_shared_cold(
     let watched = watch_duration(c, run_timeout, &mut log_file, &mut io::stdout());
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (status, error) = settle_shared_status(watched);
+    let report: Option<SharedWorkerReport> = fs::read(&report_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let degradations = merge_degradations(report.map(|r| r.degradations).unwrap_or_default());
     Ok(SharedBuildOutcome {
         status,
         error,
         duration_ms,
+        degradations,
     })
 }
 
@@ -274,6 +305,7 @@ pub fn shared_worker_cli(args: &[String]) -> i32 {
         let mut plan: Option<PathBuf> = None;
         let mut plan_digest: Option<String> = None;
         let mut roots_dir: Option<PathBuf> = None;
+        let mut report_path: Option<PathBuf> = None;
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
@@ -287,6 +319,7 @@ pub fn shared_worker_cli(args: &[String]) -> i32 {
                 "--plan" => plan = Some(PathBuf::from(next(&mut i)?)),
                 "--plan-digest" => plan_digest = Some(next(&mut i)?),
                 "--roots-dir" => roots_dir = Some(PathBuf::from(next(&mut i)?)),
+                "--worker-report" => report_path = Some(PathBuf::from(next(&mut i)?)),
                 other => return Err(err(format!("unknown shared worker flag {other:?}"))),
             }
             i += 1;
@@ -314,7 +347,14 @@ pub fn shared_worker_cli(args: &[String]) -> i32 {
             targets.len(),
             planner::plan_digest(&bytes),
         );
-        build::checks(None, &targets, &roots)
+        let built = build::checks(None, &targets, &roots);
+        if let Some(p) = &report_path {
+            let report = SharedWorkerReport {
+                degradations: current_degradations(),
+            };
+            let _ = write_file_creating_parents(p, serde_json::to_vec(&report)?);
+        }
+        built
     })();
     verdict::worker(result)
 }
@@ -383,13 +423,9 @@ fn run_worker_body(
             flaky_reported: rec.flaky_reported,
         });
     }
-    let mut degradations = Vec::new();
-    if builds::was_dropped() {
-        degradations.push("degraded/builds-fallback".to_owned());
-    }
     let report = WorkerReport {
         checks: leg_checks,
-        degradations,
+        degradations: current_degradations(),
     };
     write_file_creating_parents(report_path, serde_json::to_vec(&report)?)?;
     Ok(ok)
@@ -535,8 +571,8 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
     let (status, error_msg) = settle_leg_status(opts.leg, watched, report.is_some());
     let log_sha256 = sha256_file(&log_path).ok();
     let (checks, degradations) = match report {
-        Some(r) => (r.checks, r.degradations),
-        None => (Vec::new(), Vec::new()),
+        Some(r) => (r.checks, merge_degradations(r.degradations)),
+        None => (Vec::new(), current_degradations()),
     };
 
     let result = LegResult {

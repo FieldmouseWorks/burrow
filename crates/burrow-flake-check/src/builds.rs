@@ -49,9 +49,21 @@ pub fn normalize_url(url: &str) -> &str {
     without_query.trim_end_matches('/')
 }
 
-/// Whether `BUILDS_SUBSTITUTER` was already dropped in this process.
+/// Degradation key recorded when the configured build store failed during
+/// substitution (at bootstrap or mid-run) and the run fell back to building
+/// without it.
+pub const DEGRADED_BUILDS_FALLBACK: &str = "degraded/builds-fallback";
+
+/// Whether bootstrap (`run.sh`) already dropped `BUILDS_SUBSTITUTER` before
+/// launching this process.
+pub fn bootstrap_dropped() -> bool {
+    var("BUILDS_DROPPED") == "1"
+}
+
+/// Whether `BUILDS_SUBSTITUTER` was already dropped in this process or during
+/// bootstrap.
 pub fn was_dropped() -> bool {
-    DROPPED.lock().ok().is_some_and(|d| d.is_some())
+    DROPPED.lock().ok().is_some_and(|d| d.is_some()) || bootstrap_dropped()
 }
 
 /// Active `NIX_CONFIG` with any mid-run build-store drop applied.
