@@ -308,6 +308,74 @@ fn rejects_mutated_nix_pins() {
     );
 }
 
+/// Regression tests: custom plugin names outside built-ins are caught in both
+/// Nix role routes and Rust role/fallback/constant pins.
+#[test]
+fn rejects_custom_plugin_names_in_nix_and_rust_role_routes() {
+    let nix_custom = r#"
+{ lib, ... }:
+{
+  burrow.proj.roles.judge.engine = "local-provider";
+  burrow.proj.roles.planner = "custom-engine";
+  burrow.proj.roles.fix = {
+    engine = "custom-primary";
+    over = [ { pct = 85; engine = "custom-backup"; } ];
+  };
+  options.burrow.proj.roles.review.engine = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = "custom-review";
+  };
+  # Unrelated non-AI roles map must not trigger.
+  services.postgres.roles.app = "owner";
+}
+"#;
+    let nix_found = policy::check_nix("modules/custom-roles.nix", nix_custom);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::RoleEngineOverride; 5],
+        "{nix_found:#?}"
+    );
+
+    let rust_custom = r#"
+const JUDGE_ENGINE: &str = "local-provider";
+fn pick_engine(role: &str) -> &'static str {
+    match role {
+        "judge" => "local-provider",
+        _ => "backup-provider",
+    }
+}
+fn route_role(cfg: &Config, role: &str, repo: Option<&str>) -> String {
+    let _ = cfg.engine_default(role, repo, "local-provider");
+    cfg.map.get(role).cloned().unwrap_or_else(|| "local-provider".to_owned())
+}
+fn assign_engine(role: &str) -> &'static str {
+    let engine = if role == "judge" {
+        "local-provider"
+    } else {
+        "backup-provider"
+    };
+    engine
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_custom);
+    assert_eq!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        2,
+        "{rust_found:#?}"
+    );
+    assert_eq!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::FallbackEnginePin)
+            .count(),
+        3,
+        "{rust_found:#?}"
+    );
+}
+
 /// Positive Rust cases: protocol dispatch and supported-value validation must pass.
 #[test]
 fn allows_legitimate_rust_dispatch_and_validation() {

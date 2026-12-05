@@ -9,8 +9,8 @@ use regex::Regex;
 
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct, tokenize};
 use crate::policy::{
-    Finding, Kind, contains_model_id, is_effort_literal, is_engine_literal, is_model_placeholder,
-    is_settings_schema,
+    Finding, Kind, contains_model_id, is_effort_literal, is_engine_name_literal,
+    is_engine_placeholder, is_model_placeholder, is_settings_schema,
 };
 use crate::rust_cfg_test::strip_cfg_test;
 
@@ -87,7 +87,11 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
         });
         return;
     }
-    if block_selects_engine(body) || else_body.is_some_and(block_selects_engine) {
+    let engine_ctx = assigned_to_engine(tokens, start)
+        || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
+    if block_selects_engine(body, engine_ctx)
+        || else_body.is_some_and(|b| block_selects_engine(b, engine_ctx))
+    {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -114,6 +118,8 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
         return;
     }
     let line = tokens[start].line;
+    let engine_ctx = assigned_to_engine(tokens, start)
+        || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
     if slice_references_model_or_effort_policy(body) || match_arms_return_effort_literal(body) {
         out.push(Finding {
             path: path.to_owned(),
@@ -123,7 +129,7 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
                 "match on role pins model or effort policy in code; configure via live role settings"
                     .into(),
         });
-    } else if block_selects_engine(body) {
+    } else if block_selects_engine(body, engine_ctx) {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -310,7 +316,7 @@ fn slice_references_model_or_effort_policy(slice: &[Tok]) -> bool {
     false
 }
 
-fn block_selects_engine(slice: &[Tok]) -> bool {
+fn block_selects_engine(slice: &[Tok], engine_context: bool) -> bool {
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
             && slice
@@ -322,13 +328,62 @@ fn block_selects_engine(slice: &[Tok]) -> bool {
         if tok.is_ident("engine") && slice.get(i + 1).is_some_and(|t| t.is_punct('=')) {
             return true;
         }
-        if let Some(s) = tok.as_str()
-            && is_engine_literal(s)
+        if engine_context
+            && let Some(s) = tok.as_str()
+            && is_engine_name_literal(s)
+            && !is_effort_literal(s)
         {
             return true;
         }
     }
     false
+}
+
+fn is_engine_routing_fn(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("engine")
+        || lower.contains("route")
+        || lower.contains("resolve")
+        || lower.contains("choice")
+        || lower.contains("pick")
+        || lower.contains("select")
+}
+
+fn assigned_to_engine(tokens: &[Tok], expr_start: usize) -> bool {
+    let Some(eq) = expr_start.checked_sub(1) else {
+        return false;
+    };
+    if !tokens[eq].is_punct('=') {
+        return false;
+    }
+    let start = eq.saturating_sub(6);
+    tokens[start..eq]
+        .iter()
+        .rev()
+        .take_while(|t| !t.is_punct(';') && !t.is_punct('{') && !t.is_punct('}'))
+        .any(|t| {
+            t.as_ident()
+                .is_some_and(|id| id.to_ascii_lowercase().contains("engine"))
+        })
+}
+
+fn enclosing_fn_name(tokens: &[Tok], pos: usize) -> Option<&str> {
+    let mut found = None;
+    let mut i = 0;
+    while i < pos {
+        if tokens[i].is_ident("fn")
+            && let Some(name) = tokens.get(i + 1).and_then(Tok::as_ident)
+            && let Some((_, params_close)) = find_fn_params(tokens, i + 1)
+            && let Some(body_open) = find_top_level_punct(tokens, params_close + 1, '{', &[(';')])
+            && let Some(body_close) = find_matching(tokens, body_open, '{', '}')
+            && body_open < pos
+            && pos < body_close
+        {
+            found = Some(name);
+        }
+        i += 1;
+    }
+    found
 }
 
 fn match_arms_have_string_pattern(body: &[Tok]) -> bool {
@@ -377,8 +432,8 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
             && tokens.get(i + 1).is_some_and(|t| t.is_punct('('))
             && let Some(end) = find_matching(tokens, i + 1, '(', ')')
         {
-            let args = &tokens[i + 2..end];
-            if slice_contains_engine_fallback_value(args) {
+            let fallback_arg = last_top_level_arg(&tokens[i + 2..end]);
+            if slice_contains_engine_fallback_value(fallback_arg, true) {
                 out.push(Finding {
                     path: path.to_owned(),
                     line: tok.line,
@@ -392,6 +447,7 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].is_ident("fn")
+            && let Some(fn_name) = tokens.get(i + 1).and_then(Tok::as_ident)
             && let Some((params_open, params_close)) = find_fn_params(tokens, i + 1)
         {
             let params = &tokens[params_open + 1..params_close];
@@ -400,10 +456,30 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
                     find_top_level_punct(tokens, params_close + 1, '{', &[(';')])
                 && let Some(body_close) = find_matching(tokens, body_open, '{', '}')
             {
-                check_role_fn_fallbacks(path, &tokens[body_open + 1..body_close], out);
+                check_role_fn_fallbacks(path, fn_name, &tokens[body_open + 1..body_close], out);
             }
         }
         i += 1;
+    }
+}
+
+fn last_top_level_arg(mut args: &[Tok]) -> &[Tok] {
+    while args.last().is_some_and(|t| t.is_punct(',')) {
+        args = &args[..args.len() - 1];
+    }
+    let mut depth = 0usize;
+    let mut last_comma = None;
+    for (idx, tok) in args.iter().enumerate() {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => depth += 1,
+            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            TokKind::Punct(',') if depth == 0 => last_comma = Some(idx),
+            _ => {}
+        }
+    }
+    match last_comma {
+        Some(pos) => &args[pos + 1..],
+        None => args,
     }
 }
 
@@ -444,7 +520,8 @@ fn params_have_role(params: &[Tok]) -> bool {
     false
 }
 
-fn check_role_fn_fallbacks(path: &str, body: &[Tok], out: &mut Vec<Finding>) {
+fn check_role_fn_fallbacks(path: &str, fn_name: &str, body: &[Tok], out: &mut Vec<Finding>) {
+    let fn_is_engine = is_engine_routing_fn(fn_name);
     for (i, tok) in body.iter().enumerate() {
         if tok
             .as_ident()
@@ -455,7 +532,8 @@ fn check_role_fn_fallbacks(path: &str, body: &[Tok], out: &mut Vec<Finding>) {
             && let Some(end) = find_matching(body, i + 1, '(', ')')
         {
             let args = &body[i + 2..end];
-            if slice_contains_engine_fallback_value(args)
+            let engine_ctx = fn_is_engine || receiver_mentions_engine(body, i - 1);
+            if slice_contains_engine_fallback_value(args, engine_ctx)
                 || args.iter().any(|t| t.is_ident("DEFAULT_ENGINE"))
             {
                 out.push(Finding {
@@ -483,7 +561,21 @@ fn check_role_fn_fallbacks(path: &str, body: &[Tok], out: &mut Vec<Finding>) {
     }
 }
 
-fn slice_contains_engine_fallback_value(slice: &[Tok]) -> bool {
+fn receiver_mentions_engine(body: &[Tok], dot_idx: usize) -> bool {
+    let start = dot_idx.saturating_sub(12);
+    body[start..dot_idx]
+        .iter()
+        .rev()
+        .take_while(|t| !t.is_punct(';') && !t.is_punct('{') && !t.is_punct('}'))
+        .any(|t| {
+            t.as_ident().is_some_and(|id| {
+                let lower = id.to_ascii_lowercase();
+                lower.contains("engine") || lower.contains("route")
+            })
+        })
+}
+
+fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name: bool) -> bool {
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
             && slice
@@ -496,7 +588,12 @@ fn slice_contains_engine_fallback_value(slice: &[Tok]) -> bool {
         {
             return true;
         }
-        if tok.as_str().is_some_and(is_engine_literal) {
+        if allow_any_name
+            && let Some(s) = tok.as_str()
+            && !is_engine_placeholder(s)
+            && (is_engine_name_literal(s) || !s.contains(char::is_whitespace))
+            && !is_effort_literal(s)
+        {
             return true;
         }
     }
@@ -518,7 +615,7 @@ fn check_constants(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
             continue;
         };
         let rhs = &tokens[eq + 1..semi];
-        if is_role_engine_const(name) && slice_contains_engine_fallback_value(rhs) {
+        if is_role_engine_const(name) && slice_contains_engine_fallback_value(rhs, true) {
             out.push(Finding {
                 path: path.to_owned(),
                 line: tok.line,

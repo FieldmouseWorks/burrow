@@ -278,9 +278,37 @@ pub(crate) fn is_effort_literal(value: &str) -> bool {
     matches!(value, "low" | "medium" | "high" | "xhigh" | "max")
 }
 
-/// Known engine names recognized when pinned directly in code or role maps.
-pub(crate) fn is_engine_literal(value: &str) -> bool {
-    matches!(value, "claude" | "claude-api" | "codex" | "antigravity")
+/// Whether a string looks like an empty/placeholder sentinel rather than an
+/// engine plugin name pinned in policy.
+pub(crate) fn is_engine_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('<')
+        || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric())
+        || trimmed
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "engine" | "default" | "none" | "unknown" | "unset" | "auto"
+        )
+        || trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+}
+
+/// Whether `value` has valid engine-plugin name syntax (`^[a-z0-9][a-z0-9-]*$`,
+/// matching `burrow_settings::roles::valid_engine_name`) and is not a generic
+/// placeholder sentinel.
+pub(crate) fn is_engine_name_literal(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !is_engine_placeholder(value)
 }
 
 /// Whether a Nix/CLI `--model` or fallback string looks like a placeholder or

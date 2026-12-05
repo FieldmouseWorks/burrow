@@ -11,7 +11,9 @@ use regex::Regex;
 use super::nix_lex::{
     Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
 };
-use crate::policy::{Finding, Kind, contains_model_id, is_engine_literal, is_model_placeholder};
+use crate::policy::{
+    Finding, Kind, contains_model_id, is_engine_placeholder, is_model_placeholder,
+};
 
 #[derive(Clone, Debug)]
 enum Scope {
@@ -234,6 +236,16 @@ fn check_string_assignment(
                     scope.path().join(".")
                 ),
             });
+        } else if is_role_engine_assignment(scope.path(), trimmed) {
+            out.push(Finding {
+                path: path.to_owned(),
+                line,
+                kind: Kind::RoleEngineOverride,
+                detail: format!(
+                    "Nix option `{}` declares hardcoded non-null role engine default {trimmed:?}",
+                    scope.path().join(".")
+                ),
+            });
         }
         return;
     }
@@ -316,14 +328,17 @@ fn in_ai_context(path: &[String]) -> bool {
 }
 
 fn is_role_engine_assignment(full_path: &[String], val: &str) -> bool {
-    if !is_engine_literal(val) || !in_ai_context(full_path) {
+    if is_engine_placeholder(val) {
         return false;
     }
     let Some(roles_pos) = full_path.iter().position(|s| s == "roles") else {
         return false;
     };
+    if !in_ai_context(&full_path[..roles_pos]) {
+        return false;
+    }
     let tail = &full_path[roles_pos + 1..];
-    tail.len() == 1 || (tail.len() == 2 && tail[1] == "engine")
+    tail.len() == 1 || (tail.len() >= 2 && tail.last().map(String::as_str) == Some("engine"))
 }
 
 fn unwrap_nix_wrappers(mut rhs: &[Tok]) -> &[Tok] {
