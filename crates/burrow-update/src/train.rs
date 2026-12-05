@@ -48,6 +48,23 @@ pub enum Unlooked {
     Unbooked(String),
 }
 
+/// Why HEAD didn't go up as its stuck PR's new head (`replace`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unput {
+    /// The PR stays as it was, as this says, and the next run tries again:
+    /// booked for when GitHub's rate limit lifts, when that held it off.
+    Held(String),
+    /// GitHub's rate limit held it off, and its wake file couldn't book the
+    /// run for when that lifts, as this says.
+    Unbooked(String),
+}
+
+impl From<String> for Unput {
+    fn from(why: String) -> Unput {
+        Unput::Held(why)
+    }
+}
+
 /// Its PR as GitHub has it: none open (None), or the one open (`open`,
 /// which goes `first`) and whether it's stuck (`stuck`). Unless GitHub's
 /// rate limit holds these lookups off: one that runs into it books the run
@@ -342,23 +359,24 @@ pub fn replaces(cfg: &Config, pr: &Pr, main: &str, short: &[String]) -> Result<(
 /// now (a rerun gone green, a finding resolved) is its to settle and put in
 /// the train. Gives the PR's URL; fails, saying why, with the PR left as it
 /// was, and the run booked again for when GitHub's rate limit lifts when
-/// that's why (`held`).
-pub fn replace(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<String, String> {
+/// that's why (`held`): Unbooked when it can't be.
+pub fn replace(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<String, Unput> {
     let (title, body) = said(cfg)?;
     let n = pr.number;
     let why = match stuck(cfg, t, api, pr) {
         Err(e) => {
-            let booked = match held(cfg, &e) {
-                None => String::new(),
-                Some(Ok(at)) => format!(" until {}, when its run is booked again", when(at)),
-                Some(Err(b)) => format!("; {b}"),
-            };
-            return Err(format!("{e}; its PR #{n} stays as it is{booked}"));
+            let kept = format!("{e}; its PR #{n} stays as it is");
+            return Err(match held(cfg, &e) {
+                None => Unput::Held(kept),
+                Some(Ok(at)) => Unput::Held(format!(
+                    "{kept} until {}, when its run is booked again",
+                    when(at)
+                )),
+                Some(Err(b)) => Unput::Unbooked(format!("{kept}; {b}")),
+            });
         }
         Ok(None) => {
-            return Err(format!(
-                "its PR #{n} isn't stuck any more, so it stays as it is"
-            ));
+            return Err(format!("its PR #{n} isn't stuck any more, so it stays as it is").into());
         }
         Ok(Some(why)) => why,
     };

@@ -402,7 +402,9 @@ fn a_finding_left_open_on_its_own_head_holds_it_as_red_does() {
     let mut gh = reviewed(&pr.head, &[], &[thread(true, &pr.head)]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("its PR #7 isn't stuck any more, so it stays as it is".into())
+        Err(Unput::Held(
+            "its PR #7 isn't stuck any more, so it stays as it is".into()
+        ))
     );
     assert_eq!(m.branch(), pr.head);
 }
@@ -556,7 +558,9 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     let mut gh = github(&pr.head, &[run("IN_PROGRESS", None)]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("its PR #7 isn't stuck any more, so it stays as it is".into())
+        Err(Unput::Held(
+            "its PR #7 isn't stuck any more, so it stays as it is".into()
+        ))
     );
     assert_eq!(
         (m.branch(), m.proposed()),
@@ -581,10 +585,10 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     let mut gh = github(&pr.head, &[run("COMPLETED", Some("FAILURE"))]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err(format!(
+        Err(Unput::Held(format!(
             "its PR #7 moved on from {} while this ran, so it stays as it is",
             pr.head
-        ))
+        )))
     );
     assert!(!m.path("work.before-push").exists(), "the fix never came");
     assert_eq!(
@@ -603,7 +607,9 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     gh.on("POST", "graphql", vec![down()]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is".into())
+        Err(Unput::Held(
+            "GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is".into()
+        ))
     );
     assert_eq!(m.branch(), pr.head);
     assert_eq!(m.booked(), Value::Null, "nothing to wait out");
@@ -618,13 +624,29 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     gh.gh.on("POST", "graphql", vec![limited_query(2000)]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err(format!(
+        Err(Unput::Held(format!(
             "GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is until {}, when its run is booked again",
             crate::status::when(2000)
-        ))
+        )))
     );
     assert_eq!(m.branch(), pr.head);
     assert_eq!(m.booked(), json!({"": 2000}));
+
+    // And with nowhere to book that run: left as it was, and said apart
+    // from a PR that only stays, for the run to end broken.
+    let (mut m, pr) = red_with_a_fresh_bump();
+    m.cfg.wake = m.path("gone/update-wake.json");
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh.on("POST", "graphql", vec![limited_query(2000)]);
+    let unbooked = replace(&m.cfg, m.t(), &mut gh, &pr);
+    assert!(
+        matches!(&unbooked, Err(Unput::Unbooked(why)) if why.contains("couldn't be booked again")),
+        "{unbooked:?}"
+    );
+    assert_eq!(m.branch(), pr.head);
 }
 
 #[test]

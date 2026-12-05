@@ -35,7 +35,7 @@ use crate::limit::Limit;
 use crate::memo::Memo;
 use crate::running::{self, Already, Running};
 use crate::status::{Outcome, epoch, note, when};
-use crate::train::{self, Pr, Unlooked};
+use crate::train::{self, Pr, Unlooked, Unput};
 use crate::{Broke, Config, VERDICT, is_name, push};
 
 /// How long a run holds off for a system that isn't main's before the
@@ -894,11 +894,13 @@ impl Run<'_> {
         let went = self.what()?;
         let put = match &self.replacing {
             Some((pr, _)) => train::replace(cfg, t, self.api, pr),
-            None => train::propose(cfg, t, self.api),
+            None => train::propose(cfg, t, self.api).map_err(Unput::Held),
         };
         match put {
             Ok(url) => self.url = Some(url),
-            Err(why) => {
+            // No run is booked for when GitHub's rate limit lifts: broken.
+            Err(Unput::Unbooked(why)) => return Err(Broke(why).into()),
+            Err(Unput::Held(why)) => {
                 eprintln!("{why}");
                 return Err(self.end(
                     Outcome::Held,

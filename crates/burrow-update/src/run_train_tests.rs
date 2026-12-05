@@ -6,7 +6,7 @@ use burrow_github::fake::ok;
 
 use super::*;
 use crate::status::when;
-use crate::testing::{BRANCH, Clocked, checked, limited, listed, takes_labels};
+use crate::testing::{BRANCH, Clocked, checked, limited, limited_query, listed, takes_labels};
 
 #[test]
 fn in_a_train_main_goes_live_with_nothing_put_up() {
@@ -321,6 +321,26 @@ fn a_red_pr_of_its_own_gets_a_fresh_bump_as_its_head_without_going_live() {
     assert_eq!(m.running(), live);
     assert!(!switched(&m));
     assert_eq!(gh.asked("PATCH").len(), 1);
+}
+
+#[test]
+fn a_fresh_bump_whose_rate_limited_recheck_cant_be_booked_is_broken_not_held() {
+    // Red as the run looks, then GitHub's rate limit holds off the look
+    // again before its fresh head goes up, with nowhere to book the run for
+    // when that lifts: broken (exit 1), never held (exit 0), and its PR
+    // stays as it was.
+    let (mut m, red_head) = proposed();
+    m.cfg.wake = m.path("gone/update-wake.json");
+    m.upstream("nixpkgs", &sha('d'));
+    let mut gh = open_at(&red_head, &[true]);
+    let graphql = gh.answers.iter_mut().find(|(_, p, _)| p == "graphql");
+    graphql.unwrap().2.push_back(limited_query(4_000_000_000));
+    assert_eq!(once(&m.cfg, &mut gh, false), 1);
+    assert_eq!(
+        m.origin(&["rev-parse", &format!("refs/heads/{BRANCH}")]),
+        red_head
+    );
+    assert!(gh.asked("PATCH").is_empty());
 }
 
 #[test]
