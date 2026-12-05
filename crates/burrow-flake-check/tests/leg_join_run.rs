@@ -1476,3 +1476,110 @@ fn single_job_forwards_read_only_build_store_to_shared_and_leg_workers() {
         );
     }
 }
+
+#[test]
+fn single_job_tree_source_writes_relative_outputs_in_caller_cwd() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("tree-source-repo", &standard_flake_nix(&env.system, &sh));
+    let caller_dir = env.root.join("tree-source-caller");
+    let runner_temp = env.root.join("tree-source-runner-temp");
+    fs::create_dir_all(&caller_dir).unwrap();
+    fs::create_dir_all(&runner_temp).unwrap();
+    fs::write(
+        caller_dir.join("gate.json"),
+        r#"{"workflow":"flake-check.yml","job":"flake-check","run":"https://example.invalid/runs/42"}"#,
+    )
+    .unwrap();
+
+    let ns = env.fresh_state();
+    let rel_flake = format!("../{}", repo.file_name().unwrap().to_str().unwrap());
+    let run = env.bin(
+        &caller_dir,
+        &ns,
+        "",
+        &[("RUNNER_TEMP", runner_temp.to_str().unwrap())],
+        &[
+            "run",
+            "--tree-source",
+            "--flake",
+            &rel_flake,
+            "--skip",
+            "agents",
+            "--gate-file",
+            "gate.json",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--plan-out",
+            "rel/plan.json",
+            "--log",
+            "rel/run.log",
+            "--log-artifact",
+            "flake-log",
+            "--out",
+            "rel/result.json",
+            "--summary-out",
+            "rel/summary.md",
+            "--predicate-out",
+            "rel/predicate.json",
+            "--predicate-compact-out",
+            "rel/predicate.compact.json",
+            "--subject-out",
+            "rel/subject.txt",
+        ],
+    );
+    assert_ok("run --tree-source with relative outputs", &run);
+
+    for rel in [
+        "rel/plan.json",
+        "rel/run.log",
+        "rel/result.json",
+        "rel/summary.md",
+        "rel/predicate.json",
+        "rel/predicate.compact.json",
+        "rel/subject.txt",
+    ] {
+        let p = caller_dir.join(rel);
+        assert!(p.is_file(), "expected {rel} at {}", p.display());
+    }
+
+    let plan = read_json(&caller_dir.join("rel/plan.json"));
+    assert_eq!(plan["contract"], "burrow-flake-plan/v1", "{plan}");
+    assert_eq!(plan["summary"]["checks_to_build"], 3, "{plan}");
+
+    let log_text = fs::read_to_string(caller_dir.join("rel/run.log")).unwrap();
+    assert!(
+        log_text.contains("shared cold builds:") && log_text.contains("leg 1: building 3 check(s)"),
+        "expected combined build log contents, got:\n{log_text}"
+    );
+
+    let res = read_json(&caller_dir.join("rel/result.json"));
+    assert_eq!(res["contract"], "burrow-flake-result/v1", "{res}");
+    assert_eq!(res["result"], "pass", "{res}");
+    assert_eq!(res["gate"]["workflow"], "flake-check.yml", "{res}");
+    assert!(
+        res["log"]["sha256"].as_str().is_some_and(|s| s.len() == 64),
+        "{res}"
+    );
+
+    let summary = fs::read_to_string(caller_dir.join("rel/summary.md")).unwrap();
+    assert!(
+        summary.contains("alpha") && summary.contains("beta"),
+        "{summary}"
+    );
+
+    let pred = read_json(&caller_dir.join("rel/predicate.json"));
+    assert_eq!(pred["result"], "pass", "{pred}");
+    assert!(
+        !fs::read_to_string(caller_dir.join("rel/predicate.compact.json"))
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    assert!(
+        !fs::read_to_string(caller_dir.join("rel/subject.txt"))
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+}

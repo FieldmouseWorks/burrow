@@ -45,11 +45,58 @@ pub struct SingleOptions {
     pub tree_source: bool,
 }
 
-fn temp_base() -> PathBuf {
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+impl SingleOptions {
+    /// Resolve all caller-supplied relative file and directory paths against
+    /// `cwd` (including `FLAKY_EXPIRED` / `FLAKY_REPORT` when supplied via
+    /// environment variables) so entering a temporary `--tree-source` checkout
+    /// never redirects reads or writes into the temporary directory.
+    pub(crate) fn resolve_paths(&self, cwd: &Path) -> Self {
+        let mut resolved = self.clone();
+        resolved.flake = resolve_path(cwd, &self.flake);
+        resolved.gate_file = self.gate_file.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.out = self.out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.plan_out = self.plan_out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.log = self.log.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.summary_out = self.summary_out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.predicate_out = self.predicate_out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.predicate_compact_out = self
+            .predicate_compact_out
+            .as_deref()
+            .map(|p| resolve_path(cwd, p));
+        resolved.subject_out = self.subject_out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.flaky_expired = self
+            .flaky_expired
+            .as_deref()
+            .map(|p| resolve_path(cwd, p))
+            .or_else(|| {
+                let v = var("FLAKY_EXPIRED");
+                (!v.is_empty()).then(|| resolve_path(cwd, Path::new(&v)))
+            });
+        resolved.flaky_report = self
+            .flaky_report
+            .as_deref()
+            .map(|p| resolve_path(cwd, p))
+            .or_else(|| {
+                let v = var("FLAKY_REPORT");
+                (!v.is_empty()).then(|| resolve_path(cwd, Path::new(&v)))
+            });
+        resolved
+    }
+}
+
+fn temp_base(caller_cwd: &Path) -> PathBuf {
     env::var("RUNNER_TEMP")
         .ok()
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+        .map(|v| resolve_path(caller_cwd, Path::new(&v)))
         .unwrap_or_else(env::temp_dir)
 }
 
@@ -251,12 +298,15 @@ fn build_planned_work(
 /// one shared whole-run deadline (`opts.run_timeout`).
 pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
     let deadline = Instant::now() + Duration::from_secs(u64::from(opts.run_timeout));
+    let caller_cwd = env::current_dir()?;
+    let opts = opts.resolve_paths(&caller_cwd);
+    let opts = &opts;
 
     let (_tree_source, plan_flake) = if opts.tree_source {
-        if opts.flake != Path::new(".") {
-            env::set_current_dir(&opts.flake)?;
-        }
-        (Some(source::TreeSource::enter()?), PathBuf::from("."))
+        (
+            Some(source::TreeSource::enter_in(&opts.flake)?),
+            PathBuf::from("."),
+        )
     } else {
         (None, opts.flake.clone())
     };
@@ -269,7 +319,7 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
             .or(Some(Path::new("/nix/store"))),
     );
 
-    let work = Work::new_in(&temp_base(), "flake-run")?;
+    let work = Work::new_in(&temp_base(&caller_cwd), "flake-run")?;
     let roots = work.0.join("roots");
     fs::create_dir(&roots)?;
 
@@ -299,7 +349,7 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
     let skip_override = (!opts.skip.is_empty()).then(|| opts.skip.clone());
     let log_out = opts.log.clone().or_else(|| {
         let rt = var("RUNNER_TEMP");
-        (!rt.is_empty()).then(|| PathBuf::from(rt).join("flake.log"))
+        (!rt.is_empty()).then(|| resolve_path(&caller_cwd, &PathBuf::from(rt).join("flake.log")))
     });
 
     join_plan(JoinInputs {
@@ -573,6 +623,7 @@ pub fn cli(args: &[String]) -> Result<bool> {
         println!("{}", usage());
         return Ok(true);
     };
+    let opts = opts.resolve_paths(&env::current_dir()?);
     let result = run_single(&opts)?;
     emit_outputs(
         &result,

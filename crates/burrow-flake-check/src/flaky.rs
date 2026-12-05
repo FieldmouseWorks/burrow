@@ -23,10 +23,20 @@ impl Flaky {
             return None;
         }
         match fs::read_to_string(expired) {
-            Ok(x) => Some(Self {
-                expired: x.lines().map(str::to_owned).collect(),
-                report: report.into(),
-            }),
+            Ok(x) => {
+                let report = PathBuf::from(report);
+                let report = if report.is_relative() {
+                    env::current_dir()
+                        .map(|cwd| cwd.join(&report))
+                        .unwrap_or(report)
+                } else {
+                    report
+                };
+                Some(Self {
+                    expired: x.lines().map(str::to_owned).collect(),
+                    report,
+                })
+            }
             Err(e) => {
                 println!(
                     "couldn't read FLAKY_EXPIRED, {expired} ({e}), so no check gets a second try"

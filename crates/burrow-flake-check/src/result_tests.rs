@@ -1019,3 +1019,80 @@ fn join_merges_extra_degradations_with_leg_degradations() {
         "{summary}"
     );
 }
+
+#[test]
+fn single_options_resolve_paths_anchors_relative_paths_to_caller_cwd() {
+    let cwd = std::path::Path::new("/caller/work");
+    let opts = crate::single::SingleOptions {
+        flake: std::path::PathBuf::from("../repo"),
+        system: None,
+        skip: Vec::new(),
+        build_store: None,
+        build_store_key: None,
+        tree_override: None,
+        gate_file: Some(std::path::PathBuf::from("gate.json")),
+        commit: None,
+        revision: None,
+        out: Some(std::path::PathBuf::from("rel/result.json")),
+        plan_out: Some(std::path::PathBuf::from("rel/plan.json")),
+        log: Some(std::path::PathBuf::from("rel/run.log")),
+        log_artifact: None,
+        summary_out: Some(std::path::PathBuf::from("rel/summary.md")),
+        predicate_out: Some(std::path::PathBuf::from("rel/pred.json")),
+        predicate_compact_out: Some(std::path::PathBuf::from("/abs/pred.compact.json")),
+        subject_out: Some(std::path::PathBuf::from("rel/subject.txt")),
+        queue_wait_ms: None,
+        max_silent_time: 3600,
+        build_timeout: None,
+        run_timeout: 10800,
+        flaky_expired: Some(std::path::PathBuf::from("rel/expired")),
+        flaky_report: Some(std::path::PathBuf::from("rel/report.jsonl")),
+        flaky_filed: None,
+        tree_source: true,
+    };
+    let resolved = opts.resolve_paths(cwd);
+    assert_eq!(
+        resolved.flake,
+        std::path::PathBuf::from("/caller/work/../repo")
+    );
+    assert_eq!(
+        resolved.gate_file.as_deref(),
+        Some(std::path::Path::new("/caller/work/gate.json"))
+    );
+    assert_eq!(
+        resolved.out.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/result.json"))
+    );
+    assert_eq!(
+        resolved.plan_out.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/plan.json"))
+    );
+    assert_eq!(
+        resolved.log.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/run.log"))
+    );
+    assert_eq!(
+        resolved.summary_out.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/summary.md"))
+    );
+    assert_eq!(
+        resolved.predicate_out.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/pred.json"))
+    );
+    assert_eq!(
+        resolved.predicate_compact_out.as_deref(),
+        Some(std::path::Path::new("/abs/pred.compact.json"))
+    );
+    assert_eq!(
+        resolved.subject_out.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/subject.txt"))
+    );
+    assert_eq!(
+        resolved.flaky_expired.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/expired"))
+    );
+    assert_eq!(
+        resolved.flaky_report.as_deref(),
+        Some(std::path::Path::new("/caller/work/rel/report.jsonl"))
+    );
+}
