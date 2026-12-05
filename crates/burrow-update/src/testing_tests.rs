@@ -500,6 +500,7 @@ impl Machine {
             switch_state: d.join("switch"),
             current_system: d.join("current-system"),
             lock: d.join("update.lock"),
+            wake: d.join("state/update-wake.json"),
             timers: vec!["burrow-events-catch-up.timer".into()],
             tools: Tools {
                 sudo: tool(&d, "sudo", "sudo"),
@@ -679,6 +680,73 @@ pub fn listed(prs: &[(u64, String, Value)]) -> Value {
             json!({"number": n, "head": {"sha": sha, "ref": BRANCH, "repo": repo}})
         })
         .collect()
+}
+
+/// GitHub's rate limit spent until `reset`, as a REST call is answered.
+pub fn limited(reset: u64) -> Result<Response, Failed> {
+    let reset = reset.to_string();
+    burrow_github::fake::ok(
+        403,
+        json!({"message": "API rate limit exceeded for installation"}),
+        &[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+        ],
+    )
+}
+
+/// GitHub's rate limit spent until `reset`, as a GraphQL query is answered.
+pub fn limited_query(reset: u64) -> Result<Response, Failed> {
+    let reset = reset.to_string();
+    burrow_github::fake::ok(
+        200,
+        json!({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}),
+        &[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+        ],
+    )
+}
+
+/// A scripted GitHub (`gh`) on the test's own clock, which says `now`.
+#[derive(Default)]
+pub struct Clocked {
+    pub gh: burrow_github::fake::Fake,
+    pub now: u64,
+}
+
+impl burrow_github::Api for Clocked {
+    fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<Response, Failed> {
+        self.gh.request(method, path, body, etag)
+    }
+
+    fn now(&self) -> u64 {
+        self.now
+    }
+
+    fn pause(&mut self, secs: u64) {
+        self.gh.pause(secs);
+    }
+}
+
+impl Machine {
+    /// What its handler's wake file books, as JSON: null with no file.
+    pub fn booked(&self) -> Value {
+        fs::read(&self.cfg.wake)
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Its handler's wake file, booking its run for `at`.
+    pub fn book(&self, at: u64) {
+        fs::write(&self.cfg.wake, json!({"": at}).to_string()).unwrap();
+    }
 }
 
 /// GitHub gone, as gh says it.

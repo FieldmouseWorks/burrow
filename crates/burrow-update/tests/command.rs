@@ -97,6 +97,7 @@ impl Machine {
             "releases": "https://downloads.example/claude", "checks": ["vm"],
             "within": "15min", "switchState": m.path("switch"), "currentSystem": m.path("current-system"),
             "lock": m.path("update.lock"), "timers": ["burrow-events-catch-up.timer"],
+            "wake": m.path("state/update-wake.json"),
             "tools": {"sudo": b.join("sudo"), "switch": b.join("box-switch"),
                       "confirm": b.join("box-confirm"), "boot": null, "health": b.join("box-health"),
                       "notify": b.join("box-notify"), "vulnix": b.join("vulnix"), "curl": b.join("curl"),

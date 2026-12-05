@@ -77,6 +77,9 @@ pub struct Config {
     pub current_system: PathBuf,
     /// What keeps it to one run at a time.
     pub lock: PathBuf,
+    /// Its burrow-events handler's wake file: a run GitHub's rate limit
+    /// held off books itself there for when it lifts (train.rs's `look`).
+    pub wake: PathBuf,
     /// The timers `status` lists.
     pub timers: Vec<String>,
     pub tools: Tools,
@@ -177,6 +180,8 @@ mod tests {
                       "vulnix": "/b/vulnix", "curl": "/b/curl", "install": "/b/install",
                       "logger": "/b/systemd-cat", "systemctl": "/b/systemctl"},
         });
+        // Past what one json! takes.
+        config["wake"] = "/s/update-wake.json".into();
         std::fs::write(&path, config.to_string()).unwrap();
         let cfg = Config::read(&path).unwrap();
         assert_eq!(cfg.train.unwrap().steward, "sams-steward");
@@ -186,6 +191,7 @@ mod tests {
         assert_eq!(covers.ledger.to_str(), Some("/var/lib/conary"));
         assert_eq!(covers.repo, "sam/homelab");
         assert_eq!(cfg.program.to_str(), Some("/b/burrow-update"));
+        assert_eq!(cfg.wake.to_str(), Some("/s/update-wake.json"));
         assert_eq!(
             (cfg.heavy.unwrap().to_str(), cfg.app.as_deref()),
             (Some("/b/heavy"), Some("workers"))

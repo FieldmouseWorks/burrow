@@ -5,7 +5,8 @@
 use burrow_github::fake::ok;
 
 use super::*;
-use crate::testing::{BRANCH, checked, listed, takes_labels};
+use crate::status::when;
+use crate::testing::{BRANCH, Clocked, checked, limited, limited_query, listed, takes_labels};
 
 #[test]
 fn in_a_train_main_goes_live_with_nothing_put_up() {
@@ -186,6 +187,60 @@ fn its_open_pr_is_not_ridden_and_brings_in_nothing_newer() {
 }
 
 #[test]
+fn a_run_githubs_rate_limit_holds_off_is_booked_for_when_it_lifts() {
+    let (m, head) = proposed();
+    m.upstream("nixpkgs", &sha('d'));
+    let held = (
+        "held".to_string(),
+        format!(
+            "GitHub's rate limit holds its PR's lookups until {}; trying again then",
+            when(2000)
+        ),
+    );
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(2000)]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert_eq!(said(&m), held);
+    assert_eq!(m.booked(), json!({"": 2000}));
+    // A push before it lifts: GitHub, with nothing scripted, isn't asked.
+    let mut gh = Clocked {
+        now: 1999,
+        ..Clocked::default()
+    };
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert!(gh.gh.asked.is_empty());
+    assert_eq!(said(&m), held);
+    // The run booked for when it lifts goes on, and uses its booking up.
+    let mut gh = Clocked {
+        gh: open_at(&head, &[false]),
+        now: 2000,
+    };
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "current".into(),
+            "up to date (#8 waits for the train)".into()
+        )
+    );
+    assert_eq!(m.booked(), json!({}));
+    // A run it can't book is broken, not held: it exits 1.
+    let mut m = m;
+    m.cfg.wake = m.path("gone/update-wake.json");
+    let mut gh = Clocked {
+        now: 3000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(4000)]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 1);
+}
+
+#[test]
 fn a_held_bump_never_holds_main_and_the_box_never_runs_a_pin_main_lacks() {
     // #8 is held by a finding about an input's own code. Unrelated changes
     // landed on main since: they go live, without the PR's pin.
@@ -266,6 +321,26 @@ fn a_red_pr_of_its_own_gets_a_fresh_bump_as_its_head_without_going_live() {
     assert_eq!(m.running(), live);
     assert!(!switched(&m));
     assert_eq!(gh.asked("PATCH").len(), 1);
+}
+
+#[test]
+fn a_fresh_bump_whose_rate_limited_recheck_cant_be_booked_is_broken_not_held() {
+    // Red as the run looks, then GitHub's rate limit holds off the look
+    // again before its fresh head goes up, with nowhere to book the run for
+    // when that lifts: broken (exit 1), never held (exit 0), and its PR
+    // stays as it was.
+    let (mut m, red_head) = proposed();
+    m.cfg.wake = m.path("gone/update-wake.json");
+    m.upstream("nixpkgs", &sha('d'));
+    let mut gh = open_at(&red_head, &[true]);
+    let graphql = gh.answers.iter_mut().find(|(_, p, _)| p == "graphql");
+    graphql.unwrap().2.push_back(limited_query(4_000_000_000));
+    assert_eq!(once(&m.cfg, &mut gh, false), 1);
+    assert_eq!(
+        m.origin(&["rev-parse", &format!("refs/heads/{BRANCH}")]),
+        red_head
+    );
+    assert!(gh.asked("PATCH").is_empty());
 }
 
 #[test]

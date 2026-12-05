@@ -34,8 +34,8 @@ use crate::kept;
 use crate::limit::Limit;
 use crate::memo::Memo;
 use crate::running::{self, Already, Running};
-use crate::status::{Outcome, epoch, note};
-use crate::train::{self, Pr};
+use crate::status::{Outcome, epoch, note, when};
+use crate::train::{self, Pr, Unlooked, Unput};
 use crate::{Broke, Config, VERDICT, is_name, push};
 
 /// How long a run holds off for a system that isn't main's before the
@@ -450,29 +450,28 @@ impl Run<'_> {
     fn check_train_pr(&mut self) -> Step {
         let cfg = self.cfg;
         let Some(t) = &cfg.train else { return Ok(()) };
-        let pr = match train::open(t, self.api) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!("{e}");
-                return Err(self.end(
-                    Outcome::Held,
-                    "GitHub didn't say whether its PR is open; trying again next run",
-                ));
-            }
-        };
-        let Some(pr) = pr else { return Ok(()) };
         // Open, and refreshed in place when it's stuck: first, either way.
-        train::first(t, self.api, &pr);
-        match train::stuck(cfg, t, self.api, &pr) {
-            Err(why) => Err(self.end(Outcome::Held, &format!("{why}; trying again next run"))),
-            Ok(Some(why)) => {
+        match train::look(cfg, t, self.api) {
+            Ok(None) => Ok(()),
+            Ok(Some((pr, Some(why)))) => {
                 self.replacing = Some((pr, why));
                 Ok(())
             }
-            Ok(None) => {
+            Ok(Some((pr, None))) => {
                 self.behind = Some(pr.number);
                 Ok(())
             }
+            Err(Unlooked::Unsaid(why)) => {
+                Err(self.end(Outcome::Held, &format!("{why}; trying again next run")))
+            }
+            Err(Unlooked::Limited(at)) => Err(self.end(
+                Outcome::Held,
+                &format!(
+                    "GitHub's rate limit holds its PR's lookups until {}; trying again then",
+                    when(at)
+                ),
+            )),
+            Err(Unlooked::Unbooked(why)) => Err(Broke(why).into()),
         }
     }
 
@@ -895,11 +894,13 @@ impl Run<'_> {
         let went = self.what()?;
         let put = match &self.replacing {
             Some((pr, _)) => train::replace(cfg, t, self.api, pr),
-            None => train::propose(cfg, t, self.api),
+            None => train::propose(cfg, t, self.api).map_err(Unput::Held),
         };
         match put {
             Ok(url) => self.url = Some(url),
-            Err(why) => {
+            // No run is booked for when GitHub's rate limit lifts: broken.
+            Err(Unput::Unbooked(why)) => return Err(Broke(why).into()),
+            Err(Unput::Held(why)) => {
                 eprintln!("{why}");
                 return Err(self.end(
                     Outcome::Held,

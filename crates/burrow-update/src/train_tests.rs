@@ -8,7 +8,10 @@ use burrow_github::fake::{Fake, ok};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::testing::{BRANCH, Machine, checked, down, listed, sha, train};
+use crate::testing::{
+    BRANCH, Clocked, Machine, checked, down, limited, limited_query, listed, sha, takes_labels,
+    train,
+};
 
 impl Machine {
     fn t(&self) -> &Train {
@@ -119,12 +122,12 @@ fn its_pr_is_its_own_branchs_open_one() {
     // GitHub down, or an answer that isn't a list of PRs: a failure, never
     // "none open".
     let e = open(&t, &mut on(down())).unwrap_err();
-    assert!(e.starts_with("GET repos/sam/homelab/pulls?"), "{e}");
+    assert!(e.why.starts_with("GET repos/sam/homelab/pulls?"), "{e}");
     let e = open(&t, &mut on(ok(200, json!({"message": "x"}), &[]))).unwrap_err();
-    assert!(e.ends_with("not a list of PRs"), "{e}");
+    assert!(e.why.ends_with("not a list of PRs"), "{e}");
     let odd = (7, "abc".to_string(), json!("sam/homelab"));
     let e = open(&t, &mut on(ok(200, listed(&[odd]), &[]))).unwrap_err();
-    assert!(e.ends_with("a PR that isn't one (7 abc)"), "{e}");
+    assert!(e.why.ends_with("a PR that isn't one (7 abc)"), "{e}");
     let long = (7, "b".repeat(64), json!("sam/homelab"));
     let pr = open(&t, &mut on(ok(200, listed(&[long]), &[]))).unwrap();
     assert_eq!(pr.map(|p| p.head), Some("b".repeat(64)));
@@ -298,12 +301,16 @@ fn red_says_nothing_of_a_head_it_didnt_push_and_fails_when_it_cant_tell() {
     let mut gh = github(&theirs.head, &failed);
     assert_eq!(stuck(&m.cfg, m.t(), &mut gh, &theirs), Ok(None));
     assert!(gh.asked.is_empty());
-    // GitHub down: a failure, never "not red".
+    // GitHub down: a failure, never "not red", and no rate limit to wait
+    // out.
     let mut gh = Fake::default();
     gh.on("POST", "graphql", vec![down()]);
     assert_eq!(
-        stuck(&m.cfg, m.t(), &mut gh, &pr),
-        Err("GitHub didn't say how its PR #7's checks stand".into())
+        stuck(&m.cfg, m.t(), &mut gh, &pr).map_err(|e| (e.why, e.retry_at)),
+        Err((
+            "GitHub didn't say how its PR #7's checks stand".into(),
+            None
+        ))
     );
     // GitHub's head moved on after the listing: a failure.
     let now = m.pushed_before("v3");
@@ -311,14 +318,14 @@ fn red_says_nothing_of_a_head_it_didnt_push_and_fails_when_it_cant_tell() {
     let mut gh = github(&now.head, &failed);
     assert_eq!(
         stuck(&m.cfg, m.t(), &mut gh, &pr),
-        Err(format!("its PR #7's head isn't {} any more", pr.head))
+        Err(format!("its PR #7's head isn't {} any more", pr.head).into())
     );
     // Red as GitHub read it, but the branch moved before it could be
     // fetched: a failure, and nothing to tell it apart from.
     let mut gh = github(&pr.head, &failed);
     assert_eq!(
         stuck(&m.cfg, m.t(), &mut gh, &pr),
-        Err(format!("couldn't fetch its PR #7's head ({})", pr.head))
+        Err(format!("couldn't fetch its PR #7's head ({})", pr.head).into())
     );
 }
 
@@ -395,7 +402,9 @@ fn a_finding_left_open_on_its_own_head_holds_it_as_red_does() {
     let mut gh = reviewed(&pr.head, &[], &[thread(true, &pr.head)]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("its PR #7 isn't stuck any more, so it stays as it is".into())
+        Err(Unput::Held(
+            "its PR #7 isn't stuck any more, so it stays as it is".into()
+        ))
     );
     assert_eq!(m.branch(), pr.head);
 }
@@ -549,7 +558,9 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     let mut gh = github(&pr.head, &[run("IN_PROGRESS", None)]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("its PR #7 isn't stuck any more, so it stays as it is".into())
+        Err(Unput::Held(
+            "its PR #7 isn't stuck any more, so it stays as it is".into()
+        ))
     );
     assert_eq!(
         (m.branch(), m.proposed()),
@@ -574,10 +585,10 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     let mut gh = github(&pr.head, &[run("COMPLETED", Some("FAILURE"))]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err(format!(
+        Err(Unput::Held(format!(
             "its PR #7 moved on from {} while this ran, so it stays as it is",
             pr.head
-        ))
+        )))
     );
     assert!(!m.path("work.before-push").exists(), "the fix never came");
     assert_eq!(
@@ -596,7 +607,44 @@ fn replacing_leaves_a_head_gone_green_or_fixed_or_unread() {
     gh.on("POST", "graphql", vec![down()]);
     assert_eq!(
         replace(&m.cfg, m.t(), &mut gh, &pr),
-        Err("GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is".into())
+        Err(Unput::Held(
+            "GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is".into()
+        ))
+    );
+    assert_eq!(m.branch(), pr.head);
+    assert_eq!(m.booked(), Value::Null, "nothing to wait out");
+
+    // GitHub's rate limit holding that lookup off: left as it was, and the
+    // run booked again for when the limit lifts.
+    let (m, pr) = red_with_a_fresh_bump();
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh.on("POST", "graphql", vec![limited_query(2000)]);
+    assert_eq!(
+        replace(&m.cfg, m.t(), &mut gh, &pr),
+        Err(Unput::Held(format!(
+            "GitHub didn't say how its PR #7's checks stand; its PR #7 stays as it is until {}, when its run is booked again",
+            crate::status::when(2000)
+        )))
+    );
+    assert_eq!(m.branch(), pr.head);
+    assert_eq!(m.booked(), json!({"": 2000}));
+
+    // And with nowhere to book that run: left as it was, and said apart
+    // from a PR that only stays, for the run to end broken.
+    let (mut m, pr) = red_with_a_fresh_bump();
+    m.cfg.wake = m.path("gone/update-wake.json");
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh.on("POST", "graphql", vec![limited_query(2000)]);
+    let unbooked = replace(&m.cfg, m.t(), &mut gh, &pr);
+    assert!(
+        matches!(&unbooked, Err(Unput::Unbooked(why)) if why.contains("couldn't be booked again")),
+        "{unbooked:?}"
     );
     assert_eq!(m.branch(), pr.head);
 }
@@ -632,4 +680,156 @@ fn its_pr_goes_first_once_and_only_with_a_label_to_carry() {
     let mut gh = Fake::default();
     gh.on("POST", path, vec![down()]);
     first(&train(), &mut gh, &pr(false));
+}
+
+/// GitHub with its PR #7 open at `head`, labelled as it goes first.
+fn listing(head: &str) -> Clocked {
+    let mut gh = Clocked::default();
+    takes_labels(&mut gh.gh);
+    gh.gh.on(
+        "GET",
+        "repos/sam/homelab/pulls?",
+        vec![ok(
+            200,
+            listed(&[(7, head.into(), json!("sam/homelab"))]),
+            &[],
+        )],
+    );
+    gh
+}
+
+#[test]
+fn a_rate_limited_lookup_books_its_run_for_when_the_limit_lifts() {
+    // The open PR's REST lookup.
+    let m = Machine::new();
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(2000)]);
+    assert_eq!(look(&m.cfg, m.t(), &mut gh), Err(Unlooked::Limited(2000)));
+    assert_eq!(m.booked(), json!({"": 2000}));
+
+    // Its checks' GraphQL lookup, in place of a booking an earlier run's
+    // retry used: this one knows when the limit lifts now.
+    let m = Machine::new();
+    m.propose_was(&sha('a'));
+    m.book(900);
+    let mut gh = listing(&sha('a'));
+    gh.now = 1000;
+    gh.gh.on("POST", "graphql", vec![limited_query(3000)]);
+    assert_eq!(look(&m.cfg, m.t(), &mut gh), Err(Unlooked::Limited(3000)));
+    assert_eq!(m.booked(), json!({"": 3000}));
+}
+
+#[test]
+fn a_run_before_its_booking_asks_github_nothing_and_one_after_uses_it_up() {
+    let m = Machine::new();
+    m.propose_was(&sha('a'));
+    m.book(2000);
+    // A push, or the hourly catch-up, before the limit lifts: GitHub, which
+    // has nothing scripted, is never asked.
+    let mut gh = Clocked {
+        now: 1999,
+        ..Clocked::default()
+    };
+    assert_eq!(look(&m.cfg, m.t(), &mut gh), Err(Unlooked::Limited(2000)));
+    assert!(gh.gh.asked.is_empty());
+    assert_eq!(m.booked(), json!({"": 2000}));
+    // The run booked for when it lifts: GitHub answers, and the booking is
+    // used up.
+    let mut gh = listing(&sha('a'));
+    gh.now = 2000;
+    gh.gh.on(
+        "POST",
+        "graphql",
+        vec![ok(200, checked(&sha('a'), &[], false), &[])],
+    );
+    let pr = Pr {
+        number: 7,
+        head: sha('a'),
+        first: false,
+    };
+    assert_eq!(look(&m.cfg, m.t(), &mut gh), Ok(Some((pr, None))));
+    assert_eq!(m.booked(), json!({}));
+    // None open: used up all the same.
+    m.book(2000);
+    let mut gh = Clocked {
+        now: 2500,
+        ..Clocked::default()
+    };
+    gh.gh.on(
+        "GET",
+        "repos/sam/homelab/pulls?",
+        vec![ok(200, json!([]), &[])],
+    );
+    assert_eq!(look(&m.cfg, m.t(), &mut gh), Ok(None));
+    assert_eq!(m.booked(), json!({}));
+}
+
+#[test]
+fn a_lookup_failing_otherwise_books_nothing_and_waits_for_the_next_run() {
+    // GitHub down, or saying no, for either lookup: no booking.
+    let m = Machine::new();
+    m.propose_was(&sha('a'));
+    let denied = ok(403, json!({"message": "Resource not accessible"}), &[]);
+    for answer in [down(), denied] {
+        let mut gh = Clocked::default();
+        gh.gh.on("GET", "repos/sam/homelab/pulls?", vec![answer]);
+        assert_eq!(
+            look(&m.cfg, m.t(), &mut gh),
+            Err(Unlooked::Unsaid(
+                "GitHub didn't say whether its PR is open".into()
+            ))
+        );
+    }
+    let mut gh = listing(&sha('a'));
+    gh.gh.on("POST", "graphql", vec![down()]);
+    assert_eq!(
+        look(&m.cfg, m.t(), &mut gh),
+        Err(Unlooked::Unsaid(
+            "GitHub didn't say how its PR #7's checks stand".into()
+        ))
+    );
+    assert_eq!(m.booked(), Value::Null);
+    // A run booked for when the limit lifted, that fails otherwise, uses its
+    // booking up: it waits for the next run, not a wake-up long past.
+    m.book(2000);
+    let mut gh = Clocked {
+        now: 2000,
+        ..Clocked::default()
+    };
+    gh.gh.on("GET", "repos/sam/homelab/pulls?", vec![down()]);
+    assert!(matches!(
+        look(&m.cfg, m.t(), &mut gh),
+        Err(Unlooked::Unsaid(_))
+    ));
+    assert_eq!(m.booked(), json!({}));
+}
+
+#[test]
+fn a_wake_file_it_cant_read_or_keep_is_said_and_never_no_booking() {
+    // Not a wake file: GitHub isn't asked.
+    let m = Machine::new();
+    fs::write(&m.cfg.wake, "[]").unwrap();
+    let mut gh = Clocked::default();
+    assert!(matches!(
+        look(&m.cfg, m.t(), &mut gh),
+        Err(Unlooked::Unbooked(why)) if why.contains("expected wake object")
+    ));
+    assert!(gh.gh.asked.is_empty());
+    // Nowhere to book the run when the limit holds it off.
+    let mut m = Machine::new();
+    m.cfg.wake = m.path("gone/update-wake.json");
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(2000)]);
+    assert!(matches!(
+        look(&m.cfg, m.t(), &mut gh),
+        Err(Unlooked::Unbooked(why)) if why.contains("couldn't be booked again")
+    ));
 }
