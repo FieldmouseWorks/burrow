@@ -16,11 +16,13 @@ use regex::Regex;
 use crate::rules;
 
 mod nix;
+mod nix_eval;
 mod nix_lex;
 mod rust;
 mod rust_expr;
 mod rust_lex;
 mod rust_pins;
+mod rust_role;
 
 /// The class of undeclared policy pin a finding reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -192,18 +194,51 @@ fn collect_files(
     test_prefixes: &[String],
     out: &mut Vec<String>,
 ) -> Result<(), String> {
+    if current == root {
+        let meta = fs::metadata(current)
+            .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        return walk_dir(root, current, test_prefixes, out);
+    }
+
+    let name = current
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if name.starts_with('.') || name == "target" || name == "result" || name.starts_with("result-")
+    {
+        return Ok(());
+    }
+
+    let rel = current
+        .strip_prefix(root)
+        .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
+    let rel = normalize_rel(&rel.to_string_lossy());
+    if is_excluded_test(&rel, test_prefixes) {
+        return Ok(());
+    }
+
     let meta = fs::symlink_metadata(current)
         .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
     if meta.file_type().is_symlink() {
-        return Ok(());
+        let is_source_ext = rel.ends_with(".rs") || rel.ends_with(".nix");
+        return match fs::metadata(current) {
+            Ok(target) if target.is_dir() => Err(format!(
+                "role-policy: symlinked directory {rel:?} is not allowed under scan root"
+            )),
+            Ok(_) if is_source_ext || target_has_source_ext(current) => Err(format!(
+                "role-policy: symlinked source file {rel:?} is not allowed under scan root"
+            )),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!(
+                "role-policy: broken symlink {rel:?} under scan root: {e}"
+            )),
+        };
     }
     if meta.is_file() {
-        let rel = current
-            .strip_prefix(root)
-            .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
-        let rel = normalize_rel(&rel.to_string_lossy());
-        if !is_excluded_test(&rel, test_prefixes) && (rel.ends_with(".rs") || rel.ends_with(".nix"))
-        {
+        if rel.ends_with(".rs") || rel.ends_with(".nix") {
             out.push(rel);
         }
         return Ok(());
@@ -211,28 +246,26 @@ fn collect_files(
     if !meta.is_dir() {
         return Ok(());
     }
+    walk_dir(root, current, test_prefixes, out)
+}
 
-    if current != root {
-        let name = current
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if name.starts_with('.') || matches!(name, "target" | "result") {
-            return Ok(());
-        }
-        let rel = current
-            .strip_prefix(root)
-            .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
-        let rel = normalize_rel(&rel.to_string_lossy());
-        if is_excluded_test(&rel, test_prefixes) {
-            return Ok(());
-        }
-    }
+fn target_has_source_ext(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.extension().and_then(|e| e.to_str()).map(str::to_owned))
+        .is_some_and(|ext| matches!(ext.as_str(), "rs" | "nix"))
+}
 
-    let mut entries: Vec<_> = fs::read_dir(current)
-        .map_err(|e| format!("role-policy: {}: {e}", current.display()))?
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    test_prefixes: &[String],
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("role-policy: {}: {e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
+        .map_err(|e| format!("role-policy: {}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         collect_files(root, &entry.path(), test_prefixes, out)?;

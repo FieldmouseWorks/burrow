@@ -1,0 +1,557 @@
+//! Nix scalar expression, `let`/sourced-`inherit`, attrset selection, and
+//! interpolated-string evaluator for `burrow-house role-policy`.
+
+use super::nix_lex::{
+    InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    Expr(&'a [Tok]),
+    Select { src: &'a [Tok], attr: &'a str },
+}
+
+pub(crate) fn parse_attrpath_eq(
+    tokens: &[Tok],
+    start: usize,
+) -> Option<(Vec<String>, usize, usize)> {
+    let mut segs = Vec::new();
+    let mut i = start;
+    let line = tokens.get(start)?.line;
+    loop {
+        let tok = tokens.get(i)?;
+        if let Some(id) = tok.as_ident() {
+            segs.push(id.to_owned());
+        } else {
+            let s = tok.as_plain_str()?;
+            segs.push(s.to_owned());
+        }
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_punct('.')) {
+            i += 1;
+            continue;
+        }
+        if tokens.get(i).is_some_and(|t| t.is_punct('=')) {
+            return Some((segs, i, line));
+        }
+        return None;
+    }
+}
+
+/// Extract all plain string literal values that a Nix scalar RHS expression
+/// can evaluate to (handling plain and interpolated strings, `+` concatenation,
+/// `if/then/else`, `let/in`, sourced `inherit`, `lib.mkIf`/`mkDefault`/`mkForce`/
+/// `mkOverride`/`mkOrder`/`optionalString`, `mkMerge`, parenthesized expressions,
+/// dotted attrset selection, and `or`).
+pub(crate) fn collect_rhs_string_values<'a>(
+    expr: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    if depth > 16 || expr.is_empty() {
+        return;
+    }
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.is_empty() {
+        return;
+    }
+
+    if expr.len() == 1 {
+        match &expr[0].kind {
+            TokKind::Str(s) => out.push((expr[0].line, s.clone())),
+            TokKind::InterpStr(parts) => {
+                collect_interp_values(expr[0].line, parts, env, visited, depth, out);
+            }
+            TokKind::Ident(id)
+                if !visited.contains(&(id.as_str(), None))
+                    && let Some((_, binding)) =
+                        env.iter().rev().find(|(k, _)| *k == id.as_str()) =>
+            {
+                let id_ref = id.as_str();
+                visited.push((id_ref, None));
+                match *binding {
+                    Binding::Expr(bound) => {
+                        collect_rhs_string_values(bound, env, visited, depth + 1, out);
+                    }
+                    Binding::Select { src, attr } => {
+                        collect_selected_values(src, &[attr], env, visited, depth + 1, out);
+                    }
+                }
+                visited.pop();
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(plus_idx) = find_top_level_punct(expr, '+') {
+        collect_concat_part(&expr[..plus_idx], env, visited, depth + 1, out);
+        collect_concat_part(&expr[plus_idx + 1..], env, visited, depth + 1, out);
+        return;
+    }
+
+    // Dotted selection (`choices.effort`, `pins.nested.x`, `{ x = "budget"; }.x`).
+    if let Some((base, attrs)) = parse_select_chain(expr) {
+        collect_selected_values(base, &attrs, env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("if")
+        && let Some((then_idx, else_idx)) = find_if_then_else(expr)
+    {
+        collect_rhs_string_values(&expr[then_idx + 1..else_idx], env, visited, depth + 1, out);
+        collect_rhs_string_values(&expr[else_idx + 1..], env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("let")
+        && let Some(in_idx) = find_matching_let_in(expr, 1)
+    {
+        let mut local_env = env.to_vec();
+        collect_let_bindings(&expr[1..in_idx], &mut local_env);
+        collect_rhs_string_values(&expr[in_idx + 1..], &local_env, visited, depth + 1, out);
+        return;
+    }
+
+    if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf", "optionalString"]) {
+        collect_rhs_string_values(after_cond, env, visited, depth + 1, out);
+        return;
+    }
+
+    if let Some(after) = strip_call_prefix(expr, &["mkMerge"])
+        && after.first().is_some_and(|t| t.is_punct('['))
+        && let Some(close) = find_matching(after, 0, '[', ']')
+    {
+        for item in split_nix_list_items(&after[1..close]) {
+            collect_rhs_string_values(item, env, visited, depth + 1, out);
+        }
+        return;
+    }
+
+    if let Some(or_idx) = find_top_level_ident(expr, "or") {
+        collect_rhs_string_values(&expr[..or_idx], env, visited, depth + 1, out);
+        collect_rhs_string_values(&expr[or_idx + 1..], env, visited, depth + 1, out);
+    }
+}
+
+fn collect_interp_values<'a>(
+    fallback_line: usize,
+    parts: &'a [InterpPart],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    let mut literal_buf = String::new();
+    let mut first_lit_line = fallback_line;
+    for part in parts {
+        match part {
+            InterpPart::Literal(line, s) => {
+                if literal_buf.is_empty() && !s.trim().is_empty() {
+                    first_lit_line = *line;
+                }
+                literal_buf.push_str(s);
+            }
+            InterpPart::Expr(_, inner) => {
+                collect_rhs_string_values(inner, env, visited, depth + 1, out);
+            }
+        }
+    }
+    let cleaned = literal_buf.trim().trim_matches('-');
+    if !cleaned.is_empty() {
+        out.push((first_lit_line, cleaned.to_owned()));
+    }
+}
+
+fn collect_concat_part<'a>(
+    part: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    let start_len = out.len();
+    collect_rhs_string_values(part, env, visited, depth, out);
+    for (_, val) in &mut out[start_len..] {
+        let cleaned = val.trim().trim_matches('-').to_owned();
+        *val = cleaned;
+    }
+    out.retain(|(_, v)| !v.is_empty());
+}
+
+/// Evaluate `(src).attrs[0].attrs[1]...` and collect all string literal values.
+pub(crate) fn collect_selected_values<'a>(
+    src: &'a [Tok],
+    attrs: &[&'a str],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    if depth > 16 || src.is_empty() {
+        return;
+    }
+    let Some((&first_attr, _)) = attrs.split_first() else {
+        collect_rhs_string_values(src, env, visited, depth + 1, out);
+        return;
+    };
+    let mut expr = unwrap_nix_wrappers(src);
+    if expr.first().is_some_and(|t| t.is_ident("rec")) {
+        expr = &expr[1..];
+    }
+    if expr.is_empty() {
+        return;
+    }
+
+    // Inline attrset `{ ... }`: look up `attrs` directly.
+    if expr[0].is_punct('{') && find_matching(expr, 0, '{', '}') == Some(expr.len() - 1) {
+        if let Some((binding, consumed)) = lookup_attr_in_body(&expr[1..expr.len() - 1], attrs) {
+            let rest_attrs = &attrs[consumed..];
+            match binding {
+                Binding::Expr(rhs) => {
+                    collect_selected_values(rhs, rest_attrs, env, visited, depth + 1, out);
+                }
+                Binding::Select {
+                    src: inner_src,
+                    attr,
+                } => {
+                    let mut next = vec![attr];
+                    next.extend_from_slice(rest_attrs);
+                    collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
+                }
+            }
+        }
+        return;
+    }
+
+    // Single identifier `pins`: resolve in `env` with cycle guard.
+    if expr.len() == 1
+        && let Some(id) = expr[0].as_ident()
+        && !visited.contains(&(id, Some(first_attr)))
+        && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
+    {
+        visited.push((id, Some(first_attr)));
+        match *binding {
+            Binding::Expr(bound) => {
+                collect_selected_values(bound, attrs, env, visited, depth + 1, out);
+            }
+            Binding::Select {
+                src: inner_src,
+                attr,
+            } => {
+                let mut next = vec![attr];
+                next.extend_from_slice(attrs);
+                collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
+            }
+        }
+        visited.pop();
+        return;
+    }
+
+    // Dotted source `pins.nested` or `({ ... }).nested`: prepend segments.
+    if let Some((base, mut prefix)) = parse_select_chain(expr) {
+        prefix.extend_from_slice(attrs);
+        collect_selected_values(base, &prefix, env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("if")
+        && let Some((then_idx, else_idx)) = find_if_then_else(expr)
+    {
+        collect_selected_values(
+            &expr[then_idx + 1..else_idx],
+            attrs,
+            env,
+            visited,
+            depth + 1,
+            out,
+        );
+        collect_selected_values(&expr[else_idx + 1..], attrs, env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("let")
+        && let Some(in_idx) = find_matching_let_in(expr, 1)
+    {
+        let mut local_env = env.to_vec();
+        collect_let_bindings(&expr[1..in_idx], &mut local_env);
+        collect_selected_values(
+            &expr[in_idx + 1..],
+            attrs,
+            &local_env,
+            visited,
+            depth + 1,
+            out,
+        );
+        return;
+    }
+
+    if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf"]) {
+        collect_selected_values(after_cond, attrs, env, visited, depth + 1, out);
+    }
+}
+
+fn parse_select_chain(expr: &[Tok]) -> Option<(&[Tok], Vec<&str>)> {
+    let first = expr.first()?;
+    let (base, mut i) = if first.is_punct('(') {
+        let close = find_matching(expr, 0, '(', ')')?;
+        (&expr[..=close], close + 1)
+    } else if first.is_punct('{') {
+        let close = find_matching(expr, 0, '{', '}')?;
+        (&expr[..=close], close + 1)
+    } else if first.as_ident().is_some() {
+        (&expr[..1], 1)
+    } else {
+        return None;
+    };
+    if i + 1 >= expr.len() || !(expr.len() - i).is_multiple_of(2) {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    while i < expr.len() {
+        if !expr[i].is_punct('.') {
+            return None;
+        }
+        let seg = expr[i + 1]
+            .as_ident()
+            .or_else(|| expr[i + 1].as_plain_str())?;
+        attrs.push(seg);
+        i += 2;
+    }
+    Some((base, attrs))
+}
+
+fn lookup_attr_in_body<'a>(body: &'a [Tok], attrs: &[&'a str]) -> Option<(Binding<'a>, usize)> {
+    let target = *attrs.first()?;
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].is_ident("inherit") {
+            let semi = find_top_level_semi(body, i + 1)?;
+            let clause = &body[i + 1..semi];
+            if clause.first().is_some_and(|t| t.is_punct('('))
+                && let Some(close) = find_matching(clause, 0, '(', ')')
+            {
+                let src = &clause[1..close];
+                if clause[close + 1..]
+                    .iter()
+                    .any(|t| t.as_ident().or_else(|| t.as_plain_str()) == Some(target))
+                {
+                    return Some((Binding::Select { src, attr: target }, 1));
+                }
+            } else if let Some((pos, _)) = clause
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.as_ident() == Some(target))
+            {
+                let offset = i + 1 + pos;
+                return Some((Binding::Expr(&body[offset..=offset]), 1));
+            }
+            i = semi + 1;
+            continue;
+        }
+        let Some((segs, eq_idx, _)) = parse_attrpath_eq(body, i) else {
+            i += 1;
+            continue;
+        };
+        let semi = find_top_level_semi(body, eq_idx + 1)?;
+        if !segs.is_empty()
+            && segs.len() <= attrs.len()
+            && segs.iter().zip(attrs.iter()).all(|(s, a)| s == a)
+        {
+            return Some((Binding::Expr(&body[eq_idx + 1..semi]), segs.len()));
+        }
+        i = semi + 1;
+    }
+    None
+}
+
+pub(crate) fn collect_let_bindings<'a>(body: &'a [Tok], env: &mut Vec<(&'a str, Binding<'a>)>) {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].is_ident("inherit") {
+            let Some(semi) = find_top_level_semi(body, i + 1) else {
+                break;
+            };
+            let clause = &body[i + 1..semi];
+            if clause.first().is_some_and(|t| t.is_punct('('))
+                && let Some(close) = find_matching(clause, 0, '(', ')')
+            {
+                let src = &clause[1..close];
+                for tok in &clause[close + 1..] {
+                    if let Some(name) = tok.as_ident().or_else(|| tok.as_plain_str()) {
+                        env.push((name, Binding::Select { src, attr: name }));
+                    }
+                }
+            }
+            i = semi + 1;
+            continue;
+        }
+        if let Some(name) = body[i].as_ident()
+            && body.get(i + 1).is_some_and(|t| t.is_punct('='))
+            && let Some(semi) = find_top_level_semi(body, i + 2)
+        {
+            env.push((name, Binding::Expr(&body[i + 2..semi])));
+            i = semi + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn find_if_then_else(tokens: &[Tok]) -> Option<(usize, usize)> {
+    let mut delim_depth = 0usize;
+    let mut if_depth = 0usize;
+    let mut then_idx = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => delim_depth += 1,
+            TokKind::Punct(')' | '}' | ']') => delim_depth = delim_depth.saturating_sub(1),
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "if" => if_depth += 1,
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "then" => {
+                if if_depth == 0 && then_idx.is_none() {
+                    then_idx = Some(idx);
+                }
+            }
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "else" => {
+                if if_depth == 0 {
+                    return then_idx.map(|t| (t, idx));
+                }
+                if_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_cond_wrapper<'a>(expr: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
+    let rest = strip_call_prefix(expr, names)?;
+    let after_cond = skip_one_nix_atom(rest)?;
+    (!after_cond.is_empty()).then_some(after_cond)
+}
+
+fn skip_one_nix_atom(tokens: &[Tok]) -> Option<&[Tok]> {
+    let first = tokens.first()?;
+    if first.is_punct('(') {
+        let close = find_matching(tokens, 0, '(', ')')?;
+        return Some(&tokens[close + 1..]);
+    }
+    if first.as_ident().is_some() {
+        let mut i = 1;
+        while i + 1 < tokens.len()
+            && tokens[i].is_punct('.')
+            && (tokens[i + 1].as_ident().is_some() || tokens[i + 1].as_plain_str().is_some())
+        {
+            i += 2;
+        }
+        return Some(&tokens[i..]);
+    }
+    None
+}
+
+fn split_nix_list_items(tokens: &[Tok]) -> Vec<&[Tok]> {
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_punct('(')
+            && let Some(close) = find_matching(tokens, i, '(', ')')
+        {
+            items.push(&tokens[i..=close]);
+            i = close + 1;
+        } else if tokens[i].is_punct('{')
+            && let Some(close) = find_matching(tokens, i, '{', '}')
+        {
+            items.push(&tokens[i..=close]);
+            i = close + 1;
+        } else {
+            items.push(&tokens[i..=i]);
+            i += 1;
+        }
+    }
+    items
+}
+
+fn find_top_level_ident(tokens: &[Tok], target: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => depth += 1,
+            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            TokKind::Ident(ref id) if depth == 0 && id == target => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top_level_punct(tokens: &[Tok], target: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => depth += 1,
+            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            TokKind::Punct(c) if depth == 0 && c == target => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn unwrap_nix_wrappers(mut rhs: &[Tok]) -> &[Tok] {
+    loop {
+        if rhs.len() >= 2
+            && rhs[0].is_punct('(')
+            && find_matching(rhs, 0, '(', ')') == Some(rhs.len() - 1)
+        {
+            rhs = &rhs[1..rhs.len() - 1];
+            continue;
+        }
+        if let Some(after) = strip_call_prefix(rhs, &["mkDefault", "mkForce"]) {
+            rhs = after;
+            continue;
+        }
+        if let Some(after) = strip_call_prefix(rhs, &["mkOverride", "mkOrder"])
+            && after.len() >= 2
+            && matches!(after[0].kind, TokKind::Number(_))
+        {
+            rhs = &after[1..];
+            continue;
+        }
+        return rhs;
+    }
+}
+
+fn strip_call_prefix<'a>(rhs: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
+    if rhs.len() >= 2 && rhs[0].as_ident().is_some_and(|id| names.contains(&id)) {
+        return Some(&rhs[1..]);
+    }
+    if rhs.len() >= 4
+        && rhs[0].is_ident("lib")
+        && rhs[1].is_punct('.')
+        && rhs[2].as_ident().is_some_and(|id| names.contains(&id))
+    {
+        return Some(&rhs[3..]);
+    }
+    None
+}
+
+pub(crate) fn unwrap_mk_option(rhs: &[Tok]) -> Option<&[Tok]> {
+    let rest = strip_call_prefix(rhs, &["mkOption"])?;
+    let rest = if rest.len() >= 2
+        && rest[0].is_punct('(')
+        && find_matching(rest, 0, '(', ')') == Some(rest.len() - 1)
+    {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    if rest.first().is_some_and(|t| t.is_punct('{'))
+        && find_matching(rest, 0, '{', '}') == Some(rest.len() - 1)
+    {
+        Some(&rest[1..rest.len() - 1])
+    } else {
+        None
+    }
+}

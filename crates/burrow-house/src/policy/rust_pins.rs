@@ -6,15 +6,13 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::rust::{
-    enclosing_fn_has_role, find_fn_params, is_direct_role_conditional,
-    slice_contains_engine_fallback_value,
-};
+use super::rust::{enclosing_fn_has_role, find_fn_params, slice_contains_engine_fallback_value};
 use super::rust_expr::{
     call_helper_matches, eval_structured, rhs_calls_role_helper, strip_expr_wrappers,
     unwrap_from_call, unwrap_named_call,
 };
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
+use super::rust_role::is_direct_role_conditional;
 use crate::policy::{Finding, Kind, is_engine_placeholder, is_value_placeholder};
 
 /// Resolve a local `let`/`const`/`static` binding for `name` visible at

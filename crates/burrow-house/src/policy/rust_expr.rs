@@ -4,6 +4,7 @@
 use super::rust::{find_fn_params, params_have_role};
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
 use super::rust_pins::{resolve_binding, single_ident_or_converted};
+use super::rust_role::body_branches_on_role;
 
 pub(crate) type RhsPred = for<'a> fn(&'a [Tok], usize, &'a [Tok], &mut Vec<&'a str>, usize) -> bool;
 
@@ -674,8 +675,9 @@ pub(crate) fn resolve_local_fn_bodies<'a>(
             && let Some(bo) = find_top_level_punct(tokens, pc + 1, '{', &[(';')])
             && let Some(bc) = find_matching(tokens, bo, '{', '}')
         {
-            let has_role = params_have_role(&tokens[po + 1..pc]);
-            out.push((bo + 1, &tokens[bo + 1..bc], has_role));
+            let body = &tokens[bo + 1..bc];
+            let has_role = params_have_role(&tokens[po + 1..pc]) || body_branches_on_role(body);
+            out.push((bo + 1, body, has_role));
         }
         i += 1;
     }

@@ -8,6 +8,13 @@ use super::rust_pins::{
     check_cli_and_env_pins, check_constants, check_effort_and_model_pins, resolve_binding,
     rhs_pins_engine,
 };
+use super::rust_role::{
+    body_branches_on_role, cond_compares_non_policy_to_any_str,
+    cond_compares_non_policy_to_known_role, condition_matches_role_literal, is_parser_fn,
+    is_role_ident, is_role_scrutinee, match_arms_have_known_role_pattern,
+    match_arms_have_string_pattern, match_arms_map_nonmatching_engine_enum,
+    scrutinee_is_policy_value, slice_has_nonmatching_engine_enum,
+};
 use crate::policy::{
     Finding, Kind, contains_model_id, is_engine_placeholder, is_settings_schema,
     is_standard_effort_word, is_valid_engine_name, is_value_placeholder,
@@ -63,15 +70,36 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
         return;
     };
     let cond = &tokens[start + 1..open_brace];
-    if !condition_matches_role_literal(cond) {
-        return;
-    }
     let Some(close_brace) = find_matching(tokens, open_brace, '{', '}') else {
         return;
     };
     let body = &tokens[open_brace + 1..close_brace];
     let else_body = find_else_block(tokens, close_brace + 1);
     let line = tokens[start].line;
+    let fn_name = enclosing_fn_name(tokens, start);
+    if fn_name.is_some_and(is_parser_fn) {
+        return;
+    }
+
+    let role_cond =
+        condition_matches_role_literal(cond) || cond_compares_non_policy_to_known_role(cond);
+    if !role_cond {
+        if let Some(compared_lit) = cond_compares_non_policy_to_any_str(cond)
+            && (slice_has_nonmatching_engine_enum(body, compared_lit)
+                || else_body
+                    .is_some_and(|(_, eb)| slice_has_nonmatching_engine_enum(eb, compared_lit)))
+        {
+            out.push(Finding {
+                path: path.to_owned(),
+                line,
+                kind: Kind::RoleEngineOverride,
+                detail:
+                    "role-conditional engine override pinned in code; route via live role settings"
+                        .into(),
+            });
+        }
+        return;
+    }
 
     if slice_references_model_or_effort_policy(cond)
         || slice_references_model_or_effort_policy(body)
@@ -88,7 +116,7 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
         return;
     }
     let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
-        || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
+        || fn_name.is_some_and(is_engine_routing_fn);
     let mut visited = Vec::new();
     if block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0)
         || else_body.is_some_and(|(es, eb)| {
@@ -110,26 +138,34 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
         return;
     };
     let scrutinee = &tokens[start + 1..open_brace];
-    if !is_role_scrutinee(scrutinee) {
+    if scrutinee_is_policy_value(scrutinee) {
+        return;
+    }
+    let fn_name = enclosing_fn_name(tokens, start);
+    if fn_name.is_some_and(is_parser_fn) {
         return;
     }
     let Some(close_brace) = find_matching(tokens, open_brace, '{', '}') else {
         return;
     };
     let body = &tokens[open_brace + 1..close_brace];
-    if !match_arms_have_string_pattern(body) {
+    let is_role_match = (is_role_scrutinee(scrutinee)
+        && (match_arms_have_string_pattern(body) || match_arms_have_known_role_pattern(body)))
+        || match_arms_have_known_role_pattern(body);
+    let maps_engine_enum = match_arms_map_nonmatching_engine_enum(body);
+    if !is_role_match && !maps_engine_enum {
         return;
     }
     let line = tokens[start].line;
-    let fn_name = enclosing_fn_name(tokens, start);
     let effort_ctx = assigned_to_ident_containing(tokens, start, "effort")
         || assigned_to_ident_containing(tokens, start, "model")
         || fn_name.is_some_and(is_effort_or_model_fn);
     let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
         || fn_name.is_some_and(is_engine_routing_fn);
     let mut visited = Vec::new();
-    if slice_references_model_or_effort_policy(body)
-        || match_arms_return_effort_literal(body, effort_ctx)
+    if is_role_match
+        && (slice_references_model_or_effort_policy(body)
+            || match_arms_return_effort_literal(body, effort_ctx))
     {
         out.push(Finding {
             path: path.to_owned(),
@@ -139,7 +175,9 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
                 "match on role pins model or effort policy in code; configure via live role settings"
                     .into(),
         });
-    } else if block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0) {
+    } else if maps_engine_enum
+        || block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0)
+    {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -159,137 +197,6 @@ fn find_else_block(tokens: &[Tok], mut idx: usize) -> Option<(usize, &[Tok])> {
     }
     let close = find_matching(tokens, idx, '{', '}')?;
     Some((idx + 1, &tokens[idx + 1..close]))
-}
-
-fn is_role_ident(name: &str) -> bool {
-    matches!(name, "role" | "role_name" | "role_key")
-}
-
-fn is_role_scrutinee(tokens: &[Tok]) -> bool {
-    tokens
-        .iter()
-        .any(|t| t.as_ident().is_some_and(is_role_ident))
-        && !tokens
-            .iter()
-            .any(|t| t.is_ident("engine") || t.is_ident("model") || t.is_ident("effort"))
-}
-
-fn condition_matches_role_literal(cond: &[Tok]) -> bool {
-    if !cond.iter().any(|t| t.as_ident().is_some_and(is_role_ident)) {
-        return false;
-    }
-    for (i, tok) in cond.iter().enumerate() {
-        if matches!(tok.kind, TokKind::EqEq | TokKind::NotEq) {
-            let lhs = &cond[..i];
-            let rhs = &cond[i + 1..];
-            if (ends_with_role_expr(lhs) && starts_with_str_or_some_str(rhs))
-                || (ends_with_str_or_some_str(lhs) && starts_with_role_expr(rhs))
-            {
-                return true;
-            }
-        }
-        if tok.is_ident("matches")
-            && cond.get(i + 1).is_some_and(|t| t.is_punct('!'))
-            && cond.get(i + 2).is_some_and(|t| t.is_punct('('))
-            && let Some(end) = find_matching(cond, i + 2, '(', ')')
-        {
-            let inner = &cond[i + 3..end];
-            if inner
-                .iter()
-                .any(|t| t.as_ident().is_some_and(is_role_ident))
-                && inner.iter().any(|t| t.as_str().is_some())
-            {
-                return true;
-            }
-        }
-        if tok.as_ident().is_some_and(|id| {
-            matches!(
-                id,
-                "starts_with" | "ends_with" | "eq_ignore_ascii_case" | "contains"
-            )
-        }) && i >= 2
-            && cond[i - 1].is_punct('.')
-            && ends_with_role_expr(&cond[..i - 1])
-            && cond.get(i + 1).is_some_and(|t| t.is_punct('('))
-            && let Some(end) = find_matching(cond, i + 1, '(', ')')
-            && cond[i + 2..end].iter().any(|t| t.as_str().is_some())
-        {
-            return true;
-        }
-        if tok.is_punct('=')
-            && !matches!(
-                cond.get(i.saturating_sub(1)).map(|t| &t.kind),
-                Some(TokKind::Punct('=' | '!' | '<' | '>'))
-            )
-            && cond[..i].iter().any(|t| t.is_ident("let"))
-            && cond[..i].iter().any(|t| t.as_str().is_some())
-            && starts_with_role_expr(&cond[i + 1..])
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn ends_with_role_expr(slice: &[Tok]) -> bool {
-    let mut end = slice.len();
-    while end >= 4
-        && slice[end - 1].is_punct(')')
-        && slice[end - 2].is_punct('(')
-        && slice[end - 3]
-            .as_ident()
-            .is_some_and(|m| matches!(m, "as_deref" | "as_str"))
-        && slice[end - 4].is_punct('.')
-    {
-        end -= 4;
-    }
-    end > 0 && slice[end - 1].as_ident().is_some_and(is_role_ident)
-}
-
-fn starts_with_role_expr(slice: &[Tok]) -> bool {
-    let mut idx = 0;
-    while idx < slice.len() && (slice[idx].is_punct('&') || slice[idx].is_punct('*')) {
-        idx += 1;
-    }
-    if slice
-        .get(idx)
-        .and_then(Tok::as_ident)
-        .is_some_and(is_role_ident)
-    {
-        return true;
-    }
-    for k in idx..slice.len().min(idx + 5) {
-        if slice[k].is_punct('.')
-            && slice
-                .get(k + 1)
-                .and_then(Tok::as_ident)
-                .is_some_and(is_role_ident)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn starts_with_str_or_some_str(slice: &[Tok]) -> bool {
-    if slice.first().and_then(Tok::as_str).is_some() {
-        return true;
-    }
-    slice.len() >= 4
-        && slice[0].is_ident("Some")
-        && slice[1].is_punct('(')
-        && slice[2].as_str().is_some()
-}
-
-fn ends_with_str_or_some_str(slice: &[Tok]) -> bool {
-    if slice.last().and_then(Tok::as_str).is_some() {
-        return true;
-    }
-    slice.len() >= 4
-        && slice[slice.len() - 1].is_punct(')')
-        && slice[slice.len() - 2].as_str().is_some()
-        && slice[slice.len() - 3].is_punct('(')
-        && slice[slice.len() - 4].is_ident("Some")
 }
 
 fn slice_references_model_or_effort_policy(slice: &[Tok]) -> bool {
@@ -423,26 +330,6 @@ fn enclosing_fn_name(tokens: &[Tok], pos: usize) -> Option<&str> {
     found
 }
 
-fn match_arms_have_string_pattern(body: &[Tok]) -> bool {
-    let mut depth = 0usize;
-    let mut saw_str = false;
-    for tok in body {
-        match tok.kind {
-            TokKind::Punct('(' | '{' | '[') => depth += 1,
-            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
-            TokKind::Str(_) if depth == 0 => saw_str = true,
-            TokKind::FatArrow if depth == 0 => {
-                if saw_str {
-                    return true;
-                }
-            }
-            TokKind::Punct(',' | ';') if depth == 0 => saw_str = false,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn match_arms_return_effort_literal(body: &[Tok], effort_context: bool) -> bool {
     let matches_val = |s: &str| {
         if effort_context {
@@ -497,22 +384,15 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
     while i < tokens.len() {
         if tokens[i].is_ident("fn")
             && let Some(fn_name) = tokens.get(i + 1).and_then(Tok::as_ident)
+            && !is_parser_fn(fn_name)
             && let Some((params_open, params_close)) = find_fn_params(tokens, i + 1)
+            && let Some(body_open) = find_top_level_punct(tokens, params_close + 1, '{', &[(';')])
+            && let Some(body_close) = find_matching(tokens, body_open, '{', '}')
         {
             let params = &tokens[params_open + 1..params_close];
-            if params_have_role(params)
-                && let Some(body_open) =
-                    find_top_level_punct(tokens, params_close + 1, '{', &[(';')])
-                && let Some(body_close) = find_matching(tokens, body_open, '{', '}')
-            {
-                check_role_fn_fallbacks(
-                    path,
-                    tokens,
-                    fn_name,
-                    body_open + 1,
-                    &tokens[body_open + 1..body_close],
-                    out,
-                );
+            let body = &tokens[body_open + 1..body_close];
+            if params_have_role(params) || body_branches_on_role(body) {
+                check_role_fn_fallbacks(path, tokens, fn_name, body_open + 1, body, out);
             }
         }
         i += 1;
@@ -563,22 +443,6 @@ pub(crate) fn find_fn_params(tokens: &[Tok], start: usize) -> Option<(usize, usi
     }
     let close = find_matching(tokens, i, '(', ')')?;
     Some((i, close))
-}
-
-pub(crate) fn is_direct_role_conditional(rhs: &[Tok]) -> bool {
-    if rhs.first().is_some_and(|t| t.is_ident("if"))
-        && let Some(open) = find_top_level_punct(rhs, 1, '{', &[(';')])
-    {
-        return condition_matches_role_literal(&rhs[1..open]);
-    }
-    if rhs.first().is_some_and(|t| t.is_ident("match"))
-        && let Some(open) = find_top_level_punct(rhs, 1, '{', &[(';')])
-        && let Some(close) = find_matching(rhs, open, '{', '}')
-    {
-        return is_role_scrutinee(&rhs[1..open])
-            && match_arms_have_string_pattern(&rhs[open + 1..close]);
-    }
-    false
 }
 
 pub(crate) fn enclosing_fn_has_role(tokens: &[Tok], pos: usize) -> bool {

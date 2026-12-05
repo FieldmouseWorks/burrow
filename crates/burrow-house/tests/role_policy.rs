@@ -1141,3 +1141,218 @@ fn wire_clean(cfg: &Config, role: &str, choice: &mut Choice) -> Result<(), Strin
 "#;
     assert_eq!(policy::check_rust("src/clean_helpers.rs", clean), vec![]);
 }
+
+/// Regression: symlinked source files, symlinked directories, and broken
+/// symlinks under a scan root must fail closed, while ignored `result*` and
+/// `tests/` symlinks stay allowed.
+#[cfg(unix)]
+#[test]
+fn fails_closed_on_symlinked_sources_and_directories() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_nix = outside.path().join("pinned.nix");
+    let outside_rs = outside.path().join("pinned.rs");
+    let outside_dir = outside.path().join("extra");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(
+        &outside_nix,
+        "{ ... }: { burrow.claude.effort = \"high\"; }\n",
+    )
+    .unwrap();
+    fs::write(&outside_rs, "const JUDGE_ENGINE: &str = \"claude\";\n").unwrap();
+    fs::write(
+        outside_dir.join("mod.nix"),
+        "{ ... }: { burrow.claude.effort = \"high\"; }\n",
+    )
+    .unwrap();
+
+    let opts = Options {
+        paths: vec![".".into()],
+        test_paths: vec!["tests".into()],
+    };
+
+    // 1. Symlinked .nix file beside a clean regular file must fail closed.
+    let dir1 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir1.path().join("modules")).unwrap();
+    fs::write(dir1.path().join("modules/clean.nix"), "{ ... }: {}\n").unwrap();
+    symlink(&outside_nix, dir1.path().join("modules/linked.nix")).unwrap();
+    let err1 = policy::check_tree(dir1.path(), &opts).unwrap_err();
+    assert!(err1.contains("symlinked source file"), "{err1}");
+
+    // 2. Symlinked .rs file must fail closed.
+    let dir2 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir2.path().join("src")).unwrap();
+    fs::write(dir2.path().join("src/clean.rs"), "pub fn ok() {}\n").unwrap();
+    symlink(&outside_rs, dir2.path().join("src/linked.rs")).unwrap();
+    let err2 = policy::check_tree(dir2.path(), &opts).unwrap_err();
+    assert!(err2.contains("symlinked source file"), "{err2}");
+
+    // 3. Symlinked directory under scan root must fail closed.
+    let dir3 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir3.path().join("modules")).unwrap();
+    fs::write(dir3.path().join("modules/clean.nix"), "{ ... }: {}\n").unwrap();
+    symlink(&outside_dir, dir3.path().join("modules/extra")).unwrap();
+    let err3 = policy::check_tree(dir3.path(), &opts).unwrap_err();
+    assert!(err3.contains("symlinked directory"), "{err3}");
+
+    // 4. Broken symlink under scan root must fail closed.
+    let dir4 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir4.path().join("modules")).unwrap();
+    fs::write(dir4.path().join("modules/clean.nix"), "{ ... }: {}\n").unwrap();
+    symlink(
+        outside.path().join("missing.nix"),
+        dir4.path().join("modules/broken.nix"),
+    )
+    .unwrap();
+    let err4 = policy::check_tree(dir4.path(), &opts).unwrap_err();
+    assert!(err4.contains("broken symlink"), "{err4}");
+
+    // 5. Ignored `result` symlink at root and symlinks inside `tests/` stay ok.
+    let dir5 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir5.path().join("modules")).unwrap();
+    fs::create_dir_all(dir5.path().join("tests")).unwrap();
+    fs::write(dir5.path().join("modules/clean.nix"), "{ ... }: {}\n").unwrap();
+    symlink(&outside_dir, dir5.path().join("result")).unwrap();
+    symlink(&outside_nix, dir5.path().join("tests/linked.nix")).unwrap();
+    let ok = policy::check_tree(dir5.path(), &opts).unwrap();
+    assert_eq!(ok.files_checked, 1);
+    assert_eq!(ok.findings, vec![]);
+}
+
+/// Regression: Nix interpolated strings (`"..."` and `''...''`) and `+`
+/// concatenation in policy targets must resolve inner expressions while
+/// allowing clean dynamic config passthrough.
+#[test]
+fn rejects_nix_interpolated_string_pins_and_allows_dynamic_passthrough() {
+    let bad = r#"
+{ cfg, ... }:
+let
+  tier = "fast-tier";
+  pins = { e = "budget"; };
+  inherit (pins) e;
+in {
+  burrow.proj.roles.judge.engine = "${"local-provider"}";
+  burrow.proj.roles.review.engine = "local" + "-provider";
+  burrow.claude.effort = ''${"budget"}'';
+  burrow.engines.antigravity.defaultModel = "${tier}";
+  burrow.engines.antigravity.defaultEffort = "${e}";
+  burrow.claude.api.defaultEffort = "${cfg.prefix}-high";
+  script = "tool --effort ${"budget"}";
+}
+"#;
+    let f = policy::check_nix("modules/interp.nix", bad);
+    assert!(
+        f.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count()
+            >= 2,
+        "expected role engine pins via interpolation and concat, got: {f:?}"
+    );
+    assert!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count()
+            >= 4,
+        "expected effort pins via indented/let/suffix/flag interpolation, got: {f:?}"
+    );
+    assert!(
+        f.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected model pin via interpolated let binding, got: {f:?}"
+    );
+
+    let clean = r#"
+{ cfg, ... }: {
+  burrow.claude.effort = "${cfg.effort}";
+  burrow.engines.antigravity.defaultModel = ''
+    ${cfg.defaultModel}
+  '';
+  burrow.proj.roles.judge.engine = "${cfg.prefix}-${cfg.suffix}";
+  script = "tool --effort ${cfg.effort} --model ${cfg.model}";
+}
+"#;
+    assert_eq!(policy::check_nix("modules/clean_interp.nix", clean), vec![]);
+}
+
+/// Regression: Rust role branching (`match` and `if`) must be detected
+/// regardless of the local scrutinee/variable name (`task`, `kind`, etc.),
+/// while legitimate engine parsers and engine dispatch stay clean.
+#[test]
+fn rejects_role_match_and_if_with_arbitrary_scrutinee_names() {
+    let bad = r#"
+fn pick(task: &str) -> Engine {
+    match task {
+        "judge" => Engine::Claude,
+        _ => Engine::Codex,
+    }
+}
+fn select_kind(kind: &str) -> Engine {
+    match kind {
+        "custom-role-xyz" => Engine::Claude,
+        _ => Engine::Codex,
+    }
+}
+fn route_if(task: &str) -> Engine {
+    if task == "judge" { Engine::Claude } else { Engine::Codex }
+}
+fn route_custom_if(kind: &str) -> Engine {
+    if kind == "custom-role" { Engine::Claude } else { Engine::Codex }
+}
+fn route_enum(kind: Role) -> Engine {
+    match kind {
+        Role::Judge => Engine::Claude,
+        _ => Engine::Codex,
+    }
+}
+fn label_for(task: &str) -> String {
+    match task {
+        "judge" => "custom-engine".into(),
+        _ => "other-engine".into(),
+    }
+}
+fn wire(task: &str, choice: &mut Choice) {
+    choice.engine = label_for(task);
+}
+fn effort_for(kind: &str) -> Option<&'static str> {
+    match kind {
+        "judge" => Some("budget"),
+        _ => None,
+    }
+}
+"#;
+    let f = policy::check_rust("src/aliases.rs", bad);
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count(),
+        6,
+        "expected 6 role engine overrides across arbitrary scrutinee names, got: {f:?}"
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::RoleModelOrEffortRule)
+            .count(),
+        1,
+        "expected role effort rule for `match kind`, got: {f:?}"
+    );
+
+    let clean = r#"
+impl Engine {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "claude" => Ok(Engine::Claude),
+            "codex" => Ok(Engine::Codex),
+            _ => Err("unknown engine"),
+        }
+    }
+}
+fn dispatch(engine: &str) -> &'static str {
+    match engine {
+        "claude" => "cli-a",
+        "codex" => "cli-b",
+        _ => "other",
+    }
+}
+"#;
+    assert_eq!(policy::check_rust("src/clean_parser.rs", clean), vec![]);
+}

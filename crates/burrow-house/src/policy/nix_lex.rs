@@ -1,17 +1,26 @@
 //! Lightweight line-numbered Nix lexer for `burrow-house role-policy`.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InterpPart {
+    /// Static text fragment with its 1-based starting line number.
+    Literal(usize, String),
+    /// Tokenized `${ ... }` interpolation expression with its starting line.
+    Expr(usize, Vec<Tok>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TokKind {
     Ident(String),
     Number(String),
     /// A plain non-interpolated string literal (`"high"` or `''high''`).
     Str(String),
-    /// Static text fragments of an interpolated string, each with its line.
-    InterpStr(Vec<(usize, String)>),
+    /// Ordered static text segments and tokenized `${ ... }` expressions of an
+    /// interpolated Nix string.
+    InterpStr(Vec<InterpPart>),
     Punct(char),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tok {
     pub(crate) kind: TokKind,
     pub(crate) line: usize,
@@ -105,10 +114,17 @@ pub(crate) fn find_top_level_semi(tokens: &[Tok], start: usize) -> Option<usize>
 }
 
 pub(crate) fn tokenize(src: &str) -> Vec<Tok> {
+    tokenize_from(src, 1, 0)
+}
+
+fn tokenize_from(src: &str, start_line: usize, depth: usize) -> Vec<Tok> {
+    if depth > 16 {
+        return Vec::new();
+    }
     let b = src.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
-    let mut line = 1usize;
+    let mut line = start_line;
 
     while i < b.len() {
         let ch = b[i];
@@ -134,14 +150,14 @@ pub(crate) fn tokenize(src: &str) -> Vec<Tok> {
             continue;
         }
         if b[i..].starts_with(b"''") {
-            let (tok, next, added) = lex_indented_string(b, i, line);
+            let (tok, next, added) = lex_indented_string(src, i, line, depth);
             tokens.push(tok);
             i = next;
             line += added;
             continue;
         }
         if ch == b'"' {
-            let (tok, next, added) = lex_double_string(b, i, line);
+            let (tok, next, added) = lex_double_string(src, i, line, depth);
             tokens.push(tok);
             i = next;
             line += added;
@@ -183,7 +199,7 @@ pub(crate) fn tokenize(src: &str) -> Vec<Tok> {
         let c = ch as char;
         if matches!(
             c,
-            '{' | '}' | '[' | ']' | '(' | ')' | '=' | ';' | '.' | ':' | ',' | '@'
+            '{' | '}' | '[' | ']' | '(' | ')' | '=' | ';' | '.' | ':' | ',' | '@' | '+'
         ) {
             tokens.push(Tok {
                 kind: TokKind::Punct(c),
@@ -227,12 +243,18 @@ fn skip_block_comment(b: &[u8], start: usize) -> (usize, usize) {
     (b.len(), lines)
 }
 
-fn lex_double_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize, usize) {
+fn lex_double_string(
+    src: &str,
+    start: usize,
+    start_line: usize,
+    depth: usize,
+) -> (Tok, usize, usize) {
+    let b = src.as_bytes();
     let mut i = start + 1;
     let mut cur_line = start_line;
     let mut seg_line = start_line;
     let mut buf = Vec::new();
-    let mut segments = Vec::new();
+    let mut parts = Vec::new();
     let mut interpolated = false;
 
     while i < b.len() {
@@ -253,10 +275,15 @@ fn lex_double_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize, 
         if b[i..].starts_with(b"${") {
             interpolated = true;
             if !buf.is_empty() {
-                segments.push((seg_line, String::from_utf8_lossy(&buf).into_owned()));
+                parts.push(InterpPart::Literal(
+                    seg_line,
+                    String::from_utf8_lossy(&buf).into_owned(),
+                ));
                 buf.clear();
             }
-            let (next, added) = skip_antiquote(b, i + 2);
+            let expr_line = cur_line;
+            let (inner, next, added) = lex_antiquote(src, i + 2, expr_line, depth);
+            parts.push(InterpPart::Expr(expr_line, inner));
             i = next;
             cur_line += added;
             seg_line = cur_line;
@@ -275,10 +302,13 @@ fn lex_double_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize, 
 
     let tok = if interpolated {
         if !buf.is_empty() {
-            segments.push((seg_line, String::from_utf8_lossy(&buf).into_owned()));
+            parts.push(InterpPart::Literal(
+                seg_line,
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
         }
         Tok {
-            kind: TokKind::InterpStr(segments),
+            kind: TokKind::InterpStr(parts),
             line: start_line,
         }
     } else {
@@ -290,12 +320,18 @@ fn lex_double_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize, 
     (tok, i, cur_line - start_line)
 }
 
-fn lex_indented_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize, usize) {
+fn lex_indented_string(
+    src: &str,
+    start: usize,
+    start_line: usize,
+    depth: usize,
+) -> (Tok, usize, usize) {
+    let b = src.as_bytes();
     let mut i = start + 2;
     let mut cur_line = start_line;
     let mut seg_line = start_line;
     let mut buf = Vec::new();
-    let mut segments = Vec::new();
+    let mut parts = Vec::new();
     let mut interpolated = false;
 
     while i < b.len() {
@@ -324,10 +360,15 @@ fn lex_indented_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize
         if b[i..].starts_with(b"${") {
             interpolated = true;
             if !buf.is_empty() {
-                segments.push((seg_line, String::from_utf8_lossy(&buf).into_owned()));
+                parts.push(InterpPart::Literal(
+                    seg_line,
+                    String::from_utf8_lossy(&buf).into_owned(),
+                ));
                 buf.clear();
             }
-            let (next, added) = skip_antiquote(b, i + 2);
+            let expr_line = cur_line;
+            let (inner, next, added) = lex_antiquote(src, i + 2, expr_line, depth);
+            parts.push(InterpPart::Expr(expr_line, inner));
             i = next;
             cur_line += added;
             seg_line = cur_line;
@@ -342,10 +383,13 @@ fn lex_indented_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize
 
     let tok = if interpolated {
         if !buf.is_empty() {
-            segments.push((seg_line, String::from_utf8_lossy(&buf).into_owned()));
+            parts.push(InterpPart::Literal(
+                seg_line,
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
         }
         Tok {
-            kind: TokKind::InterpStr(segments),
+            kind: TokKind::InterpStr(parts),
             line: start_line,
         }
     } else {
@@ -357,11 +401,19 @@ fn lex_indented_string(b: &[u8], start: usize, start_line: usize) -> (Tok, usize
     (tok, i, cur_line - start_line)
 }
 
-fn skip_antiquote(b: &[u8], start: usize) -> (usize, usize) {
+fn lex_antiquote(
+    src: &str,
+    start: usize,
+    start_line: usize,
+    depth: usize,
+) -> (Vec<Tok>, usize, usize) {
+    let b = src.as_bytes();
     let mut i = start;
-    let mut depth = 1usize;
+    let mut brace_depth = 1usize;
     let mut lines = 0usize;
-    while i < b.len() && depth > 0 {
+    let mut expr_end = b.len();
+
+    while i < b.len() && brace_depth > 0 {
         match b[i] {
             b'\n' => {
                 lines += 1;
@@ -372,26 +424,35 @@ fn skip_antiquote(b: &[u8], start: usize) -> (usize, usize) {
                     i += 1;
                 }
             }
+            b'/' if b[i..].starts_with(b"/*") => {
+                let (next, added) = skip_block_comment(b, i);
+                i = next;
+                lines += added;
+            }
             b'"' => {
-                let (_, next, added) = lex_double_string(b, i, 1);
+                let (_, next, added) = lex_double_string(src, i, 1, depth + 1);
                 i = next;
                 lines += added;
             }
             b'\'' if b[i..].starts_with(b"''") => {
-                let (_, next, added) = lex_indented_string(b, i, 1);
+                let (_, next, added) = lex_indented_string(src, i, 1, depth + 1);
                 i = next;
                 lines += added;
             }
             b'{' => {
-                depth += 1;
+                brace_depth += 1;
                 i += 1;
             }
             b'}' => {
-                depth -= 1;
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    expr_end = i;
+                }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    (i, lines)
+    let inner = tokenize_from(&src[start..expr_end], start_line, depth + 1);
+    (inner, i, lines)
 }
