@@ -999,6 +999,25 @@ fn single_job_preserves_shared_cold_broken_as_error() {
     );
     assert_eq!(res["jobs"][0]["job"], "plan");
     assert_eq!(res["jobs"][0]["status"], "error");
+    for c in res["checks"].as_array().unwrap() {
+        if c["name"] == "agents" {
+            assert_eq!(c["outcome"], "skipped", "{c}");
+        } else {
+            assert_eq!(c["outcome"], "unrun", "{c}");
+            assert_eq!(c["attempts"], 0, "{c}");
+        }
+    }
+    let sum = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[],
+        &["summary", "--result", res_p.to_str().unwrap()],
+    );
+    assert_ok("summary", &sum);
+    let summary_md = String::from_utf8(sum.stdout).unwrap();
+    assert!(summary_md.contains("| unrun |"), "{summary_md}");
+    assert!(!summary_md.contains("| failed |"), "{summary_md}");
 }
 
 #[test]
@@ -1125,4 +1144,8 @@ fn single_job_shares_one_deadline_across_shared_and_leg_builds() {
         res["error"].as_str().unwrap_or("").contains("ran past its"),
         "expected deadline error in unified result: {res}"
     );
+    for c in res["checks"].as_array().unwrap() {
+        assert_eq!(c["outcome"], "unrun", "{c}");
+        assert_eq!(c["attempts"], 0, "{c}");
+    }
 }

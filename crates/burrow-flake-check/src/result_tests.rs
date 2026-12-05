@@ -452,12 +452,16 @@ fn join_handles_checks_built_by_shared_cold() {
     assert_eq!(fail_res.checks[2].outcome, CheckOutcome::Failed);
     assert_eq!(fail_res.jobs[0].status, GateVerdict::Fail);
 
-    // shared_build_status = Some(Error) preserves infrastructure error instead of Fail.
+    // shared_build_status = Some(Error) preserves infrastructure error instead of Fail
+    // and keeps the shared check out of `failed` (marking it `unrun` with 0 attempts).
     let mut err_inputs = base_join_inputs(bytes, digest, vec![l2]);
     err_inputs.shared_build_status = Some(GateVerdict::Error);
     err_inputs.shared_build_error = Some("nix was killed or couldn't run (exit 137)".to_owned());
     let err_res = join_plan(err_inputs).unwrap();
     assert_eq!(err_res.result, GateVerdict::Error);
+    assert_eq!(err_res.checks[2].outcome, CheckOutcome::Unrun);
+    assert_eq!(err_res.checks[2].attempts, 0);
+    assert_eq!(err_res.checks[2].duration_ms, 0);
     assert_eq!(
         err_res.error.as_deref(),
         Some("shared cold build: nix was killed or couldn't run (exit 137)")
@@ -467,6 +471,10 @@ fn join_handles_checks_built_by_shared_cold() {
         err_res.jobs[0].error.as_deref(),
         Some("nix was killed or couldn't run (exit 137)")
     );
+    let summary = err_res.render_step_summary();
+    assert!(summary.contains("`b` | unrun"), "{summary}");
+    assert!(summary.contains("shared (no result)"), "{summary}");
+    assert!(!summary.contains("`b` | failed"), "{summary}");
     let pred = err_res.predicate().unwrap();
     assert_eq!(pred.result, "error");
     assert_eq!(
@@ -474,6 +482,51 @@ fn join_handles_checks_built_by_shared_cold() {
         Some("shared cold build: nix was killed or couldn't run (exit 137)")
     );
     assert!(pred.checks.is_none());
+}
+
+#[test]
+fn join_marks_errored_leg_checks_without_results_as_unrun() {
+    let (plan, bytes, digest) = sample_plan();
+    let b_drv = &plan.checks[2].drv;
+    let c_drv = &plan.checks[3].drv;
+    let mut l1 = leg_result(&plan, &digest, 1, "b", b_drv, LegCheckOutcome::Built, 1);
+    l1.status = GateVerdict::Error;
+    l1.error = Some("it ran past its 0 minutes".to_owned());
+    l1.checks.clear();
+    let l2 = leg_result(&plan, &digest, 2, "c", c_drv, LegCheckOutcome::Built, 1);
+
+    let res = join_plan(base_join_inputs(bytes, digest, vec![l1, l2])).unwrap();
+    assert_eq!(res.result, GateVerdict::Error);
+    assert_eq!(
+        res.error.as_deref(),
+        Some("leg 1: it ran past its 0 minutes")
+    );
+    assert_eq!(res.checks[2].name, "b");
+    assert_eq!(res.checks[2].outcome, CheckOutcome::Unrun);
+    assert_eq!(res.checks[2].attempts, 0);
+    assert_eq!(res.checks[3].name, "c");
+    assert_eq!(res.checks[3].outcome, CheckOutcome::Built);
+
+    let summary = res.render_step_summary();
+    assert!(summary.contains("`b` | unrun"), "{summary}");
+    assert!(summary.contains("leg 1 (no result)"), "{summary}");
+    assert!(!summary.contains("`b` | failed"), "{summary}");
+
+    let jq_prog = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("jq"))
+        .find(|p| p.is_file())
+        .expect("jq must be on PATH");
+    let case = PredicateCase {
+        name: "error_leg_unrun_check",
+        verdict: GateVerdict::Error,
+        why: "leg 1: it ran past its 0 minutes",
+        revision: None,
+        skip: "agents",
+        gate: None,
+    };
+    let (expected_pretty, expected_compact) = run_workflow_jq(&jq_prog, &case, &res);
+    assert_eq!(res.predicate_pretty_json().unwrap(), expected_pretty);
+    assert_eq!(res.predicate_compact_json().unwrap(), expected_compact);
 }
 
 #[test]

@@ -339,8 +339,8 @@ without GitHub or workflow YAML:
   (`burrow-flake-result/v1`, `src/result.rs`) containing the tree, gate
   identity, per-output and total `plan` evaluation time kept separate from
   build time and runner queue wait, each check's outcome (`cached` with
-  `cache_source` and `built_by`, `built`, `failed`, `flaked`, or `skipped`),
-  cold derivations, and per-job start/end free disk.
+  `cache_source` and `built_by`, `built`, `failed`, `flaked`, `skipped`, or
+  `unrun`), cold derivations, and per-job start/end free disk.
 - **`burrow-flake-check summary`** and **`burrow-flake-check predicate`**
   (`src/result.rs`) render the GitHub step summary and the Conary v1
   attestation predicate (byte-for-byte identical to `flake-check.yml`'s

@@ -164,6 +164,7 @@ pub enum CheckOutcome {
     Failed,
     Flaked,
     Skipped,
+    Unrun,
 }
 
 impl CheckOutcome {
@@ -174,6 +175,7 @@ impl CheckOutcome {
             Self::Failed => "failed",
             Self::Flaked => "flaked",
             Self::Skipped => "skipped",
+            Self::Unrun => "unrun",
         }
     }
 }
@@ -501,6 +503,10 @@ fn format_check_source(c: &CheckResult) -> String {
             }
         }
         CheckOutcome::Skipped => "build-skip".to_owned(),
+        CheckOutcome::Unrun => match c.leg {
+            Some(k) => format!("leg {k} (no result)"),
+            None => "shared (no result)".to_owned(),
+        },
         CheckOutcome::Built | CheckOutcome::Failed | CheckOutcome::Flaked => {
             let where_built = match c.leg {
                 Some(k) => format!("leg {k}"),

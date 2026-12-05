@@ -315,10 +315,10 @@ fn assemble_checks(
                     }
                 }
                 None if pc.assigned_leg.is_none() && shared_drvs.contains(pc.drv.as_str()) => {
-                    let (outcome, attempts) = match shared_build_status {
-                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1),
-                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1),
-                        Some(GateVerdict::Error) | None => (CheckOutcome::Failed, 0),
+                    let (outcome, attempts, duration_ms) = match shared_build_status {
+                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1, shared_build_ms),
+                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1, shared_build_ms),
+                        Some(GateVerdict::Error) | None => (CheckOutcome::Unrun, 0, 0),
                     };
                     CheckResult {
                         name: pc.name.clone(),
@@ -328,7 +328,7 @@ fn assemble_checks(
                         outcome,
                         cache_source: None,
                         built_by: None,
-                        duration_ms: shared_build_ms,
+                        duration_ms,
                         cold_drvs: pc.cold_drvs.clone(),
                         leg: None,
                         attempts,
@@ -339,7 +339,7 @@ fn assemble_checks(
                     what: pc.what.clone(),
                     drv: pc.drv.clone(),
                     eval_ms: pc.eval_ms,
-                    outcome: CheckOutcome::Failed,
+                    outcome: CheckOutcome::Unrun,
                     cache_source: None,
                     built_by: None,
                     duration_ms: 0,
@@ -393,6 +393,12 @@ fn determine_verdict(
             Some(
                 "its flaky checks' report couldn't be filed (docs/CANON.md#flaky-tests)".to_owned(),
             ),
+        );
+    }
+    if checks.iter().any(|c| c.outcome == CheckOutcome::Unrun) {
+        return (
+            GateVerdict::Error,
+            Some("one or more checks ended without a result".to_owned()),
         );
     }
     (GateVerdict::Pass, None)
