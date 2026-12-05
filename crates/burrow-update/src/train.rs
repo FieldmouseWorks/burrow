@@ -23,13 +23,93 @@
 //! The head it pushed last is `proposed`, in its state dir: a head on its PR
 //! that isn't that one is someone else's, a fix, and what it holds hasn't
 //! been through HOST-update's gate.
+//!
+//! GitHub's rate limit on those lookups is a wait, not a failure: the run is
+//! booked again in its handler's wake file (`Config::wake`) for when the
+//! limit lifts, and burrow-events starts it then (`look`).
 
 use std::fs;
 
-use burrow_github::{Api, call, encode, query};
+use burrow_github::{Api, Error, call, deferred, encode, query};
 use serde_json::{Value, json};
 
+use crate::status::when;
 use crate::{Config, Train, is_commit};
+
+/// Why a run didn't find out how its PR stands (`look`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unlooked {
+    /// GitHub's rate limit holds its lookups off until then (seconds since
+    /// the epoch), when the run is booked to ask again: no run asks before.
+    Limited(u64),
+    /// GitHub didn't say, as this says: the next run asks again.
+    Unsaid(String),
+    /// Its wake file couldn't be read or kept, as this says.
+    Unbooked(String),
+}
+
+/// Its PR as GitHub has it: none open (None), or the one open (`open`,
+/// which goes `first`) and whether it's stuck (`stuck`). Unless GitHub's
+/// rate limit holds these lookups off: one that runs into it books the run
+/// again for when it lifts, and until then a run started for anything else
+/// (a push, the hourly catch-up) asks GitHub nothing. Any other end uses up
+/// a booking that came due, so a lookup GitHub failed otherwise waits for
+/// the next run, as it always has.
+pub fn look(
+    cfg: &Config,
+    t: &Train,
+    api: &mut dyn Api,
+) -> Result<Option<(Pr, Option<Stuck>)>, Unlooked> {
+    let started = api.now();
+    let booked = deferred::booked(&cfg.wake, "").map_err(Unlooked::Unbooked)?;
+    if let Some(at) = booked.filter(|&at| at > started) {
+        return Err(Unlooked::Limited(at));
+    }
+    let looked = lookups(cfg, t, api);
+    if let Err(e) = &looked
+        && let Some(at) = held(cfg, e)
+    {
+        return Err(at.map_or_else(Unlooked::Unbooked, Unlooked::Limited));
+    }
+    if booked.is_some() {
+        deferred::ran(&cfg.wake, "", started).map_err(Unlooked::Unbooked)?;
+    }
+    looked.map_err(|e| Unlooked::Unsaid(e.why))
+}
+
+/// `look`'s lookups, each failure as the run says it, with GitHub's
+/// rate limit kept (`Error::retry_at`).
+fn lookups(
+    cfg: &Config,
+    t: &Train,
+    api: &mut dyn Api,
+) -> Result<Option<(Pr, Option<Stuck>)>, Error> {
+    let pr = open(t, api).map_err(|e| {
+        eprintln!("{e}");
+        Error {
+            why: "GitHub didn't say whether its PR is open".into(),
+            ..e
+        }
+    })?;
+    let Some(pr) = pr else { return Ok(None) };
+    first(t, api, &pr);
+    let why = stuck(cfg, t, api, &pr)?;
+    Ok(Some((pr, why)))
+}
+
+/// A lookup of its PR that GitHub's rate limit held off (`e`, with when it
+/// lifts): the run booked again for then in its wake file, in place of
+/// what an earlier one booked, as this one knows when. None for any other
+/// failure; when it lifts, or why it couldn't be booked.
+fn held(cfg: &Config, e: &Error) -> Option<Result<u64, String>> {
+    let at = e.retry_at?;
+    Some(deferred::rebook(&cfg.wake, "", at).map(|()| at).map_err(|b| {
+        format!(
+            "GitHub's rate limit holds its PR's lookups until {}, but its run couldn't be booked again for then: {b}",
+            when(at)
+        )
+    }))
+}
 
 /// HOST-update's open PR, as GitHub listed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +127,7 @@ pub struct Pr {
 /// open PR per head and base, so there's never a page more; a fork of the
 /// owner's own under another name has a head of the same name, so the
 /// head's repo is the repo's too.
-pub fn open(t: &Train, api: &mut dyn Api) -> Result<Option<Pr>, String> {
+pub fn open(t: &Train, api: &mut dyn Api) -> Result<Option<Pr>, Error> {
     let (owner, _) = parts(t);
     let path = format!(
         "repos/{}/pulls?state=open&base=main&head={}:{}",
@@ -57,7 +137,7 @@ pub fn open(t: &Train, api: &mut dyn Api) -> Result<Option<Pr>, String> {
     );
     let listed = call(api, "GET", &path, None, None)?.json()?;
     let Some(listed) = listed.as_array() else {
-        return Err(format!("GET {path}: not a list of PRs"));
+        return Err(format!("GET {path}: not a list of PRs").into());
     };
     let ours = listed.iter().find(|p| {
         p["head"]["repo"]["full_name"]
@@ -77,10 +157,7 @@ pub fn open(t: &Train, api: &mut dyn Api) -> Result<Option<Pr>, String> {
             head: head.to_string(),
             first,
         })),
-        _ => Err(format!(
-            "GET {path}: a PR that isn't one ({} {head})",
-            p["number"]
-        )),
+        _ => Err(format!("GET {path}: a PR that isn't one ({} {head})", p["number"]).into()),
     }
 }
 
@@ -127,9 +204,9 @@ impl std::fmt::Display for Stuck {
 /// head, in `found`; in conflict is GitHub's CONFLICTING for the PR, and
 /// nothing less (while it hasn't worked that out, UNKNOWN, the head isn't
 /// stuck: asking is what makes GitHub work it out, so the next run reads
-/// it). Fails, saying why, when GitHub doesn't say, or the head moved since
-/// `pr` was listed.
-pub fn stuck(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<Option<Stuck>, String> {
+/// it). Fails, saying why, when GitHub doesn't say (with when its rate
+/// limit lifts, when that's why), or the head moved since `pr` was listed.
+pub fn stuck(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<Option<Stuck>, Error> {
     if proposed(cfg).as_deref() != Some(pr.head.as_str()) {
         return Ok(None);
     }
@@ -137,14 +214,14 @@ pub fn stuck(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<Opti
     let vars = json!({"owner": owner, "name": name, "n": pr.number});
     let data = query(api, owner, CHECKS, vars).map_err(|e| {
         eprintln!("{e}");
-        format!("GitHub didn't say how its PR #{}'s checks stand", pr.number)
+        Error {
+            why: format!("GitHub didn't say how its PR #{}'s checks stand", pr.number),
+            ..e
+        }
     })?;
     let p = &data["repository"]["pullRequest"];
     if p["headRefOid"].as_str() != Some(pr.head.as_str()) {
-        return Err(format!(
-            "its PR #{}'s head isn't {} any more",
-            pr.number, pr.head
-        ));
+        return Err(format!("its PR #{}'s head isn't {} any more", pr.number, pr.head).into());
     }
     let why = if p["mergeable"] == "CONFLICTING" {
         Stuck::Conflict
@@ -264,12 +341,20 @@ pub fn replaces(cfg: &Config, pr: &Pr, main: &str, short: &[String]) -> Result<(
 /// stuck: a head pushed since is someone's fix, and one the steward can land
 /// now (a rerun gone green, a finding resolved) is its to settle and put in
 /// the train. Gives the PR's URL; fails, saying why, with the PR left as it
-/// was.
+/// was, and the run booked again for when GitHub's rate limit lifts when
+/// that's why (`held`).
 pub fn replace(cfg: &Config, t: &Train, api: &mut dyn Api, pr: &Pr) -> Result<String, String> {
     let (title, body) = said(cfg)?;
     let n = pr.number;
     let why = match stuck(cfg, t, api, pr) {
-        Err(why) => return Err(format!("{why}; its PR #{n} stays as it is")),
+        Err(e) => {
+            let booked = match held(cfg, &e) {
+                None => String::new(),
+                Some(Ok(at)) => format!(" until {}, when its run is booked again", when(at)),
+                Some(Err(b)) => format!("; {b}"),
+            };
+            return Err(format!("{e}; its PR #{n} stays as it is{booked}"));
+        }
         Ok(None) => {
             return Err(format!(
                 "its PR #{n} isn't stuck any more, so it stays as it is"

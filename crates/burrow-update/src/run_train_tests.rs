@@ -5,7 +5,8 @@
 use burrow_github::fake::ok;
 
 use super::*;
-use crate::testing::{BRANCH, checked, listed, takes_labels};
+use crate::status::when;
+use crate::testing::{BRANCH, Clocked, checked, limited, listed, takes_labels};
 
 #[test]
 fn in_a_train_main_goes_live_with_nothing_put_up() {
@@ -183,6 +184,60 @@ fn its_open_pr_is_not_ridden_and_brings_in_nothing_newer() {
     assert_ne!(m.head(), head, "the PR's head is never checked out to run");
     assert_eq!(m.running(), live);
     assert!(!m.kept("nix.log").contains("flake update"), "nothing fresh");
+}
+
+#[test]
+fn a_run_githubs_rate_limit_holds_off_is_booked_for_when_it_lifts() {
+    let (m, head) = proposed();
+    m.upstream("nixpkgs", &sha('d'));
+    let held = (
+        "held".to_string(),
+        format!(
+            "GitHub's rate limit holds its PR's lookups until {}; trying again then",
+            when(2000)
+        ),
+    );
+    let mut gh = Clocked {
+        now: 1000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(2000)]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert_eq!(said(&m), held);
+    assert_eq!(m.booked(), json!({"": 2000}));
+    // A push before it lifts: GitHub, with nothing scripted, isn't asked.
+    let mut gh = Clocked {
+        now: 1999,
+        ..Clocked::default()
+    };
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert!(gh.gh.asked.is_empty());
+    assert_eq!(said(&m), held);
+    // The run booked for when it lifts goes on, and uses its booking up.
+    let mut gh = Clocked {
+        gh: open_at(&head, &[false]),
+        now: 2000,
+    };
+    assert_eq!(once(&m.cfg, &mut gh, false), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "current".into(),
+            "up to date (#8 waits for the train)".into()
+        )
+    );
+    assert_eq!(m.booked(), json!({}));
+    // A run it can't book is broken, not held: it exits 1.
+    let mut m = m;
+    m.cfg.wake = m.path("gone/update-wake.json");
+    let mut gh = Clocked {
+        now: 3000,
+        ..Clocked::default()
+    };
+    gh.gh
+        .on("GET", "repos/sam/homelab/pulls?", vec![limited(4000)]);
+    assert_eq!(once(&m.cfg, &mut gh, false), 1);
 }
 
 #[test]

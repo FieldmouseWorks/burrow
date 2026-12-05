@@ -48,24 +48,7 @@ pub fn run_kicking<T>(
     let Some(wake) = wake else {
         return pass(api).map(Some);
     };
-    let booked = match fs::read(wake) {
-        Ok(bytes) => {
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", wake.display()))?;
-            let object = value
-                .as_object()
-                .ok_or_else(|| format!("{}: expected wake object", wake.display()))?;
-            match object.get("") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| format!("{}: invalid wake time", wake.display()))?,
-                ),
-                None => None,
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", wake.display()).into()),
-    };
+    let booked = booked(wake, "")?;
     if booked.is_some_and(|at| at > now) {
         return Ok(None);
     }
@@ -179,6 +162,30 @@ fn kick_watchdog(url: &str) {
     };
     if let Err(e) = sent() {
         eprintln!("couldn't kick the watchdog at {url}: {e}");
+    }
+}
+
+/// When KEY's pass (an OWNER/REPO, or "" for the full pass) is booked for
+/// in the wake file: None when it isn't, or there's no file. For a pass that
+/// asks GitHub nothing before a booking still to come, whatever started it.
+/// What isn't a wake file is an error, never no booking.
+pub fn booked(wake: &Path, key: &str) -> Result<Option<u64>, String> {
+    let bytes = match fs::read(wake) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", wake.display())),
+    };
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", wake.display()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{}: expected wake object", wake.display()))?;
+    match object.get(&key.to_lowercase()) {
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{}: invalid wake time", wake.display())),
+        None => Ok(None),
     }
 }
 
@@ -644,6 +651,20 @@ mod tests {
         assert!(book(&wake, "sam/r", 2000).is_err());
         assert_eq!(fs::read_to_string(&wake).unwrap(), "[]");
         assert!(book(&dir.path().join("absent/wake.json"), "", 2000).is_err());
+    }
+
+    #[test]
+    fn a_booking_reads_as_its_keys_and_what_isnt_a_wake_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake = dir.path().join("wake.json");
+        assert_eq!(booked(&wake, ""), Ok(None));
+        book(&wake, "Sam/R", 2000).unwrap();
+        assert_eq!(booked(&wake, "SAM/r"), Ok(Some(2000)));
+        assert_eq!(booked(&wake, ""), Ok(None));
+        for bad in [r#"{"": "soon"}"#, "[]", "{"] {
+            fs::write(&wake, bad).unwrap();
+            assert!(booked(&wake, "").is_err(), "{bad}");
+        }
     }
 
     #[test]

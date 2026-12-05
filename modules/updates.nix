@@ -81,6 +81,10 @@ let
   # How long a run of HOST-update has to work in (seconds), what it waits
   # for heavy slots aside (crates/burrow-update's limit.rs).
   updateWorkFor = 4 * 3600;
+  # Its handler's wake file, in its state dir: a run GitHub's rate limit
+  # held off books itself there for when it lifts (crates/burrow-update's
+  # train.rs), and burrow-events starts it then.
+  updateWake = "${stateDir}/update-wake.json";
 
   vars = {
     HOST = config.networking.hostName;
@@ -138,6 +142,7 @@ let
     switchState = "/run/${prefix}-switch";
     currentSystem = "/run/current-system";
     lock = "/run/${update}.lock";
+    wake = updateWake;
     timers = [ "burrow-events-catch-up.timer" ] ++ lib.optional (tools ? boot) "${tools.boot.meta.mainProgram}-trial.timer";
     tools = {
       sudo = "${config.security.wrapperDir}/sudo";
@@ -739,6 +744,7 @@ in
         perRepo = false;
         repos = cfg.watch;
         pushes = "default";
+        wake = updateWake;
       };
 
       systemd.tmpfiles.settings.burrow = {
