@@ -2,7 +2,7 @@
 //! stdio over the virtio port. It's for the plugin's convenience and guards
 //! nothing. Whoever is root in there can do all it does.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::UdpSocket;
@@ -198,17 +198,70 @@ fn log(from: impl Read + Send + 'static, to: Arc<Mutex<File>>) -> thread::JoinHa
     })
 }
 
-/// `heavy -- COMMAND...` in a plugin's VM: the host takes the slot and
-/// holds it while the connection is open.
-pub fn heavy(args: &[OsString]) -> Result<u8, String> {
+/// What `heavy` does in a plugin's VM.
+#[derive(Debug, PartialEq, Eq)]
+enum Heavy<'a> {
+    /// In a slot already, as what an outer `heavy` runs is: the command
+    /// itself, as burrow-heavy does there. The host serves one heavy
+    /// connection at a time (vm.rs), so a second would wait on the first,
+    /// which waits on it.
+    Inside {
+        program: &'a OsString,
+        args: &'a [OsString],
+    },
+    /// The host takes a slot and holds it while the connection to `socket`
+    /// is open.
+    Slot {
+        socket: OsString,
+        program: &'a OsString,
+        args: &'a [OsString],
+    },
+}
+
+/// Reads a call, and the environment through `var`; whether it's in a slot
+/// is burrow-heavy's test. That decides only whether this heavy asks: the
+/// host takes a slot for every connection, its heavy started with an
+/// environment of its own (vm.rs), and the plugin starts in none (render.rs
+/// gives it no `HEAVY_SLOT`). A plugin that sets it skips only a wait it
+/// could skip by not calling heavy.
+fn plan<'a>(
+    args: &'a [OsString],
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Heavy<'a>, String> {
     let command = match args {
         [dashes, rest @ ..] if dashes == "--" => rest,
         _ => args,
     };
     let (program, args) = command.split_first().ok_or("usage: heavy -- COMMAND...")?;
-    let at = std::env::var_os("HEAVY_SOCKET").ok_or("heavy isn't granted to this plugin")?;
-    let slot =
-        UnixStream::connect(&at).map_err(|e| format!("{}: {e}", Path::new(&at).display()))?;
+    if burrow_heavy::in_slot(var(burrow_heavy::SLOT).as_deref()) {
+        return Ok(Heavy::Inside { program, args });
+    }
+    let socket = var("HEAVY_SOCKET").ok_or("heavy isn't granted to this plugin")?;
+    Ok(Heavy::Slot {
+        socket,
+        program,
+        args,
+    })
+}
+
+/// `heavy -- COMMAND...` in a plugin's VM: the host takes the slot and
+/// holds it while the connection is open, and a call inside it just runs
+/// its command.
+pub fn heavy(args: &[OsString]) -> Result<u8, String> {
+    match plan(args, |name| std::env::var_os(name))? {
+        Heavy::Inside { program, args } => Ok(burrow_heavy::exec(program, args)),
+        Heavy::Slot {
+            socket,
+            program,
+            args,
+        } => held(&socket, program, args),
+    }
+}
+
+/// `program` in the slot the host holds while the connection to `at` is
+/// open.
+fn held(at: &OsStr, program: &OsStr, args: &[OsString]) -> Result<u8, String> {
+    let slot = UnixStream::connect(at).map_err(|e| format!("{}: {e}", Path::new(at).display()))?;
     let mut share = String::new();
     BufReader::new(&slot)
         .read_line(&mut share)
@@ -219,7 +272,7 @@ pub fn heavy(args: &[OsString]) -> Result<u8, String> {
     }
     let status = Command::new(program)
         .args(args)
-        .env("HEAVY_SLOT", "host")
+        .env(burrow_heavy::SLOT, "host")
         .env("HEAVY_JOBS", share)
         .env("CARGO_BUILD_JOBS", share)
         .env("RUST_TEST_THREADS", share)
@@ -228,3 +281,6 @@ pub fn heavy(args: &[OsString]) -> Result<u8, String> {
     drop(slot);
     Ok(crate::exit_code(status).clamp(0, 255) as u8)
 }
+
+#[cfg(test)]
+mod tests;

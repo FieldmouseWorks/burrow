@@ -21,9 +21,10 @@
 //! and gets all of the threads: for a run that has to have the machine to
 //! itself, such as a long gate with a deadline. While one waits, no
 //! ordinary run starts, so the machine empties under it. Its exit status passes through. Inside a
-//! slot (HEAVY_SLOT set) heavy just runs the command, with the slot's
-//! NIX_CONFIG as it is (a nested `--nix-jobs` changes nothing), so wrapped tools can
-//! call each other.
+//! slot (HEAVY_SLOT set, [`in_slot`]) heavy just runs the command
+//! ([`exec`]), with the slot's NIX_CONFIG as it is (a nested `--nix-jobs`
+//! changes nothing), so wrapped tools can call each other. A plugin VM's
+//! `heavy` (burrow-agent's plugin/guest.rs) keeps the rule with these.
 //!
 //! A slot is a lock file that anyone may read; flock(2) needs no more, so
 //! runners with a read-only /run share them too. The command never gets the
@@ -31,7 +32,7 @@
 //! can't hold the slot.
 
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -58,6 +59,19 @@ use line::Place;
 pub const BUSY: u8 = 75;
 /// The exit status for a call heavy can't read.
 pub const USAGE: u8 = 2;
+
+/// The variable heavy gives the command it runs: which slot that is (its
+/// number, `all`, or `host` for the one a plugin VM's host holds for it).
+pub const SLOT: &str = "HEAVY_SLOT";
+
+/// Whether a process whose [`SLOT`] is `slot` runs in a slot already, where
+/// heavy just runs the command: a nested call that waited for a slot of its
+/// own would wait on the one its caller holds, and the caller on it. Set
+/// and not empty. Setting it by hand only skips a wait the caller could
+/// skip by not calling heavy.
+pub fn in_slot(slot: Option<&OsStr>) -> bool {
+    slot.is_some_and(|s| !s.is_empty())
+}
 
 const USAGE_LINE: &str =
     "usage: heavy [--wait SECONDS] [--first | --all] [--nix-jobs N] -- COMMAND...  |  heavy status";
@@ -179,10 +193,8 @@ pub fn main(config: &Config, args: &[OsString]) -> u8 {
     let share = share(threads, config.slots);
     match call {
         Call::Status => status(config, share, threads),
-        Call::Run { command, .. }
-            if std::env::var_os("HEAVY_SLOT").is_some_and(|s| !s.is_empty()) =>
-        {
-            exec(&command)
+        Call::Run { command, .. } if in_slot(std::env::var_os(SLOT).as_deref()) => {
+            exec(&command[0], &command[1..])
         }
         Call::Run {
             wait,
@@ -217,10 +229,12 @@ fn status(config: &Config, share: u64, threads: u64) -> u8 {
     0
 }
 
-/// Inside a slot already: the command itself, in heavy's place.
-fn exec(command: &[OsString]) -> u8 {
-    let e = Command::new(&command[0]).args(&command[1..]).exec();
-    note!("heavy: {}: {e}", command[0].display());
+/// Inside a slot already ([`in_slot`]): the command itself, in heavy's
+/// place. It returns only if the command couldn't start, with the shell's
+/// status for that.
+pub fn exec(program: &OsStr, args: &[OsString]) -> u8 {
+    let e = Command::new(program).args(args).exec();
+    note!("heavy: {}: {e}", program.display());
     not_run(&e)
 }
 
@@ -588,6 +602,15 @@ mod tests {
             &["--nix-jobs", "3"],
         ] {
             assert_eq!(parse(&args(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_slot_is_one_heavy_set_and_not_empty() {
+        assert!(!in_slot(None));
+        assert!(!in_slot(Some(OsStr::new(""))));
+        for slot in ["1", "all", "host"] {
+            assert!(in_slot(Some(OsStr::new(slot))), "{slot}");
         }
     }
 

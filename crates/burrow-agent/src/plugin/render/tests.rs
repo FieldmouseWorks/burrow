@@ -179,6 +179,9 @@ fn nothing_of_the_callers_environment_is_the_plugins() {
         "GH_TOKEN_SOCKET",
         "PROJ_CONFIG",
         "PROJ_JOB",
+        // It starts in no heavy slot, so its heavy asks the host for one
+        // (guest.rs), even when its caller holds one.
+        burrow_heavy::SLOT,
     ] {
         assert!(!names.contains(&name), "{name}");
     }

@@ -34,7 +34,7 @@ pub fn run(config: &Config, slot: &str, share: u64, nix_jobs: u64, command: &[Os
     };
     let mut cmd = Command::new(&config.setsid);
     cmd.args(command)
-        .env("HEAVY_SLOT", slot)
+        .env(crate::SLOT, slot)
         .env("HEAVY_JOBS", share.to_string());
     for var in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
         if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
