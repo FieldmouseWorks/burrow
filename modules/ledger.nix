@@ -42,13 +42,18 @@ let
   # enter, and checks its peer is the controller too (crates/burrow-producer).
   controller = cfg.controllerUser;
   producers = "/run/conary-producers";
+  # The flow's user and group, and per-consumer rebuildable cache/index dirs.
+  flowUser = if controller == null then user else controller;
+  flowGroup = if controller == null then config.users.users.${user}.group else controller;
+  syncCache = "${cfg.cacheDir}/sync";
+  flowCache = "${cfg.cacheDir}/flow";
   # What the controller may do in the ledger (cfg.dir), so the flow signs
   # its ops (train join and leave, evidence) as burrow.user's writers do:
   # POSIX ACLs naming the controller user, never its group, which every
   # producer joins (flow.producer). crates/burrow-ledger-access says which
   # (the key read, the files Conary's writer opens in place written, the
-  # train locks' directory shared unless its owner kept it private, etags
-  # no one's) and sets them whole, so a controller changed or turned off
+  # train locks' directory shared unless its owner kept it private, any
+  # cache/index/legacy etags directory in the ledger no one's) and sets them whole, so a controller changed or turned off
   # keeps nothing. It runs as root in a directory the controller may
   # write, so it pins each entry without following a link and sets it
   # through that alone. Run on each boot and switch (burrow-ledger-access),
@@ -131,6 +136,9 @@ let
   '') + ''
     # What cn is told about the ledger (env, below).
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env)}
+    # Rebuildable cache and index, private to burrow.user's writers.
+    export CONARY_CACHE_DIR=${lib.escapeShellArg syncCache}
+    export CONARY_INDEX_DIR=${lib.escapeShellArg syncCache}
     # And where the flow's pauses are: an undo is refused while the machine
     # or the repo it reverts in is paused, or a pause there can't be read.
     export CONARY_DATA=${lib.escapeShellArg dataDir}
@@ -176,27 +184,6 @@ let
     pipeline = config.burrow.pipeline.file;
   });
 
-  # The gate-reuse lookup's: conaryd, apart from the socket's (`gateReuse`).
-  reuse = cfg.gateReuse;
-  # Its own socket, which nobody else may reach: conaryd always serves one.
-  reuseSocket = "/run/conary-gate-reuse/conaryd.sock";
-  # A repo's token for the lookup, as the ledger's writers get one: the
-  # program Conary runs with the repo as its last argument (token_command).
-  # It reads check runs, Actions jobs and artifacts, commits and PRs.
-  reuseToken = pkgs.writeShellApplication {
-    name = "burrow-ledger-token";
-    runtimeInputs = [ cfg.gh ];
-    text = if machineApp == null then ''
-      exec ${userToken}
-    '' else ''
-      GH_TOKEN_SOCKET=${lib.escapeShellArg machineApp.socket} exec ${appToken} "$1"
-    '';
-  };
-  # What conaryd reads (CONARY_GATE_REUSE_CONFIG; Conary's docs/gate-reuse.md,
-  # "Running it"), which refuses a field it doesn't know. Whose attestations
-  # count is the train's own, from `env`: one fact, one home.
-  reuseConfig = pkgs.writeText "conary-gate-reuse.json" (builtins.toJSON reuse.settings);
-
   # The pass (crates/burrow-ledger-sync), as a writer of the ledger: every
   # owner's repos, or the one it's given, in one `cn sync`.
   syncConfig = pkgs.writeText "burrow-ledger-sync.json" (builtins.toJSON {
@@ -214,6 +201,7 @@ in
 {
   imports = [
     (import ./common.nix inputs)
+    ./ledger/gate-reuse.nix
     { key = "burrow/events"; imports = [ (import ./events.nix inputs) ]; }
     { key = "burrow/watchdog/sources"; imports = [ ./watchdog/sources.nix ]; }
     { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
@@ -246,6 +234,17 @@ in
         readable by burrow.user only, and by the flow's controller when there
         is one (`controllerUser`). Persist it if / is ephemeral: a ledger
         whose key is lost stops until the key is put back.
+      '';
+    };
+
+    cacheDir = mkOption {
+      type = types.str;
+      default = "/var/cache/conary";
+      description = ''
+        Root directory for rebuildable, unsnapshotted per-consumer Conary
+        cache (`cache.db`) and index (`ledger-index.db`) directories. Each
+        consumer gets its own private `0700` subdirectory owned by its Unix
+        user so different users never share SQLite WAL `-shm` files.
       '';
     };
 
@@ -458,14 +457,19 @@ in
       type = types.attrsOf types.anything;
       readOnly = true;
       default = {
-        user = if controller == null then user else controller;
+        user = flowUser;
+        group = flowGroup;
+        cache = flowCache;
         # Whom a producer's peer check accepts: the controller, never
         # burrow.user (null with no controller).
         controller = controller;
         # Where producers listen, each in a directory of its own; null
         # with no controller, since a producer would trust burrow.user.
         producers = if controller == null then null else producers;
-        env = lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
+        env = {
+          CONARY_CACHE_DIR = flowCache;
+          CONARY_INDEX_DIR = flowCache;
+        } // lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
         # Where the flow's state is (`CONARY_DATA`, or conaryd's `data`),
         # the flow's user's alone.
         inherit data;
@@ -540,77 +544,6 @@ in
         On a machine with runners started fresh for one job each
         (burrow.dispatch.fresh), the start of their names.
       '';
-    };
-
-    gateReuse = {
-      enable = lib.mkEnableOption ''
-        Conary's gate-reuse lookup (its docs/gate-reuse.md): a conaryd of its
-        own answers, over HTTP on `listen`, whether CI already attested a pass
-        of a gate on a push's tree, for burrow's flake-check.yml (its
-        `gate-reuse` and `gate-reuse-lookup`). It runs as burrow.user, with
-        the ledger's GitHub tokens (as `writer` gets them) and the train's
-        signer workflow and fresh runners, and reaches the network; the
-        socket's conaryd stays as it is. The package must have conaryd from
-        FieldmouseWorks/Conary#380 or later
-      '';
-
-      listen = mkOption {
-        type = types.strMatching "([0-9.]+|\\[[0-9a-fA-F:.]+]):[0-9]+";
-        default = "127.0.0.1:8091";
-        example = "[::1]:8091";
-        description = ''
-          The address it listens on, IP:PORT. Plain HTTP: a runner on this
-          machine may ask it over loopback, any other asks over `path`.
-        '';
-      };
-
-      repos = mkOption {
-        type = types.listOf (types.strMatching "[^/]+/[^/]+");
-        default = [ ];
-        example = [ "sam/homelab" ];
-        description = "The repositories (OWNER/NAME) it answers for: any other is refused.";
-      };
-
-      path = mkOption {
-        type = types.nullOr (types.strMatching "/.*");
-        default = null;
-        example = "/conary/gate-reuse";
-        description = ''
-          Where on burrow.events' `host` nginx passes lookups to it, over
-          HTTPS, for runners GitHub hosts. null: no runner off this machine
-          can ask.
-        '';
-      };
-
-      url = mkOption {
-        type = types.nullOr types.str;
-        readOnly = true;
-        default = if reuse.path == null || config.burrow.events.host == null then null
-          else "https://${config.burrow.events.host}${reuse.path}";
-        defaultText = lib.literalExpression ''"https://''${config.burrow.events.host}''${path}"'';
-        description = "The lookup's URL for runners off this machine: a caller's `gate-reuse-lookup`.";
-      };
-
-      settings = mkOption {
-        type = types.attrs;
-        readOnly = true;
-        internal = true;
-        default = {
-          inherit (reuse) listen repos;
-          token_command = lib.getExe reuseToken;
-          signer = cfg.env.CONARY_SIGNER_WORKFLOW;
-          fresh = cfg.env.CONARY_FRESH_RUNNERS or null;
-        };
-        description = "What conaryd's gate-reuse configuration file holds.";
-      };
-
-      configFile = mkOption {
-        type = types.path;
-        readOnly = true;
-        internal = true;
-        default = reuseConfig;
-        description = "The rendered gate-reuse configuration file passed to conaryd and `cn gate-reuse covers`.";
-      };
     };
 
     door = {
@@ -693,12 +626,6 @@ in
     } {
       assertion = cfg.door.enable -> cfg.door.repo != null;
       message = "burrow.ledger.door.repo: name the repo whose issues ask for undos.";
-    } {
-      assertion = reuse.enable -> reuse.repos != [ ];
-      message = "burrow.ledger.gateReuse.repos: name the repositories the lookup answers for.";
-    } {
-      assertion = reuse.path != null -> reuse.enable && config.burrow.events.host != null;
-      message = "burrow.ledger.gateReuse.path: needs gateReuse.enable, and burrow.events.host to serve it on.";
     }];
 
     # `cn` for everyone, on this ledger.
@@ -710,6 +637,11 @@ in
 
     systemd.tmpfiles.settings.burrow = {
       ${config.burrow.stateDir}.d = { mode = "0755"; user = "root"; group = "root"; };
+      # Rebuildable per-consumer caches and ledger indexes: root-owned parent,
+      # private 0700 subdirectories per Unix user so WAL -shm is never shared.
+      ${cfg.cacheDir}.d = { mode = "0755"; user = "root"; group = "root"; };
+      ${syncCache}.d = { mode = "0700"; inherit user; group = config.users.users.${user}.group; };
+      ${flowCache}.d = { mode = "0700"; user = flowUser; group = flowGroup; };
       # With a controller, its mode is set only on creation: a chmod of a
       # directory with an ACL sets its mask, and would take the
       # controller's write away until burrow-ledger-access ran again.
@@ -785,22 +717,12 @@ in
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key.pub";
     };
-    systemd.paths.conary-gate-reuse = lib.mkIf reuse.enable {
-      burrow.pipeline.layer = "train";
-      wantedBy = [ "paths.target" ];
-      pathConfig.PathExists = "${cfg.dir}/key.pub";
-    };
     # The controller's access (`access`) once the first sync has made the
     # key, which boot and switch would otherwise only give it next time.
     systemd.paths.burrow-ledger-access-key = lib.mkIf (controller != null) {
       burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key";
-    };
-    # For runners GitHub hosts. The lookup reads at most 64 KiB of a
-    # request, under nginx's own cap.
-    services.nginx.virtualHosts = lib.mkIf (reuse.path != null) {
-      ${config.burrow.events.host}.locations.${reuse.path}.proxyPass = "http://${reuse.listen}";
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
       burrow.pipeline.layer = "train";
@@ -901,56 +823,28 @@ in
         environment = {
           CONARY_LEDGER = cfg.dir;
           CONARY_SOCKET = socket;
+          # With DynamicUser = true, systemd's CacheDirectory = "conaryd"
+          # makes /var/cache/private/conaryd the real 0700 directory and
+          # /var/cache/conaryd a symlink to it; Conary's index.rs rejects
+          # a symlinked CONARY_INDEX_DIR.
+          CONARY_INDEX_DIR = "/var/cache/private/conaryd";
         };
         serviceConfig = {
           ExecStart = "${cfg.package}/bin/conaryd";
           # It only reads the ledger, which everyone may, so it runs as no one
-          # in particular, can write nothing but its socket's directory, and
-          # reaches nothing but Unix sockets.
+          # in particular, can write nothing but its socket's directory and its
+          # private cache directory, and reaches nothing but Unix sockets.
           DynamicUser = true;
           RuntimeDirectory = "conary";
           RuntimeDirectoryMode = "0755";
+          CacheDirectory = "conaryd";
+          CacheDirectoryMode = "0700";
           # Everyone may connect: the socket is as open as the log it reads.
           # conaryd keeps its start lock to itself.
           UMask = "0000";
           ProtectHome = true;
           PrivateNetwork = true;
           RestrictAddressFamilies = [ "AF_UNIX" ];
-          CapabilityBoundingSet = "";
-          Restart = "always";
-          RestartSec = 1;
-        };
-      };
-      # Apart from the socket's conaryd, which keeps no network and no
-      # token: this one needs both, and serves a socket of its own that only
-      # it can reach.
-      conary-gate-reuse = lib.mkIf reuse.enable {
-        burrow.pipeline.layer = "train";
-        description = "ledger: answer gate-reuse lookups on ${reuse.listen}";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network-online.target" ];
-        wants = [ "network-online.target" ];
-        unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
-        environment = {
-          CONARY_LEDGER = cfg.dir;
-          CONARY_SOCKET = reuseSocket;
-          CONARY_GATE_REUSE_CONFIG = "${reuseConfig}";
-        };
-        serviceConfig = {
-          ExecStart = "${cfg.package}/bin/conaryd";
-          # burrow.user, whose are the ledger's tokens (the App's socket
-          # lets only its users ask). It reads the ledger, which everyone
-          # may, and writes nothing but its socket's directory.
-          User = user;
-          RuntimeDirectory = builtins.baseNameOf (builtins.dirOf reuseSocket);
-          RuntimeDirectoryMode = "0700";
-          ProtectSystem = "strict";
-          # gh's login is in the user's home; the App's tokens aren't.
-          ProtectHome = if machineApp == null then "read-only" else true;
-          PrivateTmp = true;
-          NoNewPrivileges = true;
-          # The App's token socket, and GitHub.
-          RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
           CapabilityBoundingSet = "";
           Restart = "always";
           RestartSec = 1;

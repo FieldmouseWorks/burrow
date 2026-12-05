@@ -488,7 +488,11 @@ see [README.md](../README.md).
   against the anchor. Its `cn` and conaryd are Conary at the rev burrow's
   crates link (`crates/Cargo.lock`, `burrow.lib.conary`), so the flow and
   the judge that checks it compute alike: bumping that pin moves both, and a
-  `package` built from another rev fails the build. With `daemon`, conaryd serves the ledger's calls on
+  `package` built from another rev fails the build. Rebuildable per-consumer
+  caches (`cache.db`) and ledger indexes (`ledger-index.db`) live in private
+  `0700` subdirectories under `cacheDir` (`/var/cache/conary` by default), one
+  per service (`sync`, `gate-reuse`, `flow`), while `conaryd` uses its own
+  `DynamicUser` cache directory (`/var/cache/private/conaryd`). With `daemon`, conaryd serves the ledger's calls on
   `/run/conary/conaryd.sock`, read-only, as a user of its own, with no
   network, and every agent session of `burrow.user` gets them, and `why`, as the
   `conary` MCP server. With `door`, an issue labelled `undo` in the probe's
