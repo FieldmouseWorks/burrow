@@ -632,11 +632,21 @@ pub fn handle_request_with_stream(
                 );
             }
 
-            // A `claude-api` run's budget, as its settings cap it; a metered
-            // credit's admission caps it again, just before the run starts.
+            // Effective native `--max-budget-usd` ceiling (micro-dollars):
+            // honor the tighter of the plugin's configured `maxBudgetUsd` and
+            // `proj`'s per-turn/remaining-job `PROJ_MAX_BUDGET_USD`; a metered
+            // `claude-api` credit's admission caps it again before launch.
+            let proj_budget = env("PROJ_MAX_BUDGET_USD")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|&b| b > 0);
             let budget = match config.mode {
-                Mode::ClaudeApi => config.max_budget_usd,
-                Mode::Claude => None,
+                Mode::ClaudeApi => match (config.max_budget_usd, proj_budget) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                },
+                Mode::Claude => proj_budget,
             };
 
             let spec = run::JobSpec {

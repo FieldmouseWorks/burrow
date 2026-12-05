@@ -741,6 +741,7 @@ fn deliver(
     }
     let st = job.state();
     crate::planning::admit(&job).map_err(|e| Fail::new(1, e))?;
+    crate::budget::admit(&job).map_err(|e| Fail::new(1, e))?;
     if st == "queued" || st == "running" {
         return Err(Fail::new(1, format!("{id} is still {st}")));
     }
@@ -777,6 +778,7 @@ fn resume_one(
     crate::question::recover(&job).map_err(|e| Fail::new(no, e))?;
     let st = job.state();
     crate::planning::admit(&job).map_err(|e| Fail::new(no, e))?;
+    crate::budget::admit(&job).map_err(|e| Fail::new(no, e))?;
     if st == "queued" || st == "running" {
         return Err(Fail::new(no, format!("{id} is still {st}")));
     }

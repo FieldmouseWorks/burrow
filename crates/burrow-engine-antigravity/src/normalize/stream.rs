@@ -9,7 +9,7 @@
 //! fields. [`StreamForwarder`] translates terminal result/error records as they
 //! arrive while forwarding non-terminal lines unchanged.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{
     Usage, extract_assistant_text, extract_error_text, extract_result_text, extract_session,
@@ -205,15 +205,27 @@ impl StreamForwarder {
             map.insert("num_turns".to_owned(), turns);
         }
         if has_token_usage(&self.usage) {
-            map.insert(
-                "usage".to_owned(),
-                json!({
-                    "input_tokens": self.usage.input_tokens.unwrap_or(0),
-                    "output_tokens": self.usage.output_tokens.unwrap_or(0),
-                    "cache_read_input_tokens": self.usage.cache_read_tokens.unwrap_or(0),
-                    "cache_creation_input_tokens": self.usage.cache_write_tokens.unwrap_or(0),
-                }),
+            let mut usage_map = Map::new();
+            usage_map.insert(
+                "input_tokens".to_owned(),
+                Value::from(self.usage.input_tokens.unwrap_or(0)),
             );
+            usage_map.insert(
+                "output_tokens".to_owned(),
+                Value::from(self.usage.output_tokens.unwrap_or(0)),
+            );
+            usage_map.insert(
+                "cache_read_input_tokens".to_owned(),
+                Value::from(self.usage.cache_read_tokens.unwrap_or(0)),
+            );
+            usage_map.insert(
+                "cache_creation_input_tokens".to_owned(),
+                Value::from(self.usage.cache_write_tokens.unwrap_or(0)),
+            );
+            if let Some(ctx) = self.usage.context_tokens {
+                usage_map.insert("context_tokens".to_owned(), Value::from(ctx));
+            }
+            map.insert("usage".to_owned(), Value::Object(usage_map));
         }
         if let Some(cost) = self.usage.cost_usd {
             map.insert("total_cost_usd".to_owned(), Value::from(cost));
@@ -244,6 +256,7 @@ fn extract_num_turns(v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn normalizes_antigravity_success_envelope_with_usage_and_session() {

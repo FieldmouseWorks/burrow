@@ -580,6 +580,11 @@ fn reconcile_job(
         // Both can block; a policy change meanwhile ends this pass, and the
         // next one restarts from the front of the order.
         let held = job.lock().map_err(|e| e.to_string())?;
+        if crate::budget::is_capped(&job) {
+            cancel(&job)?;
+            drop(held);
+            return Ok(false);
+        }
         if &generation(cfg)? != release_generation {
             return Ok(false);
         }

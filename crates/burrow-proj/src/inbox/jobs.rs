@@ -118,6 +118,7 @@ impl Pass<'_> {
             // GitHub says now: closing it lets the turn finish only while
             // its issue may still be read.
             let split_pending = crate::planning::admit(&job).is_err();
+            let budget_capped = crate::budget::is_capped(&job);
             if !self.eligible(repo, observed) {
                 let _held = job
                     .lock()
@@ -156,6 +157,7 @@ impl Pass<'_> {
             // owner question is waiting.
             let sessionless = !filled(&job.file(JobFile::Session));
             if !split_pending
+                && !budget_capped
                 && st == "failed"
                 && streak < 2
                 && let Some(listed_now) = now_open
@@ -228,6 +230,10 @@ impl Pass<'_> {
                 continue 'jobs;
             }
             k = k.max(last);
+            self.deliver_budget_reports(repo, n, &job);
+            if budget_capped {
+                continue 'jobs;
+            }
             if let Err(error) = crate::ask::visibility(self.cfg, &job) {
                 eprintln!("proj question: {error}");
                 self.retry(repo);

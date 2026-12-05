@@ -911,6 +911,7 @@ fn say(f: Fail) {
 }
 
 mod answers;
+mod budget;
 mod claims;
 mod closing_pr;
 pub(crate) use closing_pr::carried_lines;

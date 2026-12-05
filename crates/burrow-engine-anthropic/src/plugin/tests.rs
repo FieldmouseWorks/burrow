@@ -628,3 +628,115 @@ fn judge_mode_classifies_usage_limit_refusal() {
     assert_eq!(res.exit_code, EXIT_REFUSED_USAGE);
     assert!(res.response.is_none());
 }
+
+#[test]
+fn proj_max_budget_usd_passes_flag_in_claude_and_tightens_claude_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen_args = dir.path().join("seen-args");
+    let claude_bin = dir.path().join("fake-claude-budget");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"s-b\",\"result\":\"ok\",\"total_cost_usd\":0.10}}\\n'\n",
+        seen_args.display()
+    );
+    burrow_test::executable(&claude_bin, script);
+
+    let req_for = |engine: &str| Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Budgeted run.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: engine.into(),
+                model: Some("test-model-a".into()),
+                effort: Some("medium".into()),
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+
+    // Mode::Claude passes PROJ_MAX_BUDGET_USD (micro-dollars -> USD string) to --max-budget-usd.
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin.clone());
+    let env_claude: BTreeMap<&str, String> = BTreeMap::from([
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "3000000".to_owned()),
+    ]);
+    let res = handle_request(&cfg, &req_for("claude"), &|k| env_claude.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_OK, "diag: {:?}", res.diagnostic);
+    let args = std::fs::read_to_string(&seen_args).unwrap();
+    assert!(
+        args.contains("--max-budget-usd\n3\n") || args.contains("--max-budget-usd\n3.00"),
+        "args: {args}"
+    );
+
+    // Mode::ClaudeApi uses the tighter of config.max_budget_usd ($10) and PROJ_MAX_BUDGET_USD ($2.50).
+    let mut api_cfg = sample_config(Mode::ClaudeApi);
+    api_cfg.program = Some(claude_bin);
+    api_cfg.max_budget_usd = Some(10_000_000);
+    let env_api: BTreeMap<&str, String> = BTreeMap::from([
+        ("ANTHROPIC_API_KEY", "sk-ant-test".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "2500000".to_owned()),
+    ]);
+    let res = handle_request(
+        &api_cfg,
+        &req_for("claude-api"),
+        &|k| env_api.get(k).cloned(),
+        0,
+    );
+    assert_eq!(res.exit_code, EXIT_OK, "diag: {:?}", res.diagnostic);
+    let args = std::fs::read_to_string(&seen_args).unwrap();
+    assert!(args.contains("--max-budget-usd\n2.5"), "args: {args}");
+}
+
+#[test]
+fn claude_mode_classifies_error_max_budget_usd_as_budget_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_bin = dir.path().join("fake-claude-over-budget");
+    burrow_test::executable(
+        &claude_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true,\"session_id\":\"s-cap\",\"total_cost_usd\":3.01}\\n'\nexit 1\n",
+    );
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "3000000".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Over budget.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: Some("test-model-a".into()),
+                effort: Some("medium".into()),
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_REFUSED_USAGE);
+    let diag = res.diagnostic.expect("refusal diagnostic");
+    match diag {
+        DiagnosticEvent::Refusal { refusal, .. } => {
+            assert_eq!(refusal.kind, RefusalKind::BudgetExhausted);
+        }
+        other => panic!("expected Refusal(BudgetExhausted), got {other:?}"),
+    }
+}

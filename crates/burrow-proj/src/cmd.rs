@@ -199,6 +199,7 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             Ok(())
         }
         Some("usage") => usage::cmd(cfg, args, &mut put),
+        Some("probe") => crate::probe::host_client(cfg, &args[1..]).map_err(|e| Fail::new(1, e)),
         Some("await") => wait_on(cfg, &args[1..]),
         Some("split") => {
             let id = this_job("PROJ_JOB", "proj split is for the inbox job being split")?;
@@ -941,7 +942,7 @@ fn finish_turn(cfg: &Config, id: &str) -> Result<(), Fail> {
     {
         names.extend(["proj-watch".into(), "autoland".into()]);
     }
-    if crate::question::needs_watch(&job) {
+    if crate::question::needs_watch(&job) || crate::budget::report::has_pending_reports(&job) {
         names.push("proj-watch".into());
     }
     for a in awaits(&crate::record::await_text(&job).unwrap_or_default()) {
@@ -971,6 +972,7 @@ fn finish_turn(cfg: &Config, id: &str) -> Result<(), Fail> {
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
     {
         crate::question::notify(cfg, &job).map_err(|e| Fail::new(1, e))?;
+        let _ = crate::budget::report::deliver_standalone(cfg, &job);
     }
     if let Some(e) = schedule_err {
         return Err(Fail::new(

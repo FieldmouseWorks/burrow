@@ -170,6 +170,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod ask;
+pub mod budget;
 pub mod cmd;
 pub mod config;
 pub mod engine;

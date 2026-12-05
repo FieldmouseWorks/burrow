@@ -119,6 +119,8 @@ pkgs.runCommand "proj-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fi
   jq -e '(.plugins.antigravity | endswith("/bin/burrow-engine-antigravity-host")) and (.vmPlugins.antigravity.plugin | endswith("/bin/burrow-engine-antigravity")) and (.vmPlugins.antigravity.capabilities | index("workspace") != null)' "$conf" >/dev/null \
     || { echo "proj.json did not wire dual-mode antigravity host + vm plugins cleanly: $(jq '{plugins, vmPlugins}' "$conf")"; exit 1; }
+  jq -e '.budgets.sessionContextTokens == 200000 and .budgets.turnCostUsd == 3 and .budgets.jobCostUsd == 25 and .budgets.unavailableTelemetry == "estimate"' "$conf" >/dev/null \
+    || { echo "proj.json budgets defaults mismatch: $(jq .budgets "$conf")"; exit 1; }
   got=$(${self.nixosConfigurations.example.config.burrow.tools.proj}/bin/proj state no-such-job)
   [ "$got" = failed ] || { echo "proj state said: $got"; exit 1; }
   got=$(${inbox.config.burrow.tools.proj-inbox}/bin/proj-inbox status)

@@ -158,6 +158,9 @@ pub struct Config {
     pub tools: Tools,
     /// proj-inbox's settings; None when it's off.
     pub inbox: Option<Inbox>,
+    /// Per-session context, per-turn cost, and lifetime job cost ceilings.
+    #[serde(default)]
+    pub budgets: crate::budget::Budgets,
     /// The file it was read from, which each turn's unit is given too.
     #[serde(skip)]
     pub path: PathBuf,
@@ -462,6 +465,7 @@ impl Config {
     /// when agents are on, must be a program proj can run: pause and release
     /// call it.
     pub fn check_config(&self) -> Result<(), String> {
+        self.budgets.validate()?;
         if let Some(tool) = &self.agent_tool {
             burrow_process::executable(tool)
                 .map_err(|e| format!("agentTool {}: {e}", tool.display()))?;

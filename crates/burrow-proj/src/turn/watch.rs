@@ -44,22 +44,49 @@ impl Run<'_> {
     /// unit takes the rest when the turn ends), and the slot goes with them.
     /// Meanwhile its clock is read once a second, sooner when its deadline
     /// is closer ([`Clock`]).
-    pub(super) fn watch(&self, child: Child, from: u64) -> (ExitStatus, bool) {
-        self.watch_with(child, from, ANSWER_GRACE, STOP_GRACE)
+    pub(super) fn watch(
+        &self,
+        child: Child,
+        from: u64,
+        model: Option<&str>,
+    ) -> (ExitStatus, bool, bool) {
+        self.watch_budgeted(child, from, model, ANSWER_GRACE, STOP_GRACE)
     }
 
+    #[cfg(test)]
     pub(super) fn watch_with(
         &self,
-        mut child: Child,
+        child: Child,
         from: u64,
         answer_grace: Duration,
         stop_grace: Duration,
     ) -> (ExitStatus, bool) {
+        let (status, cut, _) = self.watch_budgeted(child, from, None, answer_grace, stop_grace);
+        (status, cut)
+    }
+
+    pub(super) fn watch_budgeted(
+        &self,
+        mut child: Child,
+        from: u64,
+        model: Option<&str>,
+        answer_grace: Duration,
+        stop_grace: Duration,
+    ) -> (ExitStatus, bool, bool) {
         let pid = Pid::from_child(&child);
         let mut stopper = Stopper::new(pid, stop_grace);
         let mut said = Said::new(self.job, self.n, from, self.engine);
+        let mut budget = crate::budget::LiveMonitor::new(
+            self.cfg,
+            self.job,
+            self.n,
+            from,
+            self.engine,
+            model.map(str::to_owned),
+        );
         let mut answered: Option<Instant> = None;
         let mut cut = false;
+        let mut budget_stopped = false;
         let mut clock = Clock {
             last: now_nanos(),
             was: None,
@@ -75,13 +102,18 @@ impl Run<'_> {
                     Err(_) => break ExitStatus::default(),
                 },
             }
+            if !budget_stopped && budget.poll() {
+                budget_stopped = true;
+                stopper.stop(pid);
+                clock.finish(self);
+            }
             if answered.is_none() || !said.named {
                 said.look(false);
             }
             if answered.is_none() && said.answered {
                 answered = Some(Instant::now());
             }
-            if !cut && answered.is_some_and(|t| t.elapsed() >= answer_grace) {
+            if !cut && !budget_stopped && answered.is_some_and(|t| t.elapsed() >= answer_grace) {
                 cut = true;
                 stopper.stop(pid);
             }
@@ -102,12 +134,13 @@ impl Run<'_> {
         // If we stopped the run, ensure no surviving descendants in its
         // process group outlive the leader (e.g. a grandchild trapping SIGTERM).
         stopper.reap_group(pid);
-        // What it said last, before it went, can be what names its session.
+        // Drain any final lines written just before exit for session & budget.
+        let _ = budget.poll();
         if !said.named {
             said.look(true);
         }
         clock.finish(self);
-        (status, cut)
+        (status, cut, budget_stopped || budget.capped)
     }
 }
 
@@ -122,6 +155,9 @@ struct Stopper {
     kill_at: Option<Instant>,
     /// Whether `SIGKILL` has been sent at least once.
     escalated: bool,
+    /// Extra descendant process groups observed before/during stopping
+    /// (e.g. a plugin spawning its harness with `process_group(0)`).
+    extra_groups: Vec<Pid>,
 }
 
 impl Stopper {
@@ -131,14 +167,59 @@ impl Stopper {
             grace,
             kill_at: None,
             escalated: false,
+            extra_groups: Vec::new(),
         }
     }
 
-    fn signal(&self, pid: Pid, sig: Signal) {
+    fn collect_extra_groups(&mut self, pid: Pid) -> Vec<Pid> {
+        let my_pgid = getpgid(None).ok();
+        let mut descs = Vec::new();
+        for raw in descendant_pids(pid.as_raw_nonzero().get() as u32) {
+            if let Some(desc) = Pid::from_raw(raw as i32) {
+                descs.push(desc);
+                if let Ok(pgid) = getpgid(Some(desc))
+                    && pgid != pid
+                    && Some(pgid) != my_pgid
+                    && !self.extra_groups.contains(&pgid)
+                {
+                    self.extra_groups.push(pgid);
+                }
+            }
+        }
+        descs
+    }
+
+    fn signal(&mut self, pid: Pid, sig: Signal) {
+        // Collect descendants in separate process groups (e.g. a plugin
+        // spawning its harness with `process_group(0)`) before signaling `pid`.
+        let descs = self.collect_extra_groups(pid);
         if self.own_group {
             let _ = kill_process_group(pid, sig);
         }
         let _ = kill_process(pid, sig);
+        for &pgid in &self.extra_groups {
+            let _ = kill_process_group(pgid, sig);
+        }
+        for desc in descs {
+            let _ = kill_process(desc, sig);
+        }
+    }
+
+    fn any_group_alive(&self, pid: Pid) -> bool {
+        (self.own_group && test_kill_process_group(pid).is_ok())
+            || self
+                .extra_groups
+                .iter()
+                .any(|&g| test_kill_process_group(g).is_ok())
+    }
+
+    fn kill_all_groups(&self, pid: Pid) {
+        if self.own_group {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        for &pgid in &self.extra_groups {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
     }
 
     /// Initiate graceful termination: send `SIGTERM` to the process group and
@@ -169,19 +250,19 @@ impl Stopper {
     }
 
     /// After the direct child has been reaped, drain any lingering members of
-    /// its process group if we initiated a stop, escalating to `SIGKILL` after
-    /// the remaining grace period.
+    /// its process group (and any descendant groups) if we initiated a stop,
+    /// escalating to `SIGKILL` after the remaining grace period.
     fn reap_group(&mut self, pid: Pid) {
-        if !self.own_group || self.kill_at.is_none() {
+        if (!self.own_group && self.extra_groups.is_empty()) || self.kill_at.is_none() {
             return;
         }
-        if test_kill_process_group(pid).is_err() {
+        if !self.any_group_alive(pid) {
             return;
         }
         if !self.escalated {
             let deadline = self.kill_at.unwrap_or_else(Instant::now);
             while Instant::now() < deadline {
-                if test_kill_process_group(pid).is_err() {
+                if !self.any_group_alive(pid) {
                     return;
                 }
                 sleep(
@@ -189,16 +270,46 @@ impl Stopper {
                         .min(deadline.saturating_duration_since(Instant::now())),
                 );
             }
-            let _ = kill_process_group(pid, Signal::KILL);
+            self.kill_all_groups(pid);
             self.escalated = true;
         } else {
-            let _ = kill_process_group(pid, Signal::KILL);
+            self.kill_all_groups(pid);
         }
         let wait_until = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < wait_until && test_kill_process_group(pid).is_ok() {
+        while Instant::now() < wait_until && self.any_group_alive(pid) {
             sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Direct and indirect child PIDs of `root_pid` discovered via `/proc`.
+fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root_pid);
+    let mut queue = vec![root_pid];
+    let mut out = Vec::new();
+    while let Some(pid) = queue.pop() {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in tasks.flatten() {
+            let Ok(children) = fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for word in children.split_whitespace() {
+                if out.len() >= 256 {
+                    return out;
+                }
+                if let Ok(child) = word.parse::<u32>()
+                    && seen.insert(child)
+                {
+                    out.push(child);
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A run's clock: it stops the run once the turn's deadline in N.deadline

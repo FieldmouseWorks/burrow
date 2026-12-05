@@ -42,7 +42,10 @@ pub fn dir(cfg: &Config, id: &str) -> PathBuf {
 /// comes next) keeps its scratch: what it awaits, or a reply, resumes it there.
 /// A reply to a job that was over finds its scratch made afresh, empty.
 pub fn over(job: &Job) -> bool {
-    if crate::policy::parked(job) || crate::policy::path(job, "restoring").exists() {
+    if crate::policy::parked(job)
+        || crate::policy::path(job, "restoring").exists()
+        || crate::budget::is_capped(job)
+    {
         return false;
     }
     // A question whose authority can't be read is still a question.

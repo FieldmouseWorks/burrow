@@ -322,7 +322,6 @@ fn resolve_model_effort(
 /// Start one `conary-plugin v5` (`job`) run for `job` turn `n`: on the host,
 /// or, given its sandbox (`agent`), inside that sandbox ([`launch`]).
 #[allow(clippy::too_many_arguments)]
-#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn spawn(
     cfg: &Config,
     job: &Job,
@@ -333,6 +332,36 @@ pub fn spawn(
     must: bool,
     app_env: &str,
     choice: &Choice,
+) -> Result<Running, SpawnError> {
+    spawn_with_budget(
+        cfg,
+        job,
+        n,
+        prompt_path,
+        waitdir,
+        agent,
+        must,
+        app_env,
+        choice,
+        None,
+    )
+}
+
+/// Like [`spawn`], also passing an optional native USD budget ceiling in
+/// micro-dollars (`PROJ_MAX_BUDGET_USD`) for plugins whose CLI supports one.
+#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+pub fn spawn_with_budget(
+    cfg: &Config,
+    job: &Job,
+    n: &str,
+    prompt_path: &Path,
+    waitdir: &Path,
+    agent: Option<&str>,
+    must: bool,
+    app_env: &str,
+    choice: &Choice,
+    max_budget_micros: Option<i64>,
 ) -> Result<Running, SpawnError> {
     let (plugin_path, sandbox_approved_owned) = cfg.resolve_plugin(&choice.engine, agent)?;
     let sandbox_approved = sandbox_approved_owned.as_deref();
@@ -439,6 +468,9 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PROJ_STREAM_EVENTS", "1");
+    if let Some(micros) = max_budget_micros.filter(|&m| m > 0) {
+        cmd.env("PROJ_MAX_BUDGET_USD", micros.to_string());
+    }
 
     // Re-verify live-installed plugin artifact SHA-256 right before starting
     // the job process.
