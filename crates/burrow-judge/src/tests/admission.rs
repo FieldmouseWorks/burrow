@@ -1876,3 +1876,85 @@ fn refused_resumed_look_retries_transient_stop_failure_and_releases_lease_and_in
         "adopted slot lease must be released once stop succeeds"
     );
 }
+
+#[test]
+fn abandoned_look_with_failed_stop_holds_slot_lease_until_retry_succeeds() {
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _slot1 = File::create(slots_dir.join("1")).unwrap();
+
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir.clone());
+    cfg.parallel = 1;
+    cfg.max_jobs = Some(1);
+
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-abandoned-2"));
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let looks = Looks::new(
+        cfg.clone(),
+        read(&r.w),
+        BTreeMap::from([("claude".into(), Box::new(units.clone()) as Box<dyn Units>)]),
+        Box::new(Builds::new(cfg.clone())),
+        dial,
+    )
+    .unwrap();
+    let p = Arc::new(
+        Producer::new(
+            cfg.clone(),
+            read(&r.w),
+            github(&r.w),
+            Box::new(looks),
+            Signer::for_tests(PRODUCER, SECRET),
+            seal(),
+        )
+        .unwrap(),
+    );
+
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let abandoned1 = Arc::new(AtomicBool::new(false));
+    let work1 = Work::with_flag(Arc::clone(&abandoned1));
+    let (p1, req1) = (Arc::clone(&p), req.clone());
+    let t1 = thread::spawn(move || p1.handle(req1, &work1));
+
+    let look1 = units.wait_started(1)[0].clone();
+    // Keep `stop` failing while request 1 is abandoned so look 1 stays active.
+    units.state.0.lock().unwrap().stop_failures_left = 100;
+    abandoned1.store(true, Ordering::SeqCst);
+    let err = t1.join().unwrap().unwrap_err();
+    assert!(err.contains("wouldn't stop"), "{err}");
+    assert_eq!(units.loaded().unwrap(), vec![look1.clone()]);
+    assert_eq!(
+        admission::count_proj_busy_slots(&jobs_dir, 1),
+        1,
+        "slot lease must remain held while abandoned look has not stopped"
+    );
+
+    // Start a second look request under parallel=1 / max_jobs=1: it must block
+    // until look 1's background stop retry succeeds and releases the lease.
+    units.release_all();
+    let (p2, req2) = (Arc::clone(&p), req);
+    let t2 = thread::spawn(move || {
+        let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+        p2.handle(req2, &work2)
+    });
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        units.state.0.lock().unwrap().started.len(),
+        1,
+        "second look must wait while look 1's slot lease is still held"
+    );
+
+    // Allow the next stop retry to succeed: look 1 stops, releases the lease,
+    // and look 2 immediately proceeds and finishes.
+    units.state.0.lock().unwrap().stop_failures_left = 0;
+    let resp = t2.join().unwrap().unwrap();
+    assert_eq!(resp.by.session.as_deref(), Some("judge-abandoned-2"));
+    let s = units.state.0.lock().unwrap();
+    assert_eq!(s.started.len(), 2);
+    assert!(s.stopped.contains(&look1));
+    assert!(s.loaded.is_empty());
+    drop(s);
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 1), 0);
+}

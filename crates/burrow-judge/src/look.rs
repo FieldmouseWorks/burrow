@@ -25,7 +25,7 @@
 //! producer finds no CI reported on it either. The answer's reasons
 //! record what was built and how it came out. A head the repo's flow
 //! names nothing to build it with is refused: nothing is judged unbuilt.
-use crate::admission::{self, SlotGate, VacateAction, VacateWatcher};
+use crate::admission::{self, SlotGate, SlotLease, VacateAction, VacateWatcher};
 use crate::brief::Ci;
 use crate::build::{self, BuildHooks, Built, ResumedBuild, combined_work};
 use crate::discussion::{Discussion, current};
@@ -278,10 +278,13 @@ impl Looks {
             let stop_id = id.to_owned();
             Arc::new(move || stop_units.stop(&stop_id))
         };
-        let mut started = false;
-        let ran = match adopted {
+        let (started, lease, ran) = match adopted {
             Some(adopted_look) => {
-                started = true;
+                let AdoptedLook {
+                    _gate: gate,
+                    _lease: lease,
+                    vacated: adopted_vacated,
+                } = adopted_look;
                 self.watcher.register(
                     watch_key.clone(),
                     repo.to_owned(),
@@ -289,69 +292,114 @@ impl Looks {
                     Arc::clone(&vacated),
                     make_stop_action(),
                 );
-                if adopted_look.vacated.load(Ordering::SeqCst) {
+                let ended = if adopted_vacated.load(Ordering::SeqCst) {
                     Err(format!("{repo} was paused while judging"))
                 } else {
                     let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
-                    let ended = engine_units.wait(id, &unit_work, until);
-                    drop(adopted_look);
-                    ended
-                }
+                    engine_units.wait(id, &unit_work, until)
+                };
+                drop(gate);
+                (true, Some(lease), ended)
             }
-            None => {
-                let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
-                self.slots
-                    .acquire(
-                        repo,
-                        &self.cfg.settings,
-                        self.cfg.usage_holds.as_deref(),
-                        self.cfg.meters.as_deref(),
-                        &spec.engine,
-                        &unit_work,
-                        until,
-                    )
-                    .and_then(|_lease| {
-                        lay(&self.cfg, id, repo, head, base, spec)?;
-                        on_phase(InflightPhase::Looking {
-                            look_id: id.to_owned(),
-                            engine: spec.engine.clone(),
-                            spec: spec.clone(),
-                            built: built.iter().map(BuiltRecord::from_built).collect(),
-                        })?;
-                        let gate =
-                            Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
-                                .map_err(|e| format!("its gate: {e}"))?;
-                        self.watcher.register(
-                            watch_key.clone(),
-                            repo.to_owned(),
-                            Arc::clone(&cancel),
-                            Arc::clone(&vacated),
-                            make_stop_action(),
-                        );
-                        started = true;
-                        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
-                        let ended = engine_units.run(id, &unit_work, until);
-                        drop(gate);
-                        ended
-                    })
-            }
+            None => self.launch_new_look(
+                id,
+                dir,
+                repo,
+                head,
+                base,
+                spec,
+                built,
+                engine_cfg,
+                &engine_units,
+                &watch_key,
+                &cancel,
+                &vacated,
+                &unit_work,
+                on_phase,
+            ),
         };
         if !started {
+            drop(lease);
             let _ = fs::remove_dir_all(dir);
             return Err(ran.err().unwrap_or_else(|| "look did not start".into()));
         }
+        let lease = lease.expect("started look always holds a slot lease");
         self.finish_look_run(
             id,
             dir,
             repo,
             pr,
+            spec,
             engine_cfg,
             &engine_units,
             watch_key,
             vacated,
+            lease,
             work,
             ran,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_new_look(
+        &self,
+        id: &str,
+        dir: &Path,
+        repo: &str,
+        head: &str,
+        base: &str,
+        spec: &Spec,
+        built: &[Built],
+        engine_cfg: &crate::EngineConfig,
+        engine_units: &Arc<dyn Units>,
+        watch_key: &str,
+        cancel: &Arc<AtomicBool>,
+        vacated: &Arc<AtomicBool>,
+        unit_work: &Work,
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+    ) -> (bool, Option<SlotLease>, Result<Ended, String>) {
+        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+        let lease = match self.slots.acquire(
+            repo,
+            &self.cfg.settings,
+            self.cfg.usage_holds.as_deref(),
+            self.cfg.meters.as_deref(),
+            &spec.engine,
+            unit_work,
+            until,
+        ) {
+            Ok(lease) => lease,
+            Err(err) => return (false, None, Err(err)),
+        };
+        let gate = match lay(&self.cfg, id, repo, head, base, spec)
+            .and_then(|()| {
+                on_phase(InflightPhase::Looking {
+                    look_id: id.to_owned(),
+                    engine: spec.engine.clone(),
+                    spec: spec.clone(),
+                    built: built.iter().map(BuiltRecord::from_built).collect(),
+                })
+            })
+            .and_then(|()| {
+                Gate::open(&dir.join(GATE), &engine_cfg.hosts, self.dial.clone())
+                    .map_err(|e| format!("its gate: {e}"))
+            }) {
+            Ok(gate) => gate,
+            Err(err) => return (false, Some(lease), Err(err)),
+        };
+        let stop_units = Arc::clone(engine_units);
+        let stop_id = id.to_owned();
+        self.watcher.register(
+            watch_key.to_owned(),
+            repo.to_owned(),
+            Arc::clone(cancel),
+            Arc::clone(vacated),
+            Arc::new(move || stop_units.stop(&stop_id)),
+        );
+        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+        let ended = engine_units.run(id, unit_work, until);
+        drop(gate);
+        (true, Some(lease), ended)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -361,10 +409,12 @@ impl Looks {
         dir: &Path,
         repo: &str,
         pr: u64,
+        spec: &Spec,
         engine_cfg: &crate::EngineConfig,
         engine_units: &Arc<dyn Units>,
         watch_key: String,
         vacated: Arc<AtomicBool>,
+        lease: SlotLease,
         work: &Work,
         ran: Result<Ended, String>,
     ) -> Result<Looked, String> {
@@ -372,27 +422,35 @@ impl Looks {
             self.watcher.unregister(&watch_key);
             return Err("producer is draining for restart".into());
         }
-        // Confirm the unit is stopped before unregistering from pause
-        // watching, removing its folder, or returning as vacated. If `stop`
-        // fails, register an unconditional stop-retry entry so retries
-        // continue (even if the repo is not paused) and inflight tracking is
-        // preserved while the unit may still run.
+        // Confirm the unit is stopped before releasing its `SlotLease`,
+        // unregistering from pause watching, removing its folder, or returning
+        // as vacated. If `stop` fails, keep `lease` in `self.adopted` and
+        // register an unconditional stop-retry entry so capacity stays held
+        // until `stop` succeeds (even if `attach_stop_retry` later wraps the
+        // retry callback to remove the inflight file).
         if let Err(e) = engine_units.stop(id) {
-            let stop_units = Arc::clone(engine_units);
-            let stop_id = id.to_owned();
-            let clean_dir = dir.to_path_buf();
-            self.watcher.register_stop_retry(
-                watch_key,
-                repo.to_owned(),
-                Arc::new(move || {
-                    stop_units.stop(&stop_id)?;
-                    let _ = fs::remove_dir_all(&clean_dir);
-                    Ok(())
-                }),
-            );
+            self.adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id.to_owned(),
+                    AdoptedLook {
+                        _gate: None,
+                        _lease: lease,
+                        vacated: Arc::clone(&vacated),
+                    },
+                );
+            let phase = InflightPhase::Looking {
+                look_id: id.to_owned(),
+                engine: spec.engine.clone(),
+                spec: spec.clone(),
+                built: Vec::new(),
+            };
+            self.schedule_stop_retry(repo, &phase, None);
             return Err(format!("the judge's look wouldn't stop: {e}"));
         }
         self.watcher.unregister(&watch_key);
+        drop(lease);
         let said = fs::read(dir.join(ANSWER));
         let _ = fs::remove_dir_all(dir);
         if vacated.load(Ordering::SeqCst) {
