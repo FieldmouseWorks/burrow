@@ -687,7 +687,7 @@ fn find_target_end(b: &[u8], after_attr: usize) -> usize {
     }
 }
 
-fn rust_cfg_test_ranges(b: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn rust_cfg_test_ranges(b: &[u8]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
@@ -704,6 +704,25 @@ fn rust_cfg_test_ranges(b: &[u8]) -> Vec<(usize, usize)> {
         i += 1;
     }
     ranges
+}
+
+/// Replace inline `#[cfg(test)]` regions with spaces while keeping newlines
+/// intact so downstream line-numbered checks see only production code.
+pub(crate) fn strip_cfg_test(content: &str) -> String {
+    let ranges = rust_cfg_test_ranges(content.as_bytes());
+    if ranges.is_empty() {
+        return content.to_owned();
+    }
+    let mut out = content.as_bytes().to_vec();
+    let len = out.len();
+    for (start, end) in ranges {
+        for byte in &mut out[start..end.min(len)] {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(out).expect("masking ASCII spaces preserves UTF-8")
 }
 
 #[cfg(test)]

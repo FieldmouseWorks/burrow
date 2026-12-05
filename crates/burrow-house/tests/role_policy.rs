@@ -1,0 +1,1143 @@
+//! Regression, mutation, positive, and CLI tests for `burrow-house role-policy`.
+
+use std::fs;
+use std::process::Command;
+
+use burrow_house::policy::{self, Kind, Options};
+
+fn kinds(findings: &[policy::Finding]) -> Vec<Kind> {
+    findings.iter().map(|f| f.kind).collect()
+}
+
+/// Baseline ff6f622 item 1: hardcoded judge engine override in `resolve()`.
+#[test]
+fn rejects_baseline_item1_judge_engine_override() {
+    let src = r#"
+pub(crate) fn resolve(cfg: &Config, role: &str, repo: Option<&str>, pinned: Option<&str>) -> Result<Choice, String> {
+    let mut engine = cfg.engine(role, repo)?;
+    if role == "steward-judged" {
+        engine = Engine::Claude;
+    }
+    cfg.choice(role, repo, engine)
+}
+"#;
+    let found = policy::check_rust("crates/burrow-proj/src/engine/mod.rs", src);
+    assert!(
+        kinds(&found).contains(&Kind::RoleEngineOverride),
+        "expected RoleEngineOverride, got {found:#?}"
+    );
+}
+
+/// Baseline ff6f622 item 2: hardcoded fallback engine in `resolve()` and `Config::engine`.
+#[test]
+fn rejects_baseline_item2_fallback_engine_defaults() {
+    let resolve_src = r#"
+pub(crate) fn resolve(cfg: &Config, role: &str, repo: Option<&str>) -> Result<Choice, String> {
+    let engine = cfg.engine_default(
+        role,
+        repo,
+        if role == "planner" {
+            Engine::Codex
+        } else {
+            Engine::Claude
+        },
+    )?;
+    cfg.choice(role, repo, engine)
+}
+"#;
+    let resolve_found = policy::check_rust("crates/burrow-proj/src/engine/mod.rs", resolve_src);
+    assert!(
+        kinds(&resolve_found).contains(&Kind::RoleEngineOverride),
+        "expected RoleEngineOverride, got {resolve_found:#?}"
+    );
+    assert!(
+        kinds(&resolve_found).contains(&Kind::FallbackEnginePin),
+        "expected FallbackEnginePin, got {resolve_found:#?}"
+    );
+
+    let config_src = r#"
+impl Config {
+    pub fn engine(&self, role: &str, repo: Option<&str>) -> Result<Engine, String> {
+        self.engine_default(role, repo, Engine::Claude)
+    }
+}
+"#;
+    let config_found = policy::check_rust("crates/burrow-proj/src/config.rs", config_src);
+    assert!(
+        kinds(&config_found).contains(&Kind::FallbackEnginePin),
+        "expected FallbackEnginePin, got {config_found:#?}"
+    );
+}
+
+/// Baseline ff6f622 item 3: hardcoded planner model requirement in `resolve()`.
+#[test]
+fn rejects_baseline_item3_planner_model_rule() {
+    let src = r#"
+pub(crate) fn resolve(cfg: &Config, role: &str, repo: Option<&str>) -> Result<Choice, String> {
+    let choice = cfg.choice(role, repo, engine)?;
+    if role == "planner" && choice.engine == Engine::Claude && choice.model.is_none() {
+        return Err(
+            "the planner role requires an explicit small model on Claude; its default is Codex"
+                .into(),
+        );
+    }
+    Ok(choice)
+}
+"#;
+    let found = policy::check_rust("crates/burrow-proj/src/engine/mod.rs", src);
+    assert!(
+        kinds(&found).contains(&Kind::RoleModelOrEffortRule),
+        "expected RoleModelOrEffortRule, got {found:#?}"
+    );
+}
+
+/// Baseline item 4: tracked Nix review default and consumer machine effort pins.
+#[test]
+fn rejects_baseline_item4_tracked_nix_effort_pins() {
+    let module_src = r#"
+{ lib, ... }:
+with lib;
+{
+  options.burrow.autoland = {
+    reviewers = {
+      codex = {
+        effort = mkOption {
+          type = types.enum [ "low" "medium" "high" "xhigh" ];
+          default = "high";
+          description = "How hard it thinks (`model_reasoning_effort`).";
+        };
+      };
+    };
+  };
+}
+"#;
+    let mod_found = policy::check_nix("modules/autoland.nix", module_src);
+    assert_eq!(
+        kinds(&mod_found),
+        vec![Kind::HardcodedEffortPin],
+        "{mod_found:#?}"
+    );
+
+    let consumer_src = r#"
+{ ... }:
+{
+  burrow = {
+    claude = {
+      enable = true;
+      effort = "high";
+    };
+    autoland = {
+      reviewers.codex = {
+        enable = true;
+        effort = "xhigh";
+      };
+    };
+  };
+}
+"#;
+    let consumer_found = policy::check_nix("modules/burrow.nix", consumer_src);
+    assert_eq!(
+        kinds(&consumer_found),
+        vec![Kind::HardcodedEffortPin, Kind::HardcodedEffortPin],
+        "{consumer_found:#?}"
+    );
+}
+
+/// Mutation tests: equivalent new Rust pins outside declared settings.
+#[test]
+fn rejects_mutated_rust_pins() {
+    let match_role_engine = r#"
+fn pick(role: &str) -> &'static str {
+    match role {
+        "review" => "antigravity",
+        _ => "claude",
+    }
+}
+"#;
+    assert!(
+        kinds(&policy::check_rust(
+            "crates/example/src/lib.rs",
+            match_role_engine
+        ))
+        .contains(&Kind::RoleEngineOverride)
+    );
+
+    let matches_macro = r#"
+fn pick(role: &str, engine: &mut String) {
+    if matches!(role, "update" | "backup" | "firmware") {
+        *engine = "claude".to_owned();
+    }
+}
+"#;
+    assert!(
+        kinds(&policy::check_rust(
+            "crates/example/src/lib.rs",
+            matches_macro
+        ))
+        .contains(&Kind::RoleEngineOverride)
+    );
+
+    let role_fallback = r#"
+fn engine_for(role: &str, map: &std::collections::BTreeMap<String, String>) -> String {
+    map.get(role).cloned().unwrap_or_else(|| "claude".to_owned())
+}
+"#;
+    assert!(
+        kinds(&policy::check_rust(
+            "crates/example/src/lib.rs",
+            role_fallback
+        ))
+        .contains(&Kind::FallbackEnginePin)
+    );
+
+    let role_effort = r#"
+fn tune(role: &str, choice: &mut Choice) {
+    if role == "judge" {
+        choice.effort = Some("xhigh".to_owned());
+    }
+}
+"#;
+    let role_effort_found = policy::check_rust("crates/example/src/lib.rs", role_effort);
+    assert!(kinds(&role_effort_found).contains(&Kind::RoleModelOrEffortRule));
+    assert!(kinds(&role_effort_found).contains(&Kind::HardcodedEffortPin));
+
+    let consts_and_fields = r#"
+const JUDGE_ENGINE: &str = "claude";
+const DEFAULT_EFFORT: &str = "high";
+const DEFAULT_MODEL: &str = "small-tier";
+fn make(effort: Option<&str>, model: Option<&str>) -> Choice {
+    let _e = effort.unwrap_or("medium");
+    let _m = model.as_deref().unwrap_or("fast-tier");
+    Choice {
+        model: Some("pinned-tier".to_owned()),
+        effort: Some("high".to_owned()),
+    }
+}
+"#;
+    let cf_found = policy::check_rust("crates/example/src/lib.rs", consts_and_fields);
+    assert!(kinds(&cf_found).contains(&Kind::FallbackEnginePin));
+    assert!(kinds(&cf_found).contains(&Kind::HardcodedEffortPin));
+    assert!(kinds(&cf_found).contains(&Kind::HardcodedModelPin));
+
+    let cli_and_env = r#"
+fn build(cmd: &mut std::process::Command) {
+    cmd.arg("--effort").arg("high");
+    cmd.arg("--model").arg("small-tier");
+    cmd.env("CLAUDE_CODE_EFFORT_LEVEL", "xhigh");
+    let _cfg = "model_reasoning_effort=\"high\"";
+}
+"#;
+    let cli_found = policy::check_rust("crates/example/src/lib.rs", cli_and_env);
+    assert!(
+        cli_found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count()
+            >= 3,
+        "{cli_found:#?}"
+    );
+    assert!(kinds(&cli_found).contains(&Kind::HardcodedModelPin));
+
+    // Construct a synthetic concrete model identifier at runtime so this test
+    // file itself carries no literal model names.
+    let model_id = format!("{}-4", "claude");
+    let with_model_id = format!("fn choose() -> &'static str {{ {model_id:?} }}\n");
+    assert_eq!(
+        kinds(&policy::check_rust(
+            "crates/example/src/lib.rs",
+            &with_model_id
+        )),
+        vec![Kind::HardcodedModelId]
+    );
+}
+
+/// Mutation tests: equivalent new Nix pins outside declared settings.
+#[test]
+fn rejects_mutated_nix_pins() {
+    let nix_mutations = r#"
+{ lib, ... }:
+{
+  burrow.claude.effort = lib.mkDefault "high";
+  burrow.claude.extraSettings = {
+    effortLevel = "xhigh";
+    model = "small-tier";
+  };
+  burrow.engines.antigravity = {
+    defaultModel = "fast-tier";
+    defaultEffort = lib.mkForce "medium";
+  };
+  burrow.proj.roles.judge = "claude";
+  options.burrow.claude.plugin.defaultModel = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = "pinned-tier";
+  };
+  script = ''
+    tool --effort high --model fast-tier
+  '';
+}
+"#;
+    let found = policy::check_nix("modules/custom.nix", nix_mutations);
+    assert!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count()
+            >= 4,
+        "{found:#?}"
+    );
+    assert!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count()
+            >= 4,
+        "{found:#?}"
+    );
+    assert!(
+        kinds(&found).contains(&Kind::RoleEngineOverride),
+        "{found:#?}"
+    );
+
+    let model_id = format!("{}-4", "claude");
+    let nix_model_id = format!(
+        "{{ pkgs, ... }}: {{ burrow.claude.plugin.models = [ {{ id = {model_id:?}; }} ]; }}\n"
+    );
+    assert_eq!(
+        kinds(&policy::check_nix("modules/machine.nix", &nix_model_id)),
+        vec![Kind::HardcodedModelId]
+    );
+}
+
+/// Regression tests: custom plugin names outside built-ins are caught in both
+/// Nix role routes and Rust role/fallback/constant pins.
+#[test]
+fn rejects_custom_plugin_names_in_nix_and_rust_role_routes() {
+    let nix_custom = r#"
+{ lib, ... }:
+{
+  burrow.proj.roles.judge.engine = "local-provider";
+  burrow.proj.roles.planner = "custom-engine";
+  burrow.proj.roles.fix = {
+    engine = "custom-primary";
+    over = [ { pct = 85; engine = "custom-backup"; } ];
+  };
+  options.burrow.proj.roles.review.engine = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = "custom-review";
+  };
+  # Unrelated non-AI roles map must not trigger.
+  services.postgres.roles.app = "owner";
+}
+"#;
+    let nix_found = policy::check_nix("modules/custom-roles.nix", nix_custom);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::RoleEngineOverride; 5],
+        "{nix_found:#?}"
+    );
+
+    let rust_custom = r#"
+const JUDGE_ENGINE: &str = "local-provider";
+fn pick_engine(role: &str) -> &'static str {
+    match role {
+        "judge" => "local-provider",
+        _ => "backup-provider",
+    }
+}
+fn route_role(cfg: &Config, role: &str, repo: Option<&str>) -> String {
+    let _ = cfg.engine_default(role, repo, "local-provider");
+    cfg.map.get(role).cloned().unwrap_or_else(|| "local-provider".to_owned())
+}
+fn assign_engine(role: &str) -> &'static str {
+    let engine = if role == "judge" {
+        "local-provider"
+    } else {
+        "backup-provider"
+    };
+    engine
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_custom);
+    assert_eq!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        2,
+        "{rust_found:#?}"
+    );
+    assert_eq!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::FallbackEnginePin)
+            .count(),
+        3,
+        "{rust_found:#?}"
+    );
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMQMC): valid engine plugin names like
+/// "auto" or "default" are never exempted as placeholders in role routes.
+#[test]
+fn rejects_sentinel_named_plugins_in_role_routes() {
+    let nix_sentinels = r#"
+{ ... }:
+{
+  burrow.proj.roles.judge.engine = "auto";
+  burrow.proj.roles.planner.engine = "default";
+  burrow.proj.roles.fix.engine = "none";
+  burrow.proj.roles.empty.engine = "";
+  burrow.proj.roles.unset.engine = null;
+}
+"#;
+    let nix_found = policy::check_nix("modules/sentinel-roles.nix", nix_sentinels);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::RoleEngineOverride; 3],
+        "{nix_found:#?}"
+    );
+
+    let rust_sentinels = r#"
+const JUDGE_ENGINE: &str = "auto";
+fn pick_engine(role: &str) -> &'static str {
+    match role {
+        "judge" => "auto",
+        _ => "default",
+    }
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_sentinels);
+    assert!(kinds(&rust_found).contains(&Kind::FallbackEnginePin));
+    assert!(kinds(&rust_found).contains(&Kind::RoleEngineOverride));
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMQMI): compound Nix RHS expressions
+/// (`if/then/else`, `mkIf`, `mkDefault`, `let/in`, `or`) are inspected for
+/// role engine, effort, and model pins without flagging condition strings.
+#[test]
+fn rejects_compound_nix_rhs_expressions_for_role_engine_model_and_effort() {
+    let nix_compound = r#"
+{ lib, cfg, ... }:
+{
+  burrow.proj.roles.judge.engine = if cfg.useLocal then "local-provider" else "claude";
+  burrow.claude.effort = lib.mkDefault (if cfg.fast then "budget" else "high");
+  burrow.engines.antigravity.defaultEffort = lib.mkIf cfg.enable "budget";
+  burrow.engines.antigravity.defaultModel = let m = "fast-tier"; in m;
+  burrow.claude.api.defaultEffort = cfg.override or "turbo";
+  options.burrow.proj.roles.review.engine = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = if cfg.useLocal then "p1" else "p2";
+  };
+}
+"#;
+    let found = policy::check_nix("modules/compound.nix", nix_compound);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        4,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        4,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+
+    // Condition literal in `if` must not trigger when value branches are variables/null.
+    let nix_clean_cond = r#"
+{ lib, cfg, ... }:
+{
+  burrow.claude.effort = if cfg.mode == "fast" then cfg.effort else null;
+  burrow.engines.antigravity.defaultEffort = lib.mkIf (cfg.mode == "fast") cfg.defaultEffort;
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/clean-cond.nix", nix_clean_cond),
+        vec![]
+    );
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMQMQ): arbitrary plugin-defined effort
+/// labels (e.g. "budget", "turbo") are rejected in Rust fields, fallbacks,
+/// constants, role matches, and Rust/Nix CLI/env strings.
+#[test]
+fn rejects_plugin_defined_effort_labels_in_rust_and_nix() {
+    let rust_custom_effort = r#"
+const DEFAULT_EFFORT: &str = "budget";
+fn apply(choice: &mut Choice, fast: bool, effort: Option<&str>, cmd: &mut std::process::Command) {
+    choice.effort = Some("budget".into());
+    let _e = effort.unwrap_or("budget");
+    choice.default_effort = if fast { Some("turbo".into()) } else { None };
+    cmd.arg("--effort").arg("budget");
+    let mut args: Vec<String> = Vec::new();
+    args.extend(["--effort".into(), "budget".into()]);
+    let _flag = "--effort=budget";
+    cmd.env("CLAUDE_CODE_EFFORT_LEVEL", "budget");
+}
+fn effort_for(role: &str) -> Option<&'static str> {
+    match role {
+        "triage" => Some("budget"),
+        _ => None,
+    }
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_custom_effort);
+    assert!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count()
+            >= 8,
+        "{rust_found:#?}"
+    );
+    assert!(
+        kinds(&rust_found).contains(&Kind::RoleModelOrEffortRule),
+        "{rust_found:#?}"
+    );
+
+    let nix_custom_effort = r#"
+{ ... }:
+{
+  script = ''
+    tool --effort budget
+    CLAUDE_CODE_EFFORT_LEVEL=budget run
+  '';
+}
+"#;
+    let nix_found = policy::check_nix("modules/custom-effort.nix", nix_custom_effort);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::HardcodedEffortPin, Kind::HardcodedEffortPin],
+        "{nix_found:#?}"
+    );
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMcJ4): outer Nix `let` bindings (single,
+/// transitive, nested, conditional, inherited, and attrset-selected) carry into
+/// `in` expressions while respecting shadowing and cycles.
+#[test]
+fn rejects_outer_nix_let_bindings_for_effort_engine_and_model() {
+    let nix_outer_let = r#"
+{ cfg, ... }:
+let
+  pinned = "high";
+  eng = "local-provider";
+  m = "fast-tier";
+  a = "budget";
+  b = a;
+  engine = "inherited-provider";
+  opts = { eff = "turbo"; eng = "selected-provider"; };
+in
+let
+  condEng = if cfg.useLocal then "p1" else "p2";
+in
+{
+  burrow.claude.effort = pinned;
+  burrow.proj.roles.judge.engine = eng;
+  burrow.engines.antigravity.defaultModel = m;
+  burrow.engines.antigravity.defaultEffort = b;
+  burrow.proj.roles.planner.engine = condEng;
+  burrow.proj.roles.fix = { inherit engine; };
+  burrow.claude.api.defaultEffort = opts.eff;
+  burrow.proj.roles.review.engine = opts.eng;
+}
+"#;
+    let found = policy::check_nix("modules/outer-let.nix", nix_outer_let);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        3,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        5,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+
+    // Shadowing an outer literal with a runtime option, or a self-cycle, stays clean.
+    let nix_shadow_and_cycle = r#"
+{ cfg, ... }:
+let
+  pinned = "high";
+  loop = loop;
+in
+let
+  pinned = cfg.effort;
+in
+{
+  burrow.claude.effort = pinned;
+  burrow.engines.antigravity.defaultEffort = loop;
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/shadow-let.nix", nix_shadow_and_cycle),
+        vec![]
+    );
+}
+
+/// Regression test: Rust local `let` and `const` indirections into effort,
+/// model, CLI flags, and role engine fallbacks are rejected while honoring
+/// shadowing and function parameters.
+#[test]
+fn rejects_rust_let_and_const_indirection_pins() {
+    let rust_indirect = r#"
+const PINNED_ENG: &str = "local-provider";
+fn apply(choice: &mut Choice, cmd: &mut std::process::Command) {
+    let pinned = "budget";
+    choice.effort = Some(pinned.into());
+    let a = "fast-tier";
+    let b = a;
+    choice.model = Some(b.to_owned());
+    let eff = "turbo";
+    cmd.arg("--effort").arg(eff);
+}
+fn route_role(cfg: &Config, role: &str, repo: Option<&str>) -> String {
+    let eng = "custom-fallback";
+    let _ = cfg.engine_default(role, repo, eng);
+    cfg.map.get(role).cloned().unwrap_or_else(|| PINNED_ENG.to_owned())
+}
+"#;
+    let found = policy::check_rust("crates/example/src/lib.rs", rust_indirect);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::FallbackEnginePin)
+            .count(),
+        2,
+        "{found:#?}"
+    );
+
+    // Shadowing a literal with a runtime parameter or cyclic binding stays clean.
+    let rust_shadow = r#"
+const PINNED: &str = "budget";
+fn apply(choice: &mut Choice, runtime_val: &str) {
+    let pinned = "budget";
+    let pinned = runtime_val;
+    choice.effort = Some(pinned.into());
+}
+fn param_shadows(choice: &mut Choice, PINNED: &str) {
+    choice.effort = Some(PINNED.into());
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/example/src/lib.rs", rust_shadow),
+        vec![]
+    );
+}
+
+/// Positive Rust cases: protocol dispatch and supported-value validation must pass.
+#[test]
+fn allows_legitimate_rust_dispatch_and_validation() {
+    // 1. Engine protocol dispatch + CLI variable passthrough
+    let dispatch = r#"
+pub fn refused(engine: Engine, last: &Value) -> Option<String> {
+    match engine {
+        Engine::Claude => claude::refused(last),
+        Engine::Codex => codex::refused(last),
+    }
+}
+pub fn conversation_of(engine: &str) -> &str {
+    match engine {
+        "claude" | "claude-api" => "claude",
+        other => other,
+    }
+}
+pub fn build_args(model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(m) = model {
+        args.extend(["--model".into(), m.to_owned()]);
+    }
+    if let Some(e) = effort {
+        args.extend(["--effort".into(), e.to_owned()]);
+    }
+    args
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-proj/src/engine/mod.rs", dispatch),
+        vec![]
+    );
+
+    // 2. Supported-value validation
+    let validation = r#"
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub enum Effort { Low, Medium, High, Xhigh, Max }
+impl Effort {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+fn effort_ok(effort: &str) -> bool {
+    ["low", "medium", "high", "xhigh", "max"].contains(&effort)
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-engine-antigravity/src/config.rs", validation),
+        vec![]
+    );
+}
+
+/// Positive Rust cases: historical pre-engine records, issue-priority defaults,
+/// settings schema defaults, and test fixtures must pass.
+#[test]
+fn allows_legitimate_rust_history_defaults_and_tests() {
+    // Historical pre-engine handoff record & legacy DEFAULT_ENGINE
+    let history = r#"
+pub const DEFAULT_ENGINE: &str = "claude";
+fn engine_name_of(job: &Job, m: u64) -> String {
+    read(&job.turn_file(&m.to_string(), TurnFile::Engine))
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "claude".to_owned())
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-proj/src/engine/handoff.rs", history),
+        vec![]
+    );
+
+    // 4. Issue-priority defaults, UI display labels, & non-engine role check (GitHub commenter)
+    let triage = r#"
+fn triage_priority(raw: Option<String>, role: &str, model: Option<&str>) -> String {
+    let _display = model.unwrap_or("engine's own model");
+    if role == "commenter" {
+        return "low".into();
+    }
+    let _labels = ["priority: high", "priority: medium", "priority: low"];
+    raw.filter(|s| matches!(s.as_str(), "high" | "medium" | "low"))
+        .unwrap_or_else(|| "medium".into())
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-proj/src/inbox/triage.rs", triage),
+        vec![]
+    );
+
+    // 5. Settings schema declared defaults
+    let schema = r##"
+const DEFAULT_ROLE: &str = r#"{"*": {"engine": "claude"}}"#;
+const DEFAULT_OFFERS: &str = r#"{"claude": {"models": [], "efforts": ["low", "medium", "high", "xhigh", "max"]}}"#;
+"##;
+    assert_eq!(
+        policy::check_rust("crates/burrow-settings/src/schema.rs", schema),
+        vec![]
+    );
+
+    // 6. Inline #[cfg(test)] and test files
+    let inline_test = r#"
+pub fn ok() {}
+
+#[cfg(test)]
+mod tests {
+    fn helper(role: &str) -> &'static str {
+        if role == "steward-judged" {
+            return "claude";
+        }
+        "antigravity"
+    }
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-proj/src/engine/mod.rs", inline_test),
+        vec![]
+    );
+    assert_eq!(
+        policy::check_rust(
+            "crates/burrow-proj/tests/fixture.rs",
+            r#"const DEFAULT_EFFORT: &str = "high";"#,
+        ),
+        vec![]
+    );
+}
+
+/// Positive Nix cases: null-default options, examples, enums, runtime variable
+/// passthrough, non-AI hardware attributes, and dotdir tmpfiles rules must pass.
+#[test]
+fn allows_legitimate_nix_options_passthrough_and_non_ai_attrs() {
+    let clean_nix = r#"
+{ lib, config, ... }:
+let
+  cfg = config.burrow.claude;
+  efforts = [ "low" "medium" "high" "xhigh" "max" ];
+in
+{
+  options.burrow = {
+    claude.effort = lib.mkOption {
+      type = lib.types.nullOr (lib.types.enum [ "low" "medium" "high" "xhigh" ]);
+      default = null;
+      example = "high";
+      description = "Passed as effortLevel; null leaves the engine default.";
+    };
+    engines.antigravity = {
+      defaultModel = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Model identifier accepted by `antigravity --model`.";
+      };
+      defaultEffort = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum efforts);
+        default = null;
+      };
+    };
+    ledger.reviewAdapter = lib.mkOption {
+      type = lib.types.enum [ "codex" "conary" ];
+      default = "codex";
+    };
+  };
+  config = {
+    burrow.agents.defaultEngine = lib.mkDefault "claude";
+    burrow.autoland.plugins.judge.role = "judge";
+    burrow.proj.inbox.triage.drain = "claude";
+    managed = lib.optionalAttrs (cfg.effort != null) {
+      effortLevel = cfg.effort;
+    };
+    pluginCfg = {
+      default_model = cfg.defaultModel;
+      default_effort = cfg.defaultEffort;
+    };
+    hardware.sound.model = "alc295";
+  };
+}
+"#;
+    assert_eq!(policy::check_nix("modules/clean.nix", clean_nix), vec![]);
+
+    // Dotfile tmpfiles rule with octal mode beside a dot-prefixed engine dir.
+    let tmpfiles = format!(
+        "{{ ... }}: {{ systemd.tmpfiles.rules = [ \"d ${{home}}/.{} {} dev users -\" ]; }}\n",
+        "gemini", "0755"
+    );
+    assert_eq!(policy::check_nix("modules/tmpfiles.nix", &tmpfiles), vec![]);
+}
+
+/// CLI test: consumer flake invocation, test-path exclusion, and fail-closed errors.
+#[test]
+fn cli_checks_consumer_nix_tree_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("modules")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("modules/machine.nix"),
+        "{ ... }: { burrow.claude.enable = true; }\n",
+    )
+    .unwrap();
+    // Test fixtures under tests/ may pin fixture models/efforts.
+    fs::write(
+        root.join("tests/engines.nix"),
+        "{ ... }: { routing.models.x.effort = \"high\"; }\n",
+    )
+    .unwrap();
+
+    let bin = burrow_test::program!("burrow-house");
+    let ok = Command::new(bin)
+        .args(["role-policy", "--scan", ".", "--test-path", "tests"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("1 files checked"),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+
+    // Adding a tracked effort pin under modules/ fails the CLI check.
+    fs::write(
+        root.join("modules/machine.nix"),
+        "{ ... }: { burrow.claude.effort = \"high\"; }\n",
+    )
+    .unwrap();
+    let bad = Command::new(bin)
+        .args(["role-policy", "--scan", ".", "--test-path", "tests"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("modules/machine.nix:1:"), "{stderr}");
+    assert!(stderr.contains("hardcoded-effort-pin"), "{stderr}");
+
+    // Missing scan path or empty directory fails closed.
+    let empty = tempfile::tempdir().unwrap();
+    let empty_out = Command::new(bin)
+        .args(["role-policy", "--scan", "."])
+        .arg(empty.path())
+        .output()
+        .unwrap();
+    assert!(!empty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_out.stderr).contains("no .rs or .nix files"),
+        "{}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+}
+
+/// Workspace check: all Rust crates under `crates/` must pass `role-policy`.
+#[test]
+fn workspace_crates_have_no_undeclared_role_policy_pins() {
+    let root = burrow_test::manifest_dir!().join("../..");
+    let options = Options {
+        paths: vec!["crates".into()],
+        test_paths: vec!["tests".into()],
+    };
+    let report = policy::check_tree(&root, &options).unwrap();
+    assert!(report.files_checked > 0);
+    assert_eq!(
+        report.findings,
+        vec![],
+        "unexpected role-policy violations in crates/:\n{}",
+        report
+            .findings
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// Regression: Nix `inherit (src) ...;` aliases in `let` and attrsets must resolve
+/// through `src` (including nested/inline attrsets, shadowing, and cycle guards).
+#[test]
+fn rejects_nix_sourced_inherit_bindings_and_guards_cycles() {
+    let let_inherit = r#"
+{ ... }:
+let
+  pins = { x = "budget"; };
+  inherit (pins) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    let f = policy::check_nix("modules/let_inherit.nix", let_inherit);
+    assert!(
+        f.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin via sourced let inherit, got: {f:?}"
+    );
+
+    let nested_and_inline = r#"
+{ ... }:
+let
+  inherit (pins.nested) x;
+  pins = { nested.x = "budget"; };
+  inherit ({ y = "custom-engine"; }) y;
+in {
+  burrow.claude.effort = x;
+  services.burrow.roles.judge = y;
+}
+"#;
+    let f2 = policy::check_nix("modules/nested_inline.nix", nested_and_inline);
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin via nested sourced inherit, got: {f2:?}"
+    );
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected role engine pin via inline sourced inherit, got: {f2:?}"
+    );
+
+    let attrset_inherit = r#"
+{ ... }:
+let
+  pins = { judge = "custom-engine"; };
+in {
+  services.burrow.roles = {
+    inherit (pins) judge;
+  };
+}
+"#;
+    let f3 = policy::check_nix("modules/attr_inherit.nix", attrset_inherit);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected role engine pin via attrset sourced inherit, got: {f3:?}"
+    );
+
+    // Shadowing an outer literal with an opaque runtime source must stay clean.
+    let shadowed = r#"
+{ config, ... }:
+let
+  x = "budget";
+in
+let
+  inherit (config.runtime) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    assert_eq!(policy::check_nix("modules/shadowed.nix", shadowed), vec![]);
+
+    // Cyclic sourced inherits must terminate cleanly without findings.
+    let cyclic = r#"
+{ ... }:
+let
+  a = { inherit (b) x; };
+  b = { inherit (a) x; };
+  inherit (a) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    assert_eq!(policy::check_nix("modules/cyclic.nix", cyclic), vec![]);
+}
+
+/// Regression: neutral-named local helpers returning custom effort labels must
+/// be caught at policy-sensitive call sites (direct, `let`, method, and CLI).
+#[test]
+fn rejects_neutral_helper_calls_for_custom_effort() {
+    let effort_direct_and_let = r#"
+fn label_for(role: &str) -> Option<String> {
+    match role {
+        "judge" => Some("budget".into()),
+        _ => None,
+    }
+}
+fn build(role: &str, choice: &mut Choice) {
+    choice.effort = label_for(role);
+    let e = label_for(role);
+    choice.effort = e;
+}
+"#;
+    let f = policy::check_rust("src/effort_helper.rs", effort_direct_and_let);
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected both direct and let-bound helper effort pins, got: {f:?}"
+    );
+
+    let method_and_cli = r#"
+impl Dispatcher {
+    fn tag(&self, role: &str) -> Option<String> {
+        if role == "judge" {
+            return Some("budget".into());
+        }
+        None
+    }
+    fn run(&self, role: &str, choice: &mut Choice, cmd: &mut Command) {
+        choice.effort = self.tag(role);
+        cmd.arg("--effort").arg(self.tag(role));
+    }
+}
+"#;
+    let f2 = policy::check_rust("src/method_cli.rs", method_and_cli);
+    assert_eq!(
+        f2.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected method and CLI effort pins, got: {f2:?}"
+    );
+}
+
+/// Regression: neutral-named local helpers returning custom model or engine
+/// values are caught symmetrically, while cyclic and dynamic helpers stay clean.
+#[test]
+fn rejects_neutral_helper_calls_for_model_and_engine_and_guards_cycles() {
+    let model_and_engine = r#"
+fn custom_tag(role: &str) -> Option<String> {
+    match role {
+        "judge" => Some("custom-tier".into()),
+        _ => None,
+    }
+}
+fn kind_tag(role: &str) -> String {
+    match role {
+        "judge" => "custom-engine".into(),
+        _ => "other-engine".into(),
+    }
+}
+fn wire(role: &str, cfg: &Config, choice: &mut Choice) {
+    let m = custom_tag(role);
+    choice.model = m;
+    let eng = kind_tag(role);
+    choice.engine = eng;
+    let _ = cfg.engine_default(role, None, kind_tag(role));
+}
+"#;
+    let f3 = policy::check_rust("src/model_engine.rs", model_and_engine);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected model pin via neutral helper, got: {f3:?}"
+    );
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected engine override via neutral helper, got: {f3:?}"
+    );
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::FallbackEnginePin),
+        "expected engine_default fallback pin via neutral helper, got: {f3:?}"
+    );
+
+    // Self-recursive and dynamic helpers must terminate cleanly with zero findings.
+    let clean = r#"
+fn rec(role: &str) -> Option<String> {
+    rec(role)
+}
+fn from_cfg(cfg: &Config, role: &str) -> Result<Option<String>, String> {
+    if role.is_empty() {
+        return Err("missing role".into());
+    }
+    Ok(cfg.roles.get(role).and_then(|r| r.effort.clone()))
+}
+fn wire_clean(cfg: &Config, role: &str, choice: &mut Choice) -> Result<(), String> {
+    choice.effort = rec(role);
+    choice.effort = from_cfg(cfg, role)?;
+    Ok(())
+}
+"#;
+    assert_eq!(policy::check_rust("src/clean_helpers.rs", clean), vec![]);
+}
