@@ -96,6 +96,14 @@ let
     (if on.burrow.settings.effective.conaryd != [ "sam/homelab" ] then "the settings don't know which repos conaryd may have" else null)
     (if flow.serviceConfig.User != on.burrow.ledger.flow.user || driver.serviceConfig.User != on.burrow.ledger.flow.user then "conaryd's flow or burrow-landing runs as someone other than the flow's user" else null)
     (if flow.environment.CONARY_EVENTS_CONFIG != "${on.burrow.stateDir}/landing/conaryd-events.json" then "conaryd doesn't read the events file burrow-landing writes" else null)
+    (if flow.environment.CONARY_CACHE_DIR or null != "${on.burrow.ledger.cacheDir}/flow" || flow.environment.CONARY_INDEX_DIR or null != "${on.burrow.ledger.cacheDir}/flow" then "conaryd's flow doesn't wire its private cache/index directory" else null)
+    (if on.burrow.pipeline.flow.env.CONARY_CACHE_DIR or null != "${on.burrow.ledger.cacheDir}/flow" || on.burrow.pipeline.flow.env.CONARY_INDEX_DIR or null != "${on.burrow.ledger.cacheDir}/flow" then "burrow.pipeline.flow.env doesn't wire the flow's private cache/index directory" else null)
+    (let f = on.systemd.tmpfiles.settings.burrow."${on.burrow.ledger.cacheDir}/flow".d; in
+      if f.mode != "0700" || f.user != on.burrow.user || f.group != on.users.users.${on.burrow.user}.group
+      then "without a controller, the flow cache/index dir isn't 0700 for burrow.user" else null)
+    (let c = controlled [ "sam/homelab" ]; f = c.systemd.tmpfiles.settings.burrow."${c.burrow.ledger.cacheDir}/flow".d; in
+      if f.mode != "0700" || f.user != "conary-flow" || f.group != "conary-flow"
+      then "with a controller, the flow cache/index dir isn't 0700 for controller:controller" else null)
     (if flow.environment.MALLOC_ARENA_MAX or null != "2" then "conaryd's flow keeps an allocator arena for every pass's thread (#1681)" else null)
     (if !(lib.elem given flow.unitConfig.ConditionPathExists) then "conaryd starts with no repo given it, and fails on credentials a machine that gives it none needn't have" else null)
     (if flow.serviceConfig.KillMode != "mixed" then "conaryd's flow doesn't end lingering workers when its service stops" else null)

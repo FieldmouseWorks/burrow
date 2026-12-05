@@ -15,14 +15,6 @@
 #   nix build .#checks.x86_64-linux.landing-flow -L
 { self, pkgs }:
 let
-  # Conary's cn and conaryd, stood in: the build's checks of the files take
-  # anything, and conaryd only has to run.
-  cn = pkgs.runCommand "cn-stand-in" { } ''
-    mkdir -p $out/bin
-    printf '#!/bin/sh\nexit 0\n' > $out/bin/cn
-    printf '#!/bin/sh\nexec sleep infinity\n' > $out/bin/conaryd
-    chmod +x $out/bin/*
-  '';
   repo = "acme/widget";
   state = "/var/lib/burrow";
   landing = "${state}/landing";
@@ -34,7 +26,6 @@ pkgs.testers.runNixOSTest {
     imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     burrow.ledger = {
       enable = true;
-      package = cn;
       owners = [ "acme" ];
       anchorRepo = repo;
       reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
@@ -78,7 +69,11 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     # The ledger set up, as its first sync leaves it: conaryd's other
     # condition met, as it was in the rehearsal's VM.
-    machine.succeed("mkdir -p ${state}/conary && touch ${state}/conary/key.pub")
+    key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    machine.succeed(
+        f"mkdir -p ${state}/conary && echo none >${state}/conary/anchor && echo {key} >${state}/conary/key.pub"
+        " && chown -R dev:users ${state}/conary"
+    )
 
     with subtest("listed but given nothing, conaryd isn't started, and fails on nothing"):
         landing()
@@ -99,6 +94,10 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_unit("conary-flow.service")
         started_on_serial()
         assert record()["owner"] == "conaryd", record()
+        assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "dev users 700"
+        machine.wait_until_succeeds("test -f /var/cache/conary/flow/cache.db", timeout=60)
+        assert machine.succeed("stat -c '%U %F' /var/cache/conary/flow/cache.db").strip() == "dev regular file"
+        assert machine.succeed("stat -c '%U %F' /var/cache/conary/flow/CACHEDIR.TAG").strip() == "dev regular file"
 
     with subtest("a marker gone missing with the repo still given gets conaryd back"):
         # As a deploy from before the marker leaves it: the switch restarts

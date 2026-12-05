@@ -11,13 +11,14 @@
 //! only while its own mode lets someone besides its owner in: a directory
 //! its maker kept private is never opened to anyone, whatever its name.
 //! Conary makes train with no mode of its own, so under the directory's
-//! default entries both writers reach it, and etags 0700, so no one else
-//! does. Any other directory in it (etags, or anything unexpected), or in a
-//! shared directory, is closed to everyone but its owner (no access or
+//! default entries both writers reach it, and any private cache or index
+//! directory (`cache`, `index`, or legacy `etags`) 0700, so no one else
+//! does. Any other directory in it (or in a
+//! shared directory) is closed to everyone but its owner (no access or
 //! default ACL, no permission bit for group or other), so nothing below it
 //! stays reachable however deep it goes without walking deeper; its regular
 //! files name no one and keep no permission bits outside what its owner can
-//! reach, so etags' answers are their owner's alone. Each run checks
+//! reach, so cached answers and index files are their owner's alone. Each run checks
 //! them all, so one a writer was still making when the last run came is
 //! narrowed on the next. It says what the access is, not
 //! what to add to it: no entry names anyone but the controller it has now,
@@ -36,9 +37,9 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
-/// The files Conary's writer opens in place (conary-core's log.rs,
-/// conary-github's bases.rs), which the controller reads and writes. The
-/// anchor and key.pub are renamed in; the key is read only.
+/// The files Conary's writer opens in place (conary-core's log.rs, and
+/// legacy merge-bases retired into `cache.db`), which the controller reads
+/// and writes. The anchor and key.pub are renamed in; the key is read only.
 pub const WRITABLE: [&str; 4] = ["lock", "ops.jsonl", "anchor", "merge-bases"];
 
 /// The directories in the ledger both writers make files in and open them
@@ -251,7 +252,7 @@ fn one(
         _ => {}
     }
     match what {
-        // A directory in the ledger (etags) that took its default entries
+        // A directory in the ledger (`cache`, `index`, legacy `etags`) that took its default entries
         // when it was made gave them to what was made in it, and a writer
         // may still be making more: what it holds is checked on every run,
         // against the directory as it is now its own entries are gone.
@@ -335,7 +336,7 @@ enum What<'a> {
     /// A directory both writers make files in ([`WRITABLE_DIRS`]), and
     /// that lets them.
     SharedDir,
-    /// Any other directory in it (etags), or in one of those.
+    /// Any other directory in it (`cache`, `index`, legacy `etags`), or in one of those.
     Dir,
     /// A file in it, by its name.
     File(&'a [u8]),

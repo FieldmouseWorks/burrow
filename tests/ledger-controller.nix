@@ -189,6 +189,10 @@ pkgs.testers.runNixOSTest {
         on.fail("id -nG dev | grep -w conary-flow")
         assert on.succeed("stat -c '%U %G %a' /var/lib/burrow/flow").strip() == "conary-flow conary-flow 700"
         on.fail("runuser -u dev -- ls /var/lib/burrow/flow")
+        assert on.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "conary-flow conary-flow 700"
+        on.fail("runuser -u dev -- ls /var/cache/conary/flow")
+        assert on.succeed("stat -c '%U %G %a' /var/cache/conary/sync").strip() == "dev users 700"
+        on.fail("runuser -u conary-flow -- ls /var/cache/conary/sync")
         assert on.succeed("stat -c '%U %G %a' /run/conary-producers").strip() == "root conary-flow 710"
 
     with subtest("burrow.user can't open a producer's socket, and a flow worker can"):
@@ -392,6 +396,7 @@ pkgs.testers.runNixOSTest {
         assert on.succeed(f"stat -c %U {ledger}/anchor").strip() == "conary-flow"
         assert on.succeed(f"stat -c %U {ledger}/train/moved-repo.lock").strip() == "conary-flow"
         on.succeed("/run/booted-system/specialisation/moved/bin/switch-to-configuration test")
+        assert on.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "conary-flow2 conary-flow2 700"
         new = on.succeed("id -u conary-flow2").strip()
         assert on.succeed(f"stat -c '%U %a' {ledger}/x {ledger}/train/sub") == "dev 700\ndev 700\n"
         assert on.succeed(f"getfacl -cps {ledger}/x {ledger}/train/sub") == ""
@@ -417,6 +422,7 @@ pkgs.testers.runNixOSTest {
         rerun_access(on)
         on.succeed(f"runuser -u conary-flow2 -- sh -c 'mkdir -p {ledger}/x3/y3 {ledger}/train/sub3/nested3 && echo top3 >{ledger}/x3/y3/f && echo nested3 >{ledger}/train/sub3/nested3/f'")
         on.succeed("/run/booted-system/specialisation/retired/bin/switch-to-configuration test")
+        assert on.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "dev users 700"
         on.succeed("systemctl start burrow-ledger@sam-r.service")
         on.succeed(f"runuser -u dev -- {env} cn train retired-repo dev-retired")
         assert ops(on)[-2:] == [["dev", "sam/r"], ["dev", "dev-retired"]], ops(on)

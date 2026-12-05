@@ -42,13 +42,19 @@ let
   # enter, and checks its peer is the controller too (crates/burrow-producer).
   controller = cfg.controllerUser;
   producers = "/run/conary-producers";
+  # The flow's user and group, and per-consumer rebuildable cache/index dirs.
+  flowUser = if controller == null then user else controller;
+  flowGroup = if controller == null then config.users.users.${user}.group else controller;
+  syncCache = "${cfg.cacheDir}/sync";
+  reuseCache = "${cfg.cacheDir}/gate-reuse";
+  flowCache = "${cfg.cacheDir}/flow";
   # What the controller may do in the ledger (cfg.dir), so the flow signs
   # its ops (train join and leave, evidence) as burrow.user's writers do:
   # POSIX ACLs naming the controller user, never its group, which every
   # producer joins (flow.producer). crates/burrow-ledger-access says which
   # (the key read, the files Conary's writer opens in place written, the
-  # train locks' directory shared unless its owner kept it private, etags
-  # no one's) and sets them whole, so a controller changed or turned off
+  # train locks' directory shared unless its owner kept it private, any
+  # cache/index/legacy etags directory in the ledger no one's) and sets them whole, so a controller changed or turned off
   # keeps nothing. It runs as root in a directory the controller may
   # write, so it pins each entry without following a link and sets it
   # through that alone. Run on each boot and switch (burrow-ledger-access),
@@ -131,6 +137,9 @@ let
   '') + ''
     # What cn is told about the ledger (env, below).
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env)}
+    # Rebuildable cache and index, private to burrow.user's writers.
+    export CONARY_CACHE_DIR=${lib.escapeShellArg syncCache}
+    export CONARY_INDEX_DIR=${lib.escapeShellArg syncCache}
     # And where the flow's pauses are: an undo is refused while the machine
     # or the repo it reverts in is paused, or a pause there can't be read.
     export CONARY_DATA=${lib.escapeShellArg dataDir}
@@ -246,6 +255,17 @@ in
         readable by burrow.user only, and by the flow's controller when there
         is one (`controllerUser`). Persist it if / is ephemeral: a ledger
         whose key is lost stops until the key is put back.
+      '';
+    };
+
+    cacheDir = mkOption {
+      type = types.str;
+      default = "/var/cache/conary";
+      description = ''
+        Root directory for rebuildable, unsnapshotted per-consumer Conary
+        cache (`cache.db`) and index (`ledger-index.db`) directories. Each
+        consumer gets its own private `0700` subdirectory owned by its Unix
+        user so different users never share SQLite WAL `-shm` files.
       '';
     };
 
@@ -458,14 +478,19 @@ in
       type = types.attrsOf types.anything;
       readOnly = true;
       default = {
-        user = if controller == null then user else controller;
+        user = flowUser;
+        group = flowGroup;
+        cache = flowCache;
         # Whom a producer's peer check accepts: the controller, never
         # burrow.user (null with no controller).
         controller = controller;
         # Where producers listen, each in a directory of its own; null
         # with no controller, since a producer would trust burrow.user.
         producers = if controller == null then null else producers;
-        env = lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
+        env = {
+          CONARY_CACHE_DIR = flowCache;
+          CONARY_INDEX_DIR = flowCache;
+        } // lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
         # Where the flow's state is (`CONARY_DATA`, or conaryd's `data`),
         # the flow's user's alone.
         inherit data;
@@ -710,6 +735,11 @@ in
 
     systemd.tmpfiles.settings.burrow = {
       ${config.burrow.stateDir}.d = { mode = "0755"; user = "root"; group = "root"; };
+      # Rebuildable per-consumer caches and ledger indexes: root-owned parent,
+      # private 0700 subdirectories per Unix user so WAL -shm is never shared.
+      ${cfg.cacheDir}.d = { mode = "0755"; user = "root"; group = "root"; };
+      ${syncCache}.d = { mode = "0700"; inherit user; group = config.users.users.${user}.group; };
+      ${flowCache}.d = { mode = "0700"; user = flowUser; group = flowGroup; };
       # With a controller, its mode is set only on creation: a chmod of a
       # directory with an ACL sets its mask, and would take the
       # controller's write away until burrow-ledger-access ran again.
@@ -718,6 +748,8 @@ in
         inherit user; group = config.users.users.${user}.group;
       };
       ${passDir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
+    } // lib.optionalAttrs reuse.enable {
+      ${reuseCache}.d = { mode = "0700"; inherit user; group = config.users.users.${user}.group; };
     } // lib.optionalAttrs (controller != null) {
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
@@ -901,15 +933,22 @@ in
         environment = {
           CONARY_LEDGER = cfg.dir;
           CONARY_SOCKET = socket;
+          # With DynamicUser = true, systemd's CacheDirectory = "conaryd"
+          # makes /var/cache/private/conaryd the real 0700 directory and
+          # /var/cache/conaryd a symlink to it; Conary's index.rs rejects
+          # a symlinked CONARY_INDEX_DIR.
+          CONARY_INDEX_DIR = "/var/cache/private/conaryd";
         };
         serviceConfig = {
           ExecStart = "${cfg.package}/bin/conaryd";
           # It only reads the ledger, which everyone may, so it runs as no one
-          # in particular, can write nothing but its socket's directory, and
-          # reaches nothing but Unix sockets.
+          # in particular, can write nothing but its socket's directory and its
+          # private cache directory, and reaches nothing but Unix sockets.
           DynamicUser = true;
           RuntimeDirectory = "conary";
           RuntimeDirectoryMode = "0755";
+          CacheDirectory = "conaryd";
+          CacheDirectoryMode = "0700";
           # Everyone may connect: the socket is as open as the log it reads.
           # conaryd keeps its start lock to itself.
           UMask = "0000";
@@ -935,16 +974,20 @@ in
           CONARY_LEDGER = cfg.dir;
           CONARY_SOCKET = reuseSocket;
           CONARY_GATE_REUSE_CONFIG = "${reuseConfig}";
+          CONARY_CACHE_DIR = reuseCache;
+          CONARY_INDEX_DIR = reuseCache;
         };
         serviceConfig = {
           ExecStart = "${cfg.package}/bin/conaryd";
           # burrow.user, whose are the ledger's tokens (the App's socket
           # lets only its users ask). It reads the ledger, which everyone
-          # may, and writes nothing but its socket's directory.
+          # may, and writes nothing but its socket's directory and its private
+          # cache/index directory.
           User = user;
           RuntimeDirectory = builtins.baseNameOf (builtins.dirOf reuseSocket);
           RuntimeDirectoryMode = "0700";
           ProtectSystem = "strict";
+          ReadWritePaths = [ reuseCache ];
           # gh's login is in the user's home; the App's tokens aren't.
           ProtectHome = if machineApp == null then "read-only" else true;
           PrivateTmp = true;
