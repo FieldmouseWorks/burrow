@@ -577,3 +577,20 @@ fn pending_work_survives_unreadable_journals_and_odd_ids() {
         assert!(held.join(ADOPTED).exists(), "{broken}");
     }
 }
+
+#[test]
+fn a_full_rewatch_rebuilds_a_watch_file_that_isnt_one() {
+    for broken in ["[]", "{}", r#"{"items": null}"#, "{ not json"] {
+        let tmp = TempDir::new().unwrap();
+        let cfg = fixture(&tmp);
+        job(&cfg, "waiting", "sam/web", Some("undeclared"));
+        assert!(super::super::rewatch(&cfg, &["waiting"]), "{broken}");
+        assert!(is_watched(&cfg, "waiting"), "{broken}");
+        let file = cfg.waits.clone().unwrap();
+        fs::write(&file, broken).unwrap();
+        assert!(rewatch_all(&cfg), "{broken}");
+        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(v["items"].is_object(), "{broken}: {v}");
+        assert!(is_watched(&cfg, "waiting"), "{broken}");
+    }
+}

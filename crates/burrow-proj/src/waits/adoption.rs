@@ -109,7 +109,7 @@ fn local(cfg: &Config) -> io::Result<bool> {
     }
     // Every job the watchdog has now, paused or not, is looked at again:
     // a pause lifted, or a release come, is in no other event.
-    let mut ids: BTreeSet<String> = watched(cfg)?;
+    let mut ids: BTreeSet<String> = to_look_at(cfg)?;
     if let Some(migration) = &migration {
         ids.extend(migration.found.iter().cloned());
     }

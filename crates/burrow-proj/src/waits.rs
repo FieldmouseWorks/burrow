@@ -389,8 +389,8 @@ const LEGACY: &str = ".waits";
 
 /// The jobs the watch file names, paused or not, and any a proj from
 /// before kept a file of its own for that no publication has folded in
-/// yet: what a pass that keeps jobs (prune, the live index) counts as the
-/// watchdog's. An error when one that would say can't be read.
+/// yet: what prune counts as the watchdog's, keeping every job when this
+/// can't say. An error when one that would say can't be read.
 pub(crate) fn watched(cfg: &Config) -> io::Result<BTreeSet<String>> {
     let mut ids = legacy(cfg)?;
     if let Some(file) = &cfg.waits
@@ -399,6 +399,22 @@ pub(crate) fn watched(cfg: &Config) -> io::Result<BTreeSet<String>> {
         ids.extend(items.into_keys());
     }
     Ok(ids)
+}
+
+/// The jobs a pass looks at again for what the watchdog has (the live
+/// index, a full rewatch): [`watched`], or every job there is when the
+/// watch file isn't one, so the pass goes on to [`publish`], which
+/// rebuilds it, rather than stopping at it. Any other error stops it.
+pub(crate) fn to_look_at(cfg: &Config) -> io::Result<BTreeSet<String>> {
+    match watched(cfg) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            eprintln!("proj: {e}; every job is looked at until it's rebuilt");
+            let mut ids = legacy(cfg)?;
+            ids.extend(crate::watch::job_ids(cfg)?);
+            Ok(ids)
+        }
+        read => read,
+    }
 }
 
 /// The watch file's items by job, as written; None when there's none yet.

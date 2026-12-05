@@ -127,7 +127,8 @@ pub(crate) fn indexed(cfg: &Config) -> io::Result<Option<Vec<String>>> {
 /// Every job a pass looks at, given the job units `up`: the index (seeded
 /// first if it isn't for this proj and boot), the jobs whose units are up, and those the
 /// watchdog's waits and the queue name, which a proj from before the index
-/// kept too.
+/// kept too. Every folder while the watch file isn't one: the pass that
+/// looks at them ends in a full rewatch, which rebuilds it.
 pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTreeSet<String>> {
     if indexed(cfg)?.is_none() {
         seed(cfg, up)?;
@@ -137,7 +138,11 @@ pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTree
         .into_iter()
         .collect();
     ids.extend(up.iter().filter_map(|u| unit_job(u)));
-    ids.extend(crate::waits::watched(cfg)?.into_iter().filter(|n| named(n)));
+    ids.extend(
+        crate::waits::to_look_at(cfg)?
+            .into_iter()
+            .filter(|n| named(n)),
+    );
     ids.extend(
         names(&cfg.jobs.join(".queue"))?
             .into_iter()
@@ -271,6 +276,26 @@ mod tests {
                 "watched"
             ]
         );
+    }
+
+    #[test]
+    fn a_watch_file_that_isnt_one_has_every_job_looked_at() {
+        for broken in ["[]", "{}", r#"{"items": null}"#, "{ not json"] {
+            let (_tmp, mut cfg) = rig();
+            fs::create_dir_all(cfg.jobs.join(DIR)).unwrap();
+            fs::write(cfg.jobs.join(SEEDED), seeded_for(&cfg)).unwrap();
+            fs::write(cfg.jobs.join(DIR).join("parked"), "").unwrap();
+            // Settled as far as the index knows; only the watch file named it.
+            fs::create_dir_all(cfg.jobs.join("watched")).unwrap();
+            let file = cfg.jobs.join("../waits.json");
+            cfg.waits = Some(file.clone());
+            fs::write(&file, broken).unwrap();
+            let got: Vec<_> = candidates(&cfg, &HashSet::new())
+                .unwrap_or_else(|e| panic!("{broken}: {e}"))
+                .into_iter()
+                .collect();
+            assert_eq!(got, ["parked", "watched"], "{broken}");
+        }
     }
 
     #[test]
