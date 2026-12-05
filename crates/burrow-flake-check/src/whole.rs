@@ -32,7 +32,19 @@ fn read(stdout: &[u8], names: usize) -> Option<Vec<Option<String>>> {
     let got: Vec<Option<String>> = serde_json::from_slice(stdout).ok()?;
     (got.len() == names).then_some(got)
 }
-const WHOLE_BATCH: usize = 24;
+const WHOLE_BATCH: usize = 16;
+/// Smallest batch size eligible to split in half after a memory-pressure stop:
+/// every resulting sub-batch evaluates at least 2 checks, while smaller chunks
+/// fall back directly to per-check evaluation (`apart`).
+const MIN_SPLIT_BATCH: usize = 4;
+
+fn is_memory_stop(msg: &str) -> bool {
+    msg.contains("ran short of memory")
+}
+
+fn is_admission_abort(msg: &str) -> bool {
+    msg.contains("reserve") || msg.contains("memory limit is unknown")
+}
 
 fn print_batch_fallback(total: usize, idx: usize, at: &str, count: usize, why: &str) {
     if total == 1 {
@@ -45,11 +57,26 @@ fn print_batch_fallback(total: usize, idx: usize, at: &str, count: usize, why: &
     }
 }
 
+fn print_batch_split(total: usize, idx: usize, at: &str, left: usize, right: usize) {
+    let count = left + right;
+    if total == 1 {
+        println!(
+            "the checks ran short of memory in {at} ({count} checks): splitting into {left} + {right}"
+        );
+    } else {
+        println!(
+            "batch {}/{total} ran short of memory in {at} ({count} checks): splitting into {left} + {right}",
+            idx + 1
+        );
+    }
+}
+
 /// Each of `names`' derivation in `tree`, evaluated in batches of at most
 /// [`WHOLE_BATCH`] checks so a single `nix eval` never accumulates all checks'
-/// NixOS evaluations before finishing: `None` for a check or batch it couldn't
-/// give, to be evaluated apart. Returns the derivations alongside whether at
-/// least one bulk batch succeeded.
+/// NixOS evaluations before finishing: a batch stopped for memory pressure is
+/// binary-split in half down to [`MIN_SPLIT_BATCH`] before falling back to
+/// `None` (evaluated apart). Returns the derivations alongside whether at
+/// least one bulk batch or sub-batch succeeded.
 pub(super) fn drvs(system: &str, tree: &Path, names: &[String]) -> (Vec<Option<String>>, bool) {
     drvs_batched(system, tree, names, WHOLE_BATCH)
 }
@@ -60,18 +87,10 @@ fn drvs_batched(
     names: &[String],
     batch_size: usize,
 ) -> (Vec<Option<String>>, bool) {
-    if names.is_empty() {
-        return (Vec::new(), true);
-    }
     let at = tree
         .file_name()
         .map_or_else(|| s(tree).to_owned(), |n| n.to_string_lossy().into_owned());
-    let started = Instant::now();
-    let mut out = Vec::with_capacity(names.len());
-    let mut any_bulk_ok = false;
-    let chunks: Vec<&[String]> = names.chunks(batch_size.max(1)).collect();
-    let total = chunks.len();
-    for (idx, chunk) in chunks.iter().enumerate() {
+    eval_chunks_with(names, batch_size, &at, |chunk, label| {
         let mut c = cmd(
             "nix",
             &[
@@ -86,39 +105,97 @@ fn drvs_batched(
             ],
         );
         c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, chunk)]);
-        let label = if total == 1 {
-            format!("all {} checks' evaluation in {at}", chunk.len())
-        } else {
-            format!(
-                "batch {}/{total} ({} checks) evaluation in {at}",
-                idx + 1,
-                chunk.len()
-            )
-        };
-        match memory::guarded(c, &label) {
-            Ok(o) if o.status.success() => {
-                if let Some(got) = read(&o.stdout, chunk.len()) {
-                    any_bulk_ok = true;
-                    out.extend(got);
-                    continue;
+        memory::guarded(c, label)
+    })
+}
+
+enum ChunkOutcome {
+    Continue,
+    AbortAll,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk(
+    chunk: &[String],
+    total: usize,
+    idx: usize,
+    at: &str,
+    out: &mut Vec<Option<String>>,
+    any_bulk_ok: &mut bool,
+    eval: &mut impl FnMut(&[String], &str) -> Result<Output>,
+) -> ChunkOutcome {
+    let label = if total == 1 {
+        format!("all {} checks' evaluation in {at}", chunk.len())
+    } else {
+        format!(
+            "batch {}/{total} ({} checks) evaluation in {at}",
+            idx + 1,
+            chunk.len()
+        )
+    };
+    match eval(chunk, &label) {
+        Ok(o) if o.status.success() => {
+            if let Some(got) = read(&o.stdout, chunk.len()) {
+                *any_bulk_ok = true;
+                out.extend(got);
+                return ChunkOutcome::Continue;
+            }
+            print_batch_fallback(total, idx, at, chunk.len(), &o.status.to_string());
+            out.extend(std::iter::repeat_n(None, chunk.len()));
+            ChunkOutcome::Continue
+        }
+        Ok(o) => {
+            print_batch_fallback(total, idx, at, chunk.len(), &o.status.to_string());
+            classify::errors(&o.stderr);
+            out.extend(std::iter::repeat_n(None, chunk.len()));
+            ChunkOutcome::Continue
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if is_admission_abort(&msg) {
+                print_batch_fallback(total, idx, at, chunk.len(), &msg);
+                out.extend(std::iter::repeat_n(None, chunk.len()));
+                return ChunkOutcome::AbortAll;
+            }
+            if is_memory_stop(&msg) && chunk.len() >= MIN_SPLIT_BATCH {
+                let mid = chunk.len() / 2;
+                print_batch_split(total, idx, at, mid, chunk.len() - mid);
+                if matches!(
+                    eval_chunk(&chunk[..mid], total, idx, at, out, any_bulk_ok, eval),
+                    ChunkOutcome::AbortAll
+                ) {
+                    return ChunkOutcome::AbortAll;
                 }
-                print_batch_fallback(total, idx, &at, chunk.len(), &o.status.to_string());
-                out.extend(std::iter::repeat_n(None, chunk.len()));
+                return eval_chunk(&chunk[mid..], total, idx, at, out, any_bulk_ok, eval);
             }
-            Ok(o) => {
-                print_batch_fallback(total, idx, &at, chunk.len(), &o.status.to_string());
-                classify::errors(&o.stderr);
-                out.extend(std::iter::repeat_n(None, chunk.len()));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                print_batch_fallback(total, idx, &at, chunk.len(), &msg);
-                out.extend(std::iter::repeat_n(None, chunk.len()));
-                if msg.contains("reserve") || msg.contains("memory limit is unknown") {
-                    out.resize(names.len(), None);
-                    break;
-                }
-            }
+            print_batch_fallback(total, idx, at, chunk.len(), &msg);
+            out.extend(std::iter::repeat_n(None, chunk.len()));
+            ChunkOutcome::Continue
+        }
+    }
+}
+
+fn eval_chunks_with(
+    names: &[String],
+    batch_size: usize,
+    at: &str,
+    mut eval: impl FnMut(&[String], &str) -> Result<Output>,
+) -> (Vec<Option<String>>, bool) {
+    if names.is_empty() {
+        return (Vec::new(), true);
+    }
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(names.len());
+    let mut any_bulk_ok = false;
+    let chunks: Vec<&[String]> = names.chunks(batch_size.max(1)).collect();
+    let total = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if matches!(
+            eval_chunk(chunk, total, idx, at, &mut out, &mut any_bulk_ok, &mut eval),
+            ChunkOutcome::AbortAll
+        ) {
+            out.resize(names.len(), None);
+            break;
         }
     }
     if any_bulk_ok {
@@ -245,5 +322,161 @@ mod tests {
         let large = vec!["a".to_owned(); WHOLE_BATCH * 3 + 5];
         let sizes: Vec<usize> = large.chunks(WHOLE_BATCH).map(<[String]>::len).collect();
         assert_eq!(sizes, [WHOLE_BATCH, WHOLE_BATCH, WHOLE_BATCH, 5]);
+    }
+
+    fn ok_drvs(chunk: &[String]) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        let drvs: Vec<String> = chunk
+            .iter()
+            .map(|n| format!("/nix/store/{n}.drv"))
+            .collect();
+        Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: serde_json::to_vec(&drvs).unwrap(),
+            stderr: Vec::new(),
+        }
+    }
+
+    fn failed_status() -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn memory_pressure_splits_batch_in_half_and_preserves_order() {
+        let names: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 16, "base", |chunk, label| {
+            calls.push(chunk.len());
+            if chunk.len() > 8 {
+                Err(err(format!(
+                    "{label} was stopped: the job ran short of memory"
+                )))
+            } else {
+                Ok(ok_drvs(chunk))
+            }
+        });
+        assert!(any_ok);
+        assert_eq!(calls, [16, 8, 8]);
+        let expected: Vec<Option<String>> = (0..16)
+            .map(|i| Some(format!("/nix/store/c{i}.drv")))
+            .collect();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn recursive_split_isolates_heavy_pair_without_falling_back_whole_batch() {
+        let names: Vec<String> = (0..8)
+            .map(|i| {
+                if i == 7 {
+                    "heavy".to_owned()
+                } else {
+                    format!("c{i}")
+                }
+            })
+            .collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 8, "base", |chunk, label| {
+            calls.push(chunk.len());
+            if chunk.iter().any(|n| n == "heavy") {
+                Err(err(format!(
+                    "{label} was stopped: the job ran short of memory"
+                )))
+            } else {
+                Ok(ok_drvs(chunk))
+            }
+        });
+        assert!(any_ok);
+        // 8 -> [4 (ok), 4 (oom -> [2 (ok), 2 (oom -> apart)])]
+        assert_eq!(calls, [8, 4, 4, 2, 2]);
+        assert_eq!(
+            out,
+            vec![
+                Some("/nix/store/c0.drv".into()),
+                Some("/nix/store/c1.drv".into()),
+                Some("/nix/store/c2.drv".into()),
+                Some("/nix/store/c3.drv".into()),
+                Some("/nix/store/c4.drv".into()),
+                Some("/nix/store/c5.drv".into()),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn reserve_error_aborts_remaining_batches_without_splitting() {
+        let names: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 8, "base", |chunk, _| {
+            calls.push(chunk.len());
+            Err(err("2G free, under 4G reserve: skipping bulk eval"))
+        });
+        assert!(!any_ok);
+        assert_eq!(calls, [8]);
+        assert_eq!(out, vec![None; 16]);
+    }
+
+    #[test]
+    fn non_memory_eval_error_falls_back_without_splitting() {
+        let names: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 8, "base", |chunk, _| {
+            calls.push(chunk.len());
+            Ok(failed_status())
+        });
+        assert!(!any_ok);
+        assert_eq!(calls, [8]);
+        assert_eq!(out, vec![None; 8]);
+    }
+
+    #[test]
+    fn all_subbatches_oom_returns_bulk_false() {
+        let names: Vec<String> = (0..4).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 4, "base", |chunk, label| {
+            calls.push(chunk.len());
+            Err(err(format!(
+                "{label} was stopped: the job ran short of memory"
+            )))
+        });
+        assert!(!any_ok);
+        assert_eq!(calls, [4, 2, 2]);
+        assert_eq!(out, vec![None; 4]);
+    }
+
+    #[test]
+    fn reserve_abort_mid_split_preserves_prior_results_and_pads_remaining() {
+        let names: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let (out, any_ok) = eval_chunks_with(&names, 8, "base", |chunk, label| {
+            calls.push(chunk.len());
+            if chunk.len() == 8 {
+                Err(err(format!(
+                    "{label} was stopped: the job ran short of memory"
+                )))
+            } else if chunk[0] == "c0" {
+                Ok(ok_drvs(chunk))
+            } else {
+                Err(err("2G free, under 4G reserve: skipping bulk eval"))
+            }
+        });
+        assert!(any_ok);
+        assert_eq!(calls, [8, 4, 4]);
+        assert_eq!(out.len(), 12);
+        for (i, slot) in out.iter().enumerate() {
+            if i < 4 {
+                assert_eq!(
+                    slot.as_deref(),
+                    Some(format!("/nix/store/c{i}.drv").as_str())
+                );
+            } else {
+                assert!(slot.is_none(), "slot {i} should be None: {slot:?}");
+            }
+        }
     }
 }
