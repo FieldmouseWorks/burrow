@@ -26,6 +26,7 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    pub context_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub model: Option<String>,
@@ -37,6 +38,7 @@ impl Usage {
             && self.output_tokens.is_none()
             && self.cache_read_tokens.is_none()
             && self.cache_write_tokens.is_none()
+            && self.context_tokens.is_none()
             && self.total_tokens.is_none()
             && self.cost_usd.is_none()
             && self.model.is_none()
@@ -54,6 +56,9 @@ impl Usage {
         }
         if other.cache_write_tokens.is_some() {
             self.cache_write_tokens = other.cache_write_tokens;
+        }
+        if other.context_tokens.is_some() {
+            self.context_tokens = other.context_tokens;
         }
         if other.total_tokens.is_some() {
             self.total_tokens = other.total_tokens;
@@ -754,6 +759,7 @@ fn parse_usage_object(obj: &Value) -> Usage {
         "cache_write_tokens",
         "cacheCreationInputTokens",
     ]);
+    let context_tokens = u64_of(&["context_tokens", "contextTokens", "current_context_tokens"]);
     let total_tokens =
         u64_of(&["total_tokens", "totalTokens", "totalTokenCount"]).or_else(|| {
             match (input_tokens, output_tokens) {
@@ -771,6 +777,7 @@ fn parse_usage_object(obj: &Value) -> Usage {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        context_tokens,
         total_tokens,
         cost_usd,
         model: None,

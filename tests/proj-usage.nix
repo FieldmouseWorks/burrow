@@ -114,11 +114,20 @@ import ./proj/test.nix { inherit self pkgs; } "proj-usage" ''
       told = machine.succeed("cat /tmp/told-spent")
       assert "so this turn carries on on claude-api" in told and "weekly allowance" in told, told
       args = machine.succeed("cat /tmp/spent-args")
-      for given in ("--resume spent", "--model api-model", "--effort high", "--max-budget-usd 10.000000"):
+      # Daily credit grant is $10 ($20 / 2 days), clamped by burrow.proj.budgets.turnCostUsd ($3).
+      for given in ("--resume spent", "--model api-model", "--effort high", "--max-budget-usd 3.000000"):
           assert given in args, (given, args)
       assert machine.succeed("cat /tmp/spent-key").strip() != "none"
       # The subscription is still out: its hold stays.
       assert "until" in proj("usage"), proj("usage")
+      # A tighter credit grant ($4 / 2 days = $2) still clamps below turnCostUsd ($3).
+      proj("usage back")
+      machine.succeed("sleep 2 && rm -f /tmp/told-spent /tmp/spent-args /tmp/spent-key")
+      door(f"credit 4 {renews} 200 0")
+      c = proj("run web spent")
+      machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
+      args = machine.succeed("cat /tmp/spent-args")
+      assert "--max-budget-usd 2.000000" in args, args
       # Usage back: the next turn is the subscription's, on no key.
       machine.succeed("rm /tmp/spent /tmp/spent-key")
       proj("usage back")

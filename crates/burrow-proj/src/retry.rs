@@ -130,7 +130,10 @@ impl Checkpoint {
         };
         loop {
             let held = job.lock()?;
-            if job.turns().as_deref() != Some(n) || crate::record::stopped(job, n) {
+            if job.turns().as_deref() != Some(n)
+                || crate::record::stopped(job, n)
+                || crate::budget::is_capped(job)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "retry was cancelled or superseded",
@@ -156,6 +159,7 @@ impl Checkpoint {
         let _job = job.lock()?;
         if job.turns().as_deref() != Some(n)
             || crate::record::stopped(job, n)
+            || crate::budget::is_capped(job)
             || !crate::record::transferring(job, n)
         {
             return Err(io::Error::new(
@@ -226,6 +230,7 @@ pub(crate) fn admission(cfg: &Config) -> io::Result<Vec<(String, String, i64)>> 
         let Some(n) = job.turns() else { continue };
         if crate::policy::denied(&job)
             || crate::policy::parked(&job)
+            || crate::budget::is_capped(&job)
             || !job.retry_pending(&n)
             || crate::record::unstuck(&job)
         {

@@ -68,6 +68,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         let stopped = job
             .turns()
             .is_some_and(|n| crate::record::stopped(&job, &n));
+        let capped = crate::budget::is_capped(&job);
         let paused = crate::policy::parked(&job) || crate::inbox::job_paused(cfg, &id);
         {
             let _held = job
@@ -78,7 +79,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                 retry.push((String::new(), now() + RETRY));
                 continue 'jobs;
             }
-            if !paused && !stopped {
+            if !paused && !stopped && !capped {
                 // Commit recovered asks and one-way upgrades before an old
                 // reversible deadline can execute, and before visibility and
                 // durable notification processing below.
@@ -126,9 +127,17 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                     retry.push((String::new(), now() + RETRY));
                 }
             }
+            match crate::budget::report::deliver_standalone(cfg, &job) {
+                Ok(true) => (),
+                Ok(false) => retry.push((String::new(), now() + RETRY)),
+                Err(e) => {
+                    eprintln!("proj budget report: {e}");
+                    retry.push((String::new(), now() + RETRY));
+                }
+            }
             drop(held);
         }
-        if stopped {
+        if stopped || capped {
             continue;
         }
         // Pausing stops automatic turns, not question reconciliation or

@@ -94,6 +94,16 @@ let
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
     usagePaid = cfg.usage.paid;
     usageTrickle = cfg.usageTrickle;
+    budgets = {
+      inherit (cfg.budgets)
+        sessionContextTokens
+        turnCostUsd
+        jobCostUsd
+        unavailableTelemetry
+        pricing
+        reportRepo
+        ;
+    };
     pruneAfterDays = cfg.pruneAfterDays;
     inherit oldConfig;
     # A path, not the file: the flake's values include ones that run proj
@@ -204,6 +214,7 @@ in
     { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
     { key = "burrow/probe"; imports = [ (import ./probe.nix inputs) ]; }
     (import ./proj/scratch.nix inputs)
+    ./proj/budgets.nix
     # Who Renovate is: its App (updates.renovate.app) is one of the settings
     # this module renders for `proj settings show` (settings/tracked.nix),
     # and its default is derived, so it has to be here with proj alone too.

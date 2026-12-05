@@ -165,6 +165,7 @@ impl Job<'_> {
             && self.state() == "failed"
             && !filled(&self.turn_marker(n, TurnMarker::Outcome))
             && !stopped(self, n)
+            && !crate::budget::is_capped(self)
             && Request::load(self).is_ok_and(|r| r.agent.is_none())
             && crate::engine::stream_names_session(&self.turn_file(n, TurnFile::Jsonl), 0)
             && last_result(&self.turn_file(n, TurnFile::Jsonl), 0).is_none()

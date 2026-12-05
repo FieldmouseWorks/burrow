@@ -100,6 +100,7 @@ fn start_with(
     let job = Job::new(cfg, id);
     crate::inbox::enrollment::admit(&job)?;
     crate::planning::admit(&job)?;
+    crate::budget::admit(&job)?;
     let unit = job.unit();
     if job
         .turns()
@@ -318,6 +319,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     // writes its own to await.next, and await only once it ends; how it says
     // it ends goes to end.next.
     if !crate::record::transferring(&job, &n) {
+        crate::budget::snapshot_prior_awaits(&job);
         crate::ask::clear_declaration(&job).map_err(|e| Fail::new(1, e))?;
         let _ = crate::record::mark(&job, Marker::Await).remove();
         let _ = crate::record::mark(&job, Marker::AwaitNews).remove();
@@ -327,6 +329,18 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         serde_json::from_str::<crate::github_quota::Pending>(&text).map_or(true, |p| p.turn != n)
     }) {
         let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
+    }
+    match crate::budget::cap_checked(&job) {
+        Ok(Some(cap)) => {
+            outcome(&format!("budget cap exceeded: {}", cap.breach.summary));
+            return Err(Fail::quiet(1));
+        }
+        Err(e) => {
+            let msg = format!("budget cap exceeded (budget-cap state unreadable: {e})");
+            outcome(&msg);
+            return Err(Fail::new(1, msg));
+        }
+        Ok(None) => {}
     }
     let retry =
         crate::retry::Checkpoint::load(&job, &n).map_err(|e| Fail::new(1, e.to_string()))?;
@@ -542,6 +556,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         );
         Ok(Some((next, same_conv)))
     };
+    let mut budget_trigger: Option<crate::budget::CapTrigger> = None;
     let (last, mut rc) = loop {
         // Where this run's stream starts: an earlier run's answer isn't its.
         let from = fs::metadata(&stream).map_or(0, |m| m.len());
@@ -562,7 +577,20 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                 break (None, 1);
             }
         };
-        let (run, cut, ran) = match engine::spawn(
+        let run_budget_micros = match crate::budget::check_before_run(
+            cfg,
+            &job,
+            &n,
+            &choice.engine,
+            choice.model.clone(),
+        ) {
+            Ok(micros) => micros,
+            Err(trigger) => {
+                budget_trigger = Some(trigger);
+                break (None, 1);
+            }
+        };
+        let (run, cut, ran, live_trigger) = match engine::spawn_with_budget(
             cfg,
             &job,
             &n,
@@ -572,10 +600,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             must,
             &app_env,
             &choice,
+            run_budget_micros,
         ) {
             Ok(mut running) => {
                 let child = running.child.take().expect("plugin child spawned");
-                let (status, cut) = Run {
+                let (status, cut, live_trigger) = Run {
                     cfg,
                     job: &job,
                     n: &n,
@@ -583,9 +612,14 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     waitdir: &waitdir,
                     quiet,
                 }
-                .watch(child, from);
+                .watch(child, from, choice.model.as_deref());
                 drop(bridge);
-                (running.finish(status, cut, cfg, &job, &n, from), cut, true)
+                (
+                    running.finish(status, cut, cfg, &job, &n, from),
+                    cut,
+                    true,
+                    live_trigger,
+                )
             }
             // Refused before it started: nothing ran, and the route takes
             // the turn on as it does a run the plugin refused.
@@ -596,7 +630,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     refusal: Some(refusal),
                     rc: 1,
                 };
-                (run, false, false)
+                (run, false, false, None)
             }
             Err(SpawnError::Failed(e)) => {
                 drop(bridge);
@@ -606,6 +640,20 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         };
         let rc = run.rc;
         let last = run.last;
+        let native_budget = run
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.kind == RefusalKind::BudgetExhausted)
+            && !cfg.uses_credit_meter(&choice.engine);
+        let cap_trigger = live_trigger
+            .or_else(|| crate::budget::evaluate_after_run(cfg, &job, &n, native_budget));
+        if let Some(trigger) = cap_trigger {
+            budget_trigger = Some(trigger);
+            if let Some(a) = agent.as_deref() {
+                let _ = stopped("agent", a);
+            }
+            break (None, 1);
+        }
         let oomed = oom_kills() > ooms;
         let declaration_error = agent
             .as_deref()
@@ -654,7 +702,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     );
                     continue;
                 }
-                record_turn_usage(&job, &n, &choice, started);
+                crate::budget::record_turn_usage(&job, &n, &choice, started);
                 return Err(turn_refused(&job, &n, &refusal.reason, &outcome));
             }
             Some(refusal) if !refusal.kind.holds_the_engine() => {
@@ -705,12 +753,12 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     );
                     break (Some(answered), 0);
                 }
-                record_turn_usage(&job, &n, &choice, started);
+                crate::budget::record_turn_usage(&job, &n, &choice, started);
                 return Err(turn_refused(&job, &n, &refusal.reason, &outcome));
             }
             Some(refusal) => {
                 if refusal.kind == RefusalKind::LoginExpired && agent.is_some() {
-                    record_turn_usage(&job, &n, &choice, started);
+                    crate::budget::record_turn_usage(&job, &n, &choice, started);
                     let msg = usage::login::sandbox_message(&choice.engine);
                     let _ = crate::state_reads::write(
                         job.turn_file(&n, TurnFile::Result),
@@ -829,11 +877,16 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     };
     // Record normalized per-run usage/cost metadata at turn end so
     // `burrow-probe` and `burrow-dashboard` read one engine-agnostic format.
-    record_turn_usage(&job, &n, &choice, now());
+    crate::budget::record_turn_usage(&job, &n, &choice, now());
     // The turn ends as its last run did; its answer is every run's.
     let text = answer(&stream);
     if !text.is_empty() {
         let _ = crate::state_reads::write(job.turn_file(&n, TurnFile::Result), format!("{text}\n"));
+    }
+    match crate::budget::finalize_capped_turn(cfg, &job, &n, budget_trigger, &outcome) {
+        Ok(true) => return Err(Fail::quiet(1)),
+        Ok(false) => {}
+        Err(e) => return Err(Fail::new(1, e)),
     }
     if let Some(last) = last {
         rc = 0;
@@ -870,6 +923,9 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             // Swapped in whole, so _watch never reads half of it.
             let _ = crate::record::mark(&job, Marker::Await).write(&kept);
         }
+        if done && end == "done" {
+            crate::budget::clear_prior_awaits(&job);
+        }
         for f in [JobFile::AwaitNext, JobFile::EndNext] {
             let _ = crate::state_reads::remove(job.file(f));
         }
@@ -885,36 +941,6 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     match rc {
         0 => Ok(()),
         rc => Err(Fail::quiet(u8::try_from(rc).unwrap_or(1))),
-    }
-}
-
-/// Write normalized per-run usage/cost metadata (`<N>.usage.json`) for this turn.
-fn record_turn_usage(job: &Job, n: &str, choice: &engine::Choice, fallback_started: i64) {
-    let Ok(turn_num) = n.parse::<u64>() else {
-        return;
-    };
-    let stream = job.turn_file(n, TurnFile::Jsonl);
-    if fs::metadata(&stream).map_or(true, |m| m.len() == 0) {
-        return;
-    }
-    match burrow_probe::usage_record::TurnUsage::from_job_turn(
-        &job.dir,
-        job.id,
-        turn_num,
-        &choice.engine,
-        choice.model.clone(),
-        fallback_started,
-    ) {
-        Ok(record) if !record.runs.is_empty() => {
-            if let Ok(json) = serde_json::to_string(&record) {
-                let _ = crate::state_reads::write(
-                    job.turn_file(n, TurnFile::Usage),
-                    format!("{json}\n"),
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("proj: couldn't record turn {n} normalized usage: {e}"),
     }
 }
 
