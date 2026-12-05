@@ -93,7 +93,7 @@ what depends on it).
 
 | Subsystem | Target crate | Today's crates in it | What the fold does |
 |---|---|---|---|
-| S2 | `burrow-producer` | `burrow-producer`, `burrow-brief` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/` |
+| S2 | `burrow-producer` | `burrow-producer`, `burrow-brief` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/`; the producers' bare mirrors (`mirror`) |
 | S2 | `burrow-proof` | `burrow-proof` | the producer's prepare and prove (steward-era CLI deleted) |
 | S2 | `burrow-judge` | `burrow-judge`, `burrow-reviewer` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
 | S2 | `burrow-fix` | `burrow-fix`, `burrow-review-ask` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
@@ -143,7 +143,7 @@ Conary keeps its five crates (`cn`, `conary-core`, `conary-github`,
 | Review protocol and its parser | Conary's review markers and `Severity` | retyped markers and severities in the reviewer; upkeep's review parser |
 | Durable writes and locks | Conary's whole-file write; `burrow-process`'s synced write and bounded flock | every helper that renames without syncing, every sleep-and-retry lock |
 | HTTP and environment scrub | one client per side, one scrub list | hand-rolled HTTP clients; divergent scrub lists |
-| Bare git mirrors | one mirror module, flocked per repo, with a bounded fetch and ref expiry | the separate copies in proof, judge and upkeep |
+| Bare git mirrors | `burrow-producer`'s `mirror`: flocked per repo across processes, made whole or not at all, a bounded fetch, refs held by leases and the rest expired; its `mirror_owner` test holds every other crate to it | the separate copies in proof, judge, the reviewer and upkeep (gone, burrow#1606) |
 | Resource admission | S3: one machine-wide count of slots and evaluations | the gate's own memory sizing; unslotted toplevel, judge, repack, advisory and Renovate work |
 | Ledger layout | Conary's reader, socket and `cn` | a second list of Conary's directories |
 | Pause and stop | S4's level plus per-repo pause; the flow's pause file rendered from them | a hold file outside the flake; stopping units by hand as a way to pause; a second independent pause |

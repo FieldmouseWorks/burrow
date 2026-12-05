@@ -1,41 +1,37 @@
-//! Prepare an isolated read-only look tree from a shared bare mirror:
-//! bare mirror init & bounded fetch with temp-ref cleanup, secret redaction
-//! via a temporary git index, symlink & LFS-smudge safety on checkout,
-//! optional `fix.diff` for pass-2 reviews, and base-commit `AGENTS.md`
-//! extraction (never reading the PR head's own copy).
+//! Prepare an isolated read-only look tree from the repo's bare mirror
+//! (burrow-producer's [`Mirror`], which makes and fetches it and holds the
+//! look's refs in it by a lease): secret redaction via a temporary git
+//! index, symlink & LFS-smudge safety on checkout, optional `fix.diff` for
+//! pass-2 reviews, and base-commit `AGENTS.md` extraction (never reading the
+//! PR head's own copy).
 
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use burrow_process::lock::open_exclusive;
 use burrow_process::output_unless;
+use burrow_producer::mirror::{Lease, Mirror, Want};
 
 use crate::brief::{BASE, DIFF, FIX_DIFF, HEAD};
 use crate::config::is_sha;
 
-const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
-const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_MAX: usize = 64 * 1024 * 1024;
 
 /// Inputs needed to materialize one look's snapshot.
 pub struct Request<'a> {
     pub git: &'a Path,
-    pub github: &'a str,
-    pub repo: &'a str,
     pub pr: u64,
     pub base_ref: &'a str,
     pub base_sha: &'a str,
     pub head_sha: &'a str,
     pub since_sha: Option<&'a str>,
     pub look_id: &'a str,
-    pub mirror: &'a Path,
-    pub mirror_lock: &'a Path,
+    pub mirror: &'a Mirror,
     pub skip_paths: &'a [Regex],
     pub tree: &'a Path,
 }
@@ -74,21 +70,22 @@ pub fn prepare(req: &Request, stop: &dyn Fn() -> bool) -> Result<Snapshot, Strin
     if !is_sha(req.head_sha) {
         return Err(format!("invalid head sha {:?}", req.head_sha));
     }
-    let remote = remote_url(req.github, req.repo);
-    let _guards = ensure_mirror_fetched(req, &remote, stop)?;
+    // Held while the snapshot reads the mirror, outside its lock.
+    let _lease = fetch(req, stop)?;
+    let mirror = req.mirror.dir();
 
-    let merge_base = resolve_merge_base(req.git, req.mirror, req.base_sha, req.head_sha, stop)?;
+    let merge_base = resolve_merge_base(req.git, mirror, req.base_sha, req.head_sha, stop)?;
     let secret = hidden_changed_paths(
         req.git,
-        req.mirror,
+        mirror,
         &merge_base,
         req.head_sha,
         req.skip_paths,
         stop,
     )?;
 
-    let base_tree = write_filtered_tree(req.git, req.mirror, &merge_base, req.skip_paths, stop)?;
-    let head_tree = write_filtered_tree(req.git, req.mirror, req.head_sha, req.skip_paths, stop)?;
+    let base_tree = write_filtered_tree(req.git, mirror, &merge_base, req.skip_paths, stop)?;
+    let head_tree = write_filtered_tree(req.git, mirror, req.head_sha, req.skip_paths, stop)?;
 
     fs::create_dir_all(req.tree).map_err(|e| format!("create tree {}: {e}", req.tree.display()))?;
     fs::set_permissions(req.tree, fs::Permissions::from_mode(0o750))
@@ -98,30 +95,30 @@ pub fn prepare(req: &Request, stop: &dyn Fn() -> bool) -> Result<Snapshot, Strin
         Some(since)
             if since != req.head_sha
                 && is_sha(since)
-                && commit_exists(req.git, req.mirror, since, stop)
-                && is_ancestor(req.git, req.mirror, since, req.head_sha, stop) =>
+                && commit_exists(req.git, mirror, since, stop)
+                && is_ancestor(req.git, mirror, since, req.head_sha, stop) =>
         {
-            let since_tree = write_filtered_tree(req.git, req.mirror, since, req.skip_paths, stop)?;
-            let fix_diff = run_diff(req.git, req.mirror, &since_tree, &head_tree, stop)?;
+            let since_tree = write_filtered_tree(req.git, mirror, since, req.skip_paths, stop)?;
+            let fix_diff = run_diff(req.git, mirror, &since_tree, &head_tree, stop)?;
             write_file_bytes(&req.tree.join(FIX_DIFF), &fix_diff)?;
             true
         }
         _ => false,
     };
 
-    checkout_tree(req.git, req.mirror, &base_tree, &req.tree.join(BASE), stop)?;
-    checkout_tree(req.git, req.mirror, &head_tree, &req.tree.join(HEAD), stop)?;
+    checkout_tree(req.git, mirror, &base_tree, &req.tree.join(BASE), stop)?;
+    checkout_tree(req.git, mirror, &head_tree, &req.tree.join(HEAD), stop)?;
 
-    let changes_diff = run_diff(req.git, req.mirror, &base_tree, &head_tree, stop)?;
+    let changes_diff = run_diff(req.git, mirror, &base_tree, &head_tree, stop)?;
     write_file_bytes(&req.tree.join(DIFF), &changes_diff)?;
 
-    let visible_changed = changed_paths(req.git, req.mirror, &base_tree, &head_tree, stop)?;
+    let visible_changed = changed_paths(req.git, mirror, &base_tree, &head_tree, stop)?;
     let rules_tree = if req.base_sha == merge_base {
         base_tree.clone()
     } else {
-        write_filtered_tree(req.git, req.mirror, req.base_sha, req.skip_paths, stop)?
+        write_filtered_tree(req.git, mirror, req.base_sha, req.skip_paths, stop)?
     };
-    let (rules, house) = read_base_rules(req.git, req.mirror, &rules_tree, &visible_changed, stop)?;
+    let (rules, house) = read_base_rules(req.git, mirror, &rules_tree, &visible_changed, stop)?;
 
     Ok(Snapshot {
         base: merge_base,
@@ -132,157 +129,65 @@ pub fn prepare(req: &Request, stop: &dyn Fn() -> bool) -> Result<Snapshot, Strin
     })
 }
 
-fn remote_url(github: &str, repo: &str) -> String {
-    format!("{}/{repo}.git", github.trim_end_matches('/'))
-}
-
-struct TempRefs {
-    git: PathBuf,
-    mirror: PathBuf,
-    mirror_lock: PathBuf,
-    refs: Vec<String>,
-}
-
-impl Drop for TempRefs {
-    fn drop(&mut self) {
-        if self.refs.is_empty() {
-            return;
+/// The look's commits in the repo's mirror, each under a ref of the look's
+/// own that the returned lease holds: the base and the head, which the look
+/// can't go without, and the base branch, the PR's ref and `since_sha` as
+/// well as GitHub still has them, which a look goes on without.
+fn fetch(req: &Request, stop: &dyn Fn() -> bool) -> Result<Lease, String> {
+    let id = req.look_id;
+    req.mirror.locked(stop, |m| {
+        let mut lease = Lease::new();
+        if is_safe_branch_ref(req.base_ref) {
+            let name = format!("refs/heads/{}", req.base_ref);
+            let leaf = format!("{id}-baseref");
+            let _ = m.fetch(
+                &mut lease,
+                &[Want::Ref {
+                    name: &name,
+                    leaf: &leaf,
+                }],
+            );
         }
-        let _lock = open_exclusive(&self.mirror_lock, Duration::from_secs(10));
-        for r in &self.refs {
-            let _ = Command::new(&self.git)
-                .args([
-                    "--git-dir",
-                    &self.mirror.to_string_lossy(),
-                    "update-ref",
-                    "-d",
-                    r,
-                ])
-                .output();
-        }
-    }
-}
-
-struct CleanDir(Option<PathBuf>);
-
-impl CleanDir {
-    fn create(parent: &Path, prefix: &str) -> Result<Self, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let pid = std::process::id();
-        let path = parent.join(format!("{prefix}{pid}-{nanos}"));
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("create temp mirror {}: {e}", path.display()))?;
-        Ok(Self(Some(path)))
-    }
-
-    fn path(&self) -> &Path {
-        self.0.as_deref().unwrap_or_else(|| Path::new(""))
-    }
-
-    fn disarm(&mut self) -> PathBuf {
-        self.0.take().unwrap_or_default()
-    }
-}
-
-impl Drop for CleanDir {
-    fn drop(&mut self) {
-        if let Some(p) = &self.0 {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
-}
-
-fn ensure_mirror_fetched(
-    req: &Request,
-    remote: &str,
-    stop: &dyn Fn() -> bool,
-) -> Result<TempRefs, String> {
-    if let Some(parent) = req.mirror_lock.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create lock dir {}: {e}", parent.display()))?;
-    }
-    if let Some(parent) = req.mirror.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create mirror dir {}: {e}", parent.display()))?;
-    }
-    let _lock = open_exclusive(req.mirror_lock, LOCK_TIMEOUT)
-        .map_err(|e| format!("lock mirror {}: {e}", req.mirror_lock.display()))?;
-
-    if !req.mirror.join("HEAD").is_file() {
-        if req.mirror.exists() {
-            fs::remove_dir_all(req.mirror)
-                .map_err(|e| format!("clean broken mirror {}: {e}", req.mirror.display()))?;
-        }
-        let parent = req.mirror.parent().unwrap_or_else(|| Path::new("."));
-        let mut init_dir = CleanDir::create(parent, ".init-")?;
-        git_run(
-            req.git,
-            None,
-            &["init", "--bare", &init_dir.path().to_string_lossy()],
-            &[],
-            None,
-            GIT_TIMEOUT,
-            stop,
+        // GitHub keeps a PR's head as refs/pull/N/head, and can lose it.
+        let name = format!("refs/pull/{}/head", req.pr);
+        let leaf = format!("{id}-pr");
+        let _ = m.fetch(
+            &mut lease,
+            &[Want::Ref {
+                name: &name,
+                leaf: &leaf,
+            }],
+        );
+        let (base, head) = (format!("{id}-base"), format!("{id}-head"));
+        m.fetch(
+            &mut lease,
+            &[
+                Want::Commit {
+                    sha: req.base_sha,
+                    leaf: &base,
+                },
+                Want::Commit {
+                    sha: req.head_sha,
+                    leaf: &head,
+                },
+            ],
         )?;
-        let ready = init_dir.disarm();
-        fs::rename(&ready, req.mirror)
-            .map_err(|e| format!("install mirror {}: {e}", req.mirror.display()))?;
-    }
-
-    let mut guards = TempRefs {
-        git: req.git.to_path_buf(),
-        mirror: req.mirror.to_path_buf(),
-        mirror_lock: req.mirror_lock.to_path_buf(),
-        refs: Vec::new(),
-    };
-
-    if is_safe_branch_ref(req.base_ref) {
-        let base_ref = format!("refs/reviewer/{}-baseref", req.look_id);
-        guards.refs.push(base_ref.clone());
-        let base_spec = format!("+refs/heads/{}:{base_ref}", req.base_ref);
-        let _ = fetch_refspecs(req.git, req.mirror, remote, &[&base_spec], stop);
-    }
-
-    // Fetch PR head ref if present (GitHub exposes pulls under refs/pull/N/head).
-    let pr_ref = format!("refs/reviewer/{}-pr", req.look_id);
-    guards.refs.push(pr_ref.clone());
-    let pr_spec = format!("+refs/pull/{}/head:{pr_ref}", req.pr);
-    let _ = fetch_refspecs(req.git, req.mirror, remote, &[&pr_spec], stop);
-
-    ensure_commit(
-        req.git,
-        req.mirror,
-        remote,
-        req.base_sha,
-        &format!("refs/reviewer/{}-base", req.look_id),
-        &mut guards,
-        stop,
-    )?;
-    ensure_commit(
-        req.git,
-        req.mirror,
-        remote,
-        req.head_sha,
-        &format!("refs/reviewer/{}-head", req.look_id),
-        &mut guards,
-        stop,
-    )?;
-
-    if let Some(since) = req.since_sha
-        && since != req.head_sha
-        && is_sha(since)
-        && !commit_exists(req.git, req.mirror, since, stop)
-    {
-        let since_ref = format!("refs/reviewer/{}-since", req.look_id);
-        guards.refs.push(since_ref.clone());
-        let spec = format!("+{since}:{since_ref}");
-        let _ = fetch_refspecs(req.git, req.mirror, remote, &[&spec], stop);
-    }
-
-    Ok(guards)
+        if let Some(since) = req.since_sha
+            && since != req.head_sha
+            && is_sha(since)
+        {
+            // A since commit GitHub no longer has gives no fix diff.
+            let leaf = format!("{id}-since");
+            let _ = m.fetch(
+                &mut lease,
+                &[Want::Commit {
+                    sha: since,
+                    leaf: &leaf,
+                }],
+            );
+        }
+        Ok(lease)
+    })
 }
 
 fn is_safe_branch_ref(branch: &str) -> bool {
@@ -294,39 +199,6 @@ fn is_safe_branch_ref(branch: &str) -> bool {
         && !branch.contains("//")
         && !branch.contains('\0')
         && !branch.chars().any(char::is_whitespace)
-}
-
-fn ensure_commit(
-    git: &Path,
-    mirror: &Path,
-    remote: &str,
-    sha: &str,
-    temp_ref: &str,
-    guards: &mut TempRefs,
-    stop: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    if commit_exists(git, mirror, sha, stop) {
-        return Ok(());
-    }
-    guards.refs.push(temp_ref.to_string());
-    let spec = format!("+{sha}:{temp_ref}");
-    fetch_refspecs(git, mirror, remote, &[&spec], stop)?;
-    if !commit_exists(git, mirror, sha, stop) {
-        return Err(format!("commit {sha} missing after fetch from {remote}"));
-    }
-    Ok(())
-}
-
-fn fetch_refspecs(
-    git: &Path,
-    mirror: &Path,
-    remote: &str,
-    specs: &[&str],
-    stop: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    let mut args = vec!["fetch", "--no-tags", remote];
-    args.extend_from_slice(specs);
-    git_run(git, Some(mirror), &args, &[], None, FETCH_TIMEOUT, stop).map(|_| ())
 }
 
 fn commit_exists(git: &Path, mirror: &Path, sha: &str, stop: &dyn Fn() -> bool) -> bool {

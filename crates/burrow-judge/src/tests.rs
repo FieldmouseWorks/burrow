@@ -9,6 +9,7 @@ mod admission;
 mod build;
 mod discussion;
 mod look;
+mod mirror;
 mod ran;
 mod world;
 

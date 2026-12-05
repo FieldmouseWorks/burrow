@@ -1,5 +1,6 @@
 //! Configuration and repository/flow-account helpers for `burrow-reviewer`.
 
+use burrow_producer::mirror::{self, Mirror};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -111,18 +112,17 @@ impl Config {
         self.state.join("looks").join(id)
     }
 
-    /// Bare mirror path for `repo` (flat under `state/git`, case-folded).
-    pub fn mirror(&self, repo: &str) -> PathBuf {
-        self.state
-            .join("git")
-            .join(format!("{}.git", repo.to_lowercase().replace('/', "+")))
-    }
-
-    /// Per-repo flock path protecting mirror initialization and fetches.
-    pub fn mirror_lock(&self, repo: &str) -> PathBuf {
-        self.state
-            .join("git")
-            .join(format!("{}.lock", repo.to_lowercase().replace('/', "+")))
+    /// `repo`'s bare mirror (flat under `state/git`, case-folded), its refs
+    /// `refs/reviewer/LOOK-*` (burrow-producer's [`Mirror`]).
+    pub fn mirror(&self, repo: &str) -> Mirror {
+        Mirror::new(
+            self.state
+                .join("git")
+                .join(format!("{}.git", repo.to_lowercase().replace('/', "+"))),
+            &self.git,
+            mirror::url(&self.github, repo),
+            "reviewer",
+        )
     }
 
     /// Whether `repo` is covered by this reviewer service (case-insensitive).
