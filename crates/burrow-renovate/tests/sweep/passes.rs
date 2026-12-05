@@ -133,25 +133,6 @@ fn what_it_cant_do_it_says_and_fails_the_pass() {
         )
     );
     assert_eq!(p.notices.len(), 2);
-    // Limits it can't read: nothing is swept.
-    let m = Machine::new();
-    m.prs(&[pr(1)]);
-    m.set("limits", "3 21600 3\n");
-    let p = m.sweep(&[]);
-    assert_eq!(p.code, Some(1));
-    assert_eq!(
-        p.err,
-        format!(
-            "renovate-sweep: {} --limits: exit status: 0, saying \"3 21600 3\"\n",
-            bin().join("lock-wait").display()
-        )
-    );
-    assert!(p.jobs.is_empty() && p.notices.is_empty());
-    // Its first line is them.
-    m.set("limits", "3 21600 3\n600\n");
-    let p = m.sweep(&[]);
-    assert_eq!(p.code, Some(1));
-    assert!(p.jobs.is_empty() && p.notices.is_empty());
     // A key it can't keep: what it's for goes to no job, this pass or the
     // next, while the others still do.
     let m = Machine::new();

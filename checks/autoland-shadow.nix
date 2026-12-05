@@ -129,10 +129,10 @@ let
     # The steward's units and the shadow's beside them are gone
     # (burrow#1310), and nothing else has their names.
     noSteward = lib.all (u: !(units ? ${u})) [ "autoland" "autoland@" "autoland-continue" "autoland-continue@" "autoland-shadow@" ];
-    # And its Python with them: the one file left beside autoland is
-    # Renovate's lock-file wait, until burrow#1309 ports it.
+    # And its Python with them, the last of it Renovate's lock-file wait,
+    # now renovate-sweep's own (crates/burrow-renovate).
     noStewardPython = lib.attrNames (lib.filterAttrs (n: _: lib.hasSuffix ".py" n) (builtins.readDir ../modules/autoland))
-      == [ "lock_wait.py" ];
+      == [ ];
     # A red-fix branch of the machine's own is taken: nothing else holds
     # a copy of it any more.
     redFixOwn = refused [{ burrow.autoland.redFixBranch = "fix/red-"; }] == [ ];

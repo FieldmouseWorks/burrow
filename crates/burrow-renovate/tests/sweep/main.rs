@@ -1,12 +1,12 @@
 //! renovate-sweep on a machine made of files, with stand-ins for gh, git,
-//! proj, the notifier and lock-wait: which Renovate PRs go to a Claude job,
-//! what the owner's notices list, which verdicts count, and the lock file
-//! refreshes that only wait for their releases to be old enough. What
-//! lock-wait makes of Renovate's comments is its own (tests/renovate-sweep.py):
-//! here it says the time on the line of FAKE/rest-N (Renovate's comments on
-//! PR N) that names who it was asked about. The sweep seals verdicts itself
-//! (src/sweep/seal.rs, tested there), under the key its state dir holds:
-//! KEY, unless a test says otherwise.
+//! proj and the notifier: which Renovate PRs go to a job, what the owner's
+//! notices list, which verdicts count, and the lock file refreshes that
+//! only wait for their releases to be old enough. What the sweep makes of
+//! Renovate's comments on one is src/sweep/lock_wait.rs's, tested there:
+//! here Renovate says lock-age's refusal for age (FAKE/rest-N, its comments
+//! on PR N). The sweep seals verdicts itself (src/sweep/seal.rs, tested
+//! there), under the key its state dir holds: KEY, unless a test says
+//! otherwise.
 //!
 //! The stand-ins note how they were run in FAKE/log; each job and notice is
 //! a file of its own, its words \0-separated. A file in FAKE makes one fail
@@ -54,7 +54,7 @@ fn bin() -> &'static Path {
     .path()
 }
 
-const STAND_INS: [(&str, &str); 5] = [
+const STAND_INS: [(&str, &str); 4] = [
     (
         // GitHub: the user's login (FAKE/user-fails to fail), a repo's
         // Renovate PRs (FAKE/prs-OWNER_REPO, or FAKE/prs for every repo),
@@ -80,7 +80,8 @@ const STAND_INS: [(&str, &str); 5] = [
         echo 'gh api user' >>"$FAKE/log"
         printf 'HTTP/2.0 200 OK\n\n{"login":"me"}'; exit 0 ;;
       */timeline) n=${path%/timeline}; file="$FAKE/timeline-${n##*/}" ;;
-      */comments) n=${path%/comments}; file="$FAKE/rest-${n##*/}"; [ -e "$file" ] || exit 1 ;;
+      */comments) echo "gh api GET $path" >>"$FAKE/log"
+        n=${path%/comments}; file="$FAKE/rest-${n##*/}"; [ -e "$file" ] || exit 1 ;;
       *) exit 2 ;;
     esac
     page=1; case "$fullpath" in *\?page=*|*\&page=*) page=${fullpath##*page=} ;; esac
@@ -122,15 +123,6 @@ esac
         "git",
         r#"[ "$1 $3 $4 $5" = "-C remote get-url origin" ] || exit 2
 cat "$2/.origin"
-"#,
-    ),
-    (
-        // Its limits (FAKE/limits, or the steward's own), or the time on the
-        // line of the comments it reads that names whom it's asked about.
-        "lock-wait",
-        r#"if [ "$1" = --limits ]; then cat "$FAKE/limits" 2>/dev/null || echo 3 21600 3 600 3600; exit; fi
-echo "lock-wait $1" >>"$FAKE/log"
-jq -r --arg who "$1" '.[][] | select(.user.login == $who) | .body'
 "#,
     ),
     (
@@ -225,6 +217,12 @@ impl Pass {
 
     fn majors(&self) -> (&str, &str) {
         self.notice("majors")
+    }
+
+    /// Whether it read Renovate's comments on PR `n`.
+    fn read_comments(&self, n: u64) -> bool {
+        let read = format!("gh api GET repos/{REPO}/issues/{n}/comments");
+        self.log.contains(&read)
     }
 
     /// What it asked GitHub to do to a PR's rebase label.
@@ -373,7 +371,7 @@ impl Machine {
             "renovateRun": 7200, "held": ["hold", "needs-owner"],
             "pipeline": self.path("pipeline.json"),
             "tools": {"gh": b.join("gh"), "git": b.join("git"), "proj": b.join("proj"),
-                      "notify": b.join("notify"), "lockWait": b.join("lock-wait")},
+                      "notify": b.join("notify")},
         });
         // burrow-landing's record and the flow's configurations, only where
         // a test gives them.
@@ -492,10 +490,24 @@ impl Machine {
     fn refresh(&self, n: u64, ripe: u64, by: &str, title: &str) -> Value {
         self.set(
             &format!("rest-{n}"),
-            &json!([[{"user":{"login":by},"body":ripe.to_string()}]]).to_string(),
+            &json!([[{"user": {"login": by}, "body": refusal(ripe)}]]).to_string(),
         );
         refresh(n, title)
     }
+}
+
+/// Renovate's comment on a lock file refresh lock-age refused for age
+/// only, till `ripe`, as lock-age words it.
+fn refusal(ripe: u64) -> String {
+    let at = jiff::Timestamp::from_second(ripe as i64)
+        .unwrap()
+        .strftime("%Y-%m-%dT%H:%M:%SZ");
+    format!(
+        "### ⚠️ Artifact update problem\n\nRenovate failed to update an artifact related to this branch.\n\n\
+         ##### File name: undefined\n\n```\nCommand failed: /nix/store/x-lock-age/bin/lock-age main\n\
+         lock-age: Cargo.lock: c 0.4.1 is too new, took 0.4.0\n\
+         lock-age: nothing in the refresh is old enough until {at}\n\n```\n\n"
+    )
 }
 
 /// A lock file refresh whose one red check is Renovate's artifacts.

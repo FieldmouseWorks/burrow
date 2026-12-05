@@ -7,8 +7,7 @@ fn its_config_is_every_setting_and_only_those() {
         "settled": "review-settled", "steward": "/s/autoland/repos.json",
         "landing": "/s/landing/owners.json", "flow": "/s/flow-configs", "pipeline": "/s/settings/pipeline.json",
         "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200, "held": ["hold", "needs-owner"],
-        "tools": {"gh": "/b/gh", "git": "/b/git", "proj": "/b/proj", "notify": "/b/notify",
-                  "lockWait": "/b/lock-wait"},
+        "tools": {"gh": "/b/gh", "git": "/b/git", "proj": "/b/proj", "notify": "/b/notify"},
     });
     let cfg: Config = serde_json::from_value(config.clone()).unwrap();
     assert_eq!(cfg.app.unwrap().bot, "sam-workers");
@@ -36,9 +35,14 @@ fn its_config_is_every_setting_and_only_those() {
     let mut more = config.clone();
     more["stray"] = 1.into();
     assert!(serde_json::from_value::<Config>(more).is_err());
-    let mut less = config;
-    less["tools"].as_object_mut().unwrap().remove("lockWait");
+    let mut less = config.clone();
+    less["tools"].as_object_mut().unwrap().remove("notify");
     assert!(serde_json::from_value::<Config>(less).is_err());
+    // The lock-file wait is the sweep's own (lock_wait.rs): a config that
+    // still names a program for it is one from before.
+    let mut before = config;
+    before["tools"]["lockWait"] = "/b/lock-wait".into();
+    assert!(serde_json::from_value::<Config>(before).is_err());
 }
 
 #[test]
