@@ -4,9 +4,9 @@
 //! If it panics or hangs, the panic timer or the hardware watchdog resets the
 //! board and GRUB boots the last good one.
 //!
-//! - boot.rs: its words, `default`, `trial`, `check` and `status`, on what
-//!   it keeps in its state dir
-//! - menu.rs: which GRUB menu entry boots a system
+//! - boot/ops.rs: its words, `default`, `trial`, `check`, `watch` and `status`,
+//!   on what it keeps in its state dir
+//! - boot/menu.rs: which GRUB menu entry boots a system
 //!
 //! It runs as root; what it runs, it runs by path (`Config::tools`).
 
@@ -18,9 +18,11 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 use serde::Deserialize;
 
-pub mod boot;
 pub mod menu;
+pub mod ops;
 pub mod watch;
+
+pub use ops::{Busy, Word, run};
 
 /// What modules/switch.nix tells HOST-boot about the machine.
 #[derive(Debug, Deserialize)]
@@ -144,10 +146,6 @@ fn is_heavy_lock(name: &str) -> bool {
             .strip_prefix("slot")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
-
-/// Something a word needed broke: it stops there, says why and exits 1.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Broke(pub String);
 
 #[cfg(test)]
 mod tests {

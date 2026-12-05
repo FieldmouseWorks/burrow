@@ -28,7 +28,7 @@ let
   # off: each upload takes one of each in turn, never both at once.
   admitSocket = "/run/burrow-builds/admit.sock";
   # A refused upload's body, which nginx reads and drops, buffering none:
-  # a run that sends all of it before it reads (burrow-keep) hears why,
+  # a run that sends all of it before it reads (burrow-keep-upload) hears why,
   # rather than nginx closing on it after the default 30s.
   refusedBody = "lingering_time 5m;";
   path = lib.removeSuffix "/" cfg.path;

@@ -721,7 +721,7 @@ jobs:
           predicate-path: ${{ runner.temp }}/conary/predicate.json
       # The build store (docs/CANON.md, "One build store, written by
       # whoever may sign"): a leg whose gate ran, passed or failed, uploads
-      # what it built (what burrow-keep picks: the paths of the job's own
+      # what it built (what burrow-keep-upload picks: the paths of the job's own
       # store that no one signed) to the store the caller's Actions
       # variables name, with its job's token. The store's door decides
       # whether this job may write, not this step: a job it refuses says so
@@ -745,7 +745,7 @@ jobs:
           CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/keep-build
           BUILDS: ${{ vars.BURROW_BUILDS_URL }}
         run: |
-          cargo build --release --locked --quiet -p burrow-keep --bin burrow-keep-upload
+          cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload
           "$CARGO_TARGET_DIR/release/burrow-keep-upload" "$BUILDS"
       - name: degraded/builds-write
         if: ${{ always() && steps.builds-write.outcome == 'failure' }}
