@@ -63,7 +63,7 @@ mod tests {
             "state": "/var/lib/burrow/advisories", "src": "/src", "user": "sam", "project": "box",
             "host": "boxhost", "channel": "nixos-26.05", "update": "box-update", "flake": "/src/box",
             "owner": "Sam", "notify": "box-notify", "boot": boot, "train": train,
-            "checks": ["rehearsal", "sandbox"], "system": "x86_64-linux", "app": null, "kev": [],
+            "checks": ["rehearsal", "sandbox"], "system": "x86_64-linux", "app": null, "kev": [], "notAffected": [],
             "tools": {"sudo": "/s", "runuser": "/r", "nixStore": "/n", "vulnix": "/v", "osvScanner": "/o", "cargo": "/c", "proj": "/p"},
         }))
         .unwrap()

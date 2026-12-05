@@ -181,6 +181,7 @@ let
     boot = if vars.BOOT == "" then null else vars.BOOT;
     inherit (cfg) checks;
     app = if machineApp == null then null else machineApp.name;
+    notAffected = cfg.advisories.notAffected;
     # CISA's own copy on GitHub second: cisa.gov refuses some hosting
     # providers' addresses.
     kev = [
@@ -197,12 +198,15 @@ let
       proj = "${tools.proj}/bin/proj";
     };
   });
+  # Built only when advisory-watch reads its config: a notAffected entry
+  # with a version in its name, no CVEs or no reason fails the build.
   advisoryWatch = pkgs.runCommand "advisory-watch" {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "advisory-watch";
   } ''
     makeBinaryWrapper ${inputs.self.packages.${system}.advisory-watch}/bin/advisory-watch \
       $out/bin/advisory-watch --add-flags ${advisoryConfig}
+    $out/bin/advisory-watch not-affected >/dev/null
   '';
   # firmware-check (crates/burrow-firmware), with its config built in.
   firmwareConfig = pkgs.writeText "firmware.json" (builtins.toJSON {
@@ -516,6 +520,46 @@ in
       type = lib.types.bool;
       default = true;
       description = "advisory-watch: new CVEs (CISA KEV, vulnix, osv-scanner) go to Claude jobs, hourly.";
+    };
+
+    advisories.notAffected = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          package = lib.mkOption {
+            type = lib.types.str;
+            example = "gizmo";
+            description = ''
+              The package's name as vulnix reads it from a store path, without
+              its version: letters, digits, `_`, `.` and `-`, and no `-` before
+              a digit (vulnix reads what follows as the version).
+            '';
+          };
+          cves = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            example = [ "CVE-2099-0001" ];
+            description = "The CVEs (CVE-YYYY-NNNN) that are another product's; at least one.";
+          };
+          reason = lib.mkOption {
+            type = lib.types.str;
+            example = "a web app's plugin that shares the name";
+            description = "Why they're another product's, not this package's.";
+          };
+        };
+      });
+      default = [ ];
+      example = lib.literalExpression ''
+        [ { package = "gizmo"; cves = [ "CVE-2099-0001" ]; reason = "a web app's plugin that shares the name"; } ]
+      '';
+      description = ''
+        What vulnix matches on a package's name alone and is another product's
+        (a plugin, a library in another language, that shares the name),
+        handed to vulnix as its whitelist so no version of the package brings
+        it back to a job (crates/advisory-watch/src/not_affected.rs). Only a
+        verdict that holds for the name belongs here: one that holds for a
+        version (fixed in it, affected but below the bar) must be judged again
+        when the version moves. advisory-watch refuses an entry with a version
+        in its name, no CVEs or no reason, and the build with it.
+      '';
     };
 
     firmware = {

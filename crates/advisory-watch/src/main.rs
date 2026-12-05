@@ -1,6 +1,7 @@
-//! `advisory-watch CONFIG [report]` (lib.rs). A pass needs root, for its
-//! state and to run the scans and the jobs as the user, so one started as
-//! anyone else starts again through sudo; a report only reads.
+//! `advisory-watch CONFIG [report | not-affected]` (lib.rs). A pass needs
+//! root, for its state and to run the scans and the jobs as the user, so
+//! one started as anyone else starts again through sudo; a report, and the
+//! whitelist vulnix is handed, only read.
 
 use std::env;
 use std::io::Write;
@@ -8,12 +9,12 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use advisory_watch::{Config, pass, state};
+use advisory_watch::{Config, not_affected, pass, state};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((config, words)) = args.split_first() else {
-        eprintln!("usage: advisory-watch CONFIG [report]");
+        eprintln!("usage: advisory-watch CONFIG [report | not-affected]");
         return ExitCode::from(2);
     };
     let cfg = match Config::read(Path::new(config)) {
@@ -26,9 +27,10 @@ fn main() -> ExitCode {
     match words {
         [] => one_pass(&cfg, config, false),
         [w] if w == THROUGH_SUDO => one_pass(&cfg, config, true),
-        [w] if w == "report" => report(&cfg),
+        [w] if w == "report" => print(state::report(&cfg.state)),
+        [w] if w == "not-affected" => print(Ok(not_affected::whitelist(&cfg.not_affected))),
         _ => {
-            eprintln!("usage: advisory-watch [report]");
+            eprintln!("usage: advisory-watch [report | not-affected]");
             ExitCode::from(2)
         }
     }
@@ -80,8 +82,9 @@ fn one_pass(cfg: &Config, config: &str, through_sudo: bool) -> ExitCode {
     }
 }
 
-fn report(cfg: &Config) -> ExitCode {
-    let text = match state::report(&cfg.state) {
+/// What a word that only reads says, on stdout.
+fn print(text: Result<String, String>) -> ExitCode {
+    let text = match text {
         Ok(text) => text,
         Err(e) => {
             eprintln!("advisory-watch: {e}");

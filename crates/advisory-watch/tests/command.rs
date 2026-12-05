@@ -54,6 +54,7 @@ exit "$(cat "$FAKE/store-exit" 2>/dev/null || echo 0)"
             b.join("vulnix"),
             r#"#!/bin/sh
 echo "$*" >>"$FAKE/vulnix"
+[ "$3" != --whitelist ] || cat "$4" >"$FAKE/vulnix-whitelist"
 [ ! -e "$FAKE/vulnix.json" ] || cat "$FAKE/vulnix.json"
 echo noise >&2
 exit "$(cat "$FAKE/vulnix-exit" 2>/dev/null || echo 0)"
@@ -230,6 +231,7 @@ impl Machine {
             "host": "boxhost", "channel": "nixos-26.05", "update": "box-update", "flake": d.join("src/box"),
             "owner": "Sam", "notify": "box-notify", "boot": null, "train": false,
             "checks": ["rehearsal"], "system": "x86_64-linux", "app": "box-bot", "kev": places,
+            "notAffected": [],
             "tools": {
                 "sudo": b.join("sudo"), "runuser": b.join("runuser"), "nixStore": b.join("nix-store"),
                 "vulnix": b.join("vulnix"), "osvScanner": b.join("osv-scanner"), "cargo": b.join("cargo"),
@@ -274,6 +276,15 @@ impl Machine {
 
     fn set_vulnix(&self, json: &str) {
         fs::write(self.path("fake/vulnix.json"), json).unwrap();
+    }
+
+    /// The config's `notAffected`, as the module writes it.
+    fn set_not_affected(&self, list: serde_json::Value) {
+        let path = self.path("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        config["notAffected"] = list;
+        fs::write(path, config.to_string()).unwrap();
     }
 
     /// It, as root starts it.
@@ -772,6 +783,92 @@ fn a_report_only_reads() {
     );
 }
 
+const WHY: &str = "a web app's plugin that shares the name";
+
+#[test]
+fn vulnix_is_handed_what_isnt_affected_as_its_whitelist() {
+    let m = Machine::new();
+    m.set_not_affected(serde_json::json!([
+        {"package": "gizmo", "cves": ["CVE-2099-0002", "CVE-2099-0001"], "reason": WHY},
+        {"package": "orc-tools", "cves": ["CVE-2099-0005"], "reason": "a \"DB\" format"},
+        {"package": "gizmo", "cves": ["CVE-2099-0003"], "reason": "another product, too"},
+    ]));
+    let whitelist = "[\"gizmo\"]\n\
+        cve = [\"CVE-2099-0001\", \"CVE-2099-0002\", \"CVE-2099-0003\"]\n\
+        comment = [\"a web app's plugin that shares the name\", \"another product, too\"]\n\
+        \n\
+        [\"orc-tools\"]\n\
+        cve = [\"CVE-2099-0005\"]\n\
+        comment = [\"a \\\"DB\\\" format\"]\n";
+    // What it says it hands vulnix, it says without a pass.
+    let out = m.run(&["not-affected"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), whitelist);
+    assert!(!m.path("state").exists());
+    m.pass();
+    let kept = m.path("state/not-affected.toml");
+    assert_eq!(
+        m.fake("vulnix"),
+        format!("--system --json --whitelist {}\n", kept.display())
+    );
+    assert_eq!(m.fake("vulnix-whitelist"), whitelist);
+    assert_eq!(m.state("not-affected.toml"), whitelist);
+    // A list that's emptied hands vulnix none, and keeps none.
+    m.set_not_affected(serde_json::json!([]));
+    fs::write(m.path("state/vulnix-day"), "2000-01-01\n").unwrap();
+    m.pass();
+    assert!(m.fake("vulnix").ends_with("\n--system --json\n"));
+    assert!(!kept.exists());
+    assert_eq!(stdout(&m.run(&["not-affected"])), "");
+}
+
+#[test]
+fn a_not_affected_entry_holds_for_a_name_with_its_cves_and_why_or_nothing_runs() {
+    let m = Machine::new();
+    for (entry, why) in [
+        (
+            serde_json::json!({"package": "gizmo-1.98.1", "cves": ["CVE-2099-0001"], "reason": WHY}),
+            "`gizmo-1.98.1` names version `1.98.1`",
+        ),
+        (
+            serde_json::json!({"package": "gizmo-1.99.1-x86_64-unknown-linux-gnu", "cves": ["CVE-2099-0001"], "reason": WHY}),
+            "`gizmo-1.99.1-x86_64-unknown-linux-gnu` names version `1.99.1-x86_64-unknown-linux-gnu`",
+        ),
+        (
+            serde_json::json!({"package": "gizmo", "cves": ["CVE-2099-0001"], "reason": " \n"}),
+            "`gizmo` gives no reason",
+        ),
+        (
+            serde_json::json!({"package": "gizmo", "cves": ["CVE-2099-0001"]}),
+            "missing field `reason`",
+        ),
+        (
+            serde_json::json!({"package": "gizmo", "cves": [], "reason": WHY}),
+            "`gizmo` lists no CVEs",
+        ),
+        (
+            serde_json::json!({"package": "*", "cves": ["CVE-2099-0001"], "reason": WHY}),
+            "`*` isn't a package's name",
+        ),
+        (
+            serde_json::json!({"package": "gizmo", "cves": ["CVE-2099-0001"], "reason": WHY, "version": "1.98.1"}),
+            "unknown field `version`",
+        ),
+    ] {
+        m.set_not_affected(serde_json::json!([entry]));
+        for words in [&[][..], &["report"], &["not-affected"]] {
+            let out = m.run(words);
+            assert_eq!(out.status.code(), Some(2), "{entry} {words:?}");
+            assert!(stderr(&out).contains(why), "{}", stderr(&out));
+            assert_eq!(stdout(&out), "");
+        }
+    }
+    assert_eq!(m.fake("sudo"), "");
+    assert_eq!(m.fake("nix-store"), "");
+    assert_eq!(m.fake("vulnix"), "");
+    assert!(!m.path("state").exists());
+}
+
 #[test]
 fn what_fails_a_pass() {
     let m = Machine::new();
@@ -797,11 +894,17 @@ fn usage() {
     for words in [&["report", "now"][..], &["status"], &["--report"]] {
         let out = m.run(words);
         assert_eq!(out.status.code(), Some(2), "{words:?}");
-        assert_eq!(stderr(&out), "usage: advisory-watch [report]\n");
+        assert_eq!(
+            stderr(&out),
+            "usage: advisory-watch [report | not-affected]\n"
+        );
     }
     let out = Command::new(program()).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert_eq!(stderr(&out), "usage: advisory-watch CONFIG [report]\n");
+    assert_eq!(
+        stderr(&out),
+        "usage: advisory-watch CONFIG [report | not-affected]\n"
+    );
     let mut config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(m.path("config.json")).unwrap()).unwrap();
     config["extra"] = 1.into();

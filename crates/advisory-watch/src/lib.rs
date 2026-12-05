@@ -2,8 +2,9 @@
 //! projects actually run, and get a Claude on each one the same hour. Its
 //! jobs act on GitHub as the machine's own App, when it has one.
 //!
-//!   advisory-watch CONFIG          one pass (hourly; vulnix runs daily)
-//!   advisory-watch CONFIG report   what it has seen lately
+//!   advisory-watch CONFIG                one pass (hourly; vulnix runs daily)
+//!   advisory-watch CONFIG report         what it has seen lately
+//!   advisory-watch CONFIG not-affected   the whitelist vulnix is handed
 //!
 //! modules/updates.nix builds the config in, as `advisory-watch`.
 //!
@@ -19,6 +20,7 @@
 //! over waits for the next pass (state.rs).
 
 pub mod config;
+pub mod not_affected;
 pub mod pass;
 pub mod sources;
 pub mod state;
