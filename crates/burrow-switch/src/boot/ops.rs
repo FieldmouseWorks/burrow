@@ -27,7 +27,8 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use crate::{Broke, Config, menu};
+use super::{Config, menu, watch};
+use crate::Broke;
 
 const PROVEN: &str = "boot-proven";
 const FAILED: &str = "boot-failed";
@@ -88,7 +89,7 @@ pub fn run(cfg: &Config, word: &Word) -> Result<u8, Broke> {
     match word {
         Word::Default(system) => boot.default(system),
         Word::Trial(busy) => boot.trial(*busy),
-        Word::Watch => crate::watch::run(cfg),
+        Word::Watch => watch::run(cfg),
         Word::Check => boot.check(),
         Word::Status => boot.status(),
     }

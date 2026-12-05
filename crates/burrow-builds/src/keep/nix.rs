@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::{Info, Store};
+use super::{Info, Store};
 
 /// The store from `nix path-info --all --json --json-format 2`.
 pub fn parse_store(json: &[u8]) -> Result<Store, String> {

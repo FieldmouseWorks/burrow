@@ -8,13 +8,13 @@ use serde_json::Value;
 use super::Sweep;
 
 /// The label that has Renovate redo the branch on its next run, which takes
-/// it off once it has (its rebaseLabel, modules/updates/renovate-policy.nix;
-/// modules/autoland/lock_wait.py's REQUEST). One run: a "rebase!" title has
+/// it off once it has (its rebaseLabel, modules/updates/renovate-policy.nix).
+/// One run, where a "rebase!" title has
 /// it redo the branch on every run until someone takes it off, and each of
 /// those pushes starts the next run (TusanHomichi/career#22, 6,492 CI runs).
 pub(super) const REQUEST: &str = "rebase";
 /// The title prefix that has Renovate redo the branch on every run, which
-/// anyone can still type (lock_wait.py's TITLE): it comes off on sight.
+/// anyone can still type: it comes off on sight.
 pub(super) const TITLE: &str = "rebase!";
 
 impl Sweep<'_> {

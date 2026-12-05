@@ -1,7 +1,7 @@
 //! burrow-keep-upload URL, as flake-check.yml's builds-write step runs it
 //! once the gate ran: what this run built, to the build store at URL (its
 //! substituter's URL; the door is URL/upload), with this job's OIDC token
-//! (crates/burrow-keep/src/upload.rs). A job with no token (a PR from a
+//! (crates/burrow-builds/src/keep/upload.rs). A job with no token (a PR from a
 //! fork) can't write, and says so; a job the door refuses says why, and
 //! neither fails. Anything else that stops it does, for the step to say
 //! the store wasn't written (degraded/builds-write).
@@ -10,8 +10,8 @@ use std::env;
 use std::io::Write;
 use std::process::ExitCode;
 
-use burrow_keep::nix;
-use burrow_keep::upload::{Dump, Http, summary, upload};
+use burrow_builds::keep::nix;
+use burrow_builds::keep::upload::{Dump, Http, summary, upload};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();

@@ -7,6 +7,7 @@
 //! - switch.rs: HOST-switch's words: a switch, `--status`, `--abort`, and
 //!   what its own units run (`--revert-to`, `--activation-stopped`)
 //! - confirm.rs: HOST-confirm
+//! - boot.rs: HOST-boot: GRUB trial boots for a new kernel, initrd or command line
 //!
 //! What they keep is in `Config::state`, while a switch is unconfirmed:
 //! `pending` (the system put live), `prev` (the confirmed one it reverts
@@ -27,6 +28,7 @@ use std::{env, thread, time::Duration};
 use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 
+pub mod boot;
 pub mod confirm;
 pub mod switch;
 

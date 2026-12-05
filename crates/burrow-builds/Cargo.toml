@@ -1,6 +1,6 @@
 [package]
 name = "burrow-builds"
-description = "The machine's build store: a Nix binary cache nginx serves, and the door that takes a run's builds by Conary's signer rule"
+description = "The machine's build store: a Nix binary cache nginx serves, the door that takes a run's builds by Conary's signer rule, and the client uploader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }

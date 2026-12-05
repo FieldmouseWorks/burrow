@@ -25,7 +25,8 @@
 //! and doesn't merge it. When the only failure is that nothing in a refresh
 //! is old enough yet, its last line says when the first of it will be
 //! ([`waiting`]), for the pipeline to wait for rather than take it for red
-//! CI to fix (autoland/lock_wait.py). A git dependency's commit is taken as
+//! CI to fix (renovate-sweep's lock-file wait, burrow-renovate's
+//! src/sweep/lock_wait.rs). A git dependency's commit is taken as
 //! it is, as Nix inputs are, in Cargo.lock and package-lock.json alike
 //! (burrow#82).
 //!
@@ -64,8 +65,9 @@ pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-ind
 pub const NPM: &str = "https://registry.npmjs.org/";
 
 /// lock-age's last line when all it refused is too young, saying when the
-/// refresh will have something old enough: autoland/lock_wait.py reads it in
-/// Renovate's comment on the failure.
+/// refresh will have something old enough: renovate-sweep reads it in
+/// Renovate's comment on the failure (burrow-renovate's
+/// src/sweep/lock_wait.rs).
 pub fn waiting(at: Timestamp) -> String {
     format!(
         "lock-age: nothing in the refresh is old enough until {}",
@@ -250,18 +252,20 @@ fn when(s: &str) -> Result<Timestamp, String> {
 mod tests {
     use super::{semver_key, waiting};
 
-    /// Renovate's lock-file wait (lock_wait.py) reads the wait in Renovate's
-    /// comment on the failure: the steward's reader once, and the one Python
-    /// file left beside autoland until burrow#1309 ports it.
+    /// renovate-sweep's lock-file wait reads the wait in Renovate's comment
+    /// on the failure by its words, and its time by its shape.
     #[test]
-    fn the_steward_reads_its_wait() {
-        let reader = include_str!("../../../modules/autoland/lock_wait.py");
+    fn the_sweep_reads_its_wait() {
+        let reader = include_str!("../../burrow-renovate/src/sweep/lock_wait.rs");
         let line = waiting(jiff::Timestamp::from_second(1_793_000_000).unwrap());
         let (said, at) = line.split_at(line.len() - 20);
         assert_eq!(at, "2026-10-26T07:33:20Z");
-        let pattern =
-            format!(r#"WAITING = re.compile(r"{said}(\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")"#);
-        assert!(reader.contains(&pattern), "{pattern}");
+        for held in [
+            format!(r#"pub const WAITING: &str = "{said}";"#),
+            r#"pub const STAMP: &str = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ";"#.to_string(),
+        ] {
+            assert!(reader.contains(&held), "{held}");
+        }
     }
 
     #[test]

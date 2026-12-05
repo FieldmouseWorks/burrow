@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod door;
+pub mod keep;
 
 /// An upload's token's audience: this, then its manifest's SHA-256 in
 /// lowercase hex, as an attestation's names its statement.

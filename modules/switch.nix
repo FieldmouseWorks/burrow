@@ -27,9 +27,9 @@ let
       --add-flags ${conf}
   '';
 
-  # HOST-boot (crates/burrow-boot, whose lib.rs says what each of these
+  # HOST-boot (crates/burrow-switch, whose boot.rs says what each of these
   # is).
-  bootTool = wrapped boot "burrow-boot" "burrow-boot" (pkgs.writeText "boot.json" (builtins.toJSON {
+  bootTool = wrapped boot "burrow-switch" "burrow-boot" (pkgs.writeText "boot.json" (builtins.toJSON {
     inherit boot user switchState;
     busyUnits = [ "${prefix}-update.service" "${prefix}-backup.service" "autoland*.service" ];
     runners = lib.mapAttrsToList (name: _: "github-runner-${name}.service") (config.services.github-runners or { })

@@ -1,4 +1,4 @@
-//! burrow-boot CONFIG WORD: HOST-boot (lib.rs), as modules/switch.nix builds
+//! burrow-boot CONFIG WORD: HOST-boot (boot.rs), as modules/switch.nix builds
 //! it in with its config.
 //!
 //!   HOST-boot default SYSTEM   make SYSTEM the boot default if its boot bits
@@ -19,18 +19,11 @@
 //! 2 on a usage or a config it can't take.
 
 use std::env;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use burrow_boot::Config;
-use burrow_boot::boot::{self, Busy, Word};
-
-/// The word a HOST-boot that isn't root starts again with, through sudo.
-/// sudo makes it root. Where it doesn't (a runas default, or the tests'
-/// stand-in), it runs as whoever it made it, rather than starting again for
-/// ever.
-const THROUGH_SUDO: &str = "__through-sudo";
+use burrow_switch::boot::{self, Busy, Config, Word};
+use burrow_switch::{Broke, THROUGH_SUDO, as_root};
 
 /// What it's asked, after CONFIG: whether it came through sudo, and the
 /// word; nothing when that isn't one.
@@ -73,27 +66,13 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    if !through_sudo && !rustix::process::geteuid().is_root() {
-        let exe = match env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => {
-                eprintln!("{}: its own path: {e}", cfg.boot);
-                return ExitCode::FAILURE;
-            }
-        };
-        let e = Command::new(&cfg.tools.sudo)
-            .arg("--")
-            .arg(exe)
-            .arg(config)
-            .arg(THROUGH_SUDO)
-            .args(words)
-            .exec();
-        eprintln!("{}: {}: {e}", cfg.boot, cfg.tools.sudo.display());
+    if let Some(why) = as_root(&cfg.tools.sudo, config, through_sudo, words) {
+        eprintln!("{}: {why}", cfg.boot);
         return ExitCode::FAILURE;
     }
     match boot::run(&cfg, &word) {
         Ok(code) => ExitCode::from(code),
-        Err(burrow_boot::Broke(why)) => {
+        Err(Broke(why)) => {
             eprintln!("{}: {why}", cfg.boot);
             ExitCode::FAILURE
         }

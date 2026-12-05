@@ -410,33 +410,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-boot"
-version = "0.0.0"
-dependencies = [
- "burrow-systemd",
- "burrow-test",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-brief"
 version = "0.0.0"
 dependencies = [
  "burrow-test",
- "serde_json",
-]
-
-[[package]]
-name = "burrow-browser-close"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-test",
- "rustix",
  "serde_json",
 ]
 
@@ -452,6 +429,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -753,19 +731,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-keep"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-builds",
- "burrow-test",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "burrow-landing"
 version = "0.0.0"
 dependencies = [
@@ -1030,10 +995,12 @@ dependencies = [
 name = "burrow-switch"
 version = "0.0.0"
 dependencies = [
+ "burrow-systemd",
  "burrow-test",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

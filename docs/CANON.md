@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 60 crates; the
+crate arrives with its owner named. Today's workspace has 57 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -110,12 +110,12 @@ what depends on it).
 | S4 | `burrow-dashboard` | `burrow-dashboard` | kept apart for its web dependencies |
 | S4 | `gh-token` | `gh-token` | App tokens, including bare token minting (`token --bare`) |
 | S5 | `burrow-update` | `burrow-update` | HOST-update: `covers`, a drvPath memo, the toplevel in a slot |
-| S5 | `burrow-switch` | `burrow-switch`, `burrow-boot` | switch with an armed revert, and the trial boot |
+| S5 | `burrow-switch` | `burrow-switch` | switch with an armed revert, and the trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
 | S5 | `burrow-health` | `burrow-health`, `burrow-heartbeat`, `burrow-notify` | health checks, heartbeats and notices, out of the update module |
 | S5 | `burrow-ops` (renamed) | `burrow-robot`, `burrow-firmware` | out-of-band recovery and the firmware check |
 | S5 | `burrow-deps` (renamed) | `burrow-renovate`, `cargo-follow`, `advisory-watch`, `lock-age` | dependency upkeep, all in layer `jobs` |
-| S5 | `burrow-builds` | `burrow-builds`, `burrow-keep` | the build store and its uploader, one protocol owner |
+| S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
 | S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |
 | S5 | `burrow-flake-check` | `burrow-flake-check`, `flaky`, `burrow-workflows` | one CI program, served from the build store |
 | S5 | `burrow-house` | `burrow-house`, `house-sync` | the house check, this crate map's check and the house sync |
@@ -129,7 +129,6 @@ Deleted, with what they hold moved first:
 | Crate | Goes because | What moves first |
 |---|---|---|
 | `burrow-codeql` | a cold build per PR for a fixed language list | the scan, as a step of the CI program |
-| `burrow-browser-close` | a hand-rolled WebSocket client | a few lines in the browser module |
 | `burrow-guidance` | a regex linter over Markdown | the settings reference, generated from the schema and checked as such |
 
 Conary keeps its five crates (`cn`, `conary-core`, `conary-github`,
