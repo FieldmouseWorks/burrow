@@ -4,7 +4,9 @@
 //! never trigger false positives, while keeping exact 1-based line numbers.
 
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct, tokenize};
-use super::rust_pins::{check_cli_and_env_pins, check_constants, check_effort_and_model_pins};
+use super::rust_pins::{
+    check_cli_and_env_pins, check_constants, check_effort_and_model_pins, resolve_binding,
+};
 use crate::policy::{
     Finding, Kind, contains_model_id, is_engine_placeholder, is_settings_schema,
     is_standard_effort_word, is_valid_engine_name, is_value_placeholder,
@@ -72,7 +74,7 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
 
     if slice_references_model_or_effort_policy(cond)
         || slice_references_model_or_effort_policy(body)
-        || else_body.is_some_and(slice_references_model_or_effort_policy)
+        || else_body.is_some_and(|(_, b)| slice_references_model_or_effort_policy(b))
     {
         out.push(Finding {
             path: path.to_owned(),
@@ -86,8 +88,11 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
     }
     let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
         || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
-    if block_selects_engine(body, engine_ctx)
-        || else_body.is_some_and(|b| block_selects_engine(b, engine_ctx))
+    let mut visited = Vec::new();
+    if block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0)
+        || else_body.is_some_and(|(es, eb)| {
+            block_selects_engine(tokens, es, eb, engine_ctx, &mut visited, 0)
+        })
     {
         out.push(Finding {
             path: path.to_owned(),
@@ -121,6 +126,7 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
         || fn_name.is_some_and(is_effort_or_model_fn);
     let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
         || fn_name.is_some_and(is_engine_routing_fn);
+    let mut visited = Vec::new();
     if slice_references_model_or_effort_policy(body)
         || match_arms_return_effort_literal(body, effort_ctx)
     {
@@ -132,7 +138,7 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
                 "match on role pins model or effort policy in code; configure via live role settings"
                     .into(),
         });
-    } else if block_selects_engine(body, engine_ctx) {
+    } else if block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0) {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -142,7 +148,7 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
     }
 }
 
-fn find_else_block(tokens: &[Tok], mut idx: usize) -> Option<&[Tok]> {
+fn find_else_block(tokens: &[Tok], mut idx: usize) -> Option<(usize, &[Tok])> {
     if !tokens.get(idx).is_some_and(|t| t.is_ident("else")) {
         return None;
     }
@@ -151,7 +157,7 @@ fn find_else_block(tokens: &[Tok], mut idx: usize) -> Option<&[Tok]> {
         return None;
     }
     let close = find_matching(tokens, idx, '{', '}')?;
-    Some(&tokens[idx + 1..close])
+    Some((idx + 1, &tokens[idx + 1..close]))
 }
 
 fn is_role_ident(name: &str) -> bool {
@@ -319,7 +325,17 @@ fn slice_references_model_or_effort_policy(slice: &[Tok]) -> bool {
     false
 }
 
-fn block_selects_engine(slice: &[Tok], engine_context: bool) -> bool {
+fn block_selects_engine<'a>(
+    tokens: &'a [Tok],
+    slice_start: usize,
+    slice: &'a [Tok],
+    engine_context: bool,
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
             && slice
@@ -336,6 +352,19 @@ fn block_selects_engine(slice: &[Tok], engine_context: bool) -> bool {
             && is_valid_engine_name(s)
         {
             return true;
+        }
+        if engine_context
+            && let Some(id) = tok.as_ident()
+            && !matches!(id, "None" | "Some" | "true" | "false" | "self" | "Self")
+            && !visited.contains(&id)
+            && let Some((b_start, bound)) = resolve_binding(tokens, slice_start + i, id)
+        {
+            visited.push(id);
+            let found = block_selects_engine(tokens, b_start, bound, true, visited, depth + 1);
+            visited.pop();
+            if found {
+                return true;
+            }
         }
     }
     false
@@ -443,8 +472,16 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
             && tokens.get(i + 1).is_some_and(|t| t.is_punct('('))
             && let Some(end) = find_matching(tokens, i + 1, '(', ')')
         {
-            let fallback_arg = last_top_level_arg(&tokens[i + 2..end]);
-            if slice_contains_engine_fallback_value(fallback_arg, true) {
+            let (arg_start, fallback_arg) = last_top_level_arg(i + 2, &tokens[i + 2..end]);
+            let mut visited = Vec::new();
+            if slice_contains_engine_fallback_value(
+                tokens,
+                arg_start,
+                fallback_arg,
+                true,
+                &mut visited,
+                0,
+            ) {
                 out.push(Finding {
                     path: path.to_owned(),
                     line: tok.line,
@@ -467,14 +504,21 @@ fn check_engine_fallbacks(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
                     find_top_level_punct(tokens, params_close + 1, '{', &[(';')])
                 && let Some(body_close) = find_matching(tokens, body_open, '{', '}')
             {
-                check_role_fn_fallbacks(path, fn_name, &tokens[body_open + 1..body_close], out);
+                check_role_fn_fallbacks(
+                    path,
+                    tokens,
+                    fn_name,
+                    body_open + 1,
+                    &tokens[body_open + 1..body_close],
+                    out,
+                );
             }
         }
         i += 1;
     }
 }
 
-fn last_top_level_arg(mut args: &[Tok]) -> &[Tok] {
+fn last_top_level_arg(start: usize, mut args: &[Tok]) -> (usize, &[Tok]) {
     while args.last().is_some_and(|t| t.is_punct(',')) {
         args = &args[..args.len() - 1];
     }
@@ -489,12 +533,12 @@ fn last_top_level_arg(mut args: &[Tok]) -> &[Tok] {
         }
     }
     match last_comma {
-        Some(pos) => &args[pos + 1..],
-        None => args,
+        Some(pos) => (start + pos + 1, &args[pos + 1..]),
+        None => (start, args),
     }
 }
 
-fn find_fn_params(tokens: &[Tok], start: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_fn_params(tokens: &[Tok], start: usize) -> Option<(usize, usize)> {
     let mut i = start;
     tokens.get(i)?.as_ident()?;
     i += 1;
@@ -531,7 +575,14 @@ fn params_have_role(params: &[Tok]) -> bool {
     false
 }
 
-fn check_role_fn_fallbacks(path: &str, fn_name: &str, body: &[Tok], out: &mut Vec<Finding>) {
+fn check_role_fn_fallbacks(
+    path: &str,
+    tokens: &[Tok],
+    fn_name: &str,
+    body_start: usize,
+    body: &[Tok],
+    out: &mut Vec<Finding>,
+) {
     let fn_is_engine = is_engine_routing_fn(fn_name);
     for (i, tok) in body.iter().enumerate() {
         if tok
@@ -544,8 +595,15 @@ fn check_role_fn_fallbacks(path: &str, fn_name: &str, body: &[Tok], out: &mut Ve
         {
             let args = &body[i + 2..end];
             let engine_ctx = fn_is_engine || receiver_mentions_engine(body, i - 1);
-            if slice_contains_engine_fallback_value(args, engine_ctx)
-                || args.iter().any(|t| t.is_ident("DEFAULT_ENGINE"))
+            let mut visited = Vec::new();
+            if slice_contains_engine_fallback_value(
+                tokens,
+                body_start + i + 2,
+                args,
+                engine_ctx,
+                &mut visited,
+                0,
+            ) || args.iter().any(|t| t.is_ident("DEFAULT_ENGINE"))
             {
                 out.push(Finding {
                     path: path.to_owned(),
@@ -586,7 +644,17 @@ fn receiver_mentions_engine(body: &[Tok], dot_idx: usize) -> bool {
         })
 }
 
-pub(crate) fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name: bool) -> bool {
+pub(crate) fn slice_contains_engine_fallback_value<'a>(
+    tokens: &'a [Tok],
+    slice_start: usize,
+    slice: &'a [Tok],
+    allow_any_name: bool,
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
             && slice
@@ -604,6 +672,26 @@ pub(crate) fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name
             && !is_engine_placeholder(s)
         {
             return true;
+        }
+        if allow_any_name
+            && let Some(id) = tok.as_ident()
+            && !matches!(id, "None" | "Some" | "true" | "false" | "self" | "Self")
+            && !visited.contains(&id)
+            && let Some((b_start, bound)) = resolve_binding(tokens, slice_start + i, id)
+        {
+            visited.push(id);
+            let found = slice_contains_engine_fallback_value(
+                tokens,
+                b_start,
+                bound,
+                true,
+                visited,
+                depth + 1,
+            );
+            visited.pop();
+            if found {
+                return true;
+            }
         }
     }
     false

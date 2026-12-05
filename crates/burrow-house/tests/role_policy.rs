@@ -525,6 +525,149 @@ fn effort_for(role: &str) -> Option<&'static str> {
     );
 }
 
+/// Regression test (PRRT_kwDOVVCjV87AMcJ4): outer Nix `let` bindings (single,
+/// transitive, nested, conditional, inherited, and attrset-selected) carry into
+/// `in` expressions while respecting shadowing and cycles.
+#[test]
+fn rejects_outer_nix_let_bindings_for_effort_engine_and_model() {
+    let nix_outer_let = r#"
+{ cfg, ... }:
+let
+  pinned = "high";
+  eng = "local-provider";
+  m = "fast-tier";
+  a = "budget";
+  b = a;
+  engine = "inherited-provider";
+  opts = { eff = "turbo"; eng = "selected-provider"; };
+in
+let
+  condEng = if cfg.useLocal then "p1" else "p2";
+in
+{
+  burrow.claude.effort = pinned;
+  burrow.proj.roles.judge.engine = eng;
+  burrow.engines.antigravity.defaultModel = m;
+  burrow.engines.antigravity.defaultEffort = b;
+  burrow.proj.roles.planner.engine = condEng;
+  burrow.proj.roles.fix = { inherit engine; };
+  burrow.claude.api.defaultEffort = opts.eff;
+  burrow.proj.roles.review.engine = opts.eng;
+}
+"#;
+    let found = policy::check_nix("modules/outer-let.nix", nix_outer_let);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        3,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        5,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+
+    // Shadowing an outer literal with a runtime option, or a self-cycle, stays clean.
+    let nix_shadow_and_cycle = r#"
+{ cfg, ... }:
+let
+  pinned = "high";
+  loop = loop;
+in
+let
+  pinned = cfg.effort;
+in
+{
+  burrow.claude.effort = pinned;
+  burrow.engines.antigravity.defaultEffort = loop;
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/shadow-let.nix", nix_shadow_and_cycle),
+        vec![]
+    );
+}
+
+/// Regression test: Rust local `let` and `const` indirections into effort,
+/// model, CLI flags, and role engine fallbacks are rejected while honoring
+/// shadowing and function parameters.
+#[test]
+fn rejects_rust_let_and_const_indirection_pins() {
+    let rust_indirect = r#"
+const PINNED_ENG: &str = "local-provider";
+fn apply(choice: &mut Choice, cmd: &mut std::process::Command) {
+    let pinned = "budget";
+    choice.effort = Some(pinned.into());
+    let a = "fast-tier";
+    let b = a;
+    choice.model = Some(b.to_owned());
+    let eff = "turbo";
+    cmd.arg("--effort").arg(eff);
+}
+fn route_role(cfg: &Config, role: &str, repo: Option<&str>) -> String {
+    let eng = "custom-fallback";
+    let _ = cfg.engine_default(role, repo, eng);
+    cfg.map.get(role).cloned().unwrap_or_else(|| PINNED_ENG.to_owned())
+}
+"#;
+    let found = policy::check_rust("crates/example/src/lib.rs", rust_indirect);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::FallbackEnginePin)
+            .count(),
+        2,
+        "{found:#?}"
+    );
+
+    // Shadowing a literal with a runtime parameter or cyclic binding stays clean.
+    let rust_shadow = r#"
+const PINNED: &str = "budget";
+fn apply(choice: &mut Choice, runtime_val: &str) {
+    let pinned = "budget";
+    let pinned = runtime_val;
+    choice.effort = Some(pinned.into());
+}
+fn param_shadows(choice: &mut Choice, PINNED: &str) {
+    choice.effort = Some(PINNED.into());
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/example/src/lib.rs", rust_shadow),
+        vec![]
+    );
+}
+
 /// Positive Rust cases: protocol dispatch and supported-value validation must pass.
 #[test]
 fn allows_legitimate_rust_dispatch_and_validation() {
