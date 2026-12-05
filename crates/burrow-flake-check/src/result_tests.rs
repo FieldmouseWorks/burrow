@@ -265,6 +265,7 @@ fn base_join_inputs(bytes: Vec<u8>, digest: String, legs: Vec<LegResult>) -> Joi
         },
         flaky_filed: None,
         extra_degradations: Vec::new(),
+        deadline: None,
     }
 }
 
@@ -533,51 +534,92 @@ fn join_marks_errored_leg_checks_without_results_as_unrun() {
 #[test]
 fn settle_shared_status_preserves_broken_and_timeout_errors() {
     assert_eq!(
-        settle_shared_status(Ok(crate::Ended {
-            code: 0,
-            last: String::new(),
-        })),
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: 0,
+                last: String::new(),
+            }),
+            true,
+        ),
         (GateVerdict::Pass, None)
     );
     assert_eq!(
-        settle_shared_status(Ok(crate::Ended {
-            code: 1,
-            last: "error: build failed".to_owned(),
-        })),
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: 1,
+                last: "error: build failed".to_owned(),
+            }),
+            true,
+        ),
         (GateVerdict::Fail, None)
     );
     assert_eq!(
-        settle_shared_status(Ok(crate::Ended {
-            code: crate::verdict::BROKEN,
-            last: "nix was killed or couldn't run (exit 137)".to_owned(),
-        })),
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: 0,
+                last: String::new(),
+            }),
+            false,
+        ),
+        (
+            GateVerdict::Error,
+            Some("shared cold build ended without writing a readable result report".to_owned())
+        )
+    );
+    assert_eq!(
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: 1,
+                last: "error: build failed".to_owned(),
+            }),
+            false,
+        ),
+        (
+            GateVerdict::Error,
+            Some("shared cold build ended without writing a readable result report".to_owned())
+        )
+    );
+    assert_eq!(
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: crate::verdict::BROKEN,
+                last: "nix was killed or couldn't run (exit 137)".to_owned(),
+            }),
+            false,
+        ),
         (
             GateVerdict::Error,
             Some("nix was killed or couldn't run (exit 137)".to_owned())
         )
     );
     assert_eq!(
-        settle_shared_status(Ok(crate::Ended {
-            code: crate::verdict::BROKEN,
-            last: String::new(),
-        })),
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: crate::verdict::BROKEN,
+                last: String::new(),
+            }),
+            false,
+        ),
         (
             GateVerdict::Error,
             Some("shared cold build broke without saying why".to_owned())
         )
     );
     assert_eq!(
-        settle_shared_status(Ok(crate::Ended {
-            code: 137,
-            last: String::new(),
-        })),
+        settle_shared_status(
+            Ok(crate::Ended {
+                code: 137,
+                last: String::new(),
+            }),
+            false,
+        ),
         (
             GateVerdict::Error,
             Some("shared cold build's worker ended with 137".to_owned())
         )
     );
     assert_eq!(
-        settle_shared_status(Err(crate::err("it ran past its 0 minutes"))),
+        settle_shared_status(Err(crate::err("it ran past its 0 minutes")), false),
         (
             GateVerdict::Error,
             Some("it ran past its 0 minutes".to_owned())
@@ -967,6 +1009,7 @@ fn combine_logs_and_sha256_file_stream_across_multiple_chunks() {
         &out_err,
         GateVerdict::Error,
         Some("disk full"),
+        None,
     )
     .unwrap();
 
@@ -992,6 +1035,7 @@ fn combine_logs_and_sha256_file_stream_across_multiple_chunks() {
         &leg_logs,
         &out_pass,
         GateVerdict::Pass,
+        None,
         None,
     )
     .unwrap();
@@ -1095,4 +1139,63 @@ fn single_options_resolve_paths_anchors_relative_paths_to_caller_cwd() {
         resolved.flaky_report.as_deref(),
         Some(std::path::Path::new("/caller/work/rel/report.jsonl"))
     );
+}
+
+#[test]
+fn join_plan_combine_logs_and_emit_outputs_enforce_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample_log = dir.path().join("leg-1.log");
+    std::fs::write(&sample_log, b"hello\n").unwrap();
+    let past = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let hash_err = crate::result::sha256_file_until(&sample_log, Some(past)).unwrap_err();
+    assert!(hash_err.to_string().contains("ran past its"), "{hash_err}");
+
+    let mut leg_logs = BTreeMap::new();
+    leg_logs.insert(1, sample_log);
+    let combined_p = dir.path().join("combined.log");
+    let combine_err = combine_logs(
+        1,
+        None,
+        &leg_logs,
+        &combined_p,
+        GateVerdict::Pass,
+        None,
+        Some(past),
+    )
+    .unwrap_err();
+    assert!(
+        combine_err.to_string().contains("ran past its"),
+        "{combine_err}"
+    );
+    assert!(!combined_p.exists());
+
+    let (plan, bytes, digest) = sample_plan();
+    let b_drv = &plan.checks[2].drv;
+    let c_drv = &plan.checks[3].drv;
+    let l1 = leg_result(&plan, &digest, 1, "b", b_drv, LegCheckOutcome::Built, 1);
+    let l2 = leg_result(&plan, &digest, 2, "c", c_drv, LegCheckOutcome::Built, 1);
+    let mut inputs = base_join_inputs(bytes.clone(), digest.clone(), vec![l1.clone(), l2.clone()]);
+    inputs.deadline = Some(past);
+    let join_err = join_plan(inputs).unwrap_err();
+    assert!(join_err.to_string().contains("ran past its"), "{join_err}");
+
+    let res = join_plan(base_join_inputs(bytes, digest, vec![l1, l2])).unwrap();
+    let out_p = dir.path().join("result.json");
+    let sum_p = dir.path().join("summary.md");
+    let emit_err = crate::result::emit_outputs(
+        &res,
+        Some(&out_p),
+        Some(&sum_p),
+        None,
+        None,
+        None,
+        Some(past),
+    )
+    .unwrap_err();
+    assert!(emit_err.to_string().contains("ran past its"), "{emit_err}");
+    assert!(!out_p.exists());
+    assert!(!sum_p.exists());
 }

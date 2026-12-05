@@ -5,12 +5,12 @@
 //! into the same unified result file (`burrow-flake-result/v1`) for machine
 //! runners (`legs: 1`, `install-nix: false`) and local `flake-gate`.
 use super::*;
-use crate::join::{JoinInputs, emit_outputs, join_plan, load_gate_file};
+use crate::join::{JoinInputs, join_plan, load_gate_file};
 use crate::leg::{LegOptions, SharedColdOptions, run_leg, run_shared_cold};
 use crate::planner::PlanOutput;
 use crate::result::{
-    DiskSpace, GateResult, GateVerdict, LEG_CONTRACT, LegResult, Revision, parse_u64,
-    queue_wait_from_env, write_file_creating_parents,
+    DiskSpace, GateResult, GateVerdict, LEG_CONTRACT, LegResult, Revision, check_deadline,
+    emit_outputs, parse_u64, queue_wait_from_env, write_file_creating_parents,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -209,6 +209,7 @@ fn build_planned_work(
     }
     let (shared_build_ms, shared_build_status, shared_build_error) =
         if !plan_out.plan.shared_cold.is_empty() {
+            check_deadline(Some(deadline), "shared cold build")?;
             let rem = deadline.saturating_duration_since(Instant::now());
             let outcome = run_shared_cold(&SharedColdOptions {
                 plan_path,
@@ -249,6 +250,7 @@ fn build_planned_work(
                 degradations: Vec::new(),
             });
         } else {
+            check_deadline(Some(deadline), "leg 1 build")?;
             let leg_log_path = work_dir.join("leg-1.log");
             let rem = deadline.saturating_duration_since(Instant::now());
             let build_store_dropped = degradations
@@ -295,9 +297,8 @@ fn build_planned_work(
 
 /// Run single-job mode end-to-end: plan (`max_legs = 1`), build shared cold
 /// and leg 1 if needed, and join into the unified [`GateResult`], all under
-/// one shared whole-run deadline (`opts.run_timeout`).
-pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
-    let deadline = Instant::now() + Duration::from_secs(u64::from(opts.run_timeout));
+/// one shared whole-run deadline (`deadline`).
+fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
     let caller_cwd = env::current_dir()?;
     let opts = opts.resolve_paths(&caller_cwd);
     let opts = &opts;
@@ -337,11 +338,13 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
     )?;
 
     if let Some(p) = &opts.plan_out {
+        check_deadline(Some(deadline), "writing plan output")?;
         write_file_creating_parents(p, &plan_out.canonical_json)?;
     }
 
     let built = build_planned_work(opts, &plan_out, &plan_path, &roots, &work.0, deadline)?;
 
+    check_deadline(Some(deadline), "join")?;
     let gate = match &opts.gate_file {
         Some(p) => Some(load_gate_file(p)?),
         None => None,
@@ -375,6 +378,7 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
         join_disk,
         flaky_filed: opts.flaky_filed,
         extra_degradations: built.degradations,
+        deadline: Some(deadline),
     })
 }
 
@@ -623,8 +627,9 @@ pub fn cli(args: &[String]) -> Result<bool> {
         println!("{}", usage());
         return Ok(true);
     };
+    let deadline = Instant::now() + Duration::from_secs(u64::from(opts.run_timeout));
     let opts = opts.resolve_paths(&env::current_dir()?);
-    let result = run_single(&opts)?;
+    let result = run_single(&opts, deadline)?;
     emit_outputs(
         &result,
         opts.out.as_deref(),
@@ -632,6 +637,7 @@ pub fn cli(args: &[String]) -> Result<bool> {
         opts.predicate_out.as_deref(),
         opts.predicate_compact_out.as_deref(),
         opts.subject_out.as_deref(),
+        Some(deadline),
     )?;
     Ok(result.result == GateVerdict::Pass)
 }

@@ -218,12 +218,20 @@ pub(crate) fn leg_nix_config(
 }
 
 /// Classify a watched shared-cold worker exit, preserving `verdict::BROKEN`,
-/// unexpected exit codes, and watch/deadline errors as `GateVerdict::Error`
-/// rather than collapsing them into a check failure (`GateVerdict::Fail`).
-pub(crate) fn settle_shared_status(watched: Result<Ended>) -> (GateVerdict, Option<String>) {
+/// unexpected exit codes, missing/unreadable worker reports, and watch/deadline
+/// errors as `GateVerdict::Error` rather than collapsing them into a check
+/// failure or silently omitting degradations.
+pub(crate) fn settle_shared_status(
+    watched: Result<Ended>,
+    has_report: bool,
+) -> (GateVerdict, Option<String>) {
     match watched {
-        Ok(Ended { code: 0, .. }) => (GateVerdict::Pass, None),
-        Ok(Ended { code: 1, .. }) => (GateVerdict::Fail, None),
+        Ok(Ended { code: 0, .. }) if has_report => (GateVerdict::Pass, None),
+        Ok(Ended { code: 1, .. }) if has_report => (GateVerdict::Fail, None),
+        Ok(Ended { code: 0 | 1, .. }) => (
+            GateVerdict::Error,
+            Some("shared cold build ended without writing a readable result report".to_owned()),
+        ),
         Ok(Ended {
             code: verdict::BROKEN,
             last,
@@ -322,10 +330,10 @@ pub fn run_shared_cold(opts: &SharedColdOptions<'_>) -> Result<SharedBuildOutcom
     let started = Instant::now();
     let watched = watch_duration(c, opts.run_timeout, &mut log_file, &mut io::stdout());
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (status, error) = settle_shared_status(watched);
     let report: Option<SharedWorkerReport> = fs::read(&report_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
+    let (status, error) = settle_shared_status(watched, report.is_some());
     let degradations = merge_degradations(report.map(|r| r.degradations).unwrap_or_default());
     Ok(SharedBuildOutcome {
         status,
@@ -388,7 +396,16 @@ pub fn shared_worker_cli(args: &[String]) -> i32 {
             let report = SharedWorkerReport {
                 degradations: current_degradations(),
             };
-            let _ = write_file_creating_parents(p, serde_json::to_vec(&report)?);
+            let write_res =
+                write_file_creating_parents(p, serde_json::to_vec(&report)?).map_err(|e| {
+                    err(format!(
+                        "couldn't write shared worker report {}: {e}",
+                        p.display()
+                    ))
+                });
+            if built.is_ok() {
+                write_res?;
+            }
         }
         built
     })();

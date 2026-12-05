@@ -9,8 +9,8 @@ use crate::planner::{CheckStatus, GatePlan, PlannedLeg};
 use crate::result::{
     CheckOutcome, CheckResult, DiskSpace, GateResult, GateVerdict, JobRecord, LEG_CONTRACT,
     LOG_STREAM_BUF_BYTES, LegCheckOutcome, LegCheckResult, LegResult, LogRef, PlanEvalTiming,
-    RESULT_CONTRACT, Revision, RunTiming, parse_u64, queue_wait_from_env, sha256_file,
-    write_file_creating_parents,
+    RESULT_CONTRACT, Revision, RunTiming, check_deadline, emit_outputs, parse_u64,
+    queue_wait_from_env, sha256_file_until,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +42,7 @@ pub struct JoinInputs {
     pub join_disk: DiskSpace,
     pub flaky_filed: Option<bool>,
     pub extra_degradations: Vec<String>,
+    pub deadline: Option<Instant>,
 }
 
 /// Validate every leg result against the verified plan digest, tree identity,
@@ -51,6 +52,7 @@ fn validate_legs(
     plan_digest: &str,
     leg_results: &[LegResult],
     leg_logs: &BTreeMap<usize, PathBuf>,
+    deadline: Option<Instant>,
 ) -> Result<BTreeMap<usize, LegResult>> {
     let planned_legs: BTreeMap<usize, &PlannedLeg> = plan.legs.iter().map(|l| (l.leg, l)).collect();
     let mut by_leg: BTreeMap<usize, LegResult> = BTreeMap::new();
@@ -91,7 +93,7 @@ fn validate_legs(
         if let Some(log_path) = leg_logs.get(&lr.leg)
             && let Some(expected_sha) = &lr.log_sha256
         {
-            let actual_sha = sha256_file(log_path)?;
+            let actual_sha = sha256_file_until(log_path, deadline)?;
             if actual_sha != *expected_sha {
                 return Err(err(format!(
                     "leg {} log digest mismatch: expected {expected_sha}, got {actual_sha}",
@@ -222,10 +224,12 @@ struct StreamingLogWriter {
     writer: io::BufWriter<fs::File>,
     hasher: Sha256,
     buf: [u8; LOG_STREAM_BUF_BYTES],
+    deadline: Option<Instant>,
 }
 
 impl StreamingLogWriter {
-    fn create(path: &Path) -> Result<Self> {
+    fn create(path: &Path, deadline: Option<Instant>) -> Result<Self> {
+        check_deadline(deadline, "combining logs")?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -237,10 +241,12 @@ impl StreamingLogWriter {
             writer: io::BufWriter::new(file),
             hasher: Sha256::new(),
             buf: [0u8; LOG_STREAM_BUF_BYTES],
+            deadline,
         })
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        check_deadline(self.deadline, "combining logs")?;
         self.hasher.update(bytes);
         self.writer
             .write_all(bytes)
@@ -253,12 +259,14 @@ impl StreamingLogWriter {
         label: &str,
         prefix_if_nonempty: Option<&[u8]>,
     ) -> Result<()> {
+        check_deadline(self.deadline, "combining logs")?;
         let mut reader = io::BufReader::new(
             fs::File::open(path)
                 .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?,
         );
         let mut prefix = prefix_if_nonempty;
         loop {
+            check_deadline(self.deadline, "combining logs")?;
             let n = reader
                 .read(&mut self.buf)
                 .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?;
@@ -280,6 +288,7 @@ impl StreamingLogWriter {
     }
 
     fn finish(mut self) -> Result<String> {
+        check_deadline(self.deadline, "combining logs")?;
         self.writer
             .flush()
             .map_err(|e| err(format!("couldn't flush combined log: {e}")))?;
@@ -299,8 +308,9 @@ pub(crate) fn combine_logs(
     log_out: &Path,
     verdict: GateVerdict,
     error_msg: Option<&str>,
+    deadline: Option<Instant>,
 ) -> Result<String> {
-    let mut out = StreamingLogWriter::create(log_out)?;
+    let mut out = StreamingLogWriter::create(log_out, deadline)?;
     if let Some(shared) = shared_log
         && shared.is_file()
     {
@@ -562,6 +572,31 @@ fn build_timing_and_jobs(
     (timing, jobs)
 }
 
+fn resolve_log_ref(
+    plan_legs: usize,
+    inputs: &JoinInputs,
+    verdict: GateVerdict,
+    error_msg: Option<&str>,
+) -> Result<Option<LogRef>> {
+    let log_sha = if let Some(log_out) = &inputs.log_out {
+        Some(combine_logs(
+            plan_legs,
+            inputs.shared_log.as_deref(),
+            &inputs.leg_logs,
+            log_out,
+            verdict,
+            error_msg,
+            inputs.deadline,
+        )?)
+    } else {
+        inputs.log_sha256.clone()
+    };
+    Ok(match (log_sha, inputs.log_artifact.clone()) {
+        (Some(sha256), Some(artifact)) => Some(LogRef { sha256, artifact }),
+        _ => None,
+    })
+}
+
 /// Join a digest-verified [`GatePlan`] and its [`LegResult`]s into the run's
 /// single unified [`GateResult`].
 pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
@@ -578,7 +613,14 @@ pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
         }
     }
 
-    let by_leg = validate_legs(&plan, &plan_digest, &inputs.leg_results, &inputs.leg_logs)?;
+    check_deadline(inputs.deadline, "join")?;
+    let by_leg = validate_legs(
+        &plan,
+        &plan_digest,
+        &inputs.leg_results,
+        &inputs.leg_logs,
+        inputs.deadline,
+    )?;
     let by_check = collect_leg_checks(&plan, &by_leg, inputs.shared_build_status)?;
     let checks = assemble_checks(
         &plan,
@@ -594,22 +636,7 @@ pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
         inputs.flaky_filed,
     );
 
-    let log_sha = if let Some(log_out) = &inputs.log_out {
-        Some(combine_logs(
-            plan.legs.len(),
-            inputs.shared_log.as_deref(),
-            &inputs.leg_logs,
-            log_out,
-            verdict,
-            error_msg.as_deref(),
-        )?)
-    } else {
-        inputs.log_sha256.clone()
-    };
-    let log = match (log_sha, inputs.log_artifact.clone()) {
-        (Some(sha256), Some(artifact)) => Some(LogRef { sha256, artifact }),
-        _ => None,
-    };
+    let log = resolve_log_ref(plan.legs.len(), &inputs, verdict, error_msg.as_deref())?;
 
     let skipped = match inputs.skip_override.clone() {
         Some(list) => list,
@@ -796,42 +823,6 @@ fn parse_join_flags(args: &[String]) -> Result<Option<JoinCliFlags>> {
     Ok(Some(f))
 }
 
-/// Emit requested outputs (result JSON, step summary, predicate, subject) from
-/// a completed [`GateResult`].
-pub(crate) fn emit_outputs(
-    result: &GateResult,
-    out: Option<&Path>,
-    summary_out: Option<&Path>,
-    predicate_out: Option<&Path>,
-    predicate_compact_out: Option<&Path>,
-    subject_out: Option<&Path>,
-) -> Result<()> {
-    let rendered = serde_json::to_vec_pretty(result)?;
-    if let Some(p) = out {
-        write_file_creating_parents(p, &rendered)?;
-    } else {
-        io::stdout().write_all(&rendered)?;
-        io::stdout().write_all(b"\n")?;
-    }
-    let summary = result.render_step_summary();
-    if let Some(p) = summary_out {
-        write_file_creating_parents(p, &summary)?;
-    } else if let Some(gh) = env::var_os("GITHUB_STEP_SUMMARY").filter(|v| !v.is_empty()) {
-        let mut f = fs::OpenOptions::new().append(true).create(true).open(gh)?;
-        f.write_all(summary.as_bytes())?;
-    }
-    if let Some(p) = predicate_out {
-        write_file_creating_parents(p, result.predicate_pretty_json()?)?;
-    }
-    if let Some(p) = predicate_compact_out {
-        write_file_creating_parents(p, result.predicate_compact_json()?)?;
-    }
-    if let Some(p) = subject_out {
-        write_file_creating_parents(p, result.subject_text()?)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn load_gate_file(path: &Path) -> Result<serde_json::Value> {
     let bytes = fs::read(path)
         .map_err(|e| err(format!("couldn't read gate file {}: {e}", path.display())))?;
@@ -952,6 +943,7 @@ pub fn cli(args: &[String]) -> Result<bool> {
         join_disk,
         flaky_filed: f.flaky_filed,
         extra_degradations,
+        deadline: None,
     })?;
 
     emit_outputs(
@@ -961,6 +953,7 @@ pub fn cli(args: &[String]) -> Result<bool> {
         f.predicate_out.as_deref(),
         f.predicate_compact_out.as_deref(),
         f.subject_out.as_deref(),
+        None,
     )?;
     Ok(result.result == GateVerdict::Pass)
 }

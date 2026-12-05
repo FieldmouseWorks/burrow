@@ -1133,16 +1133,16 @@ fn single_job_shares_one_deadline_across_shared_and_leg_builds() {
         "shared deadline took too long: {:?}",
         run_started.elapsed()
     );
-    let res = read_json(&res_p);
-    assert_eq!(res["result"], "error", "{res}");
+    let stderr = String::from_utf8_lossy(&slow_run.stderr);
     assert!(
-        res["error"].as_str().unwrap_or("").contains("ran past its"),
-        "expected deadline error in unified result: {res}"
+        stderr.contains("ran past its"),
+        "expected whole-run deadline timeout on stderr, got: {stderr}"
     );
-    for c in res["checks"].as_array().unwrap() {
-        assert_eq!(c["outcome"], "unrun", "{c}");
-        assert_eq!(c["attempts"], 0, "{c}");
-    }
+    assert!(
+        !res_p.exists(),
+        "join/output phase must not write {} past the run deadline",
+        res_p.display()
+    );
 }
 
 #[test]
@@ -1581,5 +1581,49 @@ fn single_job_tree_source_writes_relative_outputs_in_caller_cwd() {
             .unwrap()
             .trim()
             .is_empty()
+    );
+}
+
+#[test]
+fn shared_worker_exits_broken_when_report_path_is_unwritable() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("shared-report-err", &standard_flake_nix(&env.system, &sh));
+    let ns = env.fresh_state();
+    let out_dir = env.root.join("shared-report-err-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let (plan_p, digest) = plan_single_leg(&env, &repo, &ns, "", &out_dir);
+
+    // Point `--worker-report` at an existing directory so writing the report
+    // fails deterministically (EISDIR) even when the shared build succeeds.
+    let unwritable_report = out_dir.join("report-is-a-dir");
+    fs::create_dir_all(&unwritable_report).unwrap();
+    let worker = env.bin(
+        &out_dir,
+        &ns,
+        "",
+        &[],
+        &[
+            "--worker",
+            "shared",
+            "--plan",
+            plan_p.to_str().unwrap(),
+            "--plan-digest",
+            &digest,
+            "--worker-report",
+            unwritable_report.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        worker.status.code(),
+        Some(3),
+        "unwritable shared worker report must exit BROKEN (3), stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&worker.stdout),
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&worker.stderr);
+    assert!(
+        stderr.contains("couldn't write shared worker report"),
+        "expected shared worker report write error on stderr, got:\n{stderr}"
     );
 }

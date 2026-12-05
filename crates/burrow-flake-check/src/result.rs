@@ -618,12 +618,29 @@ pub(crate) const LOG_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Compute lowercase 64-character hex SHA-256 of a file on disk by streaming
 /// in fixed-size chunks.
-pub fn sha256_file(path: &Path) -> Result<String> {
+/// Check an optional wall-clock deadline before or during synchronous work.
+pub(crate) fn check_deadline(deadline: Option<std::time::Instant>, phase: &str) -> Result<()> {
+    if let Some(d) = deadline
+        && std::time::Instant::now() >= d
+    {
+        return Err(err(format!("{phase} ran past its run deadline")));
+    }
+    Ok(())
+}
+
+/// Stream a file in fixed-size chunks to compute its lowercase hex SHA-256
+/// digest while enforcing an optional wall-clock `deadline`.
+pub(crate) fn sha256_file_until(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<String> {
+    check_deadline(deadline, "log hashing")?;
     let mut file =
         fs::File::open(path).map_err(|e| err(format!("couldn't read {}: {e}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; LOG_STREAM_BUF_BYTES];
     loop {
+        check_deadline(deadline, "log hashing")?;
         let n = file
             .read(&mut buf)
             .map_err(|e| err(format!("couldn't read {}: {e}", path.display())))?;
@@ -637,6 +654,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    sha256_file_until(path, None)
 }
 
 /// Parse an optional non-negative millisecond value from a CLI flag or env var.
@@ -670,6 +691,51 @@ pub(crate) fn write_file_creating_parents(path: &Path, bytes: impl AsRef<[u8]>) 
         fs::create_dir_all(parent)?;
     }
     save(path, bytes)
+}
+
+/// Emit requested outputs (result JSON, step summary, predicate, subject) from
+/// a completed [`GateResult`], checking `deadline` before each write.
+pub(crate) fn emit_outputs(
+    result: &GateResult,
+    out: Option<&Path>,
+    summary_out: Option<&Path>,
+    predicate_out: Option<&Path>,
+    predicate_compact_out: Option<&Path>,
+    subject_out: Option<&Path>,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    check_deadline(deadline, "writing outputs")?;
+    let rendered = serde_json::to_vec_pretty(result)?;
+    if let Some(p) = out {
+        check_deadline(deadline, "writing outputs")?;
+        write_file_creating_parents(p, &rendered)?;
+    } else {
+        check_deadline(deadline, "writing outputs")?;
+        io::stdout().write_all(&rendered)?;
+        io::stdout().write_all(b"\n")?;
+    }
+    check_deadline(deadline, "writing outputs")?;
+    let summary = result.render_step_summary();
+    if let Some(p) = summary_out {
+        write_file_creating_parents(p, &summary)?;
+    } else if let Some(gh) = env::var_os("GITHUB_STEP_SUMMARY").filter(|v| !v.is_empty()) {
+        let mut f = fs::OpenOptions::new().append(true).create(true).open(gh)?;
+        f.write_all(summary.as_bytes())?;
+    }
+    if let Some(p) = predicate_out {
+        check_deadline(deadline, "writing outputs")?;
+        write_file_creating_parents(p, result.predicate_pretty_json()?)?;
+    }
+    if let Some(p) = predicate_compact_out {
+        check_deadline(deadline, "writing outputs")?;
+        write_file_creating_parents(p, result.predicate_compact_json()?)?;
+    }
+    if let Some(p) = subject_out {
+        check_deadline(deadline, "writing outputs")?;
+        write_file_creating_parents(p, result.subject_text()?)?;
+    }
+    check_deadline(deadline, "writing outputs")?;
+    Ok(())
 }
 
 /// Load and validate a unified [`GateResult`] file.
