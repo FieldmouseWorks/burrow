@@ -1,45 +1,118 @@
-//! `burrow-landing CONFIG`: one run (lib.rs says what it does), started by
-//! modules/autoland/landing.nix whenever the settings change, at boot and
-//! at each deploy.
+//! `burrow-landing CONFIG`: one handover run (lib.rs says what it does),
+//! started by modules/autoland/landing.nix whenever the settings change, at
+//! boot and at each deploy.
+//!
+//! `burrow-landing watch [--check] CONFIG`: project `conary-flow` state into
+//! `burrow-watchdog`'s watch file and owner-notices projection.
+//!
+//! `burrow-landing kick [--check] CONFIG [OWNER/REPO]`: run `cn flow kick` for
+//! a `conaryd`-held repository and refresh its watch projection.
 use std::process::ExitCode;
 use std::time::Duration;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [config] = args.as_slice() else {
-        eprintln!("usage: burrow-landing CONFIG");
-        return ExitCode::from(2);
-    };
-    let result = std::fs::read(config)
-        .map_err(|e| format!("{config}: {e}"))
-        .and_then(|b| {
-            serde_json::from_slice::<burrow_landing::Config>(&b)
-                .map_err(|e| format!("{config}: {e}"))
-        })
-        .and_then(|cfg| {
-            // A change that comes while a run is under way may start none of
-            // its own (its path unit's start merges into this one), so a run
-            // goes again until what it reads stayed the same throughout.
-            let mut moved = burrow_landing::Moved::default();
-            loop {
-                let before = burrow_landing::inputs(&cfg)?;
-                let this = burrow_landing::run(
-                    &cfg,
-                    // A pass is minutes at most; a worker is waited for
-                    // until it exits, under the unit's own timeout.
-                    &burrow_landing::Patience {
-                        lock: Duration::from_secs(600),
-                    },
-                )?;
-                moved.started.extend(this.started);
-                moved.undone.extend(this.undone);
-                moved.moved.extend(this.moved);
-                moved.waiting = this.waiting;
-                if burrow_landing::inputs(&cfg)? == before {
-                    return Ok(moved);
-                }
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["watch", "--check", config] => check_watch(config),
+        ["watch", config] => run_watch(config),
+        ["kick", "--check", config] => check_kick(config),
+        ["kick", config, repo] => run_kick(config, repo),
+        [config] if !config.starts_with('-') => run_handover(config),
+        _ => {
+            eprintln!(
+                "usage: burrow-landing CONFIG | burrow-landing watch [--check] CONFIG | burrow-landing kick [--check] CONFIG [OWNER/REPO]"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn read_cfg<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+fn check_watch(config: &str) -> ExitCode {
+    match read_cfg::<burrow_landing::watch::WatchConfig>(config).and_then(|c| c.validate()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("burrow-landing watch: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_watch(config: &str) -> ExitCode {
+    match read_cfg::<burrow_landing::watch::WatchConfig>(config)
+        .and_then(|c| burrow_landing::watch::run(&c))
+    {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("burrow-landing watch: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn check_kick(config: &str) -> ExitCode {
+    match read_cfg::<burrow_landing::kick::KickConfig>(config).and_then(|c| c.validate()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("burrow-landing kick: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_kick(config: &str, repo: &str) -> ExitCode {
+    match read_cfg::<burrow_landing::kick::KickConfig>(config)
+        .and_then(|c| burrow_landing::kick::run(&c, repo))
+    {
+        Ok(burrow_landing::kick::Outcome::Kicked) => {
+            println!("{repo}: kicked conary-flow");
+            ExitCode::SUCCESS
+        }
+        Ok(burrow_landing::kick::Outcome::BelowLayer) => {
+            println!("{repo}: skipped kick (pipeline below train)");
+            ExitCode::SUCCESS
+        }
+        Ok(burrow_landing::kick::Outcome::Skipped(why)) => {
+            println!("{repo}: skipped kick ({why})");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("burrow-landing kick: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_handover(config: &str) -> ExitCode {
+    let result = read_cfg::<burrow_landing::Config>(config).and_then(|cfg| {
+        // A change that comes while a run is under way may start none of
+        // its own (its path unit's start merges into this one), so a run
+        // goes again until what it reads stayed the same throughout.
+        let mut moved = burrow_landing::Moved::default();
+        loop {
+            let before = burrow_landing::inputs(&cfg)?;
+            let this = burrow_landing::run(
+                &cfg,
+                // A pass is minutes at most; a worker is waited for
+                // until it exits, under the unit's own timeout.
+                &burrow_landing::Patience {
+                    lock: Duration::from_secs(600),
+                },
+            )?;
+            moved.started.extend(this.started);
+            moved.undone.extend(this.undone);
+            moved.moved.extend(this.moved);
+            moved.waiting = this.waiting;
+            if burrow_landing::inputs(&cfg)? == before {
+                return Ok(moved);
             }
-        });
+        }
+    });
     match result {
         Ok(moved) => {
             for (repo, to) in &moved.started {

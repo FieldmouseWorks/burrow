@@ -14,6 +14,9 @@ pub struct Config {
     /// Its state: state.json, escalated.json, wake.json and the pass's lock.
     pub state_dir: PathBuf,
     pub sources: BTreeMap<String, Source>,
+    /// Owner-notice projection files, by source name (`{"at": EPOCH, "notices": {...}}`).
+    #[serde(default)]
+    pub owner_notices: BTreeMap<String, PathBuf>,
     /// proj, which runs its Claude jobs and says how each is doing.
     pub proj: PathBuf,
     /// The project its jobs run in.
@@ -80,6 +83,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::Config;
 
     // The config as the module writes it; a field it doesn't know is a
@@ -95,6 +100,14 @@ mod tests {
         });
         let cfg: Config = serde_json::from_value(good.clone()).unwrap();
         assert_eq!(cfg.sources["proj"].stale, None);
+        assert!(cfg.owner_notices.is_empty());
+        let mut with_notices = good.clone();
+        with_notices["ownerNotices"] = serde_json::json!({"conary-flow": "/owner-notices.json"});
+        let cfg: Config = serde_json::from_value(with_notices).unwrap();
+        assert_eq!(
+            cfg.owner_notices["conary-flow"],
+            PathBuf::from("/owner-notices.json")
+        );
         let mut odd = good;
         odd["jobs"] = 2.into();
         assert!(serde_json::from_value::<Config>(odd).is_err());

@@ -1,0 +1,75 @@
+# conary-flow watchdog source, owner-notice projection, event-driven path unit,
+# and per-repo kick wiring (modules/ledger.nix + modules/watchdog.nix, burrow#1306).
+{ self, pkgs, nixpkgs, system, ... }:
+let
+  lib = nixpkgs.lib;
+  machine = modules: (self.nixosConfigurations.example.extendModules { inherit modules; }).config;
+  failing = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
+  plain = machine [ ];
+  withFlow = controller: machine [
+    {
+      burrow.ledger.controllerUser = lib.mkIf controller "conary-flow";
+      burrow.autoland.shadow = [ "Sam/HomeLab" ];
+      burrow.autoland.repos."sam/homelab".trainNegative = "check / negative";
+      burrow.landing.conaryd = [ "sam/homelab" ];
+    }
+  ];
+  on = withFlow false;
+  controlled = withFlow true;
+  watchDir = "${on.burrow.stateDir}/ledger-flow-watch";
+  watchFile = "${watchDir}/watch.json";
+  noticesFile = "${watchDir}/owner-notices.json";
+  flowData = on.burrow.ledger.flow.data;
+  watchExec = on.systemd.services.conary-flow-watch.serviceConfig.ExecStart;
+  kickExec = on.systemd.services."conary-flow-watch@".serviceConfig.ExecStart;
+  watchCfgPath = lib.last (lib.splitString " " watchExec);
+  kickCfgPath = lib.elemAt (lib.splitString " " kickExec) 2;
+  landingBin = "${self.packages.${system}.burrow-landing}/bin/burrow-landing";
+  wrong = lib.filter (x: x != null) [
+    (if plain.burrow.watchdog.sources ? conary-flow then "plain machine with no conaryd repos registers conary-flow watchdog source" else null)
+    (if plain.burrow.watchdog.ownerNotices ? conary-flow then "plain machine registers conary-flow owner notices" else null)
+    (if plain.systemd.services ? conary-flow-watch then "plain machine defines conary-flow-watch service" else null)
+    (if failing on != [ ] then "conary-flow machine fails assertions: ${toString (failing on)}" else null)
+    (if failing controlled != [ ] then "controlled conary-flow machine fails assertions: ${toString (failing controlled)}" else null)
+    (if (on.burrow.watchdog.sources.conary-flow.file or null) != watchFile then "watchdog source file mismatch" else null)
+    (if (on.burrow.watchdog.sources.conary-flow.kick or null) != "conary-flow" then "watchdog source kick mismatch" else null)
+    (if (on.burrow.watchdog.ownerNotices.conary-flow or null) != noticesFile then "watchdog ownerNotices path mismatch" else null)
+    (let h = on.burrow.events.handlers.conary-flow or null; in
+      if h == null || !h.perRepo || h.events != [ ] || h.repos != [ "sam/homelab" ] || h.unit != "conary-flow-watch" || h.layer != "train" || h.landing
+      then "burrow-events conary-flow handler misconfigured" else null)
+    (if on.systemd."timers" ? conary-flow-watch then "conary-flow-watch must be event-driven with no polling timer" else null)
+    (let p = on.systemd.paths.conary-flow-watch.pathConfig.PathChanged or [ ]; in
+      if !(lib.elem "${flowData}/events.json" p)
+        || !(lib.elem "${flowData}/flow/machine.pause" p)
+        || !(lib.elem "${flowData}/flow/sam/homelab/open" p)
+        || !(lib.elem "${flowData}/flow/sam/homelab/pause" p)
+        || !(lib.elem on.burrow.settings.effective.overlay p)
+        || !(lib.elem on.burrow.landing.record p)
+      then "conary-flow-watch.path misses required event-driven inputs" else null)
+    (if controlled.systemd.services.conary-flow-watch.serviceConfig.User != "conary-flow"
+        || controlled.systemd.services.conary-flow-watch.environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
+      then "conary-flow-watch does not run as controller on flowData" else null)
+    (if controlled.systemd.services."conary-flow-watch@".serviceConfig.User != "conary-flow"
+        || controlled.systemd.services."conary-flow-watch@".environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
+      then "conary-flow-watch@ does not run as controller on flowData" else null)
+    (if controlled.systemd.tmpfiles.settings.burrow."${controlled.burrow.stateDir}/ledger-flow-watch".d.mode != "0755"
+        || controlled.systemd.tmpfiles.settings.burrow."${controlled.burrow.stateDir}/ledger-flow-watch".d.user != "conary-flow"
+      then "ledger-flow-watch tmpfiles dir does not expose 0755 owned by flow user" else null)
+    (if on.systemd.services.conary-flow-watch.burrow.pipeline.layer != "train"
+        || on.systemd.services."conary-flow-watch@".burrow.pipeline.layer != "train"
+        || on.systemd.paths.conary-flow-watch.burrow.pipeline.layer != "train"
+      then "conary-flow-watch units are not in train pipeline layer" else null)
+  ];
+in
+pkgs.runCommand "ledger-flow-watch-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
+  fail() { echo "$*"; exit 1; }
+  ${lib.concatMapStrings (w: "fail ${lib.escapeShellArg "ledger-flow-watch: ${w}"}\n") wrong}
+  ${landingBin} watch --check ${watchCfgPath} || fail "burrow-landing watch refuses generated config"
+  ${landingBin} kick --check ${kickCfgPath} || fail "burrow-landing kick refuses generated config"
+  ${on.systemd.services.burrow-watchdog.serviceConfig.ExecStart} status | grep -q "conary-flow: no watch file yet" \
+    || fail "burrow-watchdog status did not load conary-flow source from generated config"
+  jq -e --arg watch "${watchFile}" --arg notices "${noticesFile}" \
+    '.watch == $watch and .ownerNotices == $notices and .kickHandler == "conary-flow"' ${watchCfgPath} >/dev/null \
+    || fail "generated watch config missing expected paths"
+  touch $out
+''

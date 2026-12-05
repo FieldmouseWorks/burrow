@@ -31,6 +31,31 @@ let
   # The reviewers' and review authors' logins that aren't an App's bot.
   notBots = map (a: a.login) (lib.filter (a: !(lib.hasSuffix "[bot]" a.login)) (cfg.reviewers ++ cfg.reviewAuthors));
   autoland = lib.attrByPath [ "burrow" "autoland" ] { } config;
+  landing = lib.attrByPath [ "burrow" "landing" ] { } config;
+  landingRepos = landing.conaryd or [ ];
+  hasFlow = (autoland.enable or false) && landingRepos != [ ];
+  flowWatchDir = "${config.burrow.stateDir}/ledger-flow-watch";
+  flowWatchFile = "${flowWatchDir}/watch.json";
+  flowOwnerNoticesFile = "${flowWatchDir}/owner-notices.json";
+  landingPkg = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-landing;
+  flowWatchSpec = {
+    settings = config.burrow.settings.file;
+    inherit data;
+    watch = flowWatchFile;
+    ownerNotices = flowOwnerNoticesFile;
+    kickHandler = "conary-flow";
+    watchdogKick = if config.burrow.watchdog.enable or false then "${config.burrow.events.kick}/watchdog" else null;
+    flowConfigs = autoland.flowConfigs;
+  };
+  flowWatchConfig = pkgs.writeText "conary-flow-watch.json" (builtins.toJSON flowWatchSpec);
+  flowKickConfig = pkgs.writeText "conary-flow-kick.json" (builtins.toJSON {
+    watch = flowWatchSpec;
+    cn = "${cfg.package}/bin/cn";
+    events = "${config.burrow.stateDir}/landing/conaryd-events.json";
+    policy = cfg.env.CONARY_POLICY;
+    anchorRepo = cfg.anchorRepo;
+    pipeline = config.burrow.pipeline.file;
+  });
   # The machine's runners started fresh for one job each, if it has them.
   fresh = lib.attrByPath [ "burrow" "dispatch" ] { } config;
   # Where conaryd listens. Its directory is conaryd's own (RuntimeDirectory).
@@ -658,6 +683,11 @@ in
       # Root writes only the mirrored pause files here for the undo door,
       # keeping the controller's private flow state unreadable to burrow.user.
       ${doorPausesRoot}.d = { mode = "0710"; user = "root"; group = config.users.users.${user}.group; };
+    } // lib.optionalAttrs hasFlow {
+      # Publicly readable projection directory written by the flow's user so
+      # burrow-watchdog (burrow.user) reads watch.json and owner-notices.json
+      # without ever entering private flowData.
+      ${flowWatchDir}.d = { mode = "0755"; user = flowUser; group = flowGroup; };
     };
 
     users.users = lib.mkIf (controller != null) {
@@ -696,6 +726,24 @@ in
       about = "The ledger door";
       look = "journalctl -u burrow-ledger-door: its pass was held off by GitHub's rate limit (`gh api rate_limit` with the workers token says until when). Requests wait meanwhile; cut the other consumers' calls on the installation.";
     };
+    # Project conary-flow's per-repo PR waits (overdue_at, pause state, repo
+    # kick) and owner notices into the stall watchdog, event-driven from
+    # conary-flow's own files and burrow-events (burrow#1306).
+    burrow.events.handlers.conary-flow = lib.mkIf hasFlow {
+      events = [ ];
+      repos = landingRepos;
+      perRepo = true;
+      unit = "conary-flow-watch";
+      layer = "train";
+    };
+    burrow.watchdog.sources.conary-flow = lib.mkIf hasFlow {
+      file = flowWatchFile;
+      about = "Conary's landing flow (conary-flow)";
+      look = "journalctl -u conary-flow and `cn flow status OWNER/REPO --data ${data} --config ${autoland.flowConfigs}/owner/repo.json` say why the PR waits. Kicking `conary-flow/OWNER/REPO` runs `cn flow kick OWNER/REPO`.";
+      kick = "conary-flow";
+      staleMinutes = 120;
+    };
+    burrow.watchdog.ownerNotices.conary-flow = lib.mkIf hasFlow flowOwnerNoticesFile;
     burrow.claude.referenceMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
       An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
       `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.door.authors)}), its body one line:
@@ -723,6 +771,20 @@ in
       burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key";
+    };
+    # Re-project conary-flow's watch file and owner notices whenever conaryd
+    # finishes a pass, a pause file changes, settings change, or repo landing
+    # ownership changes (no polling timer).
+    systemd.paths.conary-flow-watch = lib.mkIf hasFlow {
+      burrow.pipeline.layer = "train";
+      wantedBy = [ "multi-user.target" ];
+      pathConfig.PathChanged = [
+        "${data}/events.json"
+        "${data}/flow/machine.pause"
+        config.burrow.settings.effective.overlay
+        landing.record
+      ] ++ map (r: "${data}/flow/${lib.toLower r}/open") landingRepos
+        ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos;
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
       burrow.pipeline.layer = "train";
@@ -813,6 +875,40 @@ in
           TimeoutStartSec = "30min";
         } // lib.optionalAttrs (controller != null) {
           ExecStartPre = "+${doorPauses}";
+        };
+      };
+      conary-flow-watch = lib.mkIf hasFlow {
+        burrow.pipeline.layer = "train";
+        description = "ledger: project conary-flow waits and owner notices for the stall watchdog";
+        wantedBy = [ "multi-user.target" ];
+        after = cfg.flow.needs;
+        requires = cfg.flow.needs;
+        # PathChanged can fire in bursts as conaryd updates events.json and
+        # open; it writes nothing it watches, so it cannot loop.
+        startLimitIntervalSec = 0;
+        environment = cfg.flow.env;
+        serviceConfig = {
+          Type = "oneshot";
+          User = flowUser;
+          ExecStart = "${landingPkg}/bin/burrow-landing watch ${flowWatchConfig}";
+          TimeoutStartSec = "2min";
+        };
+      };
+      "conary-flow-watch@" = lib.mkIf hasFlow {
+        burrow.pipeline.layer = "train";
+        description = "ledger: kick conary-flow for %I and refresh watchdog projections";
+        after = [ "network-online.target" ] ++ autoland.flow.needs ++ autoland.flow.render;
+        wants = [ "network-online.target" ] ++ autoland.flow.render;
+        requires = autoland.flow.needs;
+        environment = cfg.env // cfg.flow.env // {
+          CONARY_TOKEN_COMMAND = autoland.flow.token;
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          User = flowUser;
+          LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
+          ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig} %I";
+          TimeoutStartSec = "15min";
         };
       };
       conaryd = lib.mkIf cfg.daemon {

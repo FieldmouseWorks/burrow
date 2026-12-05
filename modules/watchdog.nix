@@ -27,6 +27,7 @@ let
       inherit (s) file about look kick;
       stale = if s.staleMinutes == null then null else s.staleMinutes * 60;
     }) cfg.sources;
+    inherit (cfg) ownerNotices;
     proj = "${config.burrow.tools.proj}/bin/proj";
     inherit (cfg) project;
     jobTimeout = cfg.jobTimeoutMinutes;

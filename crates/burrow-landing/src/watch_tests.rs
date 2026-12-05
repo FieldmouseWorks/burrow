@@ -1,0 +1,608 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use burrow_settings::landing::{Holding, Owner, Record};
+use burrow_settings::pipeline::{Level, seed};
+use conary_core::op::Repo;
+use conary_github::flow::{
+    Door, Level as PriorityLevel, Memory, Next, OwnerNotice, Pause, Record as FlowRecord, Request,
+    Scope, Stage, Step, Subject, Wait, WaitOn,
+};
+
+use crate::kick::{KickConfig, Outcome};
+use crate::watch::{WatchConfig, WatchFile, project, run_at};
+
+const NOW: u64 = 1_800_000_000;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    settings: burrow_settings::Config,
+    watch_cfg: WatchConfig,
+}
+
+impl Fixture {
+    fn new(allowed: &[&str], conaryd_held: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name);
+        let pipeline = p("pipeline.json");
+        seed(&pipeline, Level::Jobs).unwrap();
+        let record_path = p("owners.json");
+        let mut record = Record::default();
+        for repo in conaryd_held {
+            record.repos.insert(
+                repo.to_ascii_lowercase(),
+                Holding {
+                    owner: Owner::Conaryd,
+                    to: None,
+                    generation: 1,
+                    since: 100,
+                },
+            );
+        }
+        record.write(&record_path).unwrap();
+
+        let settings = burrow_settings::Config {
+            overlay: p("overlay.json"),
+            allowed: allowed.iter().map(|s| (*s).to_owned()).collect(),
+            landing_record: Some(record_path),
+            conaryd: conaryd_held.iter().map(|s| (*s).to_owned()).collect(),
+            pipeline,
+            ..Default::default()
+        };
+        let settings_file = p("settings.json");
+        fs::write(&settings_file, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let data = p("flow-data");
+        fs::create_dir_all(&data).unwrap();
+        let watch_cfg = WatchConfig {
+            settings: settings_file,
+            data,
+            watch: p("out/watch.json"),
+            owner_notices: p("out/owner-notices.json"),
+            kick_handler: "conary-flow".into(),
+            watchdog_kick: None,
+            flow_configs: None,
+        };
+        Self {
+            dir,
+            settings,
+            watch_cfg,
+        }
+    }
+
+    fn write_open(&self, repo: &str, at: u64, prs: &[u64]) {
+        let dir = self.repo_dir(repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("open"),
+            serde_json::json!({ "at": at, "prs": prs }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_pr(&self, repo: &str, pr: u64, rec: &FlowRecord) {
+        let dir = self.repo_dir(repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{pr}.json")),
+            serde_json::to_vec(rec).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn repo_dir(&self, repo: &str) -> PathBuf {
+        let parsed: Repo = repo.parse().unwrap();
+        self.watch_cfg.data.join("flow").join(parsed.canonical())
+    }
+}
+
+fn base_next(stage: Stage, step: Step, description: &str) -> Next {
+    Next {
+        stage,
+        step,
+        description: description.into(),
+        wait_until: None,
+        overdue_at: None,
+        queued: None,
+        proof: None,
+        deadline: None,
+        wait_on: None,
+        on_usage: false,
+        owner_notice: None,
+        switches: Vec::new(),
+        priority: PriorityLevel::Medium,
+        degraded: Vec::new(),
+        recovery: None,
+        owner: None,
+    }
+}
+
+fn waiting_record(
+    head: &str,
+    stage: Stage,
+    wait_on: Option<WaitOn>,
+    description: &str,
+    since: u64,
+    due: u64,
+    on_usage: bool,
+) -> FlowRecord {
+    let mut next = base_next(stage, Step::Wait { until: None }, description);
+    next.overdue_at = Some(due);
+    next.wait_on = wait_on;
+    next.on_usage = on_usage;
+    FlowRecord {
+        memory: Memory {
+            head: head.into(),
+            seen: since,
+            wait: Some(Wait {
+                head: head.into(),
+                base: "main".into(),
+                stage,
+                description: description.into(),
+                failure: None,
+                since,
+                due,
+            }),
+            ..Default::default()
+        },
+        decision: Some(next),
+        ..Default::default()
+    }
+}
+
+fn queued_record(head: &str, since: u64) -> FlowRecord {
+    let mut queued_next = base_next(
+        Stage::Ci,
+        Step::Wait { until: None },
+        "Waiting for CI runner",
+    );
+    queued_next.queued = Some(since);
+    FlowRecord {
+        memory: Memory {
+            head: head.into(),
+            seen: since,
+            wait: Some(Wait {
+                head: head.into(),
+                base: "main".into(),
+                stage: Stage::Ci,
+                description: "Waiting for CI runner".into(),
+                failure: None,
+                since,
+                due: u64::MAX,
+            }),
+            ..Default::default()
+        },
+        decision: Some(queued_next),
+        ..Default::default()
+    }
+}
+
+fn spawn_kick_listener() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let kicks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = kicks.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let first = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().unwrap().push(first);
+            let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (port, kicks)
+}
+
+fn owner_judge_record(pr: u64, scope: &str, marker: &str, since: u64) -> FlowRecord {
+    let mut next = base_next(
+        Stage::Owner,
+        Step::ListOwner(Door::Judge),
+        "The judge sent it to the owner",
+    );
+    next.owner = Some(Request {
+        key: Subject {
+            door: Door::Judge,
+            repo: "sam/app".into(),
+            pr,
+            scope: scope.into(),
+        },
+        since,
+        prs: BTreeSet::from([pr]),
+        marker: Some(marker.into()),
+        reason: Some("modifies landing policy".into()),
+        listed: true,
+    });
+    FlowRecord {
+        memory: Memory {
+            head: "head1".into(),
+            seen: since,
+            ..Default::default()
+        },
+        decision: Some(next),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn overdue_pr_projects_with_deadline_kick_and_excludes_queued_and_closed() {
+    let fx = Fixture::new(&["sam/app", "sam/other"], &["sam/app"]);
+    fx.write_open("sam/app", NOW - 30, &[7, 8, 9]);
+
+    // PR #7: overdue CI wait.
+    fx.write_pr(
+        "sam/app",
+        7,
+        &waiting_record(
+            "abc123",
+            Stage::Ci,
+            Some(WaitOn::Steward),
+            "Waiting for CI: check",
+            NOW - 7200,
+            NOW - 120,
+            false,
+        ),
+    );
+    // PR #8: cleared Renovate major waiting to merge (burrow#1521).
+    fx.write_pr(
+        "sam/app",
+        8,
+        &waiting_record(
+            "def456",
+            Stage::Merge,
+            Some(WaitOn::Steward),
+            "Ready to merge",
+            NOW - 4000,
+            NOW - 60,
+            false,
+        ),
+    );
+    // PR #9: all CI checks queued for a runner (burrow#1047) -> overdue_at is None.
+    fx.write_pr("sam/app", 9, &queued_record("ghi789", NOW - 50_000));
+    // PR #10: closed PR whose record file still sits on disk.
+    fx.write_pr(
+        "sam/app",
+        10,
+        &waiting_record(
+            "old000",
+            Stage::Merge,
+            Some(WaitOn::Steward),
+            "Stale closed PR",
+            NOW - 9000,
+            NOW - 5000,
+            false,
+        ),
+    );
+    // sam/other: NOT held by conaryd, even if stale files exist.
+    fx.write_open("sam/other", NOW - 30, &[1]);
+    fx.write_pr(
+        "sam/other",
+        1,
+        &waiting_record(
+            "zzz",
+            Stage::Ci,
+            Some(WaitOn::Steward),
+            "Unheld repo PR",
+            NOW - 9000,
+            NOW - 5000,
+            false,
+        ),
+    );
+
+    let (watch, notices) = project(&fx.watch_cfg, NOW).unwrap();
+    assert!(notices.notices.is_empty());
+    assert_eq!(
+        watch.items.keys().collect::<Vec<_>>(),
+        ["sam/app#7", "sam/app#8"]
+    );
+
+    let pr7 = &watch.items["sam/app#7"];
+    assert_eq!(pr7.repo, "sam/app");
+    assert_eq!(pr7.due, Some((NOW - 120) as f64));
+    assert_eq!(pr7.since, (NOW - 7200) as f64);
+    assert_eq!(pr7.kick.as_deref(), Some("conary-flow/sam/app"));
+    assert_eq!(
+        pr7.link.as_deref(),
+        Some("https://github.com/sam/app/pull/7")
+    );
+    assert_eq!(pr7.wait.as_deref(), Some("checks"));
+    assert_eq!(pr7.wait_on, ["checks:sam/app@abc123"]);
+    assert_eq!(pr7.paused, None);
+
+    let pr8 = &watch.items["sam/app#8"];
+    assert_eq!(pr8.due, Some((NOW - 60) as f64));
+    assert_eq!(pr8.kick.as_deref(), Some("conary-flow/sam/app"));
+    assert_eq!(pr8.wait.as_deref(), Some("merge"));
+    assert_eq!(pr8.wait_on, ["merge:sam/app#8"]);
+}
+
+#[test]
+fn paused_repo_in_settings_or_conary_flow_is_never_overdue() {
+    let fx = Fixture::new(&["sam/a", "sam/b"], &["sam/a", "sam/b"]);
+    for repo in ["sam/a", "sam/b"] {
+        fx.write_open(repo, NOW - 30, &[5]);
+        fx.write_pr(
+            repo,
+            5,
+            &waiting_record(
+                "aaa",
+                Stage::Ci,
+                Some(WaitOn::Steward),
+                "Waiting for CI",
+                NOW - 9000,
+                NOW - 3000,
+                false,
+            ),
+        );
+    }
+    // sam/a paused in settings; sam/b paused via conary-flow repo pause.
+    fx.settings
+        .command(&["pause".into(), "sam/a".into()], "test")
+        .unwrap();
+    let repo_b: Repo = "sam/b".parse().unwrap();
+    conary_github::flow::pause::pause(
+        &fx.watch_cfg.data,
+        &repo_b,
+        &Pause {
+            scope: Scope::Repository,
+            reason: "maintenance".into(),
+            at: NOW - 60,
+        },
+    )
+    .unwrap();
+
+    let (watch, notices) = project(&fx.watch_cfg, NOW).unwrap();
+    assert!(notices.notices.is_empty());
+    for (key, expected_reason) in [
+        ("sam/a#5", "the settings to let sam/a's work move"),
+        (
+            "sam/b#5",
+            "conary-flow's repository pause to lift (maintenance)",
+        ),
+    ] {
+        let entry = &watch.items[key];
+        assert_eq!(entry.due, None, "{key} must have no deadline while paused");
+        assert_eq!(entry.kick, None, "{key} must have no kick while paused");
+        assert_eq!(entry.paused.as_deref(), Some(expected_reason));
+    }
+
+    // Machine-wide pause also marks every held repo paused.
+    conary_github::flow::pause::resume(&fx.watch_cfg.data, &repo_b).unwrap();
+    conary_github::flow::pause::pause_machine(
+        &fx.watch_cfg.data,
+        &Pause {
+            scope: Scope::Machine,
+            reason: "pipeline off".into(),
+            at: NOW - 10,
+        },
+    )
+    .unwrap();
+    let (watch, _) = project(&fx.watch_cfg, NOW).unwrap();
+    assert_eq!(watch.items["sam/b#5"].due, None);
+    assert_eq!(
+        watch.items["sam/b#5"].paused.as_deref(),
+        Some("conary-flow's machine pause to lift (pipeline off)")
+    );
+}
+
+#[test]
+fn owner_requests_join_on_subject_key_and_kicks_only_on_change() {
+    let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let (port, kicks) = spawn_kick_listener();
+    fx.watch_cfg.watchdog_kick = Some(format!("http://127.0.0.1:{port}/kick/watchdog"));
+
+    let mut no_rev = base_next(
+        Stage::Review,
+        Step::Wait { until: None },
+        "Waiting for review",
+    );
+    no_rev.owner_notice = Some(OwnerNotice::NoReviewer);
+    let no_rev_rec = FlowRecord {
+        memory: Memory {
+            head: "head2".into(),
+            seen: NOW - 4000,
+            ..Default::default()
+        },
+        decision: Some(no_rev),
+        ..Default::default()
+    };
+
+    fx.write_open("sam/app", NOW, &[12, 13]);
+    fx.write_pr(
+        "sam/app",
+        12,
+        &owner_judge_record(
+            12,
+            "intent-sha-stable",
+            "<!-- conary-owner:v1 head1 -->",
+            NOW - 500,
+        ),
+    );
+    fx.write_pr("sam/app", 13, &no_rev_rec);
+
+    let first = run_at(&fx.watch_cfg, NOW).unwrap();
+    assert!(first.watch_changed && first.notices_changed);
+    assert_eq!(first.notices.notices.len(), 2);
+    let door_key = first
+        .notices
+        .notices
+        .keys()
+        .find(|k| k.starts_with("door:judge:sam/app#12:"))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        first.notices.notices[&door_key].detail.as_deref(),
+        Some("modifies landing policy")
+    );
+    assert_eq!(
+        first.notices.notices[&door_key].marker.as_deref(),
+        Some("<!-- conary-owner:v1 head1 -->")
+    );
+    assert!(
+        first
+            .notices
+            .notices
+            .contains_key("notice:no_reviewer:sam/app#13")
+    );
+    for path in [&fx.watch_cfg.watch, &fx.watch_cfg.owner_notices] {
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "{}", path.display());
+    }
+    assert_eq!(kicks.lock().unwrap().len(), 1);
+
+    // Repeating with unchanged state refreshes watch `at` without re-kicking.
+    let second = run_at(&fx.watch_cfg, NOW + 60).unwrap();
+    assert!(!second.watch_changed && !second.notices_changed);
+    assert_eq!(kicks.lock().unwrap().len(), 1);
+
+    // New head preserving FP10 scope joins on the exact same key with updated marker.
+    fx.write_pr(
+        "sam/app",
+        12,
+        &owner_judge_record(
+            12,
+            "intent-sha-stable",
+            "<!-- conary-owner:v1 head2 -->",
+            NOW - 500,
+        ),
+    );
+    let third = run_at(&fx.watch_cfg, NOW + 120).unwrap();
+    assert!(third.notices_changed);
+    assert_eq!(third.notices.notices.len(), 2);
+    assert_eq!(
+        third.notices.notices[&door_key].marker.as_deref(),
+        Some("<!-- conary-owner:v1 head2 -->")
+    );
+    assert_eq!(kicks.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn unreadable_pause_file_fails_closed_without_clobbering_watch_file() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    fx.write_open("sam/app", NOW, &[7]);
+    fx.write_pr(
+        "sam/app",
+        7,
+        &waiting_record(
+            "abc",
+            Stage::Ci,
+            Some(WaitOn::Steward),
+            "Waiting for CI",
+            NOW - 7200,
+            NOW - 100,
+            false,
+        ),
+    );
+    run_at(&fx.watch_cfg, NOW).unwrap();
+    let before: WatchFile =
+        serde_json::from_slice(&fs::read(&fx.watch_cfg.watch).unwrap()).unwrap();
+
+    fs::write(fx.repo_dir("sam/app").join("pause"), "{corrupt").unwrap();
+    assert!(run_at(&fx.watch_cfg, NOW + 60).is_err());
+    let after: WatchFile = serde_json::from_slice(&fs::read(&fx.watch_cfg.watch).unwrap()).unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn kick_enforces_pipeline_layer_ownership_pause_and_runs_cn() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let fake_cn = fx.dir.path().join("cn");
+
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    let app_cfg = flow_configs.join("sam/app.json");
+    fs::write(&app_cfg, "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fake_cn.clone(),
+        events: fx.dir.path().join("missing-events.json"),
+        policy: policy.clone(),
+        anchor_repo: Some("sam/homelab".into()),
+        pipeline: fx.settings.pipeline.clone(),
+    };
+
+    let calls: std::cell::RefCell<Vec<(PathBuf, Vec<String>)>> =
+        std::cell::RefCell::new(Vec::new());
+    let invoke = |program: &Path, args: &[std::ffi::OsString]| {
+        calls.borrow_mut().push((
+            program.to_path_buf(),
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        ));
+        Ok(())
+    };
+
+    // Below `train`: skipped with zero cn calls.
+    seed(&kick_cfg.pipeline, Level::Off).unwrap();
+    assert_eq!(
+        crate::kick::run_with(&kick_cfg, "sam/app", invoke).unwrap(),
+        Outcome::BelowLayer
+    );
+    assert!(calls.borrow().is_empty());
+
+    // At `train`, paused in settings: skipped.
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+    fx.settings
+        .command(&["pause".into(), "sam/app".into()], "test")
+        .unwrap();
+    assert!(matches!(
+        crate::kick::run_with(&kick_cfg, "sam/app", invoke).unwrap(),
+        Outcome::Skipped(_)
+    ));
+    assert!(calls.borrow().is_empty());
+
+    // Unpaused in settings, paused in conary-flow: skipped.
+    fx.settings
+        .command(&["allow".into(), "sam/app".into()], "test")
+        .unwrap();
+    let repo: Repo = "sam/app".parse().unwrap();
+    conary_github::flow::pause::pause(
+        &kick_cfg.watch.data,
+        &repo,
+        &Pause {
+            scope: Scope::Repository,
+            reason: "hold".into(),
+            at: NOW,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::kick::run_with(&kick_cfg, "sam/app", invoke).unwrap(),
+        Outcome::Skipped(_)
+    ));
+    assert!(calls.borrow().is_empty());
+
+    // Unpaused and held by conaryd: invokes `cn flow kick` and refreshes watch.json.
+    conary_github::flow::pause::resume(&kick_cfg.watch.data, &repo).unwrap();
+    assert_eq!(
+        crate::kick::run_with(&kick_cfg, "sam/app", invoke).unwrap(),
+        Outcome::Kicked
+    );
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, fake_cn);
+    let ran = calls[0].1.join(" ");
+    assert!(
+        ran.contains("flow kick sam/app --data")
+            && ran.contains(&app_cfg.display().to_string())
+            && ran.contains(&policy.display().to_string())
+            && ran.contains("--anchor-repo sam/homelab"),
+        "{ran}"
+    );
+    assert!(Path::new(&kick_cfg.watch.watch).exists());
+}
