@@ -76,6 +76,43 @@ impl Change {
     }
 }
 
+/// What the settings door's `set NAME VALUE` and `unset NAME` do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    /// Write it to the settings overlay, checked against its kind. The
+    /// overlay outlives a deploy, so a change lasts as [`Lasts`] says: none
+    /// ends at the next deploy.
+    Overlay(Lasts),
+    /// Refuse it, for this reason: what a change takes instead.
+    Refused(&'static str),
+}
+
+/// How long a change the door writes to the overlay lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lasts {
+    /// Until it's changed back.
+    Changed,
+    /// Until it's changed back or the time it names passes.
+    TimePasses,
+}
+
+impl Lasts {
+    /// What the door's answer says of it.
+    pub fn says(self) -> &'static str {
+        match self {
+            Lasts::Changed => {
+                "This lasts until it's changed back: a deploy leaves the overlay as it is."
+            }
+            Lasts::TimePasses => {
+                "This lasts until that time passes or it's changed back: a deploy leaves the overlay as it is."
+            }
+        }
+    }
+}
+
+/// Why `set` refuses every option the flake sets.
+pub const NIX: &str = "the machine's flake sets it and Nix builds it into what reads it: a change is a PR to the flake and a deploy";
+
 /// What it is when nothing sets it.
 #[derive(Debug)]
 pub enum Fallback {
@@ -98,6 +135,8 @@ pub struct Setting {
     /// The part of the pipeline that reads it.
     pub owner: &'static str,
     pub change: Change,
+    /// Whether the door's `set` and `unset` write it.
+    pub write: Write,
 }
 
 impl Setting {
@@ -142,6 +181,16 @@ const CREDIT_OVERLAY: &str = crate::credit::FILE;
 const OVERLAY: &str = "settings/overlay.json";
 /// Role routing and tuning, beside it under the same lock (roles::store).
 const ROLES_OVERLAY: &str = "settings/overlay.roles.json";
+/// Why `set` refuses each live option kept outside the overlay: a whole
+/// value would skip what its own command checks.
+const ROLE_BY_ROLE: &str = "it's kept with the role settings over the machine's own defaults, each route checked against what its engines offer: change one role at a time with settings role ROLE ENGINE [over PCT ENGINE]... or role ROLE unset";
+const MODEL_BY_MODEL: &str = "it's kept with the role settings over the machine's own defaults, each checked against what its engine offers: change one at a time with settings model ROLE ENGINE MODEL|- [EFFORT|-] or model ROLE ENGINE unset";
+const OFFER_BY_OFFER: &str = "it's kept with the role settings, and withdrawing what a role is set to is refused: change one engine's at a time with settings offer ENGINE models|efforts WORD...";
+const SETUP_BY_NAME: &str = "a setup is saved from the roles in force and put in force whole: settings engines save NAME [--replace], engines use NAME or engines use back";
+const OWNERS_INSTALL: &str = "only an authenticated owner installs, updates or removes a plugin, once its artifact is verified: settings plugin install|update|remove";
+const CREDIT_STAMPED: &str = "the door stamps when it's set, so what it has spent can't be written away: settings credit BUDGET RENEWS MONTHLY RESERVE, or credit off";
+const PROJ_HOLDS: &str =
+    "it's proj's own record in its jobs directory: proj usage hold UNTIL or proj usage back";
 const REPOS: Kind = Kind::List(&Kind::Repo);
 const LANDING_OWNER: Kind = Kind::OneOf(&["conaryd"]);
 const MINUTES: Kind = Kind::Count { min: 1 };
@@ -360,6 +409,7 @@ const fn flake(
         help,
         owner,
         change: Change::Deploy,
+        write: Write::Refused(NIX),
     }
 }
 
@@ -369,6 +419,7 @@ const fn live(
     kind: &'static Kind,
     default: &'static str,
     file: &'static str,
+    write: Write,
     help: &'static str,
 ) -> Setting {
     Setting {
@@ -378,6 +429,7 @@ const fn live(
         help,
         owner: "proj",
         change: Change::Live { file },
+        write,
     }
 }
 
@@ -467,6 +519,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&Kind::Bool),
         "{}",
         OVERLAY,
+        Write::Overlay(Lasts::Changed),
         "Runtime repository permissions overriding settings.allowed; false vacates every role immediately.",
     ),
     live(
@@ -474,6 +527,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Maybe(&Kind::Count { min: 0 }),
         "null",
         OVERLAY,
+        Write::Overlay(Lasts::TimePasses),
         "Until this timestamp only pipeline repositories may move; null means no scoped hold.",
     ),
     // Who lands each repo's PRs: conaryd, or nobody (Conary#313, burrow#1310).
@@ -489,6 +543,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&LANDING_OWNER),
         "{}",
         OVERLAY,
+        Write::Overlay(Lasts::Changed),
         "Each repo given to conaryd (settings landing OWNER/REPO conaryd); any other is landed by nobody. burrow-landing moves a repo once the one holding it has let go of its work there.",
     ),
     flake(
@@ -656,6 +711,7 @@ pub static SETTINGS: &[Setting] = &[
         &ROLES,
         r#"{"*": {"engine": "claude"}}"#,
         ROLES_OVERLAY,
+        Write::Refused(ROLE_BY_ROLE),
         "Which engine runs each role (ROLE, ROLE@OWNER/REPO, * for every role, *@OWNER/REPO), and the engines a turn moves on to, in order (over: once the engine before has used pct percent of its meter, or is out of usage, the turn takes the first after it with room). The closest key wins: a named role over *, a repo's over the bare one.",
     ),
     live(
@@ -663,6 +719,7 @@ pub static SETTINGS: &[Setting] = &[
         &MODELS,
         r#"{"* claude": {"model": null, "effort": null}, "* claude-api": {"model": null, "effort": null}}"#,
         ROLES_OVERLAY,
+        Write::Refused(MODEL_BY_MODEL),
         "Each role's model and effort on each engine (ROLE[@OWNER/REPO] ENGINE), keyed as proj.roles is; null is the engine's own setting. Each must be one proj.engineOffers lists.",
     ),
     live(
@@ -670,6 +727,7 @@ pub static SETTINGS: &[Setting] = &[
         &OFFERS,
         r#"{"claude": {"models": [], "efforts": ["low", "medium", "high", "xhigh", "max"]}, "claude-api": {"models": [], "efforts": ["low", "medium", "high", "xhigh", "max"]}}"#,
         ROLES_OVERLAY,
+        Write::Refused(OFFER_BY_OFFER),
         "The models and efforts each engine offers on the machine: the only ones proj.models may name. Model ids live here, never in a tracked file.",
     ),
     live(
@@ -677,6 +735,7 @@ pub static SETTINGS: &[Setting] = &[
         &SETUPS,
         r#"{"active": null, "saved": {}}"#,
         ROLES_OVERLAY,
+        Write::Refused(SETUP_BY_NAME),
         "Saved engine setups (proj engines save/use), each a named set of proj.roles and proj.models values, and the one in force.",
     ),
     live(
@@ -684,6 +743,7 @@ pub static SETTINGS: &[Setting] = &[
         &INSTALLED_PLUGINS,
         "{}",
         ROLES_OVERLAY,
+        Write::Refused(OWNERS_INSTALL),
         "Pinned engine plugins installed through the owner settings write door, with verified source, version, sha256, and validated describe models, efforts, and capabilities.",
     ),
     live(
@@ -691,6 +751,7 @@ pub static SETTINGS: &[Setting] = &[
         &CREDIT,
         "null",
         CREDIT_OVERLAY,
+        Write::Refused(CREDIT_STAMPED),
         "The expiring API credit the claude-api engine spends (settings credit BUDGET RENEWS MONTHLY RESERVE, or off): budgetUsd is its balance at since (when it was set), renews the UTC day it expires and renews to monthlyUsd, again each month from that day, and reserveUsd is never spent. The engine has room while spent + reserve < budget and today's spend < (budget - spent before today) / UTC days left, today included. Null, or a value or turn cost that can't be read, is no room.",
     ),
     live(
@@ -698,6 +759,7 @@ pub static SETTINGS: &[Setting] = &[
         &HOLDS,
         "{}",
         ".usage-holds.json",
+        Write::Refused(PROJ_HOLDS),
         "Active usage and login holds keyed by engine name (* for an owner pause over every engine): no turn on a held engine takes a slot until its hold ends. Empty object for none.",
     ),
 ];
@@ -880,6 +942,27 @@ mod tests {
                 s.kind
                     .check(&default)
                     .unwrap_or_else(|e| panic!("{}: default: {e}", s.name));
+            }
+        }
+    }
+
+    /// The door writes only what the overlay keeps, each with a default
+    /// `unset` puts back, and refuses the rest with a reason: every flake
+    /// option with the flake's.
+    #[test]
+    fn only_the_overlays_options_are_written_and_the_rest_say_why() {
+        for s in SETTINGS {
+            match (s.write, s.change) {
+                (Write::Overlay(_), Change::Live { file }) => {
+                    assert_eq!(file, OVERLAY, "{}", s.name);
+                    assert!(s.default_value().is_some(), "{}", s.name);
+                }
+                (Write::Overlay(_), Change::Deploy) => panic!("{}: a flake option", s.name),
+                (Write::Refused(why), Change::Deploy) => assert_eq!(why, NIX, "{}", s.name),
+                (Write::Refused(why), Change::Live { file }) => {
+                    assert_ne!(file, OVERLAY, "{}: the overlay keeps it", s.name);
+                    assert!(why.contains("settings ") || why.contains("proj "), "{why}");
+                }
             }
         }
     }
