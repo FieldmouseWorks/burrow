@@ -3,7 +3,6 @@
 //! isolated local stores, and a signed HTTP build store (`burrow_test::build_store`).
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -723,15 +722,13 @@ fn setup_heavy_shim(out_dir: &Path, sh: &str) -> (PathBuf, PathBuf) {
     let fake_bin = out_dir.join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let heavy_shim = fake_bin.join("heavy");
-    fs::write(
+    burrow_test::executable(
         &heavy_shim,
         format!(
             "#!{sh}\necho called > \"{}\"\nshift\nexec \"$@\"\n",
             heavy_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&heavy_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (fake_bin, heavy_marker)
 }
 
@@ -956,15 +953,13 @@ fn single_job_preserves_shared_cold_broken_as_error() {
     let fake_bin = out_dir.join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let nix_shim = fake_bin.join("nix");
-    fs::write(
+    burrow_test::executable(
         &nix_shim,
         format!(
             "#!{sh}\nif [ \"${{1:-}}\" = \"build\" ]; then\n  for a in \"$@\"; do\n    case \"$a\" in\n      *shared-dep.drv*) exit 137 ;;\n    esac\n  done\nfi\nexec \"{}\" \"$@\"\n",
             real_nix.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&nix_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let path_with_shim = format!(
         "{}:{}",
@@ -1034,16 +1029,14 @@ fn single_job_bounds_hung_plan_by_run_timeout() {
     let hang_bin = out_dir.join("hang-bin");
     fs::create_dir_all(&hang_bin).unwrap();
     let hang_nix = hang_bin.join("nix");
-    fs::write(
+    burrow_test::executable(
         &hang_nix,
         format!(
             "#!{sh}\nif [ \"${{1:-}}\" = \"eval\" ]; then\n  \"{}\" 30\nfi\nexec \"{}\" \"$@\"\n",
             sleep.display(),
             real_nix.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&hang_nix, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let hang_path = format!(
         "{}:{}",
         hang_bin.display(),
