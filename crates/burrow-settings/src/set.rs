@@ -259,20 +259,28 @@ impl Config {
                 state.pipeline_until = until;
             }
             Put::Landing(given) => {
-                // A repo given already may stay, though conaryd may no
-                // longer have it; one newly given must be one it may.
-                if let Some(repo) = given
-                    .keys()
-                    .find(|r| !state.landing.contains_key(*r) && !self.may_have(r))
-                {
-                    return Err(no_flow(repo));
-                }
-                if let Some(repo) = state
+                use landing::Owner::Conaryd;
+                // A repo given to conaryd stays given, whether or not a
+                // later deploy took it off the repos conaryd may have.
+                if let Some((repo, _)) = state
                     .landing
-                    .keys()
-                    .find(|r| !given.contains_key(*r) && self.may_have(r))
+                    .iter()
+                    .find(|(r, owner)| **owner == Conaryd && given.get(*r) != Some(&Conaryd))
                 {
                     return Err(kept_by_conaryd(repo));
+                }
+                // One newly given goes to conaryd, never the steward, and
+                // only where conaryd has a flow configuration for it.
+                for (repo, owner) in &given {
+                    if state.landing.get(repo) == Some(owner) {
+                        continue;
+                    }
+                    if *owner != Conaryd {
+                        return Err(kept_by_conaryd(repo));
+                    }
+                    if !self.may_have(repo) {
+                        return Err(no_flow(repo));
+                    }
                 }
                 state.landing = given;
             }

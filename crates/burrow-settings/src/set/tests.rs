@@ -305,6 +305,59 @@ fn show_names_each_values_layer_and_its_last_logged_change() {
     assert!(cfg.show().unwrap().starts_with(&cfg.show_for(&[]).unwrap()));
 }
 
+/// A repo given to conaryd stays given after a deploy takes it off the
+/// repos conaryd may have: neither `set` nor `unset` drops it, and the
+/// door refuses before it asks. Kept as it is, other repos may join it.
+#[test]
+fn a_repo_given_to_conaryd_stays_given_once_conaryd_may_not_have_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = machine(dir.path());
+    cfg.conaryd = vec!["sam/box".into(), "sam/game".into()];
+    cfg.command(&words("landing sam/box conaryd"), "sam")
+        .unwrap();
+    // The next deploy lists sam/game alone.
+    cfg.conaryd = vec!["sam/game".into()];
+    let kept = fs::read(&cfg.overlay).unwrap();
+    let receipt = dir.path().join("receipt");
+    for line in [
+        "set settings.landing {} --why x",
+        r#"set settings.landing {"sam/game": "conaryd"} --why x"#,
+        "unset settings.landing --why x",
+    ] {
+        let args = words(line);
+        let refused = kept_by_conaryd("sam/box");
+        assert_eq!(cfg.command(&args, "sam").unwrap_err(), refused, "{line}");
+        assert_eq!(cfg.set_refusal(&receipt, &args).unwrap(), Some(refused));
+        assert_eq!(fs::read(&cfg.overlay).unwrap(), kept, "{line}");
+    }
+    cfg.command(
+        &words(r#"set settings.landing {"sam/box": "conaryd", "sam/game": "conaryd"} --why x"#),
+        "sam",
+    )
+    .unwrap();
+    cfg.command(&words("pause sam/box"), "sam").unwrap();
+    assert_eq!(
+        cfg.landing_set().unwrap().into_keys().collect::<Vec<_>>(),
+        ["sam/box", "sam/game"]
+    );
+    // Nor does `put` itself hand a repo to the steward, new or given.
+    for (repo, owner) in [
+        ("sam/box", landing::Owner::Steward),
+        ("sam/game", landing::Owner::Steward),
+    ] {
+        let mut state = cfg.read().unwrap();
+        let mut given = state.landing.clone();
+        given.insert(repo.into(), owner);
+        let err = cfg.put(&mut state, Put::Landing(given)).unwrap_err();
+        assert_eq!(err, kept_by_conaryd(repo));
+    }
+    let mut state = cfg.read().unwrap();
+    let mut given = state.landing.clone();
+    given.insert("sam/new".into(), landing::Owner::Steward);
+    let err = cfg.put(&mut state, Put::Landing(given)).unwrap_err();
+    assert_eq!(err, kept_by_conaryd("sam/new"));
+}
+
 /// A repo `set` newly pauses loses its handoffs, as `pause` takes them;
 /// one it leaves paused keeps them, unless `pause` asks again.
 #[test]
