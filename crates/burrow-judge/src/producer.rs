@@ -39,7 +39,10 @@
 //! answer in the judge's place.
 use crate::admission;
 use crate::discussion::{self, current, highest_generation};
-use crate::inflight::{self, Inflight, InflightPhase, InflightStore};
+use crate::inflight::{
+    self, HeadClaim, Inflight, InflightPhase, InflightStore, read_claim, remove_claim_file,
+    write_claim,
+};
 use crate::{Config, Read};
 use burrow_github::{Api, call};
 use burrow_producer::jobs::Offer;
@@ -86,6 +89,18 @@ pub trait Judges: Send + Sync {
     /// startup reconciliation. Returns `Ok(true)` if live and adopted.
     fn adopt_inflight(&self, _inflight: &Inflight) -> Result<bool, String> {
         Ok(false)
+    }
+    /// Stop and clean up a startup-rejected inflight unit. Returns `Ok(true)`
+    /// once confirmed stopped (invoking `on_stopped`), or `Ok(false)` if
+    /// `stop` failed transiently and a background retry was scheduled (which
+    /// invokes `on_stopped` once `stop` succeeds).
+    fn reject_inflight(
+        &self,
+        _inflight: &Inflight,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<bool, String> {
+        on_stopped();
+        Ok(true)
     }
     /// Stop and clean up a previously adopted unit.
     fn stop_adopted(&self, _phase: &InflightPhase) -> Result<(), String> {
@@ -222,7 +237,28 @@ impl Producer {
                 }
                 candidates.push(entry);
             } else {
-                self.inflight.remove(&entry.id);
+                let store = self.inflight.clone();
+                let remove_id = entry.id.clone();
+                let stopped = self.judges.reject_inflight(
+                    &entry,
+                    Box::new(move || {
+                        store.remove(&remove_id);
+                    }),
+                )?;
+                if !stopped {
+                    // Stop failed transiently and is being retried in the
+                    // background by `VacateWatcher`; keep the folder/unit out
+                    // of synchronous `cleanup_orphans` so startup completes
+                    // while retries continue with the inflight record intact.
+                    match &entry.phase {
+                        InflightPhase::Looking { look_id, .. } => {
+                            kept_looks.insert(look_id.clone());
+                        }
+                        InflightPhase::Building { build_id, .. } => {
+                            kept_builds.insert(build_id.clone());
+                        }
+                    }
+                }
             }
         }
         let _ = self.judges.cleanup_orphans(&kept_looks, &kept_builds)?;
@@ -861,74 +897,6 @@ impl Producer {
         write().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(next)
     }
-}
-
-/// Ownership of a `(repo, head)` claim file under `state/heads/`.
-enum HeadClaim {
-    /// Permanent claim (`"<pr>"`) backed by a committed judgment.
-    Committed(u64),
-    /// Provisional claim (`"<pr> <record_id>"`) written before `Records::commit`
-    /// and promoted once committed; removed at startup if the record was never
-    /// committed.
-    Provisional { pr: u64, record_id: String },
-}
-
-impl HeadClaim {
-    fn pr(&self) -> u64 {
-        match *self {
-            Self::Committed(pr) | Self::Provisional { pr, .. } => pr,
-        }
-    }
-}
-
-fn read_claim(path: &std::path::Path) -> Result<Option<HeadClaim>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let mut parts = text.split_whitespace();
-    let Some(pr_str) = parts.next() else {
-        return Err(format!("{} isn't a PR", path.display()));
-    };
-    let pr = pr_str
-        .parse::<u64>()
-        .map_err(|_| format!("{} isn't a PR", path.display()))?;
-    match (parts.next(), parts.next()) {
-        (None, None) => Ok(Some(HeadClaim::Committed(pr))),
-        (Some(rec_id), None) => Ok(Some(HeadClaim::Provisional {
-            pr,
-            record_id: rec_id.to_owned(),
-        })),
-        _ => Err(format!("{} isn't a valid head claim", path.display())),
-    }
-}
-
-fn write_claim(path: &std::path::Path, content: &str) -> Result<(), String> {
-    let dir = path.parent().ok_or("a head file has a directory")?;
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(content.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(|e| e.error)?;
-        std::fs::File::open(dir)?.sync_all()
-    };
-    write().map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn remove_claim_file(path: &std::path::Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    }
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 /// Whether a comment saying exactly `body` is on `repo`'s PR `pr`.

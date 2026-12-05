@@ -348,7 +348,6 @@ impl Looks {
             engine_cfg,
             &engine_units,
             watch_key,
-            cancel,
             vacated,
             work,
             ran,
@@ -365,7 +364,6 @@ impl Looks {
         engine_cfg: &crate::EngineConfig,
         engine_units: &Arc<dyn Units>,
         watch_key: String,
-        cancel: Arc<AtomicBool>,
         vacated: Arc<AtomicBool>,
         work: &Work,
         ran: Result<Ended, String>,
@@ -376,20 +374,22 @@ impl Looks {
         }
         // Confirm the unit is stopped before unregistering from pause
         // watching, removing its folder, or returning as vacated. If `stop`
-        // fails, keep `watch_key` tracked so pause retries continue and
-        // inflight tracking is preserved while the unit may still run.
+        // fails, register an unconditional stop-retry entry so retries
+        // continue (even if the repo is not paused) and inflight tracking is
+        // preserved while the unit may still run.
         if let Err(e) = engine_units.stop(id) {
-            if !self.watcher.is_tracked(&watch_key) {
-                let stop_units = Arc::clone(engine_units);
-                let stop_id = id.to_owned();
-                self.watcher.register(
-                    watch_key,
-                    repo.to_owned(),
-                    cancel,
-                    vacated,
-                    Arc::new(move || stop_units.stop(&stop_id)),
-                );
-            }
+            let stop_units = Arc::clone(engine_units);
+            let stop_id = id.to_owned();
+            let clean_dir = dir.to_path_buf();
+            self.watcher.register_stop_retry(
+                watch_key,
+                repo.to_owned(),
+                Arc::new(move || {
+                    stop_units.stop(&stop_id)?;
+                    let _ = fs::remove_dir_all(&clean_dir);
+                    Ok(())
+                }),
+            );
             return Err(format!("the judge's look wouldn't stop: {e}"));
         }
         self.watcher.unregister(&watch_key);
@@ -508,15 +508,18 @@ impl Looks {
             let key = format!("build:{build_id}");
             if stopped {
                 self.watcher.unregister(&key);
-            } else if !self.watcher.is_tracked(&key) {
+            } else {
                 let stop_builds = Arc::clone(&self.builds);
                 let stop_id = build_id.to_owned();
-                self.watcher.register(
+                let clean_dir = self.cfg.bench().run(build_id);
+                self.watcher.register_stop_retry(
                     key,
                     repo.to_owned(),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(move || stop_builds.stop(&stop_id)),
+                    Arc::new(move || {
+                        stop_builds.stop(&stop_id)?;
+                        let _ = fs::remove_dir_all(&clean_dir);
+                        Ok(())
+                    }),
                 );
             }
             if resumed_id.as_deref() == Some(build_id) {
@@ -702,6 +705,14 @@ impl Judges for Looks {
 
     fn adopt_inflight(&self, inflight: &Inflight) -> Result<bool, String> {
         self.adopt_inflight_impl(inflight)
+    }
+
+    fn reject_inflight(
+        &self,
+        inflight: &Inflight,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<bool, String> {
+        self.reject_inflight_impl(inflight, on_stopped)
     }
 
     fn stop_adopted(&self, phase: &InflightPhase) -> Result<(), String> {

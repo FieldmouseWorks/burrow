@@ -25,6 +25,11 @@ struct TrackedUnit {
     cancel: Arc<AtomicBool>,
     vacated: Arc<AtomicBool>,
     on_vacate: VacateAction,
+    /// When `true`, retry `on_vacate` unconditionally (regardless of whether
+    /// `repo` is currently paused) until it returns `Ok(())`. Used for
+    /// rejected or failed-stop units so retries never stall when a repo is
+    /// unpaused (e.g. usage holds, lowered caps, or post-run stop errors).
+    force_stop: bool,
     backoff: Duration,
     next_retry: Option<Instant>,
 }
@@ -36,6 +41,7 @@ struct DueUnit {
     cancel: Arc<AtomicBool>,
     vacated: Arc<AtomicBool>,
     on_vacate: VacateAction,
+    force_stop: bool,
 }
 
 struct WatcherState {
@@ -62,6 +68,7 @@ fn collect_due(state: &WatcherState, now: Instant) -> Vec<DueUnit> {
             cancel: Arc::clone(&u.cancel),
             vacated: Arc::clone(&u.vacated),
             on_vacate: Arc::clone(&u.on_vacate),
+            force_stop: u.force_stop,
         })
         .collect()
 }
@@ -72,7 +79,7 @@ fn check_due(
 ) -> Vec<(String, u64, VacateOutcome)> {
     let mut outcomes = Vec::with_capacity(due.len());
     for unit in due {
-        let outcome = if repo_admitted(settings, &unit.repo).is_err() {
+        let outcome = if unit.force_stop || repo_admitted(settings, &unit.repo).is_err() {
             match (unit.on_vacate)() {
                 Ok(()) => {
                     unit.vacated.store(true, Ordering::SeqCst);
@@ -207,8 +214,32 @@ impl VacateWatcher {
                 cancel,
                 vacated,
                 on_vacate,
+                force_stop: false,
                 backoff: VACATE_POLL,
                 next_retry: None,
+            },
+        );
+        self.shared.1.notify_all();
+    }
+
+    /// Register a rejected or failed-stop unit for unconditional background
+    /// stop retries with bounded exponential backoff until `on_stop` returns
+    /// `Ok(())`.
+    pub fn register_stop_retry(&self, key: String, repo: String, on_stop: VacateAction) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = state.next_generation;
+        state.next_generation += 1;
+        state.units.insert(
+            key,
+            TrackedUnit {
+                generation,
+                repo,
+                cancel: Arc::new(AtomicBool::new(false)),
+                vacated: Arc::new(AtomicBool::new(false)),
+                on_vacate: on_stop,
+                force_stop: true,
+                backoff: VACATE_POLL,
+                next_retry: Some(Instant::now() + VACATE_POLL),
             },
         );
         self.shared.1.notify_all();

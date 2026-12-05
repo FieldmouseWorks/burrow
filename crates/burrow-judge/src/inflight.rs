@@ -9,6 +9,7 @@ use conary_core::plugin::{Model, Request, Task};
 use conary_github::flow::Revision;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -150,6 +151,7 @@ pub fn request_key(request: &Request) -> Result<String, String> {
 }
 
 /// Private directory storing durable `Inflight` JSON files.
+#[derive(Clone)]
 pub struct InflightStore {
     dir: PathBuf,
 }
@@ -196,4 +198,72 @@ impl InflightStore {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
+}
+
+/// Ownership of a `(repo, head)` claim file under `state/heads/`.
+pub(crate) enum HeadClaim {
+    /// Permanent claim (`"<pr>"`) backed by a committed judgment.
+    Committed(u64),
+    /// Provisional claim (`"<pr> <record_id>"`) written before `Records::commit`
+    /// and promoted once committed; removed at startup if the record was never
+    /// committed.
+    Provisional { pr: u64, record_id: String },
+}
+
+impl HeadClaim {
+    pub(crate) fn pr(&self) -> u64 {
+        match *self {
+            Self::Committed(pr) | Self::Provisional { pr, .. } => pr,
+        }
+    }
+}
+
+pub(crate) fn read_claim(path: &Path) -> Result<Option<HeadClaim>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut parts = text.split_whitespace();
+    let Some(pr_str) = parts.next() else {
+        return Err(format!("{} isn't a PR", path.display()));
+    };
+    let pr = pr_str
+        .parse::<u64>()
+        .map_err(|_| format!("{} isn't a PR", path.display()))?;
+    match (parts.next(), parts.next()) {
+        (None, None) => Ok(Some(HeadClaim::Committed(pr))),
+        (Some(rec_id), None) => Ok(Some(HeadClaim::Provisional {
+            pr,
+            record_id: rec_id.to_owned(),
+        })),
+        _ => Err(format!("{} isn't a valid head claim", path.display())),
+    }
+}
+
+pub(crate) fn write_claim(path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("a head file has a directory")?;
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(content.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        fs::File::open(dir)?.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(crate) fn remove_claim_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }

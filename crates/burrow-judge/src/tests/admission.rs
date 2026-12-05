@@ -1644,3 +1644,108 @@ fn startup_reconcile_removes_uncommitted_head_claim_while_preserving_committed_c
         "PR #6 must still be blocked by committed claim: {err}"
     );
 }
+
+#[test]
+fn startup_rejected_inflight_look_keeps_tracking_until_stop_retry_succeeds() {
+    use crate::inflight::{InflightStore, request_key};
+    use burrow_producer::records::Records;
+
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    // Active usage hold for `claude` (repo itself stays unpaused) causes
+    // startup to reject the surviving inflight look.
+    let future = admission::now_secs() + 600;
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": { "at": admission::now_secs(), "until": future, "reason": "quota" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir);
+
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let req_key = request_key(&req).unwrap();
+    let records = Records::open(&cfg.state.join("records")).unwrap();
+    let inflight = InflightStore::open(&cfg.state.join("inflight")).unwrap();
+    let units = ControlledUnits::new(cfg.state.join("looks"), sample_looked("judge-reject-retry"));
+    let head = r.w.with(|p| p.head.clone());
+    let against = r.w.against();
+
+    let (rec_id, look_id) = seed_inflight_look(
+        &cfg, &records, &inflight, &units, 5, "cccc3333", &head, &against, req_key,
+    );
+    // First two stop attempts fail transiently (initial startup reject + 1st
+    // background retry), then the 3rd attempt succeeds.
+    units.state.0.lock().unwrap().stop_failures_left = 2;
+
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let looks = Looks::new(
+        cfg.clone(),
+        read(&r.w),
+        BTreeMap::from([("claude".into(), Box::new(units.clone()) as Box<dyn Units>)]),
+        Box::new(Builds::new(cfg.clone())),
+        dial,
+    )
+    .unwrap();
+    let p = Producer::new(
+        cfg.clone(),
+        read(&r.w),
+        github(&r.w),
+        Box::new(looks),
+        Signer::for_tests(PRODUCER, SECRET),
+        seal(),
+    )
+    .unwrap();
+
+    // Startup reconcile withdraws the rejected record and completes without
+    // aborting; the inflight file and look dir stay on disk while retries run.
+    assert_eq!(p.reconcile().unwrap(), 1);
+    assert_eq!(p.adopted_len(), 0);
+    let inflight_path = cfg.state.join("inflight").join(format!("{rec_id}.json"));
+    assert!(
+        inflight_path.exists(),
+        "inflight record must stay on disk until stop succeeds"
+    );
+    assert!(
+        cfg.look(&look_id).is_dir(),
+        "look dir must stay intact until stop succeeds"
+    );
+    assert_eq!(units.loaded().unwrap(), vec![look_id.clone()]);
+
+    // VacateWatcher retries in the background until the 3rd attempt succeeds,
+    // then removes both the look dir and the inflight record.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (inflight_path.exists() || !units.loaded().unwrap().is_empty())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let s = units.state.0.lock().unwrap();
+    assert!(
+        s.stop_attempts >= 3,
+        "expected >= 3 stop attempts (2 failures + success), got {}",
+        s.stop_attempts
+    );
+    assert!(
+        s.loaded.is_empty(),
+        "rejected look must be stopped on retry"
+    );
+    assert!(s.stopped.contains(&look_id));
+    drop(s);
+    assert!(
+        !inflight_path.exists(),
+        "inflight record must be removed after stop"
+    );
+    assert!(
+        !cfg.look(&look_id).exists(),
+        "look dir must be removed after stop"
+    );
+}

@@ -456,12 +456,13 @@ impl Producer {
         if work.draining() {
             return Err("producer is draining for restart".into());
         }
-        let stopped = self.units.stop(id);
+        if let Err(e) = self.units.stop(id) {
+            return Err(format!("its unit wouldn't stop: {e}"));
+        }
         let log = digest(&self.cfg.log(id));
         let said = said(&self.cfg.log(id), &self.cfg.state);
         let _ = fs::remove_dir_all(self.cfg.repo(id));
         let ended = ran?;
-        stopped.map_err(|e| format!("its unit wouldn't stop: {e}"))?;
         Ok(Ran {
             ended,
             log: log?,
@@ -649,10 +650,12 @@ impl Producer {
             // wait that ran out): no verdict, counted, unless the request
             // went.
             Err(why) => {
-                if work.abandoned() {
-                    self.remove_run(&id);
-                } else {
-                    self.strike_and_remove(&key, &id, Some(&why));
+                if !why.starts_with("its unit wouldn't stop:") {
+                    if work.abandoned() {
+                        self.remove_run(&id);
+                    } else {
+                        self.strike_and_remove(&key, &id, Some(&why));
+                    }
                 }
                 Err(format!("{name}: {why}"))
             }
@@ -776,13 +779,17 @@ impl Producer {
                 }
                 Err(err) if work.draining() => return Err(err),
                 Err(err) if work.abandoned() => {
-                    self.remove_run(&id);
+                    if !err.starts_with("its unit wouldn't stop:") {
+                        self.remove_run(&id);
+                    }
                     return Err(err);
                 }
                 // A run that never got as far as an end is no verdict
                 // either: ready all the same, and counted.
                 Err(err) => {
-                    self.strike_and_remove(&key, &id, Some(&err));
+                    if !err.starts_with("its unit wouldn't stop:") {
+                        self.strike_and_remove(&key, &id, Some(&err));
+                    }
                     slot = true;
                     why.push(format!("{name}: {err}; the proof decides"));
                 }

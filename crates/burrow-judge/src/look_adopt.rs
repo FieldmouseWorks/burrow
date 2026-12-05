@@ -328,6 +328,82 @@ impl Looks {
         Ok(true)
     }
 
+    pub(crate) fn reject_inflight_impl(
+        &self,
+        inflight: &Inflight,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<bool, String> {
+        match &inflight.phase {
+            InflightPhase::Looking {
+                look_id, engine, ..
+            } => {
+                let clean_dir = self.cfg.look(look_id);
+                let Some(units) = self.units.get(engine) else {
+                    let _ = fs::remove_dir_all(&clean_dir);
+                    on_stopped();
+                    return Ok(true);
+                };
+                match units.stop(look_id) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(&clean_dir);
+                        on_stopped();
+                        Ok(true)
+                    }
+                    Err(why) => {
+                        eprintln!(
+                            "burrow-judge: startup stop failed for look {look_id} ({}): {why}; scheduling retry",
+                            inflight.repo
+                        );
+                        let stop_units = Arc::clone(units);
+                        let stop_id = look_id.clone();
+                        let on_stopped = Arc::new(on_stopped);
+                        self.watcher.register_stop_retry(
+                            format!("look:{look_id}"),
+                            inflight.repo.clone(),
+                            Arc::new(move || {
+                                stop_units.stop(&stop_id)?;
+                                let _ = fs::remove_dir_all(&clean_dir);
+                                on_stopped();
+                                Ok(())
+                            }),
+                        );
+                        Ok(false)
+                    }
+                }
+            }
+            InflightPhase::Building { build_id, .. } => {
+                let clean_dir = self.cfg.bench().run(build_id);
+                match self.builds.stop(build_id) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(&clean_dir);
+                        on_stopped();
+                        Ok(true)
+                    }
+                    Err(why) => {
+                        eprintln!(
+                            "burrow-judge: startup stop failed for build {build_id} ({}): {why}; scheduling retry",
+                            inflight.repo
+                        );
+                        let stop_builds = Arc::clone(&self.builds);
+                        let stop_id = build_id.clone();
+                        let on_stopped = Arc::new(on_stopped);
+                        self.watcher.register_stop_retry(
+                            format!("build:{build_id}"),
+                            inflight.repo.clone(),
+                            Arc::new(move || {
+                                stop_builds.stop(&stop_id)?;
+                                let _ = fs::remove_dir_all(&clean_dir);
+                                on_stopped();
+                                Ok(())
+                            }),
+                        );
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn stop_adopted_impl(&self, phase: &InflightPhase) -> Result<(), String> {
         match phase {
             InflightPhase::Looking {
