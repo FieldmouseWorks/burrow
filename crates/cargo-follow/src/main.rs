@@ -69,9 +69,7 @@ fn pass(config: &str, dry: bool, only: Option<&str>) -> Result<bool, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
-    let mut work = Work {
-        root: cfg.work.clone(),
-    };
+    let mut work = Work::new(cfg.work.clone());
     let ran = pass::run(
         &cfg,
         &Ask { only, dry },
