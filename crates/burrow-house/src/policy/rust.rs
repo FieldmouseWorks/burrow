@@ -6,6 +6,7 @@
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct, tokenize};
 use super::rust_pins::{
     check_cli_and_env_pins, check_constants, check_effort_and_model_pins, resolve_binding,
+    rhs_pins_engine,
 };
 use crate::policy::{
     Finding, Kind, contains_model_id, is_engine_placeholder, is_settings_schema,
@@ -564,7 +565,41 @@ pub(crate) fn find_fn_params(tokens: &[Tok], start: usize) -> Option<(usize, usi
     Some((i, close))
 }
 
-fn params_have_role(params: &[Tok]) -> bool {
+pub(crate) fn is_direct_role_conditional(rhs: &[Tok]) -> bool {
+    if rhs.first().is_some_and(|t| t.is_ident("if"))
+        && let Some(open) = find_top_level_punct(rhs, 1, '{', &[(';')])
+    {
+        return condition_matches_role_literal(&rhs[1..open]);
+    }
+    if rhs.first().is_some_and(|t| t.is_ident("match"))
+        && let Some(open) = find_top_level_punct(rhs, 1, '{', &[(';')])
+        && let Some(close) = find_matching(rhs, open, '{', '}')
+    {
+        return is_role_scrutinee(&rhs[1..open])
+            && match_arms_have_string_pattern(&rhs[open + 1..close]);
+    }
+    false
+}
+
+pub(crate) fn enclosing_fn_has_role(tokens: &[Tok], pos: usize) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while i < pos {
+        if tokens[i].is_ident("fn")
+            && let Some((po, pc)) = find_fn_params(tokens, i + 1)
+            && let Some(bo) = find_top_level_punct(tokens, pc + 1, '{', &[(';')])
+            && let Some(bc) = find_matching(tokens, bo, '{', '}')
+            && bo < pos
+            && pos < bc
+        {
+            found = params_have_role(&tokens[po + 1..pc]);
+        }
+        i += 1;
+    }
+    found
+}
+
+pub(crate) fn params_have_role(params: &[Tok]) -> bool {
     for (i, tok) in params.iter().enumerate() {
         if tok.as_ident().is_some_and(is_role_ident)
             && params.get(i + 1).is_some_and(|t| t.is_punct(':'))
@@ -654,6 +689,9 @@ pub(crate) fn slice_contains_engine_fallback_value<'a>(
 ) -> bool {
     if depth > 8 {
         return false;
+    }
+    if allow_any_name && rhs_pins_engine(tokens, slice_start, slice, visited, depth) {
+        return true;
     }
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")

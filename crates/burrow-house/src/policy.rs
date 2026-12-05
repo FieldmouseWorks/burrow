@@ -18,6 +18,7 @@ use crate::rules;
 mod nix;
 mod nix_lex;
 mod rust;
+mod rust_expr;
 mod rust_lex;
 mod rust_pins;
 

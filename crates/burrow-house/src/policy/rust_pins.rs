@@ -6,9 +6,16 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::rust::{find_fn_params, slice_contains_engine_fallback_value};
+use super::rust::{
+    enclosing_fn_has_role, find_fn_params, is_direct_role_conditional,
+    slice_contains_engine_fallback_value,
+};
+use super::rust_expr::{
+    call_helper_matches, eval_structured, rhs_calls_role_helper, strip_expr_wrappers,
+    unwrap_from_call, unwrap_named_call,
+};
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
-use crate::policy::{Finding, Kind, is_value_placeholder};
+use crate::policy::{Finding, Kind, is_engine_placeholder, is_value_placeholder};
 
 /// Resolve a local `let`/`const`/`static` binding for `name` visible at
 /// `use_idx`, returning its RHS slice (if not shadowed by a `fn` parameter).
@@ -206,7 +213,8 @@ pub(crate) fn check_effort_and_model_pins(path: &str, tokens: &[Tok], out: &mut 
                 | "model_reasoning_effort"
         );
         let is_model_name = matches!(id, "model" | "default_model");
-        if !is_effort_name && !is_model_name {
+        let is_engine_name = id == "engine";
+        if !is_effort_name && !is_model_name && !is_engine_name {
             continue;
         }
 
@@ -234,6 +242,18 @@ pub(crate) fn check_effort_and_model_pins(path: &str, tokens: &[Tok], out: &mut 
                     line: tok.line,
                     kind: Kind::HardcodedModelPin,
                     detail: format!("`{id}` pinned to a hardcoded model string outside settings"),
+                });
+            } else if is_engine_name
+                && !is_direct_role_conditional(rhs)
+                && (enclosing_fn_has_role(tokens, i)
+                    || rhs_calls_role_helper(tokens, rhs_start, rhs, &mut Vec::new(), 0))
+                && rhs_pins_engine(tokens, rhs_start, rhs, &mut visited, 0)
+            {
+                out.push(Finding {
+                    path: path.to_owned(),
+                    line: tok.line,
+                    kind: Kind::RoleEngineOverride,
+                    detail: format!("`{id}` pinned to a hardcoded engine outside settings"),
                 });
             }
         }
@@ -287,23 +307,15 @@ fn rhs_pins_effort<'a>(
     if depth > 8 || rhs.is_empty() {
         return false;
     }
-    let (rhs_start, rhs) = unwrap_closure(rhs_start, rhs);
-    if rhs.first().is_some_and(|t| t.is_ident("if")) {
-        return if_branches_match(tokens, rhs_start, rhs, visited, depth, rhs_pins_effort);
+    let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
+    if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_effort) {
+        return res;
     }
-    if rhs
-        .first()
-        .and_then(Tok::as_str)
-        .is_some_and(|s| !is_value_placeholder(s))
-    {
+    if rhs.len() == 1 && rhs[0].as_str().is_some_and(|s| !is_value_placeholder(s)) {
         return true;
     }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
-    {
-        return rhs_pins_effort(tokens, rhs_start + 2, &rhs[2..end], visited, depth + 1);
+    if let Some((inner_start, inner)) = unwrap_named_call(rhs_start, rhs, &["Some"]) {
+        return rhs_pins_effort(tokens, inner_start, inner, visited, depth + 1);
     }
     if rhs.len() >= 3
         && rhs[0].is_ident("Effort")
@@ -314,14 +326,8 @@ fn rhs_pins_effort<'a>(
     {
         return true;
     }
-    if rhs.len() >= 5
-        && rhs[0].is_ident("String")
-        && rhs[1].kind == TokKind::ColonColon
-        && rhs[2].is_ident("from")
-        && rhs[3].is_punct('(')
-        && let Some(end) = find_matching(rhs, 3, '(', ')')
-    {
-        return rhs_pins_effort(tokens, rhs_start + 4, &rhs[4..end], visited, depth + 1);
+    if let Some((inner_start, inner)) = unwrap_from_call(rhs_start, rhs) {
+        return rhs_pins_effort(tokens, inner_start, inner, visited, depth + 1);
     }
     if let Some(id) = single_ident_or_converted(rhs)
         && !visited.contains(&id)
@@ -332,7 +338,7 @@ fn rhs_pins_effort<'a>(
         visited.pop();
         return found;
     }
-    false
+    call_helper_matches(tokens, rhs, visited, depth, rhs_pins_effort)
 }
 
 fn rhs_pins_some_model<'a>(
@@ -345,16 +351,13 @@ fn rhs_pins_some_model<'a>(
     if depth > 8 || rhs.is_empty() {
         return false;
     }
-    let (rhs_start, rhs) = unwrap_closure(rhs_start, rhs);
-    if rhs.first().is_some_and(|t| t.is_ident("if")) {
-        return if_branches_match(tokens, rhs_start, rhs, visited, depth, rhs_pins_some_model);
-    }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
+    let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
+    if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_some_model)
     {
-        return rhs_pins_model(tokens, rhs_start + 2, &rhs[2..end], visited, depth + 1);
+        return res;
+    }
+    if let Some((inner_start, inner)) = unwrap_named_call(rhs_start, rhs, &["Some"]) {
+        return rhs_pins_model(tokens, inner_start, inner, visited, depth + 1);
     }
     if let Some(id) = single_ident_or_converted(rhs)
         && !visited.contains(&id)
@@ -365,7 +368,7 @@ fn rhs_pins_some_model<'a>(
         visited.pop();
         return found;
     }
-    false
+    call_helper_matches(tokens, rhs, visited, depth, rhs_pins_some_model)
 }
 
 fn rhs_pins_model<'a>(
@@ -378,32 +381,18 @@ fn rhs_pins_model<'a>(
     if depth > 8 || rhs.is_empty() {
         return false;
     }
-    let (rhs_start, rhs) = unwrap_closure(rhs_start, rhs);
-    if rhs.first().is_some_and(|t| t.is_ident("if")) {
-        return if_branches_match(tokens, rhs_start, rhs, visited, depth, rhs_pins_model);
+    let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
+    if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_model) {
+        return res;
     }
-    if rhs
-        .first()
-        .and_then(Tok::as_str)
-        .is_some_and(|s| !is_value_placeholder(s))
-    {
+    if rhs.len() == 1 && rhs[0].as_str().is_some_and(|s| !is_value_placeholder(s)) {
         return true;
     }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
-    {
-        return rhs_pins_model(tokens, rhs_start + 2, &rhs[2..end], visited, depth + 1);
+    if let Some((inner_start, inner)) = unwrap_named_call(rhs_start, rhs, &["Some"]) {
+        return rhs_pins_model(tokens, inner_start, inner, visited, depth + 1);
     }
-    if rhs.len() >= 5
-        && rhs[0].is_ident("String")
-        && rhs[1].kind == TokKind::ColonColon
-        && rhs[2].is_ident("from")
-        && rhs[3].is_punct('(')
-        && let Some(end) = find_matching(rhs, 3, '(', ')')
-    {
-        return rhs_pins_model(tokens, rhs_start + 4, &rhs[4..end], visited, depth + 1);
+    if let Some((inner_start, inner)) = unwrap_from_call(rhs_start, rhs) {
+        return rhs_pins_model(tokens, inner_start, inner, visited, depth + 1);
     }
     if let Some(id) = single_ident_or_converted(rhs)
         && !visited.contains(&id)
@@ -414,7 +403,51 @@ fn rhs_pins_model<'a>(
         visited.pop();
         return found;
     }
-    false
+    call_helper_matches(tokens, rhs, visited, depth, rhs_pins_model)
+}
+
+pub(crate) fn rhs_pins_engine<'a>(
+    tokens: &'a [Tok],
+    rhs_start: usize,
+    rhs: &'a [Tok],
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth > 8 || rhs.is_empty() {
+        return false;
+    }
+    let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
+    if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_engine) {
+        return res;
+    }
+    if rhs.len() == 1 && rhs[0].as_str().is_some_and(|s| !is_engine_placeholder(s)) {
+        return true;
+    }
+    if rhs.len() >= 3
+        && rhs[0].is_ident("Engine")
+        && rhs[1].kind == TokKind::ColonColon
+        && rhs[2]
+            .as_ident()
+            .is_some_and(|v| v.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+    {
+        return true;
+    }
+    if let Some((inner_start, inner)) = unwrap_named_call(rhs_start, rhs, &["Some"]) {
+        return rhs_pins_engine(tokens, inner_start, inner, visited, depth + 1);
+    }
+    if let Some((inner_start, inner)) = unwrap_from_call(rhs_start, rhs) {
+        return rhs_pins_engine(tokens, inner_start, inner, visited, depth + 1);
+    }
+    if let Some(id) = single_ident_or_converted(rhs)
+        && !visited.contains(&id)
+        && let Some((b_start, bound)) = resolve_binding(tokens, rhs_start, id)
+    {
+        visited.push(id);
+        let found = rhs_pins_engine(tokens, b_start, bound, visited, depth + 1);
+        visited.pop();
+        return found;
+    }
+    call_helper_matches(tokens, rhs, visited, depth, rhs_pins_engine)
 }
 
 pub(crate) fn single_ident_or_converted(rhs: &[Tok]) -> Option<&str> {
@@ -429,75 +462,18 @@ pub(crate) fn single_ident_or_converted(rhs: &[Tok]) -> Option<&str> {
     let mut i = start + 1;
     while i + 3 < rhs.len()
         && rhs[i].is_punct('.')
-        && rhs[i + 1]
-            .as_ident()
-            .is_some_and(|m| matches!(m, "into" | "to_owned" | "to_string" | "clone" | "as_str"))
+        && rhs[i + 1].as_ident().is_some_and(|m| {
+            matches!(
+                m,
+                "into" | "to_owned" | "to_string" | "clone" | "cloned" | "as_str" | "as_deref"
+            )
+        })
         && rhs[i + 2].is_punct('(')
         && rhs[i + 3].is_punct(')')
     {
         i += 4;
     }
     (i == rhs.len()).then_some(id)
-}
-
-type RhsPred = for<'a> fn(&'a [Tok], usize, &'a [Tok], &mut Vec<&'a str>, usize) -> bool;
-
-fn if_branches_match<'a>(
-    tokens: &'a [Tok],
-    rhs_start: usize,
-    rhs: &'a [Tok],
-    visited: &mut Vec<&'a str>,
-    depth: usize,
-    pred: RhsPred,
-) -> bool {
-    let Some(open) = find_top_level_punct(rhs, 1, '{', &[(';')]) else {
-        return false;
-    };
-    let Some(close) = find_matching(rhs, open, '{', '}') else {
-        return false;
-    };
-    if pred(
-        tokens,
-        rhs_start + open + 1,
-        &rhs[open + 1..close],
-        visited,
-        depth + 1,
-    ) {
-        return true;
-    }
-    let after = close + 1;
-    if rhs.get(after).is_some_and(|t| t.is_ident("else")) {
-        if rhs.get(after + 1).is_some_and(|t| t.is_ident("if")) {
-            return if_branches_match(
-                tokens,
-                rhs_start + after + 1,
-                &rhs[after + 1..],
-                visited,
-                depth + 1,
-                pred,
-            );
-        }
-        if rhs.get(after + 1).is_some_and(|t| t.is_punct('{'))
-            && let Some(else_close) = find_matching(rhs, after + 1, '{', '}')
-        {
-            return pred(
-                tokens,
-                rhs_start + after + 2,
-                &rhs[after + 2..else_close],
-                visited,
-                depth + 1,
-            );
-        }
-    }
-    false
-}
-
-fn unwrap_closure(rhs_start: usize, rhs: &[Tok]) -> (usize, &[Tok]) {
-    if rhs.len() >= 2 && rhs[0].is_punct('|') && rhs[1].is_punct('|') {
-        (rhs_start + 2, &rhs[2..])
-    } else {
-        (rhs_start, rhs)
-    }
 }
 
 fn trailing_unwrap_or(tokens: &[Tok], mut idx: usize) -> Option<(usize, usize, &[Tok])> {
@@ -562,8 +538,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
                 detail: "hardcoded --model flag value in Rust code".into(),
             });
         }
-        if s == "--effort" && next_arg_literal(tokens, i).is_some_and(|v| !is_value_placeholder(v))
-        {
+        if s == "--effort" && next_arg_pins_value(tokens, i) {
             out.push(Finding {
                 path: path.to_owned(),
                 line: tok.line,
@@ -571,7 +546,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
                 detail: "hardcoded `--effort` argument literal in Rust code".into(),
             });
         }
-        if s == "--model" && next_arg_literal(tokens, i).is_some_and(|v| !is_value_placeholder(v)) {
+        if s == "--model" && next_arg_pins_value(tokens, i) {
             out.push(Finding {
                 path: path.to_owned(),
                 line: tok.line,
@@ -579,9 +554,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
                 detail: "hardcoded `--model` argument literal in Rust code".into(),
             });
         }
-        if s == "CLAUDE_CODE_EFFORT_LEVEL"
-            && next_arg_literal(tokens, i).is_some_and(|v| !is_value_placeholder(v))
-        {
+        if s == "CLAUDE_CODE_EFFORT_LEVEL" && next_arg_pins_value(tokens, i) {
             out.push(Finding {
                 path: path.to_owned(),
                 line: tok.line,
@@ -592,7 +565,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
     }
 }
 
-fn next_arg_literal(tokens: &[Tok], flag_idx: usize) -> Option<&str> {
+fn next_arg_pins_value(tokens: &[Tok], flag_idx: usize) -> bool {
     let mut after = flag_idx + 1;
     while after + 3 < tokens.len()
         && tokens[after].is_punct('.')
@@ -613,45 +586,9 @@ fn next_arg_literal(tokens: &[Tok], flag_idx: usize) -> Option<&str> {
     {
         after + 4
     } else {
-        return None;
+        return false;
     };
     let arg_slice = rhs_preview(&tokens[val_start..]);
     let mut visited = Vec::new();
-    resolve_str_arg(tokens, val_start, arg_slice, &mut visited, 0)
-}
-
-fn resolve_str_arg<'a>(
-    tokens: &'a [Tok],
-    start: usize,
-    slice: &'a [Tok],
-    visited: &mut Vec<&'a str>,
-    depth: usize,
-) -> Option<&'a str> {
-    if depth > 8 || slice.is_empty() {
-        return None;
-    }
-    if let Some(val) = slice.first().and_then(Tok::as_str) {
-        return Some(val);
-    }
-    if slice.len() >= 5
-        && slice[0]
-            .as_ident()
-            .is_some_and(|id| matches!(id, "String" | "OsString"))
-        && slice[1].kind == TokKind::ColonColon
-        && slice[2].is_ident("from")
-        && slice[3].is_punct('(')
-        && let Some(end) = find_matching(slice, 3, '(', ')')
-    {
-        return resolve_str_arg(tokens, start + 4, &slice[4..end], visited, depth + 1);
-    }
-    if let Some(id) = single_ident_or_converted(slice)
-        && !visited.contains(&id)
-        && let Some((b_start, bound)) = resolve_binding(tokens, start, id)
-    {
-        visited.push(id);
-        let found = resolve_str_arg(tokens, b_start, bound, visited, depth + 1);
-        visited.pop();
-        return found;
-    }
-    None
+    rhs_pins_model(tokens, val_start, arg_slice, &mut visited, 0)
 }

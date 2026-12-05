@@ -948,3 +948,196 @@ fn workspace_crates_have_no_undeclared_role_policy_pins() {
             .join("\n")
     );
 }
+
+/// Regression: Nix `inherit (src) ...;` aliases in `let` and attrsets must resolve
+/// through `src` (including nested/inline attrsets, shadowing, and cycle guards).
+#[test]
+fn rejects_nix_sourced_inherit_bindings_and_guards_cycles() {
+    let let_inherit = r#"
+{ ... }:
+let
+  pins = { x = "budget"; };
+  inherit (pins) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    let f = policy::check_nix("modules/let_inherit.nix", let_inherit);
+    assert!(
+        f.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin via sourced let inherit, got: {f:?}"
+    );
+
+    let nested_and_inline = r#"
+{ ... }:
+let
+  inherit (pins.nested) x;
+  pins = { nested.x = "budget"; };
+  inherit ({ y = "custom-engine"; }) y;
+in {
+  burrow.claude.effort = x;
+  services.burrow.roles.judge = y;
+}
+"#;
+    let f2 = policy::check_nix("modules/nested_inline.nix", nested_and_inline);
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin via nested sourced inherit, got: {f2:?}"
+    );
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected role engine pin via inline sourced inherit, got: {f2:?}"
+    );
+
+    let attrset_inherit = r#"
+{ ... }:
+let
+  pins = { judge = "custom-engine"; };
+in {
+  services.burrow.roles = {
+    inherit (pins) judge;
+  };
+}
+"#;
+    let f3 = policy::check_nix("modules/attr_inherit.nix", attrset_inherit);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected role engine pin via attrset sourced inherit, got: {f3:?}"
+    );
+
+    // Shadowing an outer literal with an opaque runtime source must stay clean.
+    let shadowed = r#"
+{ config, ... }:
+let
+  x = "budget";
+in
+let
+  inherit (config.runtime) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    assert_eq!(policy::check_nix("modules/shadowed.nix", shadowed), vec![]);
+
+    // Cyclic sourced inherits must terminate cleanly without findings.
+    let cyclic = r#"
+{ ... }:
+let
+  a = { inherit (b) x; };
+  b = { inherit (a) x; };
+  inherit (a) x;
+in {
+  burrow.claude.effort = x;
+}
+"#;
+    assert_eq!(policy::check_nix("modules/cyclic.nix", cyclic), vec![]);
+}
+
+/// Regression: neutral-named local helpers returning custom effort labels must
+/// be caught at policy-sensitive call sites (direct, `let`, method, and CLI).
+#[test]
+fn rejects_neutral_helper_calls_for_custom_effort() {
+    let effort_direct_and_let = r#"
+fn label_for(role: &str) -> Option<String> {
+    match role {
+        "judge" => Some("budget".into()),
+        _ => None,
+    }
+}
+fn build(role: &str, choice: &mut Choice) {
+    choice.effort = label_for(role);
+    let e = label_for(role);
+    choice.effort = e;
+}
+"#;
+    let f = policy::check_rust("src/effort_helper.rs", effort_direct_and_let);
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected both direct and let-bound helper effort pins, got: {f:?}"
+    );
+
+    let method_and_cli = r#"
+impl Dispatcher {
+    fn tag(&self, role: &str) -> Option<String> {
+        if role == "judge" {
+            return Some("budget".into());
+        }
+        None
+    }
+    fn run(&self, role: &str, choice: &mut Choice, cmd: &mut Command) {
+        choice.effort = self.tag(role);
+        cmd.arg("--effort").arg(self.tag(role));
+    }
+}
+"#;
+    let f2 = policy::check_rust("src/method_cli.rs", method_and_cli);
+    assert_eq!(
+        f2.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected method and CLI effort pins, got: {f2:?}"
+    );
+}
+
+/// Regression: neutral-named local helpers returning custom model or engine
+/// values are caught symmetrically, while cyclic and dynamic helpers stay clean.
+#[test]
+fn rejects_neutral_helper_calls_for_model_and_engine_and_guards_cycles() {
+    let model_and_engine = r#"
+fn custom_tag(role: &str) -> Option<String> {
+    match role {
+        "judge" => Some("custom-tier".into()),
+        _ => None,
+    }
+}
+fn kind_tag(role: &str) -> String {
+    match role {
+        "judge" => "custom-engine".into(),
+        _ => "other-engine".into(),
+    }
+}
+fn wire(role: &str, cfg: &Config, choice: &mut Choice) {
+    let m = custom_tag(role);
+    choice.model = m;
+    let eng = kind_tag(role);
+    choice.engine = eng;
+    let _ = cfg.engine_default(role, None, kind_tag(role));
+}
+"#;
+    let f3 = policy::check_rust("src/model_engine.rs", model_and_engine);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected model pin via neutral helper, got: {f3:?}"
+    );
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected engine override via neutral helper, got: {f3:?}"
+    );
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::FallbackEnginePin),
+        "expected engine_default fallback pin via neutral helper, got: {f3:?}"
+    );
+
+    // Self-recursive and dynamic helpers must terminate cleanly with zero findings.
+    let clean = r#"
+fn rec(role: &str) -> Option<String> {
+    rec(role)
+}
+fn from_cfg(cfg: &Config, role: &str) -> Result<Option<String>, String> {
+    if role.is_empty() {
+        return Err("missing role".into());
+    }
+    Ok(cfg.roles.get(role).and_then(|r| r.effort.clone()))
+}
+fn wire_clean(cfg: &Config, role: &str, choice: &mut Choice) -> Result<(), String> {
+    choice.effort = rec(role);
+    choice.effort = from_cfg(cfg, role)?;
+    Ok(())
+}
+"#;
+    assert_eq!(policy::check_rust("src/clean_helpers.rs", clean), vec![]);
+}

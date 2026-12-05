@@ -1,9 +1,9 @@
 //! Nix source analyzer for `burrow-house role-policy`.
 //!
-//! Tracks enclosing attribute paths and `mkOption` scopes, rejecting hardcoded
-//! effort/model/role-engine pins (including inside compound Nix expressions)
-//! while allowing `default = null;`, `example = ...;`, `types.enum [...]`, and
-//! runtime variable passthrough.
+//! Tracks enclosing attribute paths, `mkOption` scopes, and lexical `let`
+//! environments (including sourced `inherit (src) ...;` bindings), rejecting
+//! hardcoded effort/model/role-engine pins while allowing `default = null;`,
+//! `example = ...;`, `types.enum [...]`, and runtime variable passthrough.
 
 use std::sync::LazyLock;
 
@@ -32,6 +32,12 @@ impl Scope {
     fn is_mk_option(&self) -> bool {
         matches!(self, Scope::MkOption(_))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    Expr(&'a [Tok]),
+    Select { src: &'a [Tok], attr: &'a str },
 }
 
 pub(crate) fn check_source(path: &str, content: &str) -> Vec<Finding> {
@@ -84,7 +90,7 @@ fn walk_expr<'a>(
     tokens: &'a [Tok],
     scope: &Scope,
     in_option_doc: bool,
-    env: &[(&'a str, &'a [Tok])],
+    env: &[(&'a str, Binding<'a>)],
     out: &mut Vec<Finding>,
 ) {
     let mut i = 0;
@@ -135,7 +141,7 @@ fn walk_bindings<'a>(
     path: &str,
     body: &'a [Tok],
     scope: &Scope,
-    env: &[(&'a str, &'a [Tok])],
+    env: &[(&'a str, Binding<'a>)],
     out: &mut Vec<Finding>,
 ) {
     let mut i = 0;
@@ -144,15 +150,7 @@ fn walk_bindings<'a>(
             let Some(semi) = find_top_level_semi(body, i + 1) else {
                 break;
             };
-            // `inherit name1 name2;` (without `(source)`) brings outer `let`
-            // bindings into this attrset under the same attribute names.
-            if !body.get(i + 1).is_some_and(|t| t.is_punct('(')) {
-                for idx in (i + 1)..semi {
-                    if let Some(id) = body[idx].as_ident() {
-                        check_binding(path, scope, &[id.to_owned()], &body[idx..=idx], env, out);
-                    }
-                }
-            }
+            check_inherit_in_attrset(path, scope, &body[i + 1..semi], env, out);
             i = semi + 1;
             continue;
         }
@@ -166,6 +164,42 @@ fn walk_bindings<'a>(
         let rhs = &body[eq_idx + 1..semi];
         check_binding(path, scope, &attr_segs, rhs, env, out);
         i = semi + 1;
+    }
+}
+
+fn check_inherit_in_attrset<'a>(
+    path: &str,
+    scope: &Scope,
+    clause: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    out: &mut Vec<Finding>,
+) {
+    if clause.first().is_some_and(|t| t.is_punct('('))
+        && let Some(close) = find_matching(clause, 0, '(', ')')
+    {
+        let src = &clause[1..close];
+        walk_expr(path, src, &Scope::AttrPath(Vec::new()), false, env, out);
+        for tok in &clause[close + 1..] {
+            let Some(name) = tok.as_ident().or_else(|| tok.as_plain_str()) else {
+                continue;
+            };
+            let mut full_path = scope.path().to_vec();
+            full_path.push(name.to_owned());
+            if is_scalar_policy_target(scope, &full_path, name) {
+                let mut values = Vec::new();
+                let mut visited = Vec::new();
+                collect_selected_values(src, &[name], env, &mut visited, 0, &mut values);
+                for (str_line, val) in values {
+                    check_string_assignment(path, scope, &full_path, name, str_line, &val, out);
+                }
+            }
+        }
+        return;
+    }
+    for idx in 0..clause.len() {
+        if let Some(id) = clause[idx].as_ident() {
+            check_binding(path, scope, &[id.to_owned()], &clause[idx..=idx], env, out);
+        }
     }
 }
 
@@ -198,7 +232,7 @@ fn check_binding<'a>(
     scope: &Scope,
     attr_segs: &[String],
     rhs: &'a [Tok],
-    env: &[(&'a str, &'a [Tok])],
+    env: &[(&'a str, Binding<'a>)],
     out: &mut Vec<Finding>,
 ) {
     let mut full_path = scope.path().to_vec();
@@ -339,13 +373,13 @@ fn check_string_assignment(
 }
 
 /// Extract all plain string literal values that a Nix scalar RHS expression
-/// can evaluate to (handling `if ... then ... else ...`, `let ... in ...`,
+/// can evaluate to (handling `if/then/else`, `let/in`, sourced `inherit`,
 /// `lib.mkIf`/`mkDefault`/`mkForce`/`mkOverride`/`mkOrder`/`optionalString`,
-/// `mkMerge`, parenthesized expressions, and `or` fallbacks).
+/// `mkMerge`, parenthesized expressions, dotted attrset selection, and `or`).
 fn collect_rhs_string_values<'a>(
     expr: &'a [Tok],
-    env: &[(&'a str, &'a [Tok])],
-    visited: &mut Vec<&'a str>,
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
     depth: usize,
     out: &mut Vec<(usize, String)>,
 ) {
@@ -361,29 +395,29 @@ fn collect_rhs_string_values<'a>(
         if let Some(s) = expr[0].as_plain_str() {
             out.push((expr[0].line, s.to_owned()));
         } else if let Some(id) = expr[0].as_ident()
-            && !visited.contains(&id)
-            && let Some((_, bound)) = env.iter().rev().find(|(k, _)| *k == id)
+            && !visited.contains(&(id, None))
+            && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
         {
-            visited.push(id);
-            collect_rhs_string_values(bound, env, visited, depth + 1, out);
+            visited.push((id, None));
+            match *binding {
+                Binding::Expr(bound) => {
+                    collect_rhs_string_values(bound, env, visited, depth + 1, out);
+                }
+                Binding::Select { src, attr } => {
+                    collect_selected_values(src, &[attr], env, visited, depth + 1, out);
+                }
+            }
             visited.pop();
         }
         return;
     }
 
-    // Dotted selection into a `let`-bound attrset (`choices.effort` / `a.b.c`).
-    if let Some((root_id, attrs)) = parse_dotted_select(expr)
-        && !visited.contains(&root_id)
-        && let Some((_, bound)) = env.iter().rev().find(|(k, _)| *k == root_id)
-        && let Some(selected) = lookup_attrset_path(bound, &attrs)
-    {
-        visited.push(root_id);
-        collect_rhs_string_values(selected, env, visited, depth + 1, out);
-        visited.pop();
+    // Dotted selection (`choices.effort`, `pins.nested.x`, `{ x = "budget"; }.x`).
+    if let Some((base, attrs)) = parse_select_chain(expr) {
+        collect_selected_values(base, &attrs, env, visited, depth + 1, out);
         return;
     }
 
-    // `if <cond> then <then_expr> else <else_expr>`
     if expr[0].is_ident("if")
         && let Some((then_idx, else_idx)) = find_if_then_else(expr)
     {
@@ -392,7 +426,6 @@ fn collect_rhs_string_values<'a>(
         return;
     }
 
-    // `let <bindings> in <body>`
     if expr[0].is_ident("let")
         && let Some(in_idx) = find_matching_let_in(expr, 1)
     {
@@ -402,13 +435,11 @@ fn collect_rhs_string_values<'a>(
         return;
     }
 
-    // `lib.mkIf <cond> <val>` / `lib.optionalString <cond> <val>`
     if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf", "optionalString"]) {
         collect_rhs_string_values(after_cond, env, visited, depth + 1, out);
         return;
     }
 
-    // `lib.mkMerge [ <item1> <item2> ... ]`
     if let Some(after) = strip_call_prefix(expr, &["mkMerge"])
         && after.first().is_some_and(|t| t.is_punct('['))
         && let Some(close) = find_matching(after, 0, '[', ']')
@@ -419,20 +450,141 @@ fn collect_rhs_string_values<'a>(
         return;
     }
 
-    // Nix attribute fallback `<expr> or <fallback>`
     if let Some(or_idx) = find_top_level_ident(expr, "or") {
         collect_rhs_string_values(&expr[..or_idx], env, visited, depth + 1, out);
         collect_rhs_string_values(&expr[or_idx + 1..], env, visited, depth + 1, out);
     }
 }
 
-fn parse_dotted_select(expr: &[Tok]) -> Option<(&str, Vec<&str>)> {
-    if expr.len() < 3 || expr.len().is_multiple_of(2) {
+/// Evaluate `(src).attrs[0].attrs[1]...` and collect all string literal values.
+fn collect_selected_values<'a>(
+    src: &'a [Tok],
+    attrs: &[&'a str],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    if depth > 16 || src.is_empty() {
+        return;
+    }
+    let Some((&first_attr, _)) = attrs.split_first() else {
+        collect_rhs_string_values(src, env, visited, depth + 1, out);
+        return;
+    };
+    let mut expr = unwrap_nix_wrappers(src);
+    if expr.first().is_some_and(|t| t.is_ident("rec")) {
+        expr = &expr[1..];
+    }
+    if expr.is_empty() {
+        return;
+    }
+
+    // Inline attrset `{ ... }`: look up `attrs` directly.
+    if expr[0].is_punct('{') && find_matching(expr, 0, '{', '}') == Some(expr.len() - 1) {
+        if let Some((binding, consumed)) = lookup_attr_in_body(&expr[1..expr.len() - 1], attrs) {
+            let rest_attrs = &attrs[consumed..];
+            match binding {
+                Binding::Expr(rhs) => {
+                    collect_selected_values(rhs, rest_attrs, env, visited, depth + 1, out);
+                }
+                Binding::Select {
+                    src: inner_src,
+                    attr,
+                } => {
+                    let mut next = vec![attr];
+                    next.extend_from_slice(rest_attrs);
+                    collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
+                }
+            }
+        }
+        return;
+    }
+
+    // Single identifier `pins`: resolve in `env` with cycle guard.
+    if expr.len() == 1
+        && let Some(id) = expr[0].as_ident()
+        && !visited.contains(&(id, Some(first_attr)))
+        && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
+    {
+        visited.push((id, Some(first_attr)));
+        match *binding {
+            Binding::Expr(bound) => {
+                collect_selected_values(bound, attrs, env, visited, depth + 1, out);
+            }
+            Binding::Select {
+                src: inner_src,
+                attr,
+            } => {
+                let mut next = vec![attr];
+                next.extend_from_slice(attrs);
+                collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
+            }
+        }
+        visited.pop();
+        return;
+    }
+
+    // Dotted source `pins.nested` or `({ ... }).nested`: prepend segments.
+    if let Some((base, mut prefix)) = parse_select_chain(expr) {
+        prefix.extend_from_slice(attrs);
+        collect_selected_values(base, &prefix, env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("if")
+        && let Some((then_idx, else_idx)) = find_if_then_else(expr)
+    {
+        collect_selected_values(
+            &expr[then_idx + 1..else_idx],
+            attrs,
+            env,
+            visited,
+            depth + 1,
+            out,
+        );
+        collect_selected_values(&expr[else_idx + 1..], attrs, env, visited, depth + 1, out);
+        return;
+    }
+
+    if expr[0].is_ident("let")
+        && let Some(in_idx) = find_matching_let_in(expr, 1)
+    {
+        let mut local_env = env.to_vec();
+        collect_let_bindings(&expr[1..in_idx], &mut local_env);
+        collect_selected_values(
+            &expr[in_idx + 1..],
+            attrs,
+            &local_env,
+            visited,
+            depth + 1,
+            out,
+        );
+        return;
+    }
+
+    if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf"]) {
+        collect_selected_values(after_cond, attrs, env, visited, depth + 1, out);
+    }
+}
+
+fn parse_select_chain(expr: &[Tok]) -> Option<(&[Tok], Vec<&str>)> {
+    let first = expr.first()?;
+    let (base, mut i) = if first.is_punct('(') {
+        let close = find_matching(expr, 0, '(', ')')?;
+        (&expr[..=close], close + 1)
+    } else if first.is_punct('{') {
+        let close = find_matching(expr, 0, '{', '}')?;
+        (&expr[..=close], close + 1)
+    } else if first.as_ident().is_some() {
+        (&expr[..1], 1)
+    } else {
+        return None;
+    };
+    if i + 1 >= expr.len() || !(expr.len() - i).is_multiple_of(2) {
         return None;
     }
-    let root = expr[0].as_ident()?;
     let mut attrs = Vec::new();
-    let mut i = 1;
     while i < expr.len() {
         if !expr[i].is_punct('.') {
             return None;
@@ -443,60 +595,79 @@ fn parse_dotted_select(expr: &[Tok]) -> Option<(&str, Vec<&str>)> {
         attrs.push(seg);
         i += 2;
     }
-    Some((root, attrs))
+    Some((base, attrs))
 }
 
-fn lookup_attrset_path<'a>(mut expr: &'a [Tok], attrs: &[&str]) -> Option<&'a [Tok]> {
-    for target in attrs {
-        expr = unwrap_nix_wrappers(expr);
-        if expr.first().is_some_and(|t| t.is_ident("rec")) {
-            expr = &expr[1..];
-        }
-        if !expr.first().is_some_and(|t| t.is_punct('{'))
-            || find_matching(expr, 0, '{', '}') != Some(expr.len() - 1)
-        {
-            return None;
-        }
-        let body = &expr[1..expr.len() - 1];
-        let mut i = 0;
-        let mut found = None;
-        while i < body.len() {
-            if body[i].is_ident("inherit") {
-                let semi = find_top_level_semi(body, i + 1)?;
-                i = semi + 1;
-                continue;
-            }
-            let Some((segs, eq_idx, _)) = parse_attrpath_eq(body, i) else {
-                i += 1;
-                continue;
-            };
-            let semi = find_top_level_semi(body, eq_idx + 1)?;
-            if segs.len() == 1 && segs[0] == *target {
-                found = Some(&body[eq_idx + 1..semi]);
-                break;
-            }
-            i = semi + 1;
-        }
-        expr = found?;
-    }
-    Some(expr)
-}
-
-fn collect_let_bindings<'a>(body: &'a [Tok], env: &mut Vec<(&'a str, &'a [Tok])>) {
+fn lookup_attr_in_body<'a>(body: &'a [Tok], attrs: &[&'a str]) -> Option<(Binding<'a>, usize)> {
+    let target = *attrs.first()?;
     let mut i = 0;
     while i < body.len() {
         if body[i].is_ident("inherit") {
-            match find_top_level_semi(body, i + 1) {
-                Some(semi) => i = semi + 1,
-                None => break,
+            let semi = find_top_level_semi(body, i + 1)?;
+            let clause = &body[i + 1..semi];
+            if clause.first().is_some_and(|t| t.is_punct('('))
+                && let Some(close) = find_matching(clause, 0, '(', ')')
+            {
+                let src = &clause[1..close];
+                if clause[close + 1..]
+                    .iter()
+                    .any(|t| t.as_ident().or_else(|| t.as_plain_str()) == Some(target))
+                {
+                    return Some((Binding::Select { src, attr: target }, 1));
+                }
+            } else if let Some((pos, _)) = clause
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.as_ident() == Some(target))
+            {
+                let offset = i + 1 + pos;
+                return Some((Binding::Expr(&body[offset..=offset]), 1));
             }
+            i = semi + 1;
+            continue;
+        }
+        let Some((segs, eq_idx, _)) = parse_attrpath_eq(body, i) else {
+            i += 1;
+            continue;
+        };
+        let semi = find_top_level_semi(body, eq_idx + 1)?;
+        if !segs.is_empty()
+            && segs.len() <= attrs.len()
+            && segs.iter().zip(attrs.iter()).all(|(s, a)| s == a)
+        {
+            return Some((Binding::Expr(&body[eq_idx + 1..semi]), segs.len()));
+        }
+        i = semi + 1;
+    }
+    None
+}
+
+fn collect_let_bindings<'a>(body: &'a [Tok], env: &mut Vec<(&'a str, Binding<'a>)>) {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].is_ident("inherit") {
+            let Some(semi) = find_top_level_semi(body, i + 1) else {
+                break;
+            };
+            let clause = &body[i + 1..semi];
+            if clause.first().is_some_and(|t| t.is_punct('('))
+                && let Some(close) = find_matching(clause, 0, '(', ')')
+            {
+                let src = &clause[1..close];
+                for tok in &clause[close + 1..] {
+                    if let Some(name) = tok.as_ident().or_else(|| tok.as_plain_str()) {
+                        env.push((name, Binding::Select { src, attr: name }));
+                    }
+                }
+            }
+            i = semi + 1;
             continue;
         }
         if let Some(name) = body[i].as_ident()
             && body.get(i + 1).is_some_and(|t| t.is_punct('='))
             && let Some(semi) = find_top_level_semi(body, i + 2)
         {
-            env.push((name, &body[i + 2..semi]));
+            env.push((name, Binding::Expr(&body[i + 2..semi])));
             i = semi + 1;
             continue;
         }
@@ -542,7 +713,6 @@ fn skip_one_nix_atom(tokens: &[Tok]) -> Option<&[Tok]> {
         let close = find_matching(tokens, 0, '(', ')')?;
         return Some(&tokens[close + 1..]);
     }
-    // Dotted identifier chain like `cfg.useLocal` or `config.burrow.claude.enable`
     if first.as_ident().is_some() {
         let mut i = 1;
         while i + 1 < tokens.len()
