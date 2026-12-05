@@ -613,16 +613,28 @@ pub fn parallel<T: Sync, R: Send>(
     within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
 }
 /// Like [`parallel`], but stops admitting or retrying remaining items once
-/// `stop` becomes `true`. Unstarted items return `None`.
+/// `stop` becomes `true`, and calls `ready` before admitting each new item
+/// (returning `false` stops claiming further items). Unstarted items return
+/// `None`.
 pub fn parallel_until<T: Sync, R: Send>(
     items: &[T],
     side: &Side,
     stop: &std::sync::atomic::AtomicBool,
+    ready: impl Fn() -> bool + Sync,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<Option<R>>> {
     let gauge = Gauge::machine();
     let pool = Pool::machine("apart");
-    within_until_with(&gauge, &pool, items, side, stop, reserve::max_wait(), f)
+    within_until_with(
+        &gauge,
+        &pool,
+        items,
+        side,
+        stop,
+        &ready,
+        reserve::max_wait(),
+        f,
+    )
 }
 fn within_with_pool<T: Sync, R: Send>(
     gauge: &Gauge,
@@ -634,10 +646,52 @@ fn within_with_pool<T: Sync, R: Send>(
 ) -> Result<Vec<R>> {
     let stop = std::sync::atomic::AtomicBool::new(false);
     Ok(
-        within_until_with(gauge, pool, items, side, &stop, max_wait, f)?
+        within_until_with(gauge, pool, items, side, &stop, &|| true, max_wait, f)?
             .into_iter()
             .map(|r| r.expect("unstoppable run produces every item"))
             .collect(),
+    )
+}
+#[cfg(test)]
+pub(crate) fn test_side(n: usize) -> Side {
+    Side::new(n)
+}
+#[cfg(test)]
+pub(crate) fn parallel_until_test<T: Sync, R: Send>(
+    items: &[T],
+    side: &Side,
+    stop: &std::sync::atomic::AtomicBool,
+    ready: impl Fn() -> bool + Sync,
+    f: impl Fn(&T, &Slot) -> R + Sync,
+) -> Result<Vec<Option<R>>> {
+    let gauge = Gauge {
+        room: Box::new(|| Ok(100 * (1i128 << 30))),
+        held: Box::new(|_| 0),
+        floor: FLOOR,
+    };
+    let pool = Pool::ephemeral("test:until".into());
+    // Seed a learned peak so the pool admits all `side` workers concurrently
+    // instead of probing the unseen key alone on the first item.
+    let room_ok = Ok(100 * (1i128 << 30));
+    if let Ok(Some(lease)) = pool.try_acquire(&Admit {
+        room: &room_ok,
+        headroom: FLOOR,
+        busy_local: 0,
+        side_cap: side.get(),
+        wait_elapsed: Duration::ZERO,
+        max_wait: Duration::from_secs(1),
+    }) {
+        lease.record_peak(RESERVE);
+    }
+    within_until_with(
+        &gauge,
+        &pool,
+        items,
+        side,
+        stop,
+        &ready,
+        Duration::from_secs(60),
+        f,
     )
 }
 #[cfg(test)]
@@ -660,6 +714,7 @@ struct AdmitQueue<'a> {
     side: &'a Side,
     stop: &'a std::sync::atomic::AtomicBool,
     abort: &'a std::sync::atomic::AtomicBool,
+    ready: &'a (dyn Fn() -> bool + Sync),
     max_wait: Duration,
 }
 
@@ -669,6 +724,7 @@ impl AdmitQueue<'_> {
         if self.stop.load(Ordering::Acquire)
             || self.abort.load(Ordering::Acquire)
             || self.next.load(Ordering::SeqCst) >= self.total
+            || !(self.ready)()
         {
             return Ok(None);
         }
@@ -678,6 +734,7 @@ impl AdmitQueue<'_> {
             if self.stop.load(Ordering::Acquire)
                 || self.abort.load(Ordering::Acquire)
                 || self.next.load(Ordering::SeqCst) >= self.total
+                || !(self.ready)()
             {
                 return Ok(None);
             }
@@ -720,12 +777,14 @@ impl AdmitQueue<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn within_until_with<T: Sync, R: Send>(
     gauge: &Gauge,
     pool: &Pool,
     items: &[T],
     side: &Side,
     stop: &std::sync::atomic::AtomicBool,
+    ready: &(dyn Fn() -> bool + Sync),
     max_wait: Duration,
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<Option<R>>> {
@@ -745,11 +804,19 @@ fn within_until_with<T: Sync, R: Send>(
         side,
         stop,
         abort: &abort,
+        ready,
         max_wait,
     };
     let watch = Watch::default();
     let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
+        struct Finish<'a>(&'a AtomicBool);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _finish = Finish(&done);
         let workers: Vec<_> = (0..side.get().min(items.len()))
             .map(|_| {
                 scope.spawn(|| {
@@ -1300,12 +1367,18 @@ mod tests {
         let items = [0usize, 1, 2, 3, 4];
         let side = Side::new(1);
         let stop = AtomicBool::new(false);
-        let ran = parallel_until(&items, &side, &stop, |item, _| {
-            if *item == 0 {
-                stop.store(true, Ordering::Release);
-            }
-            *item
-        })
+        let ran = parallel_until(
+            &items,
+            &side,
+            &stop,
+            || true,
+            |item, _| {
+                if *item == 0 {
+                    stop.store(true, Ordering::Release);
+                }
+                *item
+            },
+        )
         .unwrap();
         assert_eq!(ran, vec![Some(0), None, None, None, None]);
     }
