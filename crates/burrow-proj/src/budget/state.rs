@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use super::accounting::{CostBreakdown, JobSnapshot};
+use super::accounting::{CostBreakdown, JobSnapshot, snapshot_job};
 use super::config::{Budgets, UnavailableTelemetry};
 use crate::job::{Job, Request, Schedule, awaits};
 use crate::record::JobFile;
@@ -278,12 +278,26 @@ pub fn cap_checked(job: &Job) -> Result<Option<BudgetCap>, String> {
     }
 }
 
-/// True if `job` is capped OR its cap file exists and cannot be read (fail-closed).
+pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
+    let Some(n) = job.turns() else {
+        return false;
+    };
+    matches!(
+        crate::record::outcome_checked(job, &n),
+        Ok(Some(bytes)) if bytes.starts_with(b"budget cap exceeded")
+    )
+}
+
+/// True if `job` is capped, its cap file cannot be read, or its recorded
+/// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
+/// could not be persisted).
 pub fn is_capped(job: &Job) -> bool {
     match cap_checked(job) {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err(_) => true,
+        Ok(Some(_)) | Err(_) => true,
+        Ok(None) => {
+            outcome_says_budget_capped(job)
+                || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
+        }
     }
 }
 
@@ -366,17 +380,11 @@ pub fn record_warning_if_needed(job: &Job, turn: &str, snap: &JobSnapshot) -> Re
     Ok(true)
 }
 
-/// Persist durable cap state BEFORE stopping execution (idempotent if already
-/// capped; updates usage summary with the latest snapshot if called again at
-/// turn end without discarding the original breach or preserved context).
-pub fn record_cap(
-    job: &Job,
-    turn: &str,
-    snap: &JobSnapshot,
-    breach: BudgetBreach,
-) -> Result<BudgetCap, String> {
-    crate::ask::ensure(job)?;
-    let cap = match load_cap(job) {
+/// Construct the latest [`BudgetCap`] record by merging `snap` and `breach`
+/// into any previously recorded cap without discarding prior breaches or
+/// preserved context.
+pub fn build_cap(job: &Job, turn: &str, snap: &JobSnapshot, breach: BudgetBreach) -> BudgetCap {
+    match load_cap(job) {
         Some(mut existing) => {
             existing.usage = UsageSummary::from(snap);
             for d in breach.dimensions {
@@ -409,10 +417,28 @@ pub fn record_cap(
             ceilings: CeilingsSnapshot::from(&job.cfg.budgets),
             preserved: capture_preserved_context(job, turn),
         },
-    };
+    }
+}
+
+/// Write a [`BudgetCap`] atomically to the host-owned `budget-cap` file.
+pub fn save_cap(job: &Job, cap: &BudgetCap) -> Result<(), String> {
+    crate::ask::ensure(job)?;
     let path = crate::ask::host_path(job, CAP_FILE);
-    let json = serde_json::to_string(&cap).map_err(|e| e.to_string())?;
-    swap(&path, &format!("{json}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json = serde_json::to_string(cap).map_err(|e| e.to_string())?;
+    swap(&path, &format!("{json}\n")).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Persist durable cap state BEFORE stopping execution (idempotent if already
+/// capped; updates usage summary with the latest snapshot if called again at
+/// turn end without discarding the original breach or preserved context).
+pub fn record_cap(
+    job: &Job,
+    turn: &str,
+    snap: &JobSnapshot,
+    breach: BudgetBreach,
+) -> Result<BudgetCap, String> {
+    let cap = build_cap(job, turn, snap, breach);
+    save_cap(job, &cap)?;
     Ok(cap)
 }
 

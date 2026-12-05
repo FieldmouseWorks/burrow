@@ -49,7 +49,7 @@ impl Run<'_> {
         child: Child,
         from: u64,
         model: Option<&str>,
-    ) -> (ExitStatus, bool, bool) {
+    ) -> (ExitStatus, bool, Option<crate::budget::CapTrigger>) {
         self.watch_budgeted(child, from, model, ANSWER_GRACE, STOP_GRACE)
     }
 
@@ -72,7 +72,7 @@ impl Run<'_> {
         model: Option<&str>,
         answer_grace: Duration,
         stop_grace: Duration,
-    ) -> (ExitStatus, bool, bool) {
+    ) -> (ExitStatus, bool, Option<crate::budget::CapTrigger>) {
         let pid = Pid::from_child(&child);
         let mut stopper = Stopper::new(pid, stop_grace);
         let mut said = Said::new(self.job, self.n, from, self.engine);
@@ -86,7 +86,7 @@ impl Run<'_> {
         );
         let mut answered: Option<Instant> = None;
         let mut cut = false;
-        let mut budget_stopped = false;
+        let mut budget_trigger: Option<crate::budget::CapTrigger> = None;
         let mut clock = Clock {
             last: now_nanos(),
             was: None,
@@ -102,8 +102,8 @@ impl Run<'_> {
                     Err(_) => break ExitStatus::default(),
                 },
             }
-            if !budget_stopped && budget.poll() {
-                budget_stopped = true;
+            if budget_trigger.is_none() && budget.poll() {
+                budget_trigger = budget.take_trigger();
                 stopper.stop(pid);
                 clock.finish(self);
             }
@@ -113,7 +113,10 @@ impl Run<'_> {
             if answered.is_none() && said.answered {
                 answered = Some(Instant::now());
             }
-            if !cut && !budget_stopped && answered.is_some_and(|t| t.elapsed() >= answer_grace) {
+            if !cut
+                && budget_trigger.is_none()
+                && answered.is_some_and(|t| t.elapsed() >= answer_grace)
+            {
                 cut = true;
                 stopper.stop(pid);
             }
@@ -136,11 +139,14 @@ impl Run<'_> {
         stopper.reap_group(pid);
         // Drain any final lines written just before exit for session & budget.
         let _ = budget.poll();
+        if budget_trigger.is_none() {
+            budget_trigger = budget.take_trigger();
+        }
         if !said.named {
             said.look(true);
         }
         clock.finish(self);
-        (status, cut, budget_stopped || budget.capped)
+        (status, cut, budget_trigger)
     }
 }
 

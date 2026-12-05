@@ -865,3 +865,129 @@ fn live_monitor_reopens_stream_after_delayed_creation() {
         cap.breach
     );
 }
+
+#[test]
+fn cap_persist_failure_stops_live_surfaces_error_and_blocks_revival() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.budgets.session_context_tokens = 10_000;
+    cfg.budgets.turn_cost_usd = 1.00;
+    cfg.budgets.job_cost_usd = 2.00;
+
+    // Obstruct `budget-cap` with a directory right before emitting the breaching
+    // line so `check_before_run` passes and the write failure hits `LiveMonitor::poll()`
+    // and `finalize_capped_turn()` retry (works regardless of uid).
+    let cap_path = crate::ask::host_path(&Job::new(&cfg, "persist-fail-job"), state::CAP_FILE);
+    let sentinel = tmp.path().join("persist-fail-sentinel");
+    let base_plugin = write_streaming_plugin(
+        tmp.path(),
+        "fake-claude-persist-inner",
+        "claude",
+        &[
+            json!({"type":"system","subtype":"init","session_id":"s-pf"}).to_string(),
+            json!({"type":"assistant","session_id":"s-pf","message":{"id":"m1","usage":{"input_tokens":12000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}).to_string(),
+        ],
+        &sentinel,
+        "6",
+        "should never finish",
+    );
+    let wrapper = tmp.path().join("fake-claude-persist-fail");
+    burrow_test::executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in *'\"kind\":\"describe\"'*) ;; *) mkdir -p '{}' ;; esac\nprintf '%s' \"$req\" | exec '{}'\n",
+            cap_path.display(),
+            base_plugin.display()
+        ),
+    );
+    cfg.plugins.insert("claude".into(), wrapper);
+    let (job, _scratch) = seed_live_job(&cfg, "persist-fail-job", "claude");
+
+    let started = std::time::Instant::now();
+    let err = crate::turn::exec(&cfg, "persist-fail-job", "normal")
+        .expect_err("cap persistence failure must propagate an error");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "live stop must still fire immediately when budget-cap persistence fails: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !sentinel.exists(),
+        "plugin must be stopped fail-closed before sentinel even if budget-cap write fails"
+    );
+    assert!(
+        err.say
+            .as_deref()
+            .is_some_and(|s| s.contains("failed to persist budget-cap")),
+        "expected persistence error to be surfaced, got: {err:?}"
+    );
+    let outcome = crate::read(&job.turn("1", "outcome")).unwrap_or_default();
+    assert!(
+        outcome.starts_with("budget cap exceeded")
+            && outcome.contains("failed to persist budget-cap"),
+        "turn must NOT end as an ordinary retryable failure: {outcome:?}"
+    );
+    // Revival/retry must stay blocked even if the obstructing directory is later
+    // removed without a `budget-cap` file ever having been written!
+    for phase in ["with-dir-obstruction", "after-obstruction-removed"] {
+        assert!(is_capped(&job), "{phase}: must remain capped");
+        assert!(!job.cut_off("1"), "{phase}: must not qualify as cut_off");
+        assert!(admit(&job).is_err(), "{phase}: admit must fail closed");
+        assert!(
+            crate::turn::start(&cfg, "persist-fail-job", "await wakeup", false).is_err(),
+            "{phase}: await wakeup must stay blocked"
+        );
+        assert!(
+            crate::cmd::reply(&cfg, "persist-fail-job", "cutoff retry", true, Some("1")).is_err(),
+            "{phase}: cutoff retry must stay blocked"
+        );
+        assert!(
+            crate::retry::Checkpoint::retry(&job, "1", false, crate::now_nanos(), "usage").is_err(),
+            "{phase}: retained retry must stay blocked"
+        );
+        let _ = fs::remove_dir(&cap_path);
+    }
+}
+
+#[test]
+fn transient_cap_persist_error_in_live_monitor_recovers_on_finalize_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.budgets.session_context_tokens = 10_000;
+    let job = Job::new(&cfg, "persist-transient-job");
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    fs::write(job.prompt("1"), "Transient persistence check.\n").unwrap();
+    let cap_path = crate::ask::host_path(&job, state::CAP_FILE);
+    fs::create_dir_all(&cap_path).unwrap();
+    let now = crate::now();
+    fs::write(
+        job.turn("1", "jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"burrow.run","at":now,"engine":"claude"}),
+            json!({"type":"assistant","session_id":"s-tr","message":{"id":"m1","usage":{"input_tokens":12000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}})
+        ),
+    )
+    .unwrap();
+    let mut monitor = LiveMonitor::new(&cfg, &job, "1", 0, "claude", None);
+    assert!(monitor.poll());
+    let trigger = monitor
+        .take_trigger()
+        .expect("trigger retained on persist error");
+    assert!(trigger.persist_error.is_some());
+    // Clear obstruction before finalization -> retry succeeds and writes budget-cap.
+    fs::remove_dir(&cap_path).unwrap();
+    let recorded_outcome = std::cell::RefCell::new(String::new());
+    let finalized = finalize_capped_turn(&cfg, &job, "1", Some(trigger), &|s| {
+        *recorded_outcome.borrow_mut() = s.to_owned();
+    })
+    .expect("retry after clearing obstruction should succeed");
+    assert!(finalized);
+    assert!(
+        recorded_outcome
+            .borrow()
+            .starts_with("budget cap exceeded:")
+    );
+    assert!(load_cap(&job).is_some());
+}

@@ -330,9 +330,17 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     }) {
         let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
     }
-    if let Some(cap) = crate::budget::load_cap(&job) {
-        outcome(&format!("budget cap exceeded: {}", cap.breach.summary));
-        return Err(Fail::quiet(1));
+    match crate::budget::cap_checked(&job) {
+        Ok(Some(cap)) => {
+            outcome(&format!("budget cap exceeded: {}", cap.breach.summary));
+            return Err(Fail::quiet(1));
+        }
+        Err(e) => {
+            let msg = format!("budget cap exceeded (budget-cap state unreadable: {e})");
+            outcome(&msg);
+            return Err(Fail::new(1, msg));
+        }
+        Ok(None) => {}
     }
     let retry =
         crate::retry::Checkpoint::load(&job, &n).map_err(|e| Fail::new(1, e.to_string()))?;
@@ -548,6 +556,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         );
         Ok(Some((next, same_conv)))
     };
+    let mut budget_trigger: Option<crate::budget::CapTrigger> = None;
     let (last, mut rc) = loop {
         // Where this run's stream starts: an earlier run's answer isn't its.
         let from = fs::metadata(&stream).map_or(0, |m| m.len());
@@ -576,9 +585,12 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             choice.model.clone(),
         ) {
             Ok(micros) => micros,
-            Err(_) => break (None, 1),
+            Err(trigger) => {
+                budget_trigger = Some(trigger);
+                break (None, 1);
+            }
         };
-        let (run, cut, ran, budget_stopped) = match engine::spawn_with_budget(
+        let (run, cut, ran, live_trigger) = match engine::spawn_with_budget(
             cfg,
             &job,
             &n,
@@ -592,7 +604,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         ) {
             Ok(mut running) => {
                 let child = running.child.take().expect("plugin child spawned");
-                let (status, cut, budget_stopped) = Run {
+                let (status, cut, live_trigger) = Run {
                     cfg,
                     job: &job,
                     n: &n,
@@ -606,7 +618,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     running.finish(status, cut, cfg, &job, &n, from),
                     cut,
                     true,
-                    budget_stopped,
+                    live_trigger,
                 )
             }
             // Refused before it started: nothing ran, and the route takes
@@ -618,7 +630,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     refusal: Some(refusal),
                     rc: 1,
                 };
-                (run, false, false, false)
+                (run, false, false, None)
             }
             Err(SpawnError::Failed(e)) => {
                 drop(bridge);
@@ -633,9 +645,10 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             .as_ref()
             .is_some_and(|r| r.kind == RefusalKind::BudgetExhausted)
             && !cfg.uses_credit_meter(&choice.engine);
-        if budget_stopped
-            || crate::budget::evaluate_after_run(cfg, &job, &n, native_budget).is_some()
-        {
+        let cap_trigger = live_trigger
+            .or_else(|| crate::budget::evaluate_after_run(cfg, &job, &n, native_budget));
+        if let Some(trigger) = cap_trigger {
+            budget_trigger = Some(trigger);
             if let Some(a) = agent.as_deref() {
                 let _ = stopped("agent", a);
             }
@@ -870,8 +883,10 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     if !text.is_empty() {
         let _ = crate::state_reads::write(job.turn_file(&n, TurnFile::Result), format!("{text}\n"));
     }
-    if crate::budget::finalize_capped_turn(cfg, &job, &n, &outcome) {
-        return Err(Fail::quiet(1));
+    match crate::budget::finalize_capped_turn(cfg, &job, &n, budget_trigger, &outcome) {
+        Ok(true) => return Err(Fail::quiet(1)),
+        Ok(false) => {}
+        Err(e) => return Err(Fail::new(1, e)),
     }
     if let Some(last) = last {
         rc = 0;

@@ -29,15 +29,40 @@ use crate::job::Job;
 use crate::record::{JobFile, Marker, TurnFile};
 
 /// Admission gate called at every turn-start and resume boundary.
-/// Refuses capped jobs (and fails closed if cap state cannot be read).
+/// Refuses capped jobs (and fails closed if cap state cannot be read or if
+/// recorded usage/outcomes already breached a ceiling).
 pub fn admit(job: &Job) -> Result<(), String> {
     match cap_checked(job)? {
         Some(cap) => Err(format!(
             "proj: {} hit its budget cap ({}); automatic recovery and replies are blocked — split the task into smaller children instead",
             job.id, cap.breach.summary
         )),
-        None => Ok(()),
+        None => {
+            if state::outcome_says_budget_capped(job) {
+                return Err(format!(
+                    "proj: {} hit its budget cap; automatic recovery and replies are blocked — split the task into smaller children instead",
+                    job.id
+                ));
+            }
+            let snap = snapshot_job(job);
+            if let Some(breach) = evaluate_breach(&snap, &job.cfg.budgets) {
+                return Err(format!(
+                    "proj: {} hit its budget cap ({}); automatic recovery and replies are blocked — split the task into smaller children instead",
+                    job.id, breach.summary
+                ));
+            }
+            Ok(())
+        }
     }
+}
+
+/// In-memory record of a triggered budget stop, retaining the built [`BudgetCap`]
+/// and any persistence error so finalization can retry persisting `budget-cap`
+/// and fail closed without ever falling through to an ordinary retryable failure.
+#[derive(Clone, Debug)]
+pub struct CapTrigger {
+    pub cap: Box<BudgetCap>,
+    pub persist_error: Option<String>,
 }
 
 /// Clear active watch/await markers AFTER a durable cap record has preserved
@@ -77,9 +102,31 @@ pub fn check_before_run(
     n: &str,
     engine: &str,
     model: Option<String>,
-) -> Result<Option<i64>, Box<BudgetCap>> {
-    if let Some(existing) = load_cap(job) {
-        return Err(Box::new(existing));
+) -> Result<Option<i64>, CapTrigger> {
+    match cap_checked(job) {
+        Ok(Some(existing)) => {
+            return Err(CapTrigger {
+                cap: Box::new(existing),
+                persist_error: None,
+            });
+        }
+        Err(err) => {
+            let snap = snapshot_job(job);
+            let cap = state::build_cap(
+                job,
+                n,
+                &snap,
+                BudgetBreach {
+                    dimensions: vec![BudgetDimension::JobCost],
+                    summary: format!("budget-cap state unreadable ({err})"),
+                },
+            );
+            return Err(CapTrigger {
+                cap: Box::new(cap),
+                persist_error: Some(err),
+            });
+        }
+        Ok(None) => {}
     }
     let turn_num = n.parse::<u64>().unwrap_or(1);
     let tracker = LiveJobTracker::open(job, turn_num, engine, model, &cfg.budgets);
@@ -88,19 +135,17 @@ pub fn check_before_run(
         kick_reporting(cfg, job);
     }
     if let Some(breach) = evaluate_breach(&snap, &cfg.budgets) {
-        let cap = record_cap(job, n, &snap, breach).unwrap_or_else(|_| BudgetCap {
-            capped_at: crate::now(),
-            turn: n.to_owned(),
-            breach: BudgetBreach {
-                dimensions: vec![BudgetDimension::JobCost],
-                summary: "budget cap exceeded".into(),
-            },
-            usage: state::UsageSummary::from(&snap),
-            ceilings: state::CeilingsSnapshot::from(&cfg.budgets),
-            preserved: state::capture_preserved_context(job, n),
+        let cap = state::build_cap(job, n, &snap, breach);
+        let persist_error = state::save_cap(job, &cap).err();
+        if let Some(err) = &persist_error {
+            eprintln!("proj: failed to persist budget-cap for {}: {err}", job.id);
+        } else {
+            kick_reporting(cfg, job);
+        }
+        return Err(CapTrigger {
+            cap: Box::new(cap),
+            persist_error,
         });
-        kick_reporting(cfg, job);
-        return Err(Box::new(cap));
     }
     Ok(cfg.budgets.remaining_micros(
         snap.last_turn_cost.effective_usd(),
@@ -116,7 +161,7 @@ pub fn evaluate_after_run(
     job: &Job,
     n: &str,
     native_budget_refused: bool,
-) -> Option<BudgetCap> {
+) -> Option<CapTrigger> {
     let snap = snapshot_job(job);
     if let Ok(true) = record_warning_if_needed(job, n, &snap) {
         kick_reporting(cfg, job);
@@ -130,29 +175,96 @@ pub fn evaluate_after_run(
             ),
         })
     });
-    if let Some(breach) = breach
-        && let Ok(cap) = record_cap(job, n, &snap, breach)
-    {
-        kick_reporting(cfg, job);
-        return Some(cap);
+    if let Some(breach) = breach {
+        let cap = state::build_cap(job, n, &snap, breach);
+        let persist_error = state::save_cap(job, &cap).err();
+        if let Some(err) = &persist_error {
+            eprintln!("proj: failed to persist budget-cap for {}: {err}", job.id);
+        } else {
+            kick_reporting(cfg, job);
+        }
+        return Some(CapTrigger {
+            cap: Box::new(cap),
+            persist_error,
+        });
     }
-    load_cap(job)
+    match cap_checked(job) {
+        Ok(Some(existing)) => Some(CapTrigger {
+            cap: Box::new(existing),
+            persist_error: None,
+        }),
+        Err(err) => {
+            let cap = state::build_cap(
+                job,
+                n,
+                &snap,
+                BudgetBreach {
+                    dimensions: vec![BudgetDimension::JobCost],
+                    summary: format!("budget-cap state unreadable ({err})"),
+                },
+            );
+            Some(CapTrigger {
+                cap: Box::new(cap),
+                persist_error: Some(err),
+            })
+        }
+        Ok(None) => None,
+    }
 }
 
 /// Finalize a capped turn after its stream and normalized usage are written:
-/// refresh the durable cap record with the final snapshot, clear active waits
-/// now that they are preserved in `budget-cap`, record the turn outcome, and
-/// kick notification delivery.
-pub fn finalize_capped_turn(cfg: &Config, job: &Job, n: &str, outcome: &dyn Fn(&str)) -> bool {
-    let Some(cap) = load_cap(job) else {
-        return false;
+/// retry persisting the durable cap record with the final snapshot, clear
+/// active waits, record the budget-cap turn outcome, and kick notification
+/// delivery. If persistence still fails, records a non-retryable budget-cap
+/// outcome and returns `Err` so the persistence failure is surfaced and the
+/// turn never falls through to an ordinary retryable failure.
+pub fn finalize_capped_turn(
+    cfg: &Config,
+    job: &Job,
+    n: &str,
+    trigger: Option<CapTrigger>,
+    outcome: &dyn Fn(&str),
+) -> Result<bool, String> {
+    let (cap, prior_err) = match trigger {
+        Some(t) => (*t.cap, t.persist_error),
+        None => match cap_checked(job) {
+            Ok(Some(existing)) => (existing, None),
+            Ok(None) => return Ok(false),
+            Err(err) => {
+                clear_active_waits_after_cap(job);
+                let msg = format!("budget cap exceeded (budget-cap state unreadable: {err})");
+                outcome(&msg);
+                return Err(format!("proj: job {}: {msg}", job.id));
+            }
+        },
     };
     let snap = snapshot_job(job);
-    let cap = record_cap(job, n, &snap, cap.breach.clone()).unwrap_or(cap);
-    clear_active_waits_after_cap(job);
-    outcome(&format!("budget cap exceeded: {}", cap.breach.summary));
-    kick_reporting(cfg, job);
-    true
+    match record_cap(job, n, &snap, cap.breach.clone()) {
+        Ok(persisted) => {
+            clear_active_waits_after_cap(job);
+            outcome(&format!(
+                "budget cap exceeded: {}",
+                persisted.breach.summary
+            ));
+            kick_reporting(cfg, job);
+            Ok(true)
+        }
+        Err(err) => {
+            clear_active_waits_after_cap(job);
+            let detail = match prior_err {
+                Some(first) if first != err => format!("{first}; retry failed: {err}"),
+                _ => err,
+            };
+            outcome(&format!(
+                "budget cap exceeded (failed to persist budget-cap: {detail}): {}",
+                cap.breach.summary
+            ));
+            Err(format!(
+                "proj: job {} hit budget cap ({}) but failed to persist budget-cap: {detail}",
+                job.id, cap.breach.summary
+            ))
+        }
+    }
 }
 
 /// Write normalized per-run usage/cost metadata (`<N>.usage.json`) for turn `n`.
@@ -203,6 +315,7 @@ pub struct LiveMonitor<'a> {
     tracker: LiveJobTracker,
     warned: bool,
     pub capped: bool,
+    pub triggered: Option<CapTrigger>,
 }
 
 impl<'a> LiveMonitor<'a> {
@@ -231,7 +344,12 @@ impl<'a> LiveMonitor<'a> {
             tracker,
             warned,
             capped: false,
+            triggered: None,
         }
+    }
+
+    pub fn take_trigger(&mut self) -> Option<CapTrigger> {
+        self.triggered.take()
     }
 
     /// Consume any complete newly appended JSONL lines, emit half-budget
@@ -272,7 +390,18 @@ impl<'a> LiveMonitor<'a> {
             kick_reporting(self.cfg, self.job);
         }
         if let Some(breach) = evaluate_breach(&snap, &self.cfg.budgets) {
-            let _ = record_cap(self.job, self.n, &snap, breach);
+            let cap = state::build_cap(self.job, self.n, &snap, breach);
+            let persist_error = state::save_cap(self.job, &cap).err();
+            if let Some(err) = &persist_error {
+                eprintln!(
+                    "proj: failed to persist budget-cap for {}: {err}",
+                    self.job.id
+                );
+            }
+            self.triggered = Some(CapTrigger {
+                cap: Box::new(cap),
+                persist_error,
+            });
             self.capped = true;
             return true;
         }
