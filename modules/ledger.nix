@@ -896,6 +896,10 @@ in
           User = flowUser;
           ExecStart = "${landingPkg}/bin/burrow-landing watch ${flowWatchConfig}";
           TimeoutStartSec = "2min";
+          # Re-run shortly if watched inputs kept changing through all
+          # projection passes (or another transient read failure occurred).
+          Restart = "on-failure";
+          RestartSec = "2s";
         };
       };
       "conary-flow-watch@" = lib.mkIf hasFlow {

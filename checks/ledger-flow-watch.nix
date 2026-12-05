@@ -60,6 +60,9 @@ let
         || on.systemd.services."conary-flow-watch@".burrow.pipeline.layer != "train"
         || on.systemd.paths.conary-flow-watch.burrow.pipeline.layer != "train"
       then "conary-flow-watch units are not in train pipeline layer" else null)
+    (if (on.systemd.services.conary-flow-watch.serviceConfig.Restart or null) != "on-failure"
+        || (on.systemd.services.conary-flow-watch.serviceConfig.RestartSec or null) == null
+      then "conary-flow-watch must restart on-failure with RestartSec for unstabilized runs" else null)
   ];
 in
 pkgs.runCommand "ledger-flow-watch-check" { nativeBuildInputs = [ pkgs.jq ]; } ''

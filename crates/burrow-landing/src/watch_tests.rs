@@ -672,3 +672,50 @@ fn mid_pass_input_mutation_re_reads_and_kicks_once_after_convergence() {
         "watchdog kick fires once after convergence"
     );
 }
+
+#[test]
+fn unstabilized_inputs_past_max_passes_return_err_after_kicking_once() {
+    let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let (port, kicks) = spawn_kick_listener();
+    fx.watch_cfg.watchdog_kick = Some(format!("http://127.0.0.1:{port}/kick/watchdog"));
+
+    fx.write_open("sam/app", NOW - 30, &[10]);
+    fx.write_pr("sam/app", 10, &queued_record("head10", NOW - 600));
+    fs::write(fx.watch_cfg.data.join("events.json"), r#"{"pass":0}"#).unwrap();
+
+    let mut passes = 0usize;
+    let err = crate::watch::run_at_with_hook(&fx.watch_cfg, NOW, |pass| {
+        passes += 1;
+        // Mutate inputs on every pass so the convergence loop exhausts MAX_PASSES.
+        if pass == 0 {
+            fx.write_open("sam/app", NOW - 5, &[10, 11]);
+            fx.write_pr(
+                "sam/app",
+                11,
+                &waiting_record(
+                    "head11",
+                    Stage::Review,
+                    Some(WaitOn::Steward),
+                    "Waiting on reviewer",
+                    NOW - 3_600,
+                    NOW - 60,
+                    false,
+                ),
+            );
+        }
+        fs::write(
+            fx.watch_cfg.data.join("events.json"),
+            format!(r#"{{"pass":{}}}"#, pass + 1),
+        )
+        .unwrap();
+    })
+    .expect_err("exhausting MAX_PASSES without stabilizing must return Err");
+
+    assert_eq!(passes, 8);
+    assert!(err.contains("8 projection passes"), "{err}");
+    assert_eq!(
+        kicks.lock().unwrap().len(),
+        1,
+        "already-written updates must still kick watchdog once"
+    );
+}

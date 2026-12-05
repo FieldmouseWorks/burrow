@@ -171,6 +171,7 @@ where
     let mut any_watch_changed = false;
     let mut any_notices_changed = false;
     let mut last: Option<(WatchFile, OwnerNoticesFile)> = None;
+    let mut stabilized = false;
 
     for pass in 0..MAX_PASSES {
         let before = input_fingerprint(cfg);
@@ -207,6 +208,7 @@ where
         after_write(pass);
 
         if input_fingerprint(cfg) == before {
+            stabilized = true;
             break;
         }
     }
@@ -216,6 +218,11 @@ where
         && let Err(e) = burrow_events::kick::kick(url, Duration::from_secs(5))
     {
         eprintln!("burrow-landing watch: couldn't kick {url}: {e}");
+    }
+    if !stabilized {
+        return Err(format!(
+            "watched inputs kept changing across {MAX_PASSES} projection passes; rerun required"
+        ));
     }
     let (watch, notices) = last.expect("at least one watch pass completes");
     Ok(Projection {
