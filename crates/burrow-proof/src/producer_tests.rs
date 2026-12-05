@@ -1195,11 +1195,11 @@ fn a_run_recipe_is_its_command_in_a_fresh_clone_and_its_exit_the_verdict() {
         };
         // Laid out as the producer lays a run out: the worker reads its
         // own copy of the repo, never the mirror.
-        lay(r.cfg.bench(), &r.cfg.mirror(REPO), &id, &spec).unwrap();
-        std::fs::rename(r.cfg.mirror(REPO), r.dir.path().join("hidden")).unwrap();
+        lay(r.cfg.bench(), &r.cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
+        std::fs::rename(r.cfg.mirror(REPO).dir(), r.dir.path().join("hidden")).unwrap();
         let code = work::work(r.cfg.bench(), &id, &mut Bare);
         let log = std::fs::read_to_string(r.cfg.log(&id)).unwrap();
-        std::fs::rename(r.dir.path().join("hidden"), r.cfg.mirror(REPO)).unwrap();
+        std::fs::rename(r.dir.path().join("hidden"), r.cfg.mirror(REPO).dir()).unwrap();
         (code, log)
     };
     let bash = |script: &'static str| ["bash", "-c", script];
@@ -1353,7 +1353,7 @@ fn build_derivation_eval_runs_in_heavy_slot() {
         check: "agents".into(),
         recipe: Recipe::Build("checks.x86_64-linux.agents".into()),
     };
-    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
     let code = work::work(cfg.bench(), &id, &mut Bare);
     let log = std::fs::read_to_string(cfg.log(&id)).unwrap();
     assert_eq!(code, PASSED, "{log}");
@@ -1395,7 +1395,7 @@ fn work_derivation_holds_shared_eval_lease_during_nix_eval_and_fails_closed_when
         check: "agents".into(),
         recipe: Recipe::Build("checks.x86_64-linux.agents".into()),
     };
-    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
     let log = std::fs::OpenOptions::new()
         .append(true)
         .open(cfg.log(&id))
@@ -2965,7 +2965,7 @@ fn work_derivation_stops_eval_when_host_room_drops_below_headroom() {
         check: "agents".into(),
         recipe: Recipe::Build("checks.x86_64-linux.agents".into()),
     };
-    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
     let log = std::fs::OpenOptions::new()
         .append(true)
         .open(cfg.log(&id))

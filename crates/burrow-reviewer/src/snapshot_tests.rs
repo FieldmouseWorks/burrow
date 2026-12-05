@@ -1,5 +1,6 @@
 use super::*;
-use std::path::Path;
+use burrow_producer::mirror::url;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -74,23 +75,24 @@ fn snapshot_prepares_trees_diffs_base_rules_and_strips_secrets() {
     let tmp = tempfile::tempdir().unwrap();
     let (gh_root, _origin, _work, base_sha, head_sha) = setup_origin(tmp.path());
     let mirror = tmp.path().join("state/git/acme+widget.git");
-    let mirror_lock = tmp.path().join("state/git/acme+widget.lock");
     let tree = tmp.path().join("look/tree");
     let skip = compile_skip_paths(&["^secrets/".into()]).unwrap();
 
     let snap = prepare(
         &Request {
             git: Path::new("git"),
-            github: &format!("file://{}", gh_root.display()),
-            repo: "acme/widget",
             pr: 42,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &head_sha,
             since_sha: None,
             look_id: "look-1",
-            mirror: &mirror,
-            mirror_lock: &mirror_lock,
+            mirror: &Mirror::new(
+                &mirror,
+                "git",
+                url(&format!("file://{}", gh_root.display()), "acme/widget"),
+                "reviewer",
+            ),
             skip_paths: &skip,
             tree: &tree,
         },
@@ -121,10 +123,15 @@ fn snapshot_prepares_trees_diffs_base_rules_and_strips_secrets() {
     assert!(!diff.contains("top-secret-head"));
     assert!(!diff.contains("top-secret-base"));
 
+    // The look's refs are its lease's: once it's let go of them, they go
+    // the next time the mirror is taken.
+    Mirror::new(&mirror, "git", "unused", "reviewer")
+        .locked(&|| false, |_| Ok(()))
+        .unwrap();
     let remaining = git(&mirror, &["for-each-ref", "refs/reviewer"]);
     assert!(
         remaining.is_empty(),
-        "temporary reviewer refs leaked: {remaining}"
+        "the look's reviewer refs outlived it: {remaining}"
     );
 }
 
@@ -144,7 +151,6 @@ fn snapshot_pass2_creates_fix_diff_and_handles_same_or_diverged_since() {
     );
 
     let mirror = tmp.path().join("state/git/acme+widget.git");
-    let mirror_lock = tmp.path().join("state/git/acme+widget.lock");
     let skip = compile_skip_paths(&["^secrets/".into()]).unwrap();
     let gh_url = format!("file://{}", gh_root.display());
 
@@ -153,16 +159,13 @@ fn snapshot_pass2_creates_fix_diff_and_handles_same_or_diverged_since() {
     let snap1 = prepare(
         &Request {
             git: Path::new("git"),
-            github: &gh_url,
-            repo: "acme/widget",
             pr: 42,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &c2,
             since_sha: Some(&c1),
             look_id: "look-p2-diff",
-            mirror: &mirror,
-            mirror_lock: &mirror_lock,
+            mirror: &Mirror::new(&mirror, "git", url(&gh_url, "acme/widget"), "reviewer"),
             skip_paths: &skip,
             tree: &tree1,
         },
@@ -180,16 +183,13 @@ fn snapshot_pass2_creates_fix_diff_and_handles_same_or_diverged_since() {
     let snap2 = prepare(
         &Request {
             git: Path::new("git"),
-            github: &gh_url,
-            repo: "acme/widget",
             pr: 42,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &c2,
             since_sha: Some(&c2),
             look_id: "look-p2-same",
-            mirror: &mirror,
-            mirror_lock: &mirror_lock,
+            mirror: &Mirror::new(&mirror, "git", url(&gh_url, "acme/widget"), "reviewer"),
             skip_paths: &skip,
             tree: &tree2,
         },
@@ -211,16 +211,13 @@ fn snapshot_pass2_creates_fix_diff_and_handles_same_or_diverged_since() {
     let snap3 = prepare(
         &Request {
             git: Path::new("git"),
-            github: &gh_url,
-            repo: "acme/widget",
             pr: 42,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &c2,
             since_sha: Some(&diverged),
             look_id: "look-p2-div",
-            mirror: &mirror,
-            mirror_lock: &mirror_lock,
+            mirror: &Mirror::new(&mirror, "git", url(&gh_url, "acme/widget"), "reviewer"),
             skip_paths: &skip,
             tree: &tree3,
         },
@@ -262,21 +259,22 @@ fn snapshot_ignores_symlink_agents_md_on_base() {
     git(&work, &["push", "origin", "HEAD:refs/pull/1/head"]);
 
     let mirror = tmp.path().join("state/git/acme+sym.git");
-    let lock = tmp.path().join("state/git/acme+sym.lock");
     let tree = tmp.path().join("look/tree");
     let snap = prepare(
         &Request {
             git: Path::new("git"),
-            github: &format!("file://{}", gh_root.display()),
-            repo: "acme/sym",
             pr: 1,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &head_sha,
             since_sha: None,
             look_id: "look-sym",
-            mirror: &mirror,
-            mirror_lock: &lock,
+            mirror: &Mirror::new(
+                &mirror,
+                "git",
+                url(&format!("file://{}", gh_root.display()), "acme/sym"),
+                "reviewer",
+            ),
             skip_paths: &[],
             tree: &tree,
         },
@@ -336,21 +334,22 @@ fn snapshot_treats_agents_paths_as_literal_pathspecs() {
     git(&work, &["push", "origin", "HEAD:refs/pull/2/head"]);
 
     let mirror = tmp.path().join("state/git/acme+lit.git");
-    let lock = tmp.path().join("state/git/acme+lit.lock");
     let tree = tmp.path().join("look/tree");
     let snap = prepare(
         &Request {
             git: Path::new("git"),
-            github: &format!("file://{}", gh_root.display()),
-            repo: "acme/lit",
             pr: 2,
             base_ref: "main",
             base_sha: &base_sha,
             head_sha: &head_sha,
             since_sha: None,
             look_id: "look-lit",
-            mirror: &mirror,
-            mirror_lock: &lock,
+            mirror: &Mirror::new(
+                &mirror,
+                "git",
+                url(&format!("file://{}", gh_root.display()), "acme/lit"),
+                "reviewer",
+            ),
             skip_paths: &[],
             tree: &tree,
         },
@@ -412,21 +411,22 @@ fn snapshot_reads_rules_from_current_base_sha_after_target_advances() {
     git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
 
     let mirror = tmp.path().join("state/git/acme+adv.git");
-    let lock = tmp.path().join("state/git/acme+adv.lock");
     let tree = tmp.path().join("look/tree");
     let snap = prepare(
         &Request {
             git: Path::new("git"),
-            github: &format!("file://{}", gh_root.display()),
-            repo: "acme/adv",
             pr: 3,
             base_ref: "main",
             base_sha: &base2,
             head_sha: &head_sha,
             since_sha: None,
             look_id: "look-adv",
-            mirror: &mirror,
-            mirror_lock: &lock,
+            mirror: &Mirror::new(
+                &mirror,
+                "git",
+                url(&format!("file://{}", gh_root.display()), "acme/adv"),
+                "reviewer",
+            ),
             skip_paths: &[],
             tree: &tree,
         },

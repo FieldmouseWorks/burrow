@@ -7,7 +7,8 @@
 //!   for each request, never the request's or the PR's. A `Job` recipe is a
 //!   model's work, never a proof: the request is refused.
 //! - The commit's tree is checked against GitHub's, and the commit fetched
-//!   into the producer's mirror, which the worker reads.
+//!   into the producer's mirror (burrow-producer's [`Mirror`]), of which
+//!   each run gets its own copy, the one repo its worker reads.
 //! - The work runs as another user, the worker's, in a unit of its own
 //!   (`UNIT@ID.service`, [`crate::work`]), which can't read the key: a
 //!   proof runs the repo's own code. The verdict is the worker's exit, as
@@ -34,6 +35,7 @@ use crate::strikes::Strikes;
 use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
 use burrow_github::{Api, call};
+use burrow_producer::mirror::{Lease, Mirror, Want};
 use burrow_producer::publish;
 use burrow_producer::records::{Record, Records, Target};
 use burrow_producer::serve::Work;
@@ -44,13 +46,11 @@ use conary_core::plugin::{
 };
 use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A GitHub to ask, new for each request.
@@ -62,8 +62,6 @@ pub struct Producer {
     pub units: Box<dyn Units>,
     signer: Signer,
     records: Records,
-    /// Per-repository lock serializing bare-mirror access (`fetch` and `lay`).
-    mirrors: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Each repository's turn to run a `Build` preparation unit: one at a
     /// time, so concurrent prepares never flood heavy slots or units, in the
     /// order they're asked for.
@@ -101,18 +99,9 @@ impl Producer {
             units,
             signer,
             records,
-            mirrors: Mutex::new(HashMap::new()),
             prepares: Turns::default(),
             live: LiveRuns::default(),
         })
-    }
-
-    fn mirror_lock(&self, repo: &str) -> Arc<Mutex<()>> {
-        let mut mirrors = self.mirrors.lock().unwrap_or_else(|e| e.into_inner());
-        mirrors
-            .entry(repo.to_lowercase())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
     }
 
     /// The repo's turn to prepare a build: one at a time, in the order
@@ -308,7 +297,8 @@ impl Producer {
         if theirs["tree"]["sha"].as_str() != Some(tree.as_str()) {
             return Err(format!("{tree} isn't {head}'s tree on GitHub"));
         }
-        self.fetch(repo, head, tree)?;
+        // Held while any of its runs is laid out from the mirror.
+        let _fetched = self.fetch(repo, head, tree, work)?;
         let answer = match mode {
             Mode::Prepare => self.prepare(repo, head, tree, &recipes, work)?,
             Mode::Proof => {
@@ -356,61 +346,26 @@ impl Producer {
             .collect()
     }
 
-    /// The commit fetched into the repo's mirror, as `refs/proof/HEAD`,
-    /// with `tree` its tree there too: as the App, whose environment the
-    /// producer runs in names git's only credential helper (github.nix).
-    fn fetch(&self, repo: &str, head: &str, tree: &str) -> Result<(), String> {
-        let lock = self.mirror_lock(repo);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mirror = self.cfg.mirror(repo);
-        if let Some(parent) = mirror.parent() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o750)
-                .create(parent)
-                .map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let git = |args: &[&str]| -> Result<String, String> {
-            let out = Command::new(&self.cfg.git)
-                .args(args)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("git: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git {}: {}",
-                    args.first().copied().unwrap_or_default(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+    /// The commit in the repo's mirror, as `refs/proof/HEAD`, with `tree`
+    /// its tree there too: fetched, if the mirror hasn't it, as the App,
+    /// whose environment the producer runs in names git's only credential
+    /// helper (github.nix). The lease holds it there until it's dropped.
+    fn fetch(&self, repo: &str, head: &str, tree: &str, work: &Work) -> Result<Lease, String> {
+        self.cfg.mirror(repo).locked(&|| work.abandoned(), |m| {
+            let mut lease = Lease::new();
+            m.fetch(
+                &mut lease,
+                &[Want::Commit {
+                    sha: head,
+                    leaf: head,
+                }],
+            )?;
+            let got = m.tree(head)?;
+            if got != tree {
+                return Err(format!("{head}'s tree is {got}, not {tree}"));
             }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        };
-        let at = mirror.to_string_lossy().into_owned();
-        if !mirror.is_dir() {
-            git(&["init", "-q", "--bare", &at])?;
-        }
-        let url = format!("{}/{repo}.git", self.cfg.github.trim_end_matches('/'));
-        git(&[
-            "-C",
-            &at,
-            "fetch",
-            "-q",
-            "--no-tags",
-            &url,
-            &format!("+{head}:refs/proof/{head}"),
-        ])?;
-        let got = git(&[
-            "-C",
-            &at,
-            "rev-parse",
-            "--verify",
-            "-q",
-            &format!("{head}^{{tree}}"),
-        ])?;
-        if got != tree {
-            return Err(format!("{head}'s tree is {got}, not {tree}"));
-        }
-        Ok(())
+            Ok(lease)
+        })
     }
 
     /// Run `id`'s unit, to its end, and let go of it: how it ended, the
@@ -421,11 +376,13 @@ impl Producer {
     /// (`work.draining()`), the running unit and `runs/<id>` are left untouched
     /// so the restarted producer re-adopts them.
     fn run(&self, id: &str, spec: &Spec, rec_id: Option<&str>, work: &Work) -> Result<Ran, String> {
-        let laid = {
-            let lock = self.mirror_lock(&spec.repo);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            lay(self.cfg.bench(), &self.cfg.mirror(&spec.repo), id, spec)
-        };
+        let laid = lay(
+            self.cfg.bench(),
+            &self.cfg.mirror(&spec.repo),
+            id,
+            spec,
+            &|| work.abandoned(),
+        );
         let ran = laid
             .and_then(|()| match rec_id {
                 Some(rec) => self.keep_run_record(&self.cfg.run(id), rec),
@@ -885,8 +842,15 @@ fn id(s: &str) -> bool {
 /// Run `id`'s folder on `cfg`, laid out for its worker, which sees nothing
 /// else of the producer's: its spec, its log (empty, for the worker to
 /// write), and its own copy of `mirror`, hard links of its objects, as the
-/// one repo it reads. Only the producer writes the folder itself.
-pub fn lay(cfg: Bench, mirror: &Path, id: &str, spec: &Spec) -> Result<(), String> {
+/// one repo it reads, made under the mirror's lock. Only the producer
+/// writes the folder itself.
+pub fn lay(
+    cfg: Bench,
+    mirror: &Mirror,
+    id: &str,
+    spec: &Spec,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let dir = cfg.run(id);
     let runs = dir
         .parent()
@@ -925,20 +889,9 @@ pub fn lay(cfg: Bench, mirror: &Path, id: &str, spec: &Spec) -> Result<(), Strin
     fs::write(&log, b"")
         .and_then(|()| fs::set_permissions(&log, fs::Permissions::from_mode(0o660)))
         .map_err(|e| at(e, &log))?;
-    let out = Command::new(cfg.git)
-        .args(["clone", "-q", "--mirror", "--local"])
-        .arg(mirror)
-        .arg(cfg.repo(id))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "its copy of the mirror: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    mirror
+        .locked(stop, |m| m.copy(&cfg.repo(id)))
+        .map_err(|why| format!("its copy of the mirror: {why}"))
 }
 
 /// The digest of the log at `path`, as Conary's receipt digest is

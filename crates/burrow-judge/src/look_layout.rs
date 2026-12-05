@@ -99,7 +99,7 @@ pub(crate) fn reported(
 }
 
 /// git with `args`: what it printed, or why it failed.
-pub(crate) fn git(program: &Path, args: &[&str]) -> Result<String, String> {
+fn git(program: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -140,7 +140,8 @@ pub fn lay(
     fs::write(&path, serde_json::to_vec(spec).map_err(|e| e.to_string())?)
         .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o640)))
         .map_err(|e| at(e, &path))?;
-    let mirror = cfg.mirror(repo).to_string_lossy().into_owned();
+    // Read outside its lock: the request's lease holds both commits there.
+    let mirror = cfg.mirror(repo).dir().to_string_lossy().into_owned();
     for (name, commit) in [(HEAD, head), (BASE, base)] {
         let tree = dir.join(name);
         fs::DirBuilder::new()

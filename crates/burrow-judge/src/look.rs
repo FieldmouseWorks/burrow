@@ -32,11 +32,12 @@ use crate::discussion::{Discussion, current};
 use crate::egress::{Dial, Gate};
 use crate::inflight::{BuiltRecord, Inflight, InflightPhase};
 use crate::look_adopt::AdoptedLook;
+use crate::look_layout::reported;
 pub use crate::look_layout::{ANSWER, BASE, DIFF, GATE, HEAD, Looked, SPEC, Spec, lay};
-use crate::look_layout::{git, reported};
 use crate::producer::Judges;
 use crate::{Config, Read, brief};
 use burrow_producer::jobs;
+use burrow_producer::mirror::{self, Lease, Mirror, Want};
 use burrow_producer::serve::Work;
 use burrow_producer::units::{Ended, Units, run_id};
 use conary_core::plugin::{
@@ -77,11 +78,47 @@ impl Config {
         self.state.join("looks").join(id)
     }
 
-    /// `repo`'s mirror, which only the producer reads.
-    pub fn mirror(&self, repo: &str) -> PathBuf {
-        self.state
-            .join("git")
-            .join(format!("{}.git", repo.to_lowercase()))
+    /// `repo`'s mirror, which only the producer reads, its refs
+    /// `refs/judge/HEAD` (burrow-producer's [`Mirror`]).
+    pub fn mirror(&self, repo: &str) -> Mirror {
+        Mirror::new(
+            self.state
+                .join("git")
+                .join(format!("{}.git", repo.to_lowercase())),
+            &self.git,
+            mirror::url(&self.github, repo),
+            "judge",
+        )
+    }
+
+    /// `head` and `base` in `repo`'s mirror, fetched, if it hasn't them,
+    /// as the App, whose environment the producer runs in names git's only
+    /// credential helper (github.nix): the lease that holds them there
+    /// until it's dropped, and `head`'s tree.
+    pub(crate) fn fetch(
+        &self,
+        repo: &str,
+        head: &str,
+        base: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Lease, String), String> {
+        self.mirror(repo).locked(stop, |m| {
+            let mut lease = Lease::new();
+            m.fetch(
+                &mut lease,
+                &[
+                    Want::Commit {
+                        sha: head,
+                        leaf: head,
+                    },
+                    Want::Commit {
+                        sha: base,
+                        leaf: base,
+                    },
+                ],
+            )?;
+            Ok((lease, m.tree(head)?))
+        })
     }
 }
 
@@ -125,49 +162,6 @@ impl Looks {
     /// their folders (their requests went with them). How many it stopped.
     pub fn reconcile(&self) -> Result<usize, String> {
         self.cleanup_orphans(&HashSet::new(), &HashSet::new())
-    }
-
-    /// `head`'s tree, as the mirror has it once it's fetched.
-    fn tree(&self, repo: &str, head: &str) -> Result<String, String> {
-        let mirror = self.cfg.mirror(repo).to_string_lossy().into_owned();
-        let tree = git(
-            &self.cfg.git,
-            &[
-                "--git-dir",
-                &mirror,
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("{head}^{{tree}}"),
-            ],
-        )?;
-        Ok(tree.trim().to_owned())
-    }
-
-    /// `head` and `base` fetched into `repo`'s mirror, as the App, whose
-    /// environment the producer runs in names git's only credential helper
-    /// (github.nix).
-    fn fetch(&self, repo: &str, head: &str, base: &str) -> Result<(), String> {
-        let mirror = self.cfg.mirror(repo);
-        let at = mirror.to_string_lossy().into_owned();
-        if !mirror.is_dir() {
-            git(&self.cfg.git, &["init", "-q", "--bare", &at])?;
-        }
-        let url = format!("{}/{repo}.git", self.cfg.github.trim_end_matches('/'));
-        git(
-            &self.cfg.git,
-            &[
-                "-C",
-                &at,
-                "fetch",
-                "-q",
-                "--no-tags",
-                &url,
-                &format!("+{head}:refs/judge/{head}"),
-                &format!("+{base}:refs/judge/{base}"),
-            ],
-        )
-        .map(drop)
     }
 }
 
@@ -523,16 +517,17 @@ impl Looks {
             },
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn build_ci(
         &self,
         repo: &str,
         head: &str,
+        tree: &str,
         work: &Work,
         resumed_build: Option<ResumedBuild>,
         resumed_guard: &AtomicBool,
         on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
     ) -> Result<Ci, String> {
-        let tree = self.tree(repo, head)?;
         let flow = self.cfg.flow(repo)?;
         let resumed_id = resumed_build.as_ref().map(|r| r.build_id.clone());
         let before_start = |build_id: &str,
@@ -588,7 +583,7 @@ impl Looks {
             &self.cfg,
             &*self.builds,
             &flow,
-            (repo, head, &tree),
+            (repo, head, tree),
             work,
             resumed_build,
             Some(BuildHooks {
@@ -710,13 +705,22 @@ impl Judges for Looks {
             resumed_build.is_some(),
         )?;
 
-        self.fetch(repo, head, &pull.base.sha)?;
+        // Held while its builds and its look are laid out from the mirror.
+        let (_fetched, tree) = self
+            .cfg
+            .fetch(repo, head, &pull.base.sha, &|| work.abandoned())?;
         let ci = match reported {
             None => Ci::Green,
             Some(checks) if !checks.is_empty() => Ci::Reported(checks),
-            Some(_) => {
-                self.build_ci(repo, head, work, resumed_build, &build_handed_off, on_phase)?
-            }
+            Some(_) => self.build_ci(
+                repo,
+                head,
+                &tree,
+                work,
+                resumed_build,
+                &build_handed_off,
+                on_phase,
+            )?,
         };
         let built: &[Built] = match &ci {
             Ci::Built(built) => built,

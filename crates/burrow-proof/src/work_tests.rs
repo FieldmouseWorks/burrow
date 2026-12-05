@@ -53,7 +53,7 @@ impl Rigged {
             check: "agents".into(),
             recipe: Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into()),
         };
-        lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+        lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
         Self { r, cfg, id }
     }
 
@@ -224,6 +224,6 @@ fn a_run_recipe_holds_no_build_slot() {
         check: "gate".into(),
         recipe: Recipe::Run(vec!["true".into()]),
     };
-    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec).unwrap();
+    lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
     assert_eq!(work::slot(cfg.bench(), &id, false), None);
 }

@@ -634,8 +634,6 @@ impl Service {
         let snap_res = snapshot::prepare(
             &snapshot::Request {
                 git: &self.cfg.git,
-                github: &self.cfg.github,
-                repo: &ask.repo,
                 pr: ask.pr,
                 base_ref: &pull.base_ref,
                 base_sha: &pull.base_sha,
@@ -643,7 +641,6 @@ impl Service {
                 since_sha: ask.since.as_deref(),
                 look_id: &look_id,
                 mirror: &self.cfg.mirror(&ask.repo),
-                mirror_lock: &self.cfg.mirror_lock(&ask.repo),
                 skip_paths: &self.skip_paths,
                 tree: &tree,
             },

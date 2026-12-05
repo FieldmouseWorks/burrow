@@ -333,10 +333,13 @@ fn run_one(
             units.wait(&id, &unit_work, until)
         }
         None => {
-            burrow_proof::producer::lay(bench, &cfg.mirror(&spec.repo), &id, spec).and_then(|()| {
-                let until = Instant::now() + Duration::from_secs(cfg.timeout + 60);
-                units.run(&id, &unit_work, until)
-            })
+            let stop = || unit_work.abandoned();
+            burrow_proof::producer::lay(bench, &cfg.mirror(&spec.repo), &id, spec, &stop).and_then(
+                |()| {
+                    let until = Instant::now() + Duration::from_secs(cfg.timeout + 60);
+                    units.run(&id, &unit_work, until)
+                },
+            )
         }
     };
     if work.draining() {

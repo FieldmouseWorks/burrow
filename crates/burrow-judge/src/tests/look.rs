@@ -171,7 +171,7 @@ impl Units for InProcess {
 
 /// `REPO` on the scripted GitHub's side, in `dir/github`: a base with its
 /// rules and a head on it, which the world's PR is made to name.
-fn repo(dir: &Path, w: &World) {
+pub(super) fn repo(dir: &Path, w: &World) {
     let work = dir.join("work");
     std::fs::create_dir_all(work.join("src")).unwrap();
     let git = |args: &[&str]| {
