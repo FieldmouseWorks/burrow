@@ -797,7 +797,8 @@ pub(crate) fn baselines(
                 ),
             ));
         }
-        text += &format!("{repo}#{n}\t{}\t{fp}\n", now());
+        let seen = crate::wait::Wait::Changed(format!("{repo}#{n}"), fp.to_string());
+        text += &seen.await_line(now()).unwrap_or_default();
     }
     Ok(text)
 }

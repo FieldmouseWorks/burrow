@@ -197,6 +197,7 @@ mod subprocess;
 pub mod systemd;
 pub mod turn;
 pub mod usage;
+pub mod wait;
 pub mod waits;
 pub mod watch;
 

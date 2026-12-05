@@ -4,6 +4,7 @@
 //! start timeout.
 use crate::config::Config;
 use crate::job::Job;
+use crate::wait::{Kind, Wait};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -166,7 +167,13 @@ fn a_pass_asks_github_nothing_of_a_parked_job_it_has_no_place_for() {
         "sam/web#2",
     )
     .unwrap();
-    crate::policy::mark(&waiting, "done", false, None).unwrap();
+    crate::policy::mark(
+        &waiting,
+        "done",
+        false,
+        crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+    )
+    .unwrap();
 
     for _ in 0..2 {
         let _ = crate::policy::reconcile(&cfg);
@@ -287,7 +294,13 @@ fn the_live_jobs_are_every_job_a_pass_would_act_on() {
     // Then made live by what the index's writers do: a park, and a turn
     // that ended holding an await (proj _ended).
     job(&cfg, "parked", "sam/elsewhere", "done");
-    crate::policy::mark(&Job::new(&cfg, "parked"), "queued", false, None).unwrap();
+    crate::policy::mark(
+        &Job::new(&cfg, "parked"),
+        "queued",
+        false,
+        crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+    )
+    .unwrap();
     job(&cfg, "ended", "sam/elsewhere", "done");
     fs::write(Job::new(&cfg, "ended").path("await"), "sam/web#2\t1\t\n").unwrap();
     crate::live::track(&cfg, "ended");
@@ -407,7 +420,13 @@ fn a_pass_left_unfinished_books_one_retry_and_a_finished_one_none() {
     // can't be put right now, and nothing will say when it can.
     job(&cfg, "held", "sam/elsewhere", "done");
     let held = Job::new(&cfg, "held");
-    crate::policy::mark(&held, "queued", false, Some("a drain slot")).unwrap();
+    crate::policy::mark(
+        &held,
+        "queued",
+        false,
+        crate::wait::Wait::Slot(crate::wait::Kind::Drain),
+    )
+    .unwrap();
     let lock = held.lock().unwrap();
     crate::policy::reconcile(&cfg).unwrap();
     crate::policy::reconcile(&cfg).unwrap();
@@ -434,20 +453,26 @@ fn a_pass_left_unfinished_books_one_retry_and_a_finished_one_none() {
     fs::remove_file(&booked).unwrap();
     crate::policy::reconcile_woken(&cfg).unwrap();
     assert_eq!(
-        crate::policy::waits_for(&held).as_deref(),
-        Some(crate::policy::DENIED)
+        crate::policy::waits_for(&held),
+        Some(crate::wait::Wait::Policy(crate::wait::Rule::Allowed))
     );
     let _ = fs::remove_file(&runs);
     crate::policy::reconcile(&cfg).unwrap();
     assert_eq!(calls(&runs), Vec::<String>::new());
     // And the count starts again.
     let lock = held.lock().unwrap();
-    crate::policy::mark(&held, "queued", false, None).unwrap();
+    let was: crate::policy::Park =
+        serde_json::from_slice(&fs::read(crate::policy::path(&held, "park")).unwrap()).unwrap();
+    let park = crate::policy::Park::new(
+        &was.state,
+        &was.turn,
+        was.first,
+        was.at,
+        Wait::Slot(Kind::Drain),
+    );
     fs::write(
         crate::policy::path(&held, "park"),
-        fs::read_to_string(crate::policy::path(&held, "park"))
-            .unwrap()
-            .replace(crate::policy::DENIED, "a drain slot"),
+        serde_json::to_string(&park).unwrap(),
     )
     .unwrap();
     crate::policy::reconcile(&cfg).unwrap();
@@ -461,7 +486,13 @@ fn a_pass_that_left_work_and_couldnt_book_its_retry_fails() {
     burrow_test::executable(&cfg.tools.systemd_run, "#!/bin/sh\nexit 1\n");
     job(&cfg, "held", "sam/elsewhere", "done");
     let held = Job::new(&cfg, "held");
-    crate::policy::mark(&held, "queued", false, Some("a drain slot")).unwrap();
+    crate::policy::mark(
+        &held,
+        "queued",
+        false,
+        crate::wait::Wait::Slot(crate::wait::Kind::Drain),
+    )
+    .unwrap();
     let lock = held.lock().unwrap();
     // Nothing else will come back for it: the policy's unit must, through
     // its own restart, so the pass says it failed.

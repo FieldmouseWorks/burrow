@@ -292,6 +292,19 @@ pub(crate) fn clear(job: &Job) {
 
 /// Called under the job lock. The wake belongs to proj-watch, including jobs
 /// with no GitHub target. An unavailable starter is retried without losing intent.
+/// Whether the wait on question `q` has ended by its deadline, which its
+/// default answers (a one-way one's goes to the owner then): the same
+/// check every look makes of it ([`crate::wait::Wait::ended`]).
+fn defaulted(q: &Question) -> bool {
+    let id = q.id.clone().unwrap_or_default();
+    let facts = crate::wait::Facts {
+        now: crate::now(),
+        deadlines: [(id.clone(), q.due)].into(),
+        ..crate::wait::Facts::default()
+    };
+    crate::wait::Wait::Answer(crate::wait::Question { id, owner: false }).ended(&facts)
+}
+
 pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     crate::question::recover(job)?;
     if crate::question::acceptance_pending(job)? {
@@ -304,7 +317,7 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     if job.end_pending() || matches!(job.state().as_str(), "queued" | "running") {
         return Ok(Some(q.due.max(crate::now() + 60)));
     }
-    if crate::now() < q.due {
+    if !defaulted(&q) {
         return Ok(Some(q.due));
     }
     // Admission may inspect another job under its lock. Do that before
@@ -320,7 +333,7 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     // and is read here, or finds this default accepted and its question retired.
     let registry = locked(cfg)?;
     let Some(q) = load(job)? else { return Ok(None) };
-    if crate::now() < q.due {
+    if !defaulted(&q) {
         return Ok(Some(q.due));
     }
     let time = burrow_probe::answer::utc(q.due);

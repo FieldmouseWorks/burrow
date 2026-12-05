@@ -17,7 +17,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::job::{Await, Job, Request, Schedule, USAGE_LIMIT, awaits};
+use crate::job::{Await, Job, Request, Schedule, awaits};
+use crate::wait::{Kind, Question};
 use crate::waits::{Facts, job_wait};
 use crate::{filled, mtime, now, read, systemd, usage};
 
@@ -61,95 +62,9 @@ impl fmt::Display for Stage {
     }
 }
 
-/// What a job waits on, one variant per line `proj lifecycle` can print
-/// beside its stage, and the waits it prints none for: a slot, a place in
-/// line and a policy park. #972 closes the type.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Wait {
-    /// The policy parked it, waiting for this when its park says.
-    Policy(Option<String>),
-    /// A slot, for its queued turn.
-    Slot,
-    /// A running turn's command waits in line for this, since then.
-    Line { since: String, what: String },
-    /// A committed transfer, until it resumes or is cancelled.
-    Retry,
-    /// A person's reply to its question, or its deadline.
-    Ask,
-    /// The owner's reply to its one-way question.
-    Owner,
-    /// A change to this PR or issue (proj await).
-    Await(String),
-    /// GitHub's quota, resetting then.
-    Quota(i64),
-    /// Claude's usage, which the machine was out of till then.
-    Released(i64),
-    /// An engine's usage, resetting then.
-    Usage { engine: String, reset: i64 },
-}
-
-impl Wait {
-    /// The line `proj lifecycle` prints for it, if it prints one.
-    pub fn line(&self) -> Option<String> {
-        match self {
-            Wait::Policy(_) | Wait::Slot | Wait::Line { .. } => None,
-            Wait::Retry => Some("retry".into()),
-            Wait::Ask => Some("ask".into()),
-            Wait::Owner => Some("owner".into()),
-            Wait::Await(target) => Some(format!("await {target}")),
-            Wait::Quota(reset) => Some(format!("quota GitHub {reset}")),
-            Wait::Released(at) => Some(format!("released Claude {at}")),
-            Wait::Usage { engine, reset } => Some(format!("usage {engine} {reset}")),
-        }
-    }
-
-    /// Whether a turn holds it open (a transfer, a question, an await), as
-    /// against a slot, a place in line, a park or a limit: proj stop clears
-    /// all of these.
-    pub fn held(&self) -> bool {
-        matches!(self, Wait::Retry | Wait::Ask | Wait::Owner | Wait::Await(_))
-    }
-
-    /// What it is, in a word or two: its lifecycle line, or a name for one
-    /// that prints none.
-    pub fn label(&self) -> String {
-        self.line().unwrap_or_else(|| match self {
-            Wait::Policy(_) => "policy".into(),
-            Wait::Slot => "slot".into(),
-            Wait::Line { what, .. } => format!("line {what}"),
-            _ => unreachable!("every other wait has a line"),
-        })
-    }
-
-    /// What ends it, in words.
-    pub fn ends(&self) -> String {
-        match self {
-            Wait::Policy(Some(what)) => {
-                format!("the settings letting it run (it waits for {what})")
-            }
-            Wait::Policy(None) => "the settings letting it run".into(),
-            Wait::Slot => "a slot coming free and its turn being picked for it".into(),
-            Wait::Line { what, .. } => format!("its command's turn at {what}"),
-            Wait::Retry => "the transfer resuming it, or being cancelled".into(),
-            Wait::Ask => "a reply to its question, or the question's deadline".into(),
-            Wait::Owner => "the owner's reply to its one-way question".into(),
-            Wait::Await(target) if target == USAGE_LIMIT => {
-                "its engine's usage reset (proj-watch resumes it)".into()
-            }
-            Wait::Await(target) => format!("a change to {target} (proj-watch resumes it)"),
-            Wait::Quota(reset) => format!("GitHub's quota resetting at {}", usage::when(*reset)),
-            Wait::Released(at) => {
-                format!(
-                    "nothing more: Claude's usage was back at {}",
-                    usage::when(*at)
-                )
-            }
-            Wait::Usage { engine, reset } => {
-                format!("{engine}'s usage resetting at {}", usage::when(*reset))
-            }
-        }
-    }
-}
+/// What a job waits on: the closed type every path that parks, awaits or
+/// queues work names ([`crate::wait`]).
+pub use crate::wait::Wait;
 
 /// A change the history noted: the stage and waits before and after, as
 /// [`Record::summary`] says them, when, and why.
@@ -165,12 +80,17 @@ pub struct Change {
 #[derive(Clone, Debug)]
 pub struct Record {
     pub stage: Stage,
-    /// What it waits on: its stage's wait (a park, a slot, a place in
-    /// line), what its turn holds open, and the limits it waits out.
+    /// What it waits on: its stage's wait (what its park names, a slot, a
+    /// place in line), what its turn holds open, the limits it waits out,
+    /// and the policy, for an ended turn left open that the settings deny.
     pub wait: Vec<Wait>,
     /// Why what its turn holds open couldn't be read, if it couldn't (and
     /// `wait` leaves it out): only a record that isn't there holds nothing.
     pub unread: Option<String>,
+    /// When its engine's usage came back, for a queued or running turn the
+    /// line held for it: no wait, since nothing more ends, but `proj
+    /// lifecycle` says it.
+    pub released: Option<i64>,
     /// When it entered this stage or wait, in seconds; 0 when nothing says.
     pub since: i64,
     /// When to look again without an event: the soonest reset it waits for.
@@ -225,26 +145,26 @@ impl Record {
         if let Some(e) = &self.unread {
             return Err(e.clone());
         }
+        let released = self.released.map(|at| format!("released Claude {at}"));
         Ok((
             self.stage.to_string(),
-            self.wait.iter().filter_map(Wait::line).collect(),
+            self.wait
+                .iter()
+                .filter_map(Wait::line)
+                .chain(released)
+                .collect(),
         ))
     }
 
     /// Whether it's still at work: parked, queued or running, or its turn
     /// over but holding something open that resumes it ([`Wait::held`]: a
-    /// transfer, a question, an await) or a usage hold still to reset, as
-    /// the steward reads one. A spent limit, or a release, holds nothing.
-    /// An error when what it waits on couldn't be read.
-    pub fn at_work(&self, now: i64) -> Result<bool, String> {
+    /// transfer, a question, an await, a limit it waits out), as the
+    /// steward reads one. An error when what it waits on couldn't be read.
+    pub fn at_work(&self) -> Result<bool, String> {
         if let Some(e) = &self.unread {
             return Err(e.clone());
         }
-        Ok(!matches!(self.stage, Stage::Ended(_))
-            || self
-                .wait
-                .iter()
-                .any(|w| w.held() || matches!(w, Wait::Usage { reset, .. } if *reset > now)))
+        Ok(!matches!(self.stage, Stage::Ended(_)) || self.wait.iter().any(Wait::held))
     }
 
     /// Its stage and waits in one line, as the history notes them.
@@ -346,7 +266,16 @@ pub fn derive(job: &Job) -> Record {
         }
         Err(e) => Some(e),
     };
-    wait.extend(limits(job, &state, facts.as_ref()));
+    for w in limits(job, &state, facts.as_ref()) {
+        if !wait.contains(&w) {
+            wait.push(w);
+        }
+    }
+    if matches!(stage, Stage::Ended(_))
+        && let Some(policy) = policy_wait(job)
+    {
+        wait.push(policy);
+    }
     let item = facts.as_ref().and_then(|f| job_wait(job.cfg, f));
     let since = match (&item, &facts) {
         (Some(i), _) => i.since as i64,
@@ -357,24 +286,35 @@ pub fn derive(job: &Job) -> Record {
         },
         (None, None) => 0,
     };
-    let wake_at = wait
-        .iter()
-        .filter_map(|w| match w {
-            Wait::Quota(reset) | Wait::Usage { reset, .. } => Some(*reset),
-            _ => None,
-        })
-        .min();
-    let next = match &item {
-        Some(i) => i.phase.clone(),
-        None => next(&stage, &wait, facts.as_ref()),
+    let wake_at = wait.iter().filter_map(Wait::wake_at).min();
+    // A park is a stall by what it waits on, and one the settings hold
+    // (a person's pause) never is; anything else by the watchdog's own
+    // reading of its turn.
+    let held = wait.iter().any(|w| matches!(w, Wait::Policy(_)));
+    let overdue_at = match (&stage, wait.first()) {
+        (Stage::Parked, Some(w)) => {
+            let at = crate::policy::parked_at(job).unwrap_or(since);
+            w.overdue_at(at, &crate::wait::Facts::of(job.cfg))
+        }
+        _ if held => None,
+        _ => item.as_ref().map(|i| i.due as i64),
     };
+    let next = match &item {
+        Some(i) if !held => i.phase.clone(),
+        _ => next(&stage, &wait, facts.as_ref()),
+    };
+    let released = facts
+        .as_ref()
+        .filter(|_| matches!(stage, Stage::Queued | Stage::Running))
+        .and_then(|f| usage::last_release_for(job.cfg, &engine_of(job, &f.turn)));
     Record {
         stage,
         wait,
         unread,
+        released,
         since,
         wake_at,
-        overdue_at: item.map(|i| i.due as i64),
+        overdue_at,
         next,
         history: history(job),
         awaits: awaited,
@@ -397,32 +337,50 @@ pub(crate) fn ends(job: &Job, n: &str) -> Vec<String> {
     crate::turn::lines(&job.turn_marker(n, TurnMarker::End))
 }
 
-/// What its stage waits on: the policy for a parked job, a slot for a
-/// queued turn (one a transfer holds waits on that instead), and for a
-/// running turn, each thing its commands wait in line for.
+/// What its stage waits on: what its park names for a parked job (an
+/// orphan, for a park that names none), a slot for a queued turn (one a
+/// transfer holds waits on that instead), and for a running turn, each
+/// thing its commands wait in line for.
 pub(crate) fn stage_waits(job: &Job, stage: &Stage, n: &str) -> Vec<Wait> {
     match stage {
-        Stage::Parked => vec![Wait::Policy(crate::policy::waits_for(job))],
-        Stage::Queued if !job.retry_pending(n) => vec![Wait::Slot],
+        Stage::Parked => vec![crate::policy::waits_for(job).unwrap_or(Wait::Orphan)],
+        Stage::Queued if !job.retry_pending(n) => vec![Wait::Slot(if unstuck(job) {
+            Kind::Unstick
+        } else {
+            Kind::Turn
+        })],
         Stage::Running => crate::turn::lines(&job.turn_marker(n, TurnMarker::Wait))
             .into_iter()
             .filter_map(|l| {
-                let mut fields = l.split('\t');
-                let since = fields.next().unwrap_or_default().to_owned();
-                let what = fields.next().unwrap_or(&l).to_owned();
-                (!what.is_empty()).then_some(Wait::Line { since, what })
+                let what = l.split('\t').nth(1).unwrap_or(&l).to_owned();
+                (!what.is_empty()).then_some(Wait::Slot(Kind::Heavy(what)))
             })
             .collect(),
         _ => Vec::new(),
     }
 }
 
+/// The policy, for a job whose latest turn ended with something left open
+/// (its wait the watchdog would have) and that the settings deny, unparked:
+/// it waits on the settings as a park does, and its record says so (the
+/// watchdog's hold of it, [`crate::waits`], only mirrors that). None for
+/// one whose admission isn't bound yet, which the policy's pass binds and
+/// judges.
+pub(crate) fn policy_wait(job: &Job) -> Option<Wait> {
+    if crate::policy::parked(job)
+        || !left_open(job).unwrap_or(false)
+        || job.file(JobFile::Owned).exists()
+    {
+        return None;
+    }
+    crate::policy::denial_read(job).map(Wait::Policy)
+}
+
 /// What happens next to a job the watchdog has no wait for.
 fn next(stage: &Stage, wait: &[Wait], facts: Option<&Facts>) -> String {
-    if let Some(w) = wait
-        .iter()
-        .find(|w| w.line().is_some() || matches!(w, Wait::Policy(_)))
-    {
+    if let Some(w) = wait.iter().find(|w| {
+        w.line().is_some() || matches!(stage, Stage::Parked) || matches!(w, Wait::Policy(_))
+    }) {
         return format!("it goes on once {}", w.ends());
     }
     match (stage, facts) {
@@ -523,12 +481,12 @@ pub(crate) fn stage(job: &Job) -> Stage {
 
 /// What it holds open, whatever its latest turn's outcome (a failed resume
 /// leaves its question, and its deadline resumes it): a transfer
-/// ([`Wait::Retry`]), its question while it waits for a person (their
-/// reply resumes it, and so does a reversible one's deadline, with its
-/// default: ask::expire), the owner once a one-way one's deadline has
+/// ([`Kind::Transfer`]'s slot), its question while it waits for a person
+/// (their reply resumes it, and so does a reversible one's deadline, with
+/// its default: ask::expire), the owner once a one-way one's deadline has
 /// passed and it's left for the owner (only their reply resumes it), and
-/// each PR or issue it awaits (proj-watch resumes it once one changes). A
-/// job that holds anything is still at work. proj stop clears all of it.
+/// each wait its await holds (proj-watch resumes it once one ends). A job
+/// that holds anything is still at work. proj stop clears all of it.
 /// An error when a record that would say can't be read: only one that
 /// isn't there holds nothing.
 pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
@@ -547,7 +505,7 @@ pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
     };
     let mut held = Vec::new();
     if job.turns().is_some_and(|n| job.retry_pending(&n)) {
-        held.push(Wait::Retry);
+        held.push(Wait::Slot(Kind::Transfer));
     }
     let asked = match text(&job.marker(Marker::Turns))?.filter(|n| crate::job::valid_turn(n)) {
         Some(n) => {
@@ -562,40 +520,46 @@ pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
     let id = text(&crate::ask::host_path(job, "question-id"))?.unwrap_or_default();
     let retired = crate::question::retiring(job, &id);
     let question = !retired && text(&crate::ask::host_path(job, "question"))?.is_some();
-    if !retired && text(&crate::ask::host_path(job, "question-needs-owner"))?.is_some() {
-        held.push(Wait::Owner);
-    } else if asked || question {
-        held.push(Wait::Ask);
+    let owner = !retired && text(&crate::ask::host_path(job, "question-needs-owner"))?.is_some();
+    if owner || asked || question {
+        held.push(Wait::Answer(Question { id, owner }));
     }
-    for a in awaits(&text(&job.marker(Marker::Await))?.unwrap_or_default()) {
-        if !a.target.trim().is_empty() {
-            held.push(Wait::Await(a.target.trim().to_owned()));
+    let engine = engine_of(job, &job.turns().unwrap_or_default());
+    for mut a in awaits(&text(&job.marker(Marker::Await))?.unwrap_or_default()) {
+        a.target = a.target.trim().to_owned();
+        if !a.target.is_empty() {
+            held.push(Wait::awaited(&a, &engine));
         }
     }
     Ok(held)
 }
 
-/// What a quota or usage limit holds a turn for.
+/// The engine turn N runs on, by its key: the default for one that names
+/// none.
+fn engine_of(job: &Job, n: &str) -> String {
+    read(&job.turn_file(n, TurnFile::Engine))
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| usage::DEFAULT_ENGINE.to_owned())
+}
+
+/// What a quota, usage or login limit holds a turn for: GitHub's quota,
+/// and for a queued turn its engine's hold, a login that doesn't work
+/// ([`Wait::Login`]) or a usage limit ([`Wait::Usage`]).
 fn limits(job: &Job, state: &str, facts: Option<&Facts>) -> Vec<Wait> {
     let mut held = Vec::new();
     if let Some(facts) = facts {
         if let Some((_, reset)) = facts.quota_reset {
             held.push(Wait::Quota(reset));
         }
-        let reset = (state == "queued")
-            .then(|| facts.spent.as_ref().map(|s| s.release()))
-            .flatten();
-        if matches!(state, "queued" | "running") {
-            let engine_name = read(&job.turn_file(&facts.turn, TurnFile::Engine))
-                .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| usage::DEFAULT_ENGINE.to_owned());
-            if let Some(release) = usage::last_release_for(job.cfg, &engine_name) {
-                held.push(Wait::Released(release));
-            }
-        }
-        if let Some(reset) = reset {
-            let engine = job.engine_label(&facts.turn);
-            held.push(Wait::Usage { engine, reset });
+        if state == "queued"
+            && let Some(spent) = &facts.spent
+        {
+            let engine = engine_of(job, &facts.turn);
+            held.push(if spent.is_login() {
+                Wait::Login(engine)
+            } else {
+                Wait::Usage(engine, spent.release())
+            });
         }
     }
     held

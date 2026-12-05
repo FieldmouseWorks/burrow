@@ -42,6 +42,10 @@ fn paused_retries_keep_their_turn_but_release_admission_until_ordered_restoratio
     );
     assert!(crate::policy::parked(&job));
     assert_eq!(
+        crate::policy::waits_for(&job),
+        Some(crate::wait::Wait::Policy(crate::wait::Rule::Paused))
+    );
+    assert_eq!(
         read(&crate::policy::path(&job, "order")).as_deref(),
         Some("2-100-retained")
     );
@@ -96,7 +100,13 @@ fn parking_a_retry_without_a_live_queue_entry_keeps_its_priority() {
         &serde_json::to_string(&checkpoint).unwrap(),
     )
     .unwrap();
-    crate::policy::mark(&job, "queued", false, None).unwrap();
+    crate::policy::mark(
+        &job,
+        "queued",
+        false,
+        crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+    )
+    .unwrap();
     let parked: crate::policy::Park =
         serde_json::from_slice(&fs::read(crate::policy::path(&job, "park")).unwrap()).unwrap();
     assert!(parked.first);

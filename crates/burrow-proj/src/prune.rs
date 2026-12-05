@@ -572,7 +572,7 @@ fn judge(job: &Job, look: &Look) -> Verdict {
         return Verdict::Keep(Why::Inbox, soon);
     }
     let record = crate::record::derive(job);
-    match record.at_work(look.now) {
+    match record.at_work() {
         Err(_) => return Verdict::Keep(Why::Unread, look.now + DAY),
         Ok(true) => return Verdict::Keep(Why::AtWork, soon),
         Ok(false) => (),

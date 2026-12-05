@@ -194,8 +194,8 @@ fn unstick_slot(cfg: &Config, id: &str, n: &str) -> io::Result<Option<File>> {
 /// here is stopped with no slot.
 fn took_slot(job: &Job, n: &str, s: &str, class: &str) -> io::Result<()> {
     let _held = job.lock()?;
-    if automation_paused(job.cfg, job) {
-        crate::policy::mark(job, "queued", false, Some(crate::policy::DENIED))
+    if let Some(rule) = crate::policy::denial(job) {
+        crate::policy::mark(job, "queued", false, crate::wait::Wait::Policy(rule))
             .map_err(io::Error::other)?;
         crate::record::noted(job, &format!("turn {n} parked by the policy"));
         return Err(io::Error::from(io::ErrorKind::WouldBlock));

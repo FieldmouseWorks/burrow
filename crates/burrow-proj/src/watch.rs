@@ -15,6 +15,7 @@ use crate::github::{changes, fingerprint, over, target};
 use crate::job::{Job, USAGE_LIMIT, awaits};
 use crate::record::{JobFile, TurnFile};
 use crate::turn::{start, start_closed};
+use crate::wait::{Facts, Wait};
 use crate::{Fail, io_fail, now, read, swap, usage};
 
 // Usage awaits from old Claude turns become its global hold. One a Codex
@@ -42,6 +43,16 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         .map_err(|e| io_fail(&lock, e))?;
     pass.lock().map_err(|e| io_fail(&lock, e))?;
     crate::waits::rewatch_all(cfg);
+    // Whatever has ended is released by whichever look sees it: a park
+    // whose wait holds now goes to the policy's pass, in its order, as
+    // though that pass's own wake had come. One lost costs nothing more.
+    if job_ids(cfg)
+        .iter()
+        .any(|id| park_ended(cfg, &Job::new(cfg, id)))
+        && let Err(e) = crate::policy::reconcile(cfg)
+    {
+        eprintln!("proj-watch: the policy's pass: {e}");
+    }
     let hours = cfg.await_hours as i64;
     let mut retry: Vec<(String, i64)> = Vec::new();
     'jobs: for id in job_ids(cfg) {
@@ -121,13 +132,11 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         }
         // Pausing stops automatic turns, not question reconciliation or
         // durable notification delivery (including stopped/completed jobs).
+        // Nothing is booked for a parked job's waits: the look that sees
+        // its park's wait end releases it (above), what ends it on the
+        // clock is booked ([`book`]), and a pause lifting wakes the policy,
+        // whose release looks again.
         if paused {
-            if crate::record::awaiting(&job)
-                || job.file(JobFile::GithubPending).exists()
-                || !matches!(crate::ask::load(&job), Ok(None))
-            {
-                retry.push((String::new(), now() + RETRY));
-            }
             continue;
         }
         if crate::ask::host_path(&job, "question-needs-owner").exists() {
@@ -140,6 +149,9 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             continue;
         }
         let Some(turn) = job.turns() else { continue };
+        let engine = read(&job.turn_file(&turn, TurnFile::Engine))
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| usage::DEFAULT_ENGINE.to_owned());
         // Gone already: another look (burrow-events', or a hand-run one) has
         // started its next turn.
         let Some(waits) = crate::record::await_text(&job) else {
@@ -153,13 +165,18 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             if a.target.is_empty() {
                 continue;
             }
-            if a.target == crate::github_quota::LIMIT {
+            let wait = Wait::awaited(&a, &engine);
+            if let Wait::Quota(_) = wait {
                 let Some((_, reset)) = crate::github_quota::reset(&job, &turn) else {
                     continue;
                 };
-                if reset > now() {
+                let facts = Facts {
+                    quota: Some(reset),
+                    ..Facts::of(cfg)
+                };
+                if !wait.ended(&facts) {
                     lines.push_str(&a.line());
-                    retry.push((String::new(), reset));
+                    retry.push((String::new(), wait.wake_at().unwrap_or(0).max(reset)));
                 } else if job.file(JobFile::GithubPending).exists()
                     || match crate::github_quota::captured(&job) {
                         Ok(text) => !text.is_empty(),
@@ -206,8 +223,8 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                 }
                 continue;
             }
-            if a.target == USAGE_LIMIT {
-                if read(&job.turn_file(&turn, TurnFile::Engine)).as_deref() == Some("codex") {
+            if let Wait::Usage(..) = wait {
+                if engine == "codex" {
                     news.push_str(crate::engine::RETIRED);
                     news.push('\n');
                     continue;
@@ -222,6 +239,17 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                     continue 'jobs;
                 }
                 news.push_str("- the usage limit your last turn ended on: proj holds every turn in line until it resets, this one included\n");
+                continue;
+            }
+            if let Wait::Job(_) | Wait::Plan(_) = wait {
+                match ended_elsewhere(cfg, &job, &wait, only) {
+                    Some(true) => news.push_str(&format!("- {}: {}\n", wait.label(), wait.ends())),
+                    Some(false) => lines.push_str(&a.line()),
+                    None => {
+                        lines.push_str(&a.line());
+                        retry.push((String::new(), now() + RETRY));
+                    }
+                }
                 continue;
             }
             let was = (!a.was.is_empty()).then(|| serde_json::from_str::<Value>(&a.was).ok());
@@ -250,11 +278,17 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             if fp.is_none() {
                 retry.push((repo.clone(), now() + RETRY));
             }
-            let expired = now() - since >= hours * 3600;
             let t = &a.target;
+            let mut facts = Facts::of(cfg);
+            if let Some(fp) = &fp {
+                facts.seen.insert(t.clone(), fp.to_string());
+            }
+            let expired = wait
+                .overdue_at(since, &facts)
+                .is_some_and(|at| facts.now >= at);
             match (&fp, &was) {
                 (Some(fp @ Value::Object(now)), Some(Some(old @ Value::Object(was))))
-                    if now != was =>
+                    if wait.ended(&facts) =>
                 {
                     news.push_str(&format!("- {t}: {}\n", changes(was, now)));
                     if let (Some(how), None, None) = (over(fp), over(old), &closed) {
@@ -329,6 +363,32 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
     book(cfg, only, &retry)
 }
 
+/// Whether a parked job's park names a wait that has ended, as the machine
+/// says now ([`Facts::local`]).
+fn park_ended(cfg: &Config, job: &Job) -> bool {
+    crate::policy::parked(job)
+        && crate::policy::waits_for(job).is_some_and(|w| w.ended(&Facts::local(cfg, job, &[&w])))
+}
+
+/// Whether an awaited job's record closed, or a plan step landed (merged,
+/// or closed and dropped): None when GitHub couldn't say. A step in a repo
+/// other than `only`'s (when set) is left for that repo's look.
+fn ended_elsewhere(cfg: &Config, job: &Job, wait: &Wait, only: &str) -> Option<bool> {
+    let mut facts = Facts::local(cfg, job, &[wait]);
+    if let Wait::Plan(step) = wait {
+        let Some((repo, n)) = target(step) else {
+            return Some(false);
+        };
+        if !only.is_empty() && repo.to_lowercase() != only.to_lowercase() {
+            return Some(false);
+        }
+        if over(&fingerprint(cfg, &repo, &n)?).is_some() {
+            facts.landed.insert(step.clone());
+        }
+    }
+    Some(wait.ended(&facts))
+}
+
 /// What a turn's end kicks for a wait on `target`: its repo's look, or
 /// every repo's for one that's no repo's, such as an USAGE_LIMIT (which only
 /// that takes in). burrow-events has no look for a repo by any other name.
@@ -387,6 +447,13 @@ fn book(cfg: &Config, only: &str, retry: &[(String, i64)]) -> Result<(), Fail> {
     for id in job_ids(cfg) {
         let job = Job::new(cfg, &id);
         if crate::policy::parked(&job) || crate::policy::denied(&job) {
+            // A park that ends on the clock is looked at then; one on the
+            // policy, by the settings' change that lifts it.
+            if let Some(at) = crate::policy::waits_for(&job).and_then(|w| w.wake_at())
+                && at > now
+            {
+                add("", at);
+            }
             continue;
         }
         let turn = job.turns().unwrap_or_default();

@@ -1,6 +1,7 @@
 //! Durable repository identity and vacating. A pause is a parked job, never a
 //! stop: its brief, session, scratch, question and awaits remain its own.
 use crate::record::{JobFile, TurnFile};
+use crate::wait::{Facts, Rule, Wait};
 use crate::{config::Config, job::Job, now, read, swap, systemd};
 use burrow_settings::pipeline::{Layer, Level};
 use serde::{Deserialize, Serialize};
@@ -114,8 +115,14 @@ fn admission(job: &Job) -> Result<Admission, String> {
     }
 }
 pub fn denied(job: &Job) -> bool {
+    denial(job).is_some()
+}
+
+/// What in the settings denies the job now, if anything: [`denial_by`] at
+/// the level they read.
+pub(crate) fn denial(job: &Job) -> Option<Rule> {
     let settings = job.cfg.settings.as_ref();
-    denied_by(job, level(settings), |repo| {
+    denial_by(job, level(settings), |repo| {
         settings.map_or(Err(String::new()), |s| s.decision(repo))
     })
 }
@@ -135,21 +142,49 @@ pub(crate) fn level(settings: Option<&burrow_settings::Config>) -> Level {
 pub fn denied_by(
     job: &Job,
     level: Level,
-    mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
 ) -> bool {
+    denial_by(job, level, decide).is_some()
+}
+
+/// [`denied_by`], saying by which rule: what a park on the policy waits on.
+pub(crate) fn denial_by(
+    job: &Job,
+    level: Level,
+    mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
     let Ok(a) = admission(job) else {
-        return true;
+        return Some(Rule::Unreadable);
     };
     if !matches!(a.kind, Kind::Manual) && !a.layer.runs_at(level) {
-        return true;
+        return Some(Rule::Level);
     }
     let Identity::Repository(repo) = a.identity else {
-        return false;
+        return None;
     };
     let Ok(d) = decide(&repo) else {
-        return true;
+        return Some(Rule::Unreadable);
     };
-    d.vacate || matches!(a.kind, Kind::Automated) && !d.admits(a.layer)
+    if d.vacate {
+        Some(Rule::Paused)
+    } else if matches!(a.kind, Kind::Automated) && !d.admits(a.layer) {
+        Some(if a.layer.runs_at(d.level) {
+            Rule::Allowed
+        } else {
+            Rule::Level
+        })
+    } else {
+        None
+    }
+}
+
+/// [`denial`] for a reader that only reads: none for a job with no
+/// admission bound yet, which the policy's pass binds before it judges.
+pub(crate) fn denial_read(job: &Job) -> Option<Rule> {
+    path(job, "admission")
+        .exists()
+        .then(|| denial(job))
+        .flatten()
 }
 
 /// Bound identity for downstream runtime readers, never mutable job metadata.
@@ -166,16 +201,43 @@ pub struct Park {
     pub turn: String,
     pub first: bool,
     pub at: i64,
-    /// What it waits for, as `proj status` says it: [`DENIED`] or an inbox
-    /// [`crate::inbox::resumption::Wait`]. None in a park from before it was
-    /// kept.
+    /// What it waits for, in the words `proj status` says ([`Wait::says`]),
+    /// which an older proj reads. None in a park from before it was kept.
     #[serde(default)]
-    pub wait: Option<String>,
+    wait: Option<String>,
+    /// What ends it. None in a park from before waits were typed, whose
+    /// words say it ([`Wait::said`]): a park that names no wait is an orphan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ends: Option<Wait>,
 }
 
-/// What a job parked by the policy (its repository paused or not allowed
-/// automated work) waits for.
-pub(crate) const DENIED: &str = "its repository to be allowed";
+impl Park {
+    /// A park of `turn`, from `state`, since `at`, that `wait` ends.
+    pub fn new(state: &str, turn: &str, first: bool, at: i64, wait: Wait) -> Park {
+        let mut park = Park {
+            state: state.into(),
+            turn: turn.into(),
+            first,
+            at,
+            wait: None,
+            ends: None,
+        };
+        park.waiting(wait);
+        park
+    }
+
+    /// What ends it.
+    pub fn wait(&self) -> Wait {
+        self.ends
+            .clone()
+            .unwrap_or_else(|| Wait::said(self.wait.as_deref()))
+    }
+
+    fn waiting(&mut self, wait: Wait) {
+        self.wait = Some(wait.says());
+        self.ends = Some(wait);
+    }
+}
 
 pub fn parked(job: &Job) -> bool {
     path(job, "park").exists()
@@ -191,37 +253,43 @@ pub(crate) fn pending(job: &Job) -> bool {
     path(job, "restoring").exists() || parked(job)
 }
 
-/// What a parked job waits for, if its park says.
-pub(crate) fn waits_for(job: &Job) -> Option<String> {
+/// Since when a parked job waits, as its park says.
+pub(crate) fn parked_at(job: &Job) -> Option<i64> {
     let bytes = fs::read(path(job, "park")).ok()?;
-    serde_json::from_slice::<Park>(&bytes).ok()?.wait
+    Some(serde_json::from_slice::<Park>(&bytes).ok()?.at)
 }
 
-/// Park the job's latest turn, waiting for `wait`; None keeps what an
-/// earlier park of the job said. A park of the same turn is left as it is:
-/// its reason changes only through [`refresh`], under the job's lock.
-pub fn mark(job: &Job, state: &str, mut first: bool, wait: Option<&str>) -> Result<(), String> {
+/// What a parked job waits on, as its park says: None for a job with no
+/// park that can be read.
+pub(crate) fn waits_for(job: &Job) -> Option<Wait> {
+    let bytes = fs::read(path(job, "park")).ok()?;
+    Some(serde_json::from_slice::<Park>(&bytes).ok()?.wait())
+}
+
+/// Park the job's latest turn until `wait` ends: one the policy's pass can
+/// read ([`Wait::parks`]), or the park is refused. A park of the same turn
+/// is left as it is: its wait changes only through [`refresh`], under the
+/// job's lock.
+pub fn mark(job: &Job, state: &str, mut first: bool, wait: Wait) -> Result<(), String> {
+    if !wait.parks() {
+        return Err(format!(
+            "a park waits only on what the policy reads, not {}",
+            wait.label()
+        ));
+    }
     let turn = job.turns().unwrap_or_default();
-    let mut waiting = wait.map(str::to_owned);
     if let Ok(bytes) = fs::read(path(job, "park")) {
         let prior: Park = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if prior.turn == turn {
             return Ok(());
         }
         first |= prior.first;
-        waiting = waiting.or(prior.wait);
     }
     let retry = crate::retry::Checkpoint::load(job, &turn).ok().flatten();
     if let Some(checkpoint) = &retry {
         first |= checkpoint.first;
     }
-    let record = Park {
-        state: state.into(),
-        turn: turn.clone(),
-        first,
-        at: now(),
-        wait: waiting,
-    };
+    let record = Park::new(state, &turn, first, now(), wait);
     let mut order = None;
     if let Ok(entries) = fs::read_dir(job.cfg.jobs.join(".queue")) {
         for e in entries.flatten() {
@@ -256,22 +324,22 @@ pub fn mark(job: &Job, state: &str, mut first: bool, wait: Option<&str>) -> Resu
     Ok(())
 }
 
-/// A parked job now waits for `wait`. Under the job's lock (`_held`), which
+/// A parked job now waits on `wait`. Under the job's lock (`_held`), which
 /// stops and turn starts take, so it reads the park as it stands: only a
 /// park of the job's latest turn takes the reason, and nothing else in it
 /// changes. One a stop removed, or a newer turn's start replaced, is left as
 /// it is, and no park is ever made here.
-fn refresh(job: &Job, _held: &crate::held::Held, wait: &str) -> Result<(), String> {
+fn refresh(job: &Job, _held: &crate::held::Held, wait: Wait) -> Result<(), String> {
     let bytes = match fs::read(path(job, "park")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
     let mut park: Park = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if job.turns().as_deref() != Some(park.turn.as_str()) || park.wait.as_deref() == Some(wait) {
+    if job.turns().as_deref() != Some(park.turn.as_str()) || park.wait() == wait {
         return Ok(());
     }
-    park.wait = Some(wait.to_owned());
+    park.waiting(wait);
     swap(
         &path(job, "park"),
         &serde_json::to_string(&park).map_err(|e| e.to_string())?,
@@ -396,7 +464,7 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<bool,
             &id,
             release_generation,
             &up,
-            denied_by(&job, level, decide),
+            denial_by(&job, level, decide),
         ) {
             Ok(left) => deferred |= left,
             Err(error) => errors.push(format!("{id}: {error}")),
@@ -441,15 +509,15 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<bool,
     }
 }
 
-/// One job's part of a pass, `denied` as the pass judged it: whether it left
-/// work no event will say it can finish.
+/// One job's part of a pass, `denied` by the rule the pass judged it: whether
+/// it left work no event will say it can finish.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 fn reconcile_job(
     cfg: &Config,
     id: &str,
     release_generation: &Generation,
     up: &std::collections::HashSet<String>,
-    denied: bool,
+    denied: Option<Rule>,
 ) -> Result<bool, String> {
     let job = Job::new(cfg, id);
     if path(&job, "restoring").exists() && !parked(&job) && systemd::gone(cfg, &job.unit()) {
@@ -468,7 +536,7 @@ fn reconcile_job(
         return Ok(false);
     }
     let mut left = false;
-    if denied {
+    if let Some(rule) = denied {
         if !parked(&job) && !up.contains(&job.unit()) && job.holds()?.is_empty() {
             return Ok(false);
         }
@@ -483,13 +551,13 @@ fn reconcile_job(
             let first = job.turns().is_some_and(|n| {
                 read(&job.turn_file(&n, TurnFile::Priority)).as_deref() == Some("first")
             });
-            mark(&job, &state, first, Some(DENIED))?;
+            mark(&job, &state, first, Wait::Policy(rule))?;
         } else if let Some(held) = job.try_lock().map_err(|e| e.to_string())? {
-            refresh(&job, &held, DENIED)?;
+            refresh(&job, &held, Wait::Policy(rule))?;
         } else {
             // A stop or a turn start holding it is changing the park; a
             // later pass says what's left. Vacating never waits for either.
-            left = waits_for(&job).as_deref() != Some(DENIED);
+            left = waits_for(&job) != Some(Wait::Policy(rule));
         }
         // stop kills the complete cgroup: inherited job, heavy and engine
         // locks are freed even when descendants ignored TERM.
@@ -521,10 +589,24 @@ fn reconcile_job(
         // pass spent the installation's hourly allowance on jobs it couldn't
         // start (two thousand reads an hour with 127 parked).
         let capacity = crate::inbox::resumption::admission(cfg, &job)?;
+        // What its park waits on, read as it stands: the pass judged the
+        // settings, and its admission says the inbox's slots. Until that
+        // ends it stays parked, whatever woke this pass; once it has,
+        // what's still in the way (a slot) is what it waits on next.
+        let wait = waits_for(&job).unwrap_or(Wait::Orphan);
+        let mut facts = match &wait {
+            Wait::Slot(_) | Wait::Policy(_) => Facts::of(cfg),
+            other => Facts::local(cfg, &job, &[other]),
+        };
+        facts.settings = crate::wait::Settings::Allow;
+        facts.admitted(&capacity);
+        if !wait.ended(&facts) {
+            return Ok(false);
+        }
         // What frees its place wakes the policy: a turn's end, an unstick,
-        // an inbox pass as it ends.
-        if let crate::inbox::resumption::Resume::Waiting(wait) = capacity {
-            return refresh(&job, &held, wait.says()).map(|()| false);
+        // an inbox pass as it ends; and whichever look comes next reads it.
+        if let crate::inbox::resumption::Resume::Waiting(slot) = capacity {
+            return refresh(&job, &held, slot).map(|()| false);
         }
         match crate::inbox::enrollment::check(&job)? {
             crate::inbox::enrollment::Admission::Ready => (),
