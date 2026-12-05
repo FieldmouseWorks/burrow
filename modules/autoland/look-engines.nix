@@ -36,6 +36,7 @@
       lib,
       pkgs,
       package,
+      program ? null,
       configFile,
       state,
       claudeTokenFile,
@@ -52,6 +53,7 @@
       bindsToService ? true,
     }:
     let
+      binary = if program == null then lib.getExe package else lib.getExe' package program;
       claudePlugin = import ../engines/anthropic/plugin.nix {
         inherit (inputs) self;
         inherit pkgs lib;
@@ -236,7 +238,7 @@
             PrivateNetwork = true;
             InaccessiblePaths = [ "-/nix/var/nix/daemon-socket" ];
             LoadCredential = [ "${credentialPrefix}-${name}:${eng.credentialFile}" ];
-            ExecStart = "${lib.getExe package} look ${configFile} %i";
+            ExecStart = "${binary} look ${configFile} %i";
             TimeoutStartSec = timeoutMinutes * 60;
             UMask = "0077";
           }

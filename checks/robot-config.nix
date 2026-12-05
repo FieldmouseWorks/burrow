@@ -2,7 +2,7 @@
 # (a field the binary doesn't know fails it), a call to a webservice
 # that isn't there says which call failed and nothing of the
 # credentials, and a call it can't read asks nothing. Its calls are
-# crates/burrow-robot's tests.
+# crates/burrow-ops's robot tests.
 { self, pkgs, ... }:
 let
   robot = pkgs.lib.getExe self.nixosConfigurations.example.config.burrow.tools.robot;

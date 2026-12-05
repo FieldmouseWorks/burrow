@@ -4,13 +4,13 @@
 # left out), and a ping that doesn't land is said, without the key, but never
 # fails the beat (a failed unit would make HOST-update's health compare revert
 # a switch). The beats themselves, and the pings against a stand-in
-# Healthchecks, are crates/burrow-heartbeat's tests.
+# Healthchecks, are crates/burrow-health's heartbeat tests.
 #
 # A watched site's unit, too, against a local web server: a site that
 # answers 2xx is pinged (and a ping that doesn't land is said, without the
 # key), a redirect or a site that doesn't answer isn't, and none fails the
 # unit. What counts as an answer, and the pings against a stand-in
-# Healthchecks, are crates/burrow-heartbeat's tests/site.rs.
+# Healthchecks, are crates/burrow-health's tests/heartbeat_site.rs.
 #
 #   nix build .#checks.x86_64-linux.heartbeat -L
 { self, pkgs }:

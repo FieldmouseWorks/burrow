@@ -34,6 +34,7 @@ pub mod look;
 mod look_adopt;
 mod look_layout;
 pub mod producer;
+pub mod reviewer;
 mod vacate;
 pub mod worker;
 

@@ -1,6 +1,6 @@
 [package]
 name = "burrow-health"
-description = "HOST-health: the machine's health checks and failed units, a snapshot of them, and whether anything has regressed since one"
+description = "HOST-health and HOST-heartbeat: the machine's health checks, snapshots, regressions, and pings to an off-box Healthchecks watcher"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 rustix = { version = "1.1.6", features = ["fs", "process", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
+
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }
 tempfile.workspace = true

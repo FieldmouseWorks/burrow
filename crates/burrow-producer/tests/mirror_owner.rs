@@ -137,7 +137,7 @@ fn no_code_but_the_mirror_module_makes_fetches_into_or_copies_a_bare_mirror() {
     for producer in [
         "burrow-proof/src/producer.rs",
         "burrow-judge/src/look.rs",
-        "burrow-reviewer/src/snapshot.rs",
+        "burrow-judge/src/reviewer/snapshot.rs",
         "burrow-producer/src/mirror.rs",
     ] {
         assert!(read.iter().any(|r| r == producer), "{producer} wasn't read");
