@@ -853,85 +853,68 @@ fn corrupt_unreadable_or_unsupported_usage_hold_store_fails_closed() {
 }
 
 #[test]
-fn try_reserve_adopted_enforces_proj_slots_and_backfills_unbacked_leases() {
+fn slot_gate_fails_closed_when_configured_proj_slot_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let jobs_dir = dir.path().join("jobs");
     let slots_dir = jobs_dir.join(".slots");
     fs::create_dir_all(&slots_dir).unwrap();
     let slot1 = File::create(slots_dir.join("1")).unwrap();
-    let slot2 = File::create(slots_dir.join("2")).unwrap();
+    // Deliberately omit `.slots/2` under max_jobs=2.
 
-    // When all max_jobs=2 proj slots are held, adopting a look is refused.
+    // Hold `.slots/1` as an active proj turn: with `.slots/2` missing,
+    // SlotGate must fail closed instead of admitting an unbacked lease that
+    // could race with `proj` recreating and locking `.slots/2`.
     flock(&slot1, FlockOperation::NonBlockingLockExclusive).unwrap();
-    flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
-    let gate_full = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
-    assert!(gate_full.try_reserve_adopted().is_none());
-
-    // When fewer than max_jobs slot files exist yet (existing=1, busy=1),
-    // adopting one unbacked look is allowed; once slot2 exists & is held by
-    // proj and slot1 frees, a new look backfills slot1 onto the adopted lease
-    // first instead of oversubscribing max_jobs=2.
-    drop(slot2);
-    fs::remove_file(slots_dir.join("2")).unwrap();
     let cfg = config(dir.path());
     let gate = Arc::new(admission::SlotGate::new(2, 2, Some(jobs_dir.clone())));
-    let adopted = gate
-        .try_reserve_adopted()
-        .expect("1 busy of max_jobs=2 leaves 1 slot");
     assert!(
         gate.try_reserve_adopted().is_none(),
-        "second adopted look must be refused once busy + unbacked == max_jobs"
+        "must fail closed when the only remaining configured proj slot file is missing"
     );
 
-    let slot2 = File::create(slots_dir.join("2")).unwrap();
-    flock(&slot2, FlockOperation::NonBlockingLockExclusive).unwrap();
-    let _ = flock(&slot1, FlockOperation::Unlock);
-    drop(slot1);
-
-    let acquired = Arc::new(AtomicUsize::new(0));
     let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
-    let (g, s, w, a) = (
-        Arc::clone(&gate),
-        cfg.settings.clone(),
-        work,
-        Arc::clone(&acquired),
-    );
-    let t = thread::spawn(move || {
-        let lease = g
-            .acquire(
-                REPO,
-                &s,
-                None,
-                None,
-                "claude",
-                &w,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
-        a.fetch_add(1, Ordering::SeqCst);
-        lease
-    });
+    let err = gate
+        .acquire(
+            REPO,
+            &cfg.settings,
+            None,
+            None,
+            "claude",
+            &work,
+            Instant::now() + Duration::from_millis(250),
+        )
+        .err()
+        .expect("acquire must fail closed while `.slots/2` is absent and `.slots/1` is busy");
+    assert!(err.contains("timed out"), "{err}");
 
-    thread::sleep(Duration::from_millis(250));
-    assert_eq!(acquired.load(Ordering::SeqCst), 0);
-    let proj_probe1 = File::create(slots_dir.join("1")).unwrap();
+    // Even with `.slots/1` free, only `.slots/1` can be backed; a second look
+    // must still fail closed until `.slots/2` exists.
+    flock(&slot1, FlockOperation::Unlock).unwrap();
+    drop(slot1);
+    let lease1 = gate
+        .try_reserve_adopted()
+        .expect("free `.slots/1` can be backed");
     assert!(
-        proj_probe1.try_lock().is_err(),
-        "slot 1 should be backfilled onto the adopted look"
+        gate.try_reserve_adopted().is_none(),
+        "second look must fail closed while `.slots/2` is still missing"
     );
 
-    let _ = flock(&slot2, FlockOperation::Unlock);
-    drop(slot2);
-    let new_lease = t.join().unwrap();
-    assert_eq!(acquired.load(Ordering::SeqCst), 1);
+    // Once `.slots/2` exists, the second look acquires a real flock on it.
+    let _slot2 = File::create(slots_dir.join("2")).unwrap();
+    let lease2 = gate
+        .acquire(
+            REPO,
+            &cfg.settings,
+            None,
+            None,
+            "claude",
+            &work,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
     assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 2), 2);
-
-    drop(adopted);
-    proj_probe1
-        .try_lock()
-        .expect("backfilled slot 1 must unlock when adopted lease drops");
-    let _ = proj_probe1.unlock();
-    drop(new_lease);
+    drop(lease2);
+    drop(lease1);
 }
 
 #[test]
@@ -1417,7 +1400,9 @@ fn pause_vacate_retries_transient_stop_failure_before_releasing_look() {
 fn resumed_look_is_refused_and_stopped_when_engine_usage_hold_is_active() {
     let r = rig();
     let jobs_dir = r.dir.path().join("jobs");
-    fs::create_dir_all(&jobs_dir).unwrap();
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _slot1 = File::create(slots_dir.join("1")).unwrap();
     let mut cfg = config(r.dir.path());
     cfg.usage_holds = Some(jobs_dir.clone());
 

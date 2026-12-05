@@ -518,35 +518,20 @@ fn count_in_range_busy_with(
     Ok(busy)
 }
 
-enum ProjSlotAttempt {
-    Reserved { index: usize, slot: HeldSlot },
-    NoneAvailable { existing: usize, busy: usize },
-    Unreadable,
-}
-
-fn try_reserve_proj_slot(jobs_dir: &Path, max_jobs: usize) -> ProjSlotAttempt {
+fn try_reserve_proj_slot(jobs_dir: &Path, max_jobs: usize) -> Option<(usize, HeldSlot)> {
     let slots_dir = jobs_dir.join(".slots");
-    let mut existing = 0;
-    let mut busy = 0;
     for i in 1..=max_jobs {
         let path = slots_dir.join(i.to_string());
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return ProjSlotAttempt::Unreadable,
+            Err(_) => return None,
         };
-        existing += 1;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                return ProjSlotAttempt::Reserved {
-                    index: i,
-                    slot: HeldSlot(file),
-                };
-            }
-            Err(_) => busy += 1,
+        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            return Some((i, HeldSlot(file)));
         }
     }
-    ProjSlotAttempt::NoneAvailable { existing, busy }
+    None
 }
 
 /// Count how many `proj` slots (`jobs/.slots/1..=max_jobs` plus any lingering
@@ -565,37 +550,13 @@ pub fn count_proj_busy_slots(jobs_dir: &Path, max_jobs: usize) -> usize {
     busy + count_overflow_busy_slots(jobs_dir, max_jobs).unwrap_or(max_jobs)
 }
 
-type LeaseSlot = Arc<Mutex<Option<HeldSlot>>>;
-
 struct SlotState {
     active: usize,
-    next_lease_id: u64,
-    /// Active judge leases not yet backed by a kernel `flock` on
-    /// `jobs/.slots/N` (for example an adopted look restarted while all `proj`
-    /// slots were busy). Newly freed `proj` slots backfill these leases first
-    /// so combined `proj` + judge work never exceeds `max_jobs`.
-    unbacked_leases: BTreeMap<u64, LeaseSlot>,
     next_ticket: u64,
     line: VecDeque<u64>,
 }
 
 impl SlotState {
-    /// Attach newly free `jobs/.slots/1..=max_jobs` `flock`s to any unbacked
-    /// active leases first, before admitting a new look.
-    fn backfill_unbacked(&mut self, jobs_dir: &Path, max_jobs: usize) -> Option<ProjSlotAttempt> {
-        while let Some((&lease_id, _)) = self.unbacked_leases.iter().next() {
-            match try_reserve_proj_slot(jobs_dir, max_jobs) {
-                ProjSlotAttempt::Reserved { slot, .. } => {
-                    if let Some(slot_ref) = self.unbacked_leases.remove(&lease_id) {
-                        *slot_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
-                    }
-                }
-                other => return Some(other),
-            }
-        }
-        None
-    }
-
     fn try_reserve_slot(
         &mut self,
         jobs_dir: Option<&Path>,
@@ -608,39 +569,18 @@ impl SlotState {
         let Some(dir) = jobs_dir else {
             return Some(None);
         };
-        let probe = match self.backfill_unbacked(dir, max_jobs) {
-            Some(stopped) => stopped,
-            None => try_reserve_proj_slot(dir, max_jobs),
-        };
+        // When `proj` slot coordination is configured, always fail closed
+        // unless an actual exclusive `flock` on `jobs/.slots/1..=max_jobs` is
+        // acquired and total live locks (including overflow slots `> max_jobs`)
+        // stay within `max_jobs`.
+        let (index, slot) = try_reserve_proj_slot(dir, max_jobs)?;
         let Ok(overflow_busy) = count_overflow_busy_slots(dir, max_jobs) else {
             return None;
         };
-        match probe {
-            ProjSlotAttempt::Unreadable => None,
-            ProjSlotAttempt::Reserved { index, slot } => {
-                let Ok(in_range_busy) = count_in_range_busy_with(dir, max_jobs, index) else {
-                    return None;
-                };
-                let total = in_range_busy + overflow_busy + self.unbacked_leases.len();
-                (total <= max_jobs).then_some(Some(slot))
-            }
-            ProjSlotAttempt::NoneAvailable { existing, busy } => {
-                let total = busy + overflow_busy + self.unbacked_leases.len();
-                (existing < max_jobs && total < max_jobs).then_some(None)
-            }
-        }
-    }
-
-    fn record_lease(&mut self, slot: Option<HeldSlot>) -> (u64, LeaseSlot) {
-        let id = self.next_lease_id;
-        self.next_lease_id += 1;
-        let is_unbacked = slot.is_none();
-        let handle = Arc::new(Mutex::new(slot));
-        self.active += 1;
-        if is_unbacked {
-            self.unbacked_leases.insert(id, Arc::clone(&handle));
-        }
-        (id, handle)
+        let Ok(in_range_busy) = count_in_range_busy_with(dir, max_jobs, index) else {
+            return None;
+        };
+        (in_range_busy + overflow_busy <= max_jobs).then_some(Some(slot))
     }
 }
 
@@ -666,8 +606,6 @@ impl SlotGate {
             jobs_dir,
             state: Mutex::new(SlotState {
                 active: 0,
-                next_lease_id: 0,
-                unbacked_leases: BTreeMap::new(),
                 next_ticket: 0,
                 line: VecDeque::new(),
             }),
@@ -677,23 +615,22 @@ impl SlotGate {
 
     /// Try to reserve a slot for a re-adopted live look while strictly
     /// enforcing the current `parallel` and `max_jobs` (`proj` slot) caps.
-    /// Returns `None` when adopting another look would exceed either limit, so
-    /// startup reconciliation stops excess surviving looks cleanly.
+    /// Returns `None` when adopting another look would exceed either limit or
+    /// no backed `proj` slot can be locked, so startup reconciliation stops
+    /// excess surviving looks cleanly.
     pub fn try_reserve_adopted(self: &Arc<Self>) -> Option<SlotLease> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let slot = s.try_reserve_slot(self.jobs_dir.as_deref(), self.parallel, self.max_jobs)?;
-        let (id, handle) = s.record_lease(slot);
+        s.active += 1;
         Some(SlotLease {
             gate: Arc::clone(self),
-            id,
-            slot: handle,
+            slot,
         })
     }
 
-    /// Acquire a look slot in FIFO order, backfilling any unbacked adopted
-    /// leases first, then atomically reserving a shared `proj` slot file
-    /// (`flock(LOCK_EX | LOCK_NB)`) when present and re-checking settings
-    /// admission, usage holds, and `work` cancellation while waiting.
+    /// Acquire a look slot in FIFO order, atomically reserving a shared `proj`
+    /// slot file (`flock(LOCK_EX | LOCK_NB)`) when configured and re-checking
+    /// settings admission, usage holds, and `work` cancellation while waiting.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         self: &Arc<Self>,
@@ -728,12 +665,11 @@ impl SlotGate {
                     s.try_reserve_slot(self.jobs_dir.as_deref(), self.parallel, self.max_jobs)
             {
                 s.line.pop_front();
-                let (id, handle) = s.record_lease(slot);
+                s.active += 1;
                 self.changed.notify_all();
                 return Ok(SlotLease {
                     gate: Arc::clone(self),
-                    id,
-                    slot: handle,
+                    slot,
                 });
             }
             let now = Instant::now();
@@ -768,18 +704,15 @@ impl Drop for TicketGuard<'_> {
 /// `flock`, if any) on drop.
 pub struct SlotLease {
     gate: Arc<SlotGate>,
-    id: u64,
-    slot: LeaseSlot,
+    slot: Option<HeldSlot>,
 }
 
 impl Drop for SlotLease {
     fn drop(&mut self) {
         let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.unbacked_leases.remove(&self.id);
-        let held = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         // Release the kernel flock before waking waiters so the next waiter
         // immediately observes the freed slot file.
-        drop(held);
+        drop(self.slot.take());
         s.active = s.active.saturating_sub(1);
         self.gate.changed.notify_all();
     }
