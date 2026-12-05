@@ -23,10 +23,20 @@ impl Flaky {
             return None;
         }
         match fs::read_to_string(expired) {
-            Ok(x) => Some(Self {
-                expired: x.lines().map(str::to_owned).collect(),
-                report: report.into(),
-            }),
+            Ok(x) => {
+                let report = PathBuf::from(report);
+                let report = if report.is_relative() {
+                    env::current_dir()
+                        .map(|cwd| cwd.join(&report))
+                        .unwrap_or(report)
+                } else {
+                    report
+                };
+                Some(Self {
+                    expired: x.lines().map(str::to_owned).collect(),
+                    report,
+                })
+            }
             Err(e) => {
                 println!(
                     "couldn't read FLAKY_EXPIRED, {expired} ({e}), so no check gets a second try"
@@ -74,29 +84,71 @@ pub trait Nix {
 /// issue shows of it.
 const DETAIL_LINES: usize = 60;
 
+/// Per-check build outcome recorded by [`build_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckBuildRecord {
+    pub name: Option<String>,
+    pub target: String,
+    pub outcome: CheckBuildOutcome,
+    pub attempts: u32,
+    /// Individual build wall time in milliseconds when this check was built or
+    /// retried on its own; `None` when built only as part of a multi-check
+    /// batch (whose wall time is kept at the leg level).
+    pub duration_ms: Option<u64>,
+    pub flaky_reported: bool,
+}
+
+/// How a single check finished after its initial build and optional flaky retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckBuildOutcome {
+    Built,
+    Failed,
+    Flaked,
+}
+
 /// Build the checks; with `flaky`, each whose own build failed once more,
 /// on its own.
 pub fn build(flaky: Option<&Flaky>, checks: &[Check], nix: &mut dyn Nix) -> Result<bool> {
-    let all: Vec<String> = checks.iter().map(|c| c.target.clone()).collect();
-    if nix.build(&all)? {
-        return Ok(true);
-    }
-    let Some(flaky) = flaky else {
-        return Ok(false);
-    };
+    Ok(run_build(flaky, checks, nix, false)?.0)
+}
+
+/// Build the checks like [`build`], additionally returning each check's
+/// outcome, attempt count, and measured duration.
+pub fn build_detailed(
+    flaky: Option<&Flaky>,
+    checks: &[Check],
+    nix: &mut dyn Nix,
+) -> Result<(bool, Vec<CheckBuildRecord>)> {
+    run_build(flaky, checks, nix, true)
+}
+
+fn classify_failures<'a>(
+    flaky: Option<&Flaky>,
+    checks: &'a [Check],
+    nix: &mut dyn Nix,
+    records: &mut [CheckBuildRecord],
+) -> (bool, Vec<(usize, &'a str, &'a str)>) {
     let mut ok = true;
     let mut again = Vec::new();
-    for c in checks {
+    for (idx, c) in checks.iter().enumerate() {
         let drv = c.target.trim_end_matches("^*");
         let what = c.name.as_deref().unwrap_or(drv);
         let pending = match nix.pending(&c.target) {
             Ok(p) if p.is_empty() => continue,
             Ok(p) => p,
             Err(e) => {
-                println!("no second try for {what}: can't tell what of it failed ({e})");
+                if flaky.is_some() {
+                    println!("no second try for {what}: can't tell what of it failed ({e})");
+                }
+                records[idx].outcome = CheckBuildOutcome::Failed;
                 ok = false;
                 continue;
             }
+        };
+        records[idx].outcome = CheckBuildOutcome::Failed;
+        let Some(flaky) = flaky else {
+            ok = false;
+            continue;
         };
         let why_not = match c.name.as_deref() {
             _ if pending != [drv] => Some("a derivation it needs failed to build"),
@@ -106,7 +158,7 @@ pub fn build(flaky: Option<&Flaky>, checks: &[Check], nix: &mut dyn Nix) -> Resu
                 Some("its quarantine has run out (docs/CANON.md#flaky-tests)")
             }
             Some(n) => {
-                again.push((n, &c.target));
+                again.push((idx, n, c.target.as_str()));
                 None
             }
         };
@@ -115,23 +167,74 @@ pub fn build(flaky: Option<&Flaky>, checks: &[Check], nix: &mut dyn Nix) -> Resu
             ok = false;
         }
     }
+    (ok, again)
+}
+
+fn run_build(
+    flaky: Option<&Flaky>,
+    checks: &[Check],
+    nix: &mut dyn Nix,
+    inspect_without_flaky: bool,
+) -> Result<(bool, Vec<CheckBuildRecord>)> {
+    let batch_started = std::time::Instant::now();
+    let all: Vec<String> = checks.iter().map(|c| c.target.clone()).collect();
+    let first_ok = nix.build(&all)?;
+    let batch_ms = u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let initial_duration_ms = (all.len() == 1).then_some(batch_ms);
+    let mut records: Vec<CheckBuildRecord> = checks
+        .iter()
+        .map(|c| CheckBuildRecord {
+            name: c.name.clone(),
+            target: c.target.clone(),
+            outcome: CheckBuildOutcome::Built,
+            attempts: 1,
+            duration_ms: initial_duration_ms,
+            flaky_reported: false,
+        })
+        .collect();
+    if first_ok {
+        return Ok((true, records));
+    }
+    if flaky.is_none() && !inspect_without_flaky {
+        return Ok((false, records));
+    }
+    let (mut ok, again) = classify_failures(flaky, checks, nix, &mut records);
     if ok && again.is_empty() {
         // The build failed, but no check it built did.
-        return Ok(false);
+        for rec in &mut records {
+            rec.outcome = CheckBuildOutcome::Failed;
+        }
+        return Ok((false, records));
     }
-    for (name, target) in again {
+    let Some(flaky) = flaky else {
+        return Ok((false, records));
+    };
+    for (idx, name, target) in again {
         // Before it's built again, which keeps the new log in its place.
         let detail = nix.log(target);
         println!("{name} failed: building it once more, on its own");
-        if nix.build(std::slice::from_ref(target))? {
+        let retry_started = std::time::Instant::now();
+        let retry_ok = nix.build(&[target.to_owned()])?;
+        let retry_ms = u64::try_from(retry_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        records[idx].attempts = 2;
+        records[idx].duration_ms = Some(
+            records[idx]
+                .duration_ms
+                .unwrap_or(0)
+                .saturating_add(retry_ms),
+        );
+        if retry_ok {
             println!("{name} passed on its second try: reported as flaky");
             report(&flaky.report, name, detail.as_deref())?;
+            records[idx].outcome = CheckBuildOutcome::Flaked;
+            records[idx].flaky_reported = true;
         } else {
             println!("{name} failed again");
+            records[idx].outcome = CheckBuildOutcome::Failed;
             ok = false;
         }
     }
-    Ok(ok)
+    Ok((ok, records))
 }
 
 /// One line of the report, appended: a report that can't be written is the
@@ -346,5 +449,39 @@ mod tests {
             assert!(!valid(bad), "{bad}");
         }
         assert!(valid(&"a".repeat(200)));
+    }
+
+    #[test]
+    fn batch_build_time_stays_none_while_single_and_retry_timings_are_recorded() {
+        let dir = Dir::new("batch_build_time_stays_none");
+        let f = flaky(dir.path(), &[]);
+
+        // Multi-check batch passing on first try: per-check durations stay None.
+        let mut nix = Fake::default();
+        let (ok, batch_recs) =
+            build_detailed(Some(&f), &checks(&["browser", "stream"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(batch_recs.len(), 2);
+        assert_eq!(batch_recs[0].duration_ms, None);
+        assert_eq!(batch_recs[1].duration_ms, None);
+
+        // Single-check build: individual duration is recorded.
+        let mut nix = Fake::default();
+        let (ok, single_recs) = build_detailed(Some(&f), &checks(&["browser"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(single_recs.len(), 1);
+        assert!(single_recs[0].duration_ms.is_some());
+
+        // Multi-check batch with one flaky retry: batch-only check keeps None,
+        // retried check records its individual retry duration.
+        let mut nix = Fake::default();
+        nix.fails.insert(target("stream"), 1);
+        let (ok, retry_recs) =
+            build_detailed(Some(&f), &checks(&["browser", "stream"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(retry_recs[0].outcome, CheckBuildOutcome::Built);
+        assert_eq!(retry_recs[0].duration_ms, None);
+        assert_eq!(retry_recs[1].outcome, CheckBuildOutcome::Flaked);
+        assert!(retry_recs[1].duration_ms.is_some());
     }
 }
