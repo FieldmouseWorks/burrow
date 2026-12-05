@@ -139,7 +139,7 @@ pub struct Projection {
 }
 
 /// Project all `conaryd`-held repos, write both projection files durably, and
-/// kick `burrow-watchdog` when either changed.
+/// kick `burrow-watchdog` when items, notices, or `watch.at` advance.
 pub fn run(cfg: &WatchConfig) -> Result<Projection, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,6 +168,7 @@ where
     F: FnMut(usize),
 {
     cfg.validate()?;
+    let pre_watch_at = read_optional::<WatchFile>(&cfg.watch).map(|old| old.at);
     let mut any_watch_changed = false;
     let mut any_notices_changed = false;
     let mut last: Option<(WatchFile, OwnerNoticesFile)> = None;
@@ -213,7 +214,9 @@ where
         }
     }
 
-    if (any_watch_changed || any_notices_changed)
+    let (watch, notices) = last.expect("at least one watch pass completes");
+    let watch_at_advanced = pre_watch_at.is_none_or(|old_at| watch.at > old_at);
+    if (any_watch_changed || any_notices_changed || watch_at_advanced)
         && let Some(url) = &cfg.watchdog_kick
         && let Err(e) = burrow_events::kick::kick(url, Duration::from_secs(5))
     {
@@ -224,7 +227,6 @@ where
             "watched inputs kept changing across {MAX_PASSES} projection passes; rerun required"
         ));
     }
-    let (watch, notices) = last.expect("at least one watch pass completes");
     Ok(Projection {
         watch,
         notices,

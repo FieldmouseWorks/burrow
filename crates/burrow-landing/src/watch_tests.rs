@@ -459,8 +459,8 @@ fn owner_requests_join_on_subject_key_and_kicks_only_on_change() {
     }
     assert_eq!(kicks.lock().unwrap().len(), 1);
 
-    // Repeating with unchanged state refreshes watch `at` without re-kicking.
-    let second = run_at(&fx.watch_cfg, NOW + 60).unwrap();
+    // Repeating at the same timestamp with unchanged state does not re-kick.
+    let second = run_at(&fx.watch_cfg, NOW).unwrap();
     assert!(!second.watch_changed && !second.notices_changed);
     assert_eq!(kicks.lock().unwrap().len(), 1);
 
@@ -717,5 +717,41 @@ fn unstabilized_inputs_past_max_passes_return_err_after_kicking_once() {
         kicks.lock().unwrap().len(),
         1,
         "already-written updates must still kick watchdog once"
+    );
+}
+
+#[test]
+fn refreshing_watch_at_with_unchanged_items_and_notices_kicks_watchdog() {
+    let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let (port, kicks) = spawn_kick_listener();
+    fx.watch_cfg.watchdog_kick = Some(format!("http://127.0.0.1:{port}/kick/watchdog"));
+
+    fx.write_open("sam/app", NOW - 30, &[10]);
+    fx.write_pr("sam/app", 10, &queued_record("head10", NOW - 600));
+
+    let first = run_at(&fx.watch_cfg, NOW).unwrap();
+    assert!(first.watch_changed && first.notices_changed);
+    assert_eq!(first.watch.at, NOW as f64);
+    assert_eq!(kicks.lock().unwrap().len(), 1);
+
+    // Later pass (e.g., recovering after the 120-minute stale-source window)
+    // leaves `items` and `notices` identical while advancing `watch.at`: must
+    // converge in a single pass and kick the watchdog so any stale-source
+    // notice closes promptly.
+    let mut passes = 0usize;
+    let second = crate::watch::run_at_with_hook(&fx.watch_cfg, NOW + 7_500, |_| {
+        passes += 1;
+    })
+    .unwrap();
+    assert_eq!(
+        passes, 1,
+        "advancing watch.at must not disturb convergence stabilization"
+    );
+    assert!(!second.watch_changed && !second.notices_changed);
+    assert_eq!(second.watch.at, (NOW + 7_500) as f64);
+    assert_eq!(
+        kicks.lock().unwrap().len(),
+        2,
+        "advancing watch.at must kick watchdog even when items and notices are unchanged"
     );
 }
