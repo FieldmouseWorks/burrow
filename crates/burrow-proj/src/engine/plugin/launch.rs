@@ -338,9 +338,9 @@ pub(super) fn placed(
 
 /// Run `plugin` inside the job's sandbox `agent`, with what the turn tells
 /// the guest: where its `proj` records the declaration (a stale one from an
-/// earlier run of this turn removed first), the turn's instructions, and
-/// that the plugin is to stream its events. Nothing else of the host's
-/// environment goes in.
+/// earlier run of this turn removed first), the turn's instructions,
+/// `PROJ_STREAM_EVENTS=1`, and any positive `PROJ_MAX_BUDGET_USD` cap.
+/// Nothing else of the host's environment goes in.
 pub(super) fn sandboxed(
     cmd: &mut Command,
     job: &Job,
@@ -348,6 +348,7 @@ pub(super) fn sandboxed(
     agent: &str,
     must: bool,
     plugin: &Path,
+    max_budget_micros: Option<u64>,
 ) {
     cmd.args(["agent", "sh", agent, "env"])
         .arg(format!("PROJ_VM_NEXT={}", crate::guest::path(job, n)))
@@ -355,8 +356,11 @@ pub(super) fn sandboxed(
             "PROJ_APPEND_SYSTEM_PROMPT={}",
             sandbox_instructions(must)
         ))
-        .arg("PROJ_STREAM_EVENTS=1")
-        .args(["sh", "-c", r#"rm -f -- "$PROJ_VM_NEXT"; exec "$@""#, "sh"])
+        .arg("PROJ_STREAM_EVENTS=1");
+    if let Some(micros) = max_budget_micros.filter(|&m| m > 0) {
+        cmd.arg(format!("PROJ_MAX_BUDGET_USD={micros}"));
+    }
+    cmd.args(["sh", "-c", r#"rm -f -- "$PROJ_VM_NEXT"; exec "$@""#, "sh"])
         .arg(plugin);
 }
 

@@ -468,7 +468,10 @@ pub fn spawn_with_budget(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PROJ_STREAM_EVENTS", "1");
-    if let Some(micros) = max_budget_micros.filter(|&m| m > 0) {
+    let positive_budget = max_budget_micros
+        .filter(|&m| m > 0)
+        .and_then(|m| u64::try_from(m).ok());
+    if let Some(micros) = positive_budget {
         cmd.env("PROJ_MAX_BUDGET_USD", micros.to_string());
     }
 
@@ -476,7 +479,9 @@ pub fn spawn_with_budget(
     // the job process.
     cfg.verify_live_plugin(&choice.engine, agent)?;
     match agent {
-        Some(agent) => launch::sandboxed(&mut cmd, job, n, agent, must, &plugin_path),
+        Some(agent) => {
+            launch::sandboxed(&mut cmd, job, n, agent, must, &plugin_path, positive_budget)
+        }
         None => {
             launch::host(&mut cmd, cfg, job, n, waitdir, must, app_env, &plugin_path);
             if uses_credit {

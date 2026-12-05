@@ -983,3 +983,45 @@ fn reported_usage_goes_into_a_streamed_result_that_carries_none() {
         );
     }
 }
+
+#[test]
+fn sandboxed_forwards_proj_max_budget_usd_only_when_positive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, project) = setup(&tmp);
+    let job = make_job(&cfg, &project, "job-vm-budget");
+    let plugin = Path::new("/run/current-system/sw/bin/burrow-engine-anthropic");
+
+    let args_for = |budget: Option<u64>| -> Vec<String> {
+        let mut cmd = Command::new("timeout");
+        launch::sandboxed(&mut cmd, &job, "1", "demo-4", false, plugin, budget);
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let with_cap = args_for(Some(3_000_000));
+    assert!(
+        with_cap.iter().any(|a| a == "PROJ_MAX_BUDGET_USD=3000000"),
+        "expected PROJ_MAX_BUDGET_USD=3000000 in guest env args: {with_cap:?}"
+    );
+    assert!(
+        with_cap.iter().any(|a| a == "PROJ_STREAM_EVENTS=1"),
+        "expected PROJ_STREAM_EVENTS=1 alongside budget: {with_cap:?}"
+    );
+
+    let without_cap = args_for(None);
+    assert!(
+        !without_cap
+            .iter()
+            .any(|a| a.starts_with("PROJ_MAX_BUDGET_USD=")),
+        "None budget must omit PROJ_MAX_BUDGET_USD: {without_cap:?}"
+    );
+
+    let zero_cap = args_for(Some(0));
+    assert!(
+        !zero_cap
+            .iter()
+            .any(|a| a.starts_with("PROJ_MAX_BUDGET_USD=")),
+        "zero budget must omit PROJ_MAX_BUDGET_USD: {zero_cap:?}"
+    );
+}

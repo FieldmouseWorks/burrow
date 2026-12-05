@@ -22,7 +22,7 @@ pub use state::{
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::job::Job;
@@ -196,6 +196,8 @@ pub struct LiveMonitor<'a> {
     cfg: &'a Config,
     job: &'a Job<'a>,
     n: &'a str,
+    stream: PathBuf,
+    from: u64,
     reader: Option<BufReader<File>>,
     partial: Vec<u8>,
     tracker: LiveJobTracker,
@@ -222,6 +224,8 @@ impl<'a> LiveMonitor<'a> {
             cfg,
             job,
             n,
+            stream,
+            from,
             reader,
             partial: Vec::new(),
             tracker,
@@ -237,6 +241,9 @@ impl<'a> LiveMonitor<'a> {
     pub fn poll(&mut self) -> bool {
         if self.capped {
             return true;
+        }
+        if self.reader.is_none() {
+            self.reader = open_at(&self.stream, self.from);
         }
         let mut saw_any = false;
         while let Some(reader) = &mut self.reader {

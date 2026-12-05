@@ -154,6 +154,7 @@ fn write_streaming_plugin(
         }),
     })
     .unwrap();
+    let ready = dir.join(format!("{name}.ready"));
     let script = format!(
         "#!/bin/sh\n\
          req=$(cat)\n\
@@ -163,12 +164,15 @@ fn write_streaming_plugin(
              exit 0\n\
              ;;\n\
          esac\n\
-         setsid sh -c 'sleep {sleep_secs}; printf \"sentinel-ran\\n\" > \"$1\"' _ '{}' &\n\
+         rm -f '{ready}'\n\
+         setsid sh -c 'printf ready > \"$2\"; sleep {sleep_secs}; printf \"sentinel-ran\\n\" > \"$1\"' _ '{sentinel}' '{ready}' &\n\
          bg=$!\n\
+         while [ ! -e '{ready}' ]; do sleep 0.01; done\n\
          {emit}\n\
          wait $bg\n\
          printf '%s\\n' '{job_resp}'\n",
-        sentinel.display()
+        sentinel = sentinel.display(),
+        ready = ready.display()
     );
     burrow_test::executable(&path, &script);
     path
@@ -374,7 +378,7 @@ fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
             json!({"type":"assistant","session_id":"s-live-1","message":{"id":"m1","usage":{"input_tokens":7000,"output_tokens":50,"cache_read_input_tokens":5000,"cache_creation_input_tokens":0}}}).to_string(),
         ],
         &claude_sentinel,
-        "3",
+        "6",
         "should never finish",
     );
     cfg.plugins.insert("claude".into(), claude_plugin);
@@ -391,7 +395,7 @@ fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
             json!({"event":"step_update","step_update":{"conversation_id":"conv-ag-live","step_type":"agent_response","usage":{"input_tokens":15000,"output_tokens":100}}}).to_string(),
         ],
         &ag_sentinel,
-        "3",
+        "6",
         "should never finish",
     );
     cfg.plugins.insert("antigravity".into(), ag_plugin);
@@ -406,8 +410,8 @@ fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
         let result = crate::turn::exec(&cfg, job_id, "normal");
         assert!(result.is_err(), "{job_id}: capped turn must return error");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{job_id}: live enforcement took {:?}, expected mid-run stop before 3s sleep",
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "{job_id}: live enforcement took {:?}, expected mid-run stop before 6s sleep",
             started.elapsed()
         );
         assert!(
@@ -815,4 +819,49 @@ fn probe_usage_over_bridge_socket_exposes_per_job_totals_and_flags() {
     assert!(text.contains("Per-job totals ("), "{text}");
     assert!(text.contains("bridge-usage-job"), "{text}");
     assert!(text.contains("BUDGET WARNING"), "{text}");
+}
+
+#[test]
+fn live_monitor_reopens_stream_after_delayed_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.budgets.session_context_tokens = 10_000;
+    cfg.budgets.turn_cost_usd = 1.00;
+    cfg.budgets.job_cost_usd = 5.00;
+
+    let job = Job::new(&cfg, "delayed-jsonl-job");
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    fs::write(job.prompt("1"), "Credit-metered delayed stream task.\n").unwrap();
+
+    // `1.jsonl` does not exist yet when `LiveMonitor::new` starts (matching a
+    // first credit-metered run before admission writes its `burrow.run` marker).
+    assert!(!job.turn("1", "jsonl").exists());
+    let mut monitor = LiveMonitor::new(&cfg, &job, "1", 0, "claude-api", None);
+    assert!(!monitor.poll());
+    assert!(!monitor.capped);
+    assert!(load_cap(&job).is_none());
+
+    // Once the engine creates `1.jsonl` and streams usage past a ceiling, a
+    // subsequent `poll()` must reopen the stream and persist the cap.
+    let now = crate::now();
+    let lines = [
+        json!({"type":"burrow.run","at":now,"engine":"claude-api"}).to_string(),
+        json!({"type":"assistant","session_id":"s-api-delay","message":{"id":"m1","usage":{"input_tokens":12000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}).to_string(),
+    ];
+    fs::write(job.turn("1", "jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+
+    assert!(
+        monitor.poll(),
+        "LiveMonitor::poll must open delayed 1.jsonl and trip the cap"
+    );
+    assert!(monitor.capped);
+    let cap = load_cap(&job).expect("durable budget-cap persisted after delayed reopen");
+    assert!(
+        cap.breach
+            .dimensions
+            .contains(&BudgetDimension::SessionContext),
+        "{:?}",
+        cap.breach
+    );
 }

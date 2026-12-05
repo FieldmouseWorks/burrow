@@ -197,6 +197,18 @@ impl Stopper {
             let _ = kill_process_group(pid, sig);
         }
         let _ = kill_process(pid, sig);
+        // Re-check pgids of discovered descendants in case one called setsid/setpgid
+        // between our first scan and signaling `pid`.
+        let my_pgid = getpgid(None).ok();
+        for &desc in &descs {
+            if let Ok(pgid) = getpgid(Some(desc))
+                && pgid != pid
+                && Some(pgid) != my_pgid
+                && !self.extra_groups.contains(&pgid)
+            {
+                self.extra_groups.push(pgid);
+            }
+        }
         for &pgid in &self.extra_groups {
             let _ = kill_process_group(pgid, sig);
         }
