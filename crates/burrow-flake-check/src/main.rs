@@ -163,7 +163,34 @@ fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended
 /// group, and kills it a minute later if it's still there), and that's the
 /// error, so a run that ran out never reads as one that said how it ended.
 fn watch(c: Command, limit: u32, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
-    let mut bounded = cmd("timeout", &["--kill-after=60", &limit.to_string()]);
+    watch_duration(
+        c,
+        std::time::Duration::from_secs(u64::from(limit)),
+        log,
+        out,
+    )
+}
+
+/// [`watch`] with a [`std::time::Duration`] budget so multi-stage runs can
+/// enforce a single shared deadline without rounding sub-second remainders up
+/// or passing `0` (which disables GNU `timeout`).
+fn watch_duration(
+    c: Command,
+    limit: std::time::Duration,
+    log: &mut dyn Write,
+    out: &mut dyn Write,
+) -> Result<Ended> {
+    if limit < std::time::Duration::from_millis(1) {
+        return Err(err(
+            "it ran past its deadline before it could start: it can't tell",
+        ));
+    }
+    let limit_arg = if limit.subsec_millis() == 0 {
+        limit.as_secs().to_string()
+    } else {
+        format!("{:.3}", limit.as_secs_f64())
+    };
+    let mut bounded = cmd("timeout", &["--kill-after=60", &limit_arg]);
     bounded.arg(c.get_program()).args(c.get_args());
     for (k, v) in c.get_envs() {
         match v {
@@ -175,12 +202,11 @@ fn watch(c: Command, limit: u32, log: &mut dyn Write, out: &mut dyn Write) -> Re
     let ended = tee(bounded, log, out)?;
     // 124 is `timeout`'s own; a kill after it is a signal's, once the
     // limit has passed.
-    let ran_out =
-        ended.code == 124 || (ended.code >= 128 && started.elapsed().as_secs() >= u64::from(limit));
+    let ran_out = ended.code == 124 || (ended.code >= 128 && started.elapsed() >= limit);
     if ran_out {
         return Err(err(format!(
             "it ran past its {} minutes, so it was stopped before it could say: it can't tell",
-            limit / 60
+            limit.as_secs() / 60
         )));
     }
     Ok(ended)

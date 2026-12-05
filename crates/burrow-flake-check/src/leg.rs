@@ -12,7 +12,7 @@ use crate::result::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// CLI/programmatic options for `burrow-flake-check leg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +27,20 @@ pub struct LegOptions {
     pub max_silent_time: u32,
     pub build_timeout: Option<u32>,
     pub run_timeout: u32,
+    pub run_timeout_duration: Option<Duration>,
     pub flaky_expired: Option<PathBuf>,
     pub flaky_report: Option<PathBuf>,
     pub roots_dir: Option<PathBuf>,
+}
+
+/// Outcome of building `plan.shared_cold` derivations, preserving the
+/// distinction between a build failure (`Fail`) and an infrastructure or
+/// deadline error (`Error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedBuildOutcome {
+    pub status: GateVerdict,
+    pub error: Option<String>,
+    pub duration_ms: u64,
 }
 
 /// Verified leg slice extracted from a digest-verified [`GatePlan`].
@@ -169,6 +180,32 @@ pub(crate) fn leg_nix_config(
     cfg
 }
 
+/// Classify a watched shared-cold worker exit, preserving `verdict::BROKEN`,
+/// unexpected exit codes, and watch/deadline errors as `GateVerdict::Error`
+/// rather than collapsing them into a check failure (`GateVerdict::Fail`).
+pub(crate) fn settle_shared_status(watched: Result<Ended>) -> (GateVerdict, Option<String>) {
+    match watched {
+        Ok(Ended { code: 0, .. }) => (GateVerdict::Pass, None),
+        Ok(Ended { code: 1, .. }) => (GateVerdict::Fail, None),
+        Ok(Ended {
+            code: verdict::BROKEN,
+            last,
+        }) => (
+            GateVerdict::Error,
+            Some(if last.is_empty() {
+                "shared cold build broke without saying why".to_owned()
+            } else {
+                last
+            }),
+        ),
+        Ok(Ended { code, .. }) => (
+            GateVerdict::Error,
+            Some(format!("shared cold build's worker ended with {code}")),
+        ),
+        Err(e) => (GateVerdict::Error, Some(e.to_string())),
+    }
+}
+
 /// Build `plan.shared_cold` derivations once (in the plan job or single-job
 /// mode) without evaluating anything, preserving `heavy` slots, `max-silent-time`,
 /// deadlines, and substituter fallback rules.
@@ -179,13 +216,17 @@ pub fn run_shared_cold(
     roots_dir: Option<&Path>,
     max_silent_time: u32,
     build_timeout: Option<u32>,
-    run_timeout: u32,
-) -> Result<(bool, u64)> {
+    run_timeout: Duration,
+) -> Result<SharedBuildOutcome> {
     let bytes = fs::read(plan_path)
         .map_err(|e| err(format!("couldn't read plan {}: {e}", plan_path.display())))?;
     let plan = planner::verify_plan(&bytes, plan_digest)?;
     if plan.shared_cold.is_empty() {
-        return Ok((true, 0));
+        return Ok(SharedBuildOutcome {
+            status: GateVerdict::Pass,
+            error: None,
+            duration_ms: 0,
+        });
     }
     if let Some(parent) = log_path.parent()
         && !parent.as_os_str().is_empty()
@@ -217,13 +258,14 @@ pub fn run_shared_cold(
         ),
     );
     let started = Instant::now();
-    let watched = watch(c, run_timeout, &mut log_file, &mut io::stdout());
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match watched {
-        Ok(Ended { code: 0, .. }) => Ok((true, elapsed_ms)),
-        Ok(_) => Ok((false, elapsed_ms)),
-        Err(e) => Err(e),
-    }
+    let watched = watch_duration(c, run_timeout, &mut log_file, &mut io::stdout());
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (status, error) = settle_shared_status(watched);
+    Ok(SharedBuildOutcome {
+        status,
+        error,
+        duration_ms,
+    })
 }
 
 /// Internal `--worker shared` entrypoint invoked by [`run_shared_cold`].
@@ -478,7 +520,10 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
             builds::writes(),
         ),
     );
-    let watched = watch(c, opts.run_timeout, &mut log_file, &mut io::stdout());
+    let limit = opts
+        .run_timeout_duration
+        .unwrap_or_else(|| Duration::from_secs(u64::from(opts.run_timeout)));
+    let watched = watch_duration(c, limit, &mut log_file, &mut io::stdout());
     drop(log_file);
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -661,6 +706,7 @@ where
         max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
         build_timeout,
         run_timeout: f.run_timeout.unwrap_or(RUN_SECONDS),
+        run_timeout_duration: None,
         flaky_expired: f.flaky_expired,
         flaky_report: f.flaky_report,
         roots_dir: f.roots_dir,

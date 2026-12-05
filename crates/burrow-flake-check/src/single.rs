@@ -7,12 +7,13 @@
 use super::*;
 use crate::join::{JoinInputs, emit_outputs, join_plan, load_gate_file};
 use crate::leg::{LegOptions, run_leg, run_shared_cold};
-use crate::planner::PlanOptions;
+use crate::planner::PlanOutput;
 use crate::result::{
-    DiskSpace, GateResult, GateVerdict, Revision, parse_u64, queue_wait_from_env,
-    write_file_creating_parents,
+    DiskSpace, GateResult, GateVerdict, LEG_CONTRACT, LegResult, Revision, parse_u64,
+    queue_wait_from_env, write_file_creating_parents,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 /// Options for single-job mode (`burrow-flake-check run`).
 #[derive(Debug, Clone)]
@@ -54,62 +55,173 @@ fn temp_base() -> PathBuf {
 
 struct PlannedBuildOutput {
     shared_build_ms: u64,
-    shared_build_ok: Option<bool>,
-    leg_results: Vec<crate::result::LegResult>,
+    shared_build_status: Option<GateVerdict>,
+    shared_build_error: Option<String>,
+    leg_results: Vec<LegResult>,
     leg_logs: BTreeMap<usize, PathBuf>,
     shared_log: Option<PathBuf>,
 }
 
+/// Run `burrow-flake-check plan` in a watched child process bounded by the
+/// shared run `deadline` so a hung evaluation or store query cannot outlive
+/// `run --run-timeout`.
+fn run_plan_bounded(
+    opts: &SingleOptions,
+    plan_flake: &Path,
+    plan_path: &Path,
+    digest_path: &Path,
+    roots: &Path,
+    plan_log_path: &Path,
+    deadline: Instant,
+) -> Result<PlanOutput> {
+    let mut plan_log = fs::File::create(plan_log_path)
+        .map_err(|e| err(format!("couldn't create {}: {e}", plan_log_path.display())))?;
+    let mut args = vec![
+        "plan".to_owned(),
+        "--flake".to_owned(),
+        s(plan_flake).to_owned(),
+        "--max-legs".to_owned(),
+        "1".to_owned(),
+        "--out".to_owned(),
+        s(plan_path).to_owned(),
+        "--digest-out".to_owned(),
+        s(digest_path).to_owned(),
+        "--roots-dir".to_owned(),
+        s(roots).to_owned(),
+    ];
+    if let Some(sys) = &opts.system {
+        args.extend(["--system".to_owned(), sys.clone()]);
+    }
+    if !opts.skip.is_empty() {
+        args.extend(["--skip".to_owned(), opts.skip.join(" ")]);
+    }
+    if let Some(url) = &opts.build_store {
+        args.extend(["--build-store".to_owned(), url.clone()]);
+    }
+    if let Some(key) = &opts.build_store_key {
+        args.extend(["--build-store-key".to_owned(), key.clone()]);
+    }
+    if let Some(tree) = &opts.tree_override {
+        args.extend(["--tree".to_owned(), tree.clone()]);
+    }
+    if let Some(wait) = opts.queue_wait_ms {
+        args.extend(["--queue-wait-ms".to_owned(), wait.to_string()]);
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut c = merged(s(&env::current_exe()?), &refs);
+    for key in [
+        "SKIP",
+        "BURROW_MAX_LEGS",
+        "LEGS",
+        "BUILDS_SUBSTITUTER",
+        "BUILDS",
+        "BURROW_BUILDS_PUBLIC_KEY",
+        "BUILDS_PUBLIC_KEY",
+        "BURROW_QUEUE_WAIT_MS",
+        "QUEUE_WAIT_MS",
+    ] {
+        c.env_remove(key);
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let ended = watch_duration(c, rem, &mut plan_log, &mut io::stderr())?;
+    drop(plan_log);
+    if ended.code != 0 {
+        return Err(err(if ended.last.is_empty() {
+            format!("plan exited with {}", ended.code)
+        } else {
+            ended.last
+        }));
+    }
+    let canonical_json = fs::read(plan_path)
+        .map_err(|e| err(format!("couldn't read {}: {e}", plan_path.display())))?;
+    let digest = fs::read_to_string(digest_path)
+        .map_err(|e| err(format!("couldn't read {}: {e}", digest_path.display())))?
+        .trim()
+        .to_owned();
+    let plan = planner::verify_plan(&canonical_json, &digest)?;
+    Ok(PlanOutput {
+        plan,
+        canonical_json,
+        digest,
+    })
+}
+
 fn build_planned_work(
     opts: &SingleOptions,
-    plan_out: &planner::PlanOutput,
+    plan_out: &PlanOutput,
     plan_path: &Path,
     roots: &Path,
     work_dir: &Path,
+    deadline: Instant,
 ) -> Result<PlannedBuildOutput> {
     let shared_log_path = work_dir.join("shared.log");
-    let (shared_build_ms, shared_build_ok) = if !plan_out.plan.shared_cold.is_empty() {
-        let (ok, ms) = run_shared_cold(
-            plan_path,
-            &plan_out.digest,
-            &shared_log_path,
-            Some(roots),
-            opts.max_silent_time,
-            opts.build_timeout,
-            opts.run_timeout,
-        )?;
-        (ms, Some(ok))
-    } else {
-        (0, None)
-    };
+    let (shared_build_ms, shared_build_status, shared_build_error) =
+        if !plan_out.plan.shared_cold.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let outcome = run_shared_cold(
+                plan_path,
+                &plan_out.digest,
+                &shared_log_path,
+                Some(roots),
+                opts.max_silent_time,
+                opts.build_timeout,
+                rem,
+            )?;
+            (outcome.duration_ms, Some(outcome.status), outcome.error)
+        } else {
+            (0, None, None)
+        };
 
     let mut leg_results = Vec::new();
     let mut leg_logs = BTreeMap::new();
     if !plan_out.plan.legs.is_empty() {
-        let leg_log_path = work_dir.join("leg-1.log");
-        let leg_res = run_leg(&LegOptions {
-            plan: plan_path.to_path_buf(),
-            plan_digest: plan_out.digest.clone(),
-            leg: 1,
-            out: None,
-            log: Some(leg_log_path.clone()),
-            tree: opts.tree_override.clone(),
-            queue_wait_ms: None,
-            max_silent_time: opts.max_silent_time,
-            build_timeout: opts.build_timeout,
-            run_timeout: opts.run_timeout,
-            flaky_expired: opts.flaky_expired.clone(),
-            flaky_report: opts.flaky_report.clone(),
-            roots_dir: Some(roots.to_path_buf()),
-        })?;
-        leg_results.push(leg_res);
-        leg_logs.insert(1, leg_log_path);
+        if shared_build_status == Some(GateVerdict::Error) {
+            let mut disk = DiskSpace::start(Some(Path::new(&plan_out.plan.store.store_dir)));
+            disk.finish();
+            leg_results.push(LegResult {
+                contract: LEG_CONTRACT.to_owned(),
+                leg: 1,
+                plan_digest: plan_out.digest.clone(),
+                tree: plan_out.plan.tree.clone(),
+                status: GateVerdict::Error,
+                error: Some("skipped after shared cold build error".to_owned()),
+                checks: Vec::new(),
+                duration_ms: 0,
+                queue_wait_ms: None,
+                disk,
+                log_sha256: None,
+                log_path: None,
+                degradations: Vec::new(),
+            });
+        } else {
+            let leg_log_path = work_dir.join("leg-1.log");
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let leg_res = run_leg(&LegOptions {
+                plan: plan_path.to_path_buf(),
+                plan_digest: plan_out.digest.clone(),
+                leg: 1,
+                out: None,
+                log: Some(leg_log_path.clone()),
+                tree: opts.tree_override.clone(),
+                queue_wait_ms: None,
+                max_silent_time: opts.max_silent_time,
+                build_timeout: opts.build_timeout,
+                run_timeout: opts.run_timeout,
+                run_timeout_duration: Some(rem),
+                flaky_expired: opts.flaky_expired.clone(),
+                flaky_report: opts.flaky_report.clone(),
+                roots_dir: Some(roots.to_path_buf()),
+            })?;
+            leg_results.push(leg_res);
+            leg_logs.insert(1, leg_log_path);
+        }
     }
 
     let shared_log = shared_log_path.is_file().then_some(shared_log_path);
     Ok(PlannedBuildOutput {
         shared_build_ms,
-        shared_build_ok,
+        shared_build_status,
+        shared_build_error,
         leg_results,
         leg_logs,
         shared_log,
@@ -117,8 +229,11 @@ fn build_planned_work(
 }
 
 /// Run single-job mode end-to-end: plan (`max_legs = 1`), build shared cold
-/// and leg 1 if needed, and join into the unified [`GateResult`].
+/// and leg 1 if needed, and join into the unified [`GateResult`], all under
+/// one shared whole-run deadline (`opts.run_timeout`).
 pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
+    let deadline = Instant::now() + Duration::from_secs(u64::from(opts.run_timeout));
+
     let (_tree_source, plan_flake) = if opts.tree_source {
         if opts.flake != Path::new(".") {
             env::set_current_dir(&opts.flake)?;
@@ -140,29 +255,24 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
     let roots = work.0.join("roots");
     fs::create_dir(&roots)?;
 
-    let skip_set: BTreeSet<String> = opts.skip.iter().cloned().collect();
-    let plan_opts = PlanOptions {
-        flake: plan_flake,
-        system: opts.system.clone(),
-        max_legs: 1,
-        skip: skip_set,
-        build_store: opts.build_store.clone(),
-        build_store_key: opts.build_store_key.clone(),
-        out: None,
-        digest_out: None,
-        roots_dir: Some(roots.clone()),
-        tree_override: opts.tree_override.clone(),
-        queue_wait_ms: opts.queue_wait_ms,
-    };
-    let plan_out = planner::run_plan(&plan_opts)?;
-
     let plan_path = work.0.join("plan.json");
-    save(&plan_path, &plan_out.canonical_json)?;
+    let digest_path = work.0.join("plan.digest");
+    let plan_log_path = work.0.join("plan.log");
+    let plan_out = run_plan_bounded(
+        opts,
+        &plan_flake,
+        &plan_path,
+        &digest_path,
+        &roots,
+        &plan_log_path,
+        deadline,
+    )?;
+
     if let Some(p) = &opts.plan_out {
         write_file_creating_parents(p, &plan_out.canonical_json)?;
     }
 
-    let built = build_planned_work(opts, &plan_out, &plan_path, &roots, &work.0)?;
+    let built = build_planned_work(opts, &plan_out, &plan_path, &roots, &work.0, deadline)?;
 
     let gate = match &opts.gate_file {
         Some(p) => Some(load_gate_file(p)?),
@@ -189,7 +299,8 @@ pub fn run_single(opts: &SingleOptions) -> Result<GateResult> {
         revision: opts.revision.clone(),
         skip_override,
         shared_build_ms: built.shared_build_ms,
-        shared_build_ok: built.shared_build_ok,
+        shared_build_status: built.shared_build_status,
+        shared_build_error: built.shared_build_error,
         plan_queue_wait_ms: opts.queue_wait_ms,
         plan_disk: None,
         join_queue_wait_ms: None,

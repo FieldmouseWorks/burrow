@@ -32,7 +32,8 @@ pub struct JoinInputs {
     pub revision: Option<Revision>,
     pub skip_override: Option<Vec<String>>,
     pub shared_build_ms: u64,
-    pub shared_build_ok: Option<bool>,
+    pub shared_build_status: Option<GateVerdict>,
+    pub shared_build_error: Option<String>,
     pub plan_queue_wait_ms: Option<u64>,
     pub plan_disk: Option<DiskSpace>,
     pub join_queue_wait_ms: Option<u64>,
@@ -120,7 +121,7 @@ fn validate_legs(
 fn collect_leg_checks(
     plan: &GatePlan,
     by_leg: &BTreeMap<usize, LegResult>,
-    shared_build_ok: Option<bool>,
+    shared_build_status: Option<GateVerdict>,
 ) -> Result<BTreeMap<String, (usize, LegCheckResult)>> {
     let planned_by_leg: BTreeMap<usize, BTreeSet<&str>> = plan
         .legs
@@ -166,7 +167,7 @@ fn collect_leg_checks(
         }
         let Some(assigned) = pc.assigned_leg else {
             if shared_drvs.contains(pc.drv.as_str()) {
-                if shared_build_ok.is_none() {
+                if shared_build_status.is_none() {
                     return Err(err(format!(
                         "planned build {:?} (shared_cold) has no result",
                         pc.name
@@ -254,7 +255,7 @@ fn combine_logs(
 fn assemble_checks(
     plan: &GatePlan,
     by_check: &BTreeMap<String, (usize, LegCheckResult)>,
-    shared_build_ok: Option<bool>,
+    shared_build_status: Option<GateVerdict>,
     shared_build_ms: u64,
 ) -> Vec<CheckResult> {
     let shared_drvs: BTreeSet<&str> = plan.shared_cold.iter().map(|s| s.drv.as_str()).collect();
@@ -314,10 +315,10 @@ fn assemble_checks(
                     }
                 }
                 None if pc.assigned_leg.is_none() && shared_drvs.contains(pc.drv.as_str()) => {
-                    let outcome = if shared_build_ok == Some(true) {
-                        CheckOutcome::Built
-                    } else {
-                        CheckOutcome::Failed
+                    let (outcome, attempts) = match shared_build_status {
+                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1),
+                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1),
+                        Some(GateVerdict::Error) | None => (CheckOutcome::Failed, 0),
                     };
                     CheckResult {
                         name: pc.name.clone(),
@@ -330,7 +331,7 @@ fn assemble_checks(
                         duration_ms: shared_build_ms,
                         cold_drvs: pc.cold_drvs.clone(),
                         leg: None,
-                        attempts: 1,
+                        attempts,
                     }
                 }
                 None => CheckResult {
@@ -354,9 +355,19 @@ fn assemble_checks(
 fn determine_verdict(
     by_leg: &BTreeMap<usize, LegResult>,
     checks: &[CheckResult],
-    shared_build_ok: Option<bool>,
+    shared_build_status: Option<GateVerdict>,
+    shared_build_error: Option<&str>,
     flaky_filed: Option<bool>,
 ) -> (GateVerdict, Option<String>) {
+    if shared_build_status == Some(GateVerdict::Error) {
+        let reason = shared_build_error
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shared cold build broke without saying why");
+        return (
+            GateVerdict::Error,
+            Some(format!("shared cold build: {reason}")),
+        );
+    }
     let first_leg_error = by_leg.values().find_map(|lr| {
         (lr.status == GateVerdict::Error).then(|| {
             let reason = lr
@@ -370,7 +381,7 @@ fn determine_verdict(
     if let Some(why) = first_leg_error {
         return (GateVerdict::Error, Some(why));
     }
-    if shared_build_ok == Some(false)
+    if shared_build_status == Some(GateVerdict::Fail)
         || checks.iter().any(|c| c.outcome == CheckOutcome::Failed)
         || by_leg.values().any(|lr| lr.status == GateVerdict::Fail)
     {
@@ -412,10 +423,20 @@ fn build_timing_and_jobs(
         None
     };
 
-    let plan_status = if inputs.shared_build_ok == Some(false) {
-        GateVerdict::Fail
-    } else {
-        GateVerdict::Pass
+    let (plan_status, plan_error) = match inputs.shared_build_status {
+        Some(GateVerdict::Error) => (
+            GateVerdict::Error,
+            Some(
+                inputs
+                    .shared_build_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("shared cold build broke without saying why")
+                    .to_owned(),
+            ),
+        ),
+        Some(GateVerdict::Fail) => (GateVerdict::Fail, None),
+        Some(GateVerdict::Pass) | None => (GateVerdict::Pass, None),
     };
     let mut jobs = Vec::with_capacity(by_leg.len() + 2);
     jobs.push(JobRecord {
@@ -428,7 +449,7 @@ fn build_timing_and_jobs(
             .clone()
             .or_else(|| plan.disk.clone())
             .unwrap_or_default(),
-        error: None,
+        error: plan_error,
     });
     for (&k, lr) in by_leg {
         jobs.push(JobRecord {
@@ -483,15 +504,20 @@ pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
     }
 
     let by_leg = validate_legs(&plan, &plan_digest, &inputs.leg_results, &inputs.leg_logs)?;
-    let by_check = collect_leg_checks(&plan, &by_leg, inputs.shared_build_ok)?;
+    let by_check = collect_leg_checks(&plan, &by_leg, inputs.shared_build_status)?;
     let checks = assemble_checks(
         &plan,
         &by_check,
-        inputs.shared_build_ok,
+        inputs.shared_build_status,
         inputs.shared_build_ms,
     );
-    let (verdict, error_msg) =
-        determine_verdict(&by_leg, &checks, inputs.shared_build_ok, inputs.flaky_filed);
+    let (verdict, error_msg) = determine_verdict(
+        &by_leg,
+        &checks,
+        inputs.shared_build_status,
+        inputs.shared_build_error.as_deref(),
+        inputs.flaky_filed,
+    );
 
     let log_sha = if let Some(log_out) = &inputs.log_out {
         Some(combine_logs(
@@ -604,7 +630,8 @@ struct JoinCliFlags {
     revision: Option<Revision>,
     skip: Option<String>,
     shared_build_ms: u64,
-    shared_build_ok: Option<bool>,
+    shared_build_status: Option<GateVerdict>,
+    shared_build_error: Option<String>,
     plan_queue_wait_ms: Option<u64>,
     queue_wait_ms: Option<u64>,
     flaky_filed: Option<bool>,
@@ -647,14 +674,18 @@ fn parse_join_flags(args: &[String]) -> Result<Option<JoinCliFlags>> {
             "--shared-build-ms" => {
                 f.shared_build_ms = parse_u64(&next(&mut i)?, "--shared-build-ms")?;
             }
-            "--shared-build-ok" => {
+            "--shared-build-status" => {
                 let raw = next(&mut i)?;
-                f.shared_build_ok = match raw.as_str() {
-                    "true" | "success" => Some(true),
-                    "false" | "failure" => Some(false),
-                    _ => return Err(err(format!("--shared-build-ok: invalid value {raw:?}"))),
+                f.shared_build_status = match raw.as_str() {
+                    "pass" | "true" | "success" => Some(GateVerdict::Pass),
+                    "fail" | "false" | "failure" => Some(GateVerdict::Fail),
+                    "error" => Some(GateVerdict::Error),
+                    _ => {
+                        return Err(err(format!("--shared-build-status: invalid value {raw:?}")));
+                    }
                 };
             }
+            "--shared-build-error" => f.shared_build_error = Some(next(&mut i)?),
             "--plan-queue-wait-ms" => {
                 f.plan_queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--plan-queue-wait-ms")?);
             }
@@ -751,7 +782,8 @@ Options:
   --revision <BASE:HEAD>           Revision base:head for PR subject
   --skip <NAMES>                   Space-separated skipped check names
   --shared-build-ms <MS>           Shared cold build duration in milliseconds
-  --shared-build-ok <true|false>   Whether shared cold build succeeded
+  --shared-build-status <STATE>    Shared cold build status (pass, fail, error)
+  --shared-build-error <MSG>       Shared cold build infrastructure error reason
   --plan-queue-wait-ms <MS>        Plan job runner queue wait in milliseconds
   --queue-wait-ms <MS>             Join job runner queue wait in milliseconds
   --flaky-filed <true|false>       Whether flaky check reports were filed
@@ -807,6 +839,9 @@ pub fn cli(args: &[String]) -> Result<bool> {
         None => queue_wait_from_env(|k| env::var(k).ok())?,
     };
 
+    let shared_build_status = f
+        .shared_build_status
+        .or_else(|| f.shared_build_error.as_ref().map(|_| GateVerdict::Error));
     let result = join_plan(JoinInputs {
         plan_bytes,
         expected_plan_digest: plan_digest,
@@ -822,7 +857,8 @@ pub fn cli(args: &[String]) -> Result<bool> {
         revision: f.revision,
         skip_override,
         shared_build_ms: f.shared_build_ms,
-        shared_build_ok: f.shared_build_ok,
+        shared_build_status,
+        shared_build_error: f.shared_build_error,
         plan_queue_wait_ms: f.plan_queue_wait_ms,
         plan_disk: None,
         join_queue_wait_ms,

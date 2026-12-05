@@ -940,3 +940,189 @@ fn leg_enforces_run_deadline_and_records_error() {
     assert_eq!(hlr["status"], "error", "{hlr}");
     assert!(hlr["error"].as_str().unwrap_or("").contains("ran past its"));
 }
+
+#[test]
+fn single_job_preserves_shared_cold_broken_as_error() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("shared-broken", &standard_flake_nix(&env.system, &sh));
+    let ns = env.fresh_state();
+    let out_dir = env.root.join("shared-broken-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Wrap `nix` so the real `nix build` of the shared cold derivation exits
+    // 137 (>= verdict::STOPPED -> verdict::BROKEN) instead of a build failure.
+    let real_nix = which("nix");
+    let fake_bin = out_dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let nix_shim = fake_bin.join("nix");
+    fs::write(
+        &nix_shim,
+        format!(
+            "#!{sh}\nif [ \"${{1:-}}\" = \"build\" ]; then\n  for a in \"$@\"; do\n    case \"$a\" in\n      *shared-dep.drv*) exit 137 ;;\n    esac\n  done\nfi\nexec \"{}\" \"$@\"\n",
+            real_nix.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&nix_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_with_shim = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let res_p = out_dir.join("result.json");
+    let run = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[("PATH", &path_with_shim)],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--skip",
+            "agents",
+            "--out",
+            res_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("run.log").to_str().unwrap(),
+        ],
+    );
+    assert!(!run.status.success(), "broken shared build must fail run");
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "error", "{res}");
+    let err_text = res["error"].as_str().unwrap_or("");
+    assert!(
+        err_text.contains("shared cold build:") && err_text.contains("137"),
+        "expected shared cold build infra error, got: {err_text}"
+    );
+    assert_eq!(res["jobs"][0]["job"], "plan");
+    assert_eq!(res["jobs"][0]["status"], "error");
+}
+
+#[test]
+fn single_job_bounds_hung_plan_by_run_timeout() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let sleep = which("sleep");
+    let out_dir = env.root.join("plan-deadline-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let repo = env.make_flake("plan-hang", &standard_flake_nix(&env.system, &sh));
+    let ns = env.fresh_state();
+    let real_nix = which("nix");
+    let hang_bin = out_dir.join("hang-bin");
+    fs::create_dir_all(&hang_bin).unwrap();
+    let hang_nix = hang_bin.join("nix");
+    fs::write(
+        &hang_nix,
+        format!(
+            "#!{sh}\nif [ \"${{1:-}}\" = \"eval\" ]; then\n  \"{}\" 30\nfi\nexec \"{}\" \"$@\"\n",
+            sleep.display(),
+            real_nix.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hang_nix, fs::Permissions::from_mode(0o755)).unwrap();
+    let hang_path = format!(
+        "{}:{}",
+        hang_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let plan_started = std::time::Instant::now();
+    let plan_run = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[("PATH", &hang_path)],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--run-timeout",
+            "2",
+            "--out",
+            out_dir.join("plan-hang-result.json").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !plan_run.status.success(),
+        "hung plan must fail under --run-timeout"
+    );
+    assert!(
+        plan_started.elapsed().as_secs() < 15,
+        "hung plan was not bounded: {:?}",
+        plan_started.elapsed()
+    );
+    let stderr = String::from_utf8_lossy(&plan_run.stderr);
+    assert!(stderr.contains("ran past its"), "stderr: {stderr}");
+}
+
+#[test]
+fn single_job_shares_one_deadline_across_shared_and_leg_builds() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let sleep = which("sleep");
+    let out_dir = env.root.join("shared-deadline-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Shared cold build (3s) + leg build (4s) share ONE 5s deadline rather
+    // than each stage getting a fresh 5s timeout (which would let both pass).
+    let slow_flake = format!(
+        r#"{{
+  outputs = {{ self }}: let
+    mk = name: body: derivation {{
+      inherit name;
+      system = "{sys}";
+      builder = "{sh}";
+      args = [ "-c" body ];
+    }};
+    sharedDep = mk "shared-dep" "{sleep} 3; echo shared > \"$out\"";
+  in {{
+    checks."{sys}" = {{
+      alpha = mk "check-alpha" "{sleep} 4; cat ${{sharedDep}} > \"$out\"";
+      beta = mk "check-beta" "cat ${{sharedDep}} > \"$out\"";
+    }};
+  }};
+}}"#,
+        sys = env.system,
+        sleep = sleep.display(),
+    );
+    let slow_repo = env.make_flake("slow-multi-stage", &slow_flake);
+    let ns = env.fresh_state();
+    let res_p = out_dir.join("slow-result.json");
+    let run_started = std::time::Instant::now();
+    let slow_run = env.bin(
+        &slow_repo,
+        &ns,
+        "",
+        &[],
+        &[
+            "run",
+            "--flake",
+            slow_repo.to_str().unwrap(),
+            "--run-timeout",
+            "5",
+            "--out",
+            res_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("slow.log").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !slow_run.status.success(),
+        "combined shared (3s) + leg (4s) must exceed one 5s deadline"
+    );
+    assert!(
+        run_started.elapsed().as_secs() < 15,
+        "shared deadline took too long: {:?}",
+        run_started.elapsed()
+    );
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "error", "{res}");
+    assert!(
+        res["error"].as_str().unwrap_or("").contains("ran past its"),
+        "expected deadline error in unified result: {res}"
+    );
+}

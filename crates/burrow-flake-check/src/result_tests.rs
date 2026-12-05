@@ -2,7 +2,7 @@
 //! validation, byte-for-byte Conary attestation predicate equivalence with
 //! `.github/workflows/flake-check.yml`, step summary rendering, and disk parsing.
 use crate::join::{JoinInputs, join_plan};
-use crate::leg::{leg_nix_config, verify_leg_plan_bytes};
+use crate::leg::{leg_nix_config, settle_shared_status, verify_leg_plan_bytes};
 use crate::planner::{
     CONTRACT as PLAN_CONTRACT, CacheSource, CheckStatus, EvaluatedOutput, GatePlan, PlanSummary,
     PlanTiming, PlannedCheck, PlannedLeg, StoreInfo, TreeIdentity, canonical_json, plan_digest,
@@ -253,7 +253,8 @@ fn base_join_inputs(bytes: Vec<u8>, digest: String, legs: Vec<LegResult>) -> Joi
         revision: None,
         skip_override: None,
         shared_build_ms: 0,
-        shared_build_ok: None,
+        shared_build_status: None,
+        shared_build_error: None,
         plan_queue_wait_ms: None,
         plan_disk: None,
         join_queue_wait_ms: Some(400),
@@ -434,22 +435,100 @@ fn join_handles_checks_built_by_shared_cold() {
         "{err}"
     );
 
-    // shared_build_ok = Some(true) marks the shared check built and passes.
+    // shared_build_status = Some(Pass) marks the shared check built and passes.
     let mut ok_inputs = base_join_inputs(bytes.clone(), digest.clone(), vec![l2.clone()]);
     ok_inputs.shared_build_ms = 900;
-    ok_inputs.shared_build_ok = Some(true);
+    ok_inputs.shared_build_status = Some(GateVerdict::Pass);
     let ok_res = join_plan(ok_inputs).unwrap();
     assert_eq!(ok_res.result, GateVerdict::Pass);
     assert_eq!(ok_res.checks[2].outcome, CheckOutcome::Built);
     assert_eq!(ok_res.checks[2].duration_ms, 900);
 
-    // shared_build_ok = Some(false) marks the shared check failed and fails the gate.
-    let mut fail_inputs = base_join_inputs(bytes, digest, vec![l2]);
-    fail_inputs.shared_build_ok = Some(false);
+    // shared_build_status = Some(Fail) marks the shared check failed and fails the gate.
+    let mut fail_inputs = base_join_inputs(bytes.clone(), digest.clone(), vec![l2.clone()]);
+    fail_inputs.shared_build_status = Some(GateVerdict::Fail);
     let fail_res = join_plan(fail_inputs).unwrap();
     assert_eq!(fail_res.result, GateVerdict::Fail);
     assert_eq!(fail_res.checks[2].outcome, CheckOutcome::Failed);
     assert_eq!(fail_res.jobs[0].status, GateVerdict::Fail);
+
+    // shared_build_status = Some(Error) preserves infrastructure error instead of Fail.
+    let mut err_inputs = base_join_inputs(bytes, digest, vec![l2]);
+    err_inputs.shared_build_status = Some(GateVerdict::Error);
+    err_inputs.shared_build_error = Some("nix was killed or couldn't run (exit 137)".to_owned());
+    let err_res = join_plan(err_inputs).unwrap();
+    assert_eq!(err_res.result, GateVerdict::Error);
+    assert_eq!(
+        err_res.error.as_deref(),
+        Some("shared cold build: nix was killed or couldn't run (exit 137)")
+    );
+    assert_eq!(err_res.jobs[0].status, GateVerdict::Error);
+    assert_eq!(
+        err_res.jobs[0].error.as_deref(),
+        Some("nix was killed or couldn't run (exit 137)")
+    );
+    let pred = err_res.predicate().unwrap();
+    assert_eq!(pred.result, "error");
+    assert_eq!(
+        pred.error.as_deref(),
+        Some("shared cold build: nix was killed or couldn't run (exit 137)")
+    );
+    assert!(pred.checks.is_none());
+}
+
+#[test]
+fn settle_shared_status_preserves_broken_and_timeout_errors() {
+    assert_eq!(
+        settle_shared_status(Ok(crate::Ended {
+            code: 0,
+            last: String::new(),
+        })),
+        (GateVerdict::Pass, None)
+    );
+    assert_eq!(
+        settle_shared_status(Ok(crate::Ended {
+            code: 1,
+            last: "error: build failed".to_owned(),
+        })),
+        (GateVerdict::Fail, None)
+    );
+    assert_eq!(
+        settle_shared_status(Ok(crate::Ended {
+            code: crate::verdict::BROKEN,
+            last: "nix was killed or couldn't run (exit 137)".to_owned(),
+        })),
+        (
+            GateVerdict::Error,
+            Some("nix was killed or couldn't run (exit 137)".to_owned())
+        )
+    );
+    assert_eq!(
+        settle_shared_status(Ok(crate::Ended {
+            code: crate::verdict::BROKEN,
+            last: String::new(),
+        })),
+        (
+            GateVerdict::Error,
+            Some("shared cold build broke without saying why".to_owned())
+        )
+    );
+    assert_eq!(
+        settle_shared_status(Ok(crate::Ended {
+            code: 137,
+            last: String::new(),
+        })),
+        (
+            GateVerdict::Error,
+            Some("shared cold build's worker ended with 137".to_owned())
+        )
+    );
+    assert_eq!(
+        settle_shared_status(Err(crate::err("it ran past its 0 minutes"))),
+        (
+            GateVerdict::Error,
+            Some("it ran past its 0 minutes".to_owned())
+        )
+    );
 }
 
 #[test]
