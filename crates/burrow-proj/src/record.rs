@@ -278,6 +278,9 @@ pub fn derive(job: &Job) -> Record {
     }
     let item = facts.as_ref().and_then(|f| job_wait(job.cfg, f));
     let since = match (&item, &facts) {
+        _ if stage == Stage::Parked => crate::policy::parked_at(job)
+            .or(facts.as_ref().map(|f| f.ended))
+            .unwrap_or(0),
         (Some(i), _) => i.since as i64,
         (None, Some(f)) => match stage {
             Stage::Queued => f.queued,
@@ -292,10 +295,7 @@ pub fn derive(job: &Job) -> Record {
     // reading of its turn.
     let held = wait.iter().any(|w| matches!(w, Wait::Policy(_)));
     let overdue_at = match (&stage, wait.first()) {
-        (Stage::Parked, Some(w)) => {
-            let at = crate::policy::parked_at(job).unwrap_or(since);
-            w.overdue_at(at, &crate::wait::Facts::of(job.cfg))
-        }
+        (Stage::Parked, Some(w)) => w.overdue_at(since, &crate::wait::Facts::of(job.cfg)),
         _ if held => None,
         _ => item.as_ref().map(|i| i.due as i64),
     };
@@ -601,7 +601,12 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
             .ok()
             .and_then(|s| s.link)
             .filter(|l| !l.is_empty()),
-        queued: mtime(&prompt).unwrap_or(0),
+        // A release by the policy starts a queued turn's clock again.
+        queued: mtime(&prompt).unwrap_or(0).max(
+            read(&crate::policy::path(job, "released"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0),
+        ),
         slot: if job.retry_pending(&n) {
             0
         } else {

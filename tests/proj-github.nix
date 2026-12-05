@@ -434,10 +434,9 @@ import ./proj/test.nix { inherit self pkgs; } "proj-github" ''
       w = waits()[waiting]
       assert w["unstick"] is True and w["phase"] == "turn 1 is waiting for the --unstick slot, which another --unstick turn holds", w
       # A turn begun before the switch that brought proj unstick writes the
-      # job's waits without it, as it takes a slot, waits inside its run or
+      # job's entry without it, as it takes a slot, waits inside its run or
       # ends: every pass tells the watchdog again.
-      machine.succeed(f"cd /data/dev/jobs && ${pkgs.jq}/bin/jq -c 'del(.unstick)' .waits/{waiting} >/tmp/w && cp /tmp/w .waits/{waiting}"
-                      f" && ${pkgs.jq}/bin/jq -c --arg id {waiting} 'del(.items[$id].unstick)' .waits.json >/tmp/w && cp /tmp/w .waits.json")
+      machine.succeed(f"cd /data/dev/jobs && ${pkgs.jq}/bin/jq -c --arg id {waiting} 'del(.items[$id].unstick)' .waits.json >/tmp/w && cp /tmp/w .waits.json")
       assert "unstick" not in waits()[waiting], waits()[waiting]
       machine.succeed("su - dev -c 'proj-inbox o/u'")
       assert waits()[waiting]["unstick"] is True, waits()[waiting]

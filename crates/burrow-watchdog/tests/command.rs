@@ -26,8 +26,7 @@ fn text(b: &[u8]) -> String {
 }
 
 // A pass kicks one stall's pass and hands the other to a job; status shows
-// it all and changes nothing; snooze gives one more time, and takes only
-// what it should.
+// it all and changes nothing; wait holds one on a condition.
 #[test]
 fn command() {
     let dir = tempfile::tempdir().unwrap();
@@ -63,7 +62,7 @@ fn command() {
             "stateDir": state, "proj": d.join("proj"), "project": "homelab", "jobTimeout": 60, "jobIdle": 20,
             "sources": {"autoland": {"file": watch, "about": "the PR steward", "look": "journalctl -u autoland.",
                                      "kick": "autoland", "stale": null}},
-            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200,
+            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200, "releasedGrace": 300,
             "stewardKick": "autoland", "labels": null, "notify": d.join("notify"), "owner": "Sam", "host": "box",
         })
         .to_string(),
@@ -106,27 +105,65 @@ fn command() {
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
     assert!(wake[""].as_f64().is_some(), "{wake}");
 
-    let snoozed = watchdog(
-        &config,
-        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
+    holds(&config);
+}
+
+// wait holds a stall on a condition, and takes only what it should.
+fn holds(config: &Path) {
+    // A unit that isn't there reads inactive, or can't be read here at all:
+    // either way it holds.
+    let unit = "burrow-watchdog-test-none.service";
+    let held = watchdog(
+        config,
+        &[
+            "wait",
+            "autoland",
+            "sam/q#2",
+            "30",
+            "unit",
+            unit,
+            "inactive",
+            "a long build",
+        ],
     );
-    assert!(snoozed.status.success(), "{}", text(&snoozed.stderr));
-    assert!(text(&snoozed.stdout).starts_with("snoozed until "));
-    let status = text(&watchdog(&config, &["status"]).stdout);
+    assert!(held.status.success(), "{}", text(&held.stderr));
     assert!(
-        status.contains("stalled (more time: a long build): PR #2"),
+        text(&held.stdout).starts_with(&format!("waiting on {unit} is inactive until ")),
+        "{}",
+        text(&held.stdout)
+    );
+    let status = text(&watchdog(config, &["status"]).stdout);
+    assert!(
+        status.contains(&format!("(waiting on {unit} is inactive until "))
+            && status.contains(": a long build): PR #2"),
         "{status}"
     );
-    assert!(status.contains("stalled (kicked): PR #7"), "{status}");
+    assert!(status.contains("(kicked): PR #7"), "{status}");
 
-    let twice = watchdog(&config, &["snooze", "autoland", "sam/q#2", "30", "again"]);
-    assert!(!twice.status.success() && text(&twice.stderr).contains("once already"));
+    let none = watchdog(
+        config,
+        &[
+            "wait", "autoland", "sam/x#1", "30", "unit", unit, "inactive", "why",
+        ],
+    );
+    assert!(!none.status.success() && text(&none.stderr).contains("nothing to hold"));
+    let mood = watchdog(
+        config,
+        &["wait", "autoland", "sam/q#2", "30", "mood", "fine", "why"],
+    );
+    assert!(!mood.status.success() && text(&mood.stderr).contains("a condition is"));
     for bad in [
-        &["snooze", "autoland", "x", "soon", "why"][..],
+        &[
+            "wait", "autoland", "x", "soon", "unit", unit, "inactive", "why",
+        ][..],
+        &[
+            "wait", "autoland", "sam/q#2", "30", "unit", unit, "inactive",
+        ],
+        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
         &["status", "now"],
         &["pass"],
     ] {
-        let out = watchdog(&config, bad);
+        let out = watchdog(config, bad);
         assert!(
             !out.status.success() && text(&out.stderr).contains("usage"),
             "{bad:?}"

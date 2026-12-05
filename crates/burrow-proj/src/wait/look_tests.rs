@@ -8,14 +8,14 @@ use crate::policy::{Identity, parked, path};
 use crate::{now, read};
 use std::fs;
 
-pub(super) struct Rig {
-    pub(super) dir: tempfile::TempDir,
-    pub(super) cfg: Config,
+pub(crate) struct Rig {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) cfg: Config,
 }
 
 /// Nothing woken by anything: kicks dropped, no unit up, GitHub saying
 /// `issue` of every issue and `comments` comments on it.
-pub(super) fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();
     cfg.jobs = dir.path().join("jobs");
@@ -49,7 +49,7 @@ impl Rig {
     }
 
     /// A change through the settings door, to the overlay the rig made.
-    pub(super) fn settings(&self, line: &str) {
+    pub(crate) fn settings(&self, line: &str) {
         let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
         self.cfg
             .settings
@@ -61,7 +61,7 @@ impl Rig {
 
     /// A job whose one turn ended, bound to `repo`'s automated work or, with
     /// none, to the machine's own.
-    pub(super) fn job(&self, id: &'static str, repo: Option<&str>) -> Job<'_> {
+    pub(crate) fn job(&self, id: &'static str, repo: Option<&str>) -> Job<'_> {
         let job = Job::new(&self.cfg, id);
         fs::create_dir_all(&job.dir).unwrap();
         let (identity, kind) = match repo {
@@ -193,10 +193,13 @@ fn a_park_with_no_wait_is_an_orphan_no_look_releases() {
     );
     // Found by the look though nothing published it before: on the watch,
     // overdue since it was parked, never held as a pause is.
-    let item: serde_json::Value =
-        serde_json::from_str(&read(&r.cfg.jobs.join(".waits/j1")).unwrap()).unwrap();
-    assert_eq!(item["due"].as_f64(), Some(1.0), "{item}");
-    assert!(!r.cfg.jobs.join(".waits-held/j1").exists());
+    let e = crate::waits::entry_of(&r.cfg, "j1").unwrap();
+    assert_eq!(e.item.due, 1.0, "{e:?}");
+    // And one the watchdog's rule says can never end.
+    assert!(
+        e.waiting.paused.is_none() && e.waiting.never.is_some(),
+        "{e:?}"
+    );
 }
 
 /// The release that would have come from the policy's own wake is lost:

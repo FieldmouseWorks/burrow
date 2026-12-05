@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::tests::example;
+use crate::waits::{is_paused, is_watched};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -159,11 +160,11 @@ fn discovery_retries_keep_the_original_policy_and_scope_clock() {
         fs::write(cfg.jobs.join("undeclared/1.end"), "undeclared").unwrap();
         assert!(rewatch_all(&cfg));
         for id in ["failed", "undeclared"] {
-            assert!(cfg.jobs.join(".waits").join(id).exists(), "{change}: {id}");
+            assert!(is_watched(&cfg, id), "{change}: {id}");
         }
         for id in ["settled", "stopped", "owned", "previously-allowed"] {
-            assert!(!cfg.jobs.join(".waits").join(id).exists(), "{change}: {id}");
-            assert!(!held.join(id).exists(), "{change}: {id}");
+            assert!(!is_watched(&cfg, id), "{change}: {id}");
+            assert!(!is_paused(&cfg, id), "{change}: {id}");
         }
         assert!(held.join(ADOPTED).exists());
         assert!(!pending.exists());
@@ -267,8 +268,8 @@ fn retained_callers_delegate_the_entire_migration_and_reset_across_chains() {
             finished(&mut child.0);
             assert_eq!(held.join(ADOPTED).exists(), enabled);
             if enabled {
-                assert!(held.join("failed").exists());
-                assert!(held.join("undeclared").exists());
+                assert!(is_paused(&cfg, "failed"));
+                assert!(is_paused(&cfg, "undeclared"));
             } else {
                 // A later enabling owner discovers the disabled interval's
                 // failed and undeclared waits too.
@@ -277,8 +278,8 @@ fn retained_callers_delegate_the_entire_migration_and_reset_across_chains() {
                 std::os::unix::fs::symlink(&enabled_owner, &cfg.deployed).unwrap();
                 cfg.me = enabled_owner;
                 assert!(rewatch_all(&cfg));
-                assert!(held.join("failed").exists());
-                assert!(held.join("undeclared").exists());
+                assert!(is_paused(&cfg, "failed"));
+                assert!(is_paused(&cfg, "undeclared"));
             }
         }
     }
@@ -346,10 +347,10 @@ fn a_policy_change_mid_scan_uses_saved_selection_and_current_publication() {
         fs::write(cfg.jobs.join("failed/1.end"), "done").unwrap();
         drop(gate);
         assert!(scan.join().unwrap());
-        assert!(cfg.jobs.join(".waits/undeclared").exists());
+        assert!(is_watched(&cfg, "undeclared"));
         for id in ["failed", "allowed-before-scan"] {
-            assert!(!cfg.jobs.join(".waits").join(id).exists());
-            assert!(!cfg.jobs.join(HELD).join(id).exists());
+            assert!(!is_watched(&cfg, id));
+            assert!(!is_paused(&cfg, id));
         }
     }
 }
@@ -381,8 +382,10 @@ fn switching_watchdog_configuration_mid_pass_leaves_completion_to_the_new_owner(
         assert!(scan.join().unwrap());
         assert_eq!(cfg.jobs.join(HELD).join(ADOPTED).exists(), enabled);
         if enabled {
-            assert!(cfg.jobs.join(HELD).join("failed").exists());
-            assert!(cfg.jobs.join(HELD).join("undeclared").exists());
+            // The new owner's watch file.
+            cfg.waits = Some(tmp.path().join("waits.json"));
+            assert!(is_paused(&cfg, "failed"));
+            assert!(is_paused(&cfg, "undeclared"));
         }
     }
 }
@@ -404,8 +407,8 @@ fn concurrent_passes_share_the_completion_boundary() {
     drop(gate);
     assert!(first.join().unwrap());
     assert!(second.join().unwrap());
-    assert!(!cfg.jobs.join(HELD).join("historical-failure").exists());
-    assert!(!cfg.jobs.join(".waits/historical-failure").exists());
+    assert!(!is_paused(&cfg, "historical-failure"));
+    assert!(!is_watched(&cfg, "historical-failure"));
 }
 
 #[test]
@@ -444,7 +447,7 @@ fn failed_outcomes_do_not_hide_rejected_end_records() {
     assert!(!cfg.jobs.join(HELD).join(ADOPTED).exists());
     fs::remove_file(cfg.jobs.join("failed/1.end")).unwrap();
     assert!(rewatch_all(&cfg));
-    assert!(cfg.jobs.join(HELD).join("failed").exists());
+    assert!(is_paused(&cfg, "failed"));
 }
 
 #[test]
@@ -463,8 +466,8 @@ fn retained_single_job_publications_use_the_deployed_watchdog_setting() {
         let mut child = Kid(Command::new(old).arg("_rewatch").spawn().unwrap());
         finished(&mut child.0);
         assert_eq!(cfg.jobs.join(HELD).join(ADOPTED).exists(), enabled);
-        assert_eq!(cfg.jobs.join(HELD).join("failed").exists(), enabled);
-        assert_eq!(cfg.jobs.join(HELD).join("undeclared").exists(), enabled);
+        assert_eq!(is_paused(&cfg, "failed"), enabled);
+        assert_eq!(is_paused(&cfg, "undeclared"), enabled);
     }
 }
 
@@ -506,8 +509,8 @@ fn a_disabled_interval_during_incomplete_adoption_preserves_both_intervals() {
     fs::remove_file(cfg.jobs.join("old-interval/1.end")).unwrap();
     fs::write(cfg.jobs.join("old-interval/1.end"), "undeclared").unwrap();
     assert!(rewatch_all(&cfg));
-    assert!(cfg.jobs.join(".waits/old-interval").exists());
-    assert!(cfg.jobs.join(HELD).join("new-interval").exists());
+    assert!(is_watched(&cfg, "old-interval"));
+    assert!(is_paused(&cfg, "new-interval"));
 }
 
 #[test]
@@ -526,7 +529,7 @@ fn completed_pending_cleanup_is_not_reused_for_a_later_disabled_interval() {
     policy(&cfg, r#"{"repos":{"sam/other":false}}"#);
     cfg.waits = waits;
     assert!(rewatch_all(&cfg));
-    assert!(cfg.jobs.join(HELD).join("new-interval").exists());
+    assert!(is_paused(&cfg, "new-interval"));
 }
 
 #[test]
@@ -569,9 +572,8 @@ fn pending_work_survives_unreadable_journals_and_odd_ids() {
         fs::remove_file(cfg.jobs.join("unreadable/1.end")).unwrap();
         fs::write(cfg.jobs.join("unreadable/1.end"), "undeclared").unwrap();
         assert!(rewatch_all(&cfg), "{broken}");
-        let waits = cfg.jobs.join(".waits");
-        assert!(waits.join("a\nb\r").exists(), "{broken}");
-        assert!(waits.join("a").exists(), "{broken}");
+        assert!(is_watched(&cfg, "a\nb\r"), "{broken}");
+        assert!(is_watched(&cfg, "a"), "{broken}");
         assert!(held.join(ADOPTED).exists(), "{broken}");
     }
 }

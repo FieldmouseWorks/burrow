@@ -137,9 +137,7 @@ pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTree
         .into_iter()
         .collect();
     ids.extend(up.iter().filter_map(|u| unit_job(u)));
-    for d in [".waits", ".waits-held"] {
-        ids.extend(names(&cfg.jobs.join(d))?.into_iter().filter(|n| named(n)));
-    }
+    ids.extend(crate::waits::watched(cfg)?.into_iter().filter(|n| named(n)));
     ids.extend(
         names(&cfg.jobs.join(".queue"))?
             .into_iter()
@@ -236,13 +234,21 @@ mod tests {
 
     #[test]
     fn candidates_are_the_index_units_waits_and_queue() {
-        let (_tmp, cfg) = rig();
+        let (_tmp, mut cfg) = rig();
         for d in [".live", ".waits", ".waits-held", ".queue"] {
             fs::create_dir_all(cfg.jobs.join(d)).unwrap();
         }
         fs::write(cfg.jobs.join(SEEDED), seeded_for(&cfg)).unwrap();
         fs::write(cfg.jobs.join(".live/parked"), "").unwrap();
-        fs::write(cfg.jobs.join(".waits/watched"), "").unwrap();
+        // The watch file's, and what a proj from before kept per job.
+        let file = cfg.jobs.join("../waits.json");
+        cfg.waits = Some(file.clone());
+        fs::write(
+            &file,
+            r#"{"at": 1, "items": {"watched": {}, "paused": {}}}"#,
+        )
+        .unwrap();
+        fs::write(cfg.jobs.join(".waits/legacy"), "").unwrap();
         fs::write(cfg.jobs.join(".waits/half.new"), "").unwrap();
         fs::write(cfg.jobs.join(".waits-held/held"), "").unwrap();
         fs::write(cfg.jobs.join(".queue/2-17-queued one"), "").unwrap();
@@ -253,7 +259,18 @@ mod tests {
         ]
         .into();
         let got: Vec<_> = candidates(&cfg, &up).unwrap().into_iter().collect();
-        assert_eq!(got, ["held", "parked", "queued one", "run ning", "watched"]);
+        assert_eq!(
+            got,
+            [
+                "held",
+                "legacy",
+                "parked",
+                "paused",
+                "queued one",
+                "run ning",
+                "watched"
+            ]
+        );
     }
 
     #[test]

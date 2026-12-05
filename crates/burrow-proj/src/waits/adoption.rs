@@ -107,13 +107,9 @@ fn local(cfg: &Config) -> io::Result<bool> {
         migration.save(&pending)?;
         complete = scanned;
     }
-    let mut ids: BTreeSet<String> = [".waits", HELD]
-        .iter()
-        .flat_map(|d| fs::read_dir(cfg.jobs.join(d)).into_iter().flatten())
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.') && !n.ends_with(".new"))
-        .collect();
+    // Every job the watchdog has now, paused or not, is looked at again:
+    // a pause lifted, or a release come, is in no other event.
+    let mut ids: BTreeSet<String> = watched(cfg)?;
     if let Some(migration) = &migration {
         ids.extend(migration.found.iter().cloned());
     }

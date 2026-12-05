@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
-use burrow_watchdog::MIN;
 use burrow_watchdog::config::{Config, Labels, Source};
+use burrow_watchdog::hold::Condition;
 use burrow_watchdog::ladder::run;
 use burrow_watchdog::state::{Stall, State, load};
 use burrow_watchdog::world::World;
+use burrow_watchdog::{GRACE, MIN};
 use serde_json::{Value, json};
 
 /// The tests' clock.
@@ -42,6 +43,11 @@ pub struct Fake {
     pub opened: RefCell<BTreeSet<String>>,
     /// The notices notify asked to open and hasn't seen closed.
     pub kept: RefCell<BTreeSet<String>>,
+    /// What each held stall's condition reads, by its words; one not here
+    /// can't be read.
+    pub readings: RefCell<HashMap<String, String>>,
+    /// Every condition read, by its words.
+    pub read: RefCell<Vec<String>>,
 }
 
 impl World for Fake {
@@ -120,6 +126,11 @@ impl World for Fake {
         }
         Some(0)
     }
+
+    fn reading(&self, on: &Condition) -> Option<String> {
+        self.read.borrow_mut().push(on.says());
+        self.readings.borrow().get(&on.says()).cloned()
+    }
 }
 
 /// A machine with a steward (whose watch file it should write at least
@@ -182,6 +193,7 @@ impl Machine {
             app: None,
             kick: "http://127.0.0.1:8788/kick".into(),
             escalate_after: 7200.0,
+            released_grace: GRACE,
             steward_kick: Some("autoland".into()),
             labels: Some(Labels {
                 owner: "needs-owner".into(),
@@ -260,6 +272,14 @@ impl Machine {
 
     pub fn opened(&self) -> usize {
         self.world.opened.borrow().len()
+    }
+
+    /// What a condition, by its words, reads from now on.
+    pub fn reads(&self, on: &str, reading: &str) {
+        self.world
+            .readings
+            .borrow_mut()
+            .insert(on.into(), reading.into());
     }
 
     pub fn state_of(&self, job: &str, state: &str) {

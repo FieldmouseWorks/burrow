@@ -540,7 +540,15 @@ see [README.md](../README.md).
   moving gets a look before anyone has to notice it. Each source keeps a file
   of what it waits on now and by when that should be over: proj, every job's turn waiting in line (`proj.stallAfterMinutes`), running
   past its timeout, awaiting GitHub past `awaitHours`, or ended without
-  saying what comes next or in a failure (at once). Past a deadline it kicks
+  saying what comes next or in a failure (at once), and every park; proj's
+  items also say what ends each wait (the other sources, so far, only
+  their deadlines). One rule reads every source: a wait released but not
+  moving (what ends it came about `releasedGraceMinutes` ago and nothing
+  stepped), one that can't end (a cycle of waits, found across every
+  source that names what it waits on, a wait on a job or a kind of slot
+  this machine doesn't have, or a park that names none), or one past its
+  deadline is a stall. A paused repo's wait is shown as paused in `status`,
+  never a stall. A stall gets its kind named all the way up. It kicks
   that item's pass (one kick for all that share it, and none again when the
   run it started fails), then hands
   every stall that's ready to one agent job ahead of proj's line, then puts
@@ -551,7 +559,12 @@ see [README.md](../README.md).
   withdrawn (`proj withdraw`, which ends a job only while its turn waits for a
   slot, so one that has started is never stopped), so it never takes a slot
   for nothing. A job that finds one
-  legitimately slow gives it more time, once, with a reason. While proj says
+  legitimately waiting ends with `burrow-watchdog wait SOURCE KEY MINUTES
+  CONDITION... WHY`, a condition the watchdog reads itself (a PR's state,
+  a label on an issue, a unit's state, the revision the machine runs) and
+  a deadline (six hours at most): nothing launches while it holds, a job
+  launches once it changes, and the stall goes on up once the deadline
+  passes. A condition it can't read holds. While proj says
   an engine is out of usage, it holds what only that engine can move (a
   turn in proj's line, a wait its source says is on a job using it) and not
   already on the issue or yours, and takes each up again from its kick after
@@ -559,7 +572,7 @@ see [README.md](../README.md).
   written, a turn past its deadline) still gets its kick, and when no engine
   can take it, you hear of it by the deadline a job's would have had. It
   books its own next pass for the next deadline: no timer,
-  and no GitHub calls of its own. `burrow-watchdog status` shows what it
+  and no GitHub calls of its own but reading a held condition. `burrow-watchdog status` shows what it
   watches. With `units.enable` (on with the watchdog), what's broken on the
   machine itself is a source too (`burrow-units`): a failed unit, and a
   program that dumped core, whoever ran it, is a stall `units.graceMinutes`

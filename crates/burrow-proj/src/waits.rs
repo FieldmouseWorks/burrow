@@ -1,6 +1,8 @@
 //! What each job waits on, for the stall watchdog: [`job_wait`] says what one
-//! job's is, [`rewatch`] tells the watchdog, and [`waiting`] reads what a
-//! running turn waits in line for.
+//! job's turn waits on and by when (the record's own reading of a turn,
+//! [`crate::record::derive`]), [`project`] makes the watchdog's entry from
+//! the record and what ends each of its waits, [`rewatch`] tells the
+//! watchdog, and [`waiting`] reads what a running turn waits in line for.
 //!
 //! Watched: a turn waiting in line, for a slot or inside its run (its clock
 //! stands still meanwhile), for stallAfterMinutes, and while the machine is
@@ -14,20 +16,22 @@
 //! a turn that asks a person (their reply resumes it) or is done, one proj
 //! stop ended, and any ended turn of an --owned job.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use burrow_watchdog::watch::Item;
-use serde_json::{Map, Value, json};
+use burrow_watchdog::watch::{Entry, Item, Waiting, entry};
+use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::job::Job;
+use crate::record::Stage;
 use crate::slot::successor;
-use crate::wait::Wait;
-use crate::{GRACE, RESUME_GRACE, mtime, now, read, swap, usage};
+use crate::wait::{Kind, Wait};
+use crate::{GRACE, RESUME_GRACE, mtime, now, swap, usage};
 
 /// What [`job_wait`] reads of a job's latest turn.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -273,8 +277,8 @@ pub fn waiting(dir: &Path) -> Option<(i64, String)> {
 }
 
 /// The waits of the jobs named, brought up to date for the stall watchdog:
-/// jobs/.waits/ID has a job's ([`job_wait`]'s) while it has one, and the
-/// watch file all of them, which the watchdog reads. Called after each
+/// the watch file has each job's entry ([`project`]) while it waits on
+/// anything the watchdog watches, and the watchdog reads it. Called after each
 /// change to a job (a turn starting, taking its slot, ending, a stop), under
 /// one lock, so the last look at a job is the one that stands, and the
 /// watchdog is kicked when what it reads changed. A job whose last change
@@ -375,151 +379,138 @@ pub fn rewatch_later(cfg: &Config, id: &str) {
     std::thread::spawn(move || rewatch(&cfg, &[&id]));
 }
 
-/// The jobs (an empty file each) with a wait the policy keeps from the
-/// watchdog while it denies or parks them: a pause, a scope that leaves
-/// their repo out, an admission it can't read. They're watched again once
-/// it lets them be ([`rewatch_all`]), however their turn ended; a job that
-/// has no wait to keep (settled, stopped, done) has none here.
+/// Adoption's state (`.adopted`, `.adopting`: [`adoption`]), in the folder
+/// that also kept a mark for each job the policy held from the watchdog
+/// before a paused job was an entry of the watch file. Such a mark, and a
+/// `.waits/ID` a proj from before the one projection kept for each job, is
+/// folded into the watch file by the next publication and removed.
 const HELD: &str = ".waits-held";
+const LEGACY: &str = ".waits";
 
+/// The jobs the watch file names, paused or not, and any a proj from
+/// before kept a file of its own for that no publication has folded in
+/// yet: what a pass that keeps jobs (prune, the live index) counts as the
+/// watchdog's. An error when one that would say can't be read.
+pub(crate) fn watched(cfg: &Config) -> io::Result<BTreeSet<String>> {
+    let mut ids = legacy(cfg)?;
+    if let Some(file) = &cfg.waits {
+        match fs::read(file) {
+            Ok(bytes) => {
+                let v: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if let Some(items) = v.get("items").and_then(Value::as_object) {
+                    ids.extend(items.keys().cloned());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ids)
+}
+
+/// Job `id`'s entry in the watch file, as the watchdog reads it.
+#[cfg(test)]
+pub(crate) fn entry_of(cfg: &Config, id: &str) -> Option<Entry> {
+    let (_, mut all) = burrow_watchdog::watch::entries(cfg.waits.as_ref()?)?;
+    all.remove(id)
+}
+
+/// Whether the watchdog watches job `id`: an entry, not paused.
+#[cfg(test)]
+pub(crate) fn is_watched(cfg: &Config, id: &str) -> bool {
+    entry_of(cfg, id).is_some_and(|e| e.waiting.paused.is_none())
+}
+
+/// Whether the watch file shows job `id` paused: the policy keeps it.
+#[cfg(test)]
+pub(crate) fn is_paused(cfg: &Config, id: &str) -> bool {
+    entry_of(cfg, id).is_some_and(|e| e.waiting.paused.is_some())
+}
+
+/// The jobs a proj from before the one projection kept a file of its own
+/// for: `.waits/ID`, or a hold mark in `.waits-held/`.
+fn legacy(cfg: &Config) -> io::Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    for d in [LEGACY, HELD] {
+        match fs::read_dir(cfg.jobs.join(d)) {
+            Ok(entries) => {
+                for e in entries {
+                    let name = e?.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with('.') && !name.ends_with(".new") {
+                        ids.insert(name);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ids)
+}
+
+/// The jobs of `ids` brought up to date in the watch file, under one lock,
+/// and with them each job whose wait names one of them (what happened to
+/// a job is what releases a wait on it) and any a proj from before kept a
+/// file of its own for; one whose folder is gone dropped. The watchdog is
+/// kicked when what it reads changed.
 fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
     let Some(file) = &cfg.waits else {
         // Nothing is held for a watchdog that isn't there, so the stretch
         // that follows has its jobs found again.
         return adoption::reset(cfg);
     };
-    let dir = cfg.jobs.join(".waits");
-    fs::create_dir_all(&dir)?;
-    let held = cfg.jobs.join(HELD);
-    fs::create_dir_all(&held)?;
     let _lock = crate::held::Held::lock(
         OpenOptions::new()
             .append(true)
             .create(true)
             .open(cfg.jobs.join(".waits.lock"))?,
     )?;
-    for id in ids {
-        let f = dir.join(id);
-        let job = Job::new(cfg, id);
-        let parked = crate::policy::parked(&job);
-        let kept = parked || crate::policy::denied(&job);
-        let wait = Some(&job)
-            .filter(|job| job.dir.is_dir())
-            .and_then(|job| {
-                if parked {
-                    park_wait(cfg, job)
-                } else {
-                    job_wait_of(cfg, job)
-                }
-            })
-            .map(|mut item| {
-                item.repo = crate::policy::repository(&job);
-                item
-            });
-
-        // Held while the policy keeps it, watched once it doesn't. A parked
-        // job is watched by what its park waits on, overdue as that says,
-        // and held while that's the policy, a person's pause: its park
-        // record keeps it held. The replacement is committed before the
-        // hold is dropped, so a failed write leaves the job discoverable.
-        let mark = held.join(id);
-        let drop_file = |p: PathBuf| match fs::remove_file(p) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-        if parked && wait.is_none() || !parked && kept && wait.is_some() {
-            fs::write(&mark, "")?;
-            drop_file(f.clone())?;
-            drop_file(f.with_file_name(format!("{id}.new")))?;
-        } else if let Some(item) = wait {
-            swap(&f, &format!("{}\n", json!(item)))?;
-            drop_file(mark)?;
-        } else {
-            drop_file(f.clone())?;
-            drop_file(f.with_file_name(format!("{id}.new")))?;
-            drop_file(mark)?;
-        }
-    }
-    gather(cfg, file, &dir)
-}
-
-/// A job's own wait, from its facts: [`job_wait`]'s, its stall clock
-/// started again by a release.
-fn job_wait_of(cfg: &Config, job: &Job) -> Option<Item> {
-    job.facts().and_then(|mut facts| {
-        if let Some(released) =
-            read(&crate::policy::path(job, "released")).and_then(|s| s.parse::<i64>().ok())
-        {
-            facts.queued = facts.queued.max(released);
-        }
-        job_wait(cfg, &facts)
-    })
-}
-
-/// A parked job's wait in the watchdog's form: what its park names,
-/// overdue as that says ([`Wait::overdue_at`]), and its look kicked, which
-/// releases it once that's ended. None for a park on the policy, a person's
-/// pause, which is shown as one and never a stall, and for one that can't
-/// be read.
-fn park_wait(cfg: &Config, job: &Job) -> Option<Item> {
-    let wait = crate::policy::waits_for(job)?;
-    let since = crate::policy::parked_at(job)?;
-    let facts = match &wait {
-        Wait::Job(_) => crate::wait::Facts::local(cfg, job, &[&wait]),
-        _ => crate::wait::Facts::of(cfg),
-    };
-    let due = wait.overdue_at(since, &facts)?;
-    Some(Item {
-        repo: None,
-        what: format!("proj job {}", job.id),
-        phase: format!(
-            "parked, waiting for {}: it goes on once {}",
-            wait.says(),
-            wait.ends()
-        ),
-        since: since as f64,
-        due: due as f64,
-        link: crate::job::Schedule::peek(job)
-            .ok()
-            .and_then(|s| s.link)
-            .filter(|l| !l.is_empty()),
-        kick: Some(crate::watch::kick_for("")),
-        line: matches!(wait, Wait::Slot(_)),
-        unstick: crate::record::unstuck(job),
-        claude: false,
-        refresh: false,
-    })
-}
-
-/// The watch file, from every job's wait as jobs/.waits keeps it, and the
-/// watchdog kicked when what it reads changed.
-fn gather(cfg: &Config, file: &Path, dir: &Path) -> io::Result<()> {
-    let mut names: Vec<String> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    let mut items = Map::new();
-    for name in names {
-        if !cfg.jobs.join(&name).is_dir() {
-            let _ = fs::remove_file(dir.join(&name));
-            continue;
-        }
-        if let Some(v) = fs::read(dir.join(&name))
-            .ok()
-            .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
-        {
-            items.insert(name, v);
-        }
-    }
-    let items = Value::Object(items);
-    let was = fs::read(file)
+    let was: BTreeMap<String, Value> = fs::read(file)
         .ok()
         .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
-        .and_then(|v| v.get("items").filter(|i| !i.is_null()).cloned())
-        .unwrap_or_else(|| json!({}));
+        .and_then(|v| v.get("items")?.as_object().cloned())
+        .map(|items| items.into_iter().collect())
+        .unwrap_or_default();
+    let legacy = legacy(cfg)?;
+    let mut todo: BTreeSet<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    todo.extend(legacy.iter().cloned());
+    let named: BTreeSet<String> = todo.iter().map(|id| format!("job:{id}")).collect();
+    todo.extend(
+        was.iter()
+            .filter(|(_, v)| {
+                v.get("wait_on")
+                    .and_then(Value::as_array)
+                    .is_some_and(|on| {
+                        on.iter()
+                            .any(|r| r.as_str().is_some_and(|r| named.contains(r)))
+                    })
+            })
+            .map(|(id, _)| id.clone()),
+    );
+    let mut items = was.clone();
+    for id in &todo {
+        let job = Job::new(cfg, id);
+        let last = was.get(id).and_then(entry);
+        match project(cfg, &job, last.as_ref()) {
+            Some(e) => items.insert(id.clone(), e.json()),
+            None => items.remove(id),
+        };
+    }
+    items.retain(|id, _| cfg.jobs.join(id).is_dir());
     let text = serde_json::to_string_pretty(&json!({"at": now(), "items": items}))?;
     swap(file, &format!("{text}\n"))?;
+    // Folded in now: what a proj from before kept for each job goes.
+    match fs::remove_dir_all(cfg.jobs.join(LEGACY)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => (),
+    }
+    for id in &legacy {
+        match fs::remove_file(cfg.jobs.join(HELD).join(id)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
     if items != was && !cfg.kick.is_empty() {
         let url = format!("{}/watchdog", cfg.kick);
         if burrow_events::kick::kick(&url, Duration::from_secs(5)).is_err() {
@@ -529,5 +520,200 @@ fn gather(cfg: &Config, file: &Path, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// One job's entry for the stall watchdog, from its record
+/// ([`crate::record::derive`]: what it waits on, since when, when that's
+/// overdue and what comes next) and what ends each of its waits, as the
+/// machine says now ([`Wait::ended`]). None when it waits on nothing the
+/// watchdog watches. A wait on the owner's pause (the policy denying it)
+/// is an entry that says so, shown and never a stall. `was` is its last
+/// entry, whose release time stands for a release the record can't date.
+pub(crate) fn project(cfg: &Config, job: &Job, was: Option<&Entry>) -> Option<Entry> {
+    if !job.dir.is_dir() {
+        return None;
+    }
+    let record = crate::record::derive(job);
+    let parked = record.stage == Stage::Parked;
+    let local = crate::wait::Facts::local(cfg, job, &record.wait.iter().collect::<Vec<_>>());
+    // The turn's own wait, as the record reads it: its kick, and whether a
+    // denied job has anything the watchdog would watch.
+    let turn = record
+        .facts
+        .as_ref()
+        .filter(|_| !parked)
+        .and_then(|f| job_wait(cfg, f));
+    let pause = if parked {
+        record
+            .wait
+            .first()
+            .filter(|w| matches!(w, Wait::Policy(_)) && !w.ended(&local))
+            .cloned()
+    } else {
+        turn.as_ref()
+            .and_then(|_| crate::policy::denial(job))
+            .map(Wait::Policy)
+    };
+    let phase = match record.wait.first() {
+        Some(w) if parked => format!("parked, waiting for {}: {}", w.says(), record.next),
+        _ => record.next.clone(),
+    };
+    let item = |due: f64| Item {
+        repo: crate::policy::repository(job),
+        what: format!("proj job {}", job.id),
+        phase: phase.clone(),
+        since: record.since as f64,
+        due,
+        link: crate::job::Schedule::peek(job)
+            .ok()
+            .and_then(|s| s.link)
+            .filter(|l| !l.is_empty()),
+        kick: if parked {
+            Some(crate::watch::kick_for(""))
+        } else {
+            turn.as_ref().and_then(|t| t.kick.clone())
+        },
+        // Waiting for a slot: another job would only join the line.
+        line: record.stage == Stage::Queued
+            || parked && matches!(record.wait.first(), Some(Wait::Slot(_))),
+        // The stuck issue's own: its stall goes to the owner, since that
+        // issue would only hand it to itself.
+        unstick: crate::record::unstuck(job),
+        claude: false,
+        refresh: false,
+    };
+    let label = || {
+        let labels: Vec<String> = record.wait.iter().map(Wait::label).collect();
+        (!labels.is_empty()).then(|| labels.join(", "))
+    };
+    if let Some(pause) = pause {
+        return Some(Entry {
+            item: item(f64::INFINITY),
+            waiting: Waiting {
+                wait: Some(pause.label()),
+                paused: Some(pause.says()),
+                ..Waiting::default()
+            },
+        });
+    }
+    // A park is overdue by what it waits on, as the machine says now (a job
+    // it waits on, by that job's own deadline); a turn, by the record.
+    let due = if parked {
+        record
+            .wait
+            .first()
+            .and_then(|w| w.overdue_at(record.since, &local))
+    } else {
+        record.overdue_at
+    };
+    let released = released(cfg, &record, &local, was);
+    let never = record.wait.iter().find_map(|w| never(cfg, w));
+    // With no deadline, what came about or can't is still the rule's to
+    // read: a park on a job that ended has its release and nothing else.
+    let due = match due {
+        Some(t) => t as f64,
+        None if released.is_some() || never.is_some() => f64::INFINITY,
+        None => return None,
+    };
+    Some(Entry {
+        item: item(due),
+        waiting: Waiting {
+            wait: label(),
+            wait_on: record.wait.iter().filter_map(reference).collect(),
+            released,
+            never,
+            paused: None,
+        },
+    })
+}
+
+/// What a wait names that another entry may be, for a cycle: a job, a PR or
+/// issue, or a plan step's.
+fn reference(w: &Wait) -> Option<String> {
+    match w {
+        Wait::Job(id) => Some(format!("job:{id}")),
+        Wait::Changed(target, _) | Wait::Plan(target) => Some(target.clone()),
+        _ => None,
+    }
+}
+
+/// Why nothing can end a wait, when that's so: one that names nothing, or
+/// names a job or a kind of slot this machine doesn't have.
+fn never(cfg: &Config, w: &Wait) -> Option<String> {
+    let triage = cfg.inbox.as_ref().and_then(|i| i.triage.as_ref());
+    match w {
+        Wait::Orphan => Some(w.ends()),
+        Wait::Job(id) if !Job::new(cfg, id).dir.is_dir() => {
+            Some(format!("it waits on job {id}, which doesn't exist"))
+        }
+        Wait::Slot(Kind::Drain) if triage.is_none_or(|t| t.drain.is_none()) => Some(format!(
+            "it waits for {}, and this machine hands nothing on",
+            w.says()
+        )),
+        Wait::Slot(Kind::Sorting | Kind::Inbox) if triage.is_none() => Some(format!(
+            "it waits for {}, and this machine's inbox sorts nothing",
+            w.says()
+        )),
+        _ => None,
+    }
+}
+
+/// When what ends every one of the record's waits came about, or comes
+/// about by the clock (a quota's or a usage hold's reset): None while one
+/// holds with nothing to date its end, and for a turn in the line's own
+/// slots, whose freeing is the line working, not a release, nor for a
+/// running turn, whose deadline judges it. A park's is
+/// its park's wait alone: its release is what moves it, and what it holds
+/// under the park (an await) is watched once it's let go. One the record
+/// can't date is dated when a look first saw it, kept from `was` for the
+/// same wait.
+fn released(
+    cfg: &Config,
+    record: &crate::record::Record,
+    f: &crate::wait::Facts,
+    was: Option<&Entry>,
+) -> Option<f64> {
+    let waits = match record.stage {
+        Stage::Parked => record.wait.get(..1)?,
+        // A running turn is moving: its deadline is the stall.
+        Stage::Running => return None,
+        _ => &record.wait[..],
+    };
+    if waits.is_empty() {
+        return None;
+    }
+    let (mut at, mut undated) = (0, false);
+    for w in waits {
+        let dated = match w {
+            Wait::Slot(Kind::Turn | Kind::Unstick | Kind::Transfer | Kind::Heavy(_)) => {
+                return None;
+            }
+            Wait::Quota(until) => Some((*until).max(f.quota.unwrap_or(0))),
+            Wait::Usage(engine, until) => match f.meters.get(engine) {
+                Some(&hold) if hold > 0 => Some(hold),
+                _ if *until <= f.now => Some(*until),
+                _ if w.ended(f) => None,
+                _ => return None,
+            },
+            Wait::Job(id) if w.ended(f) => crate::record::end_recorded(&Job::new(cfg, id)),
+            _ if w.ended(f) => None,
+            _ => return None,
+        };
+        match dated {
+            Some(t) => at = at.max(t),
+            None => undated = true,
+        }
+    }
+    let mut at = at as f64;
+    if undated {
+        let seen = was
+            .filter(|e| e.item.since == record.since as f64)
+            .and_then(|e| e.waiting.released)
+            .unwrap_or(f.now as f64);
+        at = at.max(seen);
+    }
+    Some(at)
+}
+
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod tests;

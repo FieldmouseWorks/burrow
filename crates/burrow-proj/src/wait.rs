@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 mod covers_tests;
 mod facts;
 #[cfg(test)]
-mod look_tests;
+pub(crate) mod look_tests;
 #[cfg(test)]
 mod tests;
 

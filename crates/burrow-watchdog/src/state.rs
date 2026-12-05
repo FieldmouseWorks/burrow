@@ -8,13 +8,16 @@ use std::path::Path;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::hold::Hold;
+use crate::rule::Kind;
 use crate::watch::Item;
 
 /// state.json: the stalls it's taking a step at a time, the sources with no
 /// watch file to read (since when), the stalls that have cleared whose
-/// owner's notice is still to close, those that cleared with more time a job
-/// gave them still to run (`resting`: one back before it ends is the same
-/// stall, its time and job kept), and its own jobs to withdraw once no
+/// owner's notice is still to close, those that cleared while a job held
+/// them on a condition whose deadline is still to come (`resting`: one back
+/// before then is the same stall, its hold and job kept), and its own jobs
+/// to withdraw once no
 /// stall needs them, kept until proj has settled each (None in a state from
 /// before it kept them). And `limit`, until when a usage limit held its jobs
 /// in a state #428's watchdog wrote: handed to proj's own hold (`proj usage
@@ -44,6 +47,14 @@ pub struct Stall {
     pub item: Item,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kicked: Option<f64>,
+    /// Which of the one rule's three it is, as of the last pass, and why in
+    /// words, and its wait in a word or two (None in a state from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<String>,
     /// When its source last wrote its file, as of the last pass.
     #[serde(default)]
     pub seen: f64,
@@ -58,11 +69,10 @@ pub struct Stall {
     /// When it was first seen with its job over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<f64>,
-    /// More time a job gave it, until when, and why.
+    /// What its job found it legitimately waits on, until when, and why:
+    /// no job launches while that holds ([`crate::hold`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snoozed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
+    pub hold: Option<Hold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated: Option<f64>,
     /// Its line on the stuck issue: why, what, and since when.
@@ -77,7 +87,7 @@ pub struct Stall {
 /// exists and the file itself is absent. A missing, unreadable, or non-dir
 /// state directory, or a file that's there (including a dangling symlink) and
 /// can't be read or parsed, is an error, never a fresh start: that would
-/// forget every stall's progress, snooze and job, and take each step again
+/// forget every stall's progress, hold and job, and take each step again
 /// from the bottom.
 pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
     let path = dir.join(name);
@@ -108,7 +118,7 @@ pub fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), Strin
 }
 
 /// The state directory's own lock, held until it's dropped: a pass and a
-/// snooze each read the state and write it back, so one at a time.
+/// job's hold each read the state and write it back, so one at a time.
 pub fn lock(dir: &Path) -> Result<fs::File, String> {
     let path = dir.join("pass.lock");
     fs::File::options()

@@ -397,7 +397,13 @@ Where it stands: stage 0 (local before remote), stage 1 (one record and
 [`Wait`](../crates/burrow-proj/src/wait.rs) every path that parks, queues
 or awaits builds, released by whichever look reads its fact, burrow#972)
 and the engine half of stage 8 (every role through the plugin contract,
-burrow#745) have landed. One stall rule (burrow#971), stage 4's one
+burrow#745) have landed, and so has the one stall rule (burrow#971): the
+watchdog judges every source's items by one rule, proj's entries are one
+projection of its record and `Wait` that says what ends each wait (the
+other sources are judged by their deadlines until they say as much), and
+a job that finds a stall legitimately waiting holds it on a condition the
+watchdog reads itself, until a deadline; its live measurement is still
+owed. Stage 4's one
 event-woken pass and the slice of stage 6 that deletes the retry transfer
 are P2 work (burrow#974), done directly with no shadow period; stages 5, 7
 and the rest of 8 come after P3d. The deploy protocol for the process line
