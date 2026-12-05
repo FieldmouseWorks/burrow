@@ -170,13 +170,26 @@ impl Condition {
     }
 }
 
-/// Whether a held stall still waits: its deadline to come and its condition
-/// holding, or unread.
-pub fn holding(world: &dyn World, hold: &Hold, now: f64) -> bool {
-    now < hold.until
-        && world
-            .reading(&hold.on)
-            .is_none_or(|reading| hold.on.holds(&reading))
+/// Where a held stall's hold stands this pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Standing {
+    /// Its condition holds, or can't be read, and its deadline is to come.
+    Holds,
+    /// Its condition no longer holds, or what it's on is gone: a job looks
+    /// again, whether or not its deadline has come.
+    Changed,
+    /// Its deadline has come with its condition still holding, or unread.
+    Expired,
+}
+
+/// Where `hold` stands: its condition read first, so one that changed by
+/// its deadline is a change, never the deadline passing.
+pub fn standing(world: &dyn World, hold: &Hold, now: f64) -> Standing {
+    match world.reading(&hold.on) {
+        Some(reading) if !hold.on.holds(&reading) => Standing::Changed,
+        _ if now < hold.until => Standing::Holds,
+        _ => Standing::Expired,
+    }
 }
 
 /// The stall of SOURCE's KEY (- for the source itself) held: its job found

@@ -10,7 +10,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use burrow_watchdog::hold::{Condition, Hold, wait};
-use burrow_watchdog::{GRACE, MIN, WAIT_MAX};
+use burrow_watchdog::{GRACE, HOLD_LOOK, MIN, START, WAIT_MAX};
 use common::{H, Machine, T, item, named};
 use serde_json::json;
 
@@ -36,15 +36,16 @@ fn held(m: &Machine, minutes: u64) -> f64 {
 }
 
 // While what it waits on holds and its deadline is to come, nothing launches
-// and nothing escalates, however many passes come, and a pass is booked for
-// the deadline. At the deadline the stuck issue hears, with no second job.
+// and nothing escalates, however many passes come, and a pass is booked to
+// look again (at the deadline once that's sooner). At the deadline, still
+// holding, the stuck issue hears, with no second job.
 #[test]
 fn nothing_launches_while_it_holds_and_the_deadline_escalates() {
     let m = Machine::new();
     let until = held(&m, 999);
     assert_eq!(until, T + MIN + WAIT_MAX as f64 * MIN);
     for now in [T + 2.0 * MIN, T + H, until - 1.0] {
-        assert_eq!(m.run(now).0, Some(until), "{now}");
+        assert_eq!(m.run(now).0, Some(until.min(now + HOLD_LOOK)), "{now}");
     }
     assert_eq!((m.runs().len(), m.escalated().len()), (1, 0));
     assert!(m.world.read.borrow().iter().all(|r| r == LANDS));
@@ -71,6 +72,70 @@ fn a_change_launches_a_job() {
     assert!(until > T + 20.0 * MIN);
 }
 
+// Nothing kicks a pass when what a hold is on changes, whatever it's on: while
+// one stands a pass is booked HOLD_LOOK on, well before its deadline, and
+// that pass launches a job once it has changed. Then no hold stands, and
+// none is booked for one.
+#[test]
+fn a_hold_is_looked_at_again_before_its_deadline() {
+    for (words, says, holds, changed) in [
+        (&["pr", "sam/r#9", "open"][..], LANDS, "open", "merged"),
+        (
+            &["unit", "box-build.service", "activating"][..],
+            "box-build.service is activating",
+            "activating",
+            "failed",
+        ),
+        (
+            &["deployed", "abc1234"][..],
+            "the machine runs abc1234",
+            "abc1234ff",
+            "0123456",
+        ),
+    ] {
+        let m = Machine::new();
+        m.write(
+            &m.steward,
+            json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+            T,
+        );
+        m.run(T);
+        m.reads(says, holds);
+        let on = Condition::parse(&[words, &["w"]].concat()).unwrap().0;
+        let hold = Hold::new(on, 120, "it waits on that", T + MIN);
+        wait(&m.cfg, &m.world, "autoland", "sam/r#7", &hold).unwrap();
+        m.state_of("job-1", "done");
+        let look = m.run(T + 2.0 * MIN).0.unwrap();
+        assert_eq!(look, T + 2.0 * MIN + HOLD_LOOK, "{says}");
+        assert!(look < hold.until, "{says}");
+        m.reads(says, changed);
+        let (wake, _) = m.run(look);
+        assert_eq!((m.runs().len(), m.escalated().len()), (2, 0), "{says}");
+        let st = m.state().stalls.into_values().next().unwrap();
+        assert_eq!(
+            (st.job.as_deref(), st.hold),
+            (Some("job-2"), None),
+            "{says}"
+        );
+        assert_eq!(wake, Some(look + START), "{says}");
+    }
+}
+
+// A condition that changed by the time its deadline comes, with no pass
+// between to see it, has a job look again: the stuck issue hears only of a
+// hold that still holds, or can't be read, at its deadline.
+#[test]
+fn a_change_by_the_deadline_launches_a_job() {
+    let m = Machine::new();
+    let until = held(&m, 60);
+    assert_eq!(m.run(T + 30.0 * MIN).0, Some(T + 30.0 * MIN + HOLD_LOOK));
+    m.reads(LANDS, "merged");
+    m.run(until + MIN);
+    assert_eq!((m.runs().len(), m.escalated().len()), (2, 0));
+    let st = m.state().stalls.into_values().next().unwrap();
+    assert_eq!((st.job.as_deref(), st.hold), (Some("job-2"), None));
+}
+
 // A condition that can't be read holds: an unknown never ends a wait, and
 // the deadline still comes.
 #[test]
@@ -78,7 +143,7 @@ fn an_unread_condition_holds() {
     let m = Machine::new();
     let until = held(&m, 60);
     m.world.readings.borrow_mut().clear();
-    assert_eq!(m.run(T + 30.0 * MIN).0, Some(until));
+    assert_eq!(m.run(T + 30.0 * MIN).0, Some(T + 30.0 * MIN + HOLD_LOOK));
     assert_eq!((m.runs().len(), m.escalated().len()), (1, 0));
     m.run(until);
     assert_eq!(m.escalated().len(), 1);
@@ -137,7 +202,10 @@ fn a_hold_outlasts_a_clear() {
     assert_eq!(m.run(T + 2.0 * MIN).1, BTreeMap::new());
     stalled(&m, T + 20.0 * MIN, T + 30.0 * MIN);
     let (wake, stalls) = m.run(T + 30.0 * MIN);
-    assert_eq!((wake, stalls.len(), m.runs().len()), (Some(until), 1, 1));
+    assert_eq!(
+        (wake, stalls.len(), m.runs().len()),
+        (Some(T + 30.0 * MIN + HOLD_LOOK), 1, 1)
+    );
     assert!(m.kicks().is_empty());
     m.run(until);
     assert_eq!((m.escalated().len(), m.runs().len()), (1, 1));
@@ -209,7 +277,7 @@ fn a_hold_outlasts_a_run_that_looks() {
     let (wake, stalls) = m.run(T + 25.0 * MIN);
     assert_eq!(
         (wake, stalls.len(), m.kicks().len(), m.runs().len()),
-        (Some(hold.until), 1, 1, 0)
+        (Some(T + 25.0 * MIN + HOLD_LOOK), 1, 1, 0)
     );
 }
 

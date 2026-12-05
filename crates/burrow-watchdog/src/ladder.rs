@@ -9,12 +9,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::hold::holding;
+use crate::hold::{Standing, standing};
 use crate::state::{Stall, State, load, published, save};
 use crate::watch::{overdue, settings_pause, watched};
 use crate::words::{clock, day, entry, kind, line, notice as notice_words, task};
 use crate::world::World;
-use crate::{GRACE, PROJ, RENOTIFY, RETRY, START, STEWARD};
+use crate::{GRACE, HOLD_LOOK, PROJ, RENOTIFY, RETRY, START, STEWARD};
 
 /// A job's states in proj that mean it's at work ("": proj can't say),
 /// rather than queued or over.
@@ -196,32 +196,40 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         if st.entry.is_some() && !issue_takes(cfg, st) {
             st.entry = None;
         }
-        // Held on a condition its job named: nothing more while it holds
-        // and its deadline is to come. Past the deadline the stuck issue
-        // hears; changed, a job is started for it again, from that step.
+        // Held on a condition its job named, read first: while it holds and
+        // its deadline is to come, nothing more, and a pass looks again
+        // soon, since nothing else wakes one when it changes. Changed, at
+        // its deadline or before, a job is started for it again, from that
+        // step; still holding (or unread) at its deadline, the stuck issue
+        // hears.
         if let Some(hold) = st.hold.clone() {
-            if holding(world, &hold, now) {
-                wakes.push(hold.until);
-                continue;
+            match standing(world, &hold, now) {
+                Standing::Holds => {
+                    wakes.push(hold.until.min(now + HOLD_LOOK));
+                    continue;
+                }
+                Standing::Expired => {
+                    st.hold = None;
+                    println!(
+                        "its hold on {} reached its deadline: {}",
+                        hold.on.says(),
+                        line(&st.item)
+                    );
+                    escalate(cfg, world, &s, st, now, out);
+                    withdraw.extend(st.job.clone());
+                    continue;
+                }
+                Standing::Changed => {
+                    st.hold = None;
+                    println!(
+                        "{} no longer holds, so its job's hold is over: {}",
+                        hold.on.says(),
+                        line(&st.item)
+                    );
+                    withdraw.extend(st.job.take());
+                    (st.handed, st.ended, st.tried) = (None, None, None);
+                }
             }
-            st.hold = None;
-            if now >= hold.until {
-                println!(
-                    "its hold on {} reached its deadline: {}",
-                    hold.on.says(),
-                    line(&st.item)
-                );
-                escalate(cfg, world, &s, st, now, out);
-                withdraw.extend(st.job.clone());
-                continue;
-            }
-            println!(
-                "{} no longer holds, so its job's hold is over: {}",
-                hold.on.says(),
-                line(&st.item)
-            );
-            withdraw.extend(st.job.take());
-            (st.handed, st.ended, st.tried) = (None, None, None);
         }
         if let Some(until) = out.filter(|_| st.entry.is_some() && !st.item.needs_claude()) {
             // On the stuck issue, but its job is a Claude too, which can't

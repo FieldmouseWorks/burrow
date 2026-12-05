@@ -98,6 +98,11 @@ pub const RENOTIFY: f64 = 60.0 * MIN;
 /// The latest deadline a job's hold may name, in minutes from when it's
 /// named.
 pub const WAIT_MAX: u64 = 6 * 60;
+/// How soon a pass looks again at a hold that stands. Nothing kicks one
+/// when what it's held on changes (a unit's state, the machine's revision,
+/// a PR, a label), so while a hold stands a pass is booked this far on, and
+/// none for it once no hold does.
+pub const HOLD_LOOK: f64 = 5.0 * MIN;
 /// The source that publishes the stuck issue.
 pub const STEWARD: &str = "autoland";
 /// The source whose items are proj jobs.

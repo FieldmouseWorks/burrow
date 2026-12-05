@@ -563,8 +563,10 @@ see [README.md](../README.md).
   CONDITION... WHY`, a condition the watchdog reads itself (a PR's state,
   a label on an issue, a unit's state, the revision the machine runs) and
   a deadline (six hours at most): nothing launches while it holds, a job
-  launches once it changes, and the stall goes on up once the deadline
-  passes. A condition it can't read holds; one on what isn't there (no
+  launches once it changes (read every five minutes while a hold stands,
+  and at the deadline before anything else), and the stall goes on up
+  only if it still holds when the deadline passes. A condition it can't
+  read holds; one on what isn't there (no
   such PR, issue or unit) never does, and an issue's URL is never taken
   for a PR's. While proj says
   an engine is out of usage, it holds what only that engine can move (a
