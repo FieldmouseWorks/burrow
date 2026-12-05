@@ -183,3 +183,103 @@ fn paused_repo_suppresses_owner_notices() {
     assert!(m.notices().is_empty());
     assert!(m.owner_digest().is_empty());
 }
+
+#[test]
+fn unconfirmed_owner_notice_close_schedules_retry_wake() {
+    let (mut m, path) = machine();
+    // No other watch sources or deadlines due: only owner notices drive wakes.
+    m.cfg.sources.clear();
+    let key = "notice:open_over_day:sam/r#14";
+    write_notices(
+        &path,
+        json!({
+            key: {
+                "key": key,
+                "repo": "sam/r",
+                "pr": 14,
+                "kind": "open_over_day",
+                "since": T - H,
+                "what": "PR #14 in sam/r",
+                "why": "PR has been open over a day"
+            }
+        }),
+        T,
+    );
+    let (wake, _) = m.run(T);
+    assert_eq!(m.opened(), 1);
+    assert_eq!(wake, None, "confirmed notice needs no retry wake");
+
+    // Clear the notice during a GitHub outage: `notify close` leaves it pending
+    // in `closing_owner_notices`, and must schedule a retry wake at `RENOTIFY`.
+    write_notices(&path, json!({}), T + 60.0);
+    m.world.down.set(true);
+    let (wake, _) = m.run(T + 60.0);
+    assert_eq!(m.opened(), 1, "close did not land while GitHub was down");
+    assert_eq!(m.state().closing_owner_notices.len(), 1);
+    assert_eq!(
+        wake,
+        Some(T + 60.0 + RENOTIFY),
+        "unconfirmed close must schedule a retry wake"
+    );
+
+    // Once GitHub recovers at the retry deadline, close confirms and clears wake.
+    m.world.down.set(false);
+    let (wake, _) = m.run(T + 60.0 + RENOTIFY);
+    assert_eq!(m.opened(), 0);
+    assert!(m.state().closing_owner_notices.is_empty());
+    assert_eq!(wake, None);
+}
+
+#[test]
+fn malformed_single_notice_entry_fails_closed_and_retains_tracked_issues() {
+    let (m, path) = machine();
+    let key = "door:judge:sam/r#21:feedface01234567";
+    write_notices(
+        &path,
+        json!({
+            key: {
+                "key": key,
+                "repo": "sam/r",
+                "pr": 21,
+                "kind": "judge",
+                "since": T - H,
+                "what": "PR #21 in sam/r",
+                "why": "The judge sent it to the owner"
+            }
+        }),
+        T,
+    );
+    m.run(T);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+
+    // Valid outer JSON with a `notices` object, but the tracked entry itself is
+    // malformed: must fail closed instead of dropping the entry and closing it.
+    write_notices(
+        &path,
+        json!({ key: { "repo": 123, "pr": "oops" } }),
+        T + 60.0,
+    );
+    m.run(T + 60.0);
+    assert_eq!(
+        m.notices().len(),
+        1,
+        "malformed entry must not trigger notify close"
+    );
+    assert_eq!(m.opened(), 1);
+    assert_eq!(m.state().owner_notices.len(), 1);
+    assert!(m.state().closing_owner_notices.is_empty());
+    assert_eq!(m.owner_digest().len(), 1);
+
+    // A malformed sibling entry also fails the source closed rather than
+    // silently treating missing entries as cleared.
+    write_notices(
+        &path,
+        json!({ "broken": { "repo": "sam/r", "pr": "bad" } }),
+        T + 120.0,
+    );
+    m.run(T + 120.0);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+    assert_eq!(m.state().owner_notices.len(), 1);
+}

@@ -147,37 +147,182 @@ pub fn run(cfg: &WatchConfig) -> Result<Projection, String> {
     run_at(cfg, now)
 }
 
+/// Maximum consecutive projection passes when watched inputs mutate while
+/// `burrow-landing watch` is active (`Type=oneshot` services do not queue a
+/// second `PathChanged` activation mid-run).
+const MAX_PASSES: usize = 8;
+
 /// Deterministic variant of [`run`] for tests.
 pub fn run_at(cfg: &WatchConfig, now: u64) -> Result<Projection, String> {
-    cfg.validate()?;
-    let (watch, notices) = project(cfg, now)?;
-    let prev_watch = read_optional::<WatchFile>(&cfg.watch);
-    let prev_notices = read_optional::<OwnerNoticesFile>(&cfg.owner_notices);
-    let watch_changed = prev_watch
-        .as_ref()
-        .is_none_or(|old| old.items != watch.items);
-    let notices_changed = prev_notices
-        .as_ref()
-        .is_none_or(|old| old.notices != notices.notices);
+    run_at_with_hook(cfg, now, |_| {})
+}
 
-    // Always refresh `watch.json` so its `at` timestamp stays current for
-    // `staleMinutes` monitoring.
-    write_public_json(&cfg.watch, &watch)?;
-    if notices_changed || !cfg.owner_notices.exists() {
-        write_public_json(&cfg.owner_notices, &notices)?;
+/// Core watch loop with a post-write hook for tests to simulate concurrent
+/// input changes during an active projection pass.
+pub(crate) fn run_at_with_hook<F>(
+    cfg: &WatchConfig,
+    now: u64,
+    mut after_write: F,
+) -> Result<Projection, String>
+where
+    F: FnMut(usize),
+{
+    cfg.validate()?;
+    let mut any_watch_changed = false;
+    let mut any_notices_changed = false;
+    let mut last: Option<(WatchFile, OwnerNoticesFile)> = None;
+
+    for pass in 0..MAX_PASSES {
+        let before = input_fingerprint(cfg);
+        let (watch, notices) = match project(cfg, now) {
+            Ok(projected) => projected,
+            Err(e) => {
+                // Retry if inputs mutated mid-read; fail closed immediately on
+                // static corrupt/unreadable inputs.
+                if pass + 1 < MAX_PASSES && input_fingerprint(cfg) != before {
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        let prev_watch = read_optional::<WatchFile>(&cfg.watch);
+        let prev_notices = read_optional::<OwnerNoticesFile>(&cfg.owner_notices);
+        let watch_changed = prev_watch
+            .as_ref()
+            .is_none_or(|old| old.items != watch.items);
+        let notices_changed = prev_notices
+            .as_ref()
+            .is_none_or(|old| old.notices != notices.notices);
+        any_watch_changed |= watch_changed;
+        any_notices_changed |= notices_changed;
+
+        // Always refresh `watch.json` so its `at` timestamp stays current for
+        // `staleMinutes` monitoring.
+        write_public_json(&cfg.watch, &watch)?;
+        if notices_changed || !cfg.owner_notices.exists() {
+            write_public_json(&cfg.owner_notices, &notices)?;
+        }
+        last = Some((watch, notices));
+
+        after_write(pass);
+
+        if input_fingerprint(cfg) == before {
+            break;
+        }
     }
-    if (watch_changed || notices_changed)
+
+    if (any_watch_changed || any_notices_changed)
         && let Some(url) = &cfg.watchdog_kick
         && let Err(e) = burrow_events::kick::kick(url, Duration::from_secs(5))
     {
         eprintln!("burrow-landing watch: couldn't kick {url}: {e}");
     }
+    let (watch, notices) = last.expect("at least one watch pass completes");
     Ok(Projection {
         watch,
         notices,
-        watch_changed,
-        notices_changed,
+        watch_changed: any_watch_changed,
+        notices_changed: any_notices_changed,
     })
+}
+
+/// Fingerprint of every input `burrow-landing watch` reads or triggers on
+/// (`events.json`, `machine.pause`, settings, overlay, landing record, and
+/// each `conaryd`-held repo's `open`, `pause`, PR records, job files, and
+/// flow config). Hashing both metadata and file contents avoids missing
+/// same-timestamp or same-size rewrites.
+fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_file(&mut hasher, "settings", &cfg.settings);
+    hash_file(&mut hasher, "events", &cfg.data.join("events.json"));
+    hash_file(
+        &mut hasher,
+        "machine.pause",
+        &cfg.data.join("flow").join("machine.pause"),
+    );
+
+    if let Ok(settings) = crate::read_json::<burrow_settings::Config>(&cfg.settings) {
+        hash_file(&mut hasher, "overlay", &settings.overlay);
+        if let Some(record_path) = &settings.landing_record {
+            hash_file(&mut hasher, "landing_record", record_path);
+            if let Ok(record) = Record::read(record_path) {
+                for (repo_key, holding) in &record.repos {
+                    if !holding.lands(Owner::Conaryd) {
+                        continue;
+                    }
+                    if let Ok(repo) = repo_key.parse::<Repo>() {
+                        hash_repo_inputs(&mut hasher, cfg, &repo);
+                    }
+                }
+            }
+        }
+    }
+
+    hasher.finalize().into()
+}
+
+fn hash_repo_inputs(hasher: &mut Sha256, cfg: &WatchConfig, repo: &Repo) {
+    let canon = repo.canonical();
+    let dir = cfg.data.join("flow").join(&canon);
+    hash_file(hasher, &format!("repo:{canon}:open"), &dir.join("open"));
+    hash_file(hasher, &format!("repo:{canon}:pause"), &dir.join("pause"));
+    if let Some(flow_dir) = &cfg.flow_configs {
+        hash_file(
+            hasher,
+            &format!("repo:{canon}:config"),
+            &flow_dir.join(format!("{canon}.json")),
+        );
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".json") || name.ends_with(".job"))
+            .collect();
+        names.sort();
+        for name in names {
+            hash_file(
+                hasher,
+                &format!("repo:{canon}:file:{name}"),
+                &dir.join(&name),
+            );
+        }
+    }
+}
+
+fn hash_file(hasher: &mut Sha256, label: &str, path: &Path) {
+    hasher.update((label.len() as u64).to_le_bytes());
+    hasher.update(label.as_bytes());
+    match fs::metadata(path) {
+        Ok(meta) => {
+            hasher.update([1u8]);
+            hasher.update(meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                hasher.update(dur.as_secs().to_le_bytes());
+                hasher.update(dur.subsec_nanos().to_le_bytes());
+            }
+            match fs::read(path) {
+                Ok(bytes) => {
+                    hasher.update([1u8]);
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                }
+                Err(e) => {
+                    hasher.update([2u8]);
+                    hasher.update(format!("{:?}", e.kind()).as_bytes());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update([0u8]);
+        }
+        Err(e) => {
+            hasher.update([3u8]);
+            hasher.update(format!("{:?}", e.kind()).as_bytes());
+        }
+    }
 }
 
 /// Pure projection from `conary-flow` state on disk into watchdog items and

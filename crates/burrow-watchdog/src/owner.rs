@@ -101,14 +101,18 @@ fn read_file(path: &Path) -> ReadFile {
     let mut out = BTreeMap::new();
     for (k, v) in notices {
         if k.is_empty() {
-            continue;
+            return ReadFile::Unreadable(format!("{}: empty notice key", path.display()));
         }
-        if let Ok(mut item) = serde_json::from_value::<NoticeItem>(v.clone()) {
-            if item.key.is_empty() {
-                item.key = k.clone();
+        let mut item = match serde_json::from_value::<NoticeItem>(v.clone()) {
+            Ok(item) => item,
+            Err(e) => {
+                return ReadFile::Unreadable(format!("{}: notice {k:?}: {e}", path.display()));
             }
-            out.insert(k.clone(), item);
+        };
+        if item.key.is_empty() {
+            item.key = k.clone();
         }
+        out.insert(k.clone(), item);
     }
     ReadFile::Ok(out)
 }
@@ -190,8 +194,7 @@ pub fn sync(
     now: f64,
 ) -> (Vec<[String; 3]>, Vec<f64>) {
     let (active, unreadable) = collect_active(cfg);
-    reconcile_cleared(cfg, world, state, &active, &unreadable);
-    let mut wakes = Vec::new();
+    let mut wakes = reconcile_cleared(cfg, world, state, &active, &unreadable, now);
     for (id, (source, item)) in active {
         if let Some(wake) = publish_one(cfg, world, state, id, source, item, now) {
             wakes.push(wake);
@@ -237,7 +240,8 @@ fn reconcile_cleared(
     state: &mut State,
     active: &BTreeMap<String, (String, NoticeItem)>,
     unreadable: &BTreeSet<String>,
-) {
+    now: f64,
+) -> Vec<f64> {
     let gone: Vec<String> = state
         .owner_notices
         .iter()
@@ -258,20 +262,30 @@ fn reconcile_cleared(
         .cloned()
         .collect();
     for id in back {
-        let tr = state
+        let mut tr = state
             .closing_owner_notices
             .remove(&id)
             .expect("closing notice");
+        // A prior close may have taken effect before the notice reappeared:
+        // force `publish_one` to re-confirm delivery via `notify ensure`.
+        tr.told = None;
+        tr.confirmed = false;
         state.owner_notices.insert(id, tr);
     }
+    let mut wakes = Vec::new();
     state.closing_owner_notices.retain(|_, tr| {
         if cfg.notify.is_empty() {
             return false;
         }
         let nkey = notify_key(&tr.source, &tr.key);
         world.notify(&["close", &nkey, "Cleared."]);
-        world.notify(&["pending", &nkey]) != Some(1)
+        let still_open = world.notify(&["pending", &nkey]) != Some(1);
+        if still_open {
+            wakes.push(now + RENOTIFY);
+        }
+        still_open
     });
+    wakes
 }
 
 fn publish_one(

@@ -774,7 +774,9 @@ in
     };
     # Re-project conary-flow's watch file and owner notices whenever conaryd
     # finishes a pass, a pause file changes, settings change, or repo landing
-    # ownership changes (no polling timer).
+    # ownership changes (no polling timer). `burrow-landing watch` re-checks
+    # input fingerprints after writing so back-to-back writes during an active
+    # oneshot run are never missed.
     systemd.paths.conary-flow-watch = lib.mkIf hasFlow {
       burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];

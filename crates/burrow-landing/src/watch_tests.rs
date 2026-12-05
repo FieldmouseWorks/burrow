@@ -606,3 +606,69 @@ fn kick_enforces_pipeline_layer_ownership_pause_and_runs_cn() {
     );
     assert!(Path::new(&kick_cfg.watch.watch).exists());
 }
+
+#[test]
+fn mid_pass_input_mutation_re_reads_and_kicks_once_after_convergence() {
+    let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let (port, kicks) = spawn_kick_listener();
+    fx.watch_cfg.watchdog_kick = Some(format!("http://127.0.0.1:{port}/kick/watchdog"));
+
+    // Pass 0 starts with only PR #10 (queued CI: no watch item, no owner notice).
+    fx.write_open("sam/app", NOW - 30, &[10]);
+    fx.write_pr("sam/app", 10, &queued_record("head10", NOW - 600));
+    fs::write(fx.watch_cfg.data.join("events.json"), r#"{"pass":1}"#).unwrap();
+
+    let mut passes = 0usize;
+    let out = crate::watch::run_at_with_hook(&fx.watch_cfg, NOW, |pass| {
+        passes += 1;
+        if pass == 0 {
+            // Simulate conaryd finishing a pass while `conary-flow-watch` is
+            // already running: `events.json`, `open`, PR #11 (overdue wait),
+            // and PR #12 (owner judge request) update before the oneshot exits.
+            fx.write_open("sam/app", NOW - 5, &[10, 11, 12]);
+            fx.write_pr(
+                "sam/app",
+                11,
+                &waiting_record(
+                    "head11",
+                    Stage::Review,
+                    Some(WaitOn::Steward),
+                    "Waiting on reviewer",
+                    NOW - 3_600,
+                    NOW - 60,
+                    false,
+                ),
+            );
+            fx.write_pr(
+                "sam/app",
+                12,
+                &owner_judge_record(12, "scope-mid-pass", "marker-mid", NOW - 120),
+            );
+            fs::write(fx.watch_cfg.data.join("events.json"), r#"{"pass":2}"#).unwrap();
+        }
+    })
+    .unwrap();
+
+    assert_eq!(passes, 2, "must re-read once after mid-pass mutation");
+    assert!(out.watch_changed);
+    assert!(out.notices_changed);
+    assert!(
+        out.watch.items.contains_key("sam/app#11"),
+        "final watch projection must include PR #11: {:?}",
+        out.watch.items.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(out.notices.notices.len(), 1);
+
+    // Persisted files on disk carry the converged final state.
+    let on_disk_watch: WatchFile =
+        serde_json::from_slice(&fs::read(&fx.watch_cfg.watch).unwrap()).unwrap();
+    let on_disk_notices: crate::watch::OwnerNoticesFile =
+        serde_json::from_slice(&fs::read(&fx.watch_cfg.owner_notices).unwrap()).unwrap();
+    assert!(on_disk_watch.items.contains_key("sam/app#11"));
+    assert_eq!(on_disk_notices.notices.len(), 1);
+    assert_eq!(
+        kicks.lock().unwrap().len(),
+        1,
+        "watchdog kick fires once after convergence"
+    );
+}
