@@ -163,6 +163,7 @@
       # package by default.
       lib.conary = import ./lib/conary.nix { inherit (nixpkgs) lib; };
       lib.engineConformance = import ./lib/engine-conformance.nix { inherit self; };
+      lib.rolePolicyCheck = import ./lib/role-policy.nix { inherit self; };
 
       templates.default = {
         path = ./templates/project;
