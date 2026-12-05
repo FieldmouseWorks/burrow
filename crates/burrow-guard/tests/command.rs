@@ -94,6 +94,10 @@ fn a_question_is_the_hooks_ask_decision() {
 #[test]
 fn a_guard_that_cant_check_asks() {
     let ls = r#"{"tool_name": "Bash", "tool_input": {"command": "ls"}}"#;
+    let overlong_dataset = format!("pool/{}", "x".repeat(223));
+    let overlong_config = format!(
+        r#"{{"git": "git", "zfs": "zfs", "snapshotDatasets": ["{overlong_dataset}"], "askAfterSeconds": 8}}"#
+    );
     for (config, input) in [
         (CONFIG, "not json"),
         (r#"{"git": "git"}"#, ls),
@@ -101,6 +105,7 @@ fn a_guard_that_cant_check_asks() {
             r#"{"git": "git", "zfs": "zfs", "snapshotDatasets": [], "askAfterSeconds": 8, "extra": 1}"#,
             ls,
         ),
+        (overlong_config.as_str(), ls),
     ] {
         let out: serde_json::Value = serde_json::from_str(&hook(config, input)).unwrap();
         let reason = out["hookSpecificOutput"]["permissionDecisionReason"]

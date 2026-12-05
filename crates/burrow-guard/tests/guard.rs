@@ -147,15 +147,19 @@ fn what_destroys_files_is_snapshotted_first() {
             format!("pool/b@pre-{stamp}"),
             "one round, one name"
         );
-        // When (to the second), the process, monotonic round sequence, and hex nonce.
+        // When (to the second) and compact 7-char base36 uniqueness tag (27 bytes total).
+        assert_eq!(words[1].len(), "pool/a@".len() + 27, "{words:?}");
         let parts: Vec<&str> = stamp.split('-').collect();
-        assert_eq!(parts.len(), 5, "{stamp}");
+        assert_eq!(parts.len(), 3, "{stamp}");
         assert_eq!(parts[0].len(), 8, "{stamp}");
+        assert!(parts[0].bytes().all(|b| b.is_ascii_digit()), "{stamp}");
         assert_eq!(parts[1].len(), 6, "{stamp}");
-        assert_eq!(parts[2], std::process::id().to_string(), "{stamp}");
-        assert!(parts[3].parse::<u64>().is_ok(), "{stamp}");
+        assert!(parts[1].bytes().all(|b| b.is_ascii_digit()), "{stamp}");
+        assert_eq!(parts[2].len(), 7, "{stamp}");
         assert!(
-            parts[4].len() == 16 && parts[4].bytes().all(|b| b.is_ascii_hexdigit()),
+            parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()),
             "{stamp}"
         );
         assert!(
@@ -313,6 +317,7 @@ echo snapshot \"$@\" >> \"$d/zfs.log\"
         assert_eq!(words[0], "snapshot");
         let suffix = words[1].strip_prefix("pool/a@pre-").unwrap();
         assert_eq!(words[2], format!("pool/b@pre-{suffix}"), "{line:?}");
+        assert_eq!("pre-".len() + suffix.len(), 27, "{line:?}");
         assert!(
             suffix
                 .bytes()
@@ -337,6 +342,76 @@ echo snapshot \"$@\" >> \"$d/zfs.log\"
     assert_eq!(
         failed,
         "Couldn't take the undo snapshot first (cannot create snapshot: busy), so this would have no undo."
+    );
+}
+
+#[test]
+fn long_dataset_names_respect_zfs_255_byte_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let zfs = dir.path().join("len-checked-zfs");
+    burrow_test::executable(
+        &zfs,
+        "#!/bin/sh
+d=${0%/*}
+shift
+for s in \"$@\"; do
+  if [ \"${#s}\" -gt 255 ]; then
+    echo \"cannot create snapshot '$s': name is too long\" >&2
+    exit 1
+  fi
+done
+echo snapshot \"$@\" >> \"$d/zfs.log\"
+",
+    );
+
+    let ds_215 = format!("pool/{}", "a".repeat(210));
+    let ds_227 = format!("pool/{}", "b".repeat(222));
+    assert_eq!(ds_215.len(), 215);
+    assert_eq!(ds_227.len(), 227);
+    let config = Config {
+        git: PathBuf::from("git"),
+        zfs: zfs.clone(),
+        snapshot_datasets: vec![ds_215.clone(), ds_227.clone()],
+        ask_after_seconds: 8,
+    };
+    let now = SystemTime::now();
+    let guard = Guard {
+        config: &config,
+        mark: dir.path().join("mark-fit"),
+    };
+    assert_eq!(guard.check(&bash("rm -rf x", Path::new("/")), now), None);
+    let log = fs::read_to_string(dir.path().join("zfs.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "{log:?}");
+    let words: Vec<&str> = lines[0].split(' ').collect();
+    assert_eq!(words.len(), 3, "{words:?}");
+    assert_eq!(words[1].len(), 215 + 1 + 27);
+    assert_eq!(words[2].len(), 255);
+    assert!(words[1].starts_with(&format!("{ds_215}@pre-")));
+    assert!(words[2].starts_with(&format!("{ds_227}@pre-")));
+
+    // A dataset that would push `<dataset>@<snap>` past 255 bytes fails closed
+    // before invoking zfs.
+    let ds_228 = format!("pool/{}", "c".repeat(223));
+    assert_eq!(ds_228.len(), 228);
+    let over_config = Config {
+        git: PathBuf::from("git"),
+        zfs,
+        snapshot_datasets: vec![ds_228],
+        ask_after_seconds: 8,
+    };
+    let asked = Guard {
+        config: &over_config,
+        mark: dir.path().join("mark-over"),
+    }
+    .check(&bash("rm -rf x", Path::new("/")), now)
+    .expect("overlong dataset must fail closed and ask");
+    assert!(asked.contains("255-byte limit"), "{asked}");
+    let log_after = fs::read_to_string(dir.path().join("zfs.log")).unwrap();
+    assert_eq!(
+        log_after.lines().count(),
+        1,
+        "overlong dataset must not invoke zfs"
     );
 }
 

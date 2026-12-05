@@ -21,8 +21,57 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        for dataset in &self.snapshot_datasets {
+            crate::undo::validate_dataset_len(dataset)?;
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let config: Config =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        config
+            .validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use crate::undo::MAX_UNDO_DATASET_LEN;
+
+    fn write_config(dir: &std::path::Path, dataset: &str) -> std::path::PathBuf {
+        let path = dir.join("guard.json");
+        let body = serde_json::json!({
+            "git": "git",
+            "zfs": "zfs",
+            "snapshotDatasets": [dataset],
+            "askAfterSeconds": 8,
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn load_accepts_max_length_dataset_and_rejects_overlong() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let ds_215 = format!("pool/{}", "a".repeat(210));
+        assert_eq!(ds_215.len(), 215);
+        Config::load(&write_config(dir.path(), &ds_215)).expect("215-byte dataset should load");
+
+        let ds_max = format!("pool/{}", "b".repeat(MAX_UNDO_DATASET_LEN - 5));
+        assert_eq!(ds_max.len(), MAX_UNDO_DATASET_LEN);
+        Config::load(&write_config(dir.path(), &ds_max)).expect("exact max dataset should load");
+
+        let ds_over = format!("pool/{}", "c".repeat(MAX_UNDO_DATASET_LEN - 4));
+        assert_eq!(ds_over.len(), MAX_UNDO_DATASET_LEN + 1);
+        let err = Config::load(&write_config(dir.path(), &ds_over))
+            .expect_err("overlong dataset must be rejected");
+        assert!(err.contains("255-byte limit"), "{err}");
     }
 }

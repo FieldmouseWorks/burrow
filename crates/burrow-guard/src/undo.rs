@@ -10,8 +10,8 @@ use std::hash::BuildHasher;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -43,6 +43,25 @@ static DESTROYS: LazyLock<Regex> = LazyLock::new(|| {
 const BURST: u64 = 5;
 /// Poll interval while waiting for a sibling guard's snapshot lock.
 const LOCK_POLL: Duration = Duration::from_millis(25);
+/// OpenZFS's `ZFS_MAX_DATASET_NAME_LEN`: maximum byte length of `<dataset>@<snap>`.
+pub(crate) const ZFS_MAX_DATASET_NAME_LEN: usize = 255;
+/// Lowercase base36 alphabet for the compact per-round uniqueness tag.
+const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+/// Width of the base36 uniqueness tag (`36^7 = 78,364,164,096` distinct values),
+/// keeping the full snapshot name to 27 bytes (matching a 7-digit Linux PID).
+const TAG_LEN: usize = 7;
+const TAG_MOD: u64 = 36u64.pow(TAG_LEN as u32);
+/// Step coprime to 6 (hence coprime to `36^TAG_LEN`) so consecutive rounds in
+/// one process step through every value in `0..TAG_MOD` without repeating.
+const ROUND_STEP: u64 = 2_654_435_761;
+/// Exact byte length of a generated undo snapshot name (`pre-YYYYMMDD-HHMMSS-XXXXXXX`).
+pub(crate) const SNAPSHOT_NAME_LEN: usize =
+    "pre-".len() + "YYYYMMDD-HHMMSS".len() + "-".len() + TAG_LEN;
+/// Maximum byte length of an undo dataset name that fits `<dataset>@<snap>`
+/// within [`ZFS_MAX_DATASET_NAME_LEN`].
+pub(crate) const MAX_UNDO_DATASET_LEN: usize = ZFS_MAX_DATASET_NAME_LEN - 1 - SNAPSHOT_NAME_LEN;
+/// Per-process OS-seeded starting offset in `0..TAG_MOD`.
+static PROCESS_OFFSET: OnceLock<u64> = OnceLock::new();
 /// Monotonic counter so two rounds in the same process never share a snapshot
 /// name even at the same timestamp.
 static ROUND_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -55,23 +74,52 @@ fn lock_wait(ask_after_seconds: u64) -> Duration {
     }
 }
 
-/// Formats a unique, ZFS-valid snapshot name for one undo round:
-/// `pre-YYYYMMDD-HHMMSS-PID-SEQ-NONCE`.
+fn process_offset() -> u64 {
+    *PROCESS_OFFSET.get_or_init(|| RandomState::new().hash_one(std::process::id()) % TAG_MOD)
+}
+
+fn encode_base36(mut value: u64) -> String {
+    let mut buf = [b'0'; TAG_LEN];
+    for slot in buf.iter_mut().rev() {
+        *slot = BASE36[(value % 36) as usize];
+        value /= 36;
+    }
+    buf.into_iter().map(char::from).collect()
+}
+
+/// Validates that `dataset` leaves room for `@<snap>` within OpenZFS's
+/// [`ZFS_MAX_DATASET_NAME_LEN`].
+pub(crate) fn validate_dataset_len(dataset: &str) -> Result<(), String> {
+    let full_len = dataset.len().saturating_add(1 + SNAPSHOT_NAME_LEN);
+    if full_len > ZFS_MAX_DATASET_NAME_LEN {
+        return Err(format!(
+            "undo dataset {dataset:?} ({} bytes) plus @{SNAPSHOT_NAME_LEN}-byte snapshot exceeds ZFS's {ZFS_MAX_DATASET_NAME_LEN}-byte limit (max dataset length {MAX_UNDO_DATASET_LEN})",
+            dataset.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Formats a compact, unique, ZFS-valid snapshot name for one undo round:
+/// `pre-YYYYMMDD-HHMMSS-XXXXXXX` (27 bytes).
 ///
 /// The `pre-` prefix and second-precision timestamp preserve `@pre-` pruning
-/// and readability; the PID, per-process sequence, and 64-bit OS-seeded hex
-/// nonce prevent same-second collisions across concurrent jobs (including
-/// separate burst marks in one process, PID reuse, and separate PID
-/// namespaces).
+/// and readability. The 7-character lowercase base36 tag combines an OS-seeded
+/// per-process offset (mixing in the PID) with a monotonic per-process counter
+/// stepped by a constant coprime to `36^7`, guaranteeing deterministic
+/// uniqueness within a process and independent offsets across concurrent jobs
+/// (including separate burst marks, PID reuse, and separate PID namespaces)
+/// without growing past the old 7-digit PID upper bound.
 fn snapshot_name(now: SystemTime) -> String {
     let stamp = jiff::ZonedDateTime::try_from(now)
         .unwrap_or_else(|_| jiff::ZonedDateTime::now())
         .strftime("%Y%m%d-%H%M%S")
         .to_string();
-    let pid = std::process::id();
-    let seq = ROUND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let nonce = RandomState::new().hash_one((pid, seq));
-    format!("pre-{stamp}-{pid}-{seq}-{nonce:016x}")
+    let seq = ROUND_SEQ.fetch_add(1, Ordering::Relaxed) % TAG_MOD;
+    let token = ((u128::from(process_offset()) + u128::from(seq) * u128::from(ROUND_STEP))
+        % u128::from(TAG_MOD)) as u64;
+    let tag = encode_base36(token);
+    format!("pre-{stamp}-{tag}")
 }
 
 pub fn destroys(cmd: &str) -> bool {
@@ -79,7 +127,7 @@ pub fn destroys(cmd: &str) -> bool {
 }
 
 /// Takes the undo snapshot, one round per burst:
-/// `datasets@pre-STAMP-PID-SEQ-NONCE`, all at once. `None` once it's taken
+/// `datasets@pre-STAMP-XXXXXXX`, all at once. `None` once it's taken
 /// (or one was, this burst); the question when it couldn't be, since then
 /// there'd be no undo.
 ///
@@ -90,9 +138,10 @@ pub fn destroys(cmd: &str) -> bool {
 /// rather than ask zfs for another round. If waiting on the lock times out or
 /// errors, this fails closed and asks. Guards that don't share a mark (another
 /// runtime directory or concurrent job) never share a snapshot name either:
-/// each round carries the process id, a monotonic round sequence, and an
-/// OS-seeded hex nonce. When the lock file itself cannot be opened (its folder
-/// unwritable, say), no lock is held and the snapshot is still attempted.
+/// each round carries a compact 7-char base36 uniqueness tag bounded to keep
+/// the snapshot name at 27 bytes. When the lock file itself cannot be opened
+/// (its folder unwritable, say), no lock is held and the snapshot is still
+/// attempted.
 pub fn snapshot(config: &Config, mark: &Path, now: SystemTime) -> Option<String> {
     let _held = match lock(mark, lock_wait(config.ask_after_seconds)) {
         Ok(held) => held,
@@ -107,7 +156,17 @@ pub fn snapshot(config: &Config, mark: &Path, now: SystemTime) -> Option<String>
         return None;
     }
     let snap = snapshot_name(now);
-    let names = datasets.iter().map(|d| format!("{d}@{snap}"));
+    let mut names = Vec::with_capacity(datasets.len());
+    for d in datasets {
+        let full = format!("{d}@{snap}");
+        if full.len() > ZFS_MAX_DATASET_NAME_LEN {
+            return Some(format!(
+                "Couldn't take the undo snapshot first (snapshot name {full:?} is {} bytes, exceeding ZFS's {ZFS_MAX_DATASET_NAME_LEN}-byte limit), so this would have no undo.",
+                full.len()
+            ));
+        }
+        names.push(full);
+    }
     let failed = match Command::new(zfs)
         .arg("snapshot")
         .args(names)
@@ -188,15 +247,19 @@ mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::snapshot_name;
+    use super::{
+        MAX_UNDO_DATASET_LEN, SNAPSHOT_NAME_LEN, TAG_LEN, ZFS_MAX_DATASET_NAME_LEN, snapshot_name,
+        validate_dataset_len,
+    };
 
     #[test]
     fn snapshot_names_for_same_timestamp_are_unique_and_zfs_valid() {
         let now = UNIX_EPOCH + Duration::from_secs(1_775_000_000);
         let mut names = HashSet::new();
-        let mut nonces = HashSet::new();
-        for _ in 0..32 {
+        for _ in 0..64 {
             let name = snapshot_name(now);
+            assert_eq!(name.len(), SNAPSHOT_NAME_LEN, "unexpected length: {name}");
+            assert_eq!(SNAPSHOT_NAME_LEN, 27);
             let rest = name.strip_prefix("pre-").expect("must keep pre- prefix");
             assert!(
                 name.bytes()
@@ -204,19 +267,41 @@ mod tests {
                 "invalid ZFS snapshot name: {name}"
             );
             let parts: Vec<&str> = rest.split('-').collect();
-            assert_eq!(parts.len(), 5, "unexpected shape: {name}");
+            assert_eq!(parts.len(), 3, "unexpected shape: {name}");
             assert_eq!(parts[0].len(), 8, "date part: {name}");
+            assert!(parts[0].bytes().all(|b| b.is_ascii_digit()), "{name}");
             assert_eq!(parts[1].len(), 6, "time part: {name}");
-            assert_eq!(parts[2], std::process::id().to_string(), "pid: {name}");
-            assert!(parts[3].parse::<u64>().is_ok(), "seq: {name}");
+            assert!(parts[1].bytes().all(|b| b.is_ascii_digit()), "{name}");
+            assert_eq!(parts[2].len(), TAG_LEN, "tag len: {name}");
             assert!(
-                parts[4].len() == 16 && parts[4].bytes().all(|b| b.is_ascii_hexdigit()),
-                "nonce: {name}"
+                parts[2]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()),
+                "tag must be lowercase base36: {name}"
             );
-            nonces.insert(parts[4].to_owned());
             assert!(names.insert(name), "duplicate snapshot name");
         }
-        assert_eq!(names.len(), 32);
-        assert!(nonces.len() > 1, "expected varying nonces");
+        assert_eq!(names.len(), 64);
+    }
+
+    #[test]
+    fn snapshot_name_fits_long_datasets_up_to_zfs_limit() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_775_000_000);
+        let snap = snapshot_name(now);
+
+        let ds_215 = format!("pool/{}", "a".repeat(210));
+        assert_eq!(ds_215.len(), 215);
+        validate_dataset_len(&ds_215).expect("215-byte dataset must fit");
+        assert!(format!("{ds_215}@{snap}").len() <= ZFS_MAX_DATASET_NAME_LEN);
+
+        let ds_max = format!("pool/{}", "b".repeat(MAX_UNDO_DATASET_LEN - 5));
+        assert_eq!(ds_max.len(), MAX_UNDO_DATASET_LEN);
+        validate_dataset_len(&ds_max).expect("exact max dataset must fit");
+        assert_eq!(format!("{ds_max}@{snap}").len(), ZFS_MAX_DATASET_NAME_LEN);
+
+        let ds_over = format!("pool/{}", "c".repeat(MAX_UNDO_DATASET_LEN - 4));
+        assert_eq!(ds_over.len(), MAX_UNDO_DATASET_LEN + 1);
+        let err = validate_dataset_len(&ds_over).expect_err("overlong dataset must fail");
+        assert!(err.contains("255-byte limit"), "{err}");
     }
 }
