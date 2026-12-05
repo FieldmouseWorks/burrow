@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::not_affected::NotAffected;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -41,6 +43,9 @@ pub struct Config {
     pub app: Option<String>,
     /// Where CISA's Known Exploited Vulnerabilities list is, tried in turn.
     pub kev: Vec<String>,
+    /// What vulnix matches on a package's name alone and is another
+    /// product's (not_affected.rs): handed to vulnix as its whitelist.
+    pub not_affected: Vec<NotAffected>,
     pub tools: Tools,
 }
 
@@ -81,7 +86,7 @@ mod tests {
             "channel": "nixos-26.05", "update": "box-update", "flake": "/src/box",
             "owner": "Sam", "notify": "box-notify", "boot": null, "train": false,
             "checks": ["rehearsal"], "system": "x86_64-linux", "app": "box-bot",
-            "kev": ["https://example.org/kev.json"],
+            "kev": ["https://example.org/kev.json"], "notAffected": [],
             "tools": {
                 "sudo": "/w/sudo", "runuser": "/b/runuser", "nixStore": "/b/nix-store",
                 "vulnix": "/b/vulnix", "osvScanner": "/b/osv-scanner", "cargo": "/b/cargo",

@@ -8,13 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::sources::{self, Kev, Osv, Vulnix};
 use crate::state::State;
-use crate::{Config, Finding, stamp, task, today};
+use crate::{Config, Finding, not_affected, stamp, task, today};
 
 /// What the running system is.
 const SYSTEM: &str = "/run/current-system";
@@ -202,13 +203,26 @@ fn kev(urls: &[String]) -> Option<Kev> {
 }
 
 /// vulnix's packages, when it ran. It fails when it finds something, so
-/// what it printed counts whatever its exit.
+/// what it printed counts whatever its exit. It's handed what the config
+/// says isn't affected as its whitelist, in the state, when there's any.
 fn vulnix(cfg: &Config) -> Option<Vec<Vulnix>> {
-    let out = Command::new(&cfg.tools.vulnix)
-        .args(["--system", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let mut c = Command::new(&cfg.tools.vulnix);
+    c.args(["--system", "--json"]);
+    let whitelist = cfg.state.join("not-affected.toml");
+    let kept = if cfg.not_affected.is_empty() {
+        fs::remove_file(&whitelist).or_else(|e| match e.kind() {
+            ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })
+    } else {
+        c.arg("--whitelist").arg(&whitelist);
+        fs::write(&whitelist, not_affected::whitelist(&cfg.not_affected))
+    };
+    if let Err(e) = kept {
+        eprintln!("advisory-watch: vulnix: {}: {e}", whitelist.display());
+        return None;
+    }
+    let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output();
     read("vulnix", out, |text| serde_json::from_slice(text))
 }
 

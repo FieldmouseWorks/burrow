@@ -8,10 +8,12 @@
 //!   order it was found. Each pass hands it over again until it's taken.
 //! - `log`: what it found and each hand-over, dated.
 //! - `vulnix-day`: the day vulnix last ran.
+//! - `not-affected.toml`: the whitelist vulnix was last handed
+//!   (not_affected.rs), there only while the config lists something.
 //! - `lock`: held by the pass that's running.
 //!
-//! All but `pending.json` and `lock` are as the shell version kept them, so
-//! a machine's state carries on from it.
+//! All but `pending.json`, `not-affected.toml` and `lock` are as the shell
+//! version kept them, so a machine's state carries on from it.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
