@@ -50,7 +50,7 @@ fn command(args: &[String]) -> Result<(), String> {
     };
     // One at a time: a pass and a hold each rewrite the state.
     let _held = burrow_watchdog::state::lock(&cfg.state_dir)?;
-    let world = Real(&cfg);
+    let world = Real::new(&cfg);
     match holding {
         Some((source, key, hold)) => {
             println!("{}", wait(&cfg, &world, source, key, &hold)?);

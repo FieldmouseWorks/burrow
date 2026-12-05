@@ -1,8 +1,9 @@
 //! What a pass acts through: proj, burrow-events' kick port and notify, and
 //! what it reads of a held stall's condition.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::hold::Condition;
@@ -21,12 +22,71 @@ pub trait World {
     fn reading(&self, on: &Condition) -> Option<String>;
 }
 
-/// The machine's own.
-pub struct Real<'a>(pub &'a Config);
+/// What reads a held stall's condition, and how long that may take. A read
+/// that can't finish in its time is unread, which holds (and at a hold's
+/// deadline goes up the ladder), so a gh or systemctl that hangs can't keep
+/// a pass past the service's TimeoutStartSec with nothing saved.
+#[derive(Clone, Debug)]
+pub struct Readers {
+    pub gh: PathBuf,
+    pub systemctl: PathBuf,
+    /// What says the revision the machine runs.
+    pub nixos_version: PathBuf,
+    /// The most one read may take, retries and all.
+    pub read_for: Duration,
+    /// The most a run's reads may take together: a pass's, or a hold's one.
+    pub reads_for: Duration,
+}
+
+impl Default for Readers {
+    /// The machine's own, gh and systemctl on its PATH: 20 seconds a read,
+    /// a minute a run, well inside the service's five.
+    fn default() -> Self {
+        Readers {
+            gh: "gh".into(),
+            systemctl: "systemctl".into(),
+            nixos_version: "/run/current-system/sw/bin/nixos-version".into(),
+            read_for: Duration::from_secs(20),
+            reads_for: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The machine's own, for one run: a pass, or a hold.
+pub struct Real<'a> {
+    cfg: &'a Config,
+    readers: Readers,
+    /// When this run's reads have to be done by.
+    reads_until: Instant,
+}
+
+impl<'a> Real<'a> {
+    /// With the machine's readers.
+    pub fn new(cfg: &'a Config) -> Self {
+        Real::with(cfg, Readers::default())
+    }
+
+    /// With these readers, the run's time for them starting now.
+    pub fn with(cfg: &'a Config, readers: Readers) -> Self {
+        let reads_until = Instant::now() + readers.reads_for;
+        Real {
+            cfg,
+            readers,
+            reads_until,
+        }
+    }
+
+    /// When a read starting now has to be done by: None once the run's
+    /// reads have had their time.
+    fn until(&self) -> Option<Instant> {
+        let now = Instant::now();
+        (now < self.reads_until).then(|| (now + self.readers.read_for).min(self.reads_until))
+    }
+}
 
 impl World for Real<'_> {
     fn proj(&self, args: &[&str]) -> (bool, String) {
-        match Command::new(&self.0.proj)
+        match Command::new(&self.cfg.proj)
             .args(args)
             .stderr(Stdio::inherit())
             .output()
@@ -36,37 +96,46 @@ impl World for Real<'_> {
                 String::from_utf8_lossy(&out.stdout).trim().to_owned(),
             ),
             Err(e) => {
-                println!("couldn't run {}: {e}", self.0.proj.display());
+                println!("couldn't run {}: {e}", self.cfg.proj.display());
                 (false, String::new())
             }
         }
     }
 
     fn kick(&self, path: &str) {
-        let url = format!("{}/{path}", self.0.kick);
+        let url = format!("{}/{path}", self.cfg.kick);
         if let Err(e) = burrow_events::kick::kick(&url, Duration::from_secs(5)) {
             println!("couldn't kick {path}: {e}");
         }
     }
 
     fn notify(&self, args: &[&str]) -> Option<i32> {
-        match Command::new(&self.0.notify).args(args).status() {
+        match Command::new(&self.cfg.notify).args(args).status() {
             Ok(s) => s.code(),
             Err(e) => {
-                println!("couldn't run {}: {e}", self.0.notify);
+                println!("couldn't run {}: {e}", self.cfg.notify);
                 None
             }
         }
     }
 
     fn reading(&self, on: &Condition) -> Option<String> {
+        let Some(until) = self.until() else {
+            println!("no time left to read whether {}", on.says());
+            return None;
+        };
         // What GitHub has of a PR or an issue: None when it couldn't be
         // asked, Some(None) when there's no such thing (a 404, never asked
-        // again).
+        // again). Its deadline bounds every try and wait between.
         let gh = |kind: &str, at: &str| {
             let (repo, n) = github(at)?;
+            let mut api = burrow_github::Gh {
+                program: Some(self.readers.gh.clone().into_os_string()),
+                until: Some(until),
+                ..Default::default()
+            };
             let got = burrow_github::call_allowing(
-                &mut burrow_github::Gh::default(),
+                &mut api,
                 "GET",
                 &format!("repos/{repo}/{kind}/{n}"),
                 None,
@@ -89,11 +158,15 @@ impl World for Real<'_> {
             }
         };
         let missing = || Some("missing".to_owned());
-        let out = |cmd: &mut Command| {
-            let o = cmd.stderr(Stdio::null()).output().ok()?;
-            o.status
+        let out = |cmd: &mut Command| match burrow_process::output(cmd, None, until, 1 << 16) {
+            Ok(o) => o
+                .status
                 .success()
-                .then(|| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .then(|| String::from_utf8_lossy(&o.stdout).trim().to_owned()),
+            Err(e) => {
+                println!("couldn't read whether {}: {e}", on.says());
+                None
+            }
         };
         match on {
             Condition::Pr { pr, .. } => {
@@ -118,7 +191,7 @@ impl World for Real<'_> {
             }
             // A unit systemd has no file for is missing, not inactive.
             Condition::Unit { unit, .. } => {
-                let said = out(Command::new("systemctl").args([
+                let said = out(Command::new(&self.readers.systemctl).args([
                     "show",
                     "--property=LoadState",
                     "--property=ActiveState",
@@ -136,8 +209,7 @@ impl World for Real<'_> {
                 property("ActiveState")
             }
             Condition::Deployed { .. } => {
-                out(Command::new("/run/current-system/sw/bin/nixos-version")
-                    .arg("--configuration-revision"))
+                out(Command::new(&self.readers.nixos_version).arg("--configuration-revision"))
             }
         }
     }
