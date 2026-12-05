@@ -57,13 +57,12 @@ impl Pass<'_> {
             if !job.dir.is_dir() {
                 continue;
             }
-            let state = job.state();
-            // A finished turn parked on GitHub still owns its brief. Only
-            // the live await counts, as in the watcher; await.next is a
-            // declaration that has not been published by the turn's end.
-            if !matches!(state.as_str(), "queued" | "running" | "parked")
-                && !(state == "done" && crate::record::awaiting(&job))
-            {
+            // A turn that ended still owns its brief while its record holds
+            // something that resumes it (an await, a usage limit, a
+            // question): the one reading `proj lifecycle` and the watcher's
+            // resumption share, whatever the turn's outcome. One that can't
+            // be read keeps it.
+            if crate::record::derive(&job).at_work() == Ok(false) {
                 continue;
             }
             live.push((d, n.to_owned(), id));

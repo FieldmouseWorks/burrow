@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::job::Job;
 use crate::slot::successor;
+use crate::wait::Wait;
 use crate::{GRACE, RESUME_GRACE, mtime, now, read, swap, usage};
 
 /// What [`job_wait`] reads of a job's latest turn.
@@ -339,8 +340,13 @@ pub fn rewatch_all(cfg: &Config) -> bool {
 /// something, including a reset whose await publication was interrupted,
 /// has its facts looked at. The existing watchdog contract decides which
 /// of those facts describe watchable work, including owned active turns.
+/// A parked job is always one: what its park waits on is watched, or held
+/// while that's a person's pause, and an orphan's is overdue at once.
 fn live(cfg: &Config, id: &str, up: Option<&std::collections::HashSet<String>>) -> bool {
     let job = Job::new(cfg, id);
+    if crate::policy::parked(&job) {
+        return true;
+    }
     let unit = job.unit();
     let maybe = up.map_or_else(
         || crate::systemd::active(cfg, &unit),
@@ -395,32 +401,33 @@ fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
     for id in ids {
         let f = dir.join(id);
         let job = Job::new(cfg, id);
-        let kept = crate::policy::parked(&job) || crate::policy::denied(&job);
+        let parked = crate::policy::parked(&job);
+        let kept = parked || crate::policy::denied(&job);
         let wait = Some(&job)
             .filter(|job| job.dir.is_dir())
-            .and_then(|job| job.facts())
-            .and_then(|mut facts| {
-                if let Some(released) =
-                    read(&crate::policy::path(&job, "released")).and_then(|s| s.parse::<i64>().ok())
-                {
-                    facts.queued = facts.queued.max(released);
+            .and_then(|job| {
+                if parked {
+                    park_wait(cfg, job)
+                } else {
+                    job_wait_of(cfg, job)
                 }
-                job_wait(cfg, &facts).map(|mut item| {
-                    item.repo = crate::policy::repository(&job);
-                    item
-                })
+            })
+            .map(|mut item| {
+                item.repo = crate::policy::repository(&job);
+                item
             });
 
         // Held while the policy keeps it, watched once it doesn't. A parked
-        // job's own facts say nothing ([`job_wait`]), so its park record
-        // keeps it held too. The replacement is committed before the hold
-        // is dropped, so a failed write leaves the job discoverable.
+        // job is watched by what its park waits on, overdue as that says,
+        // and held while that's the policy, a person's pause: its park
+        // record keeps it held. The replacement is committed before the
+        // hold is dropped, so a failed write leaves the job discoverable.
         let mark = held.join(id);
         let drop_file = |p: PathBuf| match fs::remove_file(p) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-        if kept && (wait.is_some() || crate::policy::parked(&job)) {
+        if parked && wait.is_none() || !parked && kept && wait.is_some() {
             fs::write(&mark, "")?;
             drop_file(f.clone())?;
             drop_file(f.with_file_name(format!("{id}.new")))?;
@@ -433,7 +440,61 @@ fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
             drop_file(mark)?;
         }
     }
-    let mut names: Vec<String> = fs::read_dir(&dir)?
+    gather(cfg, file, &dir)
+}
+
+/// A job's own wait, from its facts: [`job_wait`]'s, its stall clock
+/// started again by a release.
+fn job_wait_of(cfg: &Config, job: &Job) -> Option<Item> {
+    job.facts().and_then(|mut facts| {
+        if let Some(released) =
+            read(&crate::policy::path(job, "released")).and_then(|s| s.parse::<i64>().ok())
+        {
+            facts.queued = facts.queued.max(released);
+        }
+        job_wait(cfg, &facts)
+    })
+}
+
+/// A parked job's wait in the watchdog's form: what its park names,
+/// overdue as that says ([`Wait::overdue_at`]), and its look kicked, which
+/// releases it once that's ended. None for a park on the policy, a person's
+/// pause, which is shown as one and never a stall, and for one that can't
+/// be read.
+fn park_wait(cfg: &Config, job: &Job) -> Option<Item> {
+    let wait = crate::policy::waits_for(job)?;
+    let since = crate::policy::parked_at(job)?;
+    let facts = match &wait {
+        Wait::Job(_) => crate::wait::Facts::local(cfg, job, &[&wait]),
+        _ => crate::wait::Facts::of(cfg),
+    };
+    let due = wait.overdue_at(since, &facts)?;
+    Some(Item {
+        repo: None,
+        what: format!("proj job {}", job.id),
+        phase: format!(
+            "parked, waiting for {}: it goes on once {}",
+            wait.says(),
+            wait.ends()
+        ),
+        since: since as f64,
+        due: due as f64,
+        link: crate::job::Schedule::peek(job)
+            .ok()
+            .and_then(|s| s.link)
+            .filter(|l| !l.is_empty()),
+        kick: Some(crate::watch::kick_for("")),
+        line: matches!(wait, Wait::Slot(_)),
+        unstick: crate::record::unstuck(job),
+        claude: false,
+        refresh: false,
+    })
+}
+
+/// The watch file, from every job's wait as jobs/.waits keeps it, and the
+/// watchdog kicked when what it reads changed.
+fn gather(cfg: &Config, file: &Path, dir: &Path) -> io::Result<()> {
+    let mut names: Vec<String> = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();

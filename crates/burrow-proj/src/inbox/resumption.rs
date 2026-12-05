@@ -7,6 +7,7 @@
 use super::{Pass, dirs};
 use crate::held::Held;
 use crate::inbox::record::files;
+use crate::wait::{Kind, Wait};
 use crate::{config::Config, job::Job};
 use std::{cell::Cell, collections::BTreeMap, fs::OpenOptions, path::Path};
 
@@ -61,30 +62,10 @@ impl Drop for Permit {
 
 pub(crate) enum Resume {
     Ready(Permit),
+    /// What it waits for, as its park records it: a slot of the inbox's
+    /// ([`Kind::Inbox`]: another process's inbox pass holds the lock, and
+    /// counts its room once it's free; [`Kind::Drain`]; [`Kind::Sorting`]).
     Waiting(Wait),
-}
-
-/// What a handoff that can't resume yet waits for, as its park records it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Wait {
-    /// Another process's inbox pass holds the lock; it releases parked work
-    /// as it ends.
-    Pass,
-    /// Every drain slot is taken.
-    Drain,
-    /// Every sorting slot is taken.
-    Sorting,
-}
-
-impl Wait {
-    /// What `proj status` says it's waiting for.
-    pub(crate) fn says(self) -> &'static str {
-        match self {
-            Wait::Pass => "the inbox pass",
-            Wait::Drain => "a drain slot",
-            Wait::Sorting => "a sorting slot",
-        }
-    }
 }
 
 pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
@@ -112,7 +93,7 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
             .open(format!("{}.lock", inbox.wake.display()))
             .map_err(|e| e.to_string())?;
         let Some(lock) = Held::try_lock(lock).map_err(|e| e.to_string())? else {
-            return Ok(Resume::Waiting(Wait::Pass));
+            return Ok(Resume::Waiting(Wait::Slot(Kind::Inbox)));
         };
         Permit::held(lock)
     };
@@ -142,7 +123,7 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
             .count()
             >= t.drain_jobs
     {
-        return Ok(Resume::Waiting(Wait::Drain));
+        return Ok(Resume::Waiting(Wait::Slot(Kind::Drain)));
     }
     let sorting = dirs(&super::record::files::sorting_root(&inbox.state), "");
     if sorting.iter().any(|d| mine(d))
@@ -153,7 +134,7 @@ pub(crate) fn admission(cfg: &Config, job: &Job) -> Result<Resume, String> {
             .count()
             >= t.at_once
     {
-        return Ok(Resume::Waiting(Wait::Sorting));
+        return Ok(Resume::Waiting(Wait::Slot(Kind::Sorting)));
     }
     Ok(Resume::Ready(permit))
 }
@@ -259,7 +240,13 @@ mod tests {
                 }
             }
             let job = Job::new(&fixture.cfg, "parked");
-            policy::mark(&job, "done", false, None).unwrap();
+            policy::mark(
+                &job,
+                "done",
+                false,
+                crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+            )
+            .unwrap();
             assert!(matches!(
                 admission(&fixture.cfg, &job).unwrap(),
                 Resume::Waiting(_)
@@ -267,7 +254,13 @@ mod tests {
             assert!(policy::parked(&job));
             // An outstanding question still consumes the other worker's lane.
             let other = Job::new(&fixture.cfg, "other");
-            policy::mark(&other, "done", false, None).unwrap();
+            policy::mark(
+                &other,
+                "done",
+                false,
+                crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+            )
+            .unwrap();
             if !sorting {
                 // Both workers are now policy-parked with their units gone.
                 fs::remove_file(fixture.path("active")).unwrap();

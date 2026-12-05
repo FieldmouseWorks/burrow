@@ -871,20 +871,23 @@ impl Look<'_, '_> {
 /// read the same way. None when the job holds nothing.
 fn job_wait(id: &str, jr: &crate::record::Record) -> Option<Wait> {
     use crate::record::{Stage as Turn, Wait as Held};
-    if jr.wait.contains(&Held::Owner) {
-        return Some(Wait::Owner(id.to_owned()));
-    }
-    if jr.wait.contains(&Held::Ask) {
-        return Some(Wait::Answer(id.to_owned()));
+    let asked = jr.wait.iter().find_map(|w| match w {
+        Held::Answer(q) => Some(q.owner),
+        _ => None,
+    });
+    match asked {
+        Some(true) => return Some(Wait::Owner(id.to_owned())),
+        Some(false) => return Some(Wait::Answer(id.to_owned())),
+        None => (),
     }
     match &jr.stage {
+        // Its park's wait comes first in the job's record.
         Turn::Parked => Some(Wait::Policy {
             job: id.to_owned(),
             ends: jr
                 .wait
-                .iter()
-                .find(|w| matches!(w, Held::Policy(_)))
-                .map_or_else(|| "the settings letting it run".into(), Held::ends),
+                .first()
+                .map_or_else(|| Held::Orphan.ends(), Held::ends),
         }),
         Turn::Queued | Turn::Running => Some(Wait::Job(id.to_owned())),
         Turn::Ended(_) if jr.wait.iter().any(Held::held) => Some(Wait::Job(id.to_owned())),

@@ -194,16 +194,15 @@ fn start_with(
         job.turn_file(&n.to_string(), TurnFile::Priority),
         if first { "first" } else { "normal" },
     );
-    // What it parks waiting for: None, not parked; Some(None), behind an
-    // earlier park of the job, whose wait it keeps.
-    let wait = if crate::policy::denied(&job) {
-        Some(Some(crate::policy::DENIED))
+    // What it parks waiting on, if it parks: the policy, a slot, or what an
+    // earlier park of the job waits on.
+    let wait = if let Some(rule) = crate::policy::denial(&job) {
+        Some(crate::wait::Wait::Policy(rule))
     } else if let crate::inbox::resumption::Resume::Waiting(wait) = capacity {
-        Some(Some(wait.says()))
-    } else if crate::policy::parked(&job) {
-        Some(None)
+        Some(wait.clone())
     } else {
-        None
+        crate::policy::parked(&job)
+            .then(|| crate::policy::waits_for(&job).unwrap_or(crate::wait::Wait::Orphan))
     };
     let started = if let Some(wait) = wait {
         crate::policy::mark(&job, "queued", first, wait)?;

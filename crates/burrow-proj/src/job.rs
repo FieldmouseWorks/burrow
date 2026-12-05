@@ -276,7 +276,7 @@ impl<'a> Job<'a> {
             Err(_) if pruned() => return Ok(false),
             Err(e) => return Err(format!("{}: {e}", self.file(JobFile::Lock).display())),
         };
-        crate::record::derive(self).at_work(crate::now())
+        crate::record::derive(self).at_work()
     }
 
     /// Keeps the latest turn's answers as it left them, beside what it held

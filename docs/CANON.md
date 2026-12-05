@@ -393,13 +393,14 @@ owners; the design gives each one:
    but not moving, a wait that can't end, or overdue.
 
 Where it stands: stage 0 (local before remote), stage 1 (one record and
-`proj why`) and the engine half of stage 8 (every role through the plugin
-contract, burrow#745) have landed, and the `Wait` type of stage 2 exists.
-Making every path that parks, queues or awaits build one (burrow#972), one
-stall rule (burrow#971), stage 4's one event-woken pass and the slice of
-stage 6 that deletes the retry transfer are P2 work (burrow#974), done
-directly with no shadow period; stages 5, 7 and the rest of 8 come after
-P3d. The deploy protocol for the process line
+`proj why`), stage 2 (the closed
+[`Wait`](../crates/burrow-proj/src/wait.rs) every path that parks, queues
+or awaits builds, released by whichever look reads its fact, burrow#972)
+and the engine half of stage 8 (every role through the plugin contract,
+burrow#745) have landed. One stall rule (burrow#971), stage 4's one
+event-woken pass and the slice of stage 6 that deletes the retry transfer
+are P2 work (burrow#974), done directly with no shadow period; stages 5, 7
+and the rest of 8 come after P3d. The deploy protocol for the process line
 that stage 6 removes is the crate's own
 ([DEPLOY-COMPAT.md](../crates/burrow-proj/DEPLOY-COMPAT.md)).
 

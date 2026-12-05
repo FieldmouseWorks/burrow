@@ -383,7 +383,13 @@ fn an_unpause_mid_scan_restarts_order_before_resuming_later_work() {
             crate::policy::Kind::Automated,
         )
         .unwrap();
-        crate::policy::mark(&job, "queued", first, None).unwrap();
+        crate::policy::mark(
+            &job,
+            "queued",
+            first,
+            crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+        )
+        .unwrap();
         fs::write(crate::policy::path(&job, "order"), order).unwrap();
     }
     // The first job was observed paused. Release while checking its unit,
@@ -636,7 +642,7 @@ fn a_parked_await_stays_held_until_its_release_is_committed() {
     let job = awaiting(&cfg, "parked", "sam/web");
     fs::write(
         crate::policy::path(&job, "park"),
-        r#"{"state":"done","turn":"1","first":false,"at":1}"#,
+        r#"{"state":"done","turn":"1","first":false,"at":1,"wait":"its repository to be allowed"}"#,
     )
     .unwrap();
     crate::waits::rewatch(&cfg, &["parked"]);
@@ -644,6 +650,21 @@ fn a_parked_await_stays_held_until_its_release_is_committed() {
         jobs.join(".waits-held/parked").exists(),
         "a parked job had no hold, so a failed release would lose it"
     );
+    // A park from before waits were typed that names none is an orphan:
+    // watched, overdue at once, never held quietly (burrow#972).
+    fs::write(
+        crate::policy::path(&job, "park"),
+        r#"{"state":"done","turn":"1","first":false,"at":1}"#,
+    )
+    .unwrap();
+    crate::waits::rewatch(&cfg, &["parked"]);
+    let item: serde_json::Value =
+        serde_json::from_slice(&fs::read(jobs.join(".waits/parked")).unwrap()).unwrap();
+    assert_eq!(
+        (item["since"].as_f64(), item["due"].as_f64()),
+        (Some(1.0), Some(1.0))
+    );
+    assert!(!jobs.join(".waits-held/parked").exists());
 }
 
 #[test]
@@ -1022,4 +1043,34 @@ fn the_level_denies_automated_work_below_its_layer() {
     assert_eq!(denials(), [true, true, true, false], "unreadable");
     seed(&pipeline, Level::Jobs).unwrap();
     assert_eq!(denials(), [false, false, false, false], "jobs");
+}
+
+// A turn the settings came to deny between being picked and saying it has
+// its slot parks there, on the rule that denies it, and takes no slot.
+#[test]
+fn a_turn_denied_as_it_takes_its_slot_parks_on_that_rule() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = Job::new(&cfg, "u");
+    fs::create_dir_all(&job.dir).unwrap();
+    crate::policy::bind(
+        &job,
+        crate::policy::Identity::Repository("sam/web".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    job.set_turns(1).unwrap();
+    cfg.settings
+        .as_ref()
+        .unwrap()
+        .command(&["pause".into(), "sam/web".into()], "test")
+        .unwrap();
+    let refused = super::super::took_slot(&job, "1", "1", "turn").unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!job.turn("1", "slot").exists());
+    assert_eq!(
+        crate::policy::waits_for(&job),
+        Some(crate::wait::Wait::Policy(crate::wait::Rule::Paused))
+    );
 }

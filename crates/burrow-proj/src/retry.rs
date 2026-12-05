@@ -440,8 +440,8 @@ fn look(cfg: &Config) -> io::Result<Later> {
         let Some(state) = Checkpoint::load(&job, &n)? else {
             continue;
         };
-        if crate::policy::denied(&job) {
-            crate::policy::mark(&job, "queued", state.first, Some(crate::policy::DENIED))
+        if let Some(rule) = crate::policy::denial(&job) {
+            crate::policy::mark(&job, "queued", state.first, crate::wait::Wait::Policy(rule))
                 .map_err(io::Error::other)?;
             crate::record::noted(&job, "its transfer parked by the policy");
             continue;
@@ -453,16 +453,16 @@ fn look(cfg: &Config) -> io::Result<Later> {
         if systemd::active(cfg, &job.unit()) {
             continue;
         }
-        let _capacity =
-            match crate::inbox::resumption::admission(cfg, &job).map_err(io::Error::other)? {
-                crate::inbox::resumption::Resume::Ready(capacity) => capacity,
-                crate::inbox::resumption::Resume::Waiting(wait) => {
-                    crate::policy::mark(&job, "queued", state.first, Some(wait.says()))
-                        .map_err(io::Error::other)?;
-                    crate::record::noted(&job, "its transfer parked for capacity");
-                    continue;
-                }
-            };
+        let _capacity = match crate::inbox::resumption::admission(cfg, &job)
+            .map_err(io::Error::other)?
+        {
+            crate::inbox::resumption::Resume::Ready(capacity) => capacity,
+            crate::inbox::resumption::Resume::Waiting(wait) => {
+                crate::policy::mark(&job, "queued", state.first, wait).map_err(io::Error::other)?;
+                crate::record::noted(&job, "its transfer parked for capacity");
+                continue;
+            }
+        };
         systemd::reset_failed(cfg, &job.unit());
         // A unit still ending is deferred, without holding up other pools.
         if systemd::show(cfg, &job.unit(), "LoadState") == "loaded" || job.end_pending() {

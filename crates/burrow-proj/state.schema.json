@@ -312,7 +312,7 @@
           "type": "string"
         },
         "parkedFor": {
-          "description": "What a parked job waits for, as its park says: its repository to be\nallowed, the inbox pass, a drain slot or a sorting slot.\nSince version 3.",
+          "description": "What a parked job waits for, as its park says: its repository to be\nallowed, its repository's pause to lift, the pipeline's level to\nreach its layer, the settings to be read, the inbox pass, a drain\nslot or a sorting slot; \"nothing it names\" for a park from before it\nsaid, which no look ends. Since version 3.",
           "type": [
             "string",
             "null"
