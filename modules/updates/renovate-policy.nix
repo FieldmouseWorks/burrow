@@ -9,6 +9,33 @@ let
   # machine, not one gate a dependency all day. In each repo's own
   # timezone (rcfg.timezone, Pacific on remi).
   window = [ "before 3am" ];
+
+  # Refresh any unpinned rust-overlay input (direct or transitive, such as
+  # burrow/rust-overlay) in flake.lock when a rust-toolchain bump runs, so the
+  # toolchain channel and the overlay that carries its manifest land together
+  # (FieldmouseWorks/burrow#1170). No-op when the repo has no flake.lock or no
+  # unpinned rust-overlay input; fails closed if nix flake update fails.
+  # Kept free of single quotes (Renovate splits post-upgrade commands with
+  # shlex without a shell) and doubled braces (Renovate compiles them with
+  # Handlebars).
+  rustOverlayUpdate =
+    "node -e '"
+    + lib.concatStringsSep " " [
+      ''const fs = require("node:fs"), cp = require("node:child_process");''
+      ''if (!fs.existsSync("flake.nix") || !fs.existsSync("flake.lock")) process.exit(0);''
+      ''const lock = JSON.parse(fs.readFileSync("flake.lock", "utf8")), nodes = lock.nodes || {}, root = lock.root || "root";''
+      ''const isOverlay = (k, n) => { const o = n.original || {}, l = n.locked || {};''
+      ''if (o.rev || o.type === "path" || l.type === "path") return false;''
+      ''if (k === "rust-overlay") return true;''
+      ''return [o, l].some((r) => (r.type === "github" && String(r.owner || "").toLowerCase() === "oxalica" && String(r.repo || "").toLowerCase() === "rust-overlay") || (typeof r.url === "string" && /github\.com\/oxalica\/rust-overlay(\.git)?(\/|$)/i.test(r.url))); };''
+      ''const found = new Set(), seen = new Set();''
+      ''const walk = (id, pre) => { if (seen.has(id) || !nodes[id]) return; seen.add(id);''
+      ''for (const [k, v] of Object.entries(nodes[id].inputs || {})) { if (typeof v !== "string" || !nodes[v]) continue;''
+      ''const p = pre ? pre + "/" + k : k; if (isOverlay(k, nodes[v])) found.add(p); else walk(v, p); } };''
+      ''walk(root, "");''
+      ''if (found.size) cp.execFileSync("nix", ["--extra-experimental-features", "nix-command flakes", "flake", "update", ...found], { stdio: "inherit" });''
+    ]
+    + "'";
 in
 lib.recursiveUpdate ({
   platform = "github";
@@ -108,6 +135,10 @@ lib.recursiveUpdate ({
 
   nix.enabled = true;
 
+  # Exact match only: any repo's renovate.json may request a post-upgrade
+  # command, and Renovate runs only what allowedCommands matches.
+  allowedCommands = [ "^${lib.escapeRegex rustOverlayUpdate}$" ];
+
   packageRules = [
     {
       # pinDigest is a commit pin put on what had none (an action's `@v4`,
@@ -200,6 +231,20 @@ lib.recursiveUpdate ({
       matchDatasources = [ "github-runners" ];
       minimumReleaseAgeBehaviour = "timestamp-optional";
     }
+    {
+      # Renovate's built-in rust-toolchain manager moves channel on its own
+      # while the flake reads it through rust-overlay, whose lock otherwise
+      # moves only with nix's lock file refresh. Refresh any unpinned
+      # rust-overlay input in flake.lock on the same update so both pins land
+      # in one commit and gate eval never sees a toolchain the locked overlay
+      # does not know yet (FieldmouseWorks/burrow#1170).
+      matchManagers = [ "rust-toolchain" ];
+      postUpgradeTasks = {
+        commands = [ rustOverlayUpdate ];
+        fileFilters = [ "flake.lock" ];
+        executionMode = "update";
+      };
+    }
   ] ++ lib.optionals (rcfg.trustedOwners != [ ]) [
     {
       # A dependency on a repo of trustedOwners' (a pinned workflow, an
@@ -261,22 +306,20 @@ lib.recursiveUpdate ({
     matchDatasources = [ "github-digest" "git-refs" ];
     matchPackageNames = map (o: "/^(https://github\\.com/)?${o}/[^/]+$/i") rcfg.trustedOwners;
     enabled = true;
-  }) ++ lib.optional (githubRepo != null) {
-    # The machine's own flake.lock is HOST-update's: it deploys what it bumps.
-    matchRepositories = [ githubRepo ];
-    matchManagers = [ "nix" ];
-    enabled = false;
-  };
-
-  # rust-toolchain.toml pins follow Rust's releases too.
-  customManagers = [
+  }) ++ lib.optionals (githubRepo != null) [
     {
-      customType = "regex";
-      managerFilePatterns = [ "/(^|/)rust-toolchain\\.toml$/" ];
-      matchStrings = [ "channel\\s*=\\s*\"(?<currentValue>\\d+\\.\\d+(\\.\\d+)?)\"" ];
-      depNameTemplate = "rust";
-      packageNameTemplate = "rust-lang/rust";
-      datasourceTemplate = "github-releases";
+      # The machine's own flake.lock is HOST-update's: it deploys what it bumps.
+      matchRepositories = [ githubRepo ];
+      matchManagers = [ "nix" ];
+      enabled = false;
+    }
+    {
+      matchRepositories = [ githubRepo ];
+      matchManagers = [ "rust-toolchain" ];
+      postUpgradeTasks = {
+        commands = [ ];
+        fileFilters = [ ];
+      };
     }
   ];
 } // lib.optionalAttrs (rcfg.timezone != null) { inherit (rcfg) timezone; }
