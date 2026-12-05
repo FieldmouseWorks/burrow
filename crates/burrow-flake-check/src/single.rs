@@ -312,14 +312,6 @@ fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
         (None, opts.flake.clone())
     };
 
-    let join_disk = DiskSpace::start(
-        env::var_os("NIX_STORE_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .as_deref()
-            .or(Some(Path::new("/nix/store"))),
-    );
-
     let work = Work::new_in(&temp_base(&caller_cwd), "flake-run")?;
     let roots = work.0.join("roots");
     fs::create_dir(&roots)?;
@@ -345,6 +337,7 @@ fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
     let built = build_planned_work(opts, &plan_out, &plan_path, &roots, &work.0, deadline)?;
 
     check_deadline(Some(deadline), "join")?;
+    let join_disk = DiskSpace::start(Some(Path::new(&plan_out.plan.store.store_dir)));
     let gate = match &opts.gate_file {
         Some(p) => Some(load_gate_file(p)?),
         None => None,

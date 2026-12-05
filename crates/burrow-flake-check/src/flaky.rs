@@ -91,7 +91,10 @@ pub struct CheckBuildRecord {
     pub target: String,
     pub outcome: CheckBuildOutcome,
     pub attempts: u32,
-    pub duration_ms: u64,
+    /// Individual build wall time in milliseconds when this check was built or
+    /// retried on its own; `None` when built only as part of a multi-check
+    /// batch (whose wall time is kept at the leg level).
+    pub duration_ms: Option<u64>,
     pub flaky_reported: bool,
 }
 
@@ -177,6 +180,7 @@ fn run_build(
     let all: Vec<String> = checks.iter().map(|c| c.target.clone()).collect();
     let first_ok = nix.build(&all)?;
     let batch_ms = u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let initial_duration_ms = (all.len() == 1).then_some(batch_ms);
     let mut records: Vec<CheckBuildRecord> = checks
         .iter()
         .map(|c| CheckBuildRecord {
@@ -184,7 +188,7 @@ fn run_build(
             target: c.target.clone(),
             outcome: CheckBuildOutcome::Built,
             attempts: 1,
-            duration_ms: batch_ms,
+            duration_ms: initial_duration_ms,
             flaky_reported: false,
         })
         .collect();
@@ -213,7 +217,12 @@ fn run_build(
         let retry_ok = nix.build(&[target.to_owned()])?;
         let retry_ms = u64::try_from(retry_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         records[idx].attempts = 2;
-        records[idx].duration_ms = records[idx].duration_ms.saturating_add(retry_ms);
+        records[idx].duration_ms = Some(
+            records[idx]
+                .duration_ms
+                .unwrap_or(0)
+                .saturating_add(retry_ms),
+        );
         if retry_ok {
             println!("{name} passed on its second try: reported as flaky");
             report(&flaky.report, name, detail.as_deref())?;
@@ -440,5 +449,39 @@ mod tests {
             assert!(!valid(bad), "{bad}");
         }
         assert!(valid(&"a".repeat(200)));
+    }
+
+    #[test]
+    fn batch_build_time_stays_none_while_single_and_retry_timings_are_recorded() {
+        let dir = Dir::new("batch_build_time_stays_none");
+        let f = flaky(dir.path(), &[]);
+
+        // Multi-check batch passing on first try: per-check durations stay None.
+        let mut nix = Fake::default();
+        let (ok, batch_recs) =
+            build_detailed(Some(&f), &checks(&["browser", "stream"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(batch_recs.len(), 2);
+        assert_eq!(batch_recs[0].duration_ms, None);
+        assert_eq!(batch_recs[1].duration_ms, None);
+
+        // Single-check build: individual duration is recorded.
+        let mut nix = Fake::default();
+        let (ok, single_recs) = build_detailed(Some(&f), &checks(&["browser"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(single_recs.len(), 1);
+        assert!(single_recs[0].duration_ms.is_some());
+
+        // Multi-check batch with one flaky retry: batch-only check keeps None,
+        // retried check records its individual retry duration.
+        let mut nix = Fake::default();
+        nix.fails.insert(target("stream"), 1);
+        let (ok, retry_recs) =
+            build_detailed(Some(&f), &checks(&["browser", "stream"]), &mut nix).unwrap();
+        assert!(ok);
+        assert_eq!(retry_recs[0].outcome, CheckBuildOutcome::Built);
+        assert_eq!(retry_recs[0].duration_ms, None);
+        assert_eq!(retry_recs[1].outcome, CheckBuildOutcome::Flaked);
+        assert!(retry_recs[1].duration_ms.is_some());
     }
 }

@@ -128,7 +128,8 @@ pub struct LegCheckResult {
     pub name: String,
     pub drv: String,
     pub outcome: LegCheckOutcome,
-    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub cold_drvs: Vec<String>,
     pub attempts: u32,
     pub flaky_reported: bool,
@@ -191,7 +192,8 @@ pub struct CheckResult {
     pub outcome: CheckOutcome,
     pub cache_source: Option<CacheSource>,
     pub built_by: Option<String>,
-    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub cold_drvs: Vec<String>,
     pub leg: Option<usize>,
     pub attempts: u32,
@@ -454,13 +456,24 @@ fn render_summary_checks(out: &mut String, r: &GateResult) {
     for c in &r.checks {
         let cold = format_cold_deps(&c.cold_drvs);
         let source = format_check_source(c);
+        let build_cell = match c.duration_ms {
+            Some(ms) => format_ms(ms),
+            None if matches!(
+                c.outcome,
+                CheckOutcome::Built | CheckOutcome::Failed | CheckOutcome::Flaked
+            ) =>
+            {
+                "batch".to_owned()
+            }
+            None => "-".to_owned(),
+        };
         let _ = writeln!(
             out,
             "| `{}` | {} | {} | {} | {} | {} |",
             c.name,
             c.outcome.as_str(),
             format_ms(c.eval_ms),
-            format_ms(c.duration_ms),
+            build_cell,
             cold,
             source,
         );

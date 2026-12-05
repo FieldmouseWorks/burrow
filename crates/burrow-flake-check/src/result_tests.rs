@@ -219,7 +219,7 @@ fn leg_result(
             name: name.to_owned(),
             drv: drv.to_owned(),
             outcome,
-            duration_ms: 4200,
+            duration_ms: Some(4200),
             cold_drvs: vec![drv.to_owned()],
             attempts,
             flaky_reported: outcome == LegCheckOutcome::Flaked,
@@ -444,7 +444,7 @@ fn join_handles_checks_built_by_shared_cold() {
     let ok_res = join_plan(ok_inputs).unwrap();
     assert_eq!(ok_res.result, GateVerdict::Pass);
     assert_eq!(ok_res.checks[2].outcome, CheckOutcome::Built);
-    assert_eq!(ok_res.checks[2].duration_ms, 900);
+    assert_eq!(ok_res.checks[2].duration_ms, Some(900));
 
     // shared_build_status = Some(Fail) marks the shared check failed and fails the gate.
     let mut fail_inputs = base_join_inputs(bytes.clone(), digest.clone(), vec![l2.clone()]);
@@ -463,7 +463,7 @@ fn join_handles_checks_built_by_shared_cold() {
     assert_eq!(err_res.result, GateVerdict::Error);
     assert_eq!(err_res.checks[2].outcome, CheckOutcome::Unrun);
     assert_eq!(err_res.checks[2].attempts, 0);
-    assert_eq!(err_res.checks[2].duration_ms, 0);
+    assert_eq!(err_res.checks[2].duration_ms, None);
     assert_eq!(
         err_res.error.as_deref(),
         Some("shared cold build: nix was killed or couldn't run (exit 137)")
@@ -1198,4 +1198,37 @@ fn join_plan_combine_logs_and_emit_outputs_enforce_deadline() {
     assert!(emit_err.to_string().contains("ran past its"), "{emit_err}");
     assert!(!out_p.exists());
     assert!(!sum_p.exists());
+}
+
+#[test]
+fn summary_renders_batch_for_unmeasured_built_checks_and_dash_for_unbuilt() {
+    let (plan, bytes, digest) = sample_plan();
+    let b_drv = &plan.checks[2].drv;
+    let c_drv = &plan.checks[3].drv;
+    let mut l1 = leg_result(&plan, &digest, 1, "b", b_drv, LegCheckOutcome::Built, 1);
+    l1.checks[0].duration_ms = None;
+    let l2 = leg_result(&plan, &digest, 2, "c", c_drv, LegCheckOutcome::Flaked, 2);
+    let res = join_plan(base_join_inputs(bytes, digest, vec![l1, l2])).unwrap();
+    assert_eq!(res.checks[0].duration_ms, None);
+    assert_eq!(res.checks[1].duration_ms, None);
+    assert_eq!(res.checks[2].duration_ms, None);
+    assert_eq!(res.checks[3].duration_ms, Some(4200));
+
+    let summary = res.render_step_summary();
+    assert!(
+        summary.contains("| `a` | cached | 0.20s | - |"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("| `agents` | skipped | 0.30s | - |"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("| `b` | built | 0.45s | batch |"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("| `c` | flaked | 0.55s | 4.20s |"),
+        "{summary}"
+    );
 }

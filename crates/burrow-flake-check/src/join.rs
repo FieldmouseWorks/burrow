@@ -349,7 +349,7 @@ fn assemble_checks(
                 outcome: CheckOutcome::Cached,
                 cache_source: pc.cache_source,
                 built_by: pc.built_by.clone(),
-                duration_ms: 0,
+                duration_ms: None,
                 cold_drvs: Vec::new(),
                 leg: None,
                 attempts: 0,
@@ -362,7 +362,7 @@ fn assemble_checks(
                 outcome: CheckOutcome::Skipped,
                 cache_source: None,
                 built_by: None,
-                duration_ms: 0,
+                duration_ms: None,
                 cold_drvs: Vec::new(),
                 leg: None,
                 attempts: 0,
@@ -394,10 +394,11 @@ fn assemble_checks(
                     }
                 }
                 None if pc.assigned_leg.is_none() && shared_drvs.contains(pc.drv.as_str()) => {
+                    let dur = (plan.shared_cold.len() == 1).then_some(shared_build_ms);
                     let (outcome, attempts, duration_ms) = match shared_build_status {
-                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1, shared_build_ms),
-                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1, shared_build_ms),
-                        Some(GateVerdict::Error) | None => (CheckOutcome::Unrun, 0, 0),
+                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1, dur),
+                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1, dur),
+                        Some(GateVerdict::Error) | None => (CheckOutcome::Unrun, 0, None),
                     };
                     CheckResult {
                         name: pc.name.clone(),
@@ -421,7 +422,7 @@ fn assemble_checks(
                     outcome: CheckOutcome::Unrun,
                     cache_source: None,
                     built_by: None,
-                    duration_ms: 0,
+                    duration_ms: None,
                     cold_drvs: pc.cold_drvs.clone(),
                     leg: pc.assigned_leg,
                     attempts: 0,

@@ -1627,3 +1627,134 @@ fn shared_worker_exits_broken_when_report_path_is_unwritable() {
         "expected shared worker report write error on stderr, got:\n{stderr}"
     );
 }
+
+fn setup_marker_stat_shim(out_dir: &Path, sh: &str, marker: &Path) -> PathBuf {
+    let real_stat = which("stat");
+    let fake_bin = out_dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    burrow_test::executable(
+        fake_bin.join("stat"),
+        format!(
+            r#"#!{sh}
+if [ "${{1:-}}" = "-f" ]; then
+  if [ -f "{marker}" ]; then
+    echo "50000 4096"
+  else
+    echo "100000 4096"
+  fi
+  exit 0
+fi
+exec "{stat}" "$@"
+"#,
+            marker = marker.display(),
+            stat = real_stat.display(),
+        ),
+    );
+    fake_bin
+}
+
+#[test]
+fn single_job_samples_join_disk_after_builds_and_keeps_batch_check_durations_none() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let out_dir = env.root.join("join-disk-and-batch");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Marker written by a check build; our `stat` shim drops reported free
+    // disk space once this marker exists so sampling before builds yields
+    // 409_600_000 while sampling immediately before join yields 204_800_000.
+    let build_marker = out_dir.join("build-ran.marker");
+    let flake_nix = format!(
+        r#"{{
+  outputs = {{ self }}: let
+    mk = name: body: derivation {{
+      inherit name;
+      system = "{sys}";
+      builder = "{sh}";
+      args = [ "-c" body ];
+    }};
+  in {{
+    checks."{sys}" = {{
+      alpha = mk "check-alpha" "echo ran > '{marker}'; echo alpha > \"$out\"";
+      beta = mk "check-beta" "echo beta > \"$out\"";
+      agents = mk "check-agents" "echo agents > \"$out\"";
+    }};
+  }};
+}}"#,
+        sys = env.system,
+        marker = build_marker.display(),
+    );
+    let repo = env.make_flake("join-disk-repo", &flake_nix);
+    let ns = env.fresh_state();
+    let fake_bin = setup_marker_stat_shim(&out_dir, &sh, &build_marker);
+    let path_with_shim = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let res_p = out_dir.join("result.json");
+    let sum_p = out_dir.join("summary.md");
+    let run = env.bin(
+        &repo,
+        &ns,
+        "",
+        &[("PATH", &path_with_shim)],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--skip",
+            "agents",
+            "--out",
+            res_p.to_str().unwrap(),
+            "--summary-out",
+            sum_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("run.log").to_str().unwrap(),
+        ],
+    );
+    assert_ok("run (join disk + batch durations)", &run);
+    assert!(
+        build_marker.is_file(),
+        "expected build marker to be written"
+    );
+
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "pass", "{res}");
+
+    // Join disk start sample must be taken after builds (not before planning/builds).
+    let join_job = res["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job"] == "join")
+        .unwrap();
+    assert_eq!(
+        join_job["disk"]["start_free_bytes"], 204_800_000,
+        "join start_free_bytes must be sampled right before join, not before builds: {join_job}"
+    );
+    assert_eq!(
+        join_job["disk"]["end_free_bytes"], 204_800_000,
+        "{join_job}"
+    );
+
+    // Multi-check batch (`alpha`, `beta`) must omit per-check `duration_ms`
+    // while keeping batch duration on the leg job and rendering `batch` / `-`.
+    for name in ["alpha", "beta", "agents"] {
+        let chk = res["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        assert!(
+            chk.get("duration_ms").is_none() || chk["duration_ms"].is_null(),
+            "batch/skipped check {name} must not carry a per-check duration_ms: {chk}"
+        );
+    }
+    let summary = fs::read_to_string(&sum_p).unwrap();
+    assert!(summary.contains("| `alpha` | built |"), "{summary}");
+    assert!(summary.contains("| batch |"), "{summary}");
+    assert!(summary.contains("| `agents` | skipped |"), "{summary}");
+    assert!(summary.contains("| - |"), "{summary}");
+}
