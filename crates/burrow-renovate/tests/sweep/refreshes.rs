@@ -15,7 +15,7 @@ fn a_refresh_that_waits_for_its_releases_is_asked_for_again_three_times() {
     refresh(later);
     let p = m.pass();
     assert!(p.jobs.is_empty() && p.asked().is_empty());
-    assert!(p.log.contains(&"lock-wait me".to_string()), "{:#?}", p.log);
+    assert!(p.read_comments(20), "{:#?}", p.log);
     refresh(past);
     let p = m.pass();
     assert!(p.jobs.is_empty());
@@ -178,11 +178,7 @@ fn only_renovates_own_word_on_a_refresh_makes_it_wait() {
     m.prs(&[m.refresh(23, later, "sam-workers[bot]", LOCK)]);
     let p = m.pass();
     assert!(p.jobs.is_empty() && p.asked().is_empty());
-    assert!(
-        p.log.contains(&"lock-wait sam-workers[bot]".to_string()),
-        "{:#?}",
-        p.log
-    );
+    assert!(p.read_comments(23), "{:#?}", p.log);
     let m = Machine::as_app();
     m.prs(&[m.refresh(23, later, "sam-workers", LOCK)]);
     assert!(m.pass().task().contains("#23 "));
@@ -192,15 +188,11 @@ fn only_renovates_own_word_on_a_refresh_makes_it_wait() {
     m.prs(&[m.refresh(23, later, "sam-renovate[bot]", LOCK)]);
     let p = m.pass();
     assert!(p.jobs.is_empty() && p.asked().is_empty(), "{:#?}", p.jobs);
-    assert!(
-        p.log.contains(&"lock-wait sam-renovate[bot]".to_string()),
-        "{:#?}",
-        p.log
-    );
+    assert!(p.read_comments(23), "{:#?}", p.log);
     let m = Machine::renovate_apart();
     m.prs(&[m.refresh(23, later, "sam-workers[bot]", LOCK)]);
     assert!(m.pass().task().contains("#23 "));
-    // Anything lock-wait doesn't take (someone else's comment, no comment,
+    // Anything the wait doesn't take (someone else's comment, no comment,
     // a failure that isn't age), or another red check: red CI, a job's to
     // fix.
     for by in ["mallory", ""] {
@@ -222,11 +214,7 @@ fn only_renovates_own_word_on_a_refresh_makes_it_wait() {
     m.prs(&[p]);
     let got = m.pass();
     assert!(got.task().contains("#21 ") && got.asked().is_empty());
-    assert!(
-        !got.log.iter().any(|l| l.starts_with("lock-wait")),
-        "{:#?}",
-        got.log
-    );
+    assert!(!got.read_comments(21), "{:#?}", got.log);
 }
 
 /// PR `n`'s timeline: a request that came off `ago` seconds back, by
@@ -325,16 +313,4 @@ fn a_wait_books_its_date_and_keeps_other_repos_wakes() {
     let booked: Value = serde_json::from_slice(&fs::read(&wake).unwrap()).unwrap();
     assert!(booked.get(REPO).is_none());
     assert_eq!(booked["sam/other"], ripe + 30);
-}
-
-#[test]
-fn the_retry_wake_uses_the_watchdogs_exported_limit() {
-    let m = Machine::new();
-    m.set("limits", "3 21600 3 600 45\n");
-    m.prs(&[m.refresh(20, now() - 60, "me", LOCK)]);
-    assert_eq!(m.pass().asked(), rebase(20));
-    let booked: Value =
-        serde_json::from_slice(&fs::read(m.path("state/wake.json")).unwrap()).unwrap();
-    let retry = booked[REPO].as_u64().unwrap();
-    assert!(retry >= now() + 40 && retry <= now() + 45);
 }

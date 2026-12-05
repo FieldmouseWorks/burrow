@@ -263,17 +263,6 @@ let
       executionMode = "branch";
     };
   };
-  # What reads lock-age's refusal for age in Renovate's comment
-  # (autoland/lock_wait.py), linted as it's built. It stays, in place,
-  # until burrow#1309 ports it to Rust.
-  lockWaitSrc = pkgs.runCommand "lock-wait-src" { nativeBuildInputs = [ pkgs.python3Packages.flake8 ]; } ''
-    mkdir $out
-    cp ${./autoland/lock_wait.py} $out/lock_wait.py
-    flake8 --ignore E501,W503 $out
-  '';
-  lockWait = pkgs.writeShellScriptBin "lock-wait" ''
-    exec ${pkgs.python3}/bin/python3 -I ${lockWaitSrc}/lock_wait.py "$@"
-  '';
   # Who lands each repo and its flow configs (autoland/{landing,shadow}.nix);
   # none without autoland.
   landingRecord = if autoland.enable or false then lib.attrByPath [ "burrow" "landing" "record" ] null config else null;
@@ -341,7 +330,6 @@ let
       git = lib.getExe config.programs.git.package;
       proj = "${tools.proj}/bin/proj";
       notify = lib.getExe tools.notify;
-      lockWait = "${lockWait}/bin/lock-wait";
     };
   });
   renovateSweep = pkgs.runCommand "renovate-sweep" {

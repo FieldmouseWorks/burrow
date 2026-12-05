@@ -76,8 +76,4 @@ pub struct Tools {
     pub proj: PathBuf,
     /// HOST-notify, which tells the owner.
     pub notify: PathBuf,
-    /// lock-wait (modules/autoland/lock_wait.py): when a lock file refresh that
-    /// lock-age refused for age only can go again, and how far the sweep
-    /// goes asking.
-    pub lock_wait: PathBuf,
 }

@@ -1,5 +1,5 @@
 # The checks of Renovate's setup, each as Renovate's own code reads it: what its
-# runs cover, what its config decides, and the sweep's waits.
+# runs cover and what its config decides.
 { self, pkgs }:
 {
   # Which repos a run of Renovate on one repo covers: the ones its
@@ -20,13 +20,6 @@
   renovate-errors = pkgs.runCommand "renovate-errors-check" { } ''
     export HOME=$TMPDIR
     ${pkgs.lib.getExe pkgs.nodejs_24} ${./renovate-errors.mjs} ${pkgs.renovate}
-    touch $out
-  '';
-  # What renovate-sweep leaves to Python: when lock-wait says a refresh can
-  # go again (the sweep itself, its seals on a job's verdicts included, is
-  # crates/burrow-renovate's, tested there).
-  renovate-sweep = pkgs.runCommand "renovate-sweep-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    python3 -I ${./renovate-sweep.py} ${../modules/autoland/lock_wait.py}
     touch $out
   '';
   # What decides a lock file refresh's release age in a Renovate config,

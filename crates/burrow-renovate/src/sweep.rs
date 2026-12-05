@@ -58,6 +58,7 @@ use crate::{complain, say, trimmed};
 
 mod config;
 mod job;
+pub mod lock_wait;
 mod major;
 mod pr;
 mod request;
@@ -69,6 +70,7 @@ mod visits;
 mod wake;
 
 pub use config::{App, Config, Tools};
+use lock_wait::{ARTIFACTS, ASKS, PASS, RELEASE_GAP, RELEASES, STANDING};
 use pr::{Pr, State};
 use request::{REQUEST, TITLE};
 use steward::Steward;
@@ -154,12 +156,7 @@ impl Config {
             None if self.app.is_none() => me.clone(),
             None => user(),
         };
-        let limits = self.limits()?;
-        let who = Who {
-            me,
-            renovate,
-            limits,
-        };
+        let who = Who { me, renovate };
         let steward = Steward::read(self.steward.as_deref());
         let mut pass = Pass::default();
         let clones = projects(&self.projects)
@@ -338,43 +335,6 @@ impl Config {
         false
     }
 
-    /// How far it goes asking for a lock file refresh and taking a request
-    /// back (lock-wait --limits, which the steward's deadline counts them
-    /// from too).
-    fn limits(&self) -> Result<Limits, Broke> {
-        let lock_wait = &self.tools.lock_wait;
-        let out = Command::new(lock_wait)
-            .arg("--limits")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| Broke(format!("{}: {e}", lock_wait.display())))?;
-        let said = String::from_utf8_lossy(&out.stdout);
-        let n: Vec<i64> = said
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map_while(|w| w.parse().ok())
-            .collect();
-        match n[..] {
-            [asks, standing, releases, release_gap, pass] if out.status.success() && pass > 0 => {
-                Ok(Limits {
-                    asks,
-                    standing,
-                    releases,
-                    release_gap,
-                    pass,
-                })
-            }
-            _ => Err(Broke(format!(
-                "{} --limits: {}, saying {:?}",
-                lock_wait.display(),
-                out.status,
-                said.trim_end()
-            ))),
-        }
-    }
-
     /// The GitHub repo the clone at `dir` is of, as its remote spells it.
     fn origin(&self, dir: &Path) -> Option<String> {
         let mut git = Command::new(&self.tools.git);
@@ -419,28 +379,12 @@ impl Config {
     }
 }
 
-/// Who the sweep reads and asks as, and how far it asks.
+/// Who the sweep reads and asks as.
 struct Who {
     /// Whose sealed verdicts count: the jobs' login.
     me: String,
     /// Who Renovate comments as, as REST spells it.
     renovate: String,
-    limits: Limits,
-}
-
-/// How far it goes asking Renovate for a lock file refresh, and taking a
-/// request back (lock-wait --limits).
-struct Limits {
-    /// Requests on a head.
-    asks: i64,
-    /// How long each may stand, in seconds.
-    standing: i64,
-    /// Tries at taking one back.
-    releases: i64,
-    /// How far apart, in seconds.
-    release_gap: i64,
-    /// Maximum wait before revisiting a refresh.
-    pass: i64,
 }
 
 /// What a whole pass tells the owner, and whether all of it worked.
@@ -605,7 +549,7 @@ impl Sweep<'_> {
         // the sweep does, and leaves the PR for a pass after, which waits out
         // a run that read it (handing over, below).
         if let Some(rest) = title.strip_prefix(TITLE) {
-            self.wake(now() + who.limits.pass);
+            self.wake(now() + PASS);
             self.retitle(&n, rest.trim_start());
             return Ok(None);
         }
@@ -627,7 +571,7 @@ impl Sweep<'_> {
         // A lock file refresh whose one red check is Renovate's artifacts,
         // from lock-age refusing it only because nothing in it is old
         // enough yet, is no fix for a job: it waits for the time Renovate's
-        // comment on it gives (lock-wait). Then Renovate is asked to
+        // comment on it gives (lock_wait.rs). Then Renovate is asked to
         // refresh it again, as it won't by itself while the branch doesn't
         // conflict: the rebase label, which its next run reads, whatever its
         // config, and takes off. Each ask counts, whether GitHub took it,
@@ -644,25 +588,18 @@ impl Sweep<'_> {
             .collect();
         let standing = pr.labelled(REQUEST);
         // Keep retrying requests and their release without another delivery.
-        if standing || reds == [&Value::from("renovate/artifacts")] {
-            self.wake(now() + who.limits.pass);
+        let artifacts = reds == [&Value::from(ARTIFACTS)];
+        if standing || artifacts {
+            self.wake(now() + PASS);
         }
-        if reds == [&Value::from("renovate/artifacts")]
-            && !who.renovate.is_empty()
-            && seen != format!("{sha} red")
-            && rel_sha != sha
-        {
-            let comments = cfg
+        if artifacts && !who.renovate.is_empty() && seen != format!("{sha} red") && rel_sha != sha {
+            let ripe = cfg
                 .pages(&format!("repos/{repo}/issues/{n}/comments"))
-                .and_then(|v| serde_json::to_vec(&v).ok())
-                .unwrap_or_default();
-            let ripe = self.ripe(&comments);
-            if !ripe.is_empty() {
+                .and_then(|pages| lock_wait::ripe(&pages, &who.renovate));
+            if let Some(ripe) = ripe {
                 let now = now();
-                if let Ok(at) = ripe.parse::<i64>()
-                    && at > now
-                {
-                    self.wake(at);
+                if ripe > now {
+                    self.wake(ripe);
                 }
                 let was: Vec<&str> = seen
                     .lines()
@@ -677,13 +614,9 @@ impl Sweep<'_> {
                 {
                     (tries, at) = (0, 0);
                 }
-                let limits = &who.limits;
-                if ripe.parse::<i64>().is_ok_and(|ripe| now < ripe)
-                    || now - at < RUN_COMES
-                    || (standing && now - at < limits.standing)
-                {
+                if now < ripe || now - at < RUN_COMES || (standing && now - at < STANDING) {
                     return Ok(None);
-                } else if !standing && tries < limits.asks {
+                } else if !standing && tries < ASKS {
                     write(
                         &key,
                         &format!("{sha} refreshed {ripe} {} {now}\n", tries + 1),
@@ -724,9 +657,8 @@ impl Sweep<'_> {
         // answered, and the job is handed it to take off itself.
         let mut request = String::new();
         let now = now();
-        let limits = &who.limits;
-        if standing && (rel_tries < limits.releases || now - rel_at < limits.release_gap) {
-            if now - rel_at >= limits.release_gap {
+        if standing && (rel_tries < RELEASES || now - rel_at < RELEASE_GAP) {
+            if now - rel_at >= RELEASE_GAP {
                 write(&released, &format!("{sha} {} {now}\n", rel_tries + 1))?;
                 self.request(&n, false);
             }
@@ -737,7 +669,7 @@ impl Sweep<'_> {
                 cfg.renovate_run / 60
             );
         } else if rel_sha == sha && now - rel_at < cfg.renovate_run as i64 {
-            self.wake(now + limits.pass);
+            self.wake(now + PASS);
             return Ok(None);
         }
         // Nor while a run that read a request that came off since (Renovate
@@ -748,7 +680,7 @@ impl Sweep<'_> {
                 .request_gone(&n)
                 .is_none_or(|at| at.is_some_and(|at| now - at < cfg.renovate_run as i64))
         {
-            self.wake(now + limits.pass);
+            self.wake(now + PASS);
             return Ok(None);
         }
         if major {
@@ -819,34 +751,6 @@ impl Sweep<'_> {
             key,
             want,
         }))
-    }
-
-    /// When a lock file refresh lock-age refused for age only can go
-    /// again, as lock-wait reads Renovate's `comments` on it: nothing when
-    /// it isn't such a refresh.
-    fn ripe(&self, comments: &[u8]) -> String {
-        let lock_wait = &self.cfg.tools.lock_wait;
-        let child = Command::new(lock_wait)
-            .arg(&self.who.renovate)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(e) => {
-                complain(&format!("{}: {}: {e}", self.cfg.name, lock_wait.display()));
-                return String::new();
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            // One that stops reading has its answer all the same.
-            let _ = stdin.write_all(comments);
-        }
-        child
-            .wait_with_output()
-            .map(|o| trimmed(o.stdout))
-            .unwrap_or_default()
     }
 }
 
