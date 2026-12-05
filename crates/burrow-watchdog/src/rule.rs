@@ -184,7 +184,7 @@ fn identity(r: &Read) -> Option<String> {
 }
 
 /// Each item on a cycle of waits, and why, in words: the item it waits on
-/// whose own wait comes back to it.
+/// whose own wait comes back to it, or itself.
 fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
     let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in all.iter().enumerate() {
@@ -201,9 +201,13 @@ fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
                 .wait_on
                 .iter()
                 .filter_map(|w| by.get(&reference(w)))
-                .flatten()
-                .copied()
-                .filter(|&j| j != i)
+                // A name only this item answers to is its own wait, which
+                // nothing else can end. One another item answers to as well
+                // (a PR two sources each keep an item for) is that item's.
+                .flat_map(|on| {
+                    let others = on.iter().any(|&j| j != i);
+                    on.iter().copied().filter(move |&j| !others || j != i)
+                })
                 .collect();
             to.sort_unstable();
             to.dedup();
@@ -224,13 +228,15 @@ fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
     let mut out = BTreeMap::new();
     for (i, to) in next.iter().enumerate() {
         if let Some(&j) = to.iter().find(|&&j| reaches(j, i)) {
-            out.insert(
-                i,
+            let why = if j == i {
+                "it waits on itself, and nothing else can end that".to_owned()
+            } else {
                 format!(
                     "it waits on {}, whose own wait comes back to it",
                     crate::words::line(all[j].item)
-                ),
-            );
+                )
+            };
+            out.insert(i, why);
         }
     }
     out
@@ -238,7 +244,106 @@ fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{github, reference};
+    use super::{Kind, Read, Verdict, github, judge, reference};
+    use crate::PROJ;
+    use crate::watch::{Item, Waiting};
+
+    /// An item as a test gives it: source, key, link, what it waits on, and
+    /// whether it's paused.
+    type Given<'a> = (&'a str, &'a str, Option<&'a str>, &'a [&'a str], bool);
+
+    /// What the rule says of each item, each far from its deadline and
+    /// released by nothing, so a cycle is all it can find.
+    fn judged(items: &[Given]) -> Vec<Verdict> {
+        let kept: Vec<(Item, Waiting)> = items
+            .iter()
+            .map(|&(_, key, link, on, paused)| {
+                let item = Item {
+                    what: key.into(),
+                    due: 1e12,
+                    link: link.map(Into::into),
+                    ..Item::default()
+                };
+                let waiting = Waiting {
+                    wait_on: on.iter().map(|&w| w.into()).collect(),
+                    paused: paused.then(|| "the owner's pause".into()),
+                    ..Waiting::default()
+                };
+                (item, waiting)
+            })
+            .collect();
+        let all: Vec<Read> = items
+            .iter()
+            .zip(&kept)
+            .map(|(&(source, key, ..), (item, waiting))| Read {
+                source,
+                key,
+                item,
+                waiting,
+            })
+            .collect();
+        judge(&all, 300.0, 0.0)
+    }
+
+    fn cant_end(v: &Verdict) -> Option<&str> {
+        match v {
+            Verdict::Stall(Kind::CantEnd, why) => Some(why),
+            _ => None,
+        }
+    }
+
+    // A wait on its own wait is a cycle of one: a job on itself, or a PR's
+    // item on that PR when no other item is it. A PR another source keeps
+    // an item for too is that item, and waiting on it is no cycle.
+    #[test]
+    fn a_wait_on_itself_cant_end() {
+        const PR: &str = "https://github.com/sam/r/pull/7";
+        let got = judged(&[
+            (PROJ, "a", Some(PR), &["job:a"], false),
+            ("flow", "sam/r#7", Some(PR), &[PR], false),
+        ]);
+        for v in &got {
+            assert_eq!(
+                cant_end(v),
+                Some("it waits on itself, and nothing else can end that"),
+                "{got:?}"
+            );
+        }
+        let got = judged(&[
+            ("flow", "sam/r#7", Some(PR), &["sam/r#7"], false),
+            ("steward", "7", Some(PR), &[], false),
+        ]);
+        assert!(
+            got.iter().all(|v| matches!(v, Verdict::Waiting(_))),
+            "{got:?}"
+        );
+    }
+
+    // Around three jobs, each on the cycle can't end, and one that waits on
+    // the cycle without being on it is left to its deadline. A cycle through
+    // a paused job is one still: the pause lifted, its wait comes back.
+    #[test]
+    fn a_cycle_of_more_and_one_through_a_pause() {
+        let got = judged(&[
+            (PROJ, "a", None, &["job:b"], false),
+            (PROJ, "b", None, &["job:c"], false),
+            (PROJ, "c", None, &["job:a"], false),
+            (PROJ, "d", None, &["job:a"], false),
+        ]);
+        for v in &got[..3] {
+            assert!(
+                cant_end(v).is_some_and(|why| why.contains("whose own wait comes back to it")),
+                "{got:?}"
+            );
+        }
+        assert!(matches!(got[3], Verdict::Waiting(_)), "{got:?}");
+        let got = judged(&[
+            (PROJ, "a", None, &["job:b"], false),
+            (PROJ, "b", None, &["job:a"], true),
+        ]);
+        assert!(cant_end(&got[0]).is_some(), "{got:?}");
+        assert!(matches!(got[1], Verdict::Paused(_)), "{got:?}");
+    }
 
     #[test]
     fn references() {
