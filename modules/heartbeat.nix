@@ -1,6 +1,6 @@
 # heartbeat: something off this machine watches it. Every few minutes the
 # machine tells a Healthchecks check (healthchecks.io, or an instance of your
-# own) how it is, through its ping API (crates/burrow-heartbeat). When the pings
+# own) how it is, through its ping API (crates/burrow-health). When the pings
 # stop, because the machine is down, hung or cut off, or when they say a health
 # check keeps failing, Healthchecks tells the owner by whatever its check is
 # wired to (email, a push to their phone), with nothing here having to be
@@ -17,7 +17,7 @@ let
   inherit (lib) mkOption types;
   name = "${config.burrow.prefix}-heartbeat";
 
-  # What crates/burrow-heartbeat reads (its Config).
+  # What crates/burrow-health's heartbeat module reads (its Config).
   heartbeatConfig = pkgs.writeText "${name}.json" (builtins.toJSON {
     inherit name;
     inherit (cfg) url check failAfter skip;
@@ -28,11 +28,11 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = name;
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-heartbeat}/bin/burrow-heartbeat \
+    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-health}/bin/burrow-heartbeat \
       $out/bin/${name} --add-flags ${heartbeatConfig}
   '';
 
-  # One site's watch (crates/burrow-heartbeat's site.rs): a success ping to
+  # One site's watch (crates/burrow-health's heartbeat/site.rs): a success ping to
   # its check while it answers 2xx, nothing when it doesn't (its silence is
   # the alert), sent as the beat's is.
   siteWatch = slug: url: let
@@ -42,7 +42,7 @@ let
       check = slug;
       site = url;
     });
-  in "${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-heartbeat "burrow-heartbeat"} --site ${config}";
+  in "${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-health "burrow-heartbeat"} --site ${config}";
 in
 {
   imports = [

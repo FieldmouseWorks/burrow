@@ -560,18 +560,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-firmware"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "jiff 1.0.3",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-fix"
 version = "0.0.0"
 dependencies = [
@@ -668,17 +656,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "burrow-heartbeat"
-version = "0.0.0"
-dependencies = [
- "burrow-health",
- "burrow-test",
- "serde",
- "serde_json",
- "tempfile",
  "ureq",
 ]
 
@@ -725,6 +702,7 @@ dependencies = [
  "conary-core",
  "conary-github",
  "ed25519-dalek",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -787,6 +765,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "burrow-ops"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "burrow-test",
+ "jiff 1.0.3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -920,37 +912,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "burrow-reviewer"
-version = "0.0.0"
-dependencies = [
- "burrow-brief",
- "burrow-github",
- "burrow-process",
- "burrow-producer",
- "burrow-settings",
- "burrow-test",
- "burrow-usage-reset",
- "conary-core",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-robot"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-test",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
 ]
 
 [[package]]

@@ -44,6 +44,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use serde::Deserialize;
 
 mod diagnostic;
+pub mod heartbeat;
 use diagnostic::Diagnostic;
 
 /// What modules/updates.nix tells HOST-health, as JSON.

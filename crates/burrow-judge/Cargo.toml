@@ -1,6 +1,6 @@
 [package]
 name = "burrow-judge"
-description = "Conary's judge plugin and its producer: the flow's judgments run in looks of the producer's own, on the judging role's model, sealed and signed by a producer with a user and keys of its own"
+description = "Conary's judge plugin and producer plus the machine's two-pass PR reviewer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,7 +18,8 @@ burrow-usage-reset = { path = "../burrow-usage-reset" }
 # Conary's, pinned with the kit's by Cargo.lock.
 conary-core.workspace = true
 conary-github.workspace = true
-rustix = { version = "1.1.6", features = ["fs"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
+rustix = { version = "1.1.6", features = ["fs", "net"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

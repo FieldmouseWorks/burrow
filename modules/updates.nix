@@ -208,7 +208,7 @@ let
       $out/bin/advisory-watch --add-flags ${advisoryConfig}
     $out/bin/advisory-watch not-affected >/dev/null
   '';
-  # firmware-check (crates/burrow-firmware), with its config built in.
+  # firmware-check (crates/burrow-ops), with its config built in.
   firmwareConfig = pkgs.writeText "firmware.json" (builtins.toJSON {
     name = "firmware-check";
     host = vars.HOST;
@@ -233,7 +233,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "firmware-check";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-firmware}/bin/burrow-firmware \
+    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-ops}/bin/burrow-firmware \
       $out/bin/firmware-check --add-flags ${firmwareConfig}
   '';
   # What runs Renovate here is this one (updates/renovate-package.nix).

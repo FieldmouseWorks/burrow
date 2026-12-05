@@ -1,4 +1,4 @@
-# The machine's own reviewer (crates/burrow-reviewer, burrow#1602 W2-F):
+# The machine's own reviewer (crates/burrow-judge, burrow#1602 W2-F):
 # its isolated two-pass review service (`autoland-reviewer`), per-engine
 # `DynamicUser` + `PrivateNetwork` look units, dedicated GitHub App account,
 # `review_ask` door (`burrow-reviewer ask`), and the checks keeping repos
@@ -35,7 +35,8 @@ let
   reviewerUser = "autoland-reviewer";
   lookPrefix = "autoland-reviewer-look";
   state = "${stateDir}/${reviewerUser}";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-reviewer;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-judge;
+  reviewerBin = lib.getExe' package "burrow-reviewer";
   ghApp = if rCfg.githubApp == null then null else apps.${rCfg.githubApp} or null;
   socket = if flow.producers == null then null else "${flow.producers}/reviewer/reviewer.sock";
   configFile = pkgs.writeText "burrow-reviewer.json" (builtins.toJSON rCfg.config);
@@ -51,6 +52,7 @@ let
       configFile
       state
       ;
+    program = "burrow-reviewer";
     claudeTokenFile = rCfg.claudeTokenFile;
     claudeHosts = rCfg.hosts;
     engines = rCfg.engines;
@@ -220,7 +222,7 @@ in
         else
           {
             command = [
-              (lib.getExe package)
+              reviewerBin
               "ask"
               socket
             ];
@@ -391,7 +393,7 @@ in
           serviceConfig = lib.optionalAttrs (flow.controller != null) (flow.producer "reviewer") // {
             User = reviewerUser;
             Group = reviewerUser;
-            ExecStart = "${lib.getExe package} serve ${configFile}";
+            ExecStart = "${reviewerBin} serve ${configFile}";
             UMask = "0027";
             TimeoutStopSec = "30s";
             Restart = "on-failure";

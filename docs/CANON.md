@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 57 crates; the
+crate arrives with its owner named. Today's workspace has 54 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -95,7 +95,7 @@ what depends on it).
 |---|---|---|---|
 | S2 | `burrow-producer` | `burrow-producer`, `burrow-brief` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/`; the producers' bare mirrors (`mirror`) |
 | S2 | `burrow-proof` | `burrow-proof` | the producer's prepare and prove (steward-era CLI deleted) |
-| S2 | `burrow-judge` | `burrow-judge`, `burrow-reviewer` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
+| S2 | `burrow-judge` | `burrow-judge` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
 | S2 | `burrow-fix` | `burrow-fix`, `burrow-review-ask` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
 | S3 | `burrow-proj` | `burrow-proj`, `burrow-scratch` | proj and its scratch sweeper |
 | S3 | `burrow-heavy` | `burrow-heavy` | slots, plus a cgroup fence and the evaluation budget |
@@ -112,8 +112,8 @@ what depends on it).
 | S5 | `burrow-update` | `burrow-update` | HOST-update: `covers`, a drvPath memo, the toplevel in a slot |
 | S5 | `burrow-switch` | `burrow-switch` | switch with an armed revert, and the trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
-| S5 | `burrow-health` | `burrow-health`, `burrow-heartbeat`, `burrow-notify` | health checks, heartbeats and notices, out of the update module |
-| S5 | `burrow-ops` (renamed) | `burrow-robot`, `burrow-firmware` | out-of-band recovery and the firmware check |
+| S5 | `burrow-health` | `burrow-health`, `burrow-notify` | health checks, heartbeats and notices, out of the update module |
+| S5 | `burrow-ops` | `burrow-ops` | out-of-band recovery and the firmware check |
 | S5 | `burrow-deps` (renamed) | `burrow-renovate`, `cargo-follow`, `advisory-watch`, `lock-age` | dependency upkeep, all in layer `jobs` |
 | S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
 | S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |

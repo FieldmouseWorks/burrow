@@ -181,7 +181,12 @@
       # for a machine to install. There's no package of them all: a module
       # that ran one from it would change with every crate.
       packages = nixpkgs.lib.foldl' nixpkgs.lib.recursiveUpdate { } [
-        (nixpkgs.lib.mapAttrs (_: p: builtins.removeAttrs p [ "default" ]) crates.packages)
+        (nixpkgs.lib.mapAttrs (_: p: builtins.removeAttrs p [ "default" ] // {
+          # Compatibility alias for out-of-band `nix run ...#burrow-robot` recovery instructions.
+          burrow-robot = p.burrow-ops // {
+            meta = (p.burrow-ops.meta or { }) // { mainProgram = "burrow-robot"; };
+          };
+        }) crates.packages)
         { ${system}.flake-gate = pkgs.callPackage ./tools/flake-gate/package.nix { }; }
         # Conary at that pin: burrow.ledger.package's default, for every
         # platform the crates are built for.
