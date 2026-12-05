@@ -230,6 +230,7 @@ fn usage_holds_block_judge_looks_for_held_engine_and_global_pause() {
     fs::write(
         jobs_dir.join(".usage-holds.json"),
         json!({
+            "version": 2,
             "holds": {
                 "claude": {
                     "owner": false,
@@ -254,6 +255,7 @@ fn usage_holds_block_judge_looks_for_held_engine_and_global_pause() {
     fs::write(
         jobs_dir.join(".usage-holds.json"),
         json!({
+            "version": 2,
             "holds": {
                 "*": {
                     "owner": true,
@@ -1455,7 +1457,7 @@ fn resumed_look_is_refused_and_stopped_when_engine_usage_hold_is_active() {
         json!({
             "version": 2,
             "holds": {
-                "claude": { "at": admission::now_secs(), "until": future, "reason": "quota" }
+                "claude": { "at": admission::now_secs(), "until": future, "said": "quota" }
             }
         })
         .to_string(),
@@ -1646,7 +1648,7 @@ fn startup_rejected_inflight_look_keeps_tracking_until_stop_retry_succeeds() {
         json!({
             "version": 2,
             "holds": {
-                "claude": { "at": admission::now_secs(), "until": future, "reason": "quota" }
+                "claude": { "at": admission::now_secs(), "until": future, "said": "quota" }
             }
         })
         .to_string(),
@@ -1742,7 +1744,7 @@ fn write_usage_hold(jobs_dir: &std::path::Path, engine: &str) {
         json!({
             "version": 2,
             "holds": {
-                engine: { "at": now, "until": now + 600, "reason": "quota" }
+                engine: { "at": now, "until": now + 600, "said": "quota" }
             }
         })
         .to_string(),
@@ -1942,4 +1944,115 @@ fn abandoned_look_with_failed_stop_holds_slot_lease_until_retry_succeeds() {
     assert!(s.loaded.is_empty());
     drop(s);
     assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 1), 0);
+}
+
+#[test]
+fn meter_timestamp_validation_matches_proj_meter_proves() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs_dir = dir.path().join("jobs");
+    let meters_dir = dir.path().join("meters");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    fs::create_dir_all(&meters_dir).unwrap();
+
+    let now: i64 = 10_000;
+    let refused_at: i64 = now - 5_000;
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": {
+                    "owner": false,
+                    "until": now + 600,
+                    "said": "quota",
+                    "job": "j1",
+                    "at": refused_at
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let write_meter = |read_at: f64, requested_at: Option<f64>| {
+        let mut body = json!({
+            "windows": { "five_hour": { "used": 20.0, "resets_at": (now + 3600) as f64 } },
+            "credits": false,
+            "read_at": read_at
+        });
+        if let Some(req) = requested_at {
+            body["requested_at"] = json!(req);
+        }
+        fs::write(meters_dir.join("claude.json"), body.to_string()).unwrap();
+    };
+
+    // 1) Missing `requested_at`: cannot prove recovery.
+    write_meter(now as f64 - 10.0, None);
+    assert!(admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).is_err());
+
+    // 2) `requested_at > read_at` (clock skew / inconsistent): must NOT lift hold.
+    write_meter(now as f64 - 10.0, Some(now as f64 - 5.0));
+    assert!(admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).is_err());
+
+    // 3) Stale `requested_at` (`now - requested_at >= FRESH`, even though
+    //    `read_at` itself is fresh): must NOT lift hold.
+    write_meter(now as f64 - 10.0, Some(now as f64 - 3600.0));
+    assert!(admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).is_err());
+
+    // 4) Sub-second `requested_at` in the same floored second as `refused_at`
+    //    (`refused_at + 0.7` floors to `refused_at`): must NOT lift hold.
+    let recent_refused = now - 100;
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": {
+                    "owner": false,
+                    "until": now + 600,
+                    "said": "quota",
+                    "job": "j1",
+                    "at": recent_refused
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_meter(now as f64 - 10.0, Some(recent_refused as f64 + 0.7));
+    assert!(admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).is_err());
+
+    // 5) Valid fresh post-refusal snapshot (`requested_at.floor() > refused_at`,
+    //    `requested_at <= read_at <= now`, `now - requested_at < FRESH`, room()):
+    //    lifts the non-owner hold cleanly.
+    write_meter(now as f64 - 10.0, Some(recent_refused as f64 + 1.2));
+    admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).unwrap();
+
+    // 6) Owner hold is NEVER lifted even by the same valid fresh snapshot.
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                "claude": {
+                    "owner": true,
+                    "until": now + 600,
+                    "said": "owner pause",
+                    "job": "owner",
+                    "at": recent_refused
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(admission::usage_admitted(Some(&jobs_dir), Some(&meters_dir), "claude", now).is_err());
+
+    // 7) Missing `version` in `.usage-holds.json` fails closed (matching proj).
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({ "holds": {} }).to_string(),
+    )
+    .unwrap();
+    assert!(admission::usage_admitted(Some(&jobs_dir), None, "claude", now).is_err());
 }

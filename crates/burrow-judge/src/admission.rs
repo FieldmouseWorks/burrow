@@ -14,7 +14,7 @@
 pub use crate::vacate::{VacateAction, VacateWatcher};
 use burrow_producer::serve::Work;
 use burrow_settings::pipeline::Layer;
-use burrow_usage_reset::meter::Snapshot;
+use burrow_usage_reset::meter::{FRESH, Snapshot};
 use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -59,9 +59,12 @@ pub fn repo_admitted(settings: &burrow_settings::Config, repo: &str) -> Result<(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HoldRecord {
     #[serde(default)]
     owner: bool,
+    #[serde(default)]
+    login: bool,
     until: i64,
     #[serde(default)]
     said: String,
@@ -70,6 +73,8 @@ struct HoldRecord {
     at: i64,
     #[serde(default)]
     back: Option<i64>,
+    #[serde(default)]
+    admission: Option<i64>,
     #[serde(default)]
     told: i64,
     #[serde(default)]
@@ -93,9 +98,9 @@ impl HoldRecord {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HoldStore {
-    #[serde(default)]
-    version: Option<u32>,
+    version: u32,
     #[serde(default)]
     holds: BTreeMap<String, HoldRecord>,
 }
@@ -103,6 +108,7 @@ struct HoldStore {
 /// Strict pre-change single-hold `.usage.json` record written by retained
 /// pre-change `proj` turns during a deploy overlap.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LegacySpent {
     until: i64,
     #[serde(default)]
@@ -112,6 +118,8 @@ struct LegacySpent {
     at: i64,
     #[serde(default)]
     back: Option<i64>,
+    #[serde(default)]
+    admission: Option<i64>,
     #[serde(default)]
     told: i64,
     #[serde(default)]
@@ -172,6 +180,7 @@ fn project_legacy(holds: &BTreeMap<String, HoldRecord>) -> Option<LegacySpent> {
         job,
         at: pick.at,
         back: pick.back,
+        admission: None,
         told: pick.told,
         last,
     })
@@ -186,11 +195,13 @@ fn legacy_mirror_of(holds: &BTreeMap<String, HoldRecord>) -> Option<(String, Str
 fn decode_legacy(dir: &Path, legacy: LegacySpent) -> Result<(String, HoldRecord), String> {
     let mut s = HoldRecord {
         owner: false,
+        login: false,
         until: legacy.until,
         said: legacy.said,
         job: legacy.job,
         at: legacy.at,
         back: legacy.back,
+        admission: legacy.admission,
         told: legacy.told,
         last: legacy.last,
     };
@@ -199,8 +210,9 @@ fn decode_legacy(dir: &Path, legacy: LegacySpent) -> Result<(String, HoldRecord)
             .job
             .strip_prefix(LEGACY_ADMISSION_PREFIX)
             .and_then(|r| r.split_once('-'))
-        && cutoff.parse::<i64>().is_ok()
+        && let Ok(cutoff) = cutoff.parse::<i64>()
     {
+        s.admission = Some(cutoff);
         s.job = job.to_owned();
     }
     if legacy_owner_ref(&s.job) {
@@ -224,11 +236,13 @@ fn decode_legacy(dir: &Path, legacy: LegacySpent) -> Result<(String, HoldRecord)
             ALL_ENGINES.to_owned(),
             HoldRecord {
                 owner: true,
+                login: false,
                 until: meta.until,
                 said: meta.said,
                 job: meta.job,
                 at: meta.at,
                 back: s.back,
+                admission: s.admission,
                 told: s.told,
                 last: meta.last,
             },
@@ -286,6 +300,7 @@ fn merge_legacy(
             if legacy.back.is_some() {
                 if legacy.at == cur.at || legacy.back.is_some_and(|b| b >= cur.refused()) {
                     cur.back = legacy.back;
+                    cur.admission = legacy.admission;
                     cur.told = cur.told.max(legacy.told);
                 }
             } else if legacy.until > cur.until || legacy.refused() > cur.refused() {
@@ -293,6 +308,7 @@ fn merge_legacy(
                 cur.last = Some(cur.refused().max(legacy.refused()));
                 cur.said = legacy.said;
                 cur.job = legacy.job;
+                cur.login = legacy.login;
                 cur.told = cur.told.max(legacy.told);
             } else {
                 cur.told = cur.told.max(legacy.told);
@@ -312,23 +328,35 @@ fn merge_legacy(
     }
 }
 
+/// Whether a fresh meter reading for `engine` proves a non-owner hold
+/// (last refused at `refused_at`) is over, matching
+/// `burrow-proj::usage::meter_proves`.
 fn meter_recovered(meters: Option<&Path>, engine: &str, refused_at: i64, now: i64) -> bool {
     let Some(dir) = meters else {
         return false;
     };
-    Snapshot::read(dir, engine, now as f64)
-        .is_some_and(|m| m.room() && m.requested_at.is_some_and(|req| req > refused_at as f64))
+    let now_f = now as f64;
+    let Some(meter) = Snapshot::read(dir, engine, now_f) else {
+        return false;
+    };
+    let Some(requested) = meter.requested_at else {
+        return false;
+    };
+    if !requested.is_finite() || requested > meter.read_at || now_f - requested >= FRESH {
+        return false;
+    }
+    let started = requested.floor() as i64;
+    started > refused_at && meter.room()
 }
 
 fn parse_hold_store(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, HoldRecord>, String> {
     let store: HoldStore = serde_json::from_slice(bytes)
         .map_err(|e| format!("cannot parse usage hold store {}: {e}", path.display()))?;
-    if let Some(version) = store.version
-        && version != STORE_VERSION
-    {
+    if store.version != STORE_VERSION {
         return Err(format!(
-            "{}: unsupported usage hold store version {version} (expected {STORE_VERSION})",
-            path.display()
+            "{}: unsupported usage hold store version {} (expected {STORE_VERSION})",
+            path.display(),
+            store.version
         ));
     }
     Ok(store.holds)
@@ -361,20 +389,6 @@ fn read_holds(dir: Option<&Path>) -> Result<BTreeMap<String, HoldRecord>, String
             ));
         }
     };
-    if store.is_none()
-        && let Ok(v2_legacy) = serde_json::from_slice::<HoldStore>(&legacy_bytes)
-        && (v2_legacy.version.is_some() || !v2_legacy.holds.is_empty())
-    {
-        if let Some(version) = v2_legacy.version
-            && version != STORE_VERSION
-        {
-            return Err(format!(
-                "{}: unsupported usage hold store version {version} (expected {STORE_VERSION})",
-                legacy_path.display()
-            ));
-        }
-        return Ok(v2_legacy.holds);
-    }
     let legacy_raw: LegacySpent = serde_json::from_slice(&legacy_bytes).map_err(|e| {
         format!(
             "cannot parse legacy usage hold {}: {e}",
@@ -411,7 +425,10 @@ pub fn usage_admitted(
     now: i64,
 ) -> Result<(), String> {
     let holds = read_holds(usage_holds)?;
-    if let Some(h) = holds.get("*").filter(|h| h.back.is_none() && h.until > now) {
+    if let Some(h) = holds
+        .get(ALL_ENGINES)
+        .filter(|h| h.back.is_none() && h.until > now)
+    {
         return Err(format!(
             "usage is paused across all engines until {}",
             h.until
@@ -420,14 +437,12 @@ pub fn usage_admitted(
     if let Some(h) = holds
         .get(engine)
         .filter(|h| h.back.is_none() && h.until > now)
+        && (h.owner || engine == ALL_ENGINES || !meter_recovered(meters, engine, h.refused(), now))
     {
-        let refused_at = h.last.unwrap_or(h.at);
-        if h.owner || !meter_recovered(meters, engine, refused_at, now) {
-            return Err(format!(
-                "{engine} is held by a usage limit until {}",
-                h.until
-            ));
-        }
+        return Err(format!(
+            "{engine} is held by a usage limit until {}",
+            h.until
+        ));
     }
     if let Some(dir) = meters
         && let Some(snap) = Snapshot::read(dir, engine, now as f64)
