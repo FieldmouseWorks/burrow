@@ -47,6 +47,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
     // whose wait holds now goes to the policy's pass, in its order, as
     // though that pass's own wake had come. One lost costs nothing more.
     if job_ids(cfg)
+        .unwrap_or_default()
         .iter()
         .any(|id| park_ended(cfg, &Job::new(cfg, id)))
         && let Err(e) = crate::policy::reconcile(cfg)
@@ -55,7 +56,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
     }
     let hours = cfg.await_hours as i64;
     let mut retry: Vec<(String, i64)> = Vec::new();
-    'jobs: for id in job_ids(cfg) {
+    'jobs: for id in job_ids(cfg).unwrap_or_default() {
         let job = Job::new(cfg, &id);
         if job
             .turns()
@@ -158,6 +159,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             continue;
         };
         let (mut news, mut lines) = (String::new(), String::new());
+        let mut noted = false;
         // The first awaited PR or issue this look sees close: it settles a
         // reversible open question (question::Answer::Closed).
         let mut closed = None;
@@ -342,6 +344,13 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                 {
                     continue 'jobs;
                 }
+                // Released, and not moving: the watchdog reads that from
+                // when this was first found, which the machine alone can't
+                // say once GitHub is what said it.
+                match crate::record::note_await_news(&job, &turn, now()) {
+                    Ok(()) => noted = true,
+                    Err(e) => eprintln!("proj-watch: {e}"),
+                }
                 // By repo; "" (every repo's look) for one that's no repo's.
                 for a in awaits(&waits) {
                     let repo = target(&a.target).map(|(r, _)| r).unwrap_or_default();
@@ -353,6 +362,9 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             mark.swap(&lines).map_err(|e| mark.fail(e))?;
         }
         drop(held);
+        if noted {
+            crate::waits::rewatch(cfg, &[&id]);
+        }
     }
     // The owner's notice of the machine out of usage, tended here as well as
     // by the runs, which may never come: booked again, in every repo's look,
@@ -399,19 +411,17 @@ pub fn kick_for(target: &str) -> String {
     }
 }
 
-/// The jobs, by id: every folder in jobs but the dot ones.
-fn job_ids(cfg: &Config) -> Vec<String> {
-    let mut ids: Vec<String> = fs::read_dir(&cfg.jobs)
-        .map(|d| {
-            d.filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
+/// The jobs, by id: every folder in jobs but the dot ones. An error when
+/// jobs can't be listed.
+pub(crate) fn job_ids(cfg: &Config) -> std::io::Result<Vec<String>> {
+    let mut ids: Vec<String> = fs::read_dir(&cfg.jobs)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
     ids.sort();
-    ids
+    Ok(ids)
 }
 
 /// When each repo needs a look next, for burrow-events: the deadline of
@@ -444,7 +454,7 @@ fn book(cfg: &Config, only: &str, retry: &[(String, i64)]) -> Result<(), Fail> {
         }
     }
     let hours = cfg.await_hours as i64;
-    for id in job_ids(cfg) {
+    for id in job_ids(cfg).unwrap_or_default() {
         let job = Job::new(cfg, &id);
         if crate::policy::parked(&job) || crate::policy::denied(&job) {
             // A park that ends on the clock is looked at then; one on the

@@ -29,6 +29,9 @@ pub struct Config {
     /// Seconds a job has before a stall goes to the stuck issue (or the
     /// owner, when it's theirs: escalate in ladder.rs).
     pub escalate_after: f64,
+    /// Seconds a released wait has to move before it's a stall (the one
+    /// rule's grace, [`crate::rule`]).
+    pub released_grace: f64,
     /// The steward's handler, kicked to publish the stuck issue; None when
     /// there's no steward to publish one.
     pub steward_kick: Option<String>,
@@ -87,7 +90,7 @@ mod tests {
             "stateDir": "/var/lib/burrow/watchdog",
             "sources": {"proj": {"file": "/w.json", "about": "proj's line", "look": "proj status.", "kick": null, "stale": null}},
             "proj": "/bin/proj", "project": "homelab", "jobTimeout": 60, "jobIdle": 20, "app": null,
-            "kick": "http://127.0.0.1:8788/kick", "escalateAfter": 7200,
+            "kick": "http://127.0.0.1:8788/kick", "escalateAfter": 7200, "releasedGrace": 300,
             "stewardKick": null, "labels": null, "notify": "", "owner": "Sam", "host": "box",
         });
         let cfg: Config = serde_json::from_value(good.clone()).unwrap();

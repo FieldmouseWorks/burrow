@@ -1,6 +1,7 @@
-//! A pass: each stall a step further up the ladder (kick, job, stuck issue,
-//! owner), and no further while that step has time left. And the two
-//! commands that read and change what it keeps: snooze and status.
+//! A pass: each stall the one rule finds a step further up the ladder
+//! (kick, job, stuck issue, owner), and no further while that step has time
+//! left, or while its job's hold on a condition stands. And status, which
+//! reads what it keeps.
 
 use std::collections::BTreeSet;
 
@@ -8,11 +9,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
+use crate::hold::{Standing, standing};
 use crate::state::{Stall, State, load, published, save};
-use crate::watch::{overdue, watched};
-use crate::words::{clock, day, entry, line, notice as notice_words, task};
+use crate::watch::{overdue, settings_pause, watched};
+use crate::words::{clock, day, entry, kind, line, notice as notice_words, task};
 use crate::world::World;
-use crate::{GRACE, MIN, PROJ, RENOTIFY, RETRY, SNOOZE_MAX, START, STEWARD};
+use crate::{GRACE, HOLD_LOOK, PROJ, RENOTIFY, RETRY, START, STEWARD};
 
 /// A job's states in proj that mean it's at work ("": proj can't say),
 /// rather than queued or over.
@@ -68,10 +70,10 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         // A failed unit a switch resets clears for a while with nothing
         // fixed, and fails again from a new `since`; a deploy wait is a run's
         // while the run looks, and back from its old `since` once it has,
-        // its phase saying that run's word: its more time still holds if
-        // it's back before that's up, in the same phase or as the very same
-        // stall (its sid: the wait never started over).
-        if st.snoozed.is_some_and(|t| t > now) {
+        // its phase saying that run's word: its job's hold still stands if
+        // it's back before the hold's deadline, in the same phase or as the
+        // very same stall (its sid: the wait never started over).
+        if st.hold.as_ref().is_some_and(|h| h.until > now) {
             resting.insert(s.clone(), st.clone());
         }
         if st.told.is_some() && !cfg.notify.is_empty() {
@@ -88,10 +90,10 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         println!("stalled again, its notice still open: {}", line(&st.item));
         stalls.insert(s, st);
     }
-    // Only more time still to run is matched: a rest whose time ran out
-    // before its stall came back is gone first, or the stall would take back
-    // its old job and steps.
-    resting.retain(|_, st| st.snoozed.is_some_and(|t| t > now));
+    // Only a hold whose deadline is still to come is matched: a rest whose
+    // deadline passed before its stall came back is gone first, or the stall
+    // would take back its old job and steps.
+    resting.retain(|_, st| st.hold.as_ref().is_some_and(|h| h.until > now));
     let back: Vec<(String, String)> = found
         .iter()
         .filter(|(s, _)| !stalls.contains_key(*s))
@@ -110,7 +112,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     for (was, s) in back {
         let st = resting.remove(&was).expect("a stall it has");
         println!(
-            "stalled again, its more time still to run: {}",
+            "stalled again, its job's hold still standing: {}",
             line(&st.item)
         );
         stalls.insert(s, st);
@@ -175,6 +177,9 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         });
         st.source = cur.source;
         st.key = cur.key;
+        st.kind = Some(cur.kind);
+        st.said = Some(cur.said);
+        st.wait = cur.wait;
         // A new kick hasn't been tried yet, whatever the old one did: a
         // deploy wait kicked through dispatch while a run was in its way is
         // HOST-update's again, the same stall, once that run has ended.
@@ -191,9 +196,42 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         if st.entry.is_some() && !issue_takes(cfg, st) {
             st.entry = None;
         }
-        if let Some(until) = st.snoozed.filter(|&t| t > now) {
-            wakes.push(until);
-        } else if let Some(until) = out.filter(|_| st.entry.is_some() && !st.item.needs_claude()) {
+        // Held on a condition its job named, read first: while it holds and
+        // its deadline is to come, nothing more, and a pass looks again
+        // soon, since nothing else wakes one when it changes. Changed, at
+        // its deadline or before, a job is started for it again, from that
+        // step; still holding (or unread) at its deadline, the stuck issue
+        // hears.
+        if let Some(hold) = st.hold.clone() {
+            match standing(world, &hold, now) {
+                Standing::Holds => {
+                    wakes.push(hold.until.min(now + HOLD_LOOK));
+                    continue;
+                }
+                Standing::Expired => {
+                    st.hold = None;
+                    println!(
+                        "its hold on {} reached its deadline: {}",
+                        hold.on.says(),
+                        line(&st.item)
+                    );
+                    escalate(cfg, world, &s, st, now, out);
+                    withdraw.extend(st.job.clone());
+                    continue;
+                }
+                Standing::Changed => {
+                    st.hold = None;
+                    println!(
+                        "{} no longer holds, so its job's hold is over: {}",
+                        hold.on.says(),
+                        line(&st.item)
+                    );
+                    withdraw.extend(st.job.take());
+                    (st.handed, st.ended, st.tried) = (None, None, None);
+                }
+            }
+        }
+        if let Some(until) = out.filter(|_| st.entry.is_some() && !st.item.needs_claude()) {
             // On the stuck issue, but its job is a Claude too, which can't
             // take it while usage is out: the owner hears meanwhile, and once
             // it's back their notice closes and that job takes it on (below).
@@ -223,11 +261,8 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
             } else if LIVE.contains(&state.as_str()) {
                 handed + cfg.escalate_after
             } else {
-                // Its fix gets time to show: GRACE, or the time it asked for.
-                match st.snoozed {
-                    Some(until) => until,
-                    None => *st.ended.get_or_insert(now) + GRACE,
-                }
+                // Its fix gets time to show.
+                *st.ended.get_or_insert(now) + GRACE
             };
             if now < at {
                 wakes.push(at);
@@ -441,7 +476,7 @@ fn escalate(cfg: &Config, world: &dyn World, s: &str, st: &mut Stall, now: f64, 
     st.escalated = Some(now);
     if issue_takes(cfg, st) && out.is_none() {
         println!("still stalled, on the stuck issue: {}", line(&st.item));
-        st.entry = Some(entry(&st.item));
+        st.entry = Some(entry(st));
     } else {
         println!("still stalled, telling {}: {}", cfg.owner, line(&st.item));
         tell(cfg, world, s, st, now, out);
@@ -463,7 +498,7 @@ fn tell(cfg: &Config, world: &dyn World, s: &str, st: &mut Stall, now: f64, out:
         println!("no notify to tell {} with: {}", cfg.owner, line(&st.item));
         return;
     }
-    let (title, body) = notice_words(cfg, &st.item, out);
+    let (title, body) = notice_words(cfg, st, out);
     world.notify(&["open", &notice_key(s), &title, &body]);
 }
 
@@ -495,54 +530,6 @@ fn held(cfg: &Config, world: &dyn World, s: &str) -> bool {
     !cfg.notify.is_empty() && world.notify(&["pending", &notice_key(s)]) != Some(1)
 }
 
-/// More time for the stall of SOURCE's KEY (- for the source itself), once
-/// a stall: a job found it still legitimately under way. What it did, or
-/// why not.
-pub fn snooze(
-    cfg: &Config,
-    source: &str,
-    key: &str,
-    minutes: u64,
-    why: &str,
-    now: f64,
-) -> Result<String, String> {
-    let key = if key == "-" { "" } else { key };
-    let mut saved: State = load(&cfg.state_dir, "state.json")?;
-    let hit: Vec<&mut Stall> = saved
-        .stalls
-        .values_mut()
-        .filter(|st| st.source == source && st.key == key)
-        .collect();
-    if hit.is_empty() {
-        let shown = if key.is_empty() {
-            "(the source itself)"
-        } else {
-            key
-        };
-        return Err(format!("no stall of {source} {shown}: nothing to snooze"));
-    }
-    if let Some(st) = hit.iter().find(|st| st.why.is_some()) {
-        return Err(format!(
-            "{} was given more time once already ({}): it's stuck, not slow",
-            line(&st.item),
-            st.why.as_deref().unwrap_or_default()
-        ));
-    }
-    let mut said = Vec::new();
-    for st in hit {
-        let until = now + minutes.min(SNOOZE_MAX) as f64 * MIN;
-        st.snoozed = Some(until);
-        st.why = Some(why.to_owned());
-        said.push(format!(
-            "snoozed until {}: {} ({why})",
-            clock(until),
-            line(&st.item)
-        ));
-    }
-    save(&cfg.state_dir, "state.json", &saved)?;
-    Ok(said.join("\n"))
-}
-
 /// What each source waits on and how far each stall has gone, changing
 /// nothing.
 pub fn status(cfg: &Config, now: f64) -> String {
@@ -564,14 +551,39 @@ pub fn status(cfg: &Config, now: f64) -> String {
             items.len()
         ));
         let mut items: Vec<_> = items.into_iter().collect();
-        items.sort_by(|a, b| a.1.due.total_cmp(&b.1.due));
-        for (key, it) in items {
+        items.sort_by(|a, b| a.1.item.due.total_cmp(&b.1.item.due));
+        for (key, mut e) in items {
+            settings_pause(cfg, &key, &mut e);
+            let it = &e.item;
+            if let Some(paused) = &e.waiting.paused {
+                out.push(format!(
+                    "  PAUSED {key}: {} (since {}), until {paused}",
+                    it.phase,
+                    clock(it.since)
+                ));
+                continue;
+            }
+            let released = e
+                .waiting
+                .released
+                .map(|at| format!(", released {}", clock(at)))
+                .unwrap_or_default();
+            let never = e
+                .waiting
+                .never
+                .as_ref()
+                .map(|why| format!(", can't end: {why}"))
+                .unwrap_or_default();
+            let due = if it.due.is_finite() {
+                format!("due {}", clock(it.due))
+            } else {
+                "no deadline".to_owned()
+            };
             out.push(format!(
-                "  {}{key}: {} (since {}, due {})",
+                "  {}{key}: {} (since {}, {due}{released}{never})",
                 if it.due <= now { "OVERDUE " } else { "" },
                 it.phase,
                 clock(it.since),
-                clock(it.due)
             ));
         }
     }
@@ -583,7 +595,7 @@ pub fn status(cfg: &Config, now: f64) -> String {
     }
     for st in saved.resting.values() {
         out.push(format!(
-            "moving again, its more time still to run: {}",
+            "moving again, its job's hold still standing: {}",
             line(&st.item)
         ));
     }
@@ -592,8 +604,13 @@ pub fn status(cfg: &Config, now: f64) -> String {
             "told the owner".to_owned()
         } else if st.escalated.is_some() {
             "on the stuck issue".to_owned()
-        } else if st.snoozed.is_some_and(|t| t > now) {
-            format!("more time: {}", st.why.as_deref().unwrap_or_default())
+        } else if let Some(hold) = st.hold.as_ref().filter(|h| h.until > now) {
+            format!(
+                "waiting on {} until {}: {}",
+                hold.on.says(),
+                clock(hold.until),
+                hold.why
+            )
         } else if let Some(job) = &st.job {
             format!("proj job {job}")
         } else if st.kicked.is_some() {
@@ -602,7 +619,8 @@ pub fn status(cfg: &Config, now: f64) -> String {
             "new".to_owned()
         };
         out.push(format!(
-            "stalled ({step}): {}: {}",
+            "stalled, {} ({step}): {}: {}",
+            kind(st),
             line(&st.item),
             st.item.phase
         ));
@@ -635,6 +653,11 @@ mod tests {
         fn notify(&self, _args: &[&str]) -> Option<i32> {
             self.0.set(self.0.get() + 1);
             Some(0)
+        }
+
+        fn reading(&self, _on: &crate::hold::Condition) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            None
         }
     }
 
@@ -681,6 +704,7 @@ mod tests {
             app: None,
             kick: "http://127.0.0.1:0/kick".into(),
             escalate_after: 7200.0,
+            released_grace: 300.0,
             steward_kick: Some("autoland".into()),
             labels: None,
             notify: String::new(),

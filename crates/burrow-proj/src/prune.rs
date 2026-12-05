@@ -372,7 +372,7 @@ pub fn gone(cfg: &Config, id: &str) -> Option<Pruned> {
 pub enum Why {
     /// Its unit is up.
     Up,
-    /// The stall watchdog has it (`.waits` or `.waits-held`).
+    /// The stall watchdog has it (its watch file names it).
     Watched,
     /// An inbox record names it.
     Inbox,
@@ -434,6 +434,9 @@ struct Look {
     now: i64,
     up: std::collections::HashSet<String>,
     inbox: BTreeSet<String>,
+    /// The jobs the stall watchdog has ([`crate::waits::watched`]); None
+    /// when that couldn't be read.
+    watched: Option<BTreeSet<String>>,
 }
 
 /// Settles any interrupted prunes from an earlier pass.
@@ -488,6 +491,7 @@ pub fn pass(cfg: &Config, dry: bool) -> Result<Report, String> {
         up: crate::systemd::up(cfg, "proj-*.service")
             .ok_or("could not list the job units that are up")?,
         inbox: inbox_jobs(cfg)?,
+        watched: crate::waits::watched(cfg).ok(),
     };
     let was = store.kept_back(age);
     // The pass's lines, by month, read once a pass.
@@ -561,12 +565,10 @@ fn judge(job: &Job, look: &Look) -> Verdict {
     if look.up.contains(&job.unit()) || look.up.contains(&job.end_unit()) {
         return Verdict::Keep(Why::Up, soon);
     }
-    for d in [".waits", ".waits-held"] {
-        match fs::symlink_metadata(job.cfg.jobs.join(d).join(job.id)) {
-            Ok(_) => return Verdict::Keep(Why::Watched, soon),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => return Verdict::Keep(Why::Unread, soon),
-        }
+    match &look.watched {
+        Some(watched) if watched.contains(job.id) => return Verdict::Keep(Why::Watched, soon),
+        Some(_) => (),
+        None => return Verdict::Keep(Why::Unread, soon),
     }
     if look.inbox.contains(job.id) {
         return Verdict::Keep(Why::Inbox, soon);

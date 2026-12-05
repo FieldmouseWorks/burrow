@@ -126,7 +126,7 @@ fn a_file_named_for_a_job_outside_the_roots_wakes_no_look() {
     fs::create_dir_all(&held).unwrap();
     r.children.push(counted(&r));
     until(|| scans(&r) >= 1);
-    // What each watch pass writes for every job (waits.rs).
+    // What a proj from before the one watch file wrote for every job.
     fs::write(held.join("j"), "").unwrap();
     sleep(Duration::from_secs(1));
     assert_eq!(

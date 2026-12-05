@@ -624,8 +624,8 @@ fn events(
                         || (name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('-'))
                         // A job's folder, or its control folder, made: in a
                         // root, not a file named for a job elsewhere, as
-                        // .waits-held/ID is, written for every job afresh
-                        // by each watch pass (waits.rs).
+                        // .waits-held/ID was, written for every job afresh
+                        // by a proj from before the one watch file.
                         || (roots.contains(&event.wd()) && jobs.join(name.as_ref()).is_dir())
                 }),
                 Err(e) => {

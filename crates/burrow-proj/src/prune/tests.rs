@@ -150,7 +150,7 @@ fn an_ended_job_past_the_age_is_pruned_and_one_inside_it_kept() {
 
 #[test]
 fn a_job_at_work_or_held_is_kept_whatever_its_age() {
-    let r = rig();
+    let mut r = rig();
     let running = ended(&r, 40, 30);
     fs::write(
         r.tmp.path().join("up"),
@@ -170,8 +170,13 @@ fn a_job_at_work_or_held_is_kept_whatever_its_age() {
     )
     .unwrap();
     let watched = ended(&r, 40, 30);
-    fs::create_dir_all(r.cfg.jobs.join(".waits-held")).unwrap();
-    fs::write(r.cfg.jobs.join(".waits-held").join(&watched), "").unwrap();
+    let file = r.tmp.path().join("waits.json");
+    r.cfg.waits = Some(file.clone());
+    fs::write(
+        &file,
+        serde_json::json!({"at": 1, "items": {&watched: {}}}).to_string(),
+    )
+    .unwrap();
     let named = ended(&r, 40, 30);
     fs::create_dir_all(r.tmp.path().join("inbox/sam_web-7")).unwrap();
     fs::write(
@@ -692,11 +697,37 @@ fn pruned_archive_and_records_use_private_permissions() {
 
 #[test]
 fn unreadable_watchdog_markers_keep_job_from_pruning() {
+    // The watch file configured isn't there (lost, or none written yet), or
+    // can't be read as one, though it may be JSON: no job is the
+    // watchdog's to lose.
+    for text in [
+        None,
+        Some("{ not json"),
+        Some("[]"),
+        Some("null"),
+        Some("\"str\""),
+        Some("{}"),
+        Some(r#"{"items": []}"#),
+        Some(r#"{"items": null}"#),
+    ] {
+        let mut r = rig();
+        let id = ended(&r, 20, 19);
+        let file = r.tmp.path().join("waits.json");
+        r.cfg.waits = Some(file.clone());
+        if let Some(text) = text {
+            fs::write(&file, text).unwrap();
+        }
+        let report = pass_now(&r);
+        assert_eq!(report.pruned, 0, "{text:?}");
+        assert_eq!(report.kept.get(&Why::Unread), Some(&1), "{text:?}");
+        assert!(r.cfg.jobs.join(&id).is_dir(), "{text:?}");
+    }
+
+    // Nor what a proj from before kept per job.
     let r = rig();
     let id = ended(&r, 20, 19);
     let waits = r.cfg.jobs.join(".waits");
     fs::write(&waits, "not a directory").unwrap();
-
     let report = pass_now(&r);
     assert_eq!(report.pruned, 0);
     assert_eq!(report.kept.get(&Why::Unread), Some(&1));

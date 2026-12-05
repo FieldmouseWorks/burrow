@@ -8,14 +8,14 @@ use crate::policy::{Identity, parked, path};
 use crate::{now, read};
 use std::fs;
 
-pub(super) struct Rig {
-    pub(super) dir: tempfile::TempDir,
-    pub(super) cfg: Config,
+pub(crate) struct Rig {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) cfg: Config,
 }
 
 /// Nothing woken by anything: kicks dropped, no unit up, GitHub saying
 /// `issue` of every issue and `comments` comments on it.
-pub(super) fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();
     cfg.jobs = dir.path().join("jobs");
@@ -49,7 +49,7 @@ impl Rig {
     }
 
     /// A change through the settings door, to the overlay the rig made.
-    pub(super) fn settings(&self, line: &str) {
+    pub(crate) fn settings(&self, line: &str) {
         let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
         self.cfg
             .settings
@@ -61,7 +61,7 @@ impl Rig {
 
     /// A job whose one turn ended, bound to `repo`'s automated work or, with
     /// none, to the machine's own.
-    pub(super) fn job(&self, id: &'static str, repo: Option<&str>) -> Job<'_> {
+    pub(crate) fn job(&self, id: &'static str, repo: Option<&str>) -> Job<'_> {
         let job = Job::new(&self.cfg, id);
         fs::create_dir_all(&job.dir).unwrap();
         let (identity, kind) = match repo {
@@ -193,10 +193,13 @@ fn a_park_with_no_wait_is_an_orphan_no_look_releases() {
     );
     // Found by the look though nothing published it before: on the watch,
     // overdue since it was parked, never held as a pause is.
-    let item: serde_json::Value =
-        serde_json::from_str(&read(&r.cfg.jobs.join(".waits/j1")).unwrap()).unwrap();
-    assert_eq!(item["due"].as_f64(), Some(1.0), "{item}");
-    assert!(!r.cfg.jobs.join(".waits-held/j1").exists());
+    let e = crate::waits::entry_of(&r.cfg, "j1").unwrap();
+    assert_eq!(e.item.due, 1.0, "{e:?}");
+    // And one the watchdog's rule says can never end.
+    assert!(
+        e.waiting.paused.is_none() && e.waiting.never.is_some(),
+        "{e:?}"
+    );
 }
 
 /// The release that would have come from the policy's own wake is lost:
@@ -254,6 +257,84 @@ fn one_watcher_look_resumes_a_plan_await_once_its_step_lands() {
     assert!(!resumed);
     assert!(kept.is_some_and(|k| k.starts_with("plan:sam/box#9\t")));
     assert!(watcher_look(&wait, |r| r.github("closed", "[]")).0);
+}
+
+/// GitHub releasing an await (a PR changed, a plan step landed) is said only
+/// to the watcher. When the turn it would start can't, the job is released
+/// all the same, from when the watcher first found it, which every look after
+/// keeps; and it's no longer released once a turn has started.
+#[test]
+fn an_await_github_released_whose_turn_couldnt_start_is_released() {
+    let seen = r#"{"comments":0,"state":"open"}"#;
+    for (wait, state, comments) in [
+        (
+            Wait::Changed("sam/box#5".into(), seen.into()),
+            "open",
+            r#"[{"body":"hi"}]"#,
+        ),
+        (Wait::Plan("sam/box#9".into()), "closed", "[]"),
+    ] {
+        let mut r = rig();
+        r.cfg.waits = Some(r.dir.path().join("waits.json"));
+        // Its next turn starts only once `up` is there.
+        let up = r.dir.path().join("up");
+        r.cfg.tools.systemd_run = r.dir.path().join("systemd-run");
+        burrow_test::executable(
+            &r.cfg.tools.systemd_run,
+            format!("#!/bin/sh\ntest -e '{}'\n", up.display()),
+        );
+        let job = r.awaiting(&wait);
+        let released = || crate::waits::entry_of(&r.cfg, "j1").and_then(|e| e.waiting.released);
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(released(), None, "{wait:?}");
+        r.github(state, comments);
+        let before = now();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(job.turns().as_deref(), Some("1"), "{wait:?}");
+        assert!(crate::record::awaiting(&job), "{wait:?}");
+        assert!(released().is_some_and(|at| at >= before as f64), "{wait:?}");
+        // First found before this look: the looks after keep that.
+        let first = before - 600;
+        fs::write(job.path("await-news"), format!("1\n{first}\n")).unwrap();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert!(crate::waits::rewatch(&r.cfg, &["j1"]));
+        assert_eq!(released(), Some(first as f64), "{wait:?}");
+        fs::write(&up, "").unwrap();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(job.turns().as_deref(), Some("2"), "{wait:?}");
+        // Another turn's: what that turn's run clears with its await.
+        assert_eq!(crate::record::await_news(&job), None, "{wait:?}");
+        assert_eq!(released(), None, "{wait:?}");
+    }
+}
+
+/// A job awaiting two others, one over and one still at work: the watcher
+/// finds the one over, and when the turn it would start can't, the job is
+/// released from then, though the other hasn't ended.
+#[test]
+fn an_await_on_jobs_one_over_whose_turn_couldnt_start_is_released() {
+    let mut r = rig();
+    r.cfg.waits = Some(r.dir.path().join("waits.json"));
+    r.cfg.tools.systemd_run = "false".into();
+    r.job("a", None);
+    r.other(true);
+    let job = r.job("j1", None);
+    fs::write(job.turn("1", "end"), "await\n").unwrap();
+    let mut lines = String::new();
+    for id in ["a", "o"] {
+        lines.push_str(&Wait::Job(id.into()).await_line(now() - 5).unwrap());
+    }
+    fs::write(job.path("await"), lines).unwrap();
+    let before = now();
+    crate::watch::look(&r.cfg, "").unwrap();
+    assert_eq!(job.turns().as_deref(), Some("1"));
+    assert!(crate::record::awaiting(&job));
+    let entry = crate::waits::entry_of(&r.cfg, "j1").unwrap();
+    assert_eq!(entry.waiting.wait_on, ["job:a", "job:o"]);
+    assert!(
+        entry.waiting.released.is_some_and(|at| at >= before as f64),
+        "{entry:?}"
+    );
 }
 
 /// A reversible question's deadline is what ends its wait on an answer

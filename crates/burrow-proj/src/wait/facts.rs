@@ -24,6 +24,12 @@ impl Facts {
     /// what it took before this returns.
     pub(crate) fn local(cfg: &Config, job: &Job, waits: &[&Wait]) -> Facts {
         let mut f = Facts::of(cfg);
+        // What proj-watch found on this turn's await, whichever of its
+        // targets it was (a job over, a plan step landed, a PR changed, a
+        // quota's or a usage hold's reset), when the next turn couldn't
+        // start with it: nothing for a job that awaits nothing, or once
+        // another turn has started.
+        f.news = crate::record::await_news(job);
         let run = |engine: &str| Run::new(engine, crate::usage::login::sandboxed(cfg, job.id));
         for wait in waits {
             match wait {
@@ -72,9 +78,11 @@ impl Facts {
                     }
                 }
                 // A PR's change and a plan step's landing are GitHub's to
-                // say: the watcher reads them. The line's own slots are its
-                // waiters', and an orphan has nothing to read.
-                Wait::Slot(_) | Wait::Changed(..) | Wait::Plan(_) | Wait::Orphan => (),
+                // say: the watcher reads them, and notes what it found when
+                // the turn it would start can't (the news above). The line's
+                // own slots are its waiters', and an orphan has nothing to
+                // read.
+                Wait::Changed(..) | Wait::Plan(_) | Wait::Slot(_) | Wait::Orphan => (),
             }
         }
         f

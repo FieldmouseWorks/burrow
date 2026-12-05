@@ -26,12 +26,13 @@ fn watched() -> Rig {
     r
 }
 
+/// The watch file shows it paused: the owner's, never a stall.
 fn held(r: &Rig, id: &str) -> bool {
-    r.cfg.jobs.join(".waits-held").join(id).exists()
+    crate::waits::is_paused(&r.cfg, id)
 }
 
 fn on_watch(r: &Rig, id: &str) -> bool {
-    r.cfg.jobs.join(".waits").join(id).exists()
+    crate::waits::is_watched(&r.cfg, id)
 }
 
 /// #696: a paused job's waits book no look on the clock. The pause lifting

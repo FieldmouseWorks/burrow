@@ -107,13 +107,9 @@ fn local(cfg: &Config) -> io::Result<bool> {
         migration.save(&pending)?;
         complete = scanned;
     }
-    let mut ids: BTreeSet<String> = [".waits", HELD]
-        .iter()
-        .flat_map(|d| fs::read_dir(cfg.jobs.join(d)).into_iter().flatten())
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.') && !n.ends_with(".new"))
-        .collect();
+    // Every job the watchdog has now, paused or not, is looked at again:
+    // a pause lifted, or a release come, is in no other event.
+    let mut ids: BTreeSet<String> = to_look_at(cfg)?;
     if let Some(migration) = &migration {
         ids.extend(migration.found.iter().cloned());
     }
@@ -162,6 +158,8 @@ fn local(cfg: &Config) -> io::Result<bool> {
 /// A completed transaction leaves no eligibility to retain. An unfinished
 /// one keeps its old snapshots, and adds the next enabled interval's snapshot
 /// before scanning again, so neither interval loses unreadable legacy jobs.
+/// The next enabled interval's watch file is none written yet, until its
+/// first publication ([`PUBLISHED`]).
 pub(super) fn reset(cfg: &Config) -> io::Result<()> {
     let held = cfg.jobs.join(HELD);
     let adopted = held.join(ADOPTED);
@@ -179,10 +177,13 @@ pub(super) fn reset(cfg: &Config) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    match fs::remove_file(adopted) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    for gone in [adopted, held.join(PUBLISHED)] {
+        match fs::remove_file(gone) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
     }
+    Ok(())
 }
 
 /// Shared by discovery, completion and watchdog-disabled marker reset.

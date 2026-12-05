@@ -14,9 +14,18 @@ fn script(path: &Path, body: &str) {
 }
 
 fn watchdog(config: &Path, args: &[&str]) -> Output {
+    // What it reads a held condition with comes first: systemd's and
+    // GitHub's stand-ins, beside its config.
+    let bin = config.parent().unwrap().join("bin");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     Command::new(burrow_test::program!("burrow-watchdog"))
         .args(args)
         .env("WATCHDOG_CONFIG", config)
+        .env("PATH", path)
         .output()
         .unwrap()
 }
@@ -26,8 +35,7 @@ fn text(b: &[u8]) -> String {
 }
 
 // A pass kicks one stall's pass and hands the other to a job; status shows
-// it all and changes nothing; snooze gives one more time, and takes only
-// what it should.
+// it all and changes nothing; wait holds one on a condition.
 #[test]
 fn command() {
     let dir = tempfile::tempdir().unwrap();
@@ -63,7 +71,7 @@ fn command() {
             "stateDir": state, "proj": d.join("proj"), "project": "homelab", "jobTimeout": 60, "jobIdle": 20,
             "sources": {"autoland": {"file": watch, "about": "the PR steward", "look": "journalctl -u autoland.",
                                      "kick": "autoland", "stale": null}},
-            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200,
+            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200, "releasedGrace": 300,
             "stewardKick": "autoland", "labels": null, "notify": d.join("notify"), "owner": "Sam", "host": "box",
         })
         .to_string(),
@@ -106,27 +114,109 @@ fn command() {
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
     assert!(wake[""].as_f64().is_some(), "{wake}");
 
-    let snoozed = watchdog(
-        &config,
-        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
+    // systemd has one unit, building; GitHub has no PR 9.
+    let bin = d.join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("systemctl"),
+        "case \"$*\" in\n*' -- box-build.service') printf 'LoadState=loaded\\nActiveState=activating\\n' ;;\n*) printf 'LoadState=not-found\\nActiveState=inactive\\n' ;;\nesac\n",
     );
-    assert!(snoozed.status.success(), "{}", text(&snoozed.stderr));
-    assert!(text(&snoozed.stdout).starts_with("snoozed until "));
-    let status = text(&watchdog(&config, &["status"]).stdout);
+    script(
+        &bin.join("gh"),
+        "printf 'HTTP/2.0 404 Not Found\\n\\n{\"message\":\"Not Found\"}'\nexit 1\n",
+    );
+    holds(&config);
+}
+
+// wait holds a stall on a condition it reads as named, and takes only what
+// it should.
+fn holds(config: &Path) {
+    let unit = "box-build.service";
+    let held = watchdog(
+        config,
+        &[
+            "wait",
+            "autoland",
+            "sam/q#2",
+            "30",
+            "unit",
+            unit,
+            "activating",
+            "a long build",
+        ],
+    );
+    assert!(held.status.success(), "{}", text(&held.stderr));
     assert!(
-        status.contains("stalled (more time: a long build): PR #2"),
+        text(&held.stdout).starts_with(&format!("waiting on {unit} is activating until ")),
+        "{}",
+        text(&held.stdout)
+    );
+    let status = text(&watchdog(config, &["status"]).stdout);
+    assert!(
+        status.contains(&format!("(waiting on {unit} is activating until "))
+            && status.contains(": a long build): PR #2"),
         "{status}"
     );
-    assert!(status.contains("stalled (kicked): PR #7"), "{status}");
+    assert!(status.contains("(kicked): PR #7"), "{status}");
 
-    let twice = watchdog(&config, &["snooze", "autoland", "sam/q#2", "30", "again"]);
-    assert!(!twice.status.success() && text(&twice.stderr).contains("once already"));
+    // What isn't there holds nothing: a unit systemd has no file for, and
+    // a PR GitHub has none of. An issue is never read as a PR.
+    for (condition, said) in [
+        (
+            &["unit", "box-none.service", "inactive"][..],
+            "box-none.service is inactive doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/pull/9", "open"],
+            "is open doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/issues/9", "open"],
+            "an issue, not a PR",
+        ),
+    ] {
+        let mut args = vec!["wait", "autoland", "sam/q#2", "30"];
+        args.extend(condition);
+        args.push("why");
+        let out = watchdog(config, &args);
+        assert!(
+            !out.status.success() && text(&out.stderr).contains(said),
+            "{condition:?}: {}",
+            text(&out.stderr)
+        );
+    }
+
+    let none = watchdog(
+        config,
+        &[
+            "wait",
+            "autoland",
+            "sam/x#1",
+            "30",
+            "unit",
+            unit,
+            "activating",
+            "why",
+        ],
+    );
+    assert!(!none.status.success() && text(&none.stderr).contains("nothing to hold"));
+    let mood = watchdog(
+        config,
+        &["wait", "autoland", "sam/q#2", "30", "mood", "fine", "why"],
+    );
+    assert!(!mood.status.success() && text(&mood.stderr).contains("a condition is"));
     for bad in [
-        &["snooze", "autoland", "x", "soon", "why"][..],
+        &[
+            "wait", "autoland", "x", "soon", "unit", unit, "inactive", "why",
+        ][..],
+        &[
+            "wait", "autoland", "sam/q#2", "30", "unit", unit, "inactive",
+        ],
+        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
         &["status", "now"],
         &["pass"],
     ] {
-        let out = watchdog(&config, bad);
+        let out = watchdog(config, bad);
         assert!(
             !out.status.success() && text(&out.stderr).contains("usage"),
             "{bad:?}"

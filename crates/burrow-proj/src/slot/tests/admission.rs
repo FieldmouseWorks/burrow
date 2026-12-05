@@ -1,4 +1,5 @@
 use super::*;
+use crate::waits::{entry_of, is_paused, is_watched};
 
 #[test]
 fn queued_automation_reloads_scope_and_explicitly_vacates_sorting() {
@@ -447,12 +448,11 @@ fn a_policy_pass_rewatches_what_the_watchdog_watches_not_every_job() {
         .unwrap();
     }
     crate::waits::rewatch(&cfg, &["watched"]);
-    let waits = jobs.join(".waits");
-    assert!(waits.join("watched").exists());
+    assert!(is_watched(&cfg, "watched"));
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(waits.join("watched").exists());
+    assert!(is_watched(&cfg, "watched"));
     assert!(
-        !waits.join("settled").exists(),
+        entry_of(&cfg, "settled").is_none(),
         "a policy pass put a settled job back in the watch"
     );
     let published: serde_json::Value =
@@ -497,31 +497,32 @@ fn a_watch_a_pause_keeps_from_the_watchdog_comes_back_when_its_repo_does() {
         .unwrap();
     }
     crate::waits::rewatch(&cfg, &["failed"]);
-    let watched = |id: &str| jobs.join(".waits").join(id).exists();
+    let watched = |id: &str| is_watched(&cfg, id);
     assert!(watched("failed"));
     // A pass while nothing is denied: the jobs denied before there were
     // holds are adopted once, and there are none, so a later pause doesn't
     // take the settled job for one of them.
     crate::policy::reconcile(&cfg).unwrap();
     assert!(jobs.join(".waits-held/.adopted").exists());
-    // Paused: the watchdog doesn't hear of it, but it isn't forgotten.
+    // Paused: shown to the watchdog as paused, never a stall, and not
+    // forgotten.
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(!watched("failed"));
-    assert!(jobs.join(".waits-held/failed").exists());
+    assert!(is_paused(&cfg, "failed"));
     // Allowed again: watched again, and the settled job still isn't.
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(watched("failed"));
-    assert!(!jobs.join(".waits-held/failed").exists());
-    assert!(!watched("settled") && !jobs.join(".waits-held/settled").exists());
+    assert!(!is_paused(&cfg, "failed"));
+    assert!(entry_of(&cfg, "settled").is_none());
     // Stopped, it has no wait to keep or give back.
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     fs::write(Job::new(&cfg, "failed").turn("1", "stopped"), "").unwrap();
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(!watched("failed") && !jobs.join(".waits-held/failed").exists());
+    assert!(entry_of(&cfg, "failed").is_none());
 }
 
 #[test]
@@ -553,14 +554,14 @@ fn a_job_denied_before_there_were_holds_is_watched_when_its_repo_is_allowed() {
         .unwrap();
     }
     say(&["allow", "sam/api"]);
-    let watched = |id: &str| jobs.join(".waits").join(id).exists();
+    let watched = |id: &str| is_watched(&cfg, id);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(!watched("denied"));
     assert!(
-        jobs.join(".waits-held/denied").exists(),
-        "a job denied before holds existed wasn't held"
+        is_paused(&cfg, "denied"),
+        "a job denied before holds existed wasn't shown paused"
     );
-    assert!(!watched("settled") && !jobs.join(".waits-held/settled").exists());
+    assert!(entry_of(&cfg, "settled").is_none());
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(watched("denied"), "allowed again, it wasn't watched");
@@ -622,16 +623,19 @@ fn a_held_watch_survives_a_failed_restore_until_it_is_committed() {
     crate::waits::rewatch(&cfg, &["held"]);
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    let mark = jobs.join(".waits-held/held");
-    assert!(mark.exists() && !jobs.join(".waits/held").exists());
-    // The restored watch can't be written: the hold stays.
-    fs::create_dir(jobs.join(".waits/held.new")).unwrap();
+    assert!(is_paused(&cfg, "held"));
+    // The restored watch can't be written: it stays paused.
+    let blocker = tmp.path().join("waits.json.new");
+    fs::create_dir(&blocker).unwrap();
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(mark.exists(), "the hold went before the watch was written");
-    fs::remove_dir(jobs.join(".waits/held.new")).unwrap();
+    assert!(
+        is_paused(&cfg, "held"),
+        "the pause went before the watch was written"
+    );
+    fs::remove_dir(&blocker).unwrap();
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/held").exists() && !mark.exists());
+    assert!(is_watched(&cfg, "held"));
 }
 
 #[test]
@@ -645,10 +649,14 @@ fn a_parked_await_stays_held_until_its_release_is_committed() {
         r#"{"state":"done","turn":"1","first":false,"at":1,"wait":"its repository to be allowed"}"#,
     )
     .unwrap();
+    // Its repo is allowed: what ends the park came about, and its release
+    // is the policy pass's to commit. Watched as released meanwhile, so a
+    // release that fails is a stall, never lost.
     crate::waits::rewatch(&cfg, &["parked"]);
+    let e = entry_of(&cfg, "parked").unwrap();
     assert!(
-        jobs.join(".waits-held/parked").exists(),
-        "a parked job had no hold, so a failed release would lose it"
+        e.waiting.released.is_some() && e.waiting.paused.is_none(),
+        "a park whose wait ended wasn't watched as released, so a failed release would lose it: {e:?}"
     );
     // A park from before waits were typed that names none is an orphan:
     // watched, overdue at once, never held quietly (burrow#972).
@@ -658,13 +666,12 @@ fn a_parked_await_stays_held_until_its_release_is_committed() {
     )
     .unwrap();
     crate::waits::rewatch(&cfg, &["parked"]);
-    let item: serde_json::Value =
-        serde_json::from_slice(&fs::read(jobs.join(".waits/parked")).unwrap()).unwrap();
-    assert_eq!(
-        (item["since"].as_f64(), item["due"].as_f64()),
-        (Some(1.0), Some(1.0))
+    let e = entry_of(&cfg, "parked").unwrap();
+    assert_eq!((e.item.since, e.item.due), (1.0, 1.0));
+    assert!(
+        e.waiting.never.is_some() && e.waiting.paused.is_none(),
+        "{e:?}"
     );
-    assert!(!jobs.join(".waits-held/parked").exists());
 }
 
 #[test]
@@ -707,11 +714,11 @@ fn enabling_the_watchdog_registers_live_work_not_settled_jobs() {
     )
     .unwrap();
     // Nothing was ever published for any (no watchdog then).
-    assert!(!jobs.join(".waits").exists());
+    assert!(!cfg.waits.as_ref().unwrap().exists());
     crate::waits::rewatch_all(&cfg);
-    assert!(jobs.join(".waits/live").exists());
-    assert!(jobs.join(".waits/running").exists());
-    assert!(!jobs.join(".waits/settled").exists());
+    assert!(is_watched(&cfg, "live"));
+    assert!(is_watched(&cfg, "running"));
+    assert!(entry_of(&cfg, "settled").is_none());
     // The units that are up are asked once; a settled job's own never is.
     let asked = fs::read_to_string(&asked).unwrap();
     assert_eq!(asked.matches("list-units").count(), 1, "{asked}");
@@ -811,30 +818,34 @@ fn enabling_the_watchdog_preserves_watch_eligibility_for_owned_and_refused_work(
     }
     // No registry exists on enable, or after disabling and re-enabling.
     for _ in 0..2 {
-        assert!(!jobs.join(".waits").exists());
+        let file = cfg.waits.as_ref().unwrap();
+        assert!(!file.exists());
         let before = now() as f64;
         crate::waits::rewatch_all(&cfg);
         for (id, watched) in cases {
-            let path = jobs.join(".waits").join(id);
-            assert_eq!(path.exists(), watched, "{id}");
-            if watched {
+            let published = entry_of(&cfg, id);
+            assert_eq!(published.is_some(), watched, "{id}");
+            if let Some(published) = published {
+                let published = published.item;
                 let job = Job::new(&cfg, id);
                 let facts = job.facts().unwrap();
                 let expected = crate::waits::job_wait(&cfg, &facts).unwrap();
-                let published: serde_json::Value =
-                    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
                 if matches!(id, "quota-pending" | "quota-refusal-only") {
                     // No durable start marker: reset facts use observation time.
-                    let since = published["since"].as_f64().unwrap();
+                    let since = published.since;
                     assert!(since >= before && since <= now() as f64, "{id}");
                 } else {
-                    assert_eq!(published["since"], expected.since, "{id}");
+                    assert_eq!(published.since, expected.since, "{id}");
                 }
-                assert_eq!(published["due"], expected.due, "{id}");
-                assert_eq!(published["phase"], expected.phase, "{id}");
+                assert_eq!(published.due, expected.due, "{id}");
+                assert_eq!(published.phase, expected.phase, "{id}");
             }
         }
-        fs::remove_dir_all(jobs.join(".waits")).unwrap();
+        // Turned off (a pass then has no watch file), its file gone, and on.
+        let mut off = cfg.clone();
+        off.waits = None;
+        assert!(crate::waits::rewatch(&off, &[]));
+        fs::remove_file(file).unwrap();
     }
     let asked = fs::read_to_string(asked).unwrap();
     assert_eq!(asked.matches("list-units").count(), 2, "{asked}");
@@ -900,10 +911,10 @@ fn a_denied_failure_in_a_stretch_without_the_watchdog_is_found_when_it_returns()
     );
     cfg.waits = waits;
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits-held/late").exists());
+    assert!(is_paused(&cfg, "late"));
     say(&cfg, &["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/late").exists());
+    assert!(is_watched(&cfg, "late"));
 }
 
 #[cfg(unix)]
@@ -928,7 +939,7 @@ fn adoption_waits_for_an_unreadable_job_to_be_readable() {
     );
     burrow_test::permissions(&outcome, 0o644);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits-held/legacy").exists());
+    assert!(is_paused(&cfg, "legacy"));
     assert!(jobs.join(".waits-held/.adopted").exists());
 }
 
@@ -977,7 +988,7 @@ fn jobs_an_adoption_found_stay_its_when_the_policy_moves_before_it_ends() {
     .unwrap();
     say(&cfg, &["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/legacy").exists());
+    assert!(is_watched(&cfg, "legacy"));
     assert!(jobs.join(".waits-held/.adopted").exists());
     assert!(!jobs.join(".waits-held/.adopting").exists());
 }
