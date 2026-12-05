@@ -1,5 +1,6 @@
 //! The guard's controls: each would fail on the bug it's for.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -146,10 +147,23 @@ fn what_destroys_files_is_snapshotted_first() {
             format!("pool/b@pre-{stamp}"),
             "one round, one name"
         );
-        // When, to the second, and the process that took it.
-        let (when, pid) = stamp.rsplit_once('-').unwrap();
-        assert!(when.len() == 15 && when.as_bytes()[8] == b'-', "{stamp}");
-        assert_eq!(pid, std::process::id().to_string());
+        // When (to the second), the process, monotonic round sequence, and hex nonce.
+        let parts: Vec<&str> = stamp.split('-').collect();
+        assert_eq!(parts.len(), 5, "{stamp}");
+        assert_eq!(parts[0].len(), 8, "{stamp}");
+        assert_eq!(parts[1].len(), 6, "{stamp}");
+        assert_eq!(parts[2], std::process::id().to_string(), "{stamp}");
+        assert!(parts[3].parse::<u64>().is_ok(), "{stamp}");
+        assert!(
+            parts[4].len() == 16 && parts[4].bytes().all(|b| b.is_ascii_hexdigit()),
+            "{stamp}"
+        );
+        assert!(
+            stamp
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')),
+            "{stamp}"
+        );
     }
 }
 
@@ -243,6 +257,87 @@ echo snapshot \"$@\" >> \"$d/zfs.log\"
     });
     assert!(asked.iter().all(Option::is_none), "{asked:?}");
     assert_eq!(b.snapshots().len(), 1, "{:?}", b.snapshots());
+}
+
+// Concurrent jobs with separate burst marks running in the same second each
+// take their own snapshot round without colliding on the snapshot name.
+#[test]
+fn concurrent_rounds_with_separate_marks_same_timestamp_do_not_collide() {
+    let b = Box::new();
+    let zfs = b.dir.path().join("strict-zfs");
+    burrow_test::executable(
+        &zfs,
+        "#!/bin/sh
+d=${0%/*}
+shift
+if [ -e \"$d/fail\" ]; then
+  cat \"$d/fail\" >&2
+  exit 1
+fi
+sleep 0.1
+for s in \"$@\"; do
+  mkdir \"$d/taken-$(echo \"$s\" | tr / _)\" 2>/dev/null || { echo \"cannot create snapshot '$s': dataset already exists\" >&2; exit 1; }
+done
+echo snapshot \"$@\" >> \"$d/zfs.log\"
+",
+    );
+    let config = Config {
+        zfs,
+        ..b.config.clone()
+    };
+    let now = SystemTime::now();
+    let rounds = 8;
+    let start = std::sync::Barrier::new(rounds);
+    let asked: Vec<Option<String>> = std::thread::scope(|s| {
+        let calls: Vec<_> = (0..rounds)
+            .map(|i| {
+                let (config, start, mark) =
+                    (&config, &start, b.dir.path().join(format!("mark-{i}")));
+                s.spawn(move || {
+                    let guard = Guard { config, mark };
+                    start.wait();
+                    guard.check(&bash(&format!("rm f{i}"), Path::new("/")), now)
+                })
+            })
+            .collect();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert!(asked.iter().all(Option::is_none), "{asked:?}");
+
+    let snaps = b.snapshots();
+    assert_eq!(snaps.len(), rounds, "{snaps:?}");
+    let mut names = HashSet::new();
+    for line in &snaps {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 3, "{line:?}");
+        assert_eq!(words[0], "snapshot");
+        let suffix = words[1].strip_prefix("pool/a@pre-").unwrap();
+        assert_eq!(words[2], format!("pool/b@pre-{suffix}"), "{line:?}");
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')),
+            "invalid ZFS snapshot suffix: {suffix}"
+        );
+        assert!(
+            names.insert(suffix.to_owned()),
+            "duplicate snapshot: {line:?}"
+        );
+    }
+    assert_eq!(names.len(), rounds);
+
+    // Mandatory snapshot refusal still holds when zfs fails.
+    fs::write(b.dir.path().join("fail"), "cannot create snapshot: busy\n").unwrap();
+    let failed = Guard {
+        config: &config,
+        mark: b.dir.path().join("mark-failed"),
+    }
+    .check(&bash("rm fail-check", Path::new("/")), now)
+    .expect("snapshot failure must still refuse/ask");
+    assert_eq!(
+        failed,
+        "Couldn't take the undo snapshot first (cannot create snapshot: busy), so this would have no undo."
+    );
 }
 
 #[test]
