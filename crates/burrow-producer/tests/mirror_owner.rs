@@ -50,7 +50,7 @@ const NOT_MIRRORS: &[(&str, &str)] = &[
         "HOST-update's own checkout of the machine's flake, which fetches a train PR's branch",
     ),
     (
-        "cargo-follow/src/local.rs",
+        "burrow-deps/src/cargo_follow/local.rs",
         "cargo-follow's own clones of an upstream and its follower, kept between its passes; not a producer's, and its fetches have no stall bound of their own (its unit's deadline is theirs)",
     ),
 ];

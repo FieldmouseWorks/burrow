@@ -4,7 +4,7 @@
 # whitelist it hands vulnix, read by vulnix's own code, holds each entry's
 # CVEs for every version of its package and for nothing else; an entry with
 # a version in its name, no CVEs or no reason fails the binary. Its rules
-# are crates/advisory-watch's tests.
+# are crates/burrow-deps's advisory-watch tests.
 { self, pkgs, system, ... }:
 let
   why = "a web app's plugin that shares the name";
@@ -24,7 +24,7 @@ let
   watch = machine.config.systemd.services.advisory-watch.serviceConfig.ExecStart;
   # The config file the wrapper passes advisory-watch.
   config = ''"$(grep -a -o -m1 '/nix/store/[a-z0-9]*-advisory-watch\.json' ${watch})"'';
-  bare = "${self.packages.${system}.advisory-watch}/bin/advisory-watch";
+  bare = "${self.packages.${system}.burrow-deps}/bin/advisory-watch";
   # The vulnix the module runs, as a library.
   python = machine.pkgs.python3.withPackages (ps: [ (ps.toPythonModule machine.pkgs.vulnix) ]);
   # What vulnix leaves reported, through its own whitelist code (main.py

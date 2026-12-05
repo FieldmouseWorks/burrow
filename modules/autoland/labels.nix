@@ -31,7 +31,7 @@ in
         ranks it high too (priority_labels). Fixes that keep the pipeline
         moving get it by themselves: a red default branch's fix (the
         steward's pass), HOST-update's PR (burrow-update's train),
-        cargo-follow's PRs in pipeline repos (crates/cargo-follow), and the
+        cargo-follow's PRs in pipeline repos (crates/burrow-deps), and the
         PR a job run --first, --pipeline or --unstick opened and awaits
         (crates/burrow-proj/src/first.rs).
       '';

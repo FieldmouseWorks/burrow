@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 54 crates; the
+crate arrives with its owner named. Today's workspace has 51 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -114,7 +114,7 @@ what depends on it).
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
 | S5 | `burrow-health` | `burrow-health`, `burrow-notify` | health checks, heartbeats and notices, out of the update module |
 | S5 | `burrow-ops` | `burrow-ops` | out-of-band recovery and the firmware check |
-| S5 | `burrow-deps` (renamed) | `burrow-renovate`, `cargo-follow`, `advisory-watch`, `lock-age` | dependency upkeep, all in layer `jobs` |
+| S5 | `burrow-deps` | `burrow-deps` | dependency upkeep, all in layer `jobs` |
 | S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
 | S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |
 | S5 | `burrow-flake-check` | `burrow-flake-check`, `flaky`, `burrow-workflows` | one CI program, served from the build store |

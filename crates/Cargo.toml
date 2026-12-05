@@ -4,11 +4,11 @@
 # checks.crates-*.
 [workspace]
 members = [
-    "advisory-watch",
     "burrow-agent",
     "burrow-backup",
     "burrow-codeql",
     "burrow-dashboard",
+    "burrow-deps",
     "burrow-dispatch",
     "burrow-door",
     "burrow-engine-anthropic",
@@ -42,7 +42,6 @@ members = [
     "burrow-fix",
     "burrow-flow-files",
     "burrow-proof",
-    "burrow-renovate",
     "burrow-review-ask",
     "burrow-rustc-wrapper",
     "burrow-switch",
@@ -53,11 +52,9 @@ members = [
     "burrow-usage-reset",
     "burrow-watchdog",
     "burrow-workflows",
-    "cargo-follow",
     "flaky",
     "gh-token",
     "house-sync",
-    "lock-age",
 ]
 resolver = "3"
 

@@ -1,6 +1,6 @@
 renovate: merge nothing while BURROW_RENOVATE_NO_MERGE is set
 
-burrow's own, not upstream's. renovate-run (crates/burrow-renovate) sets it
+burrow's own, not upstream's. renovate-run (crates/burrow-deps) sets it
 for a repository whose landing isn't the steward's (burrow-landing's record):
 there only conaryd moves the trunk, and Renovate only opens and updates PRs.
 
