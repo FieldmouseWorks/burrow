@@ -393,7 +393,7 @@ impl Meter {
     }
 }
 
-fn stamp(at: i64) -> String {
+pub(crate) fn stamp(at: i64) -> String {
     Timestamp::from_second(at).map_or_else(
         |_| at.to_string(),
         |t| t.strftime("%Y-%m-%d %H:%M:%SZ").to_string(),

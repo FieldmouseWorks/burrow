@@ -149,7 +149,7 @@ pub fn pass(api: &mut dyn Api, cfg: &DoorConfig) -> Result<(), Error> {
             (format!("Nothing changed: {why}"), "not_planned")
         } else if !crate::valid_command(&args) {
             (
-                "Nothing changed. Ask show, allow OWNER/REPO, pause OWNER/REPO, landing OWNER/REPO conaryd, pipeline off|train|proofs|review|jobs|stop|start|status [--why TEXT], pipeline TIMESTAMP, back, credit BUDGET RENEWS MONTHLY RESERVE, credit off, or plugin list|show|picker|verify|install|update|remove.".into(),
+                "Nothing changed. Ask show, set NAME VALUE --why TEXT, unset NAME --why TEXT, allow OWNER/REPO, pause OWNER/REPO, landing OWNER/REPO conaryd, pipeline off|train|proofs|review|jobs|stop|start|status [--why TEXT], pipeline TIMESTAMP, back, credit BUDGET RENEWS MONTHLY RESERVE, credit off, or plugin list|show|picker|verify|install|update|remove.".into(),
                 "completed",
             )
         } else if crate::plugins::is_mutation_command(&words) {
@@ -166,6 +166,21 @@ pub fn pass(api: &mut dyn Api, cfg: &DoorConfig) -> Result<(), Error> {
             ) {
                 Ok(said) => (said, "completed"),
                 Err(why) => (format!("Nothing changed: {why}"), "not_planned"),
+            }
+        } else if crate::set::ask(&words).is_some() {
+            // Refused by what's in force now: answered, so one refusal
+            // doesn't hold up every later request.
+            let receipt = receipt_path(&cfg.state, &cfg.repo, issue.number, &cycle);
+            match cfg.settings.set_refusal(&receipt, &args)? {
+                Some(why) => (format!("Nothing changed: {why}"), "not_planned"),
+                None => (
+                    cfg.settings.request(
+                        &receipt,
+                        &args,
+                        &format!("github:{}#{}:{}", cfg.repo, issue.number, issue.opener),
+                    )?,
+                    "completed",
+                ),
             }
         } else {
             let receipt = receipt_path(&cfg.state, &cfg.repo, issue.number, &cycle);
@@ -406,6 +421,91 @@ mod tests {
             !cfg.settings.reconcile_wake().exists(),
             "nor wakes the policy"
         );
+    }
+
+    /// What the door said on its one issue, and how it closed it.
+    fn answer(api: &Fake) -> (String, String) {
+        let said = api
+            .asked("POST")
+            .iter()
+            .filter(|a| a.1.ends_with("/comments"))
+            .filter_map(|a| a.2.as_ref().map(ToString::to_string))
+            .collect();
+        let closed = api
+            .asked("PATCH")
+            .iter()
+            .filter_map(|a| a.2.as_ref().map(|b| b["state_reason"].to_string()))
+            .collect();
+        (said, closed)
+    }
+
+    #[test]
+    fn a_set_is_written_for_the_doors_authors_and_a_refused_one_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DoorConfig {
+            repo: "sam/box".into(),
+            label: "settings".into(),
+            authors: vec![burrow_github::fake::author("sam")],
+            state: dir.path().join("door"),
+            settings: Config {
+                overlay: dir.path().join("overlay.json"),
+                pipeline: dir.path().join("pipeline.json"),
+                allowed: vec!["sam/code".into()],
+                conaryd: vec!["sam/box".into()],
+                ..Default::default()
+            },
+        };
+        crate::pipeline::seed(&cfg.settings.pipeline, crate::pipeline::Level::Jobs).unwrap();
+        let pause = r#"set settings.repositoryOverrides {"sam/code": false} --why its CI is red"#;
+        pass(&mut github("outsider", None, pause), &cfg).unwrap();
+        assert!(cfg.settings.allows("sam/code").unwrap());
+        let mut api = github("sam", None, pause);
+        pass(&mut api, &cfg).unwrap();
+        assert!(!cfg.settings.allows("sam/code").unwrap());
+        let (said, closed) = answer(&api);
+        assert!(
+            said.contains(r#"settings.repositoryOverrides is {\"sam/code\":false}"#),
+            "{said}"
+        );
+        assert!(closed.contains("completed"), "{closed}");
+        // Delivered again after the host undid it: the answer it was
+        // given, and the newer setting stays.
+        cfg.settings
+            .command(&["allow".into(), "sam/code".into()], "host")
+            .unwrap();
+        let mut api = github("sam", None, pause);
+        pass(&mut api, &cfg).unwrap();
+        assert_eq!(answer(&api).0, said);
+        assert!(cfg.settings.allows("sam/code").unwrap());
+
+        // Refused by the schema, or by what the overlay holds: each is
+        // answered, the pass goes on, and nothing changes.
+        cfg.settings
+            .command(
+                &["landing".into(), "sam/box".into(), "conaryd".into()],
+                "host",
+            )
+            .unwrap();
+        let kept = fs::read(&cfg.settings.overlay).unwrap();
+        for (i, (body, why)) in [
+            ("set autoland.rounds 3 --why more", crate::schema::NIX),
+            ("unset settings.landing --why x", "can't be handed back"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A request of its own, not the one answered above.
+            cfg.state = dir.path().join(format!("door-{i}"));
+            let mut api = github("sam", None, body);
+            pass(&mut api, &cfg).unwrap();
+            let (said, closed) = answer(&api);
+            assert!(
+                said.contains("Nothing changed: ") && said.contains(why),
+                "{said}"
+            );
+            assert!(closed.contains("not_planned"), "{closed}");
+            assert_eq!(fs::read(&cfg.settings.overlay).unwrap(), kept);
+        }
     }
 
     #[test]

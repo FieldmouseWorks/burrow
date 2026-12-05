@@ -6,6 +6,7 @@ pub mod door;
 pub mod landing;
 mod live;
 pub mod pipeline;
+mod set;
 pub use live::{path_exists, publish, receipt_key};
 pub mod plugins;
 pub mod roles;
@@ -257,17 +258,19 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
-/// What a well-formed request that the steward served is refused with, now
-/// that it's gone (burrow#1310): handing a repo back to it, and handing it
-/// one PR of a paused repo (a handoff, which nothing else would spend). The
-/// door answers with it; a command refuses with it before writing anything.
+/// What a well-formed request is refused with before anything is read: a
+/// `set` or `unset` of an option the door doesn't write (with the reason
+/// the schema declares) or of a value its kind doesn't take, and what the
+/// steward served, now that it's gone (burrow#1310): handing a repo back to
+/// it, and handing it one PR of a paused repo (a handoff, which nothing
+/// else would spend). The door answers with it; a command refuses with it
+/// before writing anything.
 pub fn refused(args: &[String]) -> Option<String> {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(Err(why)) = set::ask(&words) {
+        return Some(why);
+    }
+    match words.as_slice() {
         ["land", target, head] if commit(head) => handoff(target).map(|(_, repo, _)| {
             format!(
                 "nothing is handed a PR any more: the steward is gone (burrow#1310). In a \
@@ -277,11 +280,7 @@ pub fn refused(args: &[String]) -> Option<String> {
             )
         }),
         ["landing", repo, "steward"] if burrow_github::repo_name(repo) => {
-            let repo = repo.to_ascii_lowercase();
-            Some(format!(
-                "{repo} can't be handed back to the steward: the steward is gone (burrow#1310). \
-                 To stop conaryd landing it, pause it (settings pause {repo})."
-            ))
+            Some(set::kept_by_conaryd(&repo.to_ascii_lowercase()))
         }
         _ => None,
     }
@@ -290,13 +289,10 @@ pub fn refused(args: &[String]) -> Option<String> {
 /// The door validates requests before attempting mutations; malformed issues
 /// are answered rather than blocking later off requests.
 pub fn valid_command(args: &[String]) -> bool {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
         ["show" | "back"] => true,
+        ["set" | "unset", ..] => set::ask(&words).is_some_and(|ask| ask.is_ok()),
         ["allow" | "pause", repo] => burrow_github::repo_name(repo),
         ["land", target, head] => handoff(target).is_some() && commit(head),
         ["landing", repo, owner] => {
@@ -307,10 +303,7 @@ pub fn valid_command(args: &[String]) -> bool {
         }
         ["pipeline", rest @ ..] => pipeline::ask(rest).is_some(),
         ["credit", rest @ ..] => credit::valid(rest),
-        ["plugin", ..] => {
-            let words: Vec<&str> = args.iter().map(String::as_str).collect();
-            plugins::valid_command(&words)
-        }
+        ["plugin", ..] => plugins::valid_command(&words),
         _ => false,
     }
 }
@@ -408,8 +401,10 @@ impl Config {
                     .any(|r| r.eq_ignore_ascii_case(repo)))
     }
 
+    /// The policy's summary, then each option the settings config holds
+    /// with its value, layer and last logged change.
     pub fn show(&self) -> Result<String, String> {
-        self.show_for(&[])
+        Ok(self.show_for(&[])? + &self.options()?)
     }
 
     /// Include discovered repositories when presenting the machine's queue.
@@ -576,6 +571,9 @@ impl Config {
                 .transpose()?;
             return self.change_pipeline(ask, args, actor, key.as_deref());
         }
+        if let Some(ask) = set::ask(&words) {
+            return self.change_set(ask?, args, actor, receipt);
+        }
         if let ["credit", ..] = words.as_slice() {
             let key = receipt
                 .map(|r| receipt_key(std::path::Path::new(r)))
@@ -615,11 +613,13 @@ impl Config {
             [verb @ ("allow" | "pause"), repo] if burrow_github::repo_name(repo) => {
                 let repo = repo.to_ascii_lowercase();
                 if *verb == "pause" {
-                    // A pause is newer than any handoff in its repo.
-                    let prefix = format!("{repo}#");
-                    state.handoffs.retain(|pr, _| !pr.starts_with(&prefix));
+                    // Paused already or not (`put` revokes for a repo it
+                    // newly pauses).
+                    set::revoke(state, &repo);
                 }
-                state.repos.insert(repo, *verb == "allow");
+                let mut repos = state.repos.clone();
+                repos.insert(repo, *verb == "allow");
+                self.put(state, set::Put::Repos(repos))?;
             }
             // The steward's: the handoff is used up (its PR landed or
             // closed). Only the head it was given, so a newer request
@@ -639,11 +639,11 @@ impl Config {
             ["landing", repo, "conaryd"] if burrow_github::repo_name(repo) => {
                 let repo = repo.to_ascii_lowercase();
                 if !self.may_have(&repo) {
-                    return Err(format!(
-                        "conaryd has no flow configuration for {repo}: add it to burrow.landing.conaryd first"
-                    ));
+                    return Err(set::no_flow(&repo));
                 }
-                state.landing.insert(repo.clone(), landing::Owner::Conaryd);
+                let mut given = state.landing.clone();
+                given.insert(repo.clone(), landing::Owner::Conaryd);
+                self.put(state, set::Put::Landing(given))?;
                 return Ok(Some(format!(
                     "{repo}'s landing goes to the conaryd flow once nothing is left at work there. \
                      settings show says where it stands."
@@ -653,19 +653,18 @@ impl Config {
                 let t: i64 = until
                     .parse()
                     .map_err(|_| "pipeline needs a Unix timestamp")?;
-                if t <= now() {
-                    return Err("pipeline deadline must be in the future".into());
-                }
-                state.pipeline_until = Some(t);
+                self.put(state, set::Put::Until(Some(t)))?;
             }
-            ["back"] => state.pipeline_until = None,
+            ["back"] => self.put(state, set::Put::Until(None))?,
             _ => {
                 return Err(format!(
                     "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
 {}
 {}
 {}
+{}
 {}",
+                    set::USAGE,
                     pipeline::USAGE,
                     roles::USAGE,
                     credit::USAGE,
