@@ -60,27 +60,35 @@ impl World for Real<'_> {
     }
 
     fn reading(&self, on: &Condition) -> Option<String> {
+        // What GitHub has of a PR or an issue: None when it couldn't be
+        // asked, Some(None) when there's no such thing (a 404, never asked
+        // again).
         let gh = |kind: &str, at: &str| {
             let (repo, n) = github(at)?;
-            let got = burrow_github::call(
+            let got = burrow_github::call_allowing(
                 &mut burrow_github::Gh::default(),
                 "GET",
                 &format!("repos/{repo}/{kind}/{n}"),
                 None,
                 None,
+                &[404],
             );
-            match got.map(|r| r.json()) {
-                Ok(Ok(v)) => Some(v),
-                Ok(Err(e)) => {
-                    println!("couldn't read {at}: {e}");
-                    None
-                }
+            match got {
+                Ok(r) if r.status == 404 => Some(None),
+                Ok(r) => match r.json() {
+                    Ok(v) => Some(Some(v)),
+                    Err(e) => {
+                        println!("couldn't read {at}: {e}");
+                        None
+                    }
+                },
                 Err(e) => {
                     println!("couldn't read {at}: {e}");
                     None
                 }
             }
         };
+        let missing = || Some("missing".to_owned());
         let out = |cmd: &mut Command| {
             let o = cmd.stderr(Stdio::null()).output().ok()?;
             o.status
@@ -89,7 +97,9 @@ impl World for Real<'_> {
         };
         match on {
             Condition::Pr { pr, .. } => {
-                let v = gh("pulls", pr)?;
+                let Some(v) = gh("pulls", pr)? else {
+                    return missing();
+                };
                 if v["merged"].as_bool() == Some(true) {
                     Some("merged".into())
                 } else {
@@ -97,19 +107,34 @@ impl World for Real<'_> {
                 }
             }
             Condition::Label { issue, label } => {
-                let v = gh("issues", issue)?;
+                let Some(v) = gh("issues", issue)? else {
+                    return missing();
+                };
                 let on = v["labels"]
                     .as_array()?
                     .iter()
                     .any(|l| l["name"].as_str() == Some(label));
                 Some(if on { "on" } else { "off" }.into())
             }
-            Condition::Unit { unit, .. } => out(Command::new("systemctl").args([
-                "show",
-                "--property=ActiveState",
-                "--value",
-                unit,
-            ])),
+            // A unit systemd has no file for is missing, not inactive.
+            Condition::Unit { unit, .. } => {
+                let said = out(Command::new("systemctl").args([
+                    "show",
+                    "--property=LoadState",
+                    "--property=ActiveState",
+                    "--",
+                    unit,
+                ]))?;
+                let property = |name: &str| {
+                    said.lines()
+                        .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+                        .map(str::to_owned)
+                };
+                if property("LoadState")? == "not-found" {
+                    return missing();
+                }
+                property("ActiveState")
+            }
             Condition::Deployed { .. } => {
                 out(Command::new("/run/current-system/sw/bin/nixos-version")
                     .arg("--configuration-revision"))

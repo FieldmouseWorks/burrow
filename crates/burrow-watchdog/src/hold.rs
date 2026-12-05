@@ -6,18 +6,21 @@
 //! burrow-watchdog wait SOURCE KEY MINUTES CONDITION... WHY
 //! ```
 //!
-//! CONDITION is one of `pr URL open|closed|merged` (the PR's state),
-//! `label URL LABEL` (the label is on the issue or PR), `unit UNIT STATE`
-//! (the unit's ActiveState) and `deployed REV` (the machine runs that
-//! revision). Each pass reads it: while it holds and the deadline hasn't
+//! CONDITION is one of `pr URL open|closed|merged` (the PR's state; a PR's
+//! URL or `OWNER/REPO#N`, never an issue's), `label URL LABEL` (the label
+//! is on the issue or PR), `unit UNIT STATE` (the unit's ActiveState) and
+//! `deployed REV` (the machine runs that revision, named by 7 to 40 of its
+//! hex digits). Each pass reads it: while it holds and the deadline hasn't
 //! come, nothing launches another job; once it changes, a job launches,
 //! and once the deadline passes, the stuck issue hears. A reading that
-//! can't be had holds: an unknown never ends a wait.
+//! can't be had holds: an unknown never ends a wait. One that isn't there
+//! (no such PR, issue or unit) reads `missing`, which holds nothing, so a
+//! wait on it is refused, or launches a job once it's gone.
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::rule::github;
+use crate::rule::{Names, named};
 use crate::state::{Stall, State, load, save};
 use crate::words::{clock, line};
 use crate::world::World;
@@ -59,23 +62,40 @@ impl Hold {
 }
 
 /// The words a condition is named in, after `wait SOURCE KEY MINUTES`.
-pub const SAID: &str =
-    "pr URL open|closed|merged, label URL LABEL, unit UNIT STATE, or deployed REV";
+pub const SAID: &str = "pr PR open|closed|merged (a PR's URL, or OWNER/REPO#N), \
+     label URL LABEL (an issue's or a PR's), unit UNIT STATE (its ActiveState), \
+     or deployed REV (7 to 40 hex digits of it)";
+
+/// A unit's ActiveState, as systemd has them.
+const ACTIVE_STATES: [&str; 8] = [
+    "active",
+    "reloading",
+    "inactive",
+    "failed",
+    "activating",
+    "deactivating",
+    "maintenance",
+    "refreshing",
+];
 
 impl Condition {
     /// The condition from its words, and the words after it (its why).
     pub fn parse<'a>(words: &'a [&'a str]) -> Result<(Condition, &'a [&'a str]), String> {
         let bad = || format!("a condition is {SAID}");
-        let pr = |s: &str| {
-            github(s)
-                .map(|_| s.to_owned())
-                .ok_or_else(|| format!("{s}: not a GitHub PR or issue"))
+        // What's read of each is what it names: a PR's state from GitHub's
+        // pulls, which an issue isn't in; a label from its issues, which
+        // has every PR too.
+        let reference = |s: &str, pr: bool| match named(s) {
+            Some((_, _, Names::Issue)) if pr => Err(format!("{s}: an issue, not a PR")),
+            Some(_) => Ok(s.to_owned()),
+            None if pr => Err(format!("{s}: not a GitHub PR")),
+            None => Err(format!("{s}: not a GitHub PR or issue")),
         };
         match words {
             ["pr", url, state, rest @ ..] if matches!(*state, "open" | "closed" | "merged") => {
                 Ok((
                     Condition::Pr {
-                        pr: pr(url)?,
+                        pr: reference(url, true)?,
                         state: (*state).to_owned(),
                     },
                     rest,
@@ -83,34 +103,59 @@ impl Condition {
             }
             ["label", url, label, rest @ ..] if !label.is_empty() => Ok((
                 Condition::Label {
-                    issue: pr(url)?,
+                    issue: reference(url, false)?,
                     label: (*label).to_owned(),
                 },
                 rest,
             )),
-            ["unit", unit, state, rest @ ..] if !unit.is_empty() && !state.is_empty() => Ok((
-                Condition::Unit {
-                    unit: (*unit).to_owned(),
-                    state: (*state).to_owned(),
-                },
-                rest,
-            )),
-            ["deployed", rev, rest @ ..] if !rev.is_empty() => Ok((
-                Condition::Deployed {
-                    rev: (*rev).to_owned(),
-                },
-                rest,
-            )),
+            ["unit", unit, state, rest @ ..] => {
+                // A name systemd takes (never an option of systemctl's),
+                // and only a state it has.
+                let takes = |b: u8| b.is_ascii_alphanumeric() || b":-_.\\@".contains(&b);
+                if unit.is_empty()
+                    || unit.len() > 255
+                    || unit.starts_with('-')
+                    || !unit.bytes().all(takes)
+                {
+                    return Err(format!("{unit:?}: not a unit"));
+                }
+                if !ACTIVE_STATES.contains(state) {
+                    return Err(format!(
+                        "{state}: not a unit's state ({})",
+                        ACTIVE_STATES.join(", ")
+                    ));
+                }
+                Ok((
+                    Condition::Unit {
+                        unit: (*unit).to_owned(),
+                        state: (*state).to_owned(),
+                    },
+                    rest,
+                ))
+            }
+            ["deployed", rev, rest @ ..] => {
+                if !(7..=40).contains(&rev.len()) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("{rev}: not a revision (7 to 40 hex digits)"));
+                }
+                Ok((
+                    Condition::Deployed {
+                        rev: rev.to_ascii_lowercase(),
+                    },
+                    rest,
+                ))
+            }
             _ => Err(bad()),
         }
     }
 
-    /// Whether it holds, given what was read of it now ([`World::reading`]).
+    /// Whether it holds, given what was read of it now ([`World::reading`]):
+    /// `missing` (no such PR, issue or unit) never does.
     pub fn holds(&self, reading: &str) -> bool {
         match self {
             Condition::Pr { state, .. } | Condition::Unit { state, .. } => reading == state,
             Condition::Label { .. } => reading == "on",
-            Condition::Deployed { rev } => reading == rev,
+            // The revision it runs, by as many of its digits as were named.
+            Condition::Deployed { rev } => reading.to_ascii_lowercase().starts_with(rev.as_str()),
         }
     }
 
@@ -199,19 +244,43 @@ mod tests {
         );
         assert_eq!(rest, ["CI is running"]);
         assert!(on.holds("open") && !on.holds("merged"));
-        let (on, _) = Condition::parse(&["deployed", "abc123", "why"]).unwrap();
-        assert!(on.holds("abc123") && !on.holds("def456"));
+        assert!(!on.holds("missing"));
         let (on, _) =
-            Condition::parse(&["label", "https://github.com/sam/r/issues/3", "blocked", "w"])
-                .unwrap();
-        assert!(on.holds("on") && !on.holds("off"));
+            Condition::parse(&["pr", "https://github.com/sam/r/pull/7", "merged", "w"]).unwrap();
+        assert!(on.holds("merged") && !on.holds("missing"));
+        let (on, _) = Condition::parse(&["deployed", "ABC1234", "why"]).unwrap();
+        assert!(on.holds("abc1234def5678") && on.holds("abc1234") && !on.holds("abc1235"));
+        assert!(!on.holds("missing"));
+        for url in [
+            "https://github.com/sam/r/issues/3",
+            "https://github.com/sam/r/pull/3",
+            "sam/r#3",
+        ] {
+            let (on, _) = Condition::parse(&["label", url, "blocked", "w"]).unwrap();
+            assert!(
+                on.holds("on") && !on.holds("off") && !on.holds("missing"),
+                "{url}"
+            );
+        }
         let (on, _) = Condition::parse(&["unit", "box-update.service", "activating", "w"]).unwrap();
-        assert!(on.holds("activating") && !on.holds("inactive"));
+        assert!(on.holds("activating") && !on.holds("inactive") && !on.holds("missing"));
         for bad in [
             &["pr", "sam/r#7", "draft", "w"][..],
             &["pr", "not a pr", "open", "w"],
+            // An issue's URL is no PR's: its state is never read as one.
+            &["pr", "https://github.com/sam/r/issues/7", "open", "w"],
+            &["pr", "https://github.com/sam/r/pull/7/files", "open", "w"],
+            &["pr", "https://github.com/sam/r/pull/7?w=1", "open", "w"],
+            &["pr", "https://github.com/sam/r/pull/0", "open", "w"],
             &["label", "sam/r#7", "", "w"],
+            &["label", "https://github.com/sam/r/issues/x", "blocked", "w"],
+            &["unit", "--help", "active", "w"],
+            &["unit", "box update.service", "active", "w"],
+            &["unit", "box/update.service", "active", "w"],
+            &["unit", "box-update.service", "running", "w"],
             &["deployed", "", "w"],
+            &["deployed", "abc12", "w"],
+            &["deployed", "main", "w"],
             &["mood", "fine", "w"],
             &[],
         ] {

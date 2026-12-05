@@ -564,7 +564,9 @@ see [README.md](../README.md).
   a label on an issue, a unit's state, the revision the machine runs) and
   a deadline (six hours at most): nothing launches while it holds, a job
   launches once it changes, and the stall goes on up once the deadline
-  passes. A condition it can't read holds. While proj says
+  passes. A condition it can't read holds; one on what isn't there (no
+  such PR, issue or unit) never does, and an issue's URL is never taken
+  for a PR's. While proj says
   an engine is out of usage, it holds what only that engine can move (a
   turn in proj's line, a wait its source says is on a job using it) and not
   already on the issue or yours, and takes each up again from its kick after

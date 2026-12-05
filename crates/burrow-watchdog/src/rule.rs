@@ -120,20 +120,41 @@ pub fn reference(s: &str) -> String {
 /// A GitHub PR's or issue's repo and number, from its URL
 /// (`https://github.com/OWNER/REPO/pull/N`, or `/issues/N`) or `OWNER/REPO#N`.
 pub fn github(s: &str) -> Option<(String, u64)> {
+    named(s).map(|(repo, n, _)| (repo, n))
+}
+
+/// What a GitHub reference says it names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Names {
+    /// A PR's URL.
+    Pull,
+    /// An issue's URL.
+    Issue,
+    /// `OWNER/REPO#N`: a PR or an issue, GitHub's numbers being one series.
+    Either,
+}
+
+/// [`github`]'s repo and number, and what the reference says it names.
+pub fn named(s: &str) -> Option<(String, u64, Names)> {
     let s = s.trim().trim_end_matches('/');
-    let (repo, n) = match s.strip_prefix("https://github.com/") {
+    let (repo, n, names) = match s.strip_prefix("https://github.com/") {
         Some(rest) => {
             let mut parts = rest.split('/');
             let (owner, name, kind, n) =
                 (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-            if parts.next().is_some() || !matches!(kind, "pull" | "issues") {
+            let names = match kind {
+                "pull" => Names::Pull,
+                "issues" => Names::Issue,
+                _ => return None,
+            };
+            if parts.next().is_some() {
                 return None;
             }
-            (format!("{owner}/{name}"), n)
+            (format!("{owner}/{name}"), n, names)
         }
         None => {
             let (repo, n) = s.split_once('#')?;
-            (repo.to_owned(), n)
+            (repo.to_owned(), n, Names::Either)
         }
     };
     let (owner, name) = repo.split_once('/')?;
@@ -142,10 +163,12 @@ pub fn github(s: &str) -> Option<(String, u64)> {
             && w.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    (word(owner) && word(name))
-        .then(|| n.parse().ok())
+    // Digits alone, and never 0: GitHub numbers from 1.
+    let number = (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| n.parse::<u64>().ok())
         .flatten()
-        .map(|n| (repo, n))
+        .filter(|&n| n > 0)?;
+    (word(owner) && word(name)).then_some((repo, number, names))
 }
 
 /// What an item is, as another's wait names it: `job:ID` for proj's job ID,
@@ -235,6 +258,10 @@ mod tests {
             "job:web-1",
             "https://github.com/sam/r/compare/a...b",
             "https://github.com/sam/r/pull/7/files",
+            "https://github.com/sam/r/pull/7?w=1",
+            "https://github.com/sam/r/pull/7#discussion_r1",
+            "https://github.com/sam/r/pull/0",
+            "https://github.com/sam/r/pull/+7",
             "sam#7",
             "sam/r#x",
             "https://example.com/sam/r/pull/7",

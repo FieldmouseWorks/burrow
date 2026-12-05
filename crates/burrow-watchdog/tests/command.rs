@@ -14,9 +14,18 @@ fn script(path: &Path, body: &str) {
 }
 
 fn watchdog(config: &Path, args: &[&str]) -> Output {
+    // What it reads a held condition with comes first: systemd's and
+    // GitHub's stand-ins, beside its config.
+    let bin = config.parent().unwrap().join("bin");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     Command::new(burrow_test::program!("burrow-watchdog"))
         .args(args)
         .env("WATCHDOG_CONFIG", config)
+        .env("PATH", path)
         .output()
         .unwrap()
 }
@@ -105,14 +114,24 @@ fn command() {
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
     assert!(wake[""].as_f64().is_some(), "{wake}");
 
+    // systemd has one unit, building; GitHub has no PR 9.
+    let bin = d.join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("systemctl"),
+        "case \"$*\" in\n*' -- box-build.service') printf 'LoadState=loaded\\nActiveState=activating\\n' ;;\n*) printf 'LoadState=not-found\\nActiveState=inactive\\n' ;;\nesac\n",
+    );
+    script(
+        &bin.join("gh"),
+        "printf 'HTTP/2.0 404 Not Found\\n\\n{\"message\":\"Not Found\"}'\nexit 1\n",
+    );
     holds(&config);
 }
 
-// wait holds a stall on a condition, and takes only what it should.
+// wait holds a stall on a condition it reads as named, and takes only what
+// it should.
 fn holds(config: &Path) {
-    // A unit that isn't there reads inactive, or can't be read here at all:
-    // either way it holds.
-    let unit = "burrow-watchdog-test-none.service";
+    let unit = "box-build.service";
     let held = watchdog(
         config,
         &[
@@ -122,28 +141,62 @@ fn holds(config: &Path) {
             "30",
             "unit",
             unit,
-            "inactive",
+            "activating",
             "a long build",
         ],
     );
     assert!(held.status.success(), "{}", text(&held.stderr));
     assert!(
-        text(&held.stdout).starts_with(&format!("waiting on {unit} is inactive until ")),
+        text(&held.stdout).starts_with(&format!("waiting on {unit} is activating until ")),
         "{}",
         text(&held.stdout)
     );
     let status = text(&watchdog(config, &["status"]).stdout);
     assert!(
-        status.contains(&format!("(waiting on {unit} is inactive until "))
+        status.contains(&format!("(waiting on {unit} is activating until "))
             && status.contains(": a long build): PR #2"),
         "{status}"
     );
     assert!(status.contains("(kicked): PR #7"), "{status}");
 
+    // What isn't there holds nothing: a unit systemd has no file for, and
+    // a PR GitHub has none of. An issue is never read as a PR.
+    for (condition, said) in [
+        (
+            &["unit", "box-none.service", "inactive"][..],
+            "box-none.service is inactive doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/pull/9", "open"],
+            "is open doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/issues/9", "open"],
+            "an issue, not a PR",
+        ),
+    ] {
+        let mut args = vec!["wait", "autoland", "sam/q#2", "30"];
+        args.extend(condition);
+        args.push("why");
+        let out = watchdog(config, &args);
+        assert!(
+            !out.status.success() && text(&out.stderr).contains(said),
+            "{condition:?}: {}",
+            text(&out.stderr)
+        );
+    }
+
     let none = watchdog(
         config,
         &[
-            "wait", "autoland", "sam/x#1", "30", "unit", unit, "inactive", "why",
+            "wait",
+            "autoland",
+            "sam/x#1",
+            "30",
+            "unit",
+            unit,
+            "activating",
+            "why",
         ],
     );
     assert!(!none.status.success() && text(&none.stderr).contains("nothing to hold"));
