@@ -1,0 +1,76 @@
+use super::*;
+
+fn words(w: &[&str]) -> Vec<OsString> {
+    w.iter().map(OsString::from).collect()
+}
+
+/// The guest's environment, as `heavy` reads it.
+fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name| {
+        vars.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| OsString::from(v))
+    }
+}
+
+const SOCKET: &str = "/run/agent/heavy.sock";
+
+#[test]
+fn inside_a_slot_heavy_runs_the_command_without_asking_the_host() {
+    let args = words(&["--", "heavy", "--", "make", "-j"]);
+    let command = &args[1..];
+    // The outer heavy's command is in the host's slot: a second connection
+    // would wait on the first while it waits on this one.
+    for slot in ["host", "1", "all"] {
+        for vars in [
+            &[("HEAVY_SLOT", slot), ("HEAVY_SOCKET", SOCKET)][..],
+            &[("HEAVY_SLOT", slot)],
+        ] {
+            assert_eq!(
+                plan(&args, env(vars)),
+                Ok(Heavy::Inside {
+                    program: &command[0],
+                    args: &command[1..],
+                }),
+                "{vars:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn outside_a_slot_heavy_asks_the_host_for_one() {
+    let args = words(&["make", "-j"]);
+    // Unset or empty, as burrow-heavy reads it.
+    for vars in [
+        &[("HEAVY_SOCKET", SOCKET)][..],
+        &[("HEAVY_SLOT", ""), ("HEAVY_SOCKET", SOCKET)],
+    ] {
+        assert_eq!(
+            plan(&args, env(vars)),
+            Ok(Heavy::Slot {
+                socket: SOCKET.into(),
+                program: &args[0],
+                args: &args[1..],
+            }),
+            "{vars:?}"
+        );
+    }
+    assert_eq!(
+        plan(&args, env(&[])),
+        Err("heavy isn't granted to this plugin".to_owned())
+    );
+}
+
+#[test]
+fn a_call_without_a_command_is_refused_in_a_slot_or_not() {
+    for args in [&[][..], &["--"]] {
+        for vars in [&[("HEAVY_SOCKET", SOCKET)][..], &[("HEAVY_SLOT", "host")]] {
+            assert_eq!(
+                plan(&words(args), env(vars)),
+                Err("usage: heavy -- COMMAND...".to_owned()),
+                "{args:?} {vars:?}"
+            );
+        }
+    }
+}
