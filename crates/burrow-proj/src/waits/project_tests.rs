@@ -190,38 +190,65 @@ fn a_running_turn_is_never_released() {
     assert!(e.item.due.is_finite(), "{e:?}");
 }
 
-// A watch file that isn't one (JSON, but no items object) is never taken
-// for one that watches nothing: a pass that keeps the watchdog's jobs
-// (prune, the live index) gets an error, and the next publication rebuilds
-// it from every job, losing none it watched.
+// A watch file that was written and isn't there, or isn't one (JSON, but
+// no items object), is never taken for one that watches nothing: a pass
+// that keeps the watchdog's jobs (prune, the live index) gets an error, and
+// the next publication rebuilds it from every job, losing none it watched.
 #[test]
-fn a_watch_file_that_isnt_one_is_never_read_as_empty() {
-    for text in [
-        "[]",
-        "null",
-        "\"str\"",
-        "{}",
-        r#"{"items": []}"#,
-        r#"{"items": null}"#,
-        "{ not json",
+fn a_watch_file_lost_or_that_isnt_one_is_never_read_as_empty() {
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    for (text, kind) in [
+        (None, NotFound),
+        (Some("[]"), InvalidData),
+        (Some("null"), InvalidData),
+        (Some("\"str\""), InvalidData),
+        (Some("{}"), InvalidData),
+        (Some(r#"{"items": []}"#), InvalidData),
+        (Some(r#"{"items": null}"#), InvalidData),
+        (Some("{ not json"), InvalidData),
     ] {
         let r = watched();
         parked(&r, "orphan", Wait::Orphan);
         r.job("settled", None);
+        assert!(rewatch(&r.cfg, &["orphan"]), "{text:?}");
         let file = r.cfg.waits.clone().unwrap();
-        fs::write(&file, text).unwrap();
+        match text {
+            Some(text) => fs::write(&file, text).unwrap(),
+            // Lost: its jobs are in no other file.
+            None => fs::remove_file(&file).unwrap(),
+        }
         let e = watched_ids(&r.cfg).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{text}: {e}");
-        assert!(rewatch(&r.cfg, &["settled"]), "{text}");
+        assert_eq!(e.kind(), kind, "{text:?}: {e}");
+        assert!(rewatch(&r.cfg, &["settled"]), "{text:?}");
         assert!(
             entry_of(&r.cfg, "orphan").is_some(),
-            "{text}: the rebuild lost a job it watched"
+            "{text:?}: the rebuild lost a job it watched"
         );
-        assert!(watched_ids(&r.cfg).unwrap().contains("orphan"), "{text}");
+        assert!(watched_ids(&r.cfg).unwrap().contains("orphan"), "{text:?}");
     }
-    // One with no items yet, and none at all: nothing watched.
+    // None written yet: prune can't say what's watched either.
     let r = watched();
-    assert!(watched_ids(&r.cfg).unwrap().is_empty());
+    assert_eq!(watched_ids(&r.cfg).unwrap_err().kind(), NotFound);
+    // One with no items yet: nothing watched.
     fs::write(r.cfg.waits.as_ref().unwrap(), r#"{"at": 1, "items": {}}"#).unwrap();
     assert!(watched_ids(&r.cfg).unwrap().is_empty());
+}
+
+// A first publication that failed wrote nothing to lose: the next is
+// still the first, of the jobs it's asked about, not a rebuild from every
+// job as of a watch file lost.
+#[test]
+fn a_first_publication_that_failed_leaves_none_written_yet() {
+    let r = watched();
+    parked(&r, "orphan", Wait::Orphan);
+    r.job("settled", None);
+    let file = r.cfg.waits.clone().unwrap();
+    // What makes swapping it in fail here.
+    let blocker = file.with_file_name("waits.json.new");
+    fs::create_dir(&blocker).unwrap();
+    assert!(!rewatch(&r.cfg, &["settled"]));
+    fs::remove_dir(&blocker).unwrap();
+    assert!(rewatch(&r.cfg, &["settled"]));
+    assert!(file.exists());
+    assert!(entry_of(&r.cfg, "orphan").is_none());
 }

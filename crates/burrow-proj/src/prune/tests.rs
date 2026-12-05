@@ -697,26 +697,30 @@ fn pruned_archive_and_records_use_private_permissions() {
 
 #[test]
 fn unreadable_watchdog_markers_keep_job_from_pruning() {
-    // The watch file can't be read as one, though it may be JSON: no job
-    // is the watchdog's to lose.
+    // The watch file configured isn't there (lost, or none written yet), or
+    // can't be read as one, though it may be JSON: no job is the
+    // watchdog's to lose.
     for text in [
-        "{ not json",
-        "[]",
-        "null",
-        "\"str\"",
-        "{}",
-        r#"{"items": []}"#,
-        r#"{"items": null}"#,
+        None,
+        Some("{ not json"),
+        Some("[]"),
+        Some("null"),
+        Some("\"str\""),
+        Some("{}"),
+        Some(r#"{"items": []}"#),
+        Some(r#"{"items": null}"#),
     ] {
         let mut r = rig();
         let id = ended(&r, 20, 19);
         let file = r.tmp.path().join("waits.json");
         r.cfg.waits = Some(file.clone());
-        fs::write(&file, text).unwrap();
+        if let Some(text) = text {
+            fs::write(&file, text).unwrap();
+        }
         let report = pass_now(&r);
-        assert_eq!(report.pruned, 0, "{text}");
-        assert_eq!(report.kept.get(&Why::Unread), Some(&1), "{text}");
-        assert!(r.cfg.jobs.join(&id).is_dir(), "{text}");
+        assert_eq!(report.pruned, 0, "{text:?}");
+        assert_eq!(report.kept.get(&Why::Unread), Some(&1), "{text:?}");
+        assert!(r.cfg.jobs.join(&id).is_dir(), "{text:?}");
     }
 
     // Nor what a proj from before kept per job.

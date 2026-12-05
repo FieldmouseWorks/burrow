@@ -579,18 +579,55 @@ fn pending_work_survives_unreadable_journals_and_odd_ids() {
 }
 
 #[test]
-fn a_full_rewatch_rebuilds_a_watch_file_that_isnt_one() {
-    for broken in ["[]", "{}", r#"{"items": null}"#, "{ not json"] {
+fn a_full_rewatch_rebuilds_a_watch_file_lost_or_that_isnt_one() {
+    for broken in [
+        None,
+        Some("[]"),
+        Some("{}"),
+        Some(r#"{"items": null}"#),
+        Some("{ not json"),
+    ] {
         let tmp = TempDir::new().unwrap();
         let cfg = fixture(&tmp);
+        // A turn that ended declaring nothing next: settled, so out of the
+        // live index, and the watch file alone has it.
         job(&cfg, "waiting", "sam/web", Some("undeclared"));
-        assert!(super::super::rewatch(&cfg, &["waiting"]), "{broken}");
-        assert!(is_watched(&cfg, "waiting"), "{broken}");
+        assert!(super::super::rewatch(&cfg, &["waiting"]), "{broken:?}");
+        assert!(is_watched(&cfg, "waiting"), "{broken:?}");
+        crate::live::candidates(&cfg, &Default::default()).unwrap();
+        crate::live::settle(&cfg, "waiting", &Default::default());
+        let live = crate::live::indexed(&cfg).unwrap().unwrap();
+        assert!(
+            !live.contains(&"waiting".to_owned()),
+            "{broken:?}: {live:?}"
+        );
         let file = cfg.waits.clone().unwrap();
-        fs::write(&file, broken).unwrap();
-        assert!(rewatch_all(&cfg), "{broken}");
+        match broken {
+            Some(text) => fs::write(&file, text).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        }
+        assert!(rewatch_all(&cfg), "{broken:?}");
         let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert!(v["items"].is_object(), "{broken}: {v}");
-        assert!(is_watched(&cfg, "waiting"), "{broken}");
+        assert!(v["items"].is_object(), "{broken:?}: {v}");
+        assert!(is_watched(&cfg, "waiting"), "{broken:?}");
     }
+}
+
+// A watchdog turned off and on again starts from what's live, as one
+// enabled the first time does: no watch file then is none written yet,
+// not one lost, though the last interval published one.
+#[test]
+fn a_watchdog_enabled_again_with_no_watch_file_starts_from_whats_live() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = fixture(&tmp);
+    job(&cfg, "waiting", "sam/web", Some("undeclared"));
+    assert!(super::super::rewatch(&cfg, &["waiting"]));
+    assert!(is_watched(&cfg, "waiting"));
+    let mut off = cfg.clone();
+    off.waits = None;
+    assert!(rewatch_all(&off));
+    fs::remove_file(cfg.waits.as_ref().unwrap()).unwrap();
+    assert!(rewatch_all(&cfg));
+    assert!(cfg.waits.as_ref().unwrap().exists());
+    assert!(!is_watched(&cfg, "waiting"));
 }

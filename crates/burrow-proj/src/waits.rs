@@ -379,54 +379,71 @@ pub fn rewatch_later(cfg: &Config, id: &str) {
     std::thread::spawn(move || rewatch(&cfg, &[&id]));
 }
 
-/// Adoption's state (`.adopted`, `.adopting`: [`adoption`]), in the folder
-/// that also kept a mark for each job the policy held from the watchdog
-/// before a paused job was an entry of the watch file. Such a mark, and a
-/// `.waits/ID` a proj from before the one projection kept for each job, is
-/// folded into the watch file by the next publication and removed.
+/// Adoption's state (`.adopted`, `.adopting`: [`adoption`]) and
+/// [`PUBLISHED`], in the folder that also kept a mark for each job the
+/// policy held from the watchdog before a paused job was an entry of the
+/// watch file. Such a mark, and a `.waits/ID` a proj from before the one
+/// projection kept for each job, is folded into the watch file by the next
+/// publication and removed.
 const HELD: &str = ".waits-held";
 const LEGACY: &str = ".waits";
+/// In [`HELD`]: written once the first publication since the watchdog was
+/// enabled ([`publish`]) has put the watch file in place, and taken away
+/// when it's disabled ([`adoption::reset`]). A watch file that isn't there
+/// with it is lost; without it, none was written yet.
+const PUBLISHED: &str = ".published";
 
 /// The jobs the watch file names, paused or not, and any a proj from
 /// before kept a file of its own for that no publication has folded in
 /// yet: what prune counts as the watchdog's, keeping every job when this
-/// can't say. An error when one that would say can't be read.
+/// can't say. An error when one that would say can't be read, or the one
+/// configured isn't there.
 pub(crate) fn watched(cfg: &Config) -> io::Result<BTreeSet<String>> {
     let mut ids = legacy(cfg)?;
-    if let Some(file) = &cfg.waits
-        && let Some(items) = written(file)?
-    {
-        ids.extend(items.into_keys());
+    if let Some(file) = &cfg.waits {
+        ids.extend(written(file)?.into_keys());
     }
     Ok(ids)
 }
 
 /// The jobs a pass looks at again for what the watchdog has (the live
 /// index, a full rewatch): [`watched`], or every job there is when the
-/// watch file isn't one, so the pass goes on to [`publish`], which
-/// rebuilds it, rather than stopping at it. Any other error stops it.
+/// watch file is to be rebuilt ([`rebuilt`]), so the pass goes on to
+/// [`publish`], which rebuilds it, rather than stopping at it. When none
+/// was written yet, what a proj from before kept. Any other error stops it.
 pub(crate) fn to_look_at(cfg: &Config) -> io::Result<BTreeSet<String>> {
     match watched(cfg) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+        Err(e) if rebuilt(cfg, &e)? => {
             eprintln!("proj: {e}; every job is looked at until it's rebuilt");
             let mut ids = legacy(cfg)?;
             ids.extend(crate::watch::job_ids(cfg)?);
             Ok(ids)
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => legacy(cfg),
         read => read,
     }
 }
 
-/// The watch file's items by job, as written; None when there's none yet.
-/// An error when it can't be read, or isn't what proj writes (an object
-/// whose `items` is one): such a file is never taken for one that watches
-/// nothing.
-fn written(file: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
-    let bytes = match fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+/// Whether the watch file, reading it having failed with `e`, is to be
+/// rebuilt from every job: it isn't one, or it isn't there though one was
+/// written ([`PUBLISHED`]), so the jobs folded into it are in no other
+/// file. One none has written yet has nothing to lose: the full rewatch
+/// that comes with the watchdog finds what's live.
+fn rebuilt(cfg: &Config, e: &io::Error) -> io::Result<bool> {
+    match e.kind() {
+        io::ErrorKind::InvalidData => Ok(true),
+        io::ErrorKind::NotFound => cfg.jobs.join(HELD).join(PUBLISHED).try_exists(),
+        _ => Ok(false),
+    }
+}
+
+/// The watch file's items by job, as written. An error when it can't be
+/// read, isn't there, or isn't what proj writes (an object whose `items`
+/// is one): such a file is never taken for one that watches nothing, as a
+/// job folded into it is in no other.
+fn written(file: &Path) -> io::Result<BTreeMap<String, Value>> {
+    let bytes =
+        fs::read(file).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
     let bad = |why: String| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -435,7 +452,7 @@ fn written(file: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
     };
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
     match v.get("items") {
-        Some(Value::Object(items)) => Ok(Some(items.clone().into_iter().collect())),
+        Some(Value::Object(items)) => Ok(items.clone().into_iter().collect()),
         _ => Err(bad("not a watch file: no items object".into())),
     }
 }
@@ -484,8 +501,8 @@ fn legacy(cfg: &Config) -> io::Result<BTreeSet<String>> {
 /// and with them each job whose wait names one of them (what happened to
 /// a job is what releases a wait on it) and any a proj from before kept a
 /// file of its own for; one whose folder is gone dropped. A watch file that
-/// isn't one is rebuilt from every job. The watchdog is kicked when what it
-/// reads changed.
+/// isn't one, or was written and isn't there, is rebuilt from every job.
+/// The watchdog is kicked when what it reads changed.
 fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
     let Some(file) = &cfg.waits else {
         // Nothing is held for a watchdog that isn't there, so the stretch
@@ -498,11 +515,13 @@ fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
             .create(true)
             .open(cfg.jobs.join(".waits.lock"))?,
     )?;
-    // One that isn't a watch file is rebuilt from every job, never taken
-    // for one that watches nothing: what it had would be lost.
+    // One lost or that isn't a watch file is rebuilt from every job, never
+    // taken for one that watches nothing: what it had would be lost.
     let (was, rebuild) = match written(file) {
-        Ok(was) => (was.unwrap_or_default(), false),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => (BTreeMap::new(), true),
+        Ok(was) => (was, false),
+        Err(e) if rebuilt(cfg, &e)? => (BTreeMap::new(), true),
+        // None written yet: nothing in it to lose.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (BTreeMap::new(), false),
         Err(e) => return Err(e),
     };
     let legacy = legacy(cfg)?;
@@ -536,6 +555,14 @@ fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
     items.retain(|id, _| cfg.jobs.join(id).is_dir());
     let text = serde_json::to_string_pretty(&json!({"at": now(), "items": items}))?;
     swap(file, &format!("{text}\n"))?;
+    // Once it's in place: one lost from here on is rebuilt rather than read
+    // as none written yet. One never swapped in had nothing in it to lose,
+    // as what a proj from before kept goes only after.
+    let published = cfg.jobs.join(HELD).join(PUBLISHED);
+    if !published.try_exists()? {
+        fs::create_dir_all(cfg.jobs.join(HELD))?;
+        fs::write(&published, "")?;
+    }
     // Folded in now: what a proj from before kept for each job goes.
     match fs::remove_dir_all(cfg.jobs.join(LEGACY)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

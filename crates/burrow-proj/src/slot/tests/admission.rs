@@ -841,6 +841,10 @@ fn enabling_the_watchdog_preserves_watch_eligibility_for_owned_and_refused_work(
                 assert_eq!(published.phase, expected.phase, "{id}");
             }
         }
+        // Turned off (a pass then has no watch file), its file gone, and on.
+        let mut off = cfg.clone();
+        off.waits = None;
+        assert!(crate::waits::rewatch(&off, &[]));
         fs::remove_file(file).unwrap();
     }
     let asked = fs::read_to_string(asked).unwrap();

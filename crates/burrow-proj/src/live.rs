@@ -127,8 +127,9 @@ pub(crate) fn indexed(cfg: &Config) -> io::Result<Option<Vec<String>>> {
 /// Every job a pass looks at, given the job units `up`: the index (seeded
 /// first if it isn't for this proj and boot), the jobs whose units are up, and those the
 /// watchdog's waits and the queue name, which a proj from before the index
-/// kept too. Every folder while the watch file isn't one: the pass that
-/// looks at them ends in a full rewatch, which rebuilds it.
+/// kept too. Every folder while the watch file isn't one, or was written
+/// and isn't there: the pass that looks at them ends in a full rewatch,
+/// which rebuilds it.
 pub(crate) fn candidates(cfg: &Config, up: &HashSet<String>) -> io::Result<BTreeSet<String>> {
     if indexed(cfg)?.is_none() {
         seed(cfg, up)?;
@@ -279,23 +280,42 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_file_that_isnt_one_has_every_job_looked_at() {
-        for broken in ["[]", "{}", r#"{"items": null}"#, "{ not json"] {
-            let (_tmp, mut cfg) = rig();
+    fn a_watch_file_that_isnt_one_or_is_lost_has_every_job_looked_at() {
+        let rig = || {
+            let (tmp, mut cfg) = rig();
             fs::create_dir_all(cfg.jobs.join(DIR)).unwrap();
             fs::write(cfg.jobs.join(SEEDED), seeded_for(&cfg)).unwrap();
             fs::write(cfg.jobs.join(DIR).join("parked"), "").unwrap();
             // Settled as far as the index knows; only the watch file named it.
             fs::create_dir_all(cfg.jobs.join("watched")).unwrap();
-            let file = cfg.jobs.join("../waits.json");
-            cfg.waits = Some(file.clone());
-            fs::write(&file, broken).unwrap();
-            let got: Vec<_> = candidates(&cfg, &HashSet::new())
-                .unwrap_or_else(|e| panic!("{broken}: {e}"))
+            cfg.waits = Some(cfg.jobs.with_file_name("waits.json"));
+            (tmp, cfg)
+        };
+        let looked_at = |cfg: &Config| -> Vec<String> {
+            candidates(cfg, &HashSet::new())
+                .unwrap()
                 .into_iter()
-                .collect();
-            assert_eq!(got, ["parked", "watched"], "{broken}");
+                .collect()
+        };
+        for broken in [
+            None,
+            Some("[]"),
+            Some("{}"),
+            Some(r#"{"items": null}"#),
+            Some("{ not json"),
+        ] {
+            let (_tmp, cfg) = rig();
+            assert!(crate::waits::rewatch(&cfg, &["watched"]), "{broken:?}");
+            let file = cfg.waits.as_ref().unwrap();
+            match broken {
+                Some(text) => fs::write(file, text).unwrap(),
+                None => fs::remove_file(file).unwrap(),
+            }
+            assert_eq!(looked_at(&cfg), ["parked", "watched"], "{broken:?}");
         }
+        // None written yet: the index's, and no job the watch file's.
+        let (_tmp, cfg) = rig();
+        assert_eq!(looked_at(&cfg), ["parked"]);
     }
 
     #[test]

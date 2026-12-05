@@ -158,6 +158,8 @@ fn local(cfg: &Config) -> io::Result<bool> {
 /// A completed transaction leaves no eligibility to retain. An unfinished
 /// one keeps its old snapshots, and adds the next enabled interval's snapshot
 /// before scanning again, so neither interval loses unreadable legacy jobs.
+/// The next enabled interval's watch file is none written yet, until its
+/// first publication ([`PUBLISHED`]).
 pub(super) fn reset(cfg: &Config) -> io::Result<()> {
     let held = cfg.jobs.join(HELD);
     let adopted = held.join(ADOPTED);
@@ -175,10 +177,13 @@ pub(super) fn reset(cfg: &Config) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    match fs::remove_file(adopted) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    for gone in [adopted, held.join(PUBLISHED)] {
+        match fs::remove_file(gone) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
     }
+    Ok(())
 }
 
 /// Shared by discovery, completion and watchdog-disabled marker reset.
