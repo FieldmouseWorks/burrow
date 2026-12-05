@@ -773,10 +773,10 @@ in
       pathConfig.PathExists = "${cfg.dir}/key";
     };
     # Re-project conary-flow's watch file and owner notices whenever conaryd
-    # finishes a pass, a pause file changes, settings change, or repo landing
-    # ownership changes (no polling timer). `burrow-landing watch` re-checks
-    # input fingerprints after writing so back-to-back writes during an active
-    # oneshot run are never missed.
+    # finishes a pass, a pause file changes, rendered flow configs change,
+    # settings change, or repo landing ownership changes (no polling timer).
+    # `burrow-landing watch` re-checks input fingerprints after writing so
+    # back-to-back writes during an active oneshot run are never missed.
     systemd.paths.conary-flow-watch = lib.mkIf hasFlow {
       burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
@@ -786,7 +786,8 @@ in
         config.burrow.settings.effective.overlay
         landing.record
       ] ++ map (r: "${data}/flow/${lib.toLower r}/open") landingRepos
-        ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos;
+        ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
+        ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
       burrow.pipeline.layer = "train";
@@ -883,7 +884,8 @@ in
         burrow.pipeline.layer = "train";
         description = "ledger: project conary-flow waits and owner notices for the stall watchdog";
         wantedBy = [ "multi-user.target" ];
-        after = cfg.flow.needs;
+        after = cfg.flow.needs ++ autoland.flow.render;
+        wants = autoland.flow.render;
         requires = cfg.flow.needs;
         # PathChanged can fire in bursts as conaryd updates events.json and
         # open; it writes nothing it watches, so it cannot loop.

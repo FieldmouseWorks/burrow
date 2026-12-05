@@ -43,6 +43,7 @@ let
         || !(lib.elem "${flowData}/flow/machine.pause" p)
         || !(lib.elem "${flowData}/flow/sam/homelab/open" p)
         || !(lib.elem "${flowData}/flow/sam/homelab/pause" p)
+        || !(lib.elem "${on.burrow.autoland.flowConfigs}/sam/homelab.json" p)
         || !(lib.elem on.burrow.settings.effective.overlay p)
         || !(lib.elem on.burrow.landing.record p)
       then "conary-flow-watch.path misses required event-driven inputs" else null)
