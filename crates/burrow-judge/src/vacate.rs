@@ -245,6 +245,20 @@ impl VacateWatcher {
         self.shared.1.notify_all();
     }
 
+    /// Atomically replace the callback of an active tracked unit (preserving
+    /// its retry schedule) and mark it for unconditional stop retries. Returns
+    /// `true` if `key` was still tracked, or `false` if it had already been
+    /// stopped and removed.
+    pub fn replace_retry_action(&self, key: &str, new_action: VacateAction) -> bool {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.units.get_mut(key) else {
+            return false;
+        };
+        entry.on_vacate = new_action;
+        entry.force_stop = true;
+        true
+    }
+
     /// Remove a unit from pause watching once it is confirmed stopped or drained.
     pub fn unregister(&self, key: &str) {
         let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());

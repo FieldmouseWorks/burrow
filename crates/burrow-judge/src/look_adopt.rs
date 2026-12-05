@@ -29,13 +29,22 @@ pub(crate) struct AdoptedCleanupGuard<'a> {
     pub(crate) looks: &'a Looks,
     pub(crate) work: &'a Work,
     pub(crate) handed_off: &'a AtomicBool,
+    pub(crate) repo: String,
     pub(crate) phase: InflightPhase,
 }
 
 impl Drop for AdoptedCleanupGuard<'_> {
     fn drop(&mut self) {
-        if !self.handed_off.load(Ordering::SeqCst) && !self.work.draining() {
-            let _ = self.looks.stop_adopted(&self.phase);
+        if !self.handed_off.load(Ordering::SeqCst)
+            && !self.work.draining()
+            && let Err(why) = self.looks.stop_adopted(&self.phase)
+        {
+            eprintln!(
+                "burrow-judge: rejected adopted unit stop failed ({}): {why}; scheduling retry",
+                self.repo
+            );
+            self.looks
+                .schedule_stop_retry(&self.repo, &self.phase, None);
         }
     }
 }
@@ -106,12 +115,16 @@ impl Looks {
                 )
                 .map(Ok);
         }
-        self.stop_adopted(&InflightPhase::Looking {
+        let stale = InflightPhase::Looking {
             look_id,
             engine,
             spec,
             built: Vec::new(),
-        })?;
+        };
+        if let Err(why) = self.stop_adopted(&stale) {
+            self.schedule_stop_retry(repo, &stale, None);
+            return Err(why);
+        }
         Ok(Err(None))
     }
 
@@ -134,6 +147,7 @@ impl Looks {
             looks: self,
             work,
             handed_off: &handed_off,
+            repo: repo.to_owned(),
             phase: InflightPhase::Looking {
                 look_id: look_id.clone(),
                 engine: engine.clone(),
@@ -178,6 +192,7 @@ impl Looks {
 
     pub(crate) fn take_resumed_build<'a>(
         &'a self,
+        repo: &str,
         work: &'a Work,
         handed_off: &'a AtomicBool,
         resumed: Option<InflightPhase>,
@@ -197,6 +212,7 @@ impl Looks {
             looks: self,
             work,
             handed_off,
+            repo: repo.to_owned(),
             phase: InflightPhase::Building {
                 build_id: build_id.clone(),
                 spec: spec.clone(),
@@ -328,78 +344,91 @@ impl Looks {
         Ok(true)
     }
 
+    fn make_stop_cleanup_action(
+        &self,
+        phase: &InflightPhase,
+        on_stopped: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Option<(String, admission::VacateAction)> {
+        let on_stopped: Option<Arc<dyn Fn() + Send + Sync>> = on_stopped.map(Arc::from);
+        match phase {
+            InflightPhase::Looking {
+                look_id, engine, ..
+            } => {
+                let stop_units = Arc::clone(self.units.get(engine)?);
+                let stop_id = look_id.clone();
+                let adopted_map = Arc::clone(&self.adopted);
+                let clean_dir = self.cfg.look(look_id);
+                let action: admission::VacateAction = Arc::new(move || {
+                    stop_units.stop(&stop_id)?;
+                    adopted_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&stop_id);
+                    let _ = fs::remove_dir_all(&clean_dir);
+                    if let Some(cb) = &on_stopped {
+                        cb();
+                    }
+                    Ok(())
+                });
+                Some((format!("look:{look_id}"), action))
+            }
+            InflightPhase::Building { build_id, .. } => {
+                let stop_builds = Arc::clone(&self.builds);
+                let stop_id = build_id.clone();
+                let clean_dir = self.cfg.bench().run(build_id);
+                let action: admission::VacateAction = Arc::new(move || {
+                    stop_builds.stop(&stop_id)?;
+                    let _ = fs::remove_dir_all(&clean_dir);
+                    if let Some(cb) = &on_stopped {
+                        cb();
+                    }
+                    Ok(())
+                });
+                Some((format!("build:{build_id}"), action))
+            }
+        }
+    }
+
+    pub(crate) fn schedule_stop_retry(
+        &self,
+        repo: &str,
+        phase: &InflightPhase,
+        on_stopped: Option<Box<dyn Fn() + Send + Sync>>,
+    ) {
+        if let Some((key, action)) = self.make_stop_cleanup_action(phase, on_stopped) {
+            self.watcher
+                .register_stop_retry(key, repo.to_owned(), action);
+        }
+    }
+
+    pub(crate) fn attach_stop_retry_impl(
+        &self,
+        phase: &InflightPhase,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let Some((key, action)) = self.make_stop_cleanup_action(phase, Some(on_stopped)) else {
+            return false;
+        };
+        self.watcher.replace_retry_action(&key, action)
+    }
+
     pub(crate) fn reject_inflight_impl(
         &self,
         inflight: &Inflight,
         on_stopped: Box<dyn Fn() + Send + Sync>,
     ) -> Result<bool, String> {
-        match &inflight.phase {
-            InflightPhase::Looking {
-                look_id, engine, ..
-            } => {
-                let clean_dir = self.cfg.look(look_id);
-                let Some(units) = self.units.get(engine) else {
-                    let _ = fs::remove_dir_all(&clean_dir);
-                    on_stopped();
-                    return Ok(true);
-                };
-                match units.stop(look_id) {
-                    Ok(()) => {
-                        let _ = fs::remove_dir_all(&clean_dir);
-                        on_stopped();
-                        Ok(true)
-                    }
-                    Err(why) => {
-                        eprintln!(
-                            "burrow-judge: startup stop failed for look {look_id} ({}): {why}; scheduling retry",
-                            inflight.repo
-                        );
-                        let stop_units = Arc::clone(units);
-                        let stop_id = look_id.clone();
-                        let on_stopped = Arc::new(on_stopped);
-                        self.watcher.register_stop_retry(
-                            format!("look:{look_id}"),
-                            inflight.repo.clone(),
-                            Arc::new(move || {
-                                stop_units.stop(&stop_id)?;
-                                let _ = fs::remove_dir_all(&clean_dir);
-                                on_stopped();
-                                Ok(())
-                            }),
-                        );
-                        Ok(false)
-                    }
-                }
+        match self.stop_adopted_impl(&inflight.phase) {
+            Ok(()) => {
+                on_stopped();
+                Ok(true)
             }
-            InflightPhase::Building { build_id, .. } => {
-                let clean_dir = self.cfg.bench().run(build_id);
-                match self.builds.stop(build_id) {
-                    Ok(()) => {
-                        let _ = fs::remove_dir_all(&clean_dir);
-                        on_stopped();
-                        Ok(true)
-                    }
-                    Err(why) => {
-                        eprintln!(
-                            "burrow-judge: startup stop failed for build {build_id} ({}): {why}; scheduling retry",
-                            inflight.repo
-                        );
-                        let stop_builds = Arc::clone(&self.builds);
-                        let stop_id = build_id.clone();
-                        let on_stopped = Arc::new(on_stopped);
-                        self.watcher.register_stop_retry(
-                            format!("build:{build_id}"),
-                            inflight.repo.clone(),
-                            Arc::new(move || {
-                                stop_builds.stop(&stop_id)?;
-                                let _ = fs::remove_dir_all(&clean_dir);
-                                on_stopped();
-                                Ok(())
-                            }),
-                        );
-                        Ok(false)
-                    }
-                }
+            Err(why) => {
+                eprintln!(
+                    "burrow-judge: startup stop failed ({}): {why}; scheduling retry",
+                    inflight.repo
+                );
+                self.schedule_stop_retry(&inflight.repo, &inflight.phase, Some(on_stopped));
+                Ok(false)
             }
         }
     }

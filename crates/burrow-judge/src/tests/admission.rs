@@ -1749,3 +1749,130 @@ fn startup_rejected_inflight_look_keeps_tracking_until_stop_retry_succeeds() {
         "look dir must be removed after stop"
     );
 }
+
+fn write_usage_hold(jobs_dir: &std::path::Path, engine: &str) {
+    let now = admission::now_secs();
+    fs::write(
+        jobs_dir.join(".usage-holds.json"),
+        json!({
+            "version": 2,
+            "holds": {
+                engine: { "at": now, "until": now + 600, "reason": "quota" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn refused_resumed_look_retries_transient_stop_failure_and_releases_lease_and_inflight() {
+    let r = rig();
+    let jobs_dir = r.dir.path().join("jobs");
+    let slots_dir = jobs_dir.join(".slots");
+    fs::create_dir_all(&slots_dir).unwrap();
+    let _slot1 = File::create(slots_dir.join("1")).unwrap();
+
+    let mut cfg = config(r.dir.path());
+    cfg.usage_holds = Some(jobs_dir.clone());
+    cfg.parallel = 1;
+    cfg.max_jobs = Some(1);
+
+    let units = ControlledUnits::new(
+        cfg.state.join("looks"),
+        sample_looked("judge-refused-retry"),
+    );
+    let dial: crate::egress::Dial = Arc::new(|_| Err(std::io::Error::other("unused")));
+    let make_producer = |u: ControlledUnits| {
+        let looks = Looks::new(
+            cfg.clone(),
+            read(&r.w),
+            BTreeMap::from([("claude".into(), Box::new(u) as Box<dyn Units>)]),
+            Box::new(Builds::new(cfg.clone())),
+            dial.clone(),
+        )
+        .unwrap();
+        Arc::new(
+            Producer::new(
+                cfg.clone(),
+                read(&r.w),
+                github(&r.w),
+                Box::new(looks),
+                Signer::for_tests(PRODUCER, SECRET),
+                seal(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let p1 = make_producer(units.clone());
+    let req = judge_request(&r.w, vec![Trigger::Asked]);
+    let draining = Arc::new(AtomicBool::new(false));
+    let work1 = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req1 = req.clone();
+    let t1 = thread::spawn(move || p1.handle(req1, &work1));
+
+    let look_id = units.wait_started(1)[0].clone();
+    draining.store(true, Ordering::SeqCst);
+    assert!(t1.join().unwrap().unwrap_err().contains("draining"));
+
+    // Restarted producer re-adopts the look (holding the 1 proj slot).
+    let p2 = make_producer(units.clone());
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 1), 1);
+
+    // Activate a usage hold for `claude` (repo stays unpaused) and inject 2
+    // transient stop failures: `AdoptedCleanupGuard::drop` fails attempt 1,
+    // background retry fails attempt 2, and attempt 3 succeeds.
+    write_usage_hold(&jobs_dir, "claude");
+    units.state.0.lock().unwrap().stop_failures_left = 2;
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let err = p2.handle(req, &work2).unwrap_err();
+    assert!(err.contains("usage limit"), "{err}");
+
+    // Immediately after refusal while stop is still failing: the look unit,
+    // its dir, its inflight file, and its proj slot lease remain held.
+    let inflight_entries = || -> Vec<_> {
+        fs::read_dir(cfg.state.join("inflight"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    };
+    assert_eq!(units.loaded().unwrap(), vec![look_id.clone()]);
+    assert!(!inflight_entries().is_empty());
+    assert!(cfg.look(&look_id).is_dir());
+    assert_eq!(admission::count_proj_busy_slots(&jobs_dir, 1), 1);
+
+    // VacateWatcher retries unconditionally until attempt 3 succeeds, then
+    // stops the unit, drops its AdoptedLook slot lease, and deletes its dir
+    // and inflight record.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!inflight_entries().is_empty()
+        || !units.loaded().unwrap().is_empty()
+        || admission::count_proj_busy_slots(&jobs_dir, 1) != 0)
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let s = units.state.0.lock().unwrap();
+    assert!(
+        s.stop_attempts >= 3,
+        "expected >= 3 stop attempts (2 failures + success), got {}",
+        s.stop_attempts
+    );
+    assert!(s.loaded.is_empty(), "refused adopted look must be stopped");
+    assert!(s.stopped.contains(&look_id));
+    drop(s);
+    assert!(
+        inflight_entries().is_empty(),
+        "inflight record must be removed once stop succeeds"
+    );
+    assert!(!cfg.look(&look_id).exists());
+    assert_eq!(
+        admission::count_proj_busy_slots(&jobs_dir, 1),
+        0,
+        "adopted slot lease must be released once stop succeeds"
+    );
+}

@@ -111,6 +111,16 @@ pub trait Judges: Send + Sync {
     fn is_tracked(&self, _phase: &InflightPhase) -> bool {
         false
     }
+    /// Attach `on_stopped` (e.g. removing the inflight file) to an active
+    /// stop-retry entry for `phase`, returning `true` if the unit is still
+    /// tracked or `false` if it has already stopped.
+    fn attach_stop_retry(
+        &self,
+        _phase: &InflightPhase,
+        _on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        false
+    }
     /// Stop any loaded look/build units not in `kept_looks`/`kept_builds` and
     /// remove orphaned `looks/` and `runs/` folders.
     fn cleanup_orphans(
@@ -304,8 +314,14 @@ impl Producer {
                             },
                         );
                     } else {
-                        self.judges.stop_adopted(&entry.phase)?;
-                        self.inflight.remove(&entry.id);
+                        let store = self.inflight.clone();
+                        let remove_id = entry.id.clone();
+                        let _ = self.judges.reject_inflight(
+                            entry,
+                            Box::new(move || {
+                                store.remove(&remove_id);
+                            }),
+                        )?;
                     }
                 }
                 Ok(())
@@ -520,13 +536,22 @@ impl Producer {
             match self.judge(request, work, offer, judged.clone(), &on_phase, resumed) {
                 Ok(done) => done,
                 Err(why) => {
-                    let still_live = last_phase
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .is_some_and(|phase| self.judges.is_tracked(phase));
-                    if !work.draining() && !still_live {
-                        self.inflight.remove(&rec_id);
+                    if !work.draining() {
+                        let last = last_phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let attached = last.as_ref().is_some_and(|phase| {
+                            let store = self.inflight.clone();
+                            let remove_id = rec_id.clone();
+                            self.judges.is_tracked(phase)
+                                && self.judges.attach_stop_retry(
+                                    phase,
+                                    Box::new(move || {
+                                        store.remove(&remove_id);
+                                    }),
+                                )
+                        });
+                        if !attached {
+                            self.inflight.remove(&rec_id);
+                        }
                         let _ = publish::withdraw(api, &self.records, &mut record);
                     }
                     return Err(why);

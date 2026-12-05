@@ -633,7 +633,7 @@ impl Judges for Looks {
             };
         let build_handed_off = AtomicBool::new(false);
         let (resumed_build, _build_guard) =
-            match self.take_resumed_build(work, &build_handed_off, resumed) {
+            match self.take_resumed_build(repo, work, &build_handed_off, resumed) {
                 Some((r, g)) => (Some(r), Some(g)),
                 None => (None, None),
             };
@@ -721,6 +721,14 @@ impl Judges for Looks {
 
     fn is_tracked(&self, phase: &InflightPhase) -> bool {
         self.is_tracked_impl(phase)
+    }
+
+    fn attach_stop_retry(
+        &self,
+        phase: &InflightPhase,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.attach_stop_retry_impl(phase, on_stopped)
     }
 
     fn cleanup_orphans(
