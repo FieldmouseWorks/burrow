@@ -143,7 +143,7 @@ pub fn run_with(
     // updated records on disk reach `burrow-watchdog` promptly.
     let refresh = watch::run(&cfg.watch);
     kicked?;
-    refresh?;
+    refresh.map_err(|e| e.to_string())?;
     Ok(Outcome::Kicked)
 }
 

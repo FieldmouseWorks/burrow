@@ -138,9 +138,42 @@ pub struct Projection {
     pub notices_changed: bool,
 }
 
+/// Exit code (`EX_TEMPFAIL`) returned by `burrow-landing watch` only when
+/// watched inputs keep mutating across all [`MAX_PASSES`] passes and systemd
+/// should schedule a follow-up run via `RestartForceExitStatus`. Permanent
+/// errors (malformed JSON, unreadable files, I/O errors) exit with `1`.
+pub const UNSTABILIZED_EXIT_CODE: u8 = 75;
+
+/// Error returned by [`run`] / [`run_at`], separating retryable input churn
+/// from permanent configuration, decode, or I/O failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchError {
+    /// Watched inputs kept changing through all [`MAX_PASSES`] passes.
+    Unstabilized(String),
+    /// Static error that will not resolve on an immediate restart.
+    Permanent(String),
+}
+
+impl WatchError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Unstabilized(_) => UNSTABILIZED_EXIT_CODE,
+            Self::Permanent(_) => 1,
+        }
+    }
+}
+
+impl std::fmt::Display for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unstabilized(msg) | Self::Permanent(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Project all `conaryd`-held repos, write both projection files durably, and
 /// kick `burrow-watchdog` when items, notices, or `watch.at` advance.
-pub fn run(cfg: &WatchConfig) -> Result<Projection, String> {
+pub fn run(cfg: &WatchConfig) -> Result<Projection, WatchError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -153,7 +186,7 @@ pub fn run(cfg: &WatchConfig) -> Result<Projection, String> {
 const MAX_PASSES: usize = 8;
 
 /// Deterministic variant of [`run`] for tests.
-pub fn run_at(cfg: &WatchConfig, now: u64) -> Result<Projection, String> {
+pub fn run_at(cfg: &WatchConfig, now: u64) -> Result<Projection, WatchError> {
     run_at_with_hook(cfg, now, |_| {})
 }
 
@@ -163,11 +196,11 @@ pub(crate) fn run_at_with_hook<F>(
     cfg: &WatchConfig,
     now: u64,
     mut after_write: F,
-) -> Result<Projection, String>
+) -> Result<Projection, WatchError>
 where
     F: FnMut(usize),
 {
-    cfg.validate()?;
+    cfg.validate().map_err(WatchError::Permanent)?;
     let pre_watch_at = read_optional::<WatchFile>(&cfg.watch).map(|old| old.at);
     let mut any_watch_changed = false;
     let mut any_notices_changed = false;
@@ -181,10 +214,15 @@ where
             Err(e) => {
                 // Retry if inputs mutated mid-read; fail closed immediately on
                 // static corrupt/unreadable inputs.
-                if pass + 1 < MAX_PASSES && input_fingerprint(cfg) != before {
-                    continue;
+                if input_fingerprint(cfg) != before {
+                    if pass + 1 < MAX_PASSES {
+                        continue;
+                    }
+                    return Err(WatchError::Unstabilized(format!(
+                        "watched inputs kept changing while reading across {MAX_PASSES} passes: {e}"
+                    )));
                 }
-                return Err(e);
+                return Err(WatchError::Permanent(e));
             }
         };
         let prev_watch = read_optional::<WatchFile>(&cfg.watch);
@@ -200,9 +238,9 @@ where
 
         // Always refresh `watch.json` so its `at` timestamp stays current for
         // `staleMinutes` monitoring.
-        write_public_json(&cfg.watch, &watch)?;
+        write_public_json(&cfg.watch, &watch).map_err(WatchError::Permanent)?;
         if notices_changed || !cfg.owner_notices.exists() {
-            write_public_json(&cfg.owner_notices, &notices)?;
+            write_public_json(&cfg.owner_notices, &notices).map_err(WatchError::Permanent)?;
         }
         last = Some((watch, notices));
 
@@ -223,9 +261,9 @@ where
         eprintln!("burrow-landing watch: couldn't kick {url}: {e}");
     }
     if !stabilized {
-        return Err(format!(
+        return Err(WatchError::Unstabilized(format!(
             "watched inputs kept changing across {MAX_PASSES} projection passes; rerun required"
-        ));
+        )));
     }
     Ok(Projection {
         watch,
@@ -235,12 +273,19 @@ where
     })
 }
 
-/// Fingerprint of every input `burrow-landing watch` reads or triggers on
-/// (`events.json`, `machine.pause`, settings, overlay, landing record, and
-/// each `conaryd`-held repo's `open`, `pause`, PR records, job files, and
-/// flow config). Hashing both metadata and file contents avoids missing
-/// same-timestamp or same-size rewrites.
-fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
+/// Minimal view of `flow/<owner>/<repo>/open` for O(live) fingerprinting.
+#[derive(Deserialize)]
+struct OpenPrs {
+    #[serde(default)]
+    prs: Vec<u64>,
+}
+
+/// Fingerprint of the O(live) inputs `burrow-landing watch` reads or triggers on
+/// (`events.json`, `machine.pause`, settings, overlay, landing record, and each
+/// `conaryd`-held repo's `open`, `pause`, flow config, open PR records listed
+/// in `open`, and live job files referenced by those open PR records). Retained
+/// closed-PR and historical job files outside `open` are never scanned or read.
+pub(crate) fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hash_file(&mut hasher, "settings", &cfg.settings);
     hash_file(&mut hasher, "events", &cfg.data.join("events.json"));
@@ -273,7 +318,8 @@ fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
 fn hash_repo_inputs(hasher: &mut Sha256, cfg: &WatchConfig, repo: &Repo) {
     let canon = repo.canonical();
     let dir = cfg.data.join("flow").join(&canon);
-    hash_file(hasher, &format!("repo:{canon}:open"), &dir.join("open"));
+    let open_path = dir.join("open");
+    hash_file(hasher, &format!("repo:{canon}:open"), &open_path);
     hash_file(hasher, &format!("repo:{canon}:pause"), &dir.join("pause"));
     if let Some(flow_dir) = &cfg.flow_configs {
         hash_file(
@@ -282,19 +328,34 @@ fn hash_repo_inputs(hasher: &mut Sha256, cfg: &WatchConfig, repo: &Repo) {
             &flow_dir.join(format!("{canon}.json")),
         );
     }
-    if let Ok(entries) = fs::read_dir(&dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".json") || name.ends_with(".job"))
-            .collect();
-        names.sort();
-        for name in names {
-            hash_file(
-                hasher,
-                &format!("repo:{canon}:file:{name}"),
-                &dir.join(&name),
-            );
+    let Ok(open_bytes) = fs::read(&open_path) else {
+        return;
+    };
+    let Ok(open) = serde_json::from_slice::<OpenPrs>(&open_bytes) else {
+        return;
+    };
+    let mut prs = open.prs;
+    prs.sort_unstable();
+    prs.dedup();
+    for pr in prs {
+        hash_file(
+            hasher,
+            &format!("repo:{canon}:pr:{pr}"),
+            &dir.join(format!("{pr}.json")),
+        );
+        if let Ok(rec) = Data::read(&cfg.data, repo, pr) {
+            for (idx, work) in rec.jobs.iter().enumerate() {
+                hash_file(
+                    hasher,
+                    &format!("repo:{canon}:pr:{pr}:job:{idx}"),
+                    &work.path,
+                );
+                hash_file(
+                    hasher,
+                    &format!("repo:{canon}:pr:{pr}:wait:{idx}"),
+                    &work.path.with_extension("wait"),
+                );
+            }
         }
     }
 }

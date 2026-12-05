@@ -44,13 +44,18 @@ fn check_watch(config: &str) -> ExitCode {
 }
 
 fn run_watch(config: &str) -> ExitCode {
-    match read_cfg::<burrow_landing::watch::WatchConfig>(config)
-        .and_then(|c| burrow_landing::watch::run(&c))
-    {
+    let cfg = match read_cfg::<burrow_landing::watch::WatchConfig>(config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("burrow-landing watch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match burrow_landing::watch::run(&cfg) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("burrow-landing watch: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(e.exit_code())
         }
     }
 }

@@ -15,7 +15,7 @@ use conary_github::flow::{
 };
 
 use crate::kick::{KickConfig, Outcome};
-use crate::watch::{WatchConfig, WatchFile, project, run_at};
+use crate::watch::{UNSTABILIZED_EXIT_CODE, WatchConfig, WatchError, WatchFile, project, run_at};
 
 const NOW: u64 = 1_800_000_000;
 
@@ -507,7 +507,11 @@ fn unreadable_pause_file_fails_closed_without_clobbering_watch_file() {
         serde_json::from_slice(&fs::read(&fx.watch_cfg.watch).unwrap()).unwrap();
 
     fs::write(fx.repo_dir("sam/app").join("pause"), "{corrupt").unwrap();
-    assert!(run_at(&fx.watch_cfg, NOW + 60).is_err());
+    let err = run_at(&fx.watch_cfg, NOW + 60).expect_err("corrupt pause must fail closed");
+    assert!(
+        matches!(err, WatchError::Permanent(_)) && err.exit_code() == 1,
+        "permanent decode failure must exit 1, not UNSTABILIZED_EXIT_CODE: {err:?}"
+    );
     let after: WatchFile = serde_json::from_slice(&fs::read(&fx.watch_cfg.watch).unwrap()).unwrap();
     assert_eq!(before, after);
 }
@@ -712,7 +716,11 @@ fn unstabilized_inputs_past_max_passes_return_err_after_kicking_once() {
     .expect_err("exhausting MAX_PASSES without stabilizing must return Err");
 
     assert_eq!(passes, 8);
-    assert!(err.contains("8 projection passes"), "{err}");
+    assert!(
+        matches!(err, WatchError::Unstabilized(_)) && err.exit_code() == UNSTABILIZED_EXIT_CODE,
+        "exhaustion must return WatchError::Unstabilized (exit 75): {err:?}"
+    );
+    assert!(err.to_string().contains("8 projection passes"), "{err}");
     assert_eq!(
         kicks.lock().unwrap().len(),
         1,
@@ -754,4 +762,52 @@ fn refreshing_watch_at_with_unchanged_items_and_notices_kicks_watchdog() {
         2,
         "advancing watch.at must kick watchdog even when items and notices are unchanged"
     );
+}
+
+#[test]
+fn closed_pr_and_old_job_files_do_not_churn_watch_fingerprint() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let repo_dir = fx.repo_dir("sam/app");
+    fx.write_open("sam/app", NOW - 30, &[11]);
+    fx.write_pr(
+        "sam/app",
+        11,
+        &waiting_record(
+            "head11",
+            Stage::Review,
+            Some(WaitOn::Steward),
+            "Waiting on reviewer",
+            NOW - 3_600,
+            NOW - 60,
+            false,
+        ),
+    );
+    // Retained historical closed-PR record and old job file outside `open`.
+    fx.write_pr("sam/app", 99, &queued_record("closed-head", NOW - 90_000));
+    fs::write(repo_dir.join("99-1.job"), r#"{"old":true}"#).unwrap();
+
+    let fp_before = crate::watch::input_fingerprint(&fx.watch_cfg);
+    let mut passes = 0usize;
+    let out = crate::watch::run_at_with_hook(&fx.watch_cfg, NOW, |pass| {
+        passes += 1;
+        if pass == 0 {
+            // Mutate retained historical files outside `open` mid-pass.
+            fx.write_pr("sam/app", 99, &queued_record("closed-head-2", NOW - 80_000));
+            fs::write(repo_dir.join("99-1.job"), r#"{"old":"mutated"}"#).unwrap();
+            fs::write(repo_dir.join("98-2.job"), r#"{"extra":"old"}"#).unwrap();
+        }
+    })
+    .unwrap();
+    let fp_after = crate::watch::input_fingerprint(&fx.watch_cfg);
+
+    assert_eq!(
+        fp_before, fp_after,
+        "historical closed-PR and old job files outside `open` must not affect input fingerprint"
+    );
+    assert_eq!(
+        passes, 1,
+        "mutating closed-PR / old job files must not trigger a watch re-read"
+    );
+    assert!(out.watch.items.contains_key("sam/app#11"));
+    assert!(!out.watch.items.contains_key("sam/app#99"));
 }

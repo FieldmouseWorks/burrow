@@ -60,9 +60,13 @@ let
         || on.systemd.services."conary-flow-watch@".burrow.pipeline.layer != "train"
         || on.systemd.paths.conary-flow-watch.burrow.pipeline.layer != "train"
       then "conary-flow-watch units are not in train pipeline layer" else null)
-    (if (on.systemd.services.conary-flow-watch.serviceConfig.Restart or null) != "on-failure"
-        || (on.systemd.services.conary-flow-watch.serviceConfig.RestartSec or null) == null
-      then "conary-flow-watch must restart on-failure with RestartSec for unstabilized runs" else null)
+    (let sc = on.systemd.services.conary-flow-watch.serviceConfig; in
+      if (sc.Restart or null) != "no"
+        || (sc.RestartForceExitStatus or null) != [ 75 ]
+        || (sc.RestartSec or null) == null
+        || (sc.RestartSteps or null) == null
+        || (sc.RestartMaxDelaySec or null) == null
+      then "conary-flow-watch must force-restart only on exit 75 with backoff" else null)
   ];
 in
 pkgs.runCommand "ledger-flow-watch-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
@@ -75,5 +79,9 @@ pkgs.runCommand "ledger-flow-watch-check" { nativeBuildInputs = [ pkgs.jq ]; } '
   jq -e --arg watch "${watchFile}" --arg notices "${noticesFile}" \
     '.watch == $watch and .ownerNotices == $notices and .kickHandler == "conary-flow"' ${watchCfgPath} >/dev/null \
     || fail "generated watch config missing expected paths"
+  printf '{malformed' > "$TMPDIR/bad-watch.json"
+  rc=0
+  ${landingBin} watch "$TMPDIR/bad-watch.json" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 1 ] || fail "burrow-landing watch must exit 1 on malformed input (got $rc)"
   touch $out
 ''
