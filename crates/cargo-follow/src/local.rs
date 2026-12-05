@@ -19,13 +19,15 @@
 //!   on, gives a fetch up once its remote has sent nothing for
 //!   [`Bounds::stall`], and is killed, process group and all, at its bound:
 //!   [`Bounds::fetch`] for a fetch, [`Bounds::local`] for the rest. The
-//!   maintenance git runs after a fetch runs in its foreground, inside that
-//!   bound and the lock, never detached past them.
+//!   maintenance git runs after a fetch (its own, or one cargo starts) runs
+//!   in its foreground, inside that bound and the lock, never detached past
+//!   them.
 //! - **What a killed git left, cleared.** Under the lock no git runs in the
 //!   clone, so the `.lock` files and half-written packs in its git dir are a
 //!   killed one's: they're deleted before any git runs, so one killed
 //!   checkout or fetch never stops every pass after it.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -67,11 +69,21 @@ impl Default for Bounds {
     }
 }
 
-/// `cmd`, with no terminal to ask on and its fetches' stall bound (the
-/// environment's `http.lowSpeedLimit` and `http.lowSpeedTime`, so a git
-/// cargo starts has them too), its process group killed at `within`: how
-/// it ended, whatever that was.
+/// The config every git a bounded program starts reads, from its
+/// environment: the maintenance a fetch runs after it (git's own `gc
+/// --auto` or `maintenance run --auto`, its or cargo's) in its foreground,
+/// inside the fetch's bound and the clone's lock, never detached past them.
+const GIT_CONFIG: [(&str, &str); 2] = [
+    ("maintenance.autoDetach", "false"),
+    ("gc.autoDetach", "false"),
+];
+
+/// `cmd`, with no terminal to ask on, its fetches' stall bound (the
+/// environment's `http.lowSpeedLimit` and `http.lowSpeedTime`) and
+/// [`GIT_CONFIG`], so a git cargo starts has them too, its process group
+/// killed at `within`: how it ended, whatever that was.
 fn bounded(cmd: &mut Command, bounds: &Bounds, within: Duration) -> Result<Output, String> {
+    git_config(cmd, &GIT_CONFIG)?;
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env(
@@ -79,6 +91,30 @@ fn bounded(cmd: &mut Command, bounds: &Bounds, within: Duration) -> Result<Outpu
             bounds.stall.as_secs().max(1).to_string(),
         );
     burrow_process::output(cmd, None, Instant::now() + within, OUTPUT_MAX)
+}
+
+/// `pairs` added to the config `cmd` gives every git it starts in its
+/// environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_N`, `GIT_CONFIG_VALUE_N`),
+/// after what it gives already, its own or this process's: the machine's
+/// App gives its credential helper so, and keeps it.
+fn git_config(cmd: &mut Command, pairs: &[(&str, &str)]) -> Result<(), String> {
+    let given = match cmd.get_envs().find(|(k, _)| *k == "GIT_CONFIG_COUNT") {
+        Some((_, v)) => v.map(OsStr::to_os_string),
+        None => std::env::var_os("GIT_CONFIG_COUNT"),
+    };
+    let count = match given.as_deref().map(OsStr::to_str) {
+        None | Some(Some("")) => 0,
+        Some(Some(n)) => n
+            .parse::<usize>()
+            .map_err(|_| format!("GIT_CONFIG_COUNT={n:?} isn't a count"))?,
+        Some(None) => return Err("GIT_CONFIG_COUNT isn't a count".into()),
+    };
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", count + i), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", count + i), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (count + pairs.len()).to_string());
+    Ok(())
 }
 
 /// git in one repo.
@@ -125,18 +161,9 @@ impl Git {
 
     /// `revs` fetched from `url`, given up once it hears nothing for
     /// [`Bounds::stall`] and killed at [`Bounds::fetch`], the maintenance
-    /// after it included.
+    /// after it ([`GIT_CONFIG`]) included.
     fn fetch(&self, url: &str, revs: &[&str]) -> Result<(), String> {
-        let mut args = vec![
-            "-c",
-            "maintenance.autoDetach=false",
-            "-c",
-            "gc.autoDetach=false",
-            "fetch",
-            "-q",
-            "--no-tags",
-            url,
-        ];
+        let mut args = vec!["fetch", "-q", "--no-tags", url];
         args.extend_from_slice(revs);
         self.checked(&args, self.bounds.fetch).map(drop)
     }
@@ -446,7 +473,7 @@ impl Local for Work {
             let text =
                 manifest::moved(&text, follow, head).map_err(|e| format!("{manifest}: {e}"))?;
             fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-            cargo_update(&git.dir, &path, &cargo_home, &git.bounds)?;
+            cargo_update(&mut update_lock(&git.dir, &path, &cargo_home), &git.bounds)?;
             let status = git.run(&["status", "--porcelain", "-z", "--untracked-files=no"])?;
             let mut changed = Vec::new();
             for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -465,15 +492,10 @@ impl Local for Work {
     }
 }
 
-/// The lock file brought to the manifest as Renovate's cargo manager does
-/// after it edits one: the workspace's own dependencies re-resolved, nothing
-/// else updated. It fetches (through git), so it's bounded as a fetch is.
-fn cargo_update(
-    dir: &Path,
-    manifest: &Path,
-    cargo_home: &Path,
-    bounds: &Bounds,
-) -> Result<(), String> {
+/// The cargo that brings the lock file to the manifest as Renovate's cargo
+/// manager does after it edits one: the workspace's own dependencies
+/// re-resolved, nothing else updated.
+fn update_lock(dir: &Path, manifest: &Path, cargo_home: &Path) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args([
         "update",
@@ -485,12 +507,21 @@ fn cargo_update(
     .arg(manifest)
     .current_dir(dir)
     .env("CARGO_HOME", cargo_home);
-    let out = bounded(&mut cmd, bounds, bounds.fetch)
-        .map_err(|why| format!("cargo update in {}: {why}", dir.display()))?;
+    cmd
+}
+
+/// [`update_lock`]'s cargo run. It fetches (through git), so it's bounded
+/// as a fetch is, and the git it fetches through as [`bounded`] bounds any.
+fn cargo_update(cmd: &mut Command, bounds: &Bounds) -> Result<(), String> {
+    let at = cmd
+        .get_current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    let out =
+        bounded(cmd, bounds, bounds.fetch).map_err(|why| format!("cargo update in {at}: {why}"))?;
     if !out.status.success() {
         return Err(format!(
-            "cargo update in {}: {}",
-            dir.display(),
+            "cargo update in {at}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }

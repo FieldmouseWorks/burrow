@@ -1,5 +1,6 @@
 use super::*;
 use crate::manifest::Rules;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Barrier, mpsc};
@@ -457,4 +458,115 @@ fn a_repo_that_isnt_owner_name_has_no_clone() {
         .unwrap_err();
     assert!(err.contains("OWNER/NAME"), "{err}");
     assert!(!fx.root().exists());
+}
+
+#[test]
+fn the_git_cargo_fetches_through_runs_its_maintenance_in_the_foreground() {
+    let dir = tempfile::tempdir().unwrap();
+    // A crate in a git repo, and a crate that depends on it at a rev, by its
+    // URL: cargo fetches it with git, as the bump's cargo does an upstream.
+    let dep = dir.path().join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    sh(&dep, &["init", "-q"]);
+    let rev = commit(
+        &dep,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", ""),
+        ],
+    );
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join("src")).unwrap();
+    fs::write(home.join("src/lib.rs"), "").unwrap();
+    let manifest = home.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[package]\nname = \"home\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\ndep = {{ git = \"file://{}\", rev = \"{rev}\" }}\n",
+            dep.display()
+        ),
+    )
+    .unwrap();
+    // Every git cargo starts writes what it ran and the config it read; and
+    // cargo may fetch, whatever the build running the test says.
+    let trace = dir.path().join("trace.json");
+    let mut cmd = update_lock(&home, &manifest, &dir.path().join("cargo-home"));
+    cmd.env("GIT_TRACE2_EVENT", &trace)
+        .env(
+            "GIT_TRACE2_CONFIG_PARAMS",
+            "maintenance.autoDetach,gc.autoDetach",
+        )
+        .env("CARGO_NET_OFFLINE", "false");
+    cargo_update(&mut cmd, &Bounds::default()).unwrap();
+    assert!(home.join("Cargo.lock").is_file());
+    // Each git process: what it ran, and the config it read.
+    let mut ran: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut read: BTreeMap<(String, String), String> = BTreeMap::new();
+    for line in fs::read_to_string(&trace).unwrap().lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        let sid = event["sid"].as_str().unwrap_or_default().to_owned();
+        let text = |key: &str| event[key].as_str().unwrap_or_default().to_owned();
+        match event["event"].as_str() {
+            Some("start") => {
+                let argv = event["argv"].as_array().into_iter().flatten();
+                ran.insert(
+                    sid,
+                    argv.filter_map(|a| a.as_str().map(str::to_owned)).collect(),
+                );
+            }
+            Some("def_param") => {
+                read.insert((sid, text("param")), text("value"));
+            }
+            _ => {}
+        }
+    }
+    let named = |argv: &[String], word: &str| argv.iter().any(|a| a == word);
+    let fetches: Vec<_> = ran
+        .iter()
+        .filter(|(_, argv)| named(argv, "fetch") || named(argv, "maintenance") || named(argv, "gc"))
+        .collect();
+    assert!(
+        fetches.iter().any(|(_, argv)| named(argv, "fetch")),
+        "cargo fetched with git: {ran:?}"
+    );
+    for (sid, argv) in fetches {
+        for key in ["maintenance.autodetach", "gc.autodetach"] {
+            assert_eq!(
+                read.get(&(sid.clone(), key.to_owned())).map(String::as_str),
+                Some("false"),
+                "{argv:?} read {key} as {read:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_config_a_bounded_program_gives_its_git_comes_after_what_it_was_given() {
+    // As the machine's App gives its credential helper: what the
+    // environment already gives every git stays, and this comes after it.
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        "git config --get user.name; git config --get maintenance.autoDetach; \
+         git config --get gc.autoDetach",
+    ])
+    .env("GIT_CONFIG_COUNT", "1")
+    .env("GIT_CONFIG_KEY_0", "user.name")
+    .env("GIT_CONFIG_VALUE_0", "kept");
+    let out = bounded(&mut cmd, &Bounds::default(), Duration::from_secs(20)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "kept\nfalse\nfalse\n");
+    // A count git couldn't read is refused, not counted over.
+    let mut cmd = Command::new("true");
+    cmd.env("GIT_CONFIG_COUNT", "many");
+    let err = bounded(&mut cmd, &Bounds::default(), Duration::from_secs(20)).unwrap_err();
+    assert!(err.contains("isn't a count"), "{err}");
 }
