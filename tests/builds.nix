@@ -49,7 +49,7 @@ let
         got += more
     print(got.split(b"\r\n")[0].decode())
   '';
-  # A client that sends its whole body before it reads, as burrow-keep
+  # A client that sends its whole body before it reads, as burrow-keep-upload
   # does: a MiB a second for longer than nginx lingers by default. Its
   # answer's status line, or a reset.
   sendsAll = pkgs.writeText "sends-all.py" ''

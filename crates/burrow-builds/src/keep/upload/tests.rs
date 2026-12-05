@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use burrow_builds::door::{self, Config};
-use burrow_builds::{Key, Store as Cache, audience};
 use sha2::{Digest, Sha256};
 
+use super::super::{Info, Store, picked};
 use super::{BATCH, Dump, Http, Nars, Sent, batches, nix_hash, ordered, upload_in};
-use crate::{Info, Store, picked};
+use crate::door::{self, Config};
+use crate::{Key, Store as Cache, audience};
 
 fn sp(name: &str) -> String {
     format!("/nix/store/{name}")
@@ -121,7 +121,7 @@ fn batches_stay_under_their_bytes_in_order() {
         sizes
             .iter()
             .enumerate()
-            .map(|(i, &n)| burrow_builds::Entry {
+            .map(|(i, &n)| crate::Entry {
                 path: sp(&name(char::from(b'a' + i as u8), "x")),
                 nar_hash: String::new(),
                 nar_size: n,
@@ -130,7 +130,7 @@ fn batches_stay_under_their_bytes_in_order() {
             })
             .collect::<Vec<_>>()
     };
-    let sizes = |b: Vec<Vec<burrow_builds::Entry>>| -> Vec<Vec<u64>> {
+    let sizes = |b: Vec<Vec<crate::Entry>>| -> Vec<Vec<u64>> {
         b.iter()
             .map(|b| b.iter().map(|e| e.nar_size).collect())
             .collect()
@@ -370,7 +370,7 @@ fn an_admitted_run_writes_what_it_built_and_nothing_else() {
     let asked = m.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert_ne!(asked[0], asked[1]);
-    assert!(asked.iter().all(|a| a.starts_with(burrow_builds::AUDIENCE)));
+    assert!(asked.iter().all(|a| a.starts_with(crate::AUDIENCE)));
     assert_eq!(m.checked(), asked, "the door checked another audience");
     // The narinfo the store wrote is signed, and its NAR is the path's.
     let app = sp(&name('b', "app"));
@@ -387,7 +387,7 @@ fn an_admitted_run_writes_what_it_built_and_nothing_else() {
             .iter()
             .map(|p| super::entry(&run.store, p).unwrap())
             .collect();
-        serde_json::to_vec(&burrow_builds::Manifest { paths: entries }).unwrap()
+        serde_json::to_vec(&crate::Manifest { paths: entries }).unwrap()
     };
     let all = ordered(&run.store, &picked(&run.store));
     assert_eq!(asked[1], audience(&manifest(&all[1..])));
@@ -511,7 +511,7 @@ fn a_dump_is_the_nar_path_info_hashes() {
     );
     let nar = nar.stdout;
     let want = nix_hash(sri).unwrap();
-    let got = format!("sha256:{}", burrow_builds::nix32(&Sha256::digest(&nar)));
+    let got = format!("sha256:{}", crate::nix32(&Sha256::digest(&nar)));
     assert_eq!(got, want);
     // And Dump, on a path the machine's store has, ends cleanly; on one it
     // hasn't, fails rather than end short.

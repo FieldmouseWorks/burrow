@@ -22,10 +22,10 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use burrow_builds::{Entry, Manifest, audience, nix32};
 use serde_json::Value;
 
-use crate::{Store, picked};
+use super::{Store, picked};
+use crate::{Entry, Manifest, audience, nix32};
 
 /// The most bytes of NARs one upload carries, so that one sent at a few
 /// MB/s still reaches the door inside its token's five minutes.
@@ -322,7 +322,7 @@ impl Http {
 
 impl Door for Http {
     fn holds(&self, path: &str) -> Result<bool, String> {
-        let hash = burrow_builds::hash_part(path)?;
+        let hash = crate::hash_part(path)?;
         let r = self
             .agent
             .head(&format!("{}/{hash}.narinfo", self.url))

@@ -1,5 +1,6 @@
 //! Work completion events retry queued trials; the daily timer is a backstop.
-use crate::{Broke, Config};
+use super::{Config, ops};
+use crate::Broke;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -41,7 +42,7 @@ pub fn run(cfg: &Config) -> Result<u8, Broke> {
     Err(Broke(format!("journalctl stopped following: {status}")))
 }
 fn kick(cfg: &Config) -> Result<(), Broke> {
-    if !cfg.state.join(crate::boot::TRIAL).exists() || crate::boot::rebooting(cfg) {
+    if !cfg.state.join(ops::TRIAL).exists() || ops::rebooting(cfg) {
         return Ok(());
     }
     let status = Command::new(&cfg.tools.systemctl)

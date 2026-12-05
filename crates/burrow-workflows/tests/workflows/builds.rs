@@ -292,10 +292,10 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
     );
     assert_eq!(
         script(write),
-        "cargo build --release --locked --quiet -p burrow-keep --bin burrow-keep-upload\n\
+        "cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload\n\
          \"$CARGO_TARGET_DIR/release/burrow-keep-upload\" \"$BUILDS\"\n"
     );
-    assert!(repo_file("crates/burrow-keep/src/bin/burrow-keep-upload.rs").is_file());
+    assert!(repo_file("crates/burrow-builds/src/bin/burrow-keep-upload.rs").is_file());
 }
 
 /// When the store is unreachable (or does not answer as a Nix binary cache),
