@@ -464,10 +464,15 @@ pub fn inputs(cfg: &Config) -> Result<Vec<Option<Vec<u8>>>, String> {
     Ok(inputs)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+pub mod kick;
+pub mod watch;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watch_tests;

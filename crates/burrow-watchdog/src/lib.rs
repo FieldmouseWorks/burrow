@@ -79,6 +79,7 @@ pub mod config;
 pub mod degradations;
 pub mod hold;
 pub mod ladder;
+pub mod owner;
 pub mod rule;
 pub mod state;
 pub mod watch;

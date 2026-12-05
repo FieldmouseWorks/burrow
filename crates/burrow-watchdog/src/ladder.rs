@@ -30,6 +30,8 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         mut resting,
         withdraw,
         limit,
+        owner_notices,
+        closing_owner_notices,
     } = load(dir, "state.json")?;
     // A hold #428's watchdog kept for itself: proj's, machine-wide, now.
     // Kept to hand over again if proj didn't take it.
@@ -361,18 +363,22 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     {
         world.kick(steward);
     }
-    save(
-        dir,
-        "state.json",
-        &State {
-            stalls,
-            missing,
-            closing,
-            resting,
-            withdraw: Some(withdraw),
-            limit,
-        },
-    )?;
+    let mut next_state = State {
+        stalls,
+        missing,
+        closing,
+        resting,
+        withdraw: Some(withdraw),
+        limit,
+        owner_notices,
+        closing_owner_notices,
+    };
+    let (owner_digest, owner_wakes) = crate::owner::sync(cfg, world, &mut next_state, now);
+    wakes.extend(owner_wakes);
+    if !cfg.owner_notices.is_empty() || !owner_digest.is_empty() {
+        save(dir, "owner-notices.json", &owner_digest)?;
+    }
+    save(dir, "state.json", &next_state)?;
     let wake = match wakes.into_iter().reduce(f64::min) {
         Some(at) => json!({"": at}),
         None => json!({}),
@@ -625,6 +631,7 @@ pub fn status(cfg: &Config, now: f64) -> String {
             st.item.phase
         ));
     }
+    out.extend(crate::owner::status_lines(&saved));
     out.join("\n")
 }
 
@@ -697,6 +704,7 @@ mod tests {
                     stale: None,
                 },
             )]),
+            owner_notices: BTreeMap::new(),
             proj: PathBuf::from("/nonexistent/proj"),
             project: "homelab".into(),
             job_timeout: 60,
