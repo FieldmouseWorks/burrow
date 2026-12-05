@@ -4,12 +4,18 @@ mod build;
 mod builds;
 mod flaky;
 mod gate;
+mod join;
+mod leg;
 mod memory;
 mod negative;
 mod plan;
 mod planner;
 mod reserve;
+mod result;
+#[cfg(test)]
+mod result_tests;
 mod reuse;
+mod single;
 mod snapshot;
 mod source;
 mod verdict;
@@ -293,6 +299,57 @@ fn worker_config(caller: &str, writes: bool) -> String {
     }
     c
 }
+fn run_subcommand(mode: &str, args: &[String]) -> Option<i32> {
+    let status_bool = |label: &str, res: Result<bool>| match res {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            eprintln!("{label}: {e}");
+            1
+        }
+    };
+    let status_unit = |label: &str, res: Result<()>| match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{label}: {e}");
+            1
+        }
+    };
+    match mode {
+        "plan" => Some(status_unit("plan", planner::cli(args))),
+        "leg" => Some(status_bool("leg", leg::cli(args))),
+        "join" => Some(status_bool("join", join::cli(args))),
+        "run" => Some(status_bool("run", single::cli(args))),
+        "summary" => Some(status_unit("summary", result::summary_cli(args))),
+        "predicate" => Some(status_unit("predicate", result::predicate_cli(args))),
+        _ => None,
+    }
+}
+
+fn run_worker(args: &[String]) -> i32 {
+    let kind = args.first().map(String::as_str);
+    if kind == Some("leg") {
+        return leg::worker_cli(&args[1..]);
+    }
+    if kind == Some("shared") {
+        return leg::shared_worker_cli(&args[1..]);
+    }
+    builds::announce_bootstrap_drop();
+    let result = match kind {
+        Some("gate") => return verdict::worker(gate::gate()),
+        Some("negative") => negative::negative(),
+        _ => Err(err("expected gate, negative, leg, or shared")),
+    };
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     // A child performs the work so its stdout and stderr share one pipe, as
@@ -321,33 +378,15 @@ fn main() {
             }
         }
     }
-    if mode == "plan" {
-        let args: Vec<String> = env::args().skip(2).collect();
-        if let Err(e) = planner::cli(&args) {
-            eprintln!("plan: {e}");
-            std::process::exit(1);
-        }
-        return;
+    let rest: Vec<String> = env::args().skip(2).collect();
+    if let Some(code) = run_subcommand(&mode, &rest) {
+        std::process::exit(code);
     }
     if mode == "--worker" {
-        builds::announce_bootstrap_drop();
-        let result = match env::args().nth(2).as_deref() {
-            Some("gate") => std::process::exit(verdict::worker(gate::gate())),
-            Some("negative") => negative::negative(),
-            _ => Err(err("expected gate or negative")),
-        };
-        match result {
-            Ok(true) => (),
-            Ok(false) => std::process::exit(1),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        std::process::exit(run_worker(&rest));
     }
     if mode != "gate" && mode != "negative" {
-        eprintln!("expected gate or negative");
+        eprintln!("expected gate, negative, reuse, plan, leg, join, run, summary, or predicate");
         std::process::exit(1);
     }
     let gate = mode == "gate";

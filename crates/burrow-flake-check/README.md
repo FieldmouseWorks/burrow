@@ -321,3 +321,34 @@ without GitHub or workflow YAML:
 - Emits canonical sorted-key JSON (`burrow-flake-plan/v1`, to `--out` or
   stdout) and its SHA-256 plan digest (`--digest-out` or summary output) so
   downstream legs and join can verify derivations and tree identity.
+
+## Build-only legs, join, unified result file, and single-job mode
+
+- **`burrow-flake-check leg`** (`src/leg.rs`) verifies `--plan` against
+  `--plan-digest` (and optional `--tree`), failing immediately on any mismatch
+  before invoking Nix. It evaluates nothing and builds only its assigned
+  derivations, preserving `heavy` slots, `flaky` retries and JSONL reporting,
+  `max-silent-time`, optional per-build `timeout`, and the whole-leg deadline
+  (`--run-timeout`), writing a leg result record (`burrow-flake-leg/v1`) with
+  per-check `built`/`failed`/`flaked` status, duration, cold derivations,
+  optional runner queue wait, start/end free disk, and the leg log.
+- **`burrow-flake-check join`** (`src/join.rs`) verifies the plan digest and
+  confirms every planned build has a result on the plan's tree and plan digest
+  (failing if any planned build is missing or any leg ran another tree or
+  plan), writing the run's single unified result file
+  (`burrow-flake-result/v1`, `src/result.rs`) containing the tree, gate
+  identity, per-output and total `plan` evaluation time kept separate from
+  build time and runner queue wait, each check's outcome (`cached` with
+  `cache_source` and `built_by`, `built`, `failed`, `flaked`, or `skipped`),
+  cold derivations, and per-job start/end free disk.
+- **`burrow-flake-check summary`** and **`burrow-flake-check predicate`**
+  (`src/result.rs`) render the GitHub step summary and the Conary v1
+  attestation predicate (byte-for-byte identical to `flake-check.yml`'s
+  `predicate.json` and single-line statement across `pass`, `fail`, `error`,
+  evaluated `checks` on pass, skipped checks, commit/revision subjects, and
+  `gate` identity) directly from the unified result file.
+- **`burrow-flake-check run`** (`src/single.rs`) runs `plan` (`max_legs = 1`),
+  shared cold builds, build-only leg execution (skipped when nothing needs
+  building), and `join` in one process for machine runners (`legs: 1`,
+  `install-nix: false`) and local `flake-gate`, writing the same unified result
+  file.
