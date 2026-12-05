@@ -324,3 +324,41 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
     assert!(!ok);
     assert_eq!(attempts, 1);
 }
+
+#[test]
+fn append_read_store_config_adds_url_and_key_without_write_settings() {
+    let active = vec!["https://cache.nixos.org".to_owned()];
+    let cfg = append_read_store_config(
+        "substituters = https://cache.nixos.org",
+        &active,
+        Some("https://builds.example/cache"),
+        Some("builds-1:AAAA"),
+    );
+    assert!(cfg.contains("extra-substituters = https://builds.example/cache"));
+    assert!(cfg.contains("extra-trusted-public-keys = builds-1:AAAA"));
+    assert!(!cfg.contains("accept-flake-config = false"));
+
+    // Already present (even with query params on active entry) -> no duplicate.
+    let active_with_store = vec![
+        "https://cache.nixos.org".to_owned(),
+        "https://builds.example/cache?priority=40".to_owned(),
+    ];
+    let deduped = append_read_store_config(
+        "substituters = https://cache.nixos.org",
+        &active_with_store,
+        Some("https://builds.example/cache"),
+        Some("builds-1:AAAA"),
+    );
+    assert!(!deduped.contains("extra-substituters ="));
+    assert!(deduped.contains("extra-trusted-public-keys = builds-1:AAAA"));
+
+    // Explicit query options not present verbatim -> preserved via extra-substituters.
+    let with_query = append_read_store_config(
+        "substituters = https://cache.nixos.org",
+        &["https://builds.example/cache".to_owned()],
+        Some("https://builds.example/cache?trusted=true"),
+        None,
+    );
+    assert!(with_query.contains("extra-substituters = https://builds.example/cache?trusted=true"));
+    assert!(!with_query.contains("extra-trusted-public-keys ="));
+}

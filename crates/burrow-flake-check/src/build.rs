@@ -194,53 +194,71 @@ pub fn gated(
     if checks.is_empty() {
         return Ok(true);
     }
-    struct Real<'a> {
-        link: Option<&'a Path>,
-        roots: &'a Path,
-        tries: usize,
+    super::flaky::build(flaky, checks, &mut RealNix::new(link, roots))
+}
+
+/// Like [`gated`], additionally returning each check's built/failed/flaked
+/// outcome, attempt count, and measured build duration.
+pub fn gated_detailed(
+    flaky: Option<&super::flaky::Flaky>,
+    link: Option<&Path>,
+    checks: &[super::flaky::Check],
+    roots: &Path,
+) -> Result<(bool, Vec<super::flaky::CheckBuildRecord>)> {
+    if checks.is_empty() {
+        return Ok((true, Vec::new()));
     }
-    impl super::flaky::Nix for Real<'_> {
-        fn build(&mut self, targets: &[String]) -> Result<bool> {
-            self.tries += 1;
-            if self.tries == 1 {
-                return self::checks(self.link, targets, self.roots);
-            }
-            let link = self
-                .link
-                .map(|p| PathBuf::from(format!("{}-again-{}", s(p), self.tries)));
-            built(link.as_deref(), targets, self.roots)
-        }
-        fn pending(&mut self, target: &str) -> Result<Vec<String>> {
-            let mut c = cmd(
-                "nix-store",
-                &["--realise", "--dry-run", target.trim_end_matches("^*")],
-            );
-            let cfg = super::builds::nix_config();
-            if !cfg.is_empty() {
-                c.env("NIX_CONFIG", cfg);
-            }
-            let o = output(c)?;
-            if !o.status.success() {
-                return Err(err(String::from_utf8_lossy(&o.stderr).trim().to_owned()));
-            }
-            Ok(cold_drvs(&String::from_utf8_lossy(&o.stderr)))
-        }
-        fn log(&mut self, target: &str) -> Option<String> {
-            let mut c = cmd("nix", &["log", target.trim_end_matches("^*")]);
-            c.stdin(Stdio::null());
-            let o = output(c).ok().filter(|o| o.status.success())?;
-            Some(String::from_utf8_lossy(&o.stdout).into_owned())
-        }
-    }
-    super::flaky::build(
-        flaky,
-        checks,
-        &mut Real {
+    super::flaky::build_detailed(flaky, checks, &mut RealNix::new(link, roots))
+}
+
+struct RealNix<'a> {
+    link: Option<&'a Path>,
+    roots: &'a Path,
+    tries: usize,
+}
+
+impl<'a> RealNix<'a> {
+    fn new(link: Option<&'a Path>, roots: &'a Path) -> Self {
+        Self {
             link,
             roots,
             tries: 0,
-        },
-    )
+        }
+    }
+}
+
+impl super::flaky::Nix for RealNix<'_> {
+    fn build(&mut self, targets: &[String]) -> Result<bool> {
+        self.tries += 1;
+        if self.tries == 1 {
+            return self::checks(self.link, targets, self.roots);
+        }
+        let link = self
+            .link
+            .map(|p| PathBuf::from(format!("{}-again-{}", s(p), self.tries)));
+        built(link.as_deref(), targets, self.roots)
+    }
+    fn pending(&mut self, target: &str) -> Result<Vec<String>> {
+        let mut c = cmd(
+            "nix-store",
+            &["--realise", "--dry-run", target.trim_end_matches("^*")],
+        );
+        let cfg = super::builds::nix_config();
+        if !cfg.is_empty() {
+            c.env("NIX_CONFIG", cfg);
+        }
+        let o = output(c)?;
+        if !o.status.success() {
+            return Err(err(String::from_utf8_lossy(&o.stderr).trim().to_owned()));
+        }
+        Ok(cold_drvs(&String::from_utf8_lossy(&o.stderr)))
+    }
+    fn log(&mut self, target: &str) -> Option<String> {
+        let mut c = cmd("nix", &["log", target.trim_end_matches("^*")]);
+        c.stdin(Stdio::null());
+        let o = output(c).ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    }
 }
 /// Build them, those with VM tests in a heavy slot where there are slots.
 fn built(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<bool> {

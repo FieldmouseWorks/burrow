@@ -670,6 +670,7 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
         max_legs: inputs.max_legs,
         store: inputs.store,
         timing: inputs.timing,
+        disk: None,
         unknown_outputs,
         outputs,
         checks,

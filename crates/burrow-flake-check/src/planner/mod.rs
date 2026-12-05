@@ -33,6 +33,8 @@ pub struct GatePlan {
     pub max_legs: usize,
     pub store: StoreInfo,
     pub timing: PlanTiming,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<crate::result::DiskSpace>,
     pub unknown_outputs: Vec<String>,
     pub outputs: Vec<EvaluatedOutput>,
     pub checks: Vec<PlannedCheck>,
@@ -179,6 +181,7 @@ pub struct PlanOptions {
     pub digest_out: Option<PathBuf>,
     pub roots_dir: Option<PathBuf>,
     pub tree_override: Option<String>,
+    pub queue_wait_ms: Option<u64>,
 }
 
 /// Serialize `plan` into compact, recursively key-sorted canonical JSON bytes
@@ -270,6 +273,7 @@ struct CliOverrides {
     digest_out: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
     tree_override: Option<String>,
+    queue_wait_ms: Option<u64>,
 }
 
 fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
@@ -315,6 +319,10 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
                     return Err(err("--tree requires a non-empty value"));
                 }
                 cli.tree_override = Some(trimmed);
+            }
+            "--queue-wait-ms" => {
+                let v = next(&mut i, "--queue-wait-ms")?;
+                cli.queue_wait_ms = Some(crate::result::parse_u64(&v, "--queue-wait-ms")?);
             }
             other if other.starts_with('-') => return Err(err(format!("unknown flag {other:?}"))),
             positional if cli.flake == Path::new(".") => cli.flake = PathBuf::from(positional),
@@ -368,6 +376,11 @@ where
             .or_else(|| non_empty(env_var("BUILDS_PUBLIC_KEY")))
     });
 
+    let queue_wait_ms = match cli.queue_wait_ms {
+        Some(ms) => Some(ms),
+        None => crate::result::queue_wait_from_env(env_var)?,
+    };
+
     Ok(Some(PlanOptions {
         flake: cli.flake,
         system: cli.system,
@@ -379,6 +392,7 @@ where
         digest_out: cli.digest_out,
         roots_dir: cli.roots_dir,
         tree_override: cli.tree_override,
+        queue_wait_ms,
     }))
 }
 
@@ -395,7 +409,8 @@ Options:
   --out <PATH>              Write canonical JSON plan to PATH (default: stdout)
   --digest-out <PATH>       Write SHA-256 plan digest to PATH
   --roots-dir <PATH>        Keep GC roots for evaluated derivations in PATH
-  --tree <OID>              Explicit tree identity override"
+  --tree <OID>              Explicit tree identity override
+  --queue-wait-ms <MS>      Runner queue wait in milliseconds (default: BURROW_QUEUE_WAIT_MS)"
 }
 
 /// Execute `burrow-flake-check plan`, returning the canonical plan and digest.

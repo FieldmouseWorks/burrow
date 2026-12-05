@@ -463,14 +463,16 @@ pub fn gate() -> Result<bool> {
             "legs need eval-apart: without it, the gate is one nix flake check, which can't be split",
         ));
     }
+    // A second try for a flaky check (docs/CANON.md, "Flaky tests"; flaky.rs):
+    // load before TreeSource::enter() so relative FLAKY_EXPIRED/FLAKY_REPORT
+    // paths resolve against the caller's working directory.
+    let flaky = Flaky::from_env();
     // gate-reuse: Nix reads the commit of the tree alone (source.rs).
     let _source = if var("TREE_SOURCE") == "true" {
         Some(super::source::TreeSource::enter()?)
     } else {
         None
     };
-    // A second try for a flaky check (docs/CANON.md, "Flaky tests"; flaky.rs).
-    let flaky = Flaky::from_env();
     if var("APART") == "true" {
         apart(&var("SKIP"), legs, leg, flaky.as_ref())
     } else {
