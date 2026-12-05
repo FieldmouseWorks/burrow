@@ -1,8 +1,9 @@
 //! Nix source analyzer for `burrow-house role-policy`.
 //!
 //! Tracks enclosing attribute paths and `mkOption` scopes, rejecting hardcoded
-//! effort/model/role-engine pins while allowing `default = null;`,
-//! `example = ...;`, `types.enum [...]`, and runtime variable passthrough.
+//! effort/model/role-engine pins (including inside compound Nix expressions)
+//! while allowing `default = null;`, `example = ...;`, `types.enum [...]`, and
+//! runtime variable passthrough.
 
 use std::sync::LazyLock;
 
@@ -12,7 +13,7 @@ use super::nix_lex::{
     Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
 };
 use crate::policy::{
-    Finding, Kind, contains_model_id, is_engine_placeholder, is_model_placeholder,
+    Finding, Kind, contains_model_id, is_engine_placeholder, is_value_placeholder,
 };
 
 #[derive(Clone, Debug)]
@@ -126,7 +127,7 @@ fn walk_bindings(path: &str, body: &[Tok], scope: &Scope, out: &mut Vec<Finding>
             }
             continue;
         }
-        let Some((attr_segs, eq_idx, binding_line)) = parse_attrpath_eq(body, i) else {
+        let Some((attr_segs, eq_idx, _binding_line)) = parse_attrpath_eq(body, i) else {
             i += 1;
             continue;
         };
@@ -134,7 +135,7 @@ fn walk_bindings(path: &str, body: &[Tok], scope: &Scope, out: &mut Vec<Finding>
             break;
         };
         let rhs = &body[eq_idx + 1..semi];
-        check_binding(path, scope, &attr_segs, binding_line, rhs, out);
+        check_binding(path, scope, &attr_segs, rhs, out);
         i = semi + 1;
     }
 }
@@ -167,7 +168,6 @@ fn check_binding(
     path: &str,
     scope: &Scope,
     attr_segs: &[String],
-    line: usize,
     rhs: &[Tok],
     out: &mut Vec<Finding>,
 ) {
@@ -181,8 +181,12 @@ fn check_binding(
         return;
     }
 
-    if let Some(val) = single_plain_str(unwrapped) {
-        check_string_assignment(path, scope, &full_path, leaf, line, val, out);
+    if is_scalar_policy_target(scope, &full_path, leaf) {
+        let mut values = Vec::new();
+        collect_rhs_string_values(unwrapped, &[], 0, &mut values);
+        for (str_line, val) in values {
+            check_string_assignment(path, scope, &full_path, leaf, str_line, &val, out);
+        }
     }
 
     let in_option_doc =
@@ -193,6 +197,23 @@ fn check_binding(
         Scope::AttrPath(full_path)
     };
     walk_expr(path, rhs, &next_scope, in_option_doc, out);
+}
+
+fn is_scalar_policy_target(scope: &Scope, full_path: &[String], leaf: &str) -> bool {
+    if scope.is_mk_option() {
+        if leaf != "default" {
+            return false;
+        }
+        let opt_leaf = scope.path().last().map(String::as_str).unwrap_or_default();
+        return is_effort_attr(opt_leaf)
+            || is_default_model_attr(opt_leaf)
+            || (opt_leaf == "model" && in_ai_context(scope.path()))
+            || is_role_engine_path(scope.path());
+    }
+    is_effort_attr(leaf)
+        || is_default_model_attr(leaf)
+        || (leaf == "model" && in_ai_context(full_path))
+        || is_role_engine_path(full_path)
 }
 
 fn check_string_assignment(
@@ -214,7 +235,7 @@ fn check_string_assignment(
             return;
         }
         let opt_leaf = scope.path().last().map(String::as_str).unwrap_or_default();
-        if is_effort_attr(opt_leaf) {
+        if is_effort_attr(opt_leaf) && !is_value_placeholder(trimmed) {
             out.push(Finding {
                 path: path.to_owned(),
                 line,
@@ -224,8 +245,9 @@ fn check_string_assignment(
                     scope.path().join(".")
                 ),
             });
-        } else if is_default_model_attr(opt_leaf)
-            || (opt_leaf == "model" && in_ai_context(scope.path()))
+        } else if (is_default_model_attr(opt_leaf)
+            || (opt_leaf == "model" && in_ai_context(scope.path())))
+            && !is_value_placeholder(trimmed)
         {
             out.push(Finding {
                 path: path.to_owned(),
@@ -236,7 +258,7 @@ fn check_string_assignment(
                     scope.path().join(".")
                 ),
             });
-        } else if is_role_engine_assignment(scope.path(), trimmed) {
+        } else if is_role_engine_path(scope.path()) && !is_engine_placeholder(trimmed) {
             out.push(Finding {
                 path: path.to_owned(),
                 line,
@@ -250,7 +272,7 @@ fn check_string_assignment(
         return;
     }
 
-    if is_effort_attr(leaf) {
+    if is_effort_attr(leaf) && !is_value_placeholder(trimmed) {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -260,7 +282,9 @@ fn check_string_assignment(
                 full_path.join(".")
             ),
         });
-    } else if is_default_model_attr(leaf) || (leaf == "model" && in_ai_context(full_path)) {
+    } else if (is_default_model_attr(leaf) || (leaf == "model" && in_ai_context(full_path)))
+        && !is_value_placeholder(trimmed)
+    {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -270,7 +294,7 @@ fn check_string_assignment(
                 full_path.join(".")
             ),
         });
-    } else if is_role_engine_assignment(full_path, trimmed) {
+    } else if is_role_engine_path(full_path) && !is_engine_placeholder(trimmed) {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -281,6 +305,186 @@ fn check_string_assignment(
             ),
         });
     }
+}
+
+/// Extract all plain string literal values that a Nix scalar RHS expression
+/// can evaluate to (handling `if ... then ... else ...`, `let ... in ...`,
+/// `lib.mkIf`/`mkDefault`/`mkForce`/`mkOverride`/`mkOrder`/`optionalString`,
+/// `mkMerge`, parenthesized expressions, and `or` fallbacks).
+fn collect_rhs_string_values<'a>(
+    expr: &'a [Tok],
+    env: &[(&'a str, &'a [Tok])],
+    depth: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    if depth > 16 || expr.is_empty() {
+        return;
+    }
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.is_empty() {
+        return;
+    }
+
+    if expr.len() == 1 {
+        if let Some(s) = expr[0].as_plain_str() {
+            out.push((expr[0].line, s.to_owned()));
+        } else if let Some(id) = expr[0].as_ident()
+            && let Some((_, bound)) = env.iter().rev().find(|(k, _)| *k == id)
+        {
+            collect_rhs_string_values(bound, env, depth + 1, out);
+        }
+        return;
+    }
+
+    // `if <cond> then <then_expr> else <else_expr>`
+    if expr[0].is_ident("if")
+        && let Some((then_idx, else_idx)) = find_if_then_else(expr)
+    {
+        collect_rhs_string_values(&expr[then_idx + 1..else_idx], env, depth + 1, out);
+        collect_rhs_string_values(&expr[else_idx + 1..], env, depth + 1, out);
+        return;
+    }
+
+    // `let <bindings> in <body>`
+    if expr[0].is_ident("let")
+        && let Some(in_idx) = find_matching_let_in(expr, 1)
+    {
+        let mut local_env = env.to_vec();
+        collect_let_bindings(&expr[1..in_idx], &mut local_env);
+        collect_rhs_string_values(&expr[in_idx + 1..], &local_env, depth + 1, out);
+        return;
+    }
+
+    // `lib.mkIf <cond> <val>` / `lib.optionalString <cond> <val>`
+    if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf", "optionalString"]) {
+        collect_rhs_string_values(after_cond, env, depth + 1, out);
+        return;
+    }
+
+    // `lib.mkMerge [ <item1> <item2> ... ]`
+    if let Some(after) = strip_call_prefix(expr, &["mkMerge"])
+        && after.first().is_some_and(|t| t.is_punct('['))
+        && let Some(close) = find_matching(after, 0, '[', ']')
+    {
+        for item in split_nix_list_items(&after[1..close]) {
+            collect_rhs_string_values(item, env, depth + 1, out);
+        }
+        return;
+    }
+
+    // Nix attribute fallback `<expr> or <fallback>`
+    if let Some(or_idx) = find_top_level_ident(expr, "or") {
+        collect_rhs_string_values(&expr[or_idx + 1..], env, depth + 1, out);
+    }
+}
+
+fn collect_let_bindings<'a>(body: &'a [Tok], env: &mut Vec<(&'a str, &'a [Tok])>) {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].is_ident("inherit") {
+            match find_top_level_semi(body, i + 1) {
+                Some(semi) => i = semi + 1,
+                None => break,
+            }
+            continue;
+        }
+        if let Some(name) = body[i].as_ident()
+            && body.get(i + 1).is_some_and(|t| t.is_punct('='))
+            && let Some(semi) = find_top_level_semi(body, i + 2)
+        {
+            env.push((name, &body[i + 2..semi]));
+            i = semi + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn find_if_then_else(tokens: &[Tok]) -> Option<(usize, usize)> {
+    let mut delim_depth = 0usize;
+    let mut if_depth = 0usize;
+    let mut then_idx = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => delim_depth += 1,
+            TokKind::Punct(')' | '}' | ']') => delim_depth = delim_depth.saturating_sub(1),
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "if" => if_depth += 1,
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "then" => {
+                if if_depth == 0 && then_idx.is_none() {
+                    then_idx = Some(idx);
+                }
+            }
+            TokKind::Ident(ref id) if delim_depth == 0 && id == "else" => {
+                if if_depth == 0 {
+                    return then_idx.map(|t| (t, idx));
+                }
+                if_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_cond_wrapper<'a>(expr: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
+    let rest = strip_call_prefix(expr, names)?;
+    let after_cond = skip_one_nix_atom(rest)?;
+    (!after_cond.is_empty()).then_some(after_cond)
+}
+
+fn skip_one_nix_atom(tokens: &[Tok]) -> Option<&[Tok]> {
+    let first = tokens.first()?;
+    if first.is_punct('(') {
+        let close = find_matching(tokens, 0, '(', ')')?;
+        return Some(&tokens[close + 1..]);
+    }
+    // Dotted identifier chain like `cfg.useLocal` or `config.burrow.claude.enable`
+    if first.as_ident().is_some() {
+        let mut i = 1;
+        while i + 1 < tokens.len()
+            && tokens[i].is_punct('.')
+            && (tokens[i + 1].as_ident().is_some() || tokens[i + 1].as_plain_str().is_some())
+        {
+            i += 2;
+        }
+        return Some(&tokens[i..]);
+    }
+    None
+}
+
+fn split_nix_list_items(tokens: &[Tok]) -> Vec<&[Tok]> {
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_punct('(')
+            && let Some(close) = find_matching(tokens, i, '(', ')')
+        {
+            items.push(&tokens[i..=close]);
+            i = close + 1;
+        } else if tokens[i].is_punct('{')
+            && let Some(close) = find_matching(tokens, i, '{', '}')
+        {
+            items.push(&tokens[i..=close]);
+            i = close + 1;
+        } else {
+            items.push(&tokens[i..=i]);
+            i += 1;
+        }
+    }
+    items
+}
+
+fn find_top_level_ident(tokens: &[Tok], target: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => depth += 1,
+            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            TokKind::Ident(ref id) if depth == 0 && id == target => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_effort_attr(name: &str) -> bool {
@@ -327,10 +531,7 @@ fn in_ai_context(path: &[String]) -> bool {
     })
 }
 
-fn is_role_engine_assignment(full_path: &[String], val: &str) -> bool {
-    if is_engine_placeholder(val) {
-        return false;
-    }
+fn is_role_engine_path(full_path: &[String]) -> bool {
     let Some(roles_pos) = full_path.iter().position(|s| s == "roles") else {
         return false;
     };
@@ -398,14 +599,6 @@ fn unwrap_mk_option(rhs: &[Tok]) -> Option<&[Tok]> {
     }
 }
 
-fn single_plain_str(rhs: &[Tok]) -> Option<&str> {
-    if rhs.len() == 1 {
-        rhs[0].as_plain_str()
-    } else {
-        None
-    }
-}
-
 fn check_string_flags(path: &str, tok: &Tok, out: &mut Vec<Finding>) {
     static EFFORT_STR_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -413,7 +606,7 @@ fn check_string_flags(path: &str, tok: &Tok, out: &mut Vec<Finding>) {
             r"model_reasoning_effort\s*=\s*\x22?|",
             r"CLAUDE_CODE_EFFORT_LEVEL\s*=\s*\x22?|",
             r"\x22effortLevel\x22\s*:\s*\x22)",
-            r"(low|medium|high|xhigh|max)\b",
+            r"([A-Za-z0-9._:@/-]+)",
         ))
         .expect("nix effort flag regex compiles")
     });
@@ -422,19 +615,25 @@ fn check_string_flags(path: &str, tok: &Tok, out: &mut Vec<Finding>) {
     });
 
     let mut check = |line: usize, s: &str| {
-        if EFFORT_STR_RE.is_match(s) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line,
-                kind: Kind::HardcodedEffortPin,
-                detail: "hardcoded effort flag or config value inside Nix string".into(),
-            });
-        }
-        for cap in MODEL_STR_RE.captures_iter(s) {
-            if !is_model_placeholder(&cap[1]) {
+        for cap in EFFORT_STR_RE.captures_iter(s) {
+            if !is_value_placeholder(&cap[1]) {
+                let offset = cap.get(0).map_or(0, |m| m.start());
+                let cap_line = line + s[..offset].bytes().filter(|b| *b == b'\n').count();
                 out.push(Finding {
                     path: path.to_owned(),
-                    line,
+                    line: cap_line,
+                    kind: Kind::HardcodedEffortPin,
+                    detail: "hardcoded effort flag or config value inside Nix string".into(),
+                });
+            }
+        }
+        for cap in MODEL_STR_RE.captures_iter(s) {
+            if !is_value_placeholder(&cap[1]) {
+                let offset = cap.get(0).map_or(0, |m| m.start());
+                let cap_line = line + s[..offset].bytes().filter(|b| *b == b'\n').count();
+                out.push(Finding {
+                    path: path.to_owned(),
+                    line: cap_line,
                     kind: Kind::HardcodedModelPin,
                     detail: "hardcoded --model value inside Nix string".into(),
                 });

@@ -19,6 +19,7 @@ mod nix;
 mod nix_lex;
 mod rust;
 mod rust_lex;
+mod rust_pins;
 
 /// The class of undeclared policy pin a finding reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -273,15 +274,31 @@ pub(crate) fn contains_model_id(text: &str) -> bool {
     rules::model(&cleaned)
 }
 
-/// Effort level words recognized as policy pins when assigned as a single value.
-pub(crate) fn is_effort_literal(value: &str) -> bool {
+/// Standard effort level words used only as a fallback hint in `match role`
+/// expressions when the enclosing context does not otherwise name `effort`.
+pub(crate) fn is_standard_effort_word(value: &str) -> bool {
     matches!(value, "low" | "medium" | "high" | "xhigh" | "max")
 }
 
-/// Whether a string looks like an empty/placeholder sentinel rather than an
-/// engine plugin name pinned in policy.
+/// Whether `value` has valid engine-plugin name syntax (`^[a-z0-9][a-z0-9-]*$`,
+/// matching `burrow_settings::roles::valid_engine_name`).
+pub(crate) fn is_valid_engine_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether a string is an empty/syntactic placeholder rather than an engine
+/// plugin name. Never exempts any string accepted by `valid_engine_name` (such
+/// as `"auto"` or `"default"`), because an installed plugin may carry that name.
 pub(crate) fn is_engine_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
+    if is_valid_engine_name(trimmed) {
+        return false;
+    }
     trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed.starts_with('$')
@@ -291,30 +308,15 @@ pub(crate) fn is_engine_placeholder(value: &str) -> bool {
         || trimmed
             .bytes()
             .any(|b| !(b.is_ascii_alphanumeric() || b"-_".contains(&b)))
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "engine" | "default" | "none" | "unknown" | "unset" | "auto"
-        )
         || trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
 }
 
-/// Whether `value` has valid engine-plugin name syntax (`^[a-z0-9][a-z0-9-]*$`,
-/// matching `burrow_settings::roles::valid_engine_name`) and is not a generic
-/// placeholder sentinel.
-pub(crate) fn is_engine_name_literal(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !is_engine_placeholder(value)
-}
-
-/// Whether a Nix/CLI `--model` or fallback string looks like a placeholder or
-/// UI display text rather than a pinned model identifier (e.g. `MODEL`,
-/// `<model>`, `$model`, `${model}`, `"..."`, `"engine's own model"`).
-pub(crate) fn is_model_placeholder(value: &str) -> bool {
+/// Whether a string looks like an empty/syntactic placeholder or UI display
+/// prose rather than a pinned model or effort value (e.g. `""`, `"-"`, `"..."`,
+/// `"MODEL"`, `"EFFORT"`, `"<model>"`, `"$effort"`, `"engine's own model"`).
+/// Never exempts valid lowercase plugin-defined labels such as `"budget"` or
+/// `"auto"`.
+pub(crate) fn is_value_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -325,9 +327,5 @@ pub(crate) fn is_model_placeholder(value: &str) -> bool {
         || trimmed
             .bytes()
             .any(|b| !(b.is_ascii_alphanumeric() || b"._:[]-@/".contains(&b)))
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "model" | "default" | "none" | "unknown" | "unset"
-        )
         || trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
 }

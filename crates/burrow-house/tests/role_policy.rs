@@ -376,6 +376,155 @@ fn assign_engine(role: &str) -> &'static str {
     );
 }
 
+/// Regression test (PRRT_kwDOVVCjV87AMQMC): valid engine plugin names like
+/// "auto" or "default" are never exempted as placeholders in role routes.
+#[test]
+fn rejects_sentinel_named_plugins_in_role_routes() {
+    let nix_sentinels = r#"
+{ ... }:
+{
+  burrow.proj.roles.judge.engine = "auto";
+  burrow.proj.roles.planner.engine = "default";
+  burrow.proj.roles.fix.engine = "none";
+  burrow.proj.roles.empty.engine = "";
+  burrow.proj.roles.unset.engine = null;
+}
+"#;
+    let nix_found = policy::check_nix("modules/sentinel-roles.nix", nix_sentinels);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::RoleEngineOverride; 3],
+        "{nix_found:#?}"
+    );
+
+    let rust_sentinels = r#"
+const JUDGE_ENGINE: &str = "auto";
+fn pick_engine(role: &str) -> &'static str {
+    match role {
+        "judge" => "auto",
+        _ => "default",
+    }
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_sentinels);
+    assert!(kinds(&rust_found).contains(&Kind::FallbackEnginePin));
+    assert!(kinds(&rust_found).contains(&Kind::RoleEngineOverride));
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMQMI): compound Nix RHS expressions
+/// (`if/then/else`, `mkIf`, `mkDefault`, `let/in`, `or`) are inspected for
+/// role engine, effort, and model pins without flagging condition strings.
+#[test]
+fn rejects_compound_nix_rhs_expressions_for_role_engine_model_and_effort() {
+    let nix_compound = r#"
+{ lib, cfg, ... }:
+{
+  burrow.proj.roles.judge.engine = if cfg.useLocal then "local-provider" else "claude";
+  burrow.claude.effort = lib.mkDefault (if cfg.fast then "budget" else "high");
+  burrow.engines.antigravity.defaultEffort = lib.mkIf cfg.enable "budget";
+  burrow.engines.antigravity.defaultModel = let m = "fast-tier"; in m;
+  burrow.claude.api.defaultEffort = cfg.override or "turbo";
+  options.burrow.proj.roles.review.engine = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = if cfg.useLocal then "p1" else "p2";
+  };
+}
+"#;
+    let found = policy::check_nix("modules/compound.nix", nix_compound);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::RoleEngineOverride)
+            .count(),
+        4,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count(),
+        4,
+        "{found:#?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "{found:#?}"
+    );
+
+    // Condition literal in `if` must not trigger when value branches are variables/null.
+    let nix_clean_cond = r#"
+{ lib, cfg, ... }:
+{
+  burrow.claude.effort = if cfg.mode == "fast" then cfg.effort else null;
+  burrow.engines.antigravity.defaultEffort = lib.mkIf (cfg.mode == "fast") cfg.defaultEffort;
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/clean-cond.nix", nix_clean_cond),
+        vec![]
+    );
+}
+
+/// Regression test (PRRT_kwDOVVCjV87AMQMQ): arbitrary plugin-defined effort
+/// labels (e.g. "budget", "turbo") are rejected in Rust fields, fallbacks,
+/// constants, role matches, and Rust/Nix CLI/env strings.
+#[test]
+fn rejects_plugin_defined_effort_labels_in_rust_and_nix() {
+    let rust_custom_effort = r#"
+const DEFAULT_EFFORT: &str = "budget";
+fn apply(choice: &mut Choice, fast: bool, effort: Option<&str>, cmd: &mut std::process::Command) {
+    choice.effort = Some("budget".into());
+    let _e = effort.unwrap_or("budget");
+    choice.default_effort = if fast { Some("turbo".into()) } else { None };
+    cmd.arg("--effort").arg("budget");
+    let mut args: Vec<String> = Vec::new();
+    args.extend(["--effort".into(), "budget".into()]);
+    let _flag = "--effort=budget";
+    cmd.env("CLAUDE_CODE_EFFORT_LEVEL", "budget");
+}
+fn effort_for(role: &str) -> Option<&'static str> {
+    match role {
+        "triage" => Some("budget"),
+        _ => None,
+    }
+}
+"#;
+    let rust_found = policy::check_rust("crates/example/src/lib.rs", rust_custom_effort);
+    assert!(
+        rust_found
+            .iter()
+            .filter(|f| f.kind == Kind::HardcodedEffortPin)
+            .count()
+            >= 8,
+        "{rust_found:#?}"
+    );
+    assert!(
+        kinds(&rust_found).contains(&Kind::RoleModelOrEffortRule),
+        "{rust_found:#?}"
+    );
+
+    let nix_custom_effort = r#"
+{ ... }:
+{
+  script = ''
+    tool --effort budget
+    CLAUDE_CODE_EFFORT_LEVEL=budget run
+  '';
+}
+"#;
+    let nix_found = policy::check_nix("modules/custom-effort.nix", nix_custom_effort);
+    assert_eq!(
+        kinds(&nix_found),
+        vec![Kind::HardcodedEffortPin, Kind::HardcodedEffortPin],
+        "{nix_found:#?}"
+    );
+}
+
 /// Positive Rust cases: protocol dispatch and supported-value validation must pass.
 #[test]
 fn allows_legitimate_rust_dispatch_and_validation() {

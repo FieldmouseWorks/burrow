@@ -3,14 +3,11 @@
 //! Strips inline `#[cfg(test)]` blocks before tokenizing so test fixtures
 //! never trigger false positives, while keeping exact 1-based line numbers.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct, tokenize};
+use super::rust_pins::{check_cli_and_env_pins, check_constants, check_effort_and_model_pins};
 use crate::policy::{
-    Finding, Kind, contains_model_id, is_effort_literal, is_engine_name_literal,
-    is_engine_placeholder, is_model_placeholder, is_settings_schema,
+    Finding, Kind, contains_model_id, is_engine_placeholder, is_settings_schema,
+    is_standard_effort_word, is_valid_engine_name, is_value_placeholder,
 };
 use crate::rust_cfg_test::strip_cfg_test;
 
@@ -87,7 +84,7 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
         });
         return;
     }
-    let engine_ctx = assigned_to_engine(tokens, start)
+    let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
         || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
     if block_selects_engine(body, engine_ctx)
         || else_body.is_some_and(|b| block_selects_engine(b, engine_ctx))
@@ -118,9 +115,15 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
         return;
     }
     let line = tokens[start].line;
-    let engine_ctx = assigned_to_engine(tokens, start)
-        || enclosing_fn_name(tokens, start).is_some_and(is_engine_routing_fn);
-    if slice_references_model_or_effort_policy(body) || match_arms_return_effort_literal(body) {
+    let fn_name = enclosing_fn_name(tokens, start);
+    let effort_ctx = assigned_to_ident_containing(tokens, start, "effort")
+        || assigned_to_ident_containing(tokens, start, "model")
+        || fn_name.is_some_and(is_effort_or_model_fn);
+    let engine_ctx = assigned_to_ident_containing(tokens, start, "engine")
+        || fn_name.is_some_and(is_engine_routing_fn);
+    if slice_references_model_or_effort_policy(body)
+        || match_arms_return_effort_literal(body, effort_ctx)
+    {
         out.push(Finding {
             path: path.to_owned(),
             line,
@@ -330,8 +333,7 @@ fn block_selects_engine(slice: &[Tok], engine_context: bool) -> bool {
         }
         if engine_context
             && let Some(s) = tok.as_str()
-            && is_engine_name_literal(s)
-            && !is_effort_literal(s)
+            && is_valid_engine_name(s)
         {
             return true;
         }
@@ -349,7 +351,12 @@ fn is_engine_routing_fn(name: &str) -> bool {
         || lower.contains("select")
 }
 
-fn assigned_to_engine(tokens: &[Tok], expr_start: usize) -> bool {
+fn is_effort_or_model_fn(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("effort") || lower.contains("model") || lower.contains("tuning")
+}
+
+fn assigned_to_ident_containing(tokens: &[Tok], expr_start: usize, needle: &str) -> bool {
     let Some(eq) = expr_start.checked_sub(1) else {
         return false;
     };
@@ -363,7 +370,7 @@ fn assigned_to_engine(tokens: &[Tok], expr_start: usize) -> bool {
         .take_while(|t| !t.is_punct(';') && !t.is_punct('{') && !t.is_punct('}'))
         .any(|t| {
             t.as_ident()
-                .is_some_and(|id| id.to_ascii_lowercase().contains("engine"))
+                .is_some_and(|id| id.to_ascii_lowercase().contains(needle))
         })
 }
 
@@ -406,18 +413,22 @@ fn match_arms_have_string_pattern(body: &[Tok]) -> bool {
     false
 }
 
-fn match_arms_return_effort_literal(body: &[Tok]) -> bool {
+fn match_arms_return_effort_literal(body: &[Tok], effort_context: bool) -> bool {
+    let matches_val = |s: &str| {
+        if effort_context {
+            !is_value_placeholder(s)
+        } else {
+            is_standard_effort_word(s)
+        }
+    };
     for (i, tok) in body.iter().enumerate() {
         if tok.kind == TokKind::FatArrow {
             let rhs = &body[i + 1..];
-            if rhs
-                .first()
-                .and_then(Tok::as_str)
-                .is_some_and(is_effort_literal)
+            if rhs.first().and_then(Tok::as_str).is_some_and(matches_val)
                 || (rhs.len() >= 3
                     && rhs[0].is_ident("Some")
                     && rhs[1].is_punct('(')
-                    && rhs[2].as_str().is_some_and(is_effort_literal))
+                    && rhs[2].as_str().is_some_and(matches_val))
             {
                 return true;
             }
@@ -575,7 +586,7 @@ fn receiver_mentions_engine(body: &[Tok], dot_idx: usize) -> bool {
         })
 }
 
-fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name: bool) -> bool {
+pub(crate) fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name: bool) -> bool {
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
             && slice
@@ -591,337 +602,9 @@ fn slice_contains_engine_fallback_value(slice: &[Tok], allow_any_name: bool) -> 
         if allow_any_name
             && let Some(s) = tok.as_str()
             && !is_engine_placeholder(s)
-            && (is_engine_name_literal(s) || !s.contains(char::is_whitespace))
-            && !is_effort_literal(s)
         {
             return true;
         }
     }
     false
-}
-
-fn check_constants(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
-    for (i, tok) in tokens.iter().enumerate() {
-        if !(tok.is_ident("const") || tok.is_ident("static")) {
-            continue;
-        }
-        let Some(name) = tokens.get(i + 1).and_then(Tok::as_ident) else {
-            continue;
-        };
-        let Some(eq) = find_top_level_punct(tokens, i + 2, '=', &[(';'), ('{')]) else {
-            continue;
-        };
-        let Some(semi) = find_top_level_punct(tokens, eq + 1, ';', &[]) else {
-            continue;
-        };
-        let rhs = &tokens[eq + 1..semi];
-        if is_role_engine_const(name) && slice_contains_engine_fallback_value(rhs, true) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::FallbackEnginePin,
-                detail: format!("constant `{name}` pins a role/fallback engine outside settings"),
-            });
-        } else if is_effort_const(name) && rhs_pins_effort(rhs) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedEffortPin,
-                detail: format!("constant `{name}` pins an effort level outside settings"),
-            });
-        } else if is_model_const(name) && rhs_pins_model(rhs) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedModelPin,
-                detail: format!("constant `{name}` pins a model outside settings"),
-            });
-        }
-    }
-}
-
-fn is_role_engine_const(name: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "JUDGE_",
-        "PLANNER_",
-        "REVIEW_",
-        "REVIEWER_",
-        "FIX_",
-        "TRIAGE_",
-        "STUCK_",
-        "INBOX_",
-        "UPDATE_",
-        "BACKUP_",
-        "FIRMWARE_",
-        "STEWARD_",
-        "ROLE_",
-        "FALLBACK_",
-    ];
-    name.ends_with("_ENGINE") && PREFIXES.iter().any(|p| name.starts_with(p))
-}
-
-fn is_effort_const(name: &str) -> bool {
-    name == "DEFAULT_EFFORT" || (name.ends_with("_EFFORT") && !name.ends_with("_EFFORTS"))
-}
-
-fn is_model_const(name: &str) -> bool {
-    name == "DEFAULT_MODEL" || (name.ends_with("_MODEL") && !name.ends_with("_MODELS"))
-}
-
-fn check_effort_and_model_pins(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
-    for (i, tok) in tokens.iter().enumerate() {
-        let Some(id) = tok.as_ident() else {
-            continue;
-        };
-        let is_effort_name = matches!(
-            id,
-            "effort"
-                | "default_effort"
-                | "effort_level"
-                | "reasoning_effort"
-                | "model_reasoning_effort"
-        );
-        let is_model_name = matches!(id, "model" | "default_model");
-        if !is_effort_name && !is_model_name {
-            continue;
-        }
-
-        if let Some(op) = tokens.get(i + 1)
-            && (op.is_punct('=') || op.is_punct(':'))
-        {
-            let rhs = rhs_preview(&tokens[i + 2..]);
-            if is_effort_name && rhs_pins_effort(rhs) {
-                out.push(Finding {
-                    path: path.to_owned(),
-                    line: tok.line,
-                    kind: Kind::HardcodedEffortPin,
-                    detail: format!("`{id}` pinned to a hardcoded effort level outside settings"),
-                });
-            } else if is_model_name
-                && ((id == "default_model" && rhs_pins_model(rhs))
-                    || (id == "model" && rhs_pins_some_model(rhs)))
-            {
-                out.push(Finding {
-                    path: path.to_owned(),
-                    line: tok.line,
-                    kind: Kind::HardcodedModelPin,
-                    detail: format!("`{id}` pinned to a hardcoded model string outside settings"),
-                });
-            }
-        }
-
-        if let Some((unwrap_line, args)) = trailing_unwrap_or(tokens, i + 1) {
-            if is_effort_name && rhs_pins_effort(args) {
-                out.push(Finding {
-                    path: path.to_owned(),
-                    line: unwrap_line,
-                    kind: Kind::HardcodedEffortPin,
-                    detail: format!("`{id}` falls back to a hardcoded effort level"),
-                });
-            } else if is_model_name && rhs_pins_model(args) {
-                out.push(Finding {
-                    path: path.to_owned(),
-                    line: unwrap_line,
-                    kind: Kind::HardcodedModelPin,
-                    detail: format!("`{id}` falls back to a hardcoded model string"),
-                });
-            }
-        }
-    }
-}
-
-fn rhs_preview(slice: &[Tok]) -> &[Tok] {
-    let mut depth = 0usize;
-    for (idx, tok) in slice.iter().enumerate() {
-        match tok.kind {
-            TokKind::Punct('(' | '{' | '[') => depth += 1,
-            TokKind::Punct(')' | '}' | ']') => {
-                if depth == 0 {
-                    return &slice[..idx];
-                }
-                depth -= 1;
-            }
-            TokKind::Punct(';' | ',') if depth == 0 => return &slice[..idx],
-            _ => {}
-        }
-    }
-    slice
-}
-
-fn rhs_pins_effort(rhs: &[Tok]) -> bool {
-    let rhs = unwrap_closure(rhs);
-    if rhs
-        .first()
-        .and_then(Tok::as_str)
-        .is_some_and(is_effort_literal)
-    {
-        return true;
-    }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
-    {
-        return rhs_pins_effort(&rhs[2..end]);
-    }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Effort")
-        && rhs[1].kind == TokKind::ColonColon
-        && rhs[2]
-            .as_ident()
-            .is_some_and(|v| matches!(v, "Low" | "Medium" | "High" | "Xhigh" | "Max"))
-    {
-        return true;
-    }
-    rhs.len() >= 5
-        && rhs[0].is_ident("String")
-        && rhs[1].kind == TokKind::ColonColon
-        && rhs[2].is_ident("from")
-        && rhs[3].is_punct('(')
-        && rhs[4].as_str().is_some_and(is_effort_literal)
-}
-
-fn rhs_pins_some_model(rhs: &[Tok]) -> bool {
-    let rhs = unwrap_closure(rhs);
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
-    {
-        return rhs_pins_model(&rhs[2..end]);
-    }
-    false
-}
-
-fn rhs_pins_model(rhs: &[Tok]) -> bool {
-    let rhs = unwrap_closure(rhs);
-    if rhs
-        .first()
-        .and_then(Tok::as_str)
-        .is_some_and(|s| !is_model_placeholder(s))
-    {
-        return true;
-    }
-    if rhs.len() >= 3
-        && rhs[0].is_ident("Some")
-        && rhs[1].is_punct('(')
-        && let Some(end) = find_matching(rhs, 1, '(', ')')
-    {
-        return rhs_pins_model(&rhs[2..end]);
-    }
-    rhs.len() >= 5
-        && rhs[0].is_ident("String")
-        && rhs[1].kind == TokKind::ColonColon
-        && rhs[2].is_ident("from")
-        && rhs[3].is_punct('(')
-        && rhs[4].as_str().is_some_and(|s| !is_model_placeholder(s))
-}
-
-fn unwrap_closure(rhs: &[Tok]) -> &[Tok] {
-    if rhs.len() >= 2 && rhs[0].is_punct('|') && rhs[1].is_punct('|') {
-        &rhs[2..]
-    } else {
-        rhs
-    }
-}
-
-fn trailing_unwrap_or(tokens: &[Tok], mut idx: usize) -> Option<(usize, &[Tok])> {
-    while idx + 3 < tokens.len()
-        && tokens[idx].is_punct('.')
-        && tokens[idx + 1]
-            .as_ident()
-            .is_some_and(|m| matches!(m, "as_deref" | "as_ref" | "clone"))
-        && tokens[idx + 2].is_punct('(')
-        && tokens[idx + 3].is_punct(')')
-    {
-        idx += 4;
-    }
-    if tokens.get(idx).is_some_and(|t| t.is_punct('.'))
-        && tokens
-            .get(idx + 1)
-            .and_then(Tok::as_ident)
-            .is_some_and(|m| matches!(m, "unwrap_or" | "unwrap_or_else"))
-        && tokens.get(idx + 2).is_some_and(|t| t.is_punct('('))
-        && let Some(end) = find_matching(tokens, idx + 2, '(', ')')
-    {
-        return Some((tokens[idx + 1].line, &tokens[idx + 3..end]));
-    }
-    None
-}
-
-fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
-    static EFFORT_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:--effort[=\s]+|model_reasoning_effort\s*=\s*\x22?|CLAUDE_CODE_EFFORT_LEVEL\s*=\s*\x22?)(low|medium|high|xhigh|max)\b")
-            .expect("effort flag regex compiles")
-    });
-    static MODEL_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"--model=([A-Za-z0-9._:@/-]+)").expect("model flag regex compiles")
-    });
-
-    for (i, tok) in tokens.iter().enumerate() {
-        let Some(s) = tok.as_str() else {
-            continue;
-        };
-        if EFFORT_FLAG_RE.is_match(s) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedEffortPin,
-                detail: "hardcoded effort flag or config string in Rust code".into(),
-            });
-        }
-        if let Some(cap) = MODEL_FLAG_RE.captures(s)
-            && !is_model_placeholder(&cap[1])
-        {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedModelPin,
-                detail: "hardcoded --model flag value in Rust code".into(),
-            });
-        }
-        if s == "--effort" && next_arg_literal(tokens, i).is_some_and(is_effort_literal) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedEffortPin,
-                detail: "hardcoded `--effort` argument literal in Rust code".into(),
-            });
-        }
-        if s == "--model" && next_arg_literal(tokens, i).is_some_and(|v| !is_model_placeholder(v)) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedModelPin,
-                detail: "hardcoded `--model` argument literal in Rust code".into(),
-            });
-        }
-        if s == "CLAUDE_CODE_EFFORT_LEVEL"
-            && next_arg_literal(tokens, i).is_some_and(is_effort_literal)
-        {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedEffortPin,
-                detail: "hardcoded CLAUDE_CODE_EFFORT_LEVEL env value in Rust code".into(),
-            });
-        }
-    }
-}
-
-fn next_arg_literal(tokens: &[Tok], flag_idx: usize) -> Option<&str> {
-    if tokens.get(flag_idx + 1).is_some_and(|t| t.is_punct(','))
-        && let Some(val) = tokens.get(flag_idx + 2).and_then(Tok::as_str)
-    {
-        return Some(val);
-    }
-    if tokens.get(flag_idx + 1).is_some_and(|t| t.is_punct(')'))
-        && tokens.get(flag_idx + 2).is_some_and(|t| t.is_punct('.'))
-        && tokens.get(flag_idx + 3).is_some_and(|t| t.is_ident("arg"))
-        && tokens.get(flag_idx + 4).is_some_and(|t| t.is_punct('('))
-        && let Some(val) = tokens.get(flag_idx + 5).and_then(Tok::as_str)
-    {
-        return Some(val);
-    }
-    None
 }
