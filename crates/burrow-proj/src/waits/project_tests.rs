@@ -7,7 +7,7 @@ use std::fs;
 
 use burrow_watchdog::watch::entry;
 
-use super::{entry_of, project, rewatch};
+use super::{entry_of, project, rewatch, watched as watched_ids};
 use crate::job::Job;
 use crate::now;
 use crate::wait::look_tests::{Rig, rig};
@@ -188,4 +188,40 @@ fn a_running_turn_is_never_released() {
     let e = project(&r.cfg, &job, None).unwrap();
     assert_eq!(e.waiting.released, None, "{e:?}");
     assert!(e.item.due.is_finite(), "{e:?}");
+}
+
+// A watch file that isn't one (JSON, but no items object) is never taken
+// for one that watches nothing: a pass that keeps the watchdog's jobs
+// (prune, the live index) gets an error, and the next publication rebuilds
+// it from every job, losing none it watched.
+#[test]
+fn a_watch_file_that_isnt_one_is_never_read_as_empty() {
+    for text in [
+        "[]",
+        "null",
+        "\"str\"",
+        "{}",
+        r#"{"items": []}"#,
+        r#"{"items": null}"#,
+        "{ not json",
+    ] {
+        let r = watched();
+        parked(&r, "orphan", Wait::Orphan);
+        r.job("settled", None);
+        let file = r.cfg.waits.clone().unwrap();
+        fs::write(&file, text).unwrap();
+        let e = watched_ids(&r.cfg).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{text}: {e}");
+        assert!(rewatch(&r.cfg, &["settled"]), "{text}");
+        assert!(
+            entry_of(&r.cfg, "orphan").is_some(),
+            "{text}: the rebuild lost a job it watched"
+        );
+        assert!(watched_ids(&r.cfg).unwrap().contains("orphan"), "{text}");
+    }
+    // One with no items yet, and none at all: nothing watched.
+    let r = watched();
+    assert!(watched_ids(&r.cfg).unwrap().is_empty());
+    fs::write(r.cfg.waits.as_ref().unwrap(), r#"{"at": 1, "items": {}}"#).unwrap();
+    assert!(watched_ids(&r.cfg).unwrap().is_empty());
 }

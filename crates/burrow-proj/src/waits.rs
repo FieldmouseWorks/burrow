@@ -393,20 +393,35 @@ const LEGACY: &str = ".waits";
 /// watchdog's. An error when one that would say can't be read.
 pub(crate) fn watched(cfg: &Config) -> io::Result<BTreeSet<String>> {
     let mut ids = legacy(cfg)?;
-    if let Some(file) = &cfg.waits {
-        match fs::read(file) {
-            Ok(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if let Some(items) = v.get("items").and_then(Value::as_object) {
-                    ids.extend(items.keys().cloned());
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-        }
+    if let Some(file) = &cfg.waits
+        && let Some(items) = written(file)?
+    {
+        ids.extend(items.into_keys());
     }
     Ok(ids)
+}
+
+/// The watch file's items by job, as written; None when there's none yet.
+/// An error when it can't be read, or isn't what proj writes (an object
+/// whose `items` is one): such a file is never taken for one that watches
+/// nothing.
+fn written(file: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = |why: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {why}", file.display()),
+        )
+    };
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    match v.get("items") {
+        Some(Value::Object(items)) => Ok(Some(items.clone().into_iter().collect())),
+        _ => Err(bad("not a watch file: no items object".into())),
+    }
 }
 
 /// Job `id`'s entry in the watch file, as the watchdog reads it.
@@ -452,8 +467,9 @@ fn legacy(cfg: &Config) -> io::Result<BTreeSet<String>> {
 /// The jobs of `ids` brought up to date in the watch file, under one lock,
 /// and with them each job whose wait names one of them (what happened to
 /// a job is what releases a wait on it) and any a proj from before kept a
-/// file of its own for; one whose folder is gone dropped. The watchdog is
-/// kicked when what it reads changed.
+/// file of its own for; one whose folder is gone dropped. A watch file that
+/// isn't one is rebuilt from every job. The watchdog is kicked when what it
+/// reads changed.
 fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
     let Some(file) = &cfg.waits else {
         // Nothing is held for a watchdog that isn't there, so the stretch
@@ -466,15 +482,19 @@ fn publish(cfg: &Config, ids: &[&str]) -> io::Result<()> {
             .create(true)
             .open(cfg.jobs.join(".waits.lock"))?,
     )?;
-    let was: BTreeMap<String, Value> = fs::read(file)
-        .ok()
-        .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
-        .and_then(|v| v.get("items")?.as_object().cloned())
-        .map(|items| items.into_iter().collect())
-        .unwrap_or_default();
+    // One that isn't a watch file is rebuilt from every job, never taken
+    // for one that watches nothing: what it had would be lost.
+    let (was, rebuild) = match written(file) {
+        Ok(was) => (was.unwrap_or_default(), false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => (BTreeMap::new(), true),
+        Err(e) => return Err(e),
+    };
     let legacy = legacy(cfg)?;
     let mut todo: BTreeSet<String> = ids.iter().map(|id| (*id).to_owned()).collect();
     todo.extend(legacy.iter().cloned());
+    if rebuild {
+        todo.extend(crate::watch::job_ids(cfg)?);
+    }
     let named: BTreeSet<String> = todo.iter().map(|id| format!("job:{id}")).collect();
     todo.extend(
         was.iter()
