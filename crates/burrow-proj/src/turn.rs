@@ -320,6 +320,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     if !crate::record::transferring(&job, &n) {
         crate::ask::clear_declaration(&job).map_err(|e| Fail::new(1, e))?;
         let _ = crate::record::mark(&job, Marker::Await).remove();
+        let _ = crate::record::mark(&job, Marker::AwaitNews).remove();
         let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
     }
     if read(&job.file(JobFile::GithubPending)).is_some_and(|text| {

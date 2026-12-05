@@ -129,6 +129,11 @@ pub struct Facts {
     pub deadlines: BTreeMap<String, i64>,
     /// The plan steps that merged or were dropped.
     pub landed: BTreeSet<String>,
+    /// When proj-watch first found news on the job's await, GitHub's or
+    /// another job's, that its next turn couldn't start with
+    /// ([`crate::record::await_news`]): the job as a whole released then,
+    /// since any one of its awaits ending resumes it.
+    pub news: Option<i64>,
     /// What the settings say of the job now.
     pub settings: Settings,
     /// The engines whose login works.

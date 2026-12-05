@@ -159,6 +159,7 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             continue;
         };
         let (mut news, mut lines) = (String::new(), String::new());
+        let mut noted = false;
         // The first awaited PR or issue this look sees close: it settles a
         // reversible open question (question::Answer::Closed).
         let mut closed = None;
@@ -343,6 +344,13 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                 {
                     continue 'jobs;
                 }
+                // Released, and not moving: the watchdog reads that from
+                // when this was first found, which the machine alone can't
+                // say once GitHub is what said it.
+                match crate::record::note_await_news(&job, &turn, now()) {
+                    Ok(()) => noted = true,
+                    Err(e) => eprintln!("proj-watch: {e}"),
+                }
                 // By repo; "" (every repo's look) for one that's no repo's.
                 for a in awaits(&waits) {
                     let repo = target(&a.target).map(|(r, _)| r).unwrap_or_default();
@@ -354,6 +362,9 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
             mark.swap(&lines).map_err(|e| mark.fail(e))?;
         }
         drop(held);
+        if noted {
+            crate::waits::rewatch(cfg, &[&id]);
+        }
     }
     // The owner's notice of the machine out of usage, tended here as well as
     // by the runs, which may never come: booked again, in every repo's look,

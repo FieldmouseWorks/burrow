@@ -259,6 +259,55 @@ fn one_watcher_look_resumes_a_plan_await_once_its_step_lands() {
     assert!(watcher_look(&wait, |r| r.github("closed", "[]")).0);
 }
 
+/// GitHub releasing an await (a PR changed, a plan step landed) is said only
+/// to the watcher. When the turn it would start can't, the job is released
+/// all the same, from when the watcher first found it, which every look after
+/// keeps; and it's no longer released once a turn has started.
+#[test]
+fn an_await_github_released_whose_turn_couldnt_start_is_released() {
+    let seen = r#"{"comments":0,"state":"open"}"#;
+    for (wait, state, comments) in [
+        (
+            Wait::Changed("sam/box#5".into(), seen.into()),
+            "open",
+            r#"[{"body":"hi"}]"#,
+        ),
+        (Wait::Plan("sam/box#9".into()), "closed", "[]"),
+    ] {
+        let mut r = rig();
+        r.cfg.waits = Some(r.dir.path().join("waits.json"));
+        // Its next turn starts only once `up` is there.
+        let up = r.dir.path().join("up");
+        r.cfg.tools.systemd_run = r.dir.path().join("systemd-run");
+        burrow_test::executable(
+            &r.cfg.tools.systemd_run,
+            format!("#!/bin/sh\ntest -e '{}'\n", up.display()),
+        );
+        let job = r.awaiting(&wait);
+        let released = || crate::waits::entry_of(&r.cfg, "j1").and_then(|e| e.waiting.released);
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(released(), None, "{wait:?}");
+        r.github(state, comments);
+        let before = now();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(job.turns().as_deref(), Some("1"), "{wait:?}");
+        assert!(crate::record::awaiting(&job), "{wait:?}");
+        assert!(released().is_some_and(|at| at >= before as f64), "{wait:?}");
+        // First found before this look: the looks after keep that.
+        let first = before - 600;
+        fs::write(job.path("await-news"), format!("1\n{first}\n")).unwrap();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert!(crate::waits::rewatch(&r.cfg, &["j1"]));
+        assert_eq!(released(), Some(first as f64), "{wait:?}");
+        fs::write(&up, "").unwrap();
+        crate::watch::look(&r.cfg, "").unwrap();
+        assert_eq!(job.turns().as_deref(), Some("2"), "{wait:?}");
+        // Another turn's: what that turn's run clears with its await.
+        assert_eq!(crate::record::await_news(&job), None, "{wait:?}");
+        assert_eq!(released(), None, "{wait:?}");
+    }
+}
+
 /// A reversible question's deadline is what ends its wait on an answer
 /// (no reply needed): the watcher reads it as it looks.
 #[test]

@@ -72,9 +72,12 @@ impl Facts {
                     }
                 }
                 // A PR's change and a plan step's landing are GitHub's to
-                // say: the watcher reads them. The line's own slots are its
-                // waiters', and an orphan has nothing to read.
-                Wait::Slot(_) | Wait::Changed(..) | Wait::Plan(_) | Wait::Orphan => (),
+                // say: the watcher reads them, and notes what it found when
+                // the turn it would start can't.
+                Wait::Changed(..) | Wait::Plan(_) => f.news = crate::record::await_news(job),
+                // The line's own slots are its waiters', and an orphan has
+                // nothing to read.
+                Wait::Slot(_) | Wait::Orphan => (),
             }
         }
         f

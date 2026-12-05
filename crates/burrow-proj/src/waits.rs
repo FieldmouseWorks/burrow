@@ -698,9 +698,11 @@ fn never(cfg: &Config, w: &Wait) -> Option<String> {
 /// slots, whose freeing is the line working, not a release, nor for a
 /// running turn, whose deadline judges it. A park's is
 /// its park's wait alone: its release is what moves it, and what it holds
-/// under the park (an await) is watched once it's let go. One the record
-/// can't date is dated when a look first saw it, kept from `was` for the
-/// same wait.
+/// under the park (an await) is watched once it's let go. An await
+/// proj-watch found news on, and couldn't start the next turn with, was
+/// released when it first found it: any one of them ending resumes the
+/// job. One the record can't date is dated when a look first saw it, kept
+/// from `was` for the same wait.
 fn released(
     cfg: &Config,
     record: &crate::record::Record,
@@ -711,6 +713,7 @@ fn released(
         Stage::Parked => record.wait.get(..1)?,
         // A running turn is moving: its deadline is the stall.
         Stage::Running => return None,
+        _ if f.news.is_some() => return f.news.map(|at| at as f64),
         _ => &record.wait[..],
     };
     if waits.is_empty() {

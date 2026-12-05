@@ -338,6 +338,28 @@ pub(crate) fn await_text(job: &Job) -> Option<String> {
     read(&job.marker(Marker::Await))
 }
 
+/// When proj-watch first found news on its await (a PR or issue changed, a
+/// plan step landed, a job it awaits over) and couldn't start its next turn
+/// with it: what releases it, which the machine alone can't say. None while
+/// it awaits nothing, and once another turn has started (it names the turn
+/// whose await it was).
+pub(crate) fn await_news(job: &Job) -> Option<i64> {
+    let text = read(&job.marker(Marker::AwaitNews))?;
+    let (turn, at) = text.split_once('\n')?;
+    (awaiting(job) && job.turns().as_deref() == Some(turn))
+        .then(|| at.trim().parse().ok())
+        .flatten()
+}
+
+/// That proj-watch found news on turn N's await at `at`, and its next turn
+/// couldn't start: kept as first found while it's that turn's await.
+pub(crate) fn note_await_news(job: &Job, n: &str, at: i64) -> io::Result<()> {
+    if job.turns().as_deref() == Some(n) && await_news(job).is_some() {
+        return Ok(());
+    }
+    mark(job, Marker::AwaitNews).swap(&format!("{n}\n{at}\n"))
+}
+
 /// [`await_text`]'s bytes, strictly: an error when it's there and can't be
 /// read.
 pub(crate) fn await_checked(job: &Job) -> Result<Option<Vec<u8>>, Unread> {

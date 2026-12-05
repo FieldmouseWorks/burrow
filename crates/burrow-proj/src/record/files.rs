@@ -226,6 +226,9 @@ pub(crate) enum Marker {
     Await,
     /// That it was made to run --unstick.
     Unstick,
+    /// That proj-watch found news on the await of the turn it names, and
+    /// couldn't start the next turn with it: `TURN`, then when it first did.
+    AwaitNews,
 }
 
 /// A turn's file that says where the job stands. Its path is the record's
@@ -258,6 +261,7 @@ impl Marker {
             Marker::Turns => "turns",
             Marker::Await => "await",
             Marker::Unstick => "unstick",
+            Marker::AwaitNews => "await-news",
         }
     }
 }
