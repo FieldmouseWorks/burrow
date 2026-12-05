@@ -7,7 +7,8 @@
 use crate::serve::Work;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How a unit ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,12 +20,36 @@ pub enum Ended {
     Broke(String),
 }
 
+/// Current systemd state of a worker unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitState {
+    /// Still starting or running (`ActiveState=activating`/`reloading`, or a
+    /// pending systemd job).
+    Running,
+    /// Finished: either exited with a kept code or failed/collected.
+    Finished(Ended),
+}
+
 /// The worker's units.
 pub trait Units: Send + Sync {
     /// Start `id`'s unit and wait for it to end: how it did. An error
     /// when the wait was abandoned or ran out first; the unit is then still
     /// the caller's to stop.
     fn run(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String>;
+    /// Wait for an already-started (re-adopted) unit `id` to end without
+    /// starting a duplicate. Returns an error when `work` is abandoned/draining
+    /// or `until` elapses first.
+    fn wait(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
+        let _ = (id, work, until);
+        Err("waiting on a re-adopted unit is not supported".into())
+    }
+    /// Inspect the current state of `id`'s unit without starting or stopping it.
+    fn inspect(&self, id: &str) -> Result<UnitState, String> {
+        let _ = id;
+        Ok(UnitState::Finished(Ended::Broke(
+            "unit inspection is not supported".into(),
+        )))
+    }
     /// Stop `id`'s unit, which lets go of it.
     fn stop(&self, id: &str) -> Result<(), String>;
     /// The ids whose units are loaded now.
@@ -75,6 +100,14 @@ impl Systemd {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+    fn show(&self, id: &str) -> Result<String, String> {
+        self.systemctl(&[
+            "show",
+            "-p",
+            "Job,LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+            &self.name(id),
+        ])
+    }
 }
 
 impl Units for Systemd {
@@ -84,13 +117,35 @@ impl Units for Systemd {
         let mut start = Command::new(&self.systemctl);
         start.args(["start", &self.name(id)]);
         work.run(&mut start, None, until, 1 << 16)?;
-        let shown = self.systemctl(&[
-            "show",
-            "-p",
-            "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
-            &self.name(id),
-        ])?;
-        Ok(ended(&shown))
+        Ok(ended(&self.show(id)?))
+    }
+
+    fn wait(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
+        loop {
+            if work.draining() {
+                return Err("producer is draining for restart".into());
+            }
+            if work.abandoned() {
+                return Err("its work was abandoned".into());
+            }
+            match self.inspect(id)? {
+                UnitState::Finished(ended) => return Ok(ended),
+                UnitState::Running => {
+                    let now = Instant::now();
+                    if now >= until {
+                        return Err(format!("timed out waiting for {}", self.name(id)));
+                    }
+                    let nap = until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(100));
+                    thread::sleep(nap);
+                }
+            }
+        }
+    }
+
+    fn inspect(&self, id: &str) -> Result<UnitState, String> {
+        Ok(state(&self.show(id)?))
     }
 
     fn stop(&self, id: &str) -> Result<(), String> {
@@ -113,6 +168,24 @@ impl Units for Systemd {
             .map(str::to_owned)
             .collect())
     }
+}
+
+/// Current state of a oneshot worker unit from `systemctl show`.
+pub fn state(shown: &str) -> UnitState {
+    let get = |k: &str| {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .unwrap_or_default()
+    };
+    let job = get("Job");
+    let has_job = !job.is_empty() && job != "0";
+    if get("LoadState") == "loaded"
+        && (matches!(get("ActiveState"), "activating" | "reloading") || has_job)
+    {
+        return UnitState::Running;
+    }
+    UnitState::Finished(ended(shown))
 }
 
 /// How a unit ended, from `systemctl show`: its worker's exit only when it

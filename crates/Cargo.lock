@@ -742,6 +742,7 @@ dependencies = [
  "burrow-proof",
  "burrow-settings",
  "burrow-test",
+ "burrow-usage-reset",
  "conary-core",
  "conary-github",
  "ed25519-dalek",
@@ -867,6 +868,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
 ]
 

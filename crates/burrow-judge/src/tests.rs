@@ -5,6 +5,7 @@
 use super::*;
 use world::{Pr, World, github, read, world};
 
+mod admission;
 mod build;
 mod discussion;
 mod look;
@@ -50,9 +51,12 @@ fn user(login: &str) -> conary_github::api::User {
 }
 const REVIEWER: &str = "reviewer-session";
 
-/// Settings where the judging role runs Claude's one model at one effort.
+/// Settings where the judging role runs Claude's one model at one effort,
+/// with `REPO` allowed and the pipeline seeded at `review`.
 fn settings(dir: &Path) -> burrow_settings::Config {
     let overlay = dir.join("overlay.json");
+    let pipeline = dir.join("pipeline.json");
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Review).unwrap();
     std::fs::write(
         overlay.with_extension("roles.json"),
         json!({"routing": {"models": {"judge claude": {"model": "a-model", "effort": "high"}}},
@@ -60,7 +64,12 @@ fn settings(dir: &Path) -> burrow_settings::Config {
         .to_string(),
     )
     .unwrap();
-    serde_json::from_value(json!({"overlay": overlay})).unwrap()
+    serde_json::from_value(json!({
+        "overlay": overlay,
+        "pipeline": pipeline,
+        "allowed": [REPO],
+    }))
+    .unwrap()
 }
 
 /// The config, with the flow in `REPO` reading verdicts from `FLOW` under
@@ -109,6 +118,11 @@ fn config_with(dir: &Path, key: serde_json::Value) -> Config {
         )]),
         build: "autoland-judge-build".into(),
         trees: dir.join("trees"),
+        heavy: None,
+        meters: None,
+        usage_holds: None,
+        parallel: 2,
+        max_jobs: None,
     }
 }
 

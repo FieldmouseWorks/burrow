@@ -49,6 +49,7 @@
       antigravityVariant,
       lookDescription,
       successExitStatus ? null,
+      bindsToService ? true,
     }:
     let
       claudePlugin = import ../engines/anthropic/plugin.nix {
@@ -160,8 +161,9 @@
       }) allEngines;
       lookUnitNames = map (name: "${lookUnitPrefix}-${name}") (lib.attrNames allEngines);
 
-      extraRoFiles =
-        lib.optionals (agBinary != null && !(lib.hasPrefix "/nix/store/" agBinary)) [ agBinary ];
+      extraRoFiles = lib.optionals (agBinary != null && !(lib.hasPrefix "/nix/store/" agBinary)) [
+        agBinary
+      ];
 
       lookRoot = pkgs.runCommand "burrow-look-root-${serviceName}" { } ''
         mkdir -p \
@@ -198,8 +200,8 @@
         lib.nameValuePair "${lookUnitPrefix}-${name}@" {
           burrow.pipeline.layer = "review";
           description = "${lookDescription} ${name} look %i";
-          bindsTo = [ "${serviceName}.service" ];
-          after = [ "${serviceName}.service" ];
+          bindsTo = lib.optionals bindsToService [ "${serviceName}.service" ];
+          after = lib.optionals bindsToService [ "${serviceName}.service" ];
           unitConfig.CollectMode = "inactive-or-failed";
           restartIfChanged = false;
           path = lib.optionals (name == "antigravity") [ pkgs.bash ];

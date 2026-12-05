@@ -22,7 +22,12 @@
 # producer's key and its line in the machine's producers file.
 # Part of burrow.autoland, which imports it.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.autoland.plugins.proof;
   autoland = config.burrow.autoland;
@@ -220,8 +225,9 @@ in
         LoadCredential = [ "proof-key:${cfg.keyFile}" ];
         # Its mirrors and runs' specs, for its worker's group to read.
         UMask = "0027";
-        # A restart stops the runs whose requests it lost, and their
-        # plugins see their connections close.
+        # On a deploy restart, the producer drains cleanly and leaves live
+        # worker units running to re-adopt on startup; lowering the pipeline
+        # layer stops every unit via pipeline-proofs.target.
         Restart = "on-failure";
       };
     };
@@ -231,16 +237,21 @@ in
     systemd.services."${worker}@" = {
       burrow.pipeline.layer = "proofs";
       description = "A proof producer's run %i";
-      # Its producer, which alone reads how it ended: a run outliving it
-      # is no one's.
-      bindsTo = [ "autoland-proof.service" ];
-      after = [ "autoland-proof.service" "burrow-eval-reserve.service" ];
+      # Survives a producer restart for a deploy so the restarted producer
+      # re-adopts it; lowering the pipeline layer stops it via
+      # pipeline-proofs.target (`burrow.pipeline.layer`).
+      after = [ "burrow-eval-reserve.service" ];
       wants = [ "burrow-eval-reserve.service" ];
       # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.
       restartIfChanged = false;
-      path = [ pkgs.bash pkgs.coreutils config.programs.git.package config.nix.package ];
+      path = [
+        pkgs.bash
+        pkgs.coreutils
+        config.programs.git.package
+        config.nix.package
+      ];
       environment = {
         # Its copy of its repo is the producer's, which git (and nix's git)
         # refuses to read unless it's named safe.

@@ -11,6 +11,7 @@
 //! - `burrow-proof enter FENCE -- PROGRAM [ARG...]` runs `PROGRAM` inside
 //!   its cgroup fence.
 
+mod adopt;
 pub mod blame;
 pub mod fence;
 pub mod inputs;

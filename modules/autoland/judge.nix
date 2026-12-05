@@ -85,6 +85,7 @@ let
     userPrefix = "judge";
     antigravityVariant = "judge";
     lookDescription = "A judge producer's";
+    bindsToService = false;
   };
   inherit (lookEngines)
     antigravityPlugin
@@ -205,6 +206,17 @@ in
       description = "How long a look may run before it's stopped and judges nothing.";
     };
 
+    parallel = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = ''
+        Maximum concurrent judge looks across repositories, further bounded by
+        `burrow.proj.maxJobs` and active `proj` slots under S3 admission while
+        keeping each look in its own `DynamicUser` + per-engine credential unit
+        (`burrow#1186`).
+      '';
+    };
+
     app = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = config.burrow.github.machinery;
@@ -248,6 +260,28 @@ in
         # The build unit's own /var/tmp (PrivateTmp, which DynamicUser
         # brings), gone when the unit is: a build's clone and its home.
         trees = "/var/tmp";
+        # Route offline judge builds through burrow-heavy slot admission so no
+        # judge build runs unslotted.
+        heavy =
+          if config.burrow.cpu.enable then
+            [
+              "${config.burrow.tools.heavy}/bin/heavy"
+              "--"
+            ]
+          else
+            null;
+        meters = lib.attrByPath [ "burrow" "proj" "meters" ] null config;
+        usage_holds =
+          if lib.attrByPath [ "burrow" "proj" "enable" ] false config then
+            lib.attrByPath [ "burrow" "proj" "jobsDir" ] null config
+          else
+            null;
+        inherit (cfg) parallel;
+        max_jobs =
+          if lib.attrByPath [ "burrow" "proj" "enable" ] false config then
+            lib.attrByPath [ "burrow" "proj" "maxJobs" ] cfg.parallel config
+          else
+            cfg.parallel;
       };
       description = "What the plugin, the producer and its looks read.";
     };
@@ -305,8 +339,25 @@ in
     };
 
     # Its mirrors and its looks' folders, for each look's user, in its
-    # group, to read the one that's its own.
-    systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
+    # group, to read the one that's its own. When proj is enabled, pre-create
+    # its slot lock files (owned by burrow.user, world-readable 0644) so
+    # autoland-judge can take read-only `flock(LOCK_EX)` reservations on them
+    # without ever writing into burrow.user's jobs directory.
+    systemd.tmpfiles.rules = [
+      "d ${state} 0750 ${producer} ${producer} -"
+    ]
+    ++ lib.optionals (lib.attrByPath [ "burrow" "proj" "enable" ] false config) (
+      let
+        projUser = config.burrow.user;
+        projGroup = config.users.users.${projUser}.group;
+        jobsDir = config.burrow.proj.jobsDir;
+        maxJobs = config.burrow.proj.maxJobs;
+      in
+      [ "d ${jobsDir}/.slots 0755 ${projUser} ${projGroup} -" ]
+      ++ map (i: "f ${jobsDir}/.slots/${toString i} 0644 ${projUser} ${projGroup} -") (
+        lib.range 1 maxJobs
+      )
+    );
 
     systemd.services = {
       ${producer} = {
@@ -329,9 +380,9 @@ in
             "judge-seal:${cfg.sealFile}"
           ];
           UMask = "0027";
-          # A restart drops its requests, whose plugins see their connections
-          # close, and stops their looks; what a crash left is finished at
-          # its start.
+          # On a deploy restart, the producer drains cleanly and leaves live
+          # look and build units running to re-adopt on startup; lowering the
+          # pipeline layer still stops every unit via pipeline-review.target.
           Restart = "on-failure";
         };
       };
@@ -342,8 +393,6 @@ in
       "${build}@" = {
         burrow.pipeline.layer = "review";
         description = "A judge producer's build %i, of a head no CI reported on";
-        bindsTo = [ "${producer}.service" ];
-        after = [ "${producer}.service" ];
         # Anything but 0 or 1 is no outcome: the unit fails, and goes.
         unitConfig.CollectMode = "inactive-or-failed";
         restartIfChanged = false;

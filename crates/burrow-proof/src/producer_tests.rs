@@ -13,7 +13,7 @@ use burrow_producer::publish;
 use burrow_producer::records::{Records, Target};
 use burrow_producer::serve::{Controller, Server, Work};
 use burrow_producer::sign::{Proof, Signer};
-use burrow_producer::units::{Ended, Units, ended, run_id};
+use burrow_producer::units::{Ended, UnitState, Units, ended, run_id};
 use conary_core::op::{Outcome, Repo};
 use conary_core::plugin::{Answer, Capabilities, Kind, Model, Offers, Request, Sandbox};
 use conary_github::attest::service::Producers;
@@ -66,6 +66,8 @@ struct Script {
     ends: VecDeque<Ended>,
     /// Optional error returned from `Units::run` before producing `Ended`.
     run_err: Option<String>,
+    /// Optional error returned from `Units::stop`.
+    stop_err: Option<String>,
     printed: String,
     /// Whether a run waits until its work is abandoned.
     hang: bool,
@@ -74,8 +76,12 @@ struct Script {
     /// Optional barrier tracking concurrent active/peak unit runs.
     gate: Option<Arc<Gate>>,
     started: Vec<Spec>,
+    started_ids: Vec<String>,
+    waited_ids: Vec<String>,
     stopped: Vec<String>,
     loaded: Vec<String>,
+    /// Per-unit scripted state returned by `inspect`.
+    inspected: std::collections::HashMap<String, UnitState>,
 }
 
 impl Units for Scripted {
@@ -86,6 +92,7 @@ impl Units for Scripted {
                 serde_json::from_slice(&std::fs::read(s.runs.join(id).join(SPEC)).unwrap())
                     .unwrap();
             s.started.push(spec);
+            s.started_ids.push(id.to_owned());
             // The log the producer laid out, written as a worker would.
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
@@ -100,7 +107,7 @@ impl Units for Scripted {
                 g.0 += 1;
                 g.1 = g.1.max(g.0);
                 gate.changed.notify_all();
-                while !g.2 && !work.abandoned() && Instant::now() < until {
+                while !g.2 && !work.cancelled() && Instant::now() < until {
                     let (guard, _) = gate
                         .changed
                         .wait_timeout(g, Duration::from_millis(10))
@@ -109,6 +116,9 @@ impl Units for Scripted {
                 }
                 g.0 -= 1;
                 gate.changed.notify_all();
+            }
+            if work.draining() {
+                return Err("producer is draining for restart".into());
             }
             if work.abandoned() {
                 return Err("the request was abandoned".into());
@@ -122,10 +132,14 @@ impl Units for Scripted {
             }
         }
         if hang {
-            while !work.abandoned() && Instant::now() < until {
+            while !work.cancelled() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(10));
             }
-            return Err("the request was abandoned".into());
+            return Err(if work.draining() {
+                "producer is draining for restart".into()
+            } else {
+                "the request was abandoned".into()
+            });
         }
         let mut s = self.0.lock().unwrap();
         if let Some(err) = s.run_err.take() {
@@ -134,8 +148,44 @@ impl Units for Scripted {
         Ok(s.ends.pop_front().expect("a scripted end"))
     }
 
+    fn wait(&self, id: &str, work: &Work, until: Instant) -> Result<Ended, String> {
+        let mut s = self.0.lock().unwrap();
+        s.waited_ids.push(id.to_owned());
+        if s.hang {
+            drop(s);
+            while !work.cancelled() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return Err(if work.draining() {
+                "producer is draining for restart".into()
+            } else {
+                "the request was abandoned".into()
+            });
+        }
+        if let Some(UnitState::Finished(ended)) = s.inspected.get(id).cloned() {
+            return Ok(ended);
+        }
+        Ok(s.ends.pop_front().expect("a scripted end for wait"))
+    }
+
+    fn inspect(&self, id: &str) -> Result<UnitState, String> {
+        let s = self.0.lock().unwrap();
+        if let Some(state) = s.inspected.get(id) {
+            return Ok(state.clone());
+        }
+        if s.loaded.iter().any(|l| l == id) {
+            return Ok(UnitState::Running);
+        }
+        Ok(UnitState::Finished(Ended::Broke("unit not loaded".into())))
+    }
+
     fn stop(&self, id: &str) -> Result<(), String> {
-        self.0.lock().unwrap().stopped.push(id.into());
+        let mut s = self.0.lock().unwrap();
+        if let Some(err) = s.stop_err.clone() {
+            return Err(err);
+        }
+        s.stopped.push(id.into());
+        s.loaded.retain(|l| l != id);
         Ok(())
     }
 
@@ -2980,6 +3030,425 @@ fn work_derivation_stops_eval_when_host_room_drops_below_headroom() {
         !Path::new(&format!("/proc/{}", bg_pid.trim())).exists()
     });
     assert!(gone, "descendant process {bg_pid} still alive");
+}
+
+#[test]
+fn producer_restart_readopts_live_proof_and_joins_redelivered_request_without_duplicate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "original proof output\n".into();
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(gone, draining.clone());
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+
+    // First producer starts the proof run, then receives a deploy drain mid-run.
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let work1 = work.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work1));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    let err = first.join().unwrap().unwrap_err();
+    assert!(err.contains("draining"), "{err}");
+
+    // Nothing was stopped, withdrawn, or deleted during deploy drain.
+    assert!(r.units.0.lock().unwrap().stopped.is_empty());
+    assert!(r.cfg.run(&original_id).is_dir());
+    assert_eq!(r.runs(), vec![("start gate".into(), None)]);
+
+    // Restarted producer reconciles and re-adopts the live run without stopping it.
+    r.units.0.lock().unwrap().hang = false;
+    r.units
+        .0
+        .lock()
+        .unwrap()
+        .inspected
+        .insert(original_id.clone(), UnitState::Running);
+    r.script(&[Ended::Exited(PASSED)]);
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+    assert!(r.units.0.lock().unwrap().stopped.is_empty());
+
+    // Re-delivered flow request joins the original run, publishes the original
+    // check run with its signed verdict, and starts zero duplicate runs.
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("expected proof answer: {:?}", resp.answer);
+    };
+    assert_eq!(results.len(), 1);
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(
+        r.units.0.lock().unwrap().started_ids,
+        vec![original_id.clone()]
+    );
+    assert_eq!(
+        r.units.0.lock().unwrap().waited_ids,
+        vec![original_id.clone()]
+    );
+    assert_eq!(r.units.0.lock().unwrap().stopped, vec![original_id.clone()]);
+    assert!(!r.cfg.run(&original_id).exists());
+    // Exactly one check run created and completed as signed success.
+    let runs = r.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "success");
+    let text = runs[1].1.as_deref().unwrap();
+    let recipe = Recipe::Run(vec!["bash".into(), "-c".into(), "make gate".into()]);
+    assert_eq!(
+        verify(text, "success", "gate", &r.head, &r.tree, &recipe)
+            .unwrap()
+            .0,
+        Outcome::Pass
+    );
+}
+
+#[test]
+fn producer_restart_readopts_already_exited_proof_unit_on_redelivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "finished while restarting\n".into();
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().is_err());
+
+    // The worker exited with PASSED while the producer was down; RemainAfterExit kept it.
+    r.units.0.lock().unwrap().hang = false;
+    r.units.0.lock().unwrap().inspected.insert(
+        original_id.clone(),
+        UnitState::Finished(Ended::Exited(PASSED)),
+    );
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("{:?}", resp.answer);
+    };
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(r.units.0.lock().unwrap().started_ids.len(), 1);
+    assert_eq!(r.units.0.lock().unwrap().waited_ids, vec![original_id]);
+    let runs = r.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "success");
+}
+
+fn start_and_drain_gate(r: &Rig, req: &Request) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    r.units.0.lock().unwrap().hang = true;
+    let draining = Arc::new(AtomicBool::new(false));
+    let work = Work::with_flags(Arc::new(AtomicBool::new(false)), draining.clone());
+    let producer = r.producer.clone();
+    let req1 = req.clone();
+    let first = thread::spawn(move || producer.handle(req1, &work));
+    while r.units.0.lock().unwrap().started_ids.is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let original_id = r.units.0.lock().unwrap().started_ids[0].clone();
+    r.units.0.lock().unwrap().loaded.push(original_id.clone());
+    draining.store(true, Ordering::SeqCst);
+    assert!(first.join().unwrap().is_err());
+    original_id
+}
+
+#[test]
+fn producer_restart_stops_and_withdraws_conflicting_adopted_proof_when_recipe_changes() {
+    use std::sync::atomic::AtomicBool;
+    let r = rig();
+    r.units.0.lock().unwrap().printed = "v2 built\n".into();
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+    let original_id = start_and_drain_gate(&r, &req);
+
+    // Restarted producer reconciles and re-adopts the live run for the old recipe.
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.hang = false;
+        s.inspected.insert(original_id.clone(), UnitState::Running);
+    }
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    // Before replay, the repo's recipe for `gate` changes.
+    settings(
+        r.dir.path(),
+        json!({"gate": {"Run": ["bash", "-c", "make gate-v2"]}}),
+    );
+    r.github
+        .0
+        .lock()
+        .unwrap()
+        .on(
+            "GET",
+            &format!("repos/{REPO}/git/commits/{}", r.head),
+            vec![ok(200, json!({"tree": {"sha": r.tree}}), &[])],
+        )
+        .on(
+            "POST",
+            &format!("repos/{REPO}/check-runs"),
+            vec![ok(201, json!({"id": 8}), &[])],
+        )
+        .on(
+            "PATCH",
+            &format!("repos/{REPO}/check-runs/8"),
+            vec![ok(200, json!({}), &[])],
+        );
+    r.script(&[Ended::Exited(PASSED)]);
+
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let resp = restarted.handle(req, &work2).unwrap();
+    let Answer::Proof { results, .. } = resp.answer else {
+        panic!("{:?}", resp.answer);
+    };
+    assert!(matches!(
+        results[0].verdict,
+        conary_core::plugin::Verdict::Pass
+    ));
+    assert_eq!(restarted.adopted_len(), 0);
+    let (started_ids, waited_ids, stopped) = {
+        let s = r.units.0.lock().unwrap();
+        (
+            s.started_ids.clone(),
+            s.waited_ids.clone(),
+            s.stopped.clone(),
+        )
+    };
+    assert_eq!(started_ids.len(), 2);
+    let new_id = started_ids[1].clone();
+    assert_ne!(new_id, original_id);
+    assert!(waited_ids.is_empty());
+    assert_eq!(stopped, vec![original_id.clone(), new_id.clone()]);
+    assert!(!r.cfg.run(&original_id).exists());
+    assert!(!r.cfg.run(&new_id).exists());
+
+    // Check run 7 was cancelled, then check run 8 ran and signed for `make gate-v2`.
+    let runs = r.runs();
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    assert_eq!(runs[0].0, "start gate");
+    assert_eq!(runs[1].0, "cancelled");
+    assert_eq!(runs[2].0, "start gate");
+    assert_eq!(runs[3].0, "success");
+    let new_recipe = Recipe::Run(vec!["bash".into(), "-c".into(), "make gate-v2".into()]);
+    assert_eq!(
+        verify(
+            runs[3].1.as_deref().unwrap(),
+            "success",
+            "gate",
+            &r.head,
+            &r.tree,
+            &new_recipe,
+        )
+        .unwrap()
+        .0,
+        Outcome::Pass
+    );
+}
+
+#[test]
+fn startup_displacement_failure_retains_displaced_run_dir_and_propagates_error() {
+    let r = rig();
+    let records = Records::open(&r.cfg.state.join("records")).unwrap();
+    let seed = |id: &str, cmd: &str, check_id: u64, stamp: &str| {
+        let dir = r.cfg.run(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = Spec {
+            mode: Mode::Proof,
+            repo: REPO.into(),
+            head: r.head.clone(),
+            tree: r.tree.clone(),
+            check: "gate".into(),
+            recipe: Recipe::Run(vec!["bash".into(), "-c".into(), cmd.into()]),
+        };
+        std::fs::write(dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+        std::fs::write(dir.join("event"), stamp).unwrap();
+        let mut rec = records
+            .begin::<Proof>(Target {
+                repo: REPO.into(),
+                head: r.head.clone(),
+                check: "gate".into(),
+            })
+            .unwrap();
+        r.github.0.lock().unwrap().on(
+            "POST",
+            &format!("repos/{REPO}/check-runs"),
+            vec![ok(201, json!({"id": check_id}), &[])],
+        );
+        let mut api = r.github.clone();
+        publish::start(&mut api, &records, &mut rec).unwrap();
+        std::fs::write(dir.join("record"), rec.id()).unwrap();
+        let mut s = r.units.0.lock().unwrap();
+        s.loaded.push(id.into());
+        s.inspected.insert(id.into(), UnitState::Running);
+    };
+
+    seed("run-old", "make gate", 11, "100");
+    seed("run-new", "make gate-v2", 12, "200");
+
+    // Failing to stop the displaced run must keep its directory and LiveRuns
+    // tracking intact and propagate the failure from reconcile().
+    r.units.0.lock().unwrap().stop_err = Some("transient systemctl stop failure".into());
+    let github_clone = r.github.clone();
+    let p1 = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    let err = p1.reconcile().unwrap_err();
+    assert!(err.contains("transient systemctl stop failure"), "{err}");
+    assert!(
+        r.cfg.run("run-old").is_dir(),
+        "displaced run dir must stay intact when stop fails"
+    );
+    assert!(r.cfg.run("run-new").is_dir());
+    assert_eq!(p1.adopted_len(), 1);
+    assert!(
+        r.units
+            .0
+            .lock()
+            .unwrap()
+            .loaded
+            .iter()
+            .any(|id| id == "run-old")
+    );
+
+    // Once stop recovers, a retry of startup reconcile stops & withdraws the
+    // displaced run, deletes its dir, and adopts `run-new`.
+    r.units.0.lock().unwrap().stop_err = None;
+    r.github.0.lock().unwrap().on(
+        "PATCH",
+        &format!("repos/{REPO}/check-runs/11"),
+        vec![ok(200, json!({}), &[])],
+    );
+    let github_clone = r.github.clone();
+    let p2 = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(p2.reconcile().unwrap(), 0);
+    assert_eq!(p2.adopted_len(), 1);
+    assert!(!r.cfg.run("run-old").exists());
+    assert!(r.cfg.run("run-new").is_dir());
+    assert_eq!(r.units.0.lock().unwrap().stopped, vec!["run-old"]);
+}
+
+#[test]
+fn conflicting_replay_retains_adopted_run_when_withdraw_fails() {
+    use std::sync::atomic::AtomicBool;
+    let r = rig();
+    let req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["gate"])).unwrap();
+    let original_id = start_and_drain_gate(&r, &req);
+
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.hang = false;
+        s.inspected.insert(original_id.clone(), UnitState::Running);
+    }
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    // Recipe changes, and withdrawing check run 7 fails with 422: the run must
+    // remain tracked in LiveRuns with its directory intact, and no replacement
+    // run may launch.
+    settings(
+        r.dir.path(),
+        json!({"gate": {"Run": ["bash", "-c", "make gate-v2"]}}),
+    );
+    {
+        let mut gh = r.github.0.lock().unwrap();
+        gh.answers.retain(|(m, _, _)| m != "PATCH");
+        gh.on(
+            "GET",
+            &format!("repos/{REPO}/git/commits/{}", r.head),
+            vec![ok(200, json!({"tree": {"sha": r.tree}}), &[])],
+        )
+        .on(
+            "PATCH",
+            &format!("repos/{REPO}/check-runs/7"),
+            vec![ok(422, json!({"message": "withdraw rejected"}), &[])],
+        );
+    }
+    let work2 = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    assert!(restarted.handle(req, &work2).is_err());
+    assert_eq!(
+        restarted.adopted_len(),
+        1,
+        "conflicting adopted run must stay in LiveRuns when withdraw fails"
+    );
+    assert!(
+        r.cfg.run(&original_id).is_dir(),
+        "run dir must not be deleted before withdraw succeeds"
+    );
+    assert_eq!(
+        r.units.0.lock().unwrap().started_ids.len(),
+        1,
+        "must not start a replacement run when conflicting cleanup failed"
+    );
 }
 
 #[path = "work_tests.rs"]

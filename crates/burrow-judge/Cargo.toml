@@ -13,10 +13,12 @@ burrow-process = { path = "../burrow-process" }
 burrow-producer = { path = "../burrow-producer" }
 burrow-proof = { path = "../burrow-proof" }
 burrow-settings = { path = "../burrow-settings" }
+burrow-usage-reset = { path = "../burrow-usage-reset" }
 # The plugin contract, the seal, the receipts and the judging context are
 # Conary's, pinned with the kit's by Cargo.lock.
 conary-core.workspace = true
 conary-github.workspace = true
+rustix = { version = "1.1.6", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

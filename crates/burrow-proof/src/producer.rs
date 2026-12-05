@@ -25,6 +25,10 @@
 //!
 //! Every request runs new work: nothing here is cached, so another commit
 //! with the same tree runs again, and is signed for itself.
+use crate::adopt::{
+    Adopted, Classified, LiveMatch, LiveRuns, RECORD, RunKey, classify, read_spec_required,
+    run_event_time, run_record_published, try_write_event_stamp, write_event_stamp,
+};
 use crate::plugin::{Bench, Config, ENGINE};
 use crate::strikes::Strikes;
 use crate::turns::{Turn, Turns};
@@ -40,14 +44,14 @@ use conary_core::plugin::{
 };
 use conary_github::flow::{self, Recipe};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// A GitHub to ask, new for each request.
 pub type GitHub = Box<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -66,6 +70,10 @@ pub struct Producer {
     prepares: Turns,
     /// Each head's builds that gave no verdict ([`crate::strikes`]).
     strikes: Strikes,
+    /// In-flight and startup-re-adopted proof/prepare runs, keyed by canonical
+    /// `(mode, repo, head, tree, check, recipe)` so a re-delivered request
+    /// joins a surviving run instead of starting a duplicate.
+    live: LiveRuns,
 }
 
 impl Producer {
@@ -95,6 +103,7 @@ impl Producer {
             records,
             mirrors: Mutex::new(HashMap::new()),
             prepares: Turns::default(),
+            live: LiveRuns::default(),
         })
     }
 
@@ -114,51 +123,144 @@ impl Producer {
             .ok_or_else(|| "the request was abandoned".into())
     }
 
-    /// At startup: stop every run a restart left, finish what a crash left of
-    /// each record (committed published, any other withdrawn), then reconcile
-    /// leftover run folders so published verdicts clear strikes while
-    /// interrupted or withdrawn runs count toward the retry limit.
+    /// At startup: re-adopt live surviving worker units in `runs/` whose
+    /// record is still unfinished, stop any orphaned or broken units, finish
+    /// what a crash left of each non-adopted record (committed published, any
+    /// other withdrawn), then reconcile leftover run folders so published
+    /// verdicts clear strikes while interrupted or withdrawn runs count toward
+    /// the retry limit.
     pub fn reconcile(&self) -> Result<usize, String> {
-        for id in self.units.loaded()? {
-            self.units.stop(&id)?;
-        }
+        let loaded: HashSet<String> = self.units.loaded()?.into_iter().collect();
         let runs = self.cfg.state.join("runs");
-        publish::reconcile_and::<Proof>(
-            &mut *(self.github)(),
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
+            paths.push(entry.map_err(|e| e.to_string())?.path());
+        }
+        paths.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
+
+        let Classified {
+            candidates,
+            stale: stale_paths,
+            keep_records,
+            kept_units,
+        } = classify(paths, &loaded, &*self.units)?;
+        for id in &loaded {
+            if !kept_units.contains(id) {
+                self.units.stop(id)?;
+            }
+        }
+        let mut api = (self.github)();
+        let finished = publish::reconcile_adopting_and::<Proof>(
+            &mut *api,
             &self.records,
             &self.signer,
-            &mut |is_published| {
-                let mut paths = Vec::new();
-                for entry in fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
-                    paths.push(entry.map_err(|e| e.to_string())?.path());
-                }
-                paths.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
-                for path in paths {
-                    let spec = read_spec_required(&path)?;
-                    let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
-                    if run_record_published(&path, is_published)? {
-                        self.strikes.clear(&key)?;
-                    } else {
-                        let raw_name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let run_id = raw_name
-                            .strip_prefix('.')
-                            .and_then(|n| n.strip_suffix(".staging"))
-                            .unwrap_or(&raw_name);
-                        let last = said(&path.join(crate::LOG), &self.cfg.state)
-                            .unwrap_or_else(|| "interrupted by producer restart".into());
-                        self.strikes.record_run(&key, run_id, Some(&last))?;
+            &keep_records,
+            &mut |is_published, mut adopted_records| {
+                let mut all_stale = stale_paths.clone();
+                for cand in &candidates {
+                    match cand.spec.mode {
+                        Mode::Proof => {
+                            let rec = cand
+                                .rec_id
+                                .as_deref()
+                                .and_then(|id| adopted_records.remove(id));
+                            if let Some(record) = rec {
+                                self.adopt_or_displace(Adopted {
+                                    id: cand.id.clone(),
+                                    spec: cand.spec.clone(),
+                                    record: Some(record),
+                                })?;
+                            } else {
+                                self.units.stop(&cand.id)?;
+                                all_stale.push(cand.path.clone());
+                            }
+                        }
+                        Mode::Prepare => {
+                            self.adopt_or_displace(Adopted {
+                                id: cand.id.clone(),
+                                spec: cand.spec.clone(),
+                                record: None,
+                            })?;
+                        }
                     }
-                    fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                all_stale.sort_by_cached_key(|path| (run_event_time(path), path.clone()));
+                for path in all_stale {
+                    self.reconcile_stale_run(&path, is_published)?;
                 }
                 if let Ok(dir) = fs::File::open(&runs) {
                     let _ = dir.sync_all();
                 }
                 Ok(())
             },
-        )
+        )?;
+        Ok(finished)
+    }
+
+    fn retire_adopted(&self, api: Option<&mut dyn Api>, stale: &mut Adopted) -> Result<(), String> {
+        self.units.stop(&stale.id)?;
+        if let Some(record) = stale.record.as_mut() {
+            match api {
+                Some(api) => publish::withdraw(api, &self.records, record)?,
+                None => publish::withdraw(&mut *(self.github)(), &self.records, record)?,
+            }
+        }
+        stale.record = None;
+        self.remove_run(&stale.id);
+        Ok(())
+    }
+
+    fn stop_conflicting_adopted(
+        &self,
+        api: Option<&mut dyn Api>,
+        mut stale: Adopted,
+    ) -> Result<(), String> {
+        if let Err(why) = self.retire_adopted(api, &mut stale) {
+            self.live.insert(stale);
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    fn adopt_or_displace(&self, adopted: Adopted) -> Result<(), String> {
+        if let Some(mut prev) = self.live.take_existing_for(&adopted.spec)
+            && let Err(why) = self.retire_adopted(None, &mut prev)
+        {
+            self.live.insert(prev);
+            return Err(why);
+        }
+        self.live.insert(adopted);
+        Ok(())
+    }
+
+    fn reconcile_stale_run(
+        &self,
+        path: &Path,
+        is_published: &dyn Fn(&str) -> std::io::Result<bool>,
+    ) -> Result<(), String> {
+        let spec = read_spec_required(path)?;
+        let key = Strikes::key(&spec.repo, &spec.head, &spec.check, &spec.recipe);
+        if run_record_published(path, is_published)? {
+            self.strikes.clear(&key)?;
+        } else {
+            let raw_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let run_id = raw_name
+                .strip_prefix('.')
+                .and_then(|n| n.strip_suffix(".staging"))
+                .unwrap_or(&raw_name);
+            let last = said(&path.join(crate::LOG), &self.cfg.state)
+                .unwrap_or_else(|| "interrupted by producer restart".into());
+            self.strikes.record_run(&key, run_id, Some(&last))?;
+        }
+        fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adopted_len(&self) -> usize {
+        self.live.adopted_len()
     }
 
     /// One request: its answer, or why there's none.
@@ -315,23 +417,52 @@ impl Producer {
     /// digest of what it printed and its own last word ([`said`]), read
     /// once nothing of it is left running. Its mirror copy is cleaned up here,
     /// while `runs/<id>` (`spec.json` and `log`) stays until the caller
-    /// records any strike or finishes the run.
-    fn run(&self, id: &str, spec: &Spec, work: &Work) -> Result<Ran, String> {
+    /// records any strike or finishes the run. During a producer drain
+    /// (`work.draining()`), the running unit and `runs/<id>` are left untouched
+    /// so the restarted producer re-adopts them.
+    fn run(&self, id: &str, spec: &Spec, rec_id: Option<&str>, work: &Work) -> Result<Ran, String> {
         let laid = {
             let lock = self.mirror_lock(&spec.repo);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             lay(self.cfg.bench(), &self.cfg.mirror(&spec.repo), id, spec)
         };
-        let ran = laid.and_then(|()| {
-            let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
-            self.units.run(id, work, until)
-        });
-        let stopped = self.units.stop(id);
+        let ran = laid
+            .and_then(|()| match rec_id {
+                Some(rec) => self.keep_run_record(&self.cfg.run(id), rec),
+                None => Ok(()),
+            })
+            .and_then(|()| {
+                let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+                self.units.run(id, work, until)
+            });
+        self.finish_unit(id, ran, work)
+    }
+
+    /// Wait on an already-started (re-adopted) unit `id` without launching a
+    /// duplicate, then stop it and collect its log unless draining for another
+    /// restart.
+    fn wait_adopted(&self, id: &str, work: &Work) -> Result<Ran, String> {
+        let until = Instant::now() + Duration::from_secs(self.cfg.timeout + 60);
+        let ran = self.units.wait(id, work, until);
+        self.finish_unit(id, ran, work)
+    }
+
+    fn finish_unit(
+        &self,
+        id: &str,
+        ran: Result<Ended, String>,
+        work: &Work,
+    ) -> Result<Ran, String> {
+        if work.draining() {
+            return Err("producer is draining for restart".into());
+        }
+        if let Err(e) = self.units.stop(id) {
+            return Err(format!("its unit wouldn't stop: {e}"));
+        }
         let log = digest(&self.cfg.log(id));
         let said = said(&self.cfg.log(id), &self.cfg.state);
         let _ = fs::remove_dir_all(self.cfg.repo(id));
         let ended = ran?;
-        stopped.map_err(|e| format!("its unit wouldn't stop: {e}"))?;
         Ok(Ran {
             ended,
             log: log?,
@@ -439,8 +570,9 @@ impl Producer {
         Ok(())
     }
 
-    /// One check proved on `head`: its record and check run first, then
-    /// the run, then its verdict signed for that commit and published.
+    /// One check proved on `head`: joins a re-adopted live run if one exists
+    /// for the exact same `(repo, head, tree, check, recipe)`, or starts a new
+    /// record, check run, and worker unit, then signs and publishes the verdict.
     #[allow(clippy::too_many_arguments)]
     fn prove(
         &self,
@@ -463,15 +595,6 @@ impl Producer {
             .strikes
             .admit(&key, head)
             .map_err(|why| format!("{name}: {why}"))?;
-        let mut record = self
-            .records
-            .begin::<Proof>(Target {
-                repo: repo.into(),
-                head: head.into(),
-                check: name.into(),
-            })
-            .map_err(|e| e.to_string())?;
-        publish::start(api, &self.records, &mut record)?;
         let spec = Spec {
             mode: Mode::Proof,
             repo: repo.into(),
@@ -480,8 +603,34 @@ impl Producer {
             check: name.into(),
             recipe: recipe.clone(),
         };
-        let id = run_id();
-        let passed = match self.run(&id, &spec, work) {
+        let run_key = RunKey::from_spec(&spec);
+        let (id, mut record, ran) = match self.live.take_target(&run_key) {
+            LiveMatch::Join(adopted) => {
+                let record = adopted.record.ok_or_else(|| {
+                    format!("{name}: adopted run {} has no proof record", adopted.id)
+                })?;
+                let ran = self.wait_adopted(&adopted.id, work);
+                (adopted.id, record, ran)
+            }
+            other => {
+                if let LiveMatch::Conflict(stale) = other {
+                    self.stop_conflicting_adopted(Some(api), stale)?;
+                }
+                let new_id = run_id();
+                let mut record = self
+                    .records
+                    .begin::<Proof>(Target {
+                        repo: repo.into(),
+                        head: head.into(),
+                        check: name.into(),
+                    })
+                    .map_err(|e| e.to_string())?;
+                publish::start(api, &self.records, &mut record)?;
+                let ran = self.run(&new_id, &spec, Some(record.id()), work);
+                (new_id, record, ran)
+            }
+        };
+        let passed = match ran {
             Ok(Ran {
                 ended: Ended::Exited(PASSED),
                 log,
@@ -496,14 +645,17 @@ impl Producer {
                 self.strike_and_remove(&key, &id, ran.said.as_deref());
                 Err(ran.broke(name))
             }
+            Err(why) if work.draining() => return Err(format!("{name}: {why}")),
             // Its run never got as far as an end (its folder, its unit, a
             // wait that ran out): no verdict, counted, unless the request
             // went.
             Err(why) => {
-                if work.abandoned() {
-                    self.remove_run(&id);
-                } else {
-                    self.strike_and_remove(&key, &id, Some(&why));
+                if !why.starts_with("its unit wouldn't stop:") {
+                    if work.abandoned() {
+                        self.remove_run(&id);
+                    } else {
+                        self.strike_and_remove(&key, &id, Some(&why));
+                    }
                 }
                 Err(format!("{name}: {why}"))
             }
@@ -585,8 +737,22 @@ impl Producer {
                 check: name.clone(),
                 recipe: recipe.clone(),
             };
-            let id = run_id();
-            match self.run(&id, &spec, work) {
+            let run_key = RunKey::from_spec(&spec);
+            let (id, ran) = match self.live.take_target(&run_key) {
+                LiveMatch::Join(adopted) => {
+                    let ran = self.wait_adopted(&adopted.id, work);
+                    (adopted.id, ran)
+                }
+                other => {
+                    if let LiveMatch::Conflict(stale) = other {
+                        self.stop_conflicting_adopted(None, stale)?;
+                    }
+                    let new_id = run_id();
+                    let ran = self.run(&new_id, &spec, None, work);
+                    (new_id, ran)
+                }
+            };
+            match ran {
                 // Ready is no verdict: only a proof's clears the count.
                 Ok(Ran {
                     ended: Ended::Exited(PASSED),
@@ -611,14 +777,19 @@ impl Producer {
                     slot = true;
                     why.push(format!("{}; the proof decides", ran.broke(name)));
                 }
+                Err(err) if work.draining() => return Err(err),
                 Err(err) if work.abandoned() => {
-                    self.remove_run(&id);
+                    if !err.starts_with("its unit wouldn't stop:") {
+                        self.remove_run(&id);
+                    }
                     return Err(err);
                 }
                 // A run that never got as far as an end is no verdict
                 // either: ready all the same, and counted.
                 Err(err) => {
-                    self.strike_and_remove(&key, &id, Some(&err));
+                    if !err.starts_with("its unit wouldn't stop:") {
+                        self.strike_and_remove(&key, &id, Some(&err));
+                    }
                     slot = true;
                     why.push(format!("{name}: {err}; the proof decides"));
                 }
@@ -692,71 +863,6 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
     } else {
         line
     })
-}
-
-/// Run folder file recording the `Records` entry id before publication.
-const RECORD: &str = "record";
-
-/// Run folder file storing the durable monotonic event timestamp (ns since
-/// `UNIX_EPOCH`) for startup reconciliation ordering.
-const EVENT: &str = "event";
-
-fn try_write_event_stamp(run_dir: &Path, stamp: u128) -> Result<(), String> {
-    let path = run_dir.join(EVENT);
-    burrow_process::durable::write_private(&path, stamp.to_string().as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn write_event_stamp(run_dir: &Path, stamp: u128) {
-    if !run_dir.is_dir() {
-        return;
-    }
-    if let Err(e) = try_write_event_stamp(run_dir, stamp) {
-        eprintln!("burrow-proof: failed to persist event time: {e}");
-    }
-}
-
-fn run_event_time(path: &Path) -> Option<u128> {
-    if let Ok(raw) = fs::read_to_string(path.join(EVENT))
-        && let Ok(ns) = raw.trim().parse::<u128>()
-    {
-        return Some(ns);
-    }
-    for candidate in [path.join(RECORD), path.join(crate::LOG), path.join(SPEC)] {
-        if let Ok(t) = fs::metadata(candidate).and_then(|m| m.modified())
-            && let Ok(d) = t.duration_since(UNIX_EPOCH)
-        {
-            return Some(d.as_nanos());
-        }
-    }
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-}
-
-fn run_record_published(
-    run_dir: &Path,
-    is_published: &dyn Fn(&str) -> std::io::Result<bool>,
-) -> Result<bool, String> {
-    let path = run_dir.join(RECORD);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let rec_id = raw.trim();
-    if rec_id.is_empty() {
-        return Err(format!("{}: empty record id", path.display()));
-    }
-    is_published(rec_id).map_err(|e| format!("record {rec_id}: {e}"))
-}
-
-fn read_spec_required(run_dir: &Path) -> Result<Spec, String> {
-    let path = run_dir.join(SPEC);
-    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_slice::<Spec>(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// OWNER/REPO, as GitHub names them.
