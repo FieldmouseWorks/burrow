@@ -97,21 +97,84 @@ pub fn name(drv: &str) -> String {
     n.trim_end_matches(".drv").to_owned()
 }
 
-/// Currently configured substituters from Nix, falling back to
-/// `BUILDS_SUBSTITUTER` + `https://cache.nixos.org` if `nix config show` is
-/// unavailable (e.g. under a minimal stub).
-fn active_substituters(config: &str) -> Vec<String> {
+/// Query `nix config show substituters` under `config`, returning `None` if
+/// Nix is unavailable or fails.
+pub(crate) fn configured_substituters(config: &str) -> Option<Vec<String>> {
     let mut c = cmd("nix", &["config", "show", "substituters"]);
     if !config.is_empty() {
         c.env("NIX_CONFIG", config);
     }
-    if let Ok(o) = output(c)
-        && o.status.success()
-    {
-        return String::from_utf8_lossy(&o.stdout)
+    let o = output(c).ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&o.stdout)
             .split_whitespace()
             .map(str::to_owned)
-            .collect();
+            .collect(),
+    )
+}
+
+/// Append read-only build-store substituter settings (`extra-substituters` and
+/// optional `extra-trusted-public-keys`) to `base` when `build_store` is not
+/// already present in `active`. Write/upload authorization stays tied to
+/// `BUILDS` and is never modified here.
+pub(crate) fn append_read_store_config(
+    base: &str,
+    active: &[String],
+    build_store: Option<&str>,
+    build_store_key: Option<&str>,
+) -> String {
+    let mut cfg = base.to_owned();
+    if let Some(url) = build_store.map(str::trim).filter(|u| !u.is_empty()) {
+        let norm = normalize_url(url);
+        let already_present = active
+            .iter()
+            .any(|a| a == url || (!url.contains('?') && normalize_url(a) == norm));
+        if !norm.is_empty() && !already_present {
+            if !cfg.is_empty() {
+                cfg.push('\n');
+            }
+            cfg.push_str(&format!("extra-substituters = {url}"));
+        }
+    }
+    if let Some(key) = build_store_key.map(str::trim).filter(|k| !k.is_empty())
+        && !cfg.contains(key)
+    {
+        if !cfg.is_empty() {
+            cfg.push('\n');
+        }
+        cfg.push_str(&format!("extra-trusted-public-keys = {key}"));
+    }
+    cfg
+}
+
+/// Construct `NIX_CONFIG` with an optional read-only build store (URL +
+/// optional public key) appended if not already active. Skips appending when
+/// [`was_dropped`] is true (bootstrap or mid-run build-store fallback).
+pub fn nix_config_with_read_store(
+    base: &str,
+    build_store: Option<&str>,
+    build_store_key: Option<&str>,
+) -> String {
+    if was_dropped() {
+        return base.to_owned();
+    }
+    let active = if build_store.is_some() {
+        configured_substituters(base).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    append_read_store_config(base, &active, build_store, build_store_key)
+}
+
+/// Currently configured substituters from Nix, falling back to
+/// `BUILDS_SUBSTITUTER` + `https://cache.nixos.org` if `nix config show` is
+/// unavailable (e.g. under a minimal stub).
+fn active_substituters(config: &str) -> Vec<String> {
+    if let Some(subs) = configured_substituters(config) {
+        return subs;
     }
     let mut fallback = vec!["https://cache.nixos.org".to_owned()];
     let sub = substituter();

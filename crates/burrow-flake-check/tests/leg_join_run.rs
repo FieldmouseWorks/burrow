@@ -162,6 +162,7 @@ impl RealEnv {
             .env_remove("BUILDS_DROPPED")
             .env_remove("BUILDS_SUBSTITUTER")
             .env_remove("BURROW_BUILDS_PUBLIC_KEY")
+            .env_remove("BUILDS_PUBLIC_KEY")
             .env_remove("BURROW_MAX_LEGS")
             .env_remove("BURROW_QUEUE_WAIT_MS")
             .env_remove("QUEUE_WAIT_MS")
@@ -1292,4 +1293,186 @@ fn single_job_propagates_bootstrap_build_store_fallback() {
         serde_json::json!(["degraded/builds-fallback"]),
         "{res}"
     );
+}
+
+fn setup_seeded_read_store_flake(env: &RealEnv, out_dir: &Path, sh: &str) -> PathBuf {
+    let allow_seed = out_dir.join("allow-seed");
+    fs::write(&allow_seed, "1").unwrap();
+    let flake_nix = format!(
+        r#"{{
+  outputs = {{ self }}: let
+    mk = name: body: derivation {{
+      inherit name;
+      system = "{sys}";
+      builder = "{sh}";
+      args = [ "-c" body ];
+    }};
+    cachedSharedIn = mk "cached-shared-in" "if [ ! -f '{allow}' ]; then echo 'must substitute cached-shared-in' >&2; exit 1; fi; echo cached-shared > \"$out\"";
+    cachedLegIn = mk "cached-leg-in" "if [ ! -f '{allow}' ]; then echo 'must substitute cached-leg-in' >&2; exit 1; fi; echo cached-leg > \"$out\"";
+    sharedDep = mk "shared-dep" "cat ${{cachedSharedIn}} > \"$out\"; echo shared >> \"$out\"";
+  in {{
+    checks."{sys}" = {{
+      alpha = mk "check-alpha" "cat ${{sharedDep}} ${{cachedLegIn}} > \"$out\"; echo alpha >> \"$out\"";
+      beta = mk "check-beta" "cat ${{sharedDep}} > \"$out\"; echo beta >> \"$out\"";
+    }};
+    packages."{sys}" = {{
+      seed_shared = cachedSharedIn;
+      seed_leg = cachedLegIn;
+    }};
+  }};
+}}"#,
+        sys = env.system,
+        allow = allow_seed.display(),
+    );
+    let repo = env.make_flake("read-store-flake", &flake_nix);
+
+    let ns_seed = env.fresh_state();
+    let seed_cfg = env.base_config(&ns_seed);
+    let build_seed = |attr: &str| -> String {
+        let mut c = burrow_test::command(which("nix"));
+        c.current_dir(&repo)
+            .args([
+                "build",
+                "--no-link",
+                "--print-out-paths",
+                &format!(".#packages.{}.{attr}", env.system),
+            ])
+            .env("NIX_CONFIG", &seed_cfg)
+            .env("NIX_STORE_DIR", &env.store)
+            .env("XDG_CACHE_HOME", &ns_seed.xdg)
+            .stdin(Stdio::null());
+        let o = c.output().unwrap();
+        assert_ok(&format!("seed {attr}"), &o);
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    };
+    let seed_shared_out = build_seed("seed_shared");
+    let seed_leg_out = build_seed("seed_leg");
+    env.copy_to_build_store(&ns_seed, &[seed_shared_out, seed_leg_out], None);
+
+    // Forbid cold rebuilds of the two seed inputs and wipe the local store.
+    fs::remove_file(&allow_seed).unwrap();
+    env.clear_store();
+    repo
+}
+
+fn setup_recording_nix_shim(out_dir: &Path, sh: &str) -> (PathBuf, PathBuf) {
+    let real_nix = which("nix");
+    let fake_bin = out_dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let env_log = out_dir.join("worker-nix-env.log");
+    burrow_test::executable(
+        fake_bin.join("nix"),
+        format!(
+            r#"#!{sh}
+if [ "${{1:-}}" = "build" ]; then
+  {{
+    printf '===BUILD===\n'
+    printf 'ARGS=%s\n' "$*"
+    if [ "${{BUILDS+x}}" = "x" ]; then
+      printf 'BUILDS=SET:%s\n' "$BUILDS"
+    else
+      printf 'BUILDS=UNSET\n'
+    fi
+    if [ "${{BUILDS_SUBSTITUTER+x}}" = "x" ]; then
+      printf 'BUILDS_SUBSTITUTER=SET:%s\n' "$BUILDS_SUBSTITUTER"
+    else
+      printf 'BUILDS_SUBSTITUTER=UNSET\n'
+    fi
+    printf 'NIX_CONFIG_BEGIN\n%s\nNIX_CONFIG_END\n' "${{NIX_CONFIG:-}}"
+  }} >> "{log}"
+fi
+exec "{nix}" "$@"
+"#,
+            log = env_log.display(),
+            nix = real_nix.display(),
+        ),
+    );
+    (fake_bin, env_log)
+}
+
+#[test]
+fn single_job_forwards_read_only_build_store_to_shared_and_leg_workers() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let out_dir = env.root.join("read-store-forward");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Seed two remote-only signed inputs (`cached-shared-in` and
+    // `cached-leg-in`), forbid cold rebuilds, and wipe the local store so
+    // `run_shared_cold` and `run_leg` must substitute them from `--build-store`.
+    let repo = setup_seeded_read_store_flake(&env, &out_dir, &sh);
+    let (fake_bin, env_log) = setup_recording_nix_shim(&out_dir, &sh);
+
+    let ns_run = env.fresh_state();
+    let path_with_shim = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let res_p = out_dir.join("result.json");
+    let log_p = out_dir.join("run.log");
+    let run = env.bin(
+        &repo,
+        &ns_run,
+        "",
+        &[("PATH", &path_with_shim)],
+        &[
+            "run",
+            "--flake",
+            repo.to_str().unwrap(),
+            "--build-store",
+            &env.url,
+            "--build-store-key",
+            &env.pk,
+            "--out",
+            res_p.to_str().unwrap(),
+            "--log",
+            log_p.to_str().unwrap(),
+        ],
+    );
+    assert_ok("run --build-store --build-store-key", &run);
+    let res = read_json(&res_p);
+    assert_eq!(res["result"], "pass", "{res}");
+
+    let recorded = fs::read_to_string(&env_log).expect("worker nix build log must exist");
+    let blocks: Vec<&str> = recorded
+        .split("===BUILD===\n")
+        .filter(|b| !b.is_empty() && !b.contains("--dry-run"))
+        .collect();
+    let shared_block = blocks
+        .iter()
+        .find(|b| b.contains("shared-dep.drv"))
+        .copied()
+        .unwrap_or_else(|| panic!("expected shared-dep.drv build record in:\n{recorded}"));
+    let leg_block = blocks
+        .iter()
+        .find(|b| b.contains("check-alpha.drv"))
+        .copied()
+        .unwrap_or_else(|| panic!("expected check-alpha.drv build record in:\n{recorded}"));
+
+    let want_sub = format!("extra-substituters = {}", env.url);
+    let want_key = format!("extra-trusted-public-keys = {}", env.pk);
+    let want_env_sub = format!("BUILDS_SUBSTITUTER=SET:{}", env.url);
+    for (label, block) in [("run_shared_cold", shared_block), ("run_leg", leg_block)] {
+        assert!(
+            block.contains("BUILDS=UNSET\n"),
+            "{label} must keep BUILDS unset:\n{block}"
+        );
+        assert!(
+            block.contains(&want_env_sub),
+            "{label} must set BUILDS_SUBSTITUTER to --build-store URL:\n{block}"
+        );
+        assert!(
+            block.contains(&want_sub),
+            "{label} must include extra-substituters in NIX_CONFIG:\n{block}"
+        );
+        assert!(
+            block.contains(&want_key),
+            "{label} must include extra-trusted-public-keys in NIX_CONFIG:\n{block}"
+        );
+        assert!(
+            !block.contains("accept-flake-config = false"),
+            "{label} must not enable store-writer NIX_CONFIG when BUILDS is unset:\n{block}"
+        );
+    }
 }

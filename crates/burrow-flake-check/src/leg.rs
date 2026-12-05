@@ -23,6 +23,8 @@ pub struct LegOptions {
     pub out: Option<PathBuf>,
     pub log: Option<PathBuf>,
     pub tree: Option<String>,
+    pub build_store: Option<String>,
+    pub build_store_key: Option<String>,
     pub queue_wait_ms: Option<u64>,
     pub max_silent_time: u32,
     pub build_timeout: Option<u32>,
@@ -31,6 +33,20 @@ pub struct LegOptions {
     pub flaky_expired: Option<PathBuf>,
     pub flaky_report: Option<PathBuf>,
     pub roots_dir: Option<PathBuf>,
+}
+
+/// Options for building `plan.shared_cold` derivations via [`run_shared_cold`].
+#[derive(Debug, Clone)]
+pub struct SharedColdOptions<'a> {
+    pub plan_path: &'a Path,
+    pub plan_digest: &'a str,
+    pub log_path: &'a Path,
+    pub roots_dir: Option<&'a Path>,
+    pub build_store: Option<&'a str>,
+    pub build_store_key: Option<&'a str>,
+    pub max_silent_time: u32,
+    pub build_timeout: Option<u32>,
+    pub run_timeout: Duration,
 }
 
 /// Outcome of building `plan.shared_cold` derivations, preserving the
@@ -227,21 +243,43 @@ pub(crate) fn settle_shared_status(watched: Result<Ended>) -> (GateVerdict, Opti
     }
 }
 
+/// Apply build worker `NIX_CONFIG` and optional read-only build-store
+/// substituter settings to a spawned `--worker shared` or `--worker leg`
+/// process. Write authorization stays strictly tied to `BUILDS` (never
+/// populated from `build_store`).
+fn apply_worker_build_env(
+    c: &mut Command,
+    build_store: Option<&str>,
+    build_store_key: Option<&str>,
+    max_silent_time: u32,
+    build_timeout: Option<u32>,
+) {
+    let base_cfg =
+        builds::nix_config_with_read_store(&var("NIX_CONFIG"), build_store, build_store_key);
+    c.env(
+        "NIX_CONFIG",
+        leg_nix_config(&base_cfg, max_silent_time, build_timeout, builds::writes()),
+    );
+    if !builds::was_dropped()
+        && let Some(url) = build_store
+            .map(str::trim)
+            .filter(|u| !builds::normalize_url(u).is_empty())
+    {
+        c.env("BUILDS_SUBSTITUTER", url);
+    }
+}
+
 /// Build `plan.shared_cold` derivations once (in the plan job or single-job
 /// mode) without evaluating anything, preserving `heavy` slots, `max-silent-time`,
 /// deadlines, and substituter fallback rules.
-pub fn run_shared_cold(
-    plan_path: &Path,
-    plan_digest: &str,
-    log_path: &Path,
-    roots_dir: Option<&Path>,
-    max_silent_time: u32,
-    build_timeout: Option<u32>,
-    run_timeout: Duration,
-) -> Result<SharedBuildOutcome> {
-    let bytes = fs::read(plan_path)
-        .map_err(|e| err(format!("couldn't read plan {}: {e}", plan_path.display())))?;
-    let plan = planner::verify_plan(&bytes, plan_digest)?;
+pub fn run_shared_cold(opts: &SharedColdOptions<'_>) -> Result<SharedBuildOutcome> {
+    let bytes = fs::read(opts.plan_path).map_err(|e| {
+        err(format!(
+            "couldn't read plan {}: {e}",
+            opts.plan_path.display()
+        ))
+    })?;
+    let plan = planner::verify_plan(&bytes, opts.plan_digest)?;
     if plan.shared_cold.is_empty() {
         return Ok(SharedBuildOutcome {
             status: GateVerdict::Pass,
@@ -250,41 +288,39 @@ pub fn run_shared_cold(
             degradations: current_degradations(),
         });
     }
-    if let Some(parent) = log_path.parent()
+    if let Some(parent) = opts.log_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let work = Work::new_in(&temp_base(), "flake-shared")?;
     let report_path = work.0.join("shared-report.json");
-    let mut log_file = fs::File::create(log_path)
-        .map_err(|e| err(format!("couldn't create {}: {e}", log_path.display())))?;
+    let mut log_file = fs::File::create(opts.log_path)
+        .map_err(|e| err(format!("couldn't create {}: {e}", opts.log_path.display())))?;
     let mut worker_args = vec![
         "--worker".to_owned(),
         "shared".to_owned(),
         "--plan".to_owned(),
-        s(plan_path).to_owned(),
+        s(opts.plan_path).to_owned(),
         "--plan-digest".to_owned(),
         planner::plan_digest(&bytes),
         "--worker-report".to_owned(),
         s(&report_path).to_owned(),
     ];
-    if let Some(r) = roots_dir {
+    if let Some(r) = opts.roots_dir {
         worker_args.extend(["--roots-dir".to_owned(), s(r).to_owned()]);
     }
     let refs: Vec<&str> = worker_args.iter().map(String::as_str).collect();
     let mut c = merged(s(&env::current_exe()?), &refs);
-    c.env(
-        "NIX_CONFIG",
-        leg_nix_config(
-            &var("NIX_CONFIG"),
-            max_silent_time,
-            build_timeout,
-            builds::writes(),
-        ),
+    apply_worker_build_env(
+        &mut c,
+        opts.build_store,
+        opts.build_store_key,
+        opts.max_silent_time,
+        opts.build_timeout,
     );
     let started = Instant::now();
-    let watched = watch_duration(c, run_timeout, &mut log_file, &mut io::stdout());
+    let watched = watch_duration(c, opts.run_timeout, &mut log_file, &mut io::stdout());
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (status, error) = settle_shared_status(watched);
     let report: Option<SharedWorkerReport> = fs::read(&report_path)
@@ -547,14 +583,12 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
     }
     let refs: Vec<&str> = worker_args.iter().map(String::as_str).collect();
     let mut c = merged(s(&env::current_exe()?), &refs);
-    c.env(
-        "NIX_CONFIG",
-        leg_nix_config(
-            &var("NIX_CONFIG"),
-            opts.max_silent_time,
-            opts.build_timeout,
-            builds::writes(),
-        ),
+    apply_worker_build_env(
+        &mut c,
+        opts.build_store.as_deref(),
+        opts.build_store_key.as_deref(),
+        opts.max_silent_time,
+        opts.build_timeout,
     );
     let limit = opts
         .run_timeout_duration
@@ -649,6 +683,8 @@ struct LegCliFlags {
     out: Option<PathBuf>,
     log: Option<PathBuf>,
     tree: Option<String>,
+    build_store: Option<String>,
+    build_store_key: Option<String>,
     queue_wait_ms: Option<u64>,
     max_silent_time: Option<u32>,
     build_timeout: Option<u32>,
@@ -677,6 +713,14 @@ fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
             "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
             "--log" => f.log = Some(PathBuf::from(next(&mut i)?)),
             "--tree" => f.tree = Some(next(&mut i)?),
+            "--build-store" => {
+                let trimmed = next(&mut i)?.trim().to_owned();
+                f.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
+            }
+            "--build-store-key" => {
+                let trimmed = next(&mut i)?.trim().to_owned();
+                f.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
+            }
             "--queue-wait-ms" => {
                 f.queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--queue-wait-ms")?)
             }
@@ -738,6 +782,8 @@ where
         out: f.out,
         log: f.log,
         tree: f.tree,
+        build_store: f.build_store,
+        build_store_key: f.build_store_key,
         queue_wait_ms,
         max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
         build_timeout,
@@ -759,6 +805,8 @@ Options:
   --out <PATH>              Write leg result JSON (`burrow-flake-leg/v1`) to PATH
   --log <PATH>              Write leg build log to PATH
   --tree <OID>              Expected git tree OID to verify against plan
+  --build-store <URL>       Read-only build store substituter URL
+  --build-store-key <KEY>   Public key for --build-store
   --queue-wait-ms <MS>      Runner queue wait in milliseconds (default: BURROW_QUEUE_WAIT_MS)
   --max-silent-time <SECS>  Per-build silence timeout (default: 3600)
   --build-timeout <SECS>    Per-build hard deadline in seconds (default: BURROW_BUILD_TIMEOUT)

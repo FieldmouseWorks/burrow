@@ -6,7 +6,7 @@
 //! runners (`legs: 1`, `install-nix: false`) and local `flake-gate`.
 use super::*;
 use crate::join::{JoinInputs, emit_outputs, join_plan, load_gate_file};
-use crate::leg::{LegOptions, run_leg, run_shared_cold};
+use crate::leg::{LegOptions, SharedColdOptions, run_leg, run_shared_cold};
 use crate::planner::PlanOutput;
 use crate::result::{
     DiskSpace, GateResult, GateVerdict, LEG_CONTRACT, LegResult, Revision, parse_u64,
@@ -163,15 +163,17 @@ fn build_planned_work(
     let (shared_build_ms, shared_build_status, shared_build_error) =
         if !plan_out.plan.shared_cold.is_empty() {
             let rem = deadline.saturating_duration_since(Instant::now());
-            let outcome = run_shared_cold(
+            let outcome = run_shared_cold(&SharedColdOptions {
                 plan_path,
-                &plan_out.digest,
-                &shared_log_path,
-                Some(roots),
-                opts.max_silent_time,
-                opts.build_timeout,
-                rem,
-            )?;
+                plan_digest: &plan_out.digest,
+                log_path: &shared_log_path,
+                roots_dir: Some(roots),
+                build_store: opts.build_store.as_deref(),
+                build_store_key: opts.build_store_key.as_deref(),
+                max_silent_time: opts.max_silent_time,
+                build_timeout: opts.build_timeout,
+                run_timeout: rem,
+            })?;
             degradations.extend(outcome.degradations);
             (outcome.duration_ms, Some(outcome.status), outcome.error)
         } else {
@@ -202,6 +204,9 @@ fn build_planned_work(
         } else {
             let leg_log_path = work_dir.join("leg-1.log");
             let rem = deadline.saturating_duration_since(Instant::now());
+            let build_store_dropped = degradations
+                .iter()
+                .any(|d| d == builds::DEGRADED_BUILDS_FALLBACK);
             let leg_res = run_leg(&LegOptions {
                 plan: plan_path.to_path_buf(),
                 plan_digest: plan_out.digest.clone(),
@@ -209,6 +214,12 @@ fn build_planned_work(
                 out: None,
                 log: Some(leg_log_path.clone()),
                 tree: opts.tree_override.clone(),
+                build_store: (!build_store_dropped)
+                    .then(|| opts.build_store.clone())
+                    .flatten(),
+                build_store_key: (!build_store_dropped)
+                    .then(|| opts.build_store_key.clone())
+                    .flatten(),
                 queue_wait_ms: None,
                 max_silent_time: opts.max_silent_time,
                 build_timeout: opts.build_timeout,

@@ -129,53 +129,6 @@ fn nix_store_dir(cfg: &str) -> String {
     "/nix/store".to_owned()
 }
 
-fn active_substituters(cfg: &str) -> Vec<String> {
-    let mut c = cmd("nix", &["config", "show", "substituters"]);
-    if !cfg.is_empty() {
-        c.env("NIX_CONFIG", cfg);
-    }
-    if let Ok(o) = output(c)
-        && o.status.success()
-    {
-        return String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-    }
-    Vec::new()
-}
-
-/// Construct the `NIX_CONFIG` used when probing stores: starts from the current
-/// process's `NIX_CONFIG`, appending `extra-substituters` and
-/// `extra-trusted-public-keys` for an explicit `--build-store` when not already
-/// configured.
-fn effective_nix_config(build_store: Option<&str>, build_store_key: Option<&str>) -> String {
-    let mut cfg = builds::nix_config();
-    if let Some(url) = build_store {
-        let norm = builds::normalize_url(url);
-        let active = active_substituters(&cfg);
-        let already_present = active
-            .iter()
-            .any(|a| a == url || (!url.contains('?') && builds::normalize_url(a) == norm));
-        if !norm.is_empty() && !already_present {
-            if !cfg.is_empty() {
-                cfg.push('\n');
-            }
-            cfg.push_str(&format!("extra-substituters = {url}"));
-        }
-    }
-    if let Some(key) = build_store_key {
-        let key = key.trim();
-        if !key.is_empty() && !cfg.contains(key) {
-            if !cfg.is_empty() {
-                cfg.push('\n');
-            }
-            cfg.push_str(&format!("extra-trusted-public-keys = {key}"));
-        }
-    }
-    cfg
-}
-
 /// Parse `nix path-info --json --json-format 2` output into the set of present
 /// full store paths.
 pub(crate) fn parse_path_info_present(
@@ -647,8 +600,11 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
     let eval_outputs_sum_ms: u64 = evaluated.iter().map(|o| o.eval_ms).sum();
 
     let store_started = Instant::now();
-    let nix_cfg =
-        effective_nix_config(opts.build_store.as_deref(), opts.build_store_key.as_deref());
+    let nix_cfg = builds::nix_config_with_read_store(
+        &builds::nix_config(),
+        opts.build_store.as_deref(),
+        opts.build_store_key.as_deref(),
+    );
     let unique_check_drvs: Vec<String> = evaluated
         .iter()
         .filter(|o| o.check && o.name.as_deref().is_none_or(|n| !opts.skip.contains(n)))
@@ -660,7 +616,7 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         .first()
         .and_then(|d| Path::new(d).parent().map(|p| s(p).to_owned()))
         .unwrap_or_else(|| nix_store_dir(&nix_cfg));
-    let substituters = active_substituters(&nix_cfg);
+    let substituters = builds::configured_substituters(&nix_cfg).unwrap_or_default();
 
     let (graph, store_facts) = probe_stores(
         &unique_check_drvs,
