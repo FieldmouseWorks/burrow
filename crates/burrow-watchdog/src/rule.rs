@@ -183,8 +183,8 @@ fn identity(r: &Read) -> Option<String> {
     }
 }
 
-/// Each item on a cycle of waits, and why, in words: the item it waits on
-/// whose own wait comes back to it, or itself.
+/// Each item on a cycle of waits that can't end, and why, in words: the
+/// item it waits on whose own wait comes back to it, or itself.
 fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
     let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in all.iter().enumerate() {
@@ -214,6 +214,23 @@ fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
             to
         })
         .collect();
+    // Any one of an item's waits ending ends it (an await on two PRs
+    // resumes on either), so only an item whose every wait is on one that
+    // can't move either is trapped. A name no item answers to (a check, a
+    // PR no source keeps an item for) is a way out, as is an item with one:
+    // each is peeled until none is left to peel, and only what's left can
+    // be on a cycle that can't end.
+    let mut trapped: Vec<bool> = all
+        .iter()
+        .map(|r| {
+            let on = &r.waiting.wait_on;
+            !on.is_empty() && on.iter().all(|w| by.contains_key(&reference(w)))
+        })
+        .collect();
+    while let Some(i) = (0..all.len()).find(|&i| trapped[i] && next[i].iter().any(|&j| !trapped[j]))
+    {
+        trapped[i] = false;
+    }
     let reaches = |from: usize, to: usize| {
         let mut seen = BTreeSet::from([from]);
         let mut todo = vec![from];
@@ -226,7 +243,7 @@ fn cycles(all: &[Read]) -> BTreeMap<usize, String> {
         false
     };
     let mut out = BTreeMap::new();
-    for (i, to) in next.iter().enumerate() {
+    for (i, to) in next.iter().enumerate().filter(|&(i, _)| trapped[i]) {
         if let Some(&j) = to.iter().find(|&&j| reaches(j, i)) {
             let why = if j == i {
                 "it waits on itself, and nothing else can end that".to_owned()
@@ -294,29 +311,27 @@ mod tests {
 
     // A wait on its own wait is a cycle of one: a job on itself, or a PR's
     // item on that PR when no other item is it. A PR another source keeps
-    // an item for too is that item, and waiting on it is no cycle.
+    // an item for too is that item, and waiting on it is no cycle, even
+    // when that item can't move either: it waits on a cycle from outside.
     #[test]
     fn a_wait_on_itself_cant_end() {
         const PR: &str = "https://github.com/sam/r/pull/7";
+        const ITSELF: Option<&str> = Some("it waits on itself, and nothing else can end that");
         let got = judged(&[
             (PROJ, "a", Some(PR), &["job:a"], false),
             ("flow", "sam/r#7", Some(PR), &[PR], false),
         ]);
         for v in &got {
-            assert_eq!(
-                cant_end(v),
-                Some("it waits on itself, and nothing else can end that"),
-                "{got:?}"
-            );
+            assert_eq!(cant_end(v), ITSELF, "{got:?}");
         }
         let got = judged(&[
             ("flow", "sam/r#7", Some(PR), &["sam/r#7"], false),
-            ("steward", "7", Some(PR), &[], false),
+            ("steward", "7", Some(PR), &["job:a"], false),
+            (PROJ, "a", None, &["job:a"], false),
         ]);
-        assert!(
-            got.iter().all(|v| matches!(v, Verdict::Waiting(_))),
-            "{got:?}"
-        );
+        assert!(matches!(got[0], Verdict::Waiting(_)), "{got:?}");
+        assert!(matches!(got[1], Verdict::Waiting(_)), "{got:?}");
+        assert_eq!(cant_end(&got[2]), ITSELF, "{got:?}");
     }
 
     // Around three jobs, each on the cycle can't end, and one that waits on
@@ -343,6 +358,31 @@ mod tests {
         ]);
         assert!(cant_end(&got[0]).is_some(), "{got:?}");
         assert!(matches!(got[1], Verdict::Paused(_)), "{got:?}");
+    }
+
+    // An await ends with any one of its targets. A job on two, one waiting
+    // back on it and one that can move (a PR no source keeps, or a job that
+    // waits on nothing it names), can end, and so can the one waiting on it.
+    // On two that both wait back on it, none of the three can.
+    #[test]
+    fn an_await_on_two_ends_with_either() {
+        for y in ["sam/r#9", "job:y"] {
+            let got = judged(&[
+                (PROJ, "j", None, &["job:x", y], false),
+                (PROJ, "x", None, &["job:j"], false),
+                (PROJ, "y", None, &[], false),
+            ]);
+            assert!(
+                got.iter().all(|v| matches!(v, Verdict::Waiting(_))),
+                "{y}: {got:?}"
+            );
+        }
+        let got = judged(&[
+            (PROJ, "j", None, &["job:x", "job:y"], false),
+            (PROJ, "x", None, &["job:j"], false),
+            (PROJ, "y", None, &["job:j"], false),
+        ]);
+        assert!(got.iter().all(|v| cant_end(v).is_some()), "{got:?}");
     }
 
     #[test]

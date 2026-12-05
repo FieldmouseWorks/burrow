@@ -74,8 +74,9 @@ pub struct Waiting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
     /// What it waits on, by reference: a PR or issue (its URL, or
-    /// `OWNER/REPO#N`), or `job:ID` for proj's job ID. A cycle of these is a
-    /// wait that can't end.
+    /// `OWNER/REPO#N`), or `job:ID` for proj's job ID. Any one of them ending
+    /// ends the wait, so it can't end only when every one is an item that
+    /// can't either, around a cycle back to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait_on: Vec<String>,
     /// When what ends its wait came about, or comes about by the clock (a

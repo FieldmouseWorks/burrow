@@ -667,8 +667,20 @@ pub(crate) fn project(cfg: &Config, job: &Job, was: Option<&Entry>) -> Option<En
     } else {
         record.overdue_at
     };
+    // What can end it, any one of them: a park's own wait alone, since
+    // what it holds under the park moves it only once the park lets it go.
+    let ends = if parked {
+        record.wait.get(..1).unwrap_or_default()
+    } else {
+        &record.wait[..]
+    };
     let released = released(cfg, &record, &local, was);
-    let never = record.wait.iter().find_map(|w| never(cfg, w));
+    // Nothing can end it only when nothing of what could can.
+    let never = ends
+        .iter()
+        .map(|w| never(cfg, w))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|why| why.into_iter().next());
     // With no deadline, what came about or can't is still the rule's to
     // read: a park on a job that ended has its release and nothing else.
     let due = match due {
@@ -680,7 +692,12 @@ pub(crate) fn project(cfg: &Config, job: &Job, was: Option<&Entry>) -> Option<En
         item: item(due),
         waiting: Waiting {
             wait: label(),
-            wait_on: record.wait.iter().filter_map(reference).collect(),
+            // Each by what another entry may be, or by its label, which no
+            // entry is, so the rule reads it as a way out of any cycle.
+            wait_on: ends
+                .iter()
+                .map(|w| reference(w).unwrap_or_else(|| w.label()))
+                .collect(),
             released,
             never,
             paused: None,
@@ -719,30 +736,43 @@ fn never(cfg: &Config, w: &Wait) -> Option<String> {
     }
 }
 
-/// When what ends every one of the record's waits came about, or comes
-/// about by the clock (a quota's or a usage hold's reset): None while one
-/// holds with nothing to date its end, and for a turn in the line's own
-/// slots, whose freeing is the line working, not a release, nor for a
-/// running turn, whose deadline judges it. A park's is
-/// its park's wait alone: its release is what moves it, and what it holds
-/// under the park (an await) is watched once it's let go. An await
-/// proj-watch found news on, and couldn't start the next turn with, was
-/// released when it first found it: any one of them ending resumes the
-/// job. One the record can't date is dated when a look first saw it, kept
-/// from `was` for the same wait.
+/// When the job was released: when what ends every one of the record's
+/// waits came about, or comes about by the clock (a quota's or a usage
+/// hold's reset), or, sooner, when proj-watch first found news on an await
+/// and couldn't start the next turn with it, since any one of them ending
+/// resumes the job. None for a running turn, whose deadline judges it. A
+/// park's is its park's wait alone: its release is what moves it, and what
+/// it holds under the park (an await) is watched once it's let go.
 fn released(
     cfg: &Config,
     record: &crate::record::Record,
     f: &crate::wait::Facts,
     was: Option<&Entry>,
 ) -> Option<f64> {
-    let waits = match record.stage {
-        Stage::Parked => record.wait.get(..1)?,
+    let (waits, news) = match record.stage {
+        Stage::Parked => (record.wait.get(..1)?, None),
         // A running turn is moving: its deadline is the stall.
         Stage::Running => return None,
-        _ if f.news.is_some() => return f.news.map(|at| at as f64),
-        _ => &record.wait[..],
+        _ => (&record.wait[..], f.news.map(|at| at as f64)),
     };
+    match (all_ended(cfg, record, waits, f, was), news) {
+        (Some(at), Some(news)) => Some(at.min(news)),
+        (at, news) => at.or(news),
+    }
+}
+
+/// When what ends every one of `waits` came about: None while one holds
+/// with nothing to date its end, and for a turn in the line's own slots,
+/// whose freeing is the line working, not a release. One the record can't
+/// date is dated when a look first saw it, kept from `was` for the same
+/// wait.
+fn all_ended(
+    cfg: &Config,
+    record: &crate::record::Record,
+    waits: &[Wait],
+    f: &crate::wait::Facts,
+    was: Option<&Entry>,
+) -> Option<f64> {
     if waits.is_empty() {
         return None;
     }

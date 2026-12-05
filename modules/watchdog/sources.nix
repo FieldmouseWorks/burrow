@@ -26,8 +26,9 @@ in
         what it waits on now, `{"at": EPOCH, "items": {KEY: {"what", "link",
         "phase", "since", "due", "kick"}}}` (crates/burrow-watchdog). An
         item may also say what its source found of what ends its wait, for
-        the one stall rule: `wait` (it, in words), `wait_on` (what it waits
-        on: `job:ID`, a PR or issue), `released` (when what ends it came
+        the one stall rule: `wait` (it, in words), `wait_on` (what can end
+        it, any one of them: `job:ID`, a PR or issue, or in words what no
+        item is), `released` (when what ends it came
         about), `never` (why nothing can end it) and `paused` (the owner's
         pause it waits on, in words: shown, never a stall, and no `due`).
         The modules that have such waits add theirs.

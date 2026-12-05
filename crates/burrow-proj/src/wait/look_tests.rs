@@ -308,6 +308,35 @@ fn an_await_github_released_whose_turn_couldnt_start_is_released() {
     }
 }
 
+/// A job awaiting two others, one over and one still at work: the watcher
+/// finds the one over, and when the turn it would start can't, the job is
+/// released from then, though the other hasn't ended.
+#[test]
+fn an_await_on_jobs_one_over_whose_turn_couldnt_start_is_released() {
+    let mut r = rig();
+    r.cfg.waits = Some(r.dir.path().join("waits.json"));
+    r.cfg.tools.systemd_run = "false".into();
+    r.job("a", None);
+    r.other(true);
+    let job = r.job("j1", None);
+    fs::write(job.turn("1", "end"), "await\n").unwrap();
+    let mut lines = String::new();
+    for id in ["a", "o"] {
+        lines.push_str(&Wait::Job(id.into()).await_line(now() - 5).unwrap());
+    }
+    fs::write(job.path("await"), lines).unwrap();
+    let before = now();
+    crate::watch::look(&r.cfg, "").unwrap();
+    assert_eq!(job.turns().as_deref(), Some("1"));
+    assert!(crate::record::awaiting(&job));
+    let entry = crate::waits::entry_of(&r.cfg, "j1").unwrap();
+    assert_eq!(entry.waiting.wait_on, ["job:a", "job:o"]);
+    assert!(
+        entry.waiting.released.is_some_and(|at| at >= before as f64),
+        "{entry:?}"
+    );
+}
+
 /// A reversible question's deadline is what ends its wait on an answer
 /// (no reply needed): the watcher reads it as it looks.
 #[test]

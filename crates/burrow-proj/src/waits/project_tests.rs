@@ -146,6 +146,77 @@ fn an_await_names_what_it_awaits() {
     assert_eq!(e.waiting.wait_on, ["sam/box#916"], "{e:?}");
 }
 
+/// Job `id`, its turn ended awaiting each of `waits`.
+fn awaiting_all<'a>(r: &'a Rig, id: &'static str, waits: &[Wait]) -> Job<'a> {
+    let job = r.job(id, None);
+    fs::write(job.turn("1", "end"), "await\n").unwrap();
+    let lines: String = waits
+        .iter()
+        .map(|w| w.await_line(now() - 5).unwrap())
+        .collect();
+    fs::write(job.path("await"), lines).unwrap();
+    job
+}
+
+// Any one of an await's targets ends it, so each is named, one no entry
+// can be (GitHub's quota) by its label: the rule reads that as a way out
+// of any cycle through the others. And a job it awaits that isn't there is
+// no wait that can't end while another target can.
+#[test]
+fn an_await_names_each_way_out() {
+    let r = rig();
+    awaiting(&r, "o", "sam/box#5");
+    let reset = Wait::Quota(now() + 3600);
+    let job = awaiting_all(&r, "j1", &[Wait::Job("o".into()), reset.clone()]);
+    let e = project(&r.cfg, &job, None).unwrap();
+    assert_eq!(
+        e.waiting.wait_on,
+        ["job:o".to_owned(), reset.label()],
+        "{e:?}"
+    );
+    let job = awaiting_all(
+        &r,
+        "j2",
+        &[
+            Wait::Job("gone".into()),
+            Wait::Changed("sam/box#5".into(), "{}".into()),
+        ],
+    );
+    let e = project(&r.cfg, &job, None).unwrap();
+    assert_eq!(e.waiting.never, None, "{e:?}");
+    let job = awaiting_all(&r, "j3", &[Wait::Job("gone".into())]);
+    let e = project(&r.cfg, &job, None).unwrap();
+    assert!(e.waiting.never.is_some(), "{e:?}");
+}
+
+// A park is moved by its own wait alone: what it holds under the park (an
+// await) is no way out of it until the park lets it go.
+#[test]
+fn a_park_names_its_own_wait_alone() {
+    let r = rig();
+    awaiting(&r, "o", "sam/box#5");
+    let job = parked(&r, "j1", Wait::Job("o".into()));
+    let line = Wait::Changed("sam/box#7".into(), "{}".into()).await_line(now() - 5);
+    fs::write(job.path("await"), line.unwrap()).unwrap();
+    let held = crate::record::derive(&job).wait;
+    assert!(held.len() > 1, "{held:?}");
+    let e = project(&r.cfg, &job, None).unwrap();
+    assert_eq!(e.waiting.wait_on, ["job:o"], "{e:?}");
+}
+
+// A quota's reset dates its release, though the watcher found the news
+// only later: the release is the sooner of the two.
+#[test]
+fn an_await_released_by_the_clock_keeps_that_date_after_news() {
+    let r = rig();
+    let until = now() - 600;
+    let job = awaiting_all(&r, "j1", &[Wait::Quota(until)]);
+    fs::write(job.path("await-news"), format!("1\n{}\n", now() - 10)).unwrap();
+    assert!(crate::record::await_news(&job).is_some());
+    let e = project(&r.cfg, &job, None).unwrap();
+    assert_eq!(e.waiting.released, Some(until as f64), "{e:?}");
+}
+
 // What happened to a job is what releases a wait on it: once the job a park
 // waits on ends, the park's entry says so, though only that job was looked
 // at again.
