@@ -59,6 +59,7 @@ let
     switchState = "/t/switch";
     currentSystem = "/t/current";
     lock = "/t/lock";
+    wake = "/t/wake.json";
     timers = [ ];
     tools = lib.genAttrs [ "sudo" "notify" "vulnix" "curl" "install" "logger" "systemctl" ] (name: stand name "exit 0") // {
       boot = null;
