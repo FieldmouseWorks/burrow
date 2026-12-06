@@ -1,7 +1,8 @@
 //! An issue's worker is held under its key (`enrollment::job_key`): a pass
 //! that started one and failed to record it joins it on the next pass, and
 //! never starts a second on the same issue; one the inbox stopped (parked)
-//! lets the key go, so relabelling still starts a fresh job.
+//! lets the key go, so relabelling still starts a fresh job, and so does
+//! forgetting its repo, even while the old worker is at work.
 use super::parking_tests::{fixture, on_github};
 use super::sorting_tests::{Box, issue};
 use crate::job::Job;
@@ -153,4 +154,42 @@ fn a_worker_whose_dir_was_removed_is_taken_up_afresh() {
     let again = read(&record.join("job")).expect("a fresh worker recorded");
     assert_ne!(again, first);
     assert!(Job::new(&b.cfg, &again).dir.is_dir());
+}
+
+#[test]
+fn a_forgotten_repos_issue_is_a_fresh_job_while_its_old_one_is_at_work() {
+    let b = fixture();
+    let launches = units(&b);
+    let ready = listed(&b, 9, &[]);
+    on_github(&b, &ready);
+    b.pass()
+        .new_issues("sam/box", std::slice::from_ref(&ready))
+        .unwrap();
+    let state = b.cfg.inbox.as_ref().unwrap().state.clone();
+    let record = state.join("sam_box-9");
+    let first = read(&record.join("job")).expect("a worker recorded");
+    // Others' keys, one of a like name, and one the same repo's triage held.
+    let keys = b.cfg.jobs.join(".keys");
+    for (name, to) in [
+        ("inbox+issue+sam+boxer+9", "x1"),
+        ("fix+sam+box+9", "x2"),
+        ("inbox+triage+sam+box+3", "x3"),
+    ] {
+        std::os::unix::fs::symlink(to, keys.join(name)).unwrap();
+    }
+    // Forgotten (as another spelling has it): the old worker is the
+    // steward's to stop, and still at work, but it's not this issue's.
+    super::forget(&b.cfg, &state, "SAM/Box").unwrap();
+    assert!(Job::new(&b.cfg, &first).at_work().unwrap());
+    b.pass().new_issues("sam/box", &[ready]).unwrap();
+    let fresh = read(&record.join("job")).expect("a fresh worker recorded");
+    assert_ne!(fresh, first, "the forgotten repo's worker was joined");
+    assert_eq!(workers(&b).len(), 2);
+    let launched = fs::read_to_string(&launches).unwrap();
+    assert_eq!(launched.lines().count(), 2, "{launched}");
+    let held = |name: &str| fs::read_link(keys.join(name)).ok();
+    assert_eq!(held("inbox+issue+sam+box+9"), Some(PathBuf::from(&fresh)));
+    assert_eq!(held("inbox+issue+sam+boxer+9"), Some(PathBuf::from("x1")));
+    assert_eq!(held("fix+sam+box+9"), Some(PathBuf::from("x2")));
+    assert_eq!(held("inbox+triage+sam+box+3"), None);
 }

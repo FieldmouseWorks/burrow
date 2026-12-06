@@ -10,11 +10,11 @@ use crate::job::Job;
 use crate::record::JobFile;
 use crate::{Fail, io_fail};
 
-/// All the inbox kept about a repo's issues (which job each is, what of it
-/// has been answered, that the repo has the label, that it's out of reach),
-/// gone, so the next pass takes each open one up as new: the steward's
-/// (autoland's repos.py), when GitHub's repo of that name is another one than
-/// the deleted repo it was. Its issue N isn't the deleted one's N, and none of
+/// All the inbox kept about a repo's issues (which job each is, and the key
+/// it's held under, what of it has been answered, that the repo has the
+/// label, that it's out of reach), gone, so the next pass takes each open
+/// one up as new: the steward's (autoland's repos.py), when GitHub's repo of
+/// that name is another one than the deleted repo it was. Its issue N isn't the deleted one's N, and none of
 /// the old job's answers, or its session, are its. The old jobs are the
 /// steward's to stop. Run under the pass's lock, so no pass is under way.
 pub(super) fn forget(cfg: &Config, state: &Path, repo: &str) -> Result<(), Fail> {
@@ -111,5 +111,8 @@ pub(super) fn forget(cfg: &Config, state: &Path, repo: &str) -> Result<(), Fail>
             }
         }
     }
-    Ok(())
+    // Nor are the old jobs the ones its issues' keys name: one still at
+    // work (waiting on its issue, say) would otherwise be joined, not
+    // taken up afresh.
+    crate::cmd::let_go(cfg, |k| enrollment::of_repo(k, repo))
 }
