@@ -354,8 +354,12 @@ impl Pass<'_> {
         if let Some(why) = enrollment::parked(self.inbox, issue).map_err(|e| Fail::new(1, e))? {
             return Err(Fail::new(1, format!("proj-inbox: no worker: {why}")));
         }
+        // What its record keeps it was handed, and its key binds.
+        let handed = self.issue_text(repo, issue, comments);
         let (_enrollment, enrolled) = self.enroll(repo, issue)?;
         let issue = &enrolled;
+        let n = raw(&issue["number"]);
+        let key = job_keys::job_key("issue", repo, &n, &handed);
         let pipeline = self
             .cfg
             .pipeline_repos
@@ -384,10 +388,11 @@ impl Pass<'_> {
             kicks: vec![format!("proj-inbox/{repo}")],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
-            key: Some(enrollment::job_key("issue", repo, &raw(&issue["number"]))),
+            key: Some(key.clone()),
             join: true,
             ..New::default()
         };
+        job_keys::supersede(self.cfg, "issue", repo, &n, &key)?;
         let id = start_job(
             self.cfg,
             &new,
@@ -919,6 +924,7 @@ mod closing_pr;
 pub(crate) use closing_pr::carried_lines;
 mod drain;
 pub(crate) mod enrollment;
+mod job_keys;
 pub(crate) use drain::job_paused;
 mod jobs;
 mod maintained;

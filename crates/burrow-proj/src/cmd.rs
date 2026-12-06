@@ -22,7 +22,7 @@ mod starter;
 #[cfg(test)]
 pub(crate) use run::find;
 pub use run::{New, reply, start_job};
-pub(crate) use run::{let_go, reply_answer};
+pub(crate) use run::{keys, let_go, reply_answer};
 
 /// What a command prints: a reader that's gone (`proj status | head`) is no
 /// failure of the command's.

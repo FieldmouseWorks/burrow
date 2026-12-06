@@ -27,28 +27,6 @@ pub(super) fn parked(inbox: &Inbox, issue: &Value) -> Result<Option<&'static str
     }
 }
 
-/// The key the inbox's `kind` of job on issue `n` is held under (`proj run
-/// --key KEY --join`): its worker (`issue`), or the job that sorts or plans
-/// it (its role). One job of each kind at work an issue: a pass retried
-/// after an error past the start (its record unwritten, say) joins the job
-/// it started, and one started after that job has ended takes the key.
-pub(super) fn job_key(kind: &str, repo: &str, n: &str) -> String {
-    format!("inbox/{kind}/{}/{n}", burrow_process::job_key::repo(repo))
-}
-
-/// Whether `key` is one [`job_key`] gives for a job, of any kind, on one of
-/// `repo`'s issues.
-pub(super) fn of_repo(key: &str, repo: &str) -> bool {
-    key.strip_prefix("inbox/")
-        .and_then(|k| k.split_once('/'))
-        .and_then(|(_, k)| k.rsplit_once('/'))
-        .is_some_and(|(of, n)| {
-            of == burrow_process::job_key::repo(repo)
-                && !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-        })
-}
-
 /// A stopped issue is excluded from automatic admission until an explicit
 /// engine enrollment is observed. `ready` alone cannot undo the owner's park.
 fn parking_path(inbox: &Inbox, repo: &str, n: &str) -> std::path::PathBuf {

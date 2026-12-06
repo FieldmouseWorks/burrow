@@ -124,33 +124,45 @@ pub fn find(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
     find_held(cfg, key)
 }
 
-/// Let go of every key `which` picks, each under its lock, whatever holds
-/// it: for a starter that has decided its old jobs aren't the ones its keys
-/// name any more (the inbox, forgetting a repo), so its next start is a
-/// fresh job and never joins one of them.
-pub(crate) fn let_go(cfg: &Config, which: impl Fn(&str) -> bool) -> Result<(), Fail> {
+/// Every key held, by name.
+pub(crate) fn keys(cfg: &Config) -> Result<Vec<String>, Fail> {
     let dir = cfg.jobs.join(".keys");
     let names = match fs::read_dir(&dir) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_fail(&dir, e)),
     };
+    let mut keys = Vec::new();
     for entry in names {
-        let entry = entry.map_err(|e| io_fail(&dir, e))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let key = name.replace('+', "/");
-        if name.starts_with('.') || !which(&key) {
-            continue;
-        }
-        let _key = key_lock(cfg, &key)?;
-        let path = key_path(cfg, &key);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_fail(&path, e)),
+        let name = entry.map_err(|e| io_fail(&dir, e))?.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') {
+            keys.push(name.replace('+', "/"));
         }
     }
-    Ok(())
+    Ok(keys)
+}
+
+/// Let go of `key`, under its lock, whatever holds it, once `first` has
+/// seen the job holding it (none when it never started) and has not
+/// failed: for a starter that has decided its key's job isn't the one it
+/// would join any more (the inbox, forgetting a repo, or handing an issue
+/// on as it now stands), so its next start under it is a fresh job.
+pub(crate) fn let_go(
+    cfg: &Config,
+    key: &str,
+    first: impl FnOnce(&Job) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let _key = key_lock(cfg, key)?;
+    if let Some(id) = find_held(cfg, key)? {
+        first(&Job::new(cfg, &id))?;
+    }
+    let path = key_path(cfg, key);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_fail(&path, e)),
+    }
 }
 
 /// `find`, with the key's lock held.

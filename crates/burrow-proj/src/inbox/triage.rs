@@ -381,6 +381,9 @@ impl Pass<'_> {
         } else {
             "triage"
         };
+        // What its record keeps it was handed, and [`Pass::verdicts`] judges
+        // its answer by: a changed issue is another key, never this job.
+        let key = super::job_keys::job_key(role, repo, &n, &input);
         let new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             unstick: self.lane(issue),
@@ -393,10 +396,11 @@ impl Pass<'_> {
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
             role: Some(role.into()),
-            key: Some(super::enrollment::job_key(role, repo, &n)),
+            key: Some(key.clone()),
             join: true,
             ..New::default()
         };
+        super::job_keys::supersede(self.cfg, role, repo, &n, &key)?;
         start_job(self.cfg, &new, &self.project[repo], &task).map(|id| (id, input, seen))
     }
 

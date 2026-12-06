@@ -114,5 +114,10 @@ pub(super) fn forget(cfg: &Config, state: &Path, repo: &str) -> Result<(), Fail>
     // Nor are the old jobs the ones its issues' keys name: one still at
     // work (waiting on its issue, say) would otherwise be joined, not
     // taken up afresh.
-    crate::cmd::let_go(cfg, |k| enrollment::of_repo(k, repo))
+    for k in crate::cmd::keys(cfg)? {
+        if super::job_keys::of_repo(&k, repo) {
+            crate::cmd::let_go(cfg, &k, |_| Ok(()))?;
+        }
+    }
+    Ok(())
 }
