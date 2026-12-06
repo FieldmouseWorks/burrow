@@ -1,10 +1,13 @@
 //! The shared gate and negative runner, and gate-reuse's lookup. Delivered
 //! from the Nix store at the workflow's pinned commit.
+mod attest;
 mod build;
 mod builds;
+mod drvs;
 mod flaky;
 mod gate;
 mod join;
+mod join_cli;
 mod leg;
 mod memory;
 mod negative;
@@ -15,6 +18,7 @@ mod result;
 #[cfg(test)]
 mod result_tests;
 mod reuse;
+mod shared;
 mod single;
 mod snapshot;
 mod source;
@@ -95,8 +99,7 @@ fn text_output(bytes: Vec<u8>) -> Result<String> {
 fn string(c: Command) -> Result<String> {
     text_output(checked(c)?)
 }
-/// Whether it passed. One stopped before it could say didn't, and is how
-/// the gate broke (verdict.rs), with whatever else there is to run still run.
+#[cfg(test)]
 fn run(mut c: Command) -> Result<bool> {
     let status = c.status()?;
     Ok(verdict::passed(&program(&c), status).unwrap_or_else(|e| {
@@ -210,11 +213,6 @@ fn watch_duration(
         )));
     }
     Ok(ended)
-}
-fn show(o: &Output) -> Result<()> {
-    io::stdout().write_all(&o.stdout)?;
-    io::stderr().write_all(&o.stderr)?;
-    Ok(())
 }
 fn s(p: &Path) -> &str {
     p.to_str().expect("UTF-8 path")
@@ -342,12 +340,13 @@ fn run_subcommand(mode: &str, args: &[String]) -> Option<i32> {
         }
     };
     match mode {
-        "plan" => Some(status_unit("plan", planner::cli(args))),
+        "plan" => Some(planner::cli_exit(args)),
+        "shared" => Some(status_bool("shared", shared::shared_cli(args))),
         "leg" => Some(status_bool("leg", leg::cli(args))),
-        "join" => Some(status_bool("join", join::cli(args))),
+        "join" => Some(status_bool("join", join_cli::cli(args))),
         "run" => Some(status_bool("run", single::cli(args))),
         "summary" => Some(status_unit("summary", result::summary_cli(args))),
-        "predicate" => Some(status_unit("predicate", result::predicate_cli(args))),
+        "predicate" => Some(status_unit("predicate", attest::predicate_cli(args))),
         _ => None,
     }
 }
@@ -362,9 +361,8 @@ fn run_worker(args: &[String]) -> i32 {
     }
     builds::announce_bootstrap_drop();
     let result = match kind {
-        Some("gate") => return verdict::worker(gate::gate()),
         Some("negative") => negative::negative(),
-        _ => Err(err("expected gate, negative, leg, or shared")),
+        _ => Err(err("expected negative, leg, or shared")),
     };
     match result {
         Ok(true) => 0,
@@ -411,19 +409,15 @@ fn main() {
     if mode == "--worker" {
         std::process::exit(run_worker(&rest));
     }
-    if mode != "gate" && mode != "negative" {
-        eprintln!("expected gate, negative, reuse, plan, leg, join, run, summary, or predicate");
+    if mode != "negative" {
+        eprintln!("expected negative, reuse, plan, shared, leg, join, run, summary, or predicate");
         std::process::exit(1);
     }
-    let gate = mode == "gate";
-    if gate {
-        verdict::clear();
-    }
     let watched = (|| -> Result<Ended> {
-        let path = temp().join(if gate { "flake.log" } else { "negative.log" });
+        let path = temp().join("negative.log");
         let mut log = fs::File::create(&path)
             .map_err(|e| err(format!("couldn't create {}: {e}", path.display())))?;
-        let mut c = merged(s(&env::current_exe()?), &["--worker", &mode]);
+        let mut c = merged(s(&env::current_exe()?), &["--worker", "negative"]);
         // Every build the worker starts, its own and the nix and heavy
         // processes it runs, reads this; a caller's settings come first.
         c.env(
@@ -432,9 +426,6 @@ fn main() {
         );
         watch(c, RUN_SECONDS, &mut log, &mut io::stdout())
     })();
-    if gate {
-        std::process::exit(verdict::settle(watched));
-    }
     match watched {
         Ok(ended) => std::process::exit(ended.code),
         Err(e) => {

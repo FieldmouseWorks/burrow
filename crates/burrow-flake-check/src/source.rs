@@ -57,15 +57,9 @@ fn caller(args: &[&str]) -> Command {
 }
 
 impl TreeSource {
-    /// Makes the private checkout of HEAD's tree and moves this process
-    /// into it, at the same place in it as the checkout's; from then on no
-    /// command inherits a repository location.
-    pub fn enter() -> Result<TreeSource> {
-        Self::enter_in(Path::new("."))
-    }
-
-    /// Like [`TreeSource::enter`], inspecting the git checkout at `dir` while
-    /// saving the caller's current working directory to restore on drop.
+    /// Makes the private checkout of HEAD's tree for the git checkout at `dir`
+    /// and moves this process into it, saving the caller's current working
+    /// directory to restore on drop.
     pub fn enter_in(dir: &Path) -> Result<TreeSource> {
         let prev_cwd = std::env::current_dir()?;
         let caller_in = |args: &[&str]| {

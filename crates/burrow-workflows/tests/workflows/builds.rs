@@ -108,6 +108,9 @@ fn ctx_for(
             head.map_or(V::Null, V::from),
         ),
         ("needs.reuse.outputs.hit", V::Null),
+        ("needs.plan.result", "success".into()),
+        ("needs.plan.outputs.artifact", "flake-plan-1".into()),
+        ("needs.plan.outputs.has-legs", "true".into()),
         ("vars.BURROW_BUILDS_URL", url.into()),
         ("vars.BURROW_BUILDS_PUBLIC_KEY", key.into()),
     ]
@@ -161,7 +164,10 @@ fn every_job_that_installs_nix_substitutes_from_the_store_with_no_restore_step()
         })
         .map(|(name, _)| text(name))
         .collect();
-    assert_eq!(nix_jobs, ["reuse", "check", "docs", "negative"]);
+    assert_eq!(
+        nix_jobs,
+        ["reuse", "plan", "leg", "gate", "docs", "negative"]
+    );
 
     for name in nix_jobs {
         let job = &wf["jobs"][name];
@@ -227,11 +233,12 @@ fn every_job_that_installs_nix_substitutes_from_the_store_with_no_restore_step()
 #[test]
 fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
     let wf = wf();
-    let check = &wf["jobs"]["check"];
+    let plan = &wf["jobs"]["plan"];
+    let leg = &wf["jobs"]["leg"];
     let negative = &wf["jobs"]["negative"];
 
     for head in [Some("someone/repo"), None] {
-        for (name, job) in [("check", check), ("negative", negative)] {
+        for (name, job) in [("plan", plan), ("leg", leg), ("negative", negative)] {
             let mut c = ctx_for(job, "pull_request", PR, head, true, URL, KEY);
             let did = ran(job, &c, &BTreeMap::new());
             assert!(
@@ -254,27 +261,39 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
         }
     }
 
-    // Same-repo runs upload once the gate ran (passed or failed) with install-nix on.
+    // Same-repo runs upload in `plan` (shared cold builds before legs start)
+    // and in `leg` (after the leg's builds ran, passed or failed) with
+    // install-nix on, never when cancelled or on a self-hosted runner.
     for (event, git_ref, head) in [
         ("push", MAIN, None),
         ("push", "refs/heads/conary/train/1", None),
         ("pull_request", PR, Some("owner/repo")),
     ] {
         for nix in [true, false] {
-            let c = ctx_for(check, event, git_ref, head, nix, URL, KEY);
-            for gate in ["success", "failure", "cancelled", "skipped"] {
-                let ran_gate = gate == "success" || gate == "failure";
-                let outcomes = BTreeMap::from([("gate", gate)]);
-                let did = ran(check, &c, &outcomes);
+            let c_leg = ctx_for(leg, event, git_ref, head, nix, URL, KEY);
+            for leg_out in ["success", "failure", "cancelled", "skipped"] {
+                let ran_leg = leg_out == "success" || leg_out == "failure";
+                let outcomes = BTreeMap::from([("leg", leg_out)]);
+                let did = ran(leg, &c_leg, &outcomes);
                 assert_eq!(
                     did.iter().any(|l| l == "builds-write"),
-                    nix && ran_gate,
-                    "{event} {git_ref} nix={nix} gate={gate}: {did:?}"
+                    nix && ran_leg,
+                    "leg {event} {git_ref} nix={nix} leg={leg_out}: {did:?}"
                 );
             }
-            let mut cancelled = c.clone();
+            let c_plan = ctx_for(plan, event, git_ref, head, nix, URL, KEY);
+            for shared_out in ["success", "failure", "skipped"] {
+                let outcomes = BTreeMap::from([("shared", shared_out)]);
+                let did = ran(plan, &c_plan, &outcomes);
+                assert_eq!(
+                    did.iter().any(|l| l == "builds-write"),
+                    nix,
+                    "plan {event} {git_ref} nix={nix} shared={shared_out}: {did:?}"
+                );
+            }
+            let mut cancelled = c_leg.clone();
             cancelled.insert("cancelled()".into(), true.into());
-            let did = ran(check, &cancelled, &BTreeMap::new());
+            let did = ran(leg, &cancelled, &BTreeMap::new());
             assert!(
                 !did.iter().any(|l| l == "builds-write"),
                 "{event} cancelled"
@@ -282,20 +301,96 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
         }
     }
 
-    let write = step(check, "builds-write");
-    assert_eq!(write["working-directory"], ".flake-check/crates");
-    assert_eq!(write["env"]["BUILDS"], "${{ vars.BURROW_BUILDS_URL }}");
-    assert!(
-        write["continue-on-error"] == true
-            && write["timeout-minutes"].as_u64().is_some_and(|m| m <= 60),
-        "{write:?}"
-    );
-    assert_eq!(
-        script(write),
-        "cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload\n\
-         \"$CARGO_TARGET_DIR/release/burrow-keep-upload\" \"$BUILDS\"\n"
-    );
+    for (name, job) in [("plan", plan), ("leg", leg)] {
+        let write = step(job, "builds-write");
+        assert_eq!(write["working-directory"], ".flake-check/crates", "{name}");
+        assert_eq!(
+            write["env"]["BUILDS"], "${{ vars.BURROW_BUILDS_URL }}",
+            "{name}"
+        );
+        assert!(
+            write["continue-on-error"] == true
+                && write["timeout-minutes"].as_u64().is_some_and(|m| m <= 60),
+            "{name}: {write:?}"
+        );
+        assert_eq!(
+            script(write),
+            "cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload\n\
+             \"$CARGO_TARGET_DIR/release/burrow-keep-upload\" \"$BUILDS\"\n",
+            "{name}"
+        );
+    }
     assert!(repo_file("crates/burrow-builds/src/bin/burrow-keep-upload.rs").is_file());
+}
+
+/// `plan`'s `shared` cold prebuild step runs only when `builds-write` can
+/// upload its outputs (both build-store variables set, `install-nix: true`,
+/// not a fork PR, not cancelled, and `shared-count != '0'`), and `plan`
+/// passes the same condition in `CAN_SHARE_COLD`.
+#[test]
+fn shared_cold_prebuild_runs_only_when_build_store_is_writable() {
+    let wf = wf();
+    let plan = &wf["jobs"]["plan"];
+    let plan_step = step(plan, "plan");
+    assert_eq!(
+        plan_step["env"]["CAN_SHARE_COLD"],
+        "${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}"
+    );
+
+    let shared_runs = |event: &str,
+                       git_ref: &str,
+                       head: Option<&str>,
+                       nix: bool,
+                       url: &str,
+                       key: &str,
+                       shared_count: &str,
+                       cancelled: bool|
+     -> bool {
+        let mut c = ctx_for(plan, event, git_ref, head, nix, url, key);
+        c.insert(
+            "steps.plan.outputs.shared-count".into(),
+            shared_count.into(),
+        );
+        c.insert("cancelled()".into(), cancelled.into());
+        ran(plan, &c, &BTreeMap::new())
+            .iter()
+            .any(|s| s == "shared")
+    };
+
+    // Unset build-store vars: shared prebuild is skipped even with shared_count > 0.
+    for (u, k) in [("", ""), (URL, ""), ("", KEY)] {
+        assert!(
+            !shared_runs("push", MAIN, None, true, u, k, "2", false),
+            "shared ran without writable build store ({u:?}, {k:?})"
+        );
+    }
+
+    // Fork PRs: shared prebuild is skipped (matching builds-write).
+    for head in [Some("someone/repo"), None] {
+        assert!(
+            !shared_runs("pull_request", PR, head, true, URL, KEY, "2", false),
+            "shared ran on fork PR ({head:?})"
+        );
+    }
+
+    // Self-hosted multi-leg (`install-nix: false`), cancelled, or zero shared drvs: skipped.
+    assert!(!shared_runs(
+        "push", MAIN, None, false, URL, KEY, "2", false
+    ));
+    assert!(!shared_runs("push", MAIN, None, true, URL, KEY, "2", true));
+    assert!(!shared_runs("push", MAIN, None, true, URL, KEY, "0", false));
+
+    // Writable build store on same-repo PR, push, or train candidate: runs.
+    for (event, git_ref, head) in [
+        ("push", MAIN, None),
+        ("push", "refs/heads/conary/train/1", None),
+        ("pull_request", PR, Some("owner/repo")),
+    ] {
+        assert!(
+            shared_runs(event, git_ref, head, true, URL, KEY, "2", false),
+            "shared did not run for writable {event} {git_ref} {head:?}"
+        );
+    }
 }
 
 /// When the store is unreachable (or does not answer as a Nix binary cache),
@@ -305,8 +400,8 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
 #[test]
 fn the_store_down_raises_degraded_builds_and_omits_the_substituter() {
     let wf = wf();
-    let check = &wf["jobs"]["check"];
-    let probe = step(check, "builds");
+    let plan = &wf["jobs"]["plan"];
+    let probe = step(plan, "builds");
     assert_eq!(probe["continue-on-error"], true);
     assert_eq!(probe["name"], "soft/builds");
 
@@ -357,7 +452,7 @@ fn the_store_down_raises_degraded_builds_and_omits_the_substituter() {
     // When `builds` fails, every Nix-installing job runs `degraded/builds`
     // and omits the dead store from `extra_nix_config`.
     let failed = BTreeMap::from([("builds", "failure")]);
-    for name in ["reuse", "check", "docs", "negative"] {
+    for name in ["reuse", "plan", "leg", "gate", "docs", "negative"] {
         let job = &wf["jobs"][name];
         let mut c = ctx_for(job, "pull_request", PR, Some("owner/repo"), true, URL, KEY);
         let did = ran(job, &c, &failed);
@@ -372,7 +467,7 @@ fn the_store_down_raises_degraded_builds_and_omits_the_substituter() {
         );
     }
 
-    let reporter = steps(check)
+    let reporter = steps(plan)
         .iter()
         .find(|s| s["name"] == "degraded/builds")
         .unwrap();
@@ -386,46 +481,65 @@ fn the_store_down_raises_degraded_builds_and_omits_the_substituter() {
     assert_eq!(read(&summary), "degraded/builds\n");
 }
 
+fn sample_pass_result(tree: &str, sha: &str) -> String {
+    serde_json::json!({
+        "contract": "burrow-flake-result/v1",
+        "result": "pass",
+        "tree": {"git_tree": tree, "git_commit": sha, "dirty": false, "flake_subpath": ""},
+        "commit": sha,
+        "revision": null,
+        "plan_digest": "a".repeat(64),
+        "system": "x86_64-linux",
+        "store": {"store_dir": "/nix/store", "build_store": URL, "build_store_public_key": KEY, "substituters": []},
+        "skipped": ["agents"],
+        "timing": {"plan": {"discovery_ms": 0, "eval_ms": 0, "eval_outputs_sum_ms": 0, "store_query_ms": 0, "total_ms": 0}, "shared_build_ms": 0, "build_ms": 0, "build_sum_ms": 0, "queue_wait_ms": null, "join_ms": 0},
+        "unknown_outputs": [],
+        "outputs": [],
+        "checks": [],
+        "shared_cold": [],
+        "jobs": [],
+        "flaky_checks": [],
+        "degradations": []
+    })
+    .to_string()
+}
+
 /// With a build store configured (even with `gate-reuse` off), `identity`
 /// runs in `check` and `gate` (with `tools` in `gate`), and the attested
 /// predicate's `gate` field names the store's URL and public key.
 #[test]
 fn the_predicates_gate_names_the_store() {
     let wf = wf();
-    let (check, gate) = (&wf["jobs"]["check"], &wf["jobs"]["gate"]);
+    let gate = &wf["jobs"]["gate"];
 
     // With store variables set and install-nix on (gate-reuse off):
-    // identity runs in both check and gate.
-    for (name, job) in [("check", check), ("gate", gate)] {
-        let mut c = ctx_for(job, "push", MAIN, None, true, URL, KEY);
-        c.insert(
-            "inputs.legs".into(),
-            V::from(if name == "gate" { 4 } else { 1 }),
-        );
-        let did = ran(job, &c, &BTreeMap::new());
-        assert!(did.iter().any(|l| l == "identity"), "{name}: {did:?}");
-        if name == "gate" {
-            assert!(did.iter().any(|l| l == "tools"), "{name}: {did:?}");
-        }
+    // identity and tools run in `gate`.
+    let mut c = ctx_for(gate, "push", MAIN, None, true, URL, KEY);
+    c.insert("inputs.legs".into(), V::from(4));
+    let did = ran(gate, &c, &BTreeMap::new());
+    assert!(did.iter().any(|l| l == "identity"), "gate: {did:?}");
+    assert!(did.iter().any(|l| l == "tools"), "gate: {did:?}");
 
-        // With install-nix off or store unset (and gate-reuse off): no identity.
-        for (nix, u, k) in [(false, URL, KEY), (true, "", ""), (true, URL, "")] {
-            let mut off = ctx_for(job, "push", MAIN, None, nix, u, k);
-            off.insert(
-                "inputs.legs".into(),
-                V::from(if name == "gate" { 4 } else { 1 }),
-            );
-            let did = ran(job, &off, &BTreeMap::new());
-            assert!(
-                !did.iter().any(|l| l == "identity"),
-                "{name} nix={nix} {u} {k}: {did:?}"
-            );
-        }
+    // With install-nix off or store unset (and gate-reuse off): no identity.
+    for (nix, u, k) in [(false, URL, KEY), (true, "", ""), (true, URL, "")] {
+        let mut off = ctx_for(gate, "push", MAIN, None, nix, u, k);
+        off.insert("inputs.legs".into(), V::from(4));
+        let did = ran(gate, &off, &BTreeMap::new());
+        assert!(
+            !did.iter().any(|l| l == "identity"),
+            "gate nix={nix} {u} {k}: {did:?}"
+        );
     }
 
     // Run the workflow's own `identity` then `subject` steps and verify the
     // attested predicate's `gate.builds` names the store.
     let s = Scratch::default();
+    let hook = crate::harness::runner_build_hook(&s);
+    let real_nix = crate::harness::which("nix");
+    s.stub(
+        "nix",
+        &format!("{hook}exec {} \"$@\"\n", real_nix.display()),
+    );
     s.stub(
         "curl",
         "echo '{\"count\": 1, \"value\": \"eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln\"}'\n",
@@ -435,13 +549,15 @@ fn the_predicates_gate_names_the_store() {
     fs::create_dir_all(&tools).unwrap();
     s.git(&repo, &["init", "-q"]);
     let sha = s.commit(&repo, "a", "a\n");
+    let tree = s.git(&repo, &["rev-parse", "HEAD^{tree}"]);
     s.git(&tools, &["init", "-q"]);
     let wf_sha = s.commit(&tools, "flake-check.yml", "v1\n");
 
     let temp = s.mkdtemp();
     write(&temp.join("flake.log"), "checks passed\n");
+    write(&temp.join("result.json"), &sample_pass_result(&tree, &sha));
     let id = s.bash(
-        script(step(check, "identity")),
+        script(step(gate, "identity")),
         &repo,
         &[
             ("RUNNER_TEMP", temp.to_str().unwrap()),
@@ -461,7 +577,7 @@ fn the_predicates_gate_names_the_store() {
     );
     assert_eq!(id.code, 0, "{}", id.said());
     let sub = s.bash(
-        script(step(check, "subject")),
+        script(step(gate, "subject")),
         &repo,
         &[
             ("RUNNER_TEMP", temp.to_str().unwrap()),
@@ -472,6 +588,7 @@ fn the_predicates_gate_names_the_store() {
             ("FILED", ""),
             ("SKIP", "agents"),
             ("PR_HEAD", ""),
+            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
             ("ACTIONS_ID_TOKEN_REQUEST_URL", "https://token.example/?a=1"),
             ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "t"),
         ],
@@ -656,8 +773,8 @@ fn assert_builds_fallback_fails(s: &Scratch, fallback: &Value, log: &std::path::
 #[test]
 fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
     let wf = wf();
-    let check = &wf["jobs"]["check"];
-    let fallback = step(check, "builds-fallback");
+    let leg = &wf["jobs"]["leg"];
+    let fallback = step(leg, "builds-fallback");
     assert_eq!(fallback["continue-on-error"], true);
     assert_eq!(fallback["name"], "soft/builds-fallback");
 
@@ -666,9 +783,9 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
     assert_builds_fallback_passes(&s, fallback, &log);
     assert_builds_fallback_fails(&s, fallback, &log);
 
-    // Runs in check, docs, and negative only when soft/builds succeeded and
-    // the build step ran; degraded/builds-fallback runs on failure.
-    for name in ["check", "docs", "negative"] {
+    // Runs in plan, leg, docs, and negative only when soft/builds succeeded
+    // and the work step ran; degraded/builds-fallback runs on failure.
+    for name in ["plan", "leg", "docs", "negative"] {
         let job = &wf["jobs"][name];
         let mut c = ctx_for(job, "pull_request", PR, Some("owner/repo"), true, URL, KEY);
         if name == "negative" {
@@ -691,7 +808,7 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
         );
     }
 
-    let reporter = steps(check)
+    let reporter = steps(leg)
         .iter()
         .find(|s| s["name"] == "degraded/builds-fallback")
         .unwrap();
@@ -815,7 +932,7 @@ exit 90
         let temp = s.mkdtemp();
         let run_sh = repo_file(".github/flake-check/run.sh");
         let ran = s.bash(
-            &format!("bash {} gate", run_sh.display()),
+            &format!("bash {} plan", run_sh.display()),
             s.path(),
             &[
                 ("RUNNER_TEMP", temp.to_str().unwrap()),
@@ -823,8 +940,8 @@ exit 90
             ],
         );
         assert_eq!(
-            ran.code == 0,
-            expect_ok,
+            ran.code,
+            if expect_ok { 0 } else { 2 },
             "run.sh fail_count={fail_count}: {}",
             ran.said()
         );
@@ -916,7 +1033,7 @@ fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
 #[test]
 fn install_nix_pins_release_url_and_sha256() {
     let wf = wf();
-    for name in ["reuse", "check", "docs", "negative"] {
+    for name in ["reuse", "plan", "leg", "gate", "docs", "negative"] {
         let install = steps(&wf["jobs"][name])
             .iter()
             .find(|s| {

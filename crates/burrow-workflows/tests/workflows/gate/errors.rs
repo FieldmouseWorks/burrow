@@ -9,7 +9,7 @@ use std::os::unix::fs::symlink;
 use serde_json::Value;
 
 use super::{Gate, Run};
-use crate::harness::{read, script, step, workflow};
+use crate::harness::{read, repo_file, script, step, workflow};
 
 const CHECKS: &str = r#"{ checks.${system}.a = drv "a"; }"#;
 const ENOSPC: &str = "No space left on device";
@@ -59,6 +59,7 @@ fn signed(g: &Gate, outputs: &str, full: &[&str], r: Run) -> Signed {
         &d,
         &[
             ("RUNNER_TEMP", g.s.path().to_str().unwrap()),
+            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
             ("GITHUB_EVENT_NAME", "push"),
             ("GITHUB_SHA", &sha),
             ("GITHUB_REPOSITORY", "owner/repo"),
@@ -83,10 +84,9 @@ fn signed(g: &Gate, outputs: &str, full: &[&str], r: Run) -> Signed {
 /// error, its reason signed, annotated and in the log that's uploaded.
 #[test]
 fn a_log_with_no_room_is_an_error_and_says_why() {
-    for (whole, build_fail) in [(false, ""), (true, ""), (false, "-a.drv")] {
+    for build_fail in ["", "-a.drv"] {
         let g = Gate::new();
         let run = Run {
-            whole,
             build_fail,
             ..Run::default()
         };
@@ -103,29 +103,14 @@ fn a_log_with_no_room_is_an_error_and_says_why() {
     }
 }
 
-/// A file of its own it can't write: the same, and where it goes on without
-/// it (the whole-flake fallback) what fails after it is no check's to answer for.
-#[test]
-fn a_plan_with_no_room_is_an_error_and_says_why() {
-    for (whole, skip, build_fail) in [(false, "", ""), (true, "other", ".a")] {
-        let g = Gate::new();
-        let run = Run {
-            whole,
-            skip,
-            build_fail,
-            ..Run::default()
-        };
-        signed(&g, CHECKS, &["plan.json"], run).is_error(ENOSPC);
-    }
-}
-
-/// With no room even to say so, the result still isn't `fail`, and the
-/// step's annotation has the reason.
+/// With no room even to write the result file (or error file), the result
+/// still isn't `fail`, and the step's annotation has the reason.
 #[test]
 fn no_room_for_the_result_is_still_no_fail() {
     for (full, build_fail) in [(&["flake.log"][..], ""), (&[][..], "-a.drv")] {
         let g = Gate::new();
-        fs::create_dir(g.s.join("gate-result")).unwrap();
+        fs::create_dir(g.s.join("result.json")).unwrap();
+        fs::create_dir(g.s.join("gate-error")).unwrap();
         let run = Run {
             build_fail,
             ..Run::default()
@@ -178,40 +163,67 @@ fn what_was_killed_or_couldnt_be_rooted_is_an_error() {
 fn a_gate_that_never_started_is_an_error() {
     let g = Gate::new();
     g.s.stub("nix", &format!("echo '{ENOSPC}' >&2\nexit 1\n"));
-    signed(&g, CHECKS, &[], Run::default()).is_error("without saying a check failed");
+    let d = g.flake(CHECKS);
+    let ran = g.run(&d, Run::default());
+    assert_ne!(ran.code, 0, "{}", ran.out);
+    // Restore the runner hook so `subject` can invoke `burrow-flake-check predicate`.
+    let nix = crate::harness::which("nix");
+    let runner_hook = crate::harness::runner_build_hook(&g.s);
+    g.s.stub(
+        "nix",
+        &format!("{runner_hook}exec {} \"$@\"\n", nix.display()),
+    );
+    g.s.stub("curl", "echo '{\"value\": \"token\"}'\n");
+    let wf = workflow(".github/workflows/flake-check.yml");
+    let sha = g.s.git(&d, &["rev-parse", "HEAD"]);
+    let subject = g.s.bash(
+        script(step(&wf["jobs"]["check"], "subject")),
+        &d,
+        &[
+            ("RUNNER_TEMP", g.s.path().to_str().unwrap()),
+            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_SHA", &sha),
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("OUTCOME", "failure"),
+            ("SKIP", ""),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://token.example/x?a=1",
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "t"),
+        ],
+    );
+    assert_eq!(subject.code, 0, "{}", subject.said());
+    let s = Signed {
+        said: ran.out,
+        predicate: serde_json::from_str(&read(&g.s.join("conary/predicate.json"))).unwrap(),
+        log: read(&g.s.join("flake.log")),
+    };
+    s.is_error("without saying a check failed");
 }
 
 /// What's the change's own stays `fail`: a check that doesn't build or
 /// evaluate, a derivation that isn't one, a flake that doesn't evaluate or
-/// that the gate refuses, with eval-apart and without.
+/// that the gate refuses.
 #[test]
 fn a_failing_check_or_flake_is_still_a_fail() {
     let no_drv = r#"{ checks.${system}.a = { type = "derivation"; name = "a"; drvPath = "/nix/store/00000000000000000000000000000000-a.drv"; }; }"#;
     let broken = r#"{ checks.${system}.a = throw "broken"; }"#;
     let no_plan = r#"{ checks = throw "broken"; }"#;
     let refused = r#"{ overlays.default = final: prev: { }; }"#;
-    for (whole, outputs, build_fail) in [
-        (false, CHECKS, "-a.drv"),
-        (true, CHECKS, "-a.drv"),
-        (false, broken, ""),
-        (true, broken, ""),
-        (false, no_plan, ""),
-        (true, no_plan, ""),
-        (false, no_drv, ""),
-        (false, refused, ""),
+    for (outputs, build_fail) in [
+        (CHECKS, "-a.drv"),
+        (broken, ""),
+        (no_plan, ""),
+        (no_drv, ""),
+        (refused, ""),
     ] {
         let g = Gate::new();
         let run = Run {
-            whole,
             build_fail,
             ..Run::default()
         };
         signed(&g, outputs, &[], run).is_fail();
     }
-    let g = Gate::new();
-    let run = Run {
-        legs: Some(("3", "2")),
-        ..Run::default()
-    };
-    signed(&g, CHECKS, &[], run).is_fail();
 }

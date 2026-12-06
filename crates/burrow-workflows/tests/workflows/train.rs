@@ -296,10 +296,12 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
                     ),
                     // A PR never asks gate-reuse (reuse.rs).
                     ("needs.reuse.outputs.hit".into(), V::Null),
+                    ("inputs.install-nix".into(), true.into()),
+                    ("inputs.legs".into(), V::from(12)),
                     ("inputs.negative".into(), negative),
                 ]);
                 assert_eq!(
-                    runs(&shared["jobs"]["check"], &ctx),
+                    runs(&shared["jobs"]["plan"], &ctx),
                     !lands,
                     "{name}, {base}"
                 );
@@ -455,12 +457,15 @@ fn the_train_asks_for_names_the_shared_workflow_gives() {
     let train = &workflow(CALLER)["jobs"]["train"];
     let legs = train["with"]["legs"].as_u64().expect("legs");
     let mut ctx: Ctx = [
+        ("inputs.install-nix", V::from(true)),
         ("inputs.legs", V::from(legs)),
         ("github.event_name", V::from("push")),
         ("cancelled()", V::from(false)),
         ("needs.lane.result", V::from("skipped")),
         ("needs.lane.outputs.gate", V::Null),
-        ("needs.check.result", V::from("success")),
+        ("needs.plan.result", V::from("success")),
+        ("needs.plan.outputs.has-legs", V::from("true")),
+        ("needs.leg.result", V::from("success")),
         // A candidate never asks gate-reuse (reuse.rs).
         ("needs.reuse.outputs.hit", V::Null),
     ]
@@ -468,12 +473,13 @@ fn the_train_asks_for_names_the_shared_workflow_gives() {
     .map(|(k, v)| (k.to_owned(), v))
     .collect();
     let jobs = &shared["jobs"];
-    let gate = &jobs[if legs > 1 { "gate" } else { "check" }];
+    let gate = &jobs["gate"];
     let name = value(gate["name"].as_str().expect("a name"), &ctx).text();
     assert_eq!(format!("train / {name}"), GATE);
-    // On a candidate's push: its legs, then the gate job, which signs.
+    // On a candidate's push: plan, its build-only legs, then the join job (`gate`), which signs.
+    assert!(condition(text_if(&jobs["plan"]), &ctx), "plan skips a push");
     assert!(
-        condition(text_if(&jobs["check"]), &ctx),
+        condition(text_if(&jobs["leg"]), &ctx),
         "the legs skip a push"
     );
     assert!(condition(text_if(gate), &ctx), "the gate job skips a push");

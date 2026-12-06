@@ -558,14 +558,25 @@ organization's Actions variables, never a caller's input, and the result
 names it. A private repo's paths are never admitted. When the store can't be
 reached a run builds cold and says so ([degradations](#degradations)).
 
-**Where it stands.** Stages 0 and 1 have landed: every job that installs Nix
-substitutes from the build store and every authorized leg uploads what it
-built. Stage 2, one plan with build-only legs and a join (burrow#990), comes
-in P2, after P1's machine-wide evaluation budget. Stage 3 (Conary signs from
-the result file), stage 4 (the docs lane retires once a docs-only plan
-builds nothing everywhere) and stage 5 (a check says what runner it needs,
-retiring `build-skip`) follow. Each stage deletes what it replaces and keeps
-CI running in every repo; each stage's tests fail with its change reverted.
+**Where it stands.** Stages 0, 1, and 2 have landed: every job that installs Nix
+substitutes from the build store; `plan` evaluates the flake once, builds
+shared cold derivations and uploads them before any leg starts when the build
+store is writable (otherwise skipping shared prebuilds so legs build their
+assigned checks directly), exports planned leg `.drv` closures with a SHA-256
+digest, and emits a
+dynamic leg matrix sized `min(derivations_to_build, max_legs)` using
+`vars.BURROW_MAX_LEGS` (falling back to `inputs.legs`, emitting zero legs when
+nothing needs building); build-only legs evaluate nothing and upload what they
+built; `join` verifies every planned build and tree match, writes the unified
+result file (`burrow-flake-result/v1`), prints the step summary from it, and
+generates the byte-identical Conary v1 predicate; and machine runners
+(`legs: 1`, `install-nix: false`) plus local `flake-gate` run the same plan,
+build, and join in one job via `burrow-flake-check run` (burrow#990,
+burrow#1644). Stage 3 (Conary signs from the result file), stage 4 (the docs
+lane retires once a docs-only plan builds nothing everywhere) and stage 5 (a
+check says what runner it needs, retiring `build-skip`) follow. Each stage
+deletes what it replaces and keeps CI running in every repo; each stage's tests
+fail with its change reverted.
 
 ### Flaky tests
 

@@ -39,9 +39,12 @@ fn unbounded(workflow: &Value, run: u64) -> Vec<String> {
             bad.push(format!("{job}: {limit} minutes, past {CEILING}"));
         }
         let runs = steps(body).iter().any(|s| {
-            s["run"]
-                .as_str()
-                .is_some_and(|r| r.contains("$TOOLS/gate.sh") || r.contains("$TOOLS/negative.sh"))
+            s["run"].as_str().is_some_and(|r| {
+                r.contains("$TOOLS/run.sh\" plan")
+                    || r.contains("$TOOLS/run.sh\" leg")
+                    || r.contains("$TOOLS/run.sh\" run")
+                    || r.contains("$TOOLS/negative.sh")
+            })
         });
         let others: u64 = steps(body)
             .iter()
@@ -70,10 +73,10 @@ fn a_job_without_a_limit_or_too_short_for_its_run_is_found() {
 jobs:
   lane:
     steps: [{run: echo}]
-  check:
+  leg:
     timeout-minutes: 200
     steps:
-      - run: bash "$TOOLS/gate.sh"
+      - run: bash "$TOOLS/run.sh" leg
       - {run: upload, timeout-minutes: 30}
   long:
     timeout-minutes: 300
@@ -84,7 +87,7 @@ jobs:
         unbounded(&wf, 180),
         [
             "lane: no timeout-minutes of its own",
-            "check: 200 minutes, under its run's 180, its steps' 30 and 30 more",
+            "leg: 200 minutes, under its run's 180, its steps' 30 and 30 more",
             "long: 300 minutes, past 240",
         ]
     );

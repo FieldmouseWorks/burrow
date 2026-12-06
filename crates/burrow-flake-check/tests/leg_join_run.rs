@@ -1758,3 +1758,304 @@ fn single_job_samples_join_disk_after_builds_and_keeps_batch_check_durations_non
     assert!(summary.contains("| `agents` | skipped |"), "{summary}");
     assert!(summary.contains("| - |"), "{summary}");
 }
+
+fn run_stage2_exported_legs(
+    env: &RealEnv,
+    out_dir: &Path,
+    plan_p: &Path,
+    plan_digest: &str,
+    drvs_p: &Path,
+    drvs_digest: &str,
+    plan_val: &serde_json::Value,
+) -> Vec<String> {
+    // Wipe local store and confirm tampered `--drvs-digest` is rejected.
+    env.clear_store();
+    let bad_ns = env.fresh_state();
+    let bad_leg = env.bin(
+        out_dir,
+        &bad_ns,
+        "",
+        &[],
+        &[
+            "leg",
+            "--plan",
+            plan_p.to_str().unwrap(),
+            "--plan-digest",
+            plan_digest,
+            "--leg",
+            "1",
+            "--import-drvs",
+            drvs_p.to_str().unwrap(),
+            "--drvs-digest",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "--out",
+            out_dir.join("bad-leg.json").to_str().unwrap(),
+            "--log",
+            out_dir.join("bad-leg.log").to_str().unwrap(),
+        ],
+    );
+    assert!(!bad_leg.status.success(), "tampered drvs digest must fail");
+
+    let mut leg_args = Vec::new();
+    for leg in plan_val["legs"].as_array().unwrap() {
+        let k = leg["leg"].as_u64().unwrap();
+        env.clear_store();
+        let ns_leg = env.fresh_state();
+        let (lr_p, ll_p) = (
+            out_dir.join(format!("leg-{k}.json")),
+            out_dir.join(format!("leg-{k}.log")),
+        );
+        assert_ok(
+            &format!("leg {k}"),
+            &env.bin(
+                out_dir,
+                &ns_leg,
+                "",
+                &[],
+                &[
+                    "leg",
+                    "--plan",
+                    plan_p.to_str().unwrap(),
+                    "--plan-digest",
+                    plan_digest,
+                    "--leg",
+                    &k.to_string(),
+                    "--build-store",
+                    &env.url,
+                    "--build-store-key",
+                    &env.pk,
+                    "--import-drvs",
+                    drvs_p.to_str().unwrap(),
+                    "--drvs-digest",
+                    drvs_digest,
+                    "--out",
+                    lr_p.to_str().unwrap(),
+                    "--log",
+                    ll_p.to_str().unwrap(),
+                ],
+            ),
+        );
+        leg_args.extend([
+            "--leg-result".into(),
+            lr_p.to_str().unwrap().into(),
+            "--leg-log".into(),
+            format!("{k}={}", ll_p.display()),
+        ]);
+    }
+    leg_args
+}
+
+fn assert_stage2_join_and_predicate(
+    env: &RealEnv,
+    out_dir: &Path,
+    plan_p: &Path,
+    plan_digest: &str,
+    shared_out_p: &Path,
+    shared_log_p: &Path,
+    leg_args: Vec<String>,
+) {
+    let mut join_args: Vec<String> = vec![
+        "join".into(),
+        "--plan".into(),
+        plan_p.to_str().unwrap().into(),
+        "--plan-digest".into(),
+        plan_digest.to_owned(),
+        "--shared-result".into(),
+        shared_out_p.to_str().unwrap().into(),
+        "--shared-log".into(),
+        shared_log_p.to_str().unwrap().into(),
+        "--skip".into(),
+        "agents".into(),
+        "--out".into(),
+        out_dir.join("result.json").to_str().unwrap().into(),
+        "--log-out".into(),
+        out_dir.join("flake.log").to_str().unwrap().into(),
+    ];
+    join_args.extend(leg_args);
+
+    let ns_join = env.fresh_state();
+    let join_refs: Vec<&str> = join_args.iter().map(String::as_str).collect();
+    assert_ok("join", &env.bin(out_dir, &ns_join, "", &[], &join_refs));
+
+    let pred_p = out_dir.join("pred.json");
+    assert_ok(
+        "predicate pass",
+        &env.bin(
+            out_dir,
+            &ns_join,
+            "",
+            &[],
+            &[
+                "predicate",
+                "--result",
+                out_dir.join("result.json").to_str().unwrap(),
+                "--log",
+                out_dir.join("flake.log").to_str().unwrap(),
+                "--log-artifact",
+                "flake-log-e2e",
+                "--commit",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--out",
+                pred_p.to_str().unwrap(),
+            ],
+        ),
+    );
+    let pred = read_json(&pred_p);
+    assert_eq!(pred["result"], "pass", "{pred}");
+    assert_eq!(
+        pred["checks"],
+        serde_json::json!(["agents", "alpha", "beta", "solo"])
+    );
+
+    let flaky_pred_p = out_dir.join("pred-flaky.json");
+    assert_ok(
+        "predicate flaky unfiled",
+        &env.bin(
+            out_dir,
+            &ns_join,
+            "",
+            &[],
+            &[
+                "predicate",
+                "--result",
+                out_dir.join("result.json").to_str().unwrap(),
+                "--log",
+                out_dir.join("flake.log").to_str().unwrap(),
+                "--log-artifact",
+                "flake-log-e2e",
+                "--commit",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--flaky-filed",
+                "false",
+                "--out",
+                flaky_pred_p.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(read_json(&flaky_pred_p)["result"], "error");
+}
+
+fn run_stage2_plan_and_shared(
+    env: &RealEnv,
+    repo: &Path,
+    out_dir: &Path,
+) -> (PathBuf, String, PathBuf, String, PathBuf, PathBuf) {
+    let ns_plan = env.fresh_state();
+    let (plan_p, digest_p, drvs_p, drvs_digest_p, roots_p) = (
+        out_dir.join("plan.json"),
+        out_dir.join("plan.digest"),
+        out_dir.join("drvs.export"),
+        out_dir.join("drvs.digest"),
+        out_dir.join("roots"),
+    );
+    assert_ok(
+        "plan --export-drvs",
+        &env.bin(
+            repo,
+            &ns_plan,
+            "",
+            &[],
+            &[
+                "plan",
+                "--max-legs",
+                "2",
+                "--skip",
+                "agents",
+                "--out",
+                plan_p.to_str().unwrap(),
+                "--digest-out",
+                digest_p.to_str().unwrap(),
+                "--export-drvs",
+                drvs_p.to_str().unwrap(),
+                "--drvs-digest-out",
+                drvs_digest_p.to_str().unwrap(),
+                "--roots-dir",
+                roots_p.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        ),
+    );
+    let plan_digest = fs::read_to_string(&digest_p).unwrap().trim().to_owned();
+    let drvs_digest = fs::read_to_string(&drvs_digest_p)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(
+        drvs_digest.len() == 64 && drvs_digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{drvs_digest}"
+    );
+    let (shared_out_p, shared_log_p) = (
+        out_dir.join("shared-result.json"),
+        out_dir.join("shared.log"),
+    );
+    assert_ok(
+        "shared",
+        &env.bin(
+            out_dir,
+            &ns_plan,
+            "",
+            &[],
+            &[
+                "shared",
+                "--plan",
+                plan_p.to_str().unwrap(),
+                "--plan-digest",
+                &plan_digest,
+                "--roots-dir",
+                roots_p.to_str().unwrap(),
+                "--log",
+                shared_log_p.to_str().unwrap(),
+                "--out",
+                shared_out_p.to_str().unwrap(),
+            ],
+        ),
+    );
+    let plan_val = read_json(&plan_p);
+    let shared_paths: Vec<String> = plan_val["shared_cold"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["outputs"].as_object().unwrap().values())
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    env.copy_to_build_store(&ns_plan, &shared_paths, None);
+    (
+        plan_p,
+        plan_digest,
+        drvs_p,
+        drvs_digest,
+        shared_out_p,
+        shared_log_p,
+    )
+}
+
+#[test]
+fn stage2_export_drvs_shared_leg_join_and_predicate_roundtrip() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let repo = env.make_flake("stage2-e2e", &standard_flake_nix(&env.system, &sh));
+    let out_dir = env.root.join("stage2-e2e-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let (plan_p, plan_digest, drvs_p, drvs_digest, shared_out_p, shared_log_p) =
+        run_stage2_plan_and_shared(&env, &repo, &out_dir);
+    let plan_val = read_json(&plan_p);
+    let leg_args = run_stage2_exported_legs(
+        &env,
+        &out_dir,
+        &plan_p,
+        &plan_digest,
+        &drvs_p,
+        &drvs_digest,
+        &plan_val,
+    );
+    assert_stage2_join_and_predicate(
+        &env,
+        &out_dir,
+        &plan_p,
+        &plan_digest,
+        &shared_out_p,
+        &shared_log_p,
+        leg_args,
+    );
+}

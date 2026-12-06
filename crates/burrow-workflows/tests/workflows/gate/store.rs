@@ -235,7 +235,7 @@ impl RealStore {
         String::from_utf8(o.stdout).unwrap().trim().to_owned()
     }
 
-    /// Stub only `nix build ...#burrow-flake-check` so `gate.sh` and
+    /// Stub only `nix build ...#burrow-flake-check` so `run.sh` and
     /// `negative.sh` run the workspace's runner while every other `nix` call
     /// uses REAL `nix`.
     fn stub_runner(&self) {
@@ -269,8 +269,11 @@ fn make_writable(p: &Path) {
     }
 }
 
-/// A leg (`check`'s gate step) substitutes `from-store` from the HTTP store
-/// and builds `cold` locally, with no restore step.
+/// Stage 2 `plan` + `leg`: `plan` evaluates once and exports the `.drv`
+/// closure, then `leg` starts with a cleared store, imports the `.drv`
+/// archive, substitutes `from-store` from the HTTP store via `leg`'s
+/// `install-nix-action` `extra_nix_config`, and builds `cold` locally, with
+/// no restore step.
 fn assert_leg_substitutes_from_store(
     rs: &RealStore,
     wf: &yaml_serde::Value,
@@ -285,12 +288,17 @@ fn assert_leg_substitutes_from_store(
         &leg_flake.join("flake.nix"),
         &format!(
             r#"{{
-  outputs = {{ self }}: {{
-    checks.{system} = {{
-      cached = {cached_expr};
-      cold = derivation {{ name = "cold"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "echo cold > $out" ]; }};
+  outputs = {{ self }}:
+    let
+      dep = {cached_expr};
+    in {{
+      checks.{system}.cold = derivation {{
+        name = "cold";
+        system = "{system}";
+        builder = "/bin/sh";
+        args = [ "-c" "[ -f ${{dep}} ] && echo cold > $out" ];
+      }};
     }};
-  }};
 }}
 "#
         ),
@@ -300,25 +308,70 @@ fn assert_leg_substitutes_from_store(
     rs.s.git(&leg_flake, &["commit", "-qm", "flake"]);
 
     rs.clear_store();
+    let plan_cfg = format!(
+        "{}\n{}",
+        rs.base_config(&rs.s.join("plan-state"), &rs.s.join("plan-log")),
+        extra_nix_config("plan", url, &rs.pk, "success")
+    );
+    let plan_temp = rs.s.mkdtemp();
+    let planned = rs.s.bash(
+        script(step(&wf["jobs"]["plan"], "plan")),
+        &leg_flake,
+        &[
+            ("NIX_CONFIG", &plan_cfg),
+            ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
+            ("XDG_CACHE_HOME", rs.s.join("plan-xdg").to_str().unwrap()),
+            ("SKIP", ""),
+            ("LEGS", "2"),
+            ("BURROW_MAX_LEGS", ""),
+            ("TREE_SOURCE", "false"),
+            ("BUILDS", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
+            ("RUNNER_TEMP", plan_temp.to_str().unwrap()),
+            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
+        ],
+    );
+    assert_eq!(planned.code, 0, "plan failed:\n{}", planned.said());
+    let plan_outs: std::collections::BTreeMap<&str, &str> = planned
+        .outputs
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .collect();
+    assert_eq!(plan_outs["legs"], "[1]", "{plan_outs:?}");
+
+    // Clear the store completely before running the build-only leg to prove
+    // `.drv` import + build-store substitution work from an empty VM store.
+    rs.clear_store();
     let leg_cfg = format!(
         "{}\n{}",
         rs.base_config(&rs.s.join("leg-state"), &rs.s.join("leg-log")),
-        extra_nix_config("check", url, &rs.pk, "success")
+        extra_nix_config("leg", url, &rs.pk, "success")
     );
     let leg_temp = rs.s.mkdtemp();
+    fs::create_dir_all(leg_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        leg_temp.join("plan/plan.json"),
+    );
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/drvs.export"),
+        leg_temp.join("plan/drvs.export"),
+    );
     let ran = rs.s.bash(
-        script(step(&wf["jobs"]["check"], "gate")),
+        script(step(&wf["jobs"]["leg"], "leg")),
         &leg_flake,
         &[
             ("NIX_CONFIG", &leg_cfg),
             ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
             ("XDG_CACHE_HOME", rs.s.join("leg-xdg").to_str().unwrap()),
-            ("APART", "true"),
-            ("SKIP", ""),
+            ("PLAN_DIGEST", plan_outs["digest"]),
+            ("DRVS_DIGEST", plan_outs["drvs-digest"]),
             ("LEG", "1"),
-            ("LEGS", "1"),
-            ("TREE_SOURCE", "false"),
+            ("TREE", plan_outs["tree"]),
             ("BUILDS", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
             ("RUNNER_TEMP", leg_temp.to_str().unwrap()),
             ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
         ],
@@ -491,8 +544,16 @@ fn the_store_down_builds_cold() {
     let rs = RealStore::new();
     rs.stub_runner();
     let system = &rs.system;
+    // A cold dependency whose signed narinfo is in the build store with a
+    // truncated NAR, while the check itself is cold (not in the build store):
+    // under Stage 2, a check whose own output is in the build store is cached
+    // and skipped, whereas a cold check fetching a corrupt dependency NAR
+    // must drop only the build store and retry cold without global fallback.
+    let dep_expr = format!(
+        r#"derivation {{ name = "dep"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "echo dep-cold > $out" ]; }}"#
+    );
     let cold_expr = format!(
-        r#"derivation {{ name = "cold"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "echo built-cold > $out" ]; }}"#
+        r#"derivation {{ name = "cold"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "read -r x < ${{({dep_expr})}} && echo \"$x\" > $out" ]; }}"#
     );
     let flake = rs.s.join("cold-flake");
     fs::create_dir_all(&flake).unwrap();
@@ -511,12 +572,8 @@ fn the_store_down_builds_cold() {
     rs.s.git(&flake, &["add", "flake.nix"]);
     rs.s.git(&flake, &["commit", "-qm", "flake"]);
 
-    // Populate a signed narinfo for `cold` in the cache, then truncate its
-    // NAR so the store serves a corrupt download: without global
-    // `fallback = true`, the runner must drop only the build store and retry
-    // cold instead of failing the leg.
-    let cold_drv = rs.instantiate(&cold_expr);
-    rs.populate_signed(&cold_drv, "from-cache\n");
+    let dep_drv = rs.instantiate(&dep_expr);
+    rs.populate_signed(&dep_drv, "from-cache\n");
     for entry in fs::read_dir(rs.cache.join("nar")).unwrap() {
         write(&entry.unwrap().path(), "truncated");
     }
@@ -542,7 +599,7 @@ fn the_store_down_builds_cold() {
                 &rs.s.join(&format!("state-{case}")),
                 &rs.s.join(&format!("log-{case}")),
             ),
-            extra_nix_config("check", url, &rs.pk, probe_outcome)
+            extra_nix_config("leg", url, &rs.pk, probe_outcome)
         );
         let builds_sub = if probe_outcome == "success" { url } else { "" };
         let temp = rs.s.mkdtemp();
@@ -556,13 +613,11 @@ fn the_store_down_builds_cold() {
                     "XDG_CACHE_HOME",
                     rs.s.join(&format!("xdg-{case}")).to_str().unwrap(),
                 ),
-                ("APART", "true"),
                 ("SKIP", ""),
-                ("LEG", "1"),
-                ("LEGS", "1"),
                 ("TREE_SOURCE", "false"),
                 ("BUILDS", ""),
                 ("BUILDS_SUBSTITUTER", builds_sub),
+                ("BURROW_BUILDS_PUBLIC_KEY", ""),
                 ("RUNNER_TEMP", temp.to_str().unwrap()),
                 ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
             ],
@@ -570,14 +625,14 @@ fn the_store_down_builds_cold() {
         assert_eq!(ran.code, 0, "{case} failed to build cold:\n{}", ran.said());
         if expect_cold_msg {
             assert!(
-                ran.said().contains("cold build: 1 derivations"),
+                ran.said().contains("cold build: 2 derivations"),
                 "{case}:\n{}",
                 ran.said()
             );
         }
         if case == "nar-fails" {
             let fb = rs.s.bash(
-                script(step(&wf["jobs"]["check"], "builds-fallback")),
+                script(step(&wf["jobs"]["leg"], "builds-fallback")),
                 &flake,
                 &[
                     ("BUILDS", url),
@@ -733,7 +788,7 @@ fn transient_upstream_cache_failure_retries_without_bootstrapping_from_source() 
         rs.s.join("state-up").display(),
         rs.s.join("log-up").display(),
         rs.pk,
-        extra_nix_config("check", &builds_url, &rs.pk, "success")
+        extra_nix_config("leg", &builds_url, &rs.pk, "success")
     );
     let temp = rs.s.mkdtemp();
     let ran = rs.s.bash(
@@ -743,13 +798,11 @@ fn transient_upstream_cache_failure_retries_without_bootstrapping_from_source() 
             ("NIX_CONFIG", &cfg),
             ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
             ("XDG_CACHE_HOME", rs.s.join("xdg-up").to_str().unwrap()),
-            ("APART", "true"),
             ("SKIP", ""),
-            ("LEG", "1"),
-            ("LEGS", "1"),
             ("TREE_SOURCE", "false"),
             ("BUILDS", ""),
             ("BUILDS_SUBSTITUTER", &builds_url),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
             ("RUNNER_TEMP", temp.to_str().unwrap()),
             ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
         ],
@@ -778,7 +831,7 @@ fn transient_upstream_cache_failure_retries_without_bootstrapping_from_source() 
     );
     // Healthy build store must NOT trigger degraded/builds-fallback.
     let fb = rs.s.bash(
-        script(step(&wf["jobs"]["check"], "builds-fallback")),
+        script(step(&wf["jobs"]["leg"], "builds-fallback")),
         &flake,
         &[
             ("BUILDS", &builds_url),
@@ -812,15 +865,19 @@ fn build_store_nar_failure_drops_only_build_store_and_keeps_upstream_cache() {
     let upstream_cache = rs.s.join("upstream-cache");
     move_cache_entries(&rs.cache, &upstream_cache);
 
-    // Build store has a signed narinfo for the check, with a truncated NAR.
-    let check_expr = format!(
+    // Build store has a signed narinfo for `mid` (a dependency of the check)
+    // with a truncated NAR, while the check itself is cold and needs building.
+    let mid_expr = format!(
         r#"derivation {{ name = "uses-stage0"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "read -r x < ${{({stage0_expr})}} && echo \"$x\" > $out" ]; }}"#
     );
-    let check_drv = rs.instantiate(&check_expr);
-    rs.populate_signed(&check_drv, "stale-cache\n");
+    let mid_drv = rs.instantiate(&mid_expr);
+    rs.populate_signed(&mid_drv, "stale-cache\n");
     for entry in fs::read_dir(rs.cache.join("nar")).unwrap() {
         write(&entry.unwrap().path(), "truncated");
     }
+    let check_expr = format!(
+        r#"derivation {{ name = "check-ok"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "read -r x < ${{({mid_expr})}} && echo \"$x\" > $out" ]; }}"#
+    );
 
     let upstream_url = flaky_upstream_store(&upstream_cache, 0);
     let broken_builds_url = burrow_test::build_store(&rs.cache);
@@ -850,7 +907,7 @@ fn build_store_nar_failure_drops_only_build_store_and_keeps_upstream_cache() {
         rs.s.join("state-mix").display(),
         rs.s.join("log-mix").display(),
         rs.pk,
-        extra_nix_config("check", &broken_builds_url, &rs.pk, "success")
+        extra_nix_config("leg", &broken_builds_url, &rs.pk, "success")
     );
     let temp = rs.s.mkdtemp();
     let ran = rs.s.bash(
@@ -860,13 +917,11 @@ fn build_store_nar_failure_drops_only_build_store_and_keeps_upstream_cache() {
             ("NIX_CONFIG", &cfg),
             ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
             ("XDG_CACHE_HOME", rs.s.join("xdg-mix").to_str().unwrap()),
-            ("APART", "true"),
             ("SKIP", ""),
-            ("LEG", "1"),
-            ("LEGS", "1"),
             ("TREE_SOURCE", "false"),
             ("BUILDS", ""),
             ("BUILDS_SUBSTITUTER", &broken_builds_url),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
             ("RUNNER_TEMP", temp.to_str().unwrap()),
             ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
         ],
@@ -883,7 +938,7 @@ fn build_store_nar_failure_drops_only_build_store_and_keeps_upstream_cache() {
         ran.said()
     );
     let fb = rs.s.bash(
-        script(step(&wf["jobs"]["check"], "builds-fallback")),
+        script(step(&wf["jobs"]["leg"], "builds-fallback")),
         &flake,
         &[
             ("BUILDS", &broken_builds_url),
@@ -940,11 +995,61 @@ fn a_writing_leg_refuses_flake_config_and_enforces_sandbox() {
     }
 }
 
+fn assert_runner_substituted(
+    rs: &RealStore,
+    url: &str,
+    runner_out: &str,
+    caller: &Path,
+    tools: &Path,
+    (job, cmd_str, expected): (&str, &str, &str),
+) {
+    rs.clear_store();
+    let cfg = format!(
+        "{}\n{}",
+        rs.base_config(
+            &rs.s.join(&format!("runner-state-{job}")),
+            &rs.s.join(&format!("runner-log-{job}")),
+        ),
+        extra_nix_config(job, url, &rs.pk, "success")
+    );
+    let temp = rs.s.mkdtemp();
+    let ran = rs.s.bash(
+        cmd_str,
+        caller,
+        &[
+            ("NIX_CONFIG", &cfg),
+            ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
+            (
+                "XDG_CACHE_HOME",
+                rs.s.join(&format!("runner-xdg-{job}")).to_str().unwrap(),
+            ),
+            ("RUNNER_TEMP", temp.to_str().unwrap()),
+            ("TOOLS", tools.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{job}:\n{}", ran.said());
+    assert!(
+        ran.stdout.lines().any(|l| l == expected),
+        "{job}: expected {expected:?}, got:\n{}",
+        ran.said()
+    );
+    assert!(
+        Path::new(runner_out).is_dir(),
+        "{job}: runner wasn't substituted into store"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&temp)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("runner."))
+        .collect();
+    assert!(leftovers.is_empty(), "{job}: leftover {leftovers:?}");
+}
+
 /// Real Nix (no `nix` stub at all) substitutes `burrow-flake-check` from the
-/// HTTP build store through `.github/flake-check/run.sh`, `gate.sh`, and
-/// `negative.sh` using each job's `install-nix-action` `extra_nix_config`:
-/// the derivation's builder exits 42 if ever run, so passing proves store
-/// delivery without compiling or touching the caller's flake or ambient rustc.
+/// HTTP build store through `.github/flake-check/run.sh` and `negative.sh`
+/// using each job's `install-nix-action` `extra_nix_config`: the derivation's
+/// builder exits 42 if ever run, so passing proves store delivery without
+/// compiling or touching the caller's flake or ambient rustc.
 #[test]
 fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
     let rs = RealStore::new();
@@ -956,15 +1061,13 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
     let runner_out = rs.populate_signed_bin(
         &runner_drv,
         "burrow-flake-check",
-        "printf 'store-delivered:%s\\n' \"$1\"\n",
+        "printf 'store-delivered:%s\\n' \"$*\"\n",
     );
     let url = burrow_test::build_store(&rs.cache);
 
-    // Pinned workflow checkout with the real bootstrap scripts and a flake
-    // exposing packages.<system>.burrow-flake-check.
     let wf_repo = rs.s.join("wf-repo");
     fs::create_dir_all(wf_repo.join(".github/flake-check")).unwrap();
-    for f in ["run.sh", "gate.sh", "negative.sh"] {
+    for f in ["run.sh", "negative.sh"] {
         burrow_test::copy_file(
             repo_file(&format!(".github/flake-check/{f}")),
             wf_repo.join(".github/flake-check").join(f),
@@ -973,12 +1076,7 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
     write(
         &wf_repo.join("flake.nix"),
         &format!(
-            r#"{{
-  outputs = {{ self }}: {{
-    packages.{system}.burrow-flake-check = {runner_expr};
-  }};
-}}
-"#
+            "{{\n  outputs = {{ self }}: {{\n    packages.{system}.burrow-flake-check = {runner_expr};\n  }};\n}}\n"
         ),
     );
     write(
@@ -989,7 +1087,6 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
     rs.s.git(&wf_repo, &["add", "-A"]);
     rs.s.git(&wf_repo, &["commit", "-qm", "workflow"]);
 
-    // Caller directory with a broken flake and failing rustc/cc on PATH.
     let caller = rs.s.join("caller");
     fs::create_dir_all(&caller).unwrap();
     write(&caller.join("flake.nix"), "throw \"caller flake read\"\n");
@@ -997,58 +1094,33 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
     rs.s.stub("cc", "echo 'cc must not run' >&2; exit 99\n");
 
     let tools = wf_repo.join(".github/flake-check");
-    for (job, cmd_str, expected) in [
+    for case in [
         (
             "reuse",
             "bash \"$TOOLS/run.sh\" reuse",
             "store-delivered:reuse",
         ),
-        ("check", "bash \"$TOOLS/gate.sh\"", "store-delivered:gate"),
+        (
+            "plan",
+            "bash \"$TOOLS/run.sh\" plan --out /tmp/p.json",
+            "store-delivered:plan --out /tmp/p.json",
+        ),
+        (
+            "leg",
+            "bash \"$TOOLS/run.sh\" leg --leg 1",
+            "store-delivered:leg --leg 1",
+        ),
+        (
+            "gate",
+            "bash \"$TOOLS/run.sh\" join --plan /tmp/p.json",
+            "store-delivered:join --plan /tmp/p.json",
+        ),
         (
             "negative",
             "bash \"$TOOLS/negative.sh\"",
             "store-delivered:negative",
         ),
     ] {
-        rs.clear_store();
-        let cfg = format!(
-            "{}\n{}",
-            rs.base_config(
-                &rs.s.join(&format!("runner-state-{job}")),
-                &rs.s.join(&format!("runner-log-{job}")),
-            ),
-            extra_nix_config(job, &url, &rs.pk, "success")
-        );
-        let temp = rs.s.mkdtemp();
-        let ran = rs.s.bash(
-            cmd_str,
-            &caller,
-            &[
-                ("NIX_CONFIG", &cfg),
-                ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
-                (
-                    "XDG_CACHE_HOME",
-                    rs.s.join(&format!("runner-xdg-{job}")).to_str().unwrap(),
-                ),
-                ("RUNNER_TEMP", temp.to_str().unwrap()),
-                ("TOOLS", tools.to_str().unwrap()),
-            ],
-        );
-        assert_eq!(ran.code, 0, "{job}:\n{}", ran.said());
-        assert!(
-            ran.stdout.lines().any(|l| l == expected),
-            "{job}: expected {expected:?}, got:\n{}",
-            ran.said()
-        );
-        assert!(
-            Path::new(&runner_out).is_dir(),
-            "{job}: runner wasn't substituted into store"
-        );
-        let leftovers: Vec<_> = fs::read_dir(&temp)
-            .unwrap()
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n.starts_with("runner."))
-            .collect();
-        assert!(leftovers.is_empty(), "{job}: leftover {leftovers:?}");
+        assert_runner_substituted(&rs, &url, &runner_out, &caller, &tools, case);
     }
 }

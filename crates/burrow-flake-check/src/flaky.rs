@@ -106,8 +106,7 @@ pub enum CheckBuildOutcome {
     Flaked,
 }
 
-/// Build the checks; with `flaky`, each whose own build failed once more,
-/// on its own.
+#[cfg(test)]
 pub fn build(flaky: Option<&Flaky>, checks: &[Check], nix: &mut dyn Nix) -> Result<bool> {
     Ok(run_build(flaky, checks, nix, false)?.0)
 }

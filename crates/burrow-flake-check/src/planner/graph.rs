@@ -41,6 +41,7 @@ pub struct PlanInputs {
     pub system: String,
     pub eval_apart: bool,
     pub max_legs: usize,
+    pub share_cold: bool,
     pub store: StoreInfo,
     pub timing: PlanTiming,
     pub unknown_outputs: Vec<String>,
@@ -571,6 +572,34 @@ fn assign_legs(
     legs
 }
 
+/// Defensive check of core invariants: when shared cold extraction is on, no
+/// derivation appears in two legs and no shared cold derivation appears in any
+/// leg; when off, no shared cold derivations are emitted and every build check
+/// has an assigned leg.
+fn debug_assert_plan_invariants(
+    share_cold: bool,
+    shared_set: &BTreeSet<String>,
+    shared_cold: &[SharedColdDrv],
+    checks: &[PlannedCheck],
+    legs: &[PlannedLeg],
+) {
+    debug_assert!({
+        if share_cold {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            legs.iter().all(|leg| {
+                leg.cold_drvs
+                    .iter()
+                    .all(|d| !shared_set.contains(d) && seen.insert(d.as_str()))
+            })
+        } else {
+            shared_cold.is_empty()
+                && checks
+                    .iter()
+                    .all(|c| c.status != CheckStatus::Build || c.assigned_leg.is_some())
+        }
+    });
+}
+
 /// Compute the complete, deterministic [`GatePlan`] from evaluated outputs,
 /// derivation graph, and store facts.
 pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
@@ -601,7 +630,11 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
         &inputs.store_facts,
         &available_paths,
     );
-    let (shared_set, shared_cold) = extract_shared_cold(&cold_consumers, &inputs.graph);
+    let (shared_set, shared_cold) = if inputs.share_cold {
+        extract_shared_cold(&cold_consumers, &inputs.graph)
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
 
     let mut leg_candidates: Vec<usize> = Vec::new();
     for (idx, check) in checks.iter_mut().enumerate() {
@@ -623,17 +656,7 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
     }
 
     let legs = assign_legs(&mut checks, leg_candidates, inputs.max_legs);
-
-    // Defensive check of core disjointness invariant: no derivation in two legs
-    // and no shared cold derivation in any leg.
-    debug_assert!({
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        legs.iter().all(|leg| {
-            leg.cold_drvs
-                .iter()
-                .all(|d| !shared_set.contains(d) && seen.insert(d.as_str()))
-        })
-    });
+    debug_assert_plan_invariants(inputs.share_cold, &shared_set, &shared_cold, &checks, &legs);
 
     let cached_checks = checks
         .iter()

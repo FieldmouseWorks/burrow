@@ -69,47 +69,9 @@ pub fn worker(result: Result<bool>) -> i32 {
         None => 1,
     }
 }
+pub fn note(why: &str) {
+    eprintln!("::error title=The gate broke::{}", one_line(why));
+}
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-/// Where the gate says how it failed, for the steps that sign it or hand
-/// it to the job that does: `fail`, or `error` and why, on one line.
-fn file() -> PathBuf {
-    temp().join("gate-result")
-}
-pub fn clear() {
-    let _ = fs::remove_file(file());
-}
-/// The gate's exit, from how watching its worker ended, having said which
-/// failure it was. An error's reason is an annotation too, which needs no
-/// room on this machine's disk and outlasts a lost log.
-pub fn settle(watched: Result<Ended>) -> i32 {
-    let why = match watched {
-        Ok(Ended { code: 0, .. }) => return 0,
-        Ok(Ended { code: 1, .. }) => None,
-        Ok(Ended { code: BROKEN, last }) => Some(last),
-        // Not what it said last: that's some build's, and the reason is
-        // signed for good.
-        Ok(Ended { code, .. }) => Some(format!("the gate's worker ended with {code}")),
-        Err(e) => Some(e.to_string()),
-    };
-    let mut out = io::stdout();
-    let said = match why.as_deref().map(one_line) {
-        None => "fail\n".to_owned(),
-        Some(why) => {
-            let _ = writeln!(
-                out,
-                "::error title=The gate broke::{}",
-                why.replace('%', "%25")
-            );
-            format!("error {why}\n")
-        }
-    };
-    if let Err(e) = fs::write(file(), said) {
-        let _ = writeln!(
-            out,
-            "couldn't write how the gate failed ({e}), so it's signed as an error"
-        );
-    }
-    1
 }

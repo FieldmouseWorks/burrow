@@ -8,9 +8,6 @@ fn in_slot(args: &[String]) -> Result<bool> {
     // Heavy owns the Nix defaults; a CLI max-jobs would override them.
     super::builds::run_nix(has_slots(), args)
 }
-pub fn slot(args: &[&str]) -> Result<bool> {
-    in_slot(&args.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>())
-}
 fn vm_derivations(json: &[u8]) -> Result<Vec<String>> {
     let map = derivations_map(json)?;
     let mut names = Vec::new();
@@ -182,23 +179,9 @@ pub fn checks(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<b
     announce_cold(targets);
     built(link, targets, roots)
 }
-/// The gate's checks, with a second try for a flaky one (flaky.rs): the
-/// first build as [`checks`], and each second try in the slot its first
-/// took, linked apart from it.
-pub fn gated(
-    flaky: Option<&super::flaky::Flaky>,
-    link: Option<&Path>,
-    checks: &[super::flaky::Check],
-    roots: &Path,
-) -> Result<bool> {
-    if checks.is_empty() {
-        return Ok(true);
-    }
-    super::flaky::build(flaky, checks, &mut RealNix::new(link, roots))
-}
-
-/// Like [`gated`], additionally returning each check's built/failed/flaked
-/// outcome, attempt count, and measured build duration.
+/// The gate's checks, with a second try for a flaky one (`flaky.rs`),
+/// returning each check's built/failed/flaked outcome, attempt count, and
+/// measured build duration.
 pub fn gated_detailed(
     flaky: Option<&super::flaky::Flaky>,
     link: Option<&Path>,
