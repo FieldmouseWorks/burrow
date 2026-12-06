@@ -2,7 +2,11 @@
 # Build (or substitute from the build store) the workflow's pinned runner
 # package with Nix, keeping its store path rooted while it runs. Never reuse
 # an executable a preceding step could have left in RUNNER_TEMP.
+# Exit 2 on any bootstrap failure before the runner starts so callers never
+# confuse a bootstrap/infrastructure failure with an explicit check/flake
+# failure (exit 1 from burrow-flake-check).
 set -eo pipefail
+trap 'exit 2' ERR
 here=$(cd -- "${BASH_SOURCE[0]%/*}" && pwd)
 repo=$(cd -- "$here/../.." && pwd)
 work=$(mktemp -d "$RUNNER_TEMP/runner.XXXXXX")
@@ -20,7 +24,7 @@ while true; do
     break
   fi
   cat "$work/runner.err" >&2
-  grep -qE 'is required, but there is no substituter that can build it|some substitutes for the outputs of derivation .* failed|disabling binary cache ' "$work/runner.err" || exit 1
+  grep -qE 'is required, but there is no substituter that can build it|some substitutes for the outputs of derivation .* failed|disabling binary cache ' "$work/runner.err" || exit 2
   url=${BUILDS_SUBSTITUTER:-}; url=${url%%\?*}; url=${url%/}
   if [ "$dropped" = 0 ] && [ -n "$url" ] && URL="$url" awk '
     BEGIN { u = ENVIRON["URL"]; q = sprintf("%c", 39); u1 = q u q; u2 = q u "/" q }
@@ -43,9 +47,11 @@ while true; do
     dropped=1
     continue
   fi
-  [ "$upstream_try" -lt "${#delays[@]}" ] || exit 1
+  [ "$upstream_try" -lt "${#delays[@]}" ] || exit 2
   sleep "${delays[$upstream_try]}"
   upstream_try=$((upstream_try + 1))
 done
+[ -x "$work/runner/bin/burrow-flake-check" ] || exit 2
 printf 'flake-check: built runner in %ss\n' "$((SECONDS - started))"
+trap - ERR
 "$work/runner/bin/burrow-flake-check" "$@"

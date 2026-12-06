@@ -448,3 +448,102 @@ fn zero_leg_run_when_nothing_to_build_passes_join() {
     assert_eq!(single.code, 0, "{}", single.out);
     assert!(single.builds().is_empty(), "{:?}", single.calls);
 }
+
+fn assert_plan_failure_join_verdict(
+    g: &Gate,
+    d: &Path,
+    plan_temp: &Path,
+    plan_out: &BTreeMap<String, String>,
+    want_verdict: &str,
+) {
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.log"),
+        join_temp.join("plan/plan.log"),
+    );
+    let plan_error = plan_out.get("error").map(String::as_str).unwrap_or("");
+    let (joined, _) = g.run_wf_step(
+        "gate",
+        "gate",
+        d,
+        &join_temp,
+        &[
+            ("PLAN_RESULT", "failure"),
+            ("PLAN_DIGEST", ""),
+            ("PLAN_STATUS", &plan_out["status"]),
+            ("PLAN_ERROR", plan_error),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    );
+    assert_ne!(joined.code, 0, "{}", joined.said());
+    let result: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(result["result"], want_verdict, "{result}");
+}
+
+/// Regression test: `run.sh` bootstrap failures (non-substituter `nix build`
+/// failure, exhausted upstream retries, or any `set -e` command failure before
+/// invoking `burrow-flake-check`) exit `2` and produce `status=error` -> `join`
+/// attests `error`, never `fail`; only an explicit planner failure (`rc=1` and
+/// `plan.status=fail`) produces `status=fail` -> `join` attests `fail`.
+#[test]
+fn plan_bootstrap_failure_is_error_while_explicit_plan_failure_is_fail() {
+    let g = Gate::new();
+    let ok_flake = g.flake(r#"{ checks.${system}.a = drv "a"; }"#);
+    let broken_flake = g.flake(r#"{ checks.${system}.bad = throw "broken flake"; }"#);
+
+    // 1. Bootstrap failures via custom PATH ahead of Gate's stubs:
+    //    (a) non-substituter nix build failure (run.sh line 23)
+    //    (b) exhausted upstream 503 retries (run.sh line 46)
+    //    (c) mktemp failure before runner starts (run.sh ERR trap)
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "nix-build-fail",
+            "nix",
+            "echo 'error: build of burrow-flake-check failed' >&2; exit 1\n",
+        ),
+        (
+            "upstream-exhausted",
+            "nix",
+            "echo \"disabling binary cache 'https://cache.nixos.org' for 60 seconds\" >&2\nexit 1\n",
+        ),
+        (
+            "mktemp-fail",
+            "mktemp",
+            "echo 'mktemp: no space' >&2; exit 1\n",
+        ),
+    ];
+    for (label, bin, body) in cases {
+        let wrap = g.s.mkdtemp();
+        crate::harness::executable(&wrap.join(bin), body);
+        crate::harness::executable(&wrap.join("sleep"), "exit 0\n");
+        let path = format!("{}:{}", wrap.display(), g.s.path_var());
+        let boot_temp = g.s.mkdtemp();
+        let (ran, outs, _) = run_plan_step(&g, &ok_flake, &boot_temp, &[("PATH", &path)]);
+        assert_eq!(outs["status"], "error", "{label}: {outs:?}");
+        assert_eq!(ran.code, 2, "{label}: {}", ran.said());
+        assert!(
+            !outs
+                .get("error")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            "{label}: {outs:?}"
+        );
+        assert_plan_failure_join_verdict(&g, &ok_flake, &boot_temp, &outs, "error");
+    }
+
+    // 2. Explicit planner failure (broken flake): exit 1, plan.status=fail,
+    //    plan step emits status=fail, join writes result=fail.
+    let fail_temp = g.s.mkdtemp();
+    let (r_fail, o_fail, _) = run_plan_step(&g, &broken_flake, &fail_temp, &[]);
+    assert_eq!(r_fail.code, 1, "{}", r_fail.said());
+    assert_eq!(read(&fail_temp.join("plan.status")).trim(), "fail");
+    assert_eq!(o_fail["status"], "fail", "{o_fail:?}");
+    assert_plan_failure_join_verdict(&g, &broken_flake, &fail_temp, &o_fail, "fail");
+}

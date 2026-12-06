@@ -511,6 +511,7 @@ jobs:
           artifact="flake-plan-$(cat /proc/sys/kernel/random/uuid)"
           echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          rm -f -- "$RUNNER_TEMP/plan.status"
           set +e
           bash "$TOOLS/run.sh" plan \
             --out "$RUNNER_TEMP/plan-artifact/plan.json" \
@@ -518,6 +519,7 @@ jobs:
             --roots-dir "$RUNNER_TEMP/plan-roots" \
             --export-drvs "$RUNNER_TEMP/plan-artifact/drvs.export" \
             --drvs-digest-out "$RUNNER_TEMP/drvs.digest" \
+            --status-out "$RUNNER_TEMP/plan.status" \
             2>&1 | tee "$RUNNER_TEMP/plan-artifact/plan.log"
           rc=${PIPESTATUS[0]}
           set -e
@@ -528,7 +530,11 @@ jobs:
               echo "has-legs=false"
               echo "shared-count=0"
             } >> "$GITHUB_OUTPUT"
-            if [ "$rc" -eq 1 ]; then
+            plan_status=
+            if [ -f "$RUNNER_TEMP/plan.status" ]; then
+              read -r plan_status < "$RUNNER_TEMP/plan.status" || true
+            fi
+            if [ "$rc" -eq 1 ] && [ "$plan_status" = fail ]; then
               echo "status=fail" >> "$GITHUB_OUTPUT"
             else
               why=$(tail -n 1 "$RUNNER_TEMP/plan-artifact/plan.log" | tr '\r\n' '  ')

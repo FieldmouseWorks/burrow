@@ -862,7 +862,7 @@ exit 90
         let temp = s.mkdtemp();
         let run_sh = repo_file(".github/flake-check/run.sh");
         let ran = s.bash(
-            &format!("bash {} gate", run_sh.display()),
+            &format!("bash {} plan", run_sh.display()),
             s.path(),
             &[
                 ("RUNNER_TEMP", temp.to_str().unwrap()),
@@ -870,8 +870,8 @@ exit 90
             ],
         );
         assert_eq!(
-            ran.code == 0,
-            expect_ok,
+            ran.code,
+            if expect_ok { 0 } else { 2 },
             "run.sh fail_count={fail_count}: {}",
             ran.said()
         );

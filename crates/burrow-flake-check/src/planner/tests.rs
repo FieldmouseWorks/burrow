@@ -445,6 +445,8 @@ fn cli_parsing_respects_burrow_max_legs_and_flags() {
         "/tmp/repo",
         "--build-store",
         "https://cache.example/store?priority=30&trusted=true",
+        "--status-out",
+        "/tmp/plan.status",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -456,6 +458,7 @@ fn cli_parsing_respects_burrow_max_legs_and_flags() {
         opts.build_store.as_deref(),
         Some("https://cache.example/store?priority=30&trusted=true")
     );
+    assert_eq!(opts.status_out, Some(PathBuf::from("/tmp/plan.status")));
 
     // Zero max_legs is rejected.
     let bad: Vec<String> = ["--max-legs", "0"].into_iter().map(str::to_owned).collect();

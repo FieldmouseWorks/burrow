@@ -182,6 +182,7 @@ pub struct PlanOptions {
     pub roots_dir: Option<PathBuf>,
     pub export_drvs: Option<PathBuf>,
     pub drvs_digest_out: Option<PathBuf>,
+    pub status_out: Option<PathBuf>,
     pub tree_override: Option<String>,
     pub tree_source: bool,
     pub queue_wait_ms: Option<u64>,
@@ -277,6 +278,7 @@ struct CliOverrides {
     roots_dir: Option<PathBuf>,
     export_drvs: Option<PathBuf>,
     drvs_digest_out: Option<PathBuf>,
+    status_out: Option<PathBuf>,
     tree_override: Option<String>,
     tree_source: bool,
     queue_wait_ms: Option<u64>,
@@ -324,6 +326,9 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
             }
             "--drvs-digest-out" => {
                 cli.drvs_digest_out = Some(PathBuf::from(next(&mut i, "--drvs-digest-out")?));
+            }
+            "--status-out" => {
+                cli.status_out = Some(PathBuf::from(next(&mut i, "--status-out")?));
             }
             "--tree" => {
                 let trimmed = next(&mut i, "--tree")?.trim().to_owned();
@@ -408,6 +413,7 @@ where
         roots_dir: cli.roots_dir,
         export_drvs: cli.export_drvs,
         drvs_digest_out: cli.drvs_digest_out,
+        status_out: cli.status_out,
         tree_override: cli.tree_override,
         tree_source,
         queue_wait_ms,
@@ -429,6 +435,7 @@ Options:
   --roots-dir <PATH>        Keep GC roots for evaluated derivations in PATH
   --export-drvs <PATH>      Export planned leg `.drv` closure archive to PATH
   --drvs-digest-out <PATH>  Write SHA-256 digest of `--export-drvs` archive to PATH
+  --status-out <PATH>       Write planner verdict (`pass`, `fail`, or `error`) to PATH
   --tree <OID>              Explicit tree identity override
   --tree-source             Evaluate from a private commit of the tree alone (default: TREE_SOURCE)
   --queue-wait-ms <MS>      Runner queue wait in milliseconds (default: BURROW_QUEUE_WAIT_MS)"
@@ -455,12 +462,16 @@ fn resolve_rel(cwd: &Path, p: &Path) -> PathBuf {
     }
 }
 
-/// CLI entrypoint for `burrow-flake-check plan`.
-pub fn cli(args: &[String]) -> Result<()> {
-    let Some(mut opts) = parse_args(args, |k| env::var(k).ok())? else {
-        println!("{}", usage());
-        return Ok(());
-    };
+fn write_status_file(path: &Path, status: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    save(path, format!("{status}\n"))
+}
+
+fn run_cli_opts(mut opts: PlanOptions) -> Result<()> {
     let cwd = env::current_dir()?;
     opts.flake = resolve_rel(&cwd, &opts.flake);
     opts.out = opts.out.as_deref().map(|p| resolve_rel(&cwd, p));
@@ -545,7 +556,32 @@ pub fn cli(args: &[String]) -> Result<()> {
 }
 
 /// CLI entrypoint returning `verdict::worker` exit codes (`0` pass, `1` flake
-/// failure, `3` infrastructure error).
+/// failure, `3` infrastructure error) and recording the explicit verdict to
+/// `--status-out` when requested.
 pub fn cli_exit(args: &[String]) -> i32 {
-    verdict::worker(cli(args).map(|()| true))
+    let cwd = match env::current_dir() {
+        Ok(d) => d,
+        Err(e) => return verdict::worker(Err(e.into())),
+    };
+    let opts = match parse_args(args, |k| env::var(k).ok()) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            println!("{}", usage());
+            return 0;
+        }
+        Err(e) => return verdict::worker(Err(e)),
+    };
+    let status_out = opts.status_out.as_deref().map(|p| resolve_rel(&cwd, p));
+    let code = verdict::worker(run_cli_opts(opts).map(|()| true));
+    if let Some(status_path) = &status_out {
+        let label = match code {
+            0 => "pass",
+            1 => "fail",
+            _ => "error",
+        };
+        if let Err(e) = write_status_file(status_path, label) {
+            return verdict::worker(Err(e));
+        }
+    }
+    code
 }
