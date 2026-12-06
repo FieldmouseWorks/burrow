@@ -22,15 +22,167 @@ inputs: { lib, ... }: {
 }
 "#;
 
+const SYNTHETIC_TREE: &[(&str, &str)] = &[
+    (
+        "modules/common.nix",
+        r#"inputs: {
+          imports = [
+            ({ lib, ... }: {
+              options.burrow = {
+                authors = lib.mkOption {
+                  type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
+                  default = [ ];
+                };
+              };
+            })
+          ];
+        }"#,
+    ),
+    (
+        "modules/probe.nix",
+        r#"inputs: { config, lib, ... }:
+        let
+          cfg = config.burrow.probe;
+          settings = { inherit (cfg) repo label; inherit (config.burrow) authors; };
+        in {
+          options.burrow.probe.repo = lib.mkOption { default = ""; };
+          config = lib.mkIf cfg.enable {
+            assertions = [{ assertion = config.burrow.authors != [ ]; }];
+            burrow.claude.referenceMd = "${lib.concatStringsSep " or " (map (a: a.login) config.burrow.authors)}";
+          };
+        }"#,
+    ),
+    (
+        "modules/proj.nix",
+        r#"inputs: { config, lib, pkgs, ... }:
+        let
+          cfg = config.burrow.proj;
+          enginesConfig = pkgs.writeText "engines.json" (builtins.toJSON {
+            inherit (cfg.engines.door) repo label;
+            inherit (config.burrow) authors;
+          });
+          configFile = pkgs.writeText "proj.json" (builtins.toJSON {
+            inbox = {
+              inherit (cfg.inbox) labels;
+              inherit (config.burrow) authors;
+            };
+          });
+        in {
+          config = lib.mkMerge [
+            (lib.mkIf cfg.engines.door.enable {
+              assertions = [{ assertion = config.burrow.authors != [ ]; }];
+            })
+            (lib.mkIf cfg.inbox.enable {
+              assertions = [{ assertion = config.burrow.authors != [ ]; }];
+            })
+          ];
+        }"#,
+    ),
+    (
+        "modules/ledger.nix",
+        r#"inputs: { config, lib, pkgs, ... }:
+        let
+          cfg = config.burrow.ledger;
+          githubAuthor = import ../lib/github-author.nix { inherit lib; };
+          doorConfig = pkgs.writeText "door.json" (builtins.toJSON {
+            inherit (cfg.door) repo label;
+            inherit (config.burrow) authors;
+          });
+        in {
+          options.burrow.ledger = {
+            reviewers = lib.mkOption { type = lib.types.listOf githubAuthor; default = [ ]; };
+            reviewAuthors = lib.mkOption { type = lib.types.listOf githubAuthor; default = [ ]; };
+            env = lib.mkOption { default = { CONARY_REVIEW_AUTHORS = ""; }; };
+          };
+          config = lib.mkIf cfg.enable {
+            assertions = [{ assertion = cfg.door.enable -> config.burrow.authors != [ ]; }];
+          };
+        }"#,
+    ),
+    (
+        "modules/settings.nix",
+        r#"inputs: { config, lib, pkgs, ... }:
+        let
+          cfg = config.burrow.settings;
+          door = pkgs.writeText "settings-door.json" (builtins.toJSON {
+            inherit (cfg.door) repo label;
+            inherit (config.burrow) authors;
+          });
+        in {
+          options.burrow.settings.owners = lib.mkOption {
+            type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
+            default = lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors;
+          };
+          config = lib.mkIf cfg.door.enable {
+            assertions = [{ assertion = config.burrow.authors != [ ]; }];
+          };
+        }"#,
+    ),
+    (
+        "modules/settings/tracked.nix",
+        r#"{ lib, options }: lib.genAttrs [ "authors" "proj.maxJobs" ] (n: n)"#,
+    ),
+    (
+        "modules/autoland.nix",
+        r#"inputs: { config, lib, ... }:
+        let
+          cfg = config.burrow.autoland;
+          settings = {
+            accounts = {
+              steward = { login = "steward[bot]"; id = 2; };
+              authors = map (a: a) cfg.authors;
+            };
+          };
+        in {
+          options.burrow.autoland.authors = lib.mkOption {
+            type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
+            default = [ ];
+          };
+          config = lib.mkIf cfg.enable {
+            burrow.authors = [ settings.accounts.steward ];
+          };
+        }"#,
+    ),
+    (
+        "modules/autoland/shadow.nix",
+        r#"{ cfg, ledger, lib }:
+        let
+          review = {
+            connector = { authors = ledger.reviewAuthors; };
+            none = { authors = ledger.reviewAuthors; };
+            machine = { authors = lib.optional (cfg.reviewer.account != null) cfg.reviewer.account; };
+          };
+        in review"#,
+    ),
+    (
+        "modules/watchdog/degradations.nix",
+        r#"inputs: { config, lib, pkgs, ... }:
+        let
+          cfg = config.burrow.watchdog.degradations;
+          settings = pkgs.writeText "d.json" (builtins.toJSON {
+            inherit (cfg) repos authors;
+          });
+        in {
+          options.burrow.watchdog.degradations.authors = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = map (a: a.login) (config.burrow.autoland.authors or [ ]);
+          };
+          config = lib.mkIf cfg.enable {
+            assertions = [{ assertion = cfg.authors != [ ]; }];
+          };
+        }"#,
+    ),
+];
+
 #[test]
-fn repository_modules_pass_authors_once() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let report = check_tree(repo_root, &Options::default()).unwrap();
-    assert!(report.files_checked > 0);
+fn synthetic_repository_tree_passes_authors_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, content) in SYNTHETIC_TREE {
+        write_file(dir.path(), rel, content);
+    }
+
+    let report = check_tree(dir.path(), &Options::default()).unwrap();
+    assert_eq!(report.files_checked, SYNTHETIC_TREE.len());
     assert!(
         report.findings.is_empty(),
         "unexpected authors-once findings:\n{}",
