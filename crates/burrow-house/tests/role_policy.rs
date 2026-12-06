@@ -1702,3 +1702,64 @@ fn preserves_policy_context_for_unresolved_leading_nix_path_segments() {
 "#;
     assert_eq!(policy::check_nix("modules/clean_os.nix", clean_os), vec![]);
 }
+
+/// Regression: uppercase plugin-defined policy identifiers (`BUDGET`, `FAST`,
+/// `LOCAL_PROVIDER`) accepted by `burrow_settings::roles::plain` must not be
+/// exempted as placeholders, while exact CLI usage help text stays clean.
+#[test]
+fn rejects_uppercase_plugin_defined_policy_pins() {
+    let rust_src = r#"
+fn configure(role: &str, choice: &mut Choice, cmd: &mut Command) {
+    let _ = role;
+    choice.effort = Some("BUDGET".into());
+    choice.model = Some("FAST".into());
+    choice.engine = "LOCAL_PROVIDER".into();
+    cmd.arg("--effort").arg("BUDGET");
+}
+"#;
+    let rf = policy::check_rust("src/uppercase.rs", rust_src);
+    assert_eq!(
+        rf.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected uppercase effort assignment and CLI pin, got: {rf:?}"
+    );
+    assert!(
+        rf.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected uppercase model pin, got: {rf:?}"
+    );
+    assert!(
+        rf.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected uppercase engine pin, got: {rf:?}"
+    );
+
+    let nix_src = r#"
+{ ... }: {
+  burrow.claude.effort = "BUDGET";
+  burrow.engines.antigravity.defaultModel = "FAST";
+  burrow.proj.roles.judge.engine = "LOCAL_PROVIDER";
+}
+"#;
+    let nf = policy::check_nix("modules/uppercase.nix", nix_src);
+    assert!(
+        nf.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected uppercase Nix effort pin, got: {nf:?}"
+    );
+    assert!(
+        nf.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected uppercase Nix model pin, got: {nf:?}"
+    );
+    assert!(
+        nf.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected uppercase Nix role engine pin, got: {nf:?}"
+    );
+
+    // Exact CLI usage help strings remain allowed.
+    let usage_src = r#"
+fn help() -> &'static str {
+    "proj run --effort EFFORT"
+}
+"#;
+    assert_eq!(policy::check_rust("src/help.rs", usage_src), vec![]);
+}

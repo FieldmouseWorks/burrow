@@ -14,7 +14,9 @@ use super::rust_expr::{
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
 use super::rust_role::is_direct_role_conditional;
 use super::rust_str::eval_string_builder;
-use crate::policy::{Finding, Kind, is_engine_placeholder, is_value_placeholder};
+use crate::policy::{
+    Finding, Kind, is_cli_usage_metavar, is_engine_placeholder, is_value_placeholder,
+};
 
 /// Resolve a local `let`/`const`/`static` binding for `name` visible at
 /// `use_idx`, returning its RHS slice (if not shadowed by a `fn` parameter).
@@ -563,7 +565,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
             continue;
         };
         for cap in EFFORT_FLAG_RE.captures_iter(s) {
-            if !is_value_placeholder(&cap[1]) {
+            if !is_value_placeholder(&cap[1]) && !is_cli_usage_metavar(&cap[1]) {
                 out.push(Finding {
                     path: path.to_owned(),
                     line: tok.line,
@@ -574,6 +576,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
         }
         if let Some(cap) = MODEL_FLAG_RE.captures(s)
             && !is_value_placeholder(&cap[1])
+            && !is_cli_usage_metavar(&cap[1])
         {
             out.push(Finding {
                 path: path.to_owned(),

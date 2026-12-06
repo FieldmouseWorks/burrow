@@ -333,14 +333,16 @@ pub(crate) fn is_valid_engine_name(value: &str) -> bool {
 
 /// Whether a string is an empty/syntactic placeholder rather than an engine
 /// plugin name. Never exempts any string accepted by `valid_engine_name` (such
-/// as `"auto"` or `"default"`), because an installed plugin may carry that name.
+/// as `"auto"` or `"default"`) or plain uppercase identifiers (such as
+/// `"LOCAL_PROVIDER"`).
 pub(crate) fn is_engine_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     if is_valid_engine_name(trimmed) {
         return false;
     }
     trimmed.is_empty()
-        || trimmed.starts_with('-')
+        || trimmed == "-"
+        || trimmed.starts_with("--")
         || trimmed.starts_with('$')
         || trimmed.starts_with('{')
         || trimmed.starts_with('<')
@@ -348,18 +350,18 @@ pub(crate) fn is_engine_placeholder(value: &str) -> bool {
         || trimmed
             .bytes()
             .any(|b| !(b.is_ascii_alphanumeric() || b"-_".contains(&b)))
-        || trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
 }
 
 /// Whether a string looks like an empty/syntactic placeholder or UI display
 /// prose rather than a pinned model or effort value (e.g. `""`, `"-"`, `"..."`,
-/// `"MODEL"`, `"EFFORT"`, `"<model>"`, `"$effort"`, `"engine's own model"`).
-/// Never exempts valid lowercase plugin-defined labels such as `"budget"` or
-/// `"auto"`.
+/// `"<model>"`, `"$effort"`, `"engine's own model"`). Never exempts plain
+/// lowercase or uppercase plugin-defined labels accepted by
+/// `burrow_settings::roles::plain` (such as `"budget"`, `"BUDGET"`, or `"FAST"`).
 pub(crate) fn is_value_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.is_empty()
-        || trimmed.starts_with('-')
+        || trimmed == "-"
+        || trimmed.starts_with("--")
         || trimmed.starts_with('$')
         || trimmed.starts_with('{')
         || trimmed.starts_with('<')
@@ -367,5 +369,10 @@ pub(crate) fn is_value_placeholder(value: &str) -> bool {
         || trimmed
             .bytes()
             .any(|b| !(b.is_ascii_alphanumeric() || b"._:[]-@/".contains(&b)))
-        || trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+}
+
+/// Exact usage-string metavariables allowed ONLY directly after `--effort ` or
+/// `--model ` in CLI usage/error help text (e.g. `"proj run --effort EFFORT"`).
+pub(crate) fn is_cli_usage_metavar(value: &str) -> bool {
+    matches!(value, "EFFORT" | "MODEL" | "LEVEL" | "VALUE")
 }
