@@ -58,6 +58,7 @@ pub mod canon;
 pub mod check;
 pub mod diff;
 pub mod github;
+pub mod policy;
 pub mod rules;
 mod rust_cfg_test;
 
