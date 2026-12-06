@@ -65,5 +65,17 @@ in
         };
       });
     };
+
+    ownerNotices = mkOption {
+      default = { };
+      type = types.attrsOf types.str;
+      description = ''
+        Owner-notice projection files, by source name: each a JSON file
+        (`{"at": EPOCH, "notices": {KEY: {...}}}`) listing active owner
+        requests (joined on Conary's subject key) and flow owner notices.
+        The watchdog publishes each once via notify (closing it when it
+        clears) and writes their deduplicated digest to owner-notices.json.
+      '';
+    };
   };
 }

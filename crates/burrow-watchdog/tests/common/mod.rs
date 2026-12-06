@@ -114,7 +114,7 @@ impl World for Fake {
             .borrow_mut()
             .push(args.iter().map(|a| a.to_string()).collect());
         match args[0] {
-            "open" if !self.down.get() && !self.opened.borrow().contains(&key) => {
+            "open" | "ensure" if !self.down.get() && !self.opened.borrow().contains(&key) => {
                 self.kept.borrow_mut().insert(key.clone());
                 self.opened.borrow_mut().insert(key);
             }
@@ -186,6 +186,7 @@ impl Machine {
                     },
                 ),
             ]),
+            owner_notices: BTreeMap::new(),
             proj: "proj".into(),
             project: "homelab".into(),
             job_timeout: 60,
@@ -239,6 +240,11 @@ impl Machine {
     /// What the stuck issue is to carry.
     pub fn escalated(&self) -> Vec<[String; 3]> {
         load(&self.cfg.state_dir, "escalated.json").unwrap()
+    }
+
+    /// Deduplicated owner-notice digest entries.
+    pub fn owner_digest(&self) -> Vec<[String; 3]> {
+        load(&self.cfg.state_dir, "owner-notices.json").unwrap()
     }
 
     pub fn runs(&self) -> Vec<Vec<String>> {

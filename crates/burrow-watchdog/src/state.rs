@@ -32,6 +32,13 @@ pub struct State {
     pub withdraw: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
+    /// Active owner notices projected from sources, keyed by `SOURCE\tKEY`,
+    /// for durable deduplication across passes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_notices: BTreeMap<String, crate::owner::Tracked>,
+    /// Cleared owner notices whose `notify close` has not yet been confirmed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closing_owner_notices: BTreeMap<String, crate::owner::Tracked>,
 }
 
 /// One stall: the item as its source last had it, and how far it has gone.
