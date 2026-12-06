@@ -1,7 +1,7 @@
 //! The engines door is a caller of the settings door: `engines use NAME`
 //! there, with a receipt for the issue's open cycle. Issue text is never a
 //! command.
-use burrow_door::{Door, asked, fenced};
+use burrow_github::door::{Door, asked, fenced};
 use burrow_github::{Api, Error};
 use burrow_settings::roles::valid_setup;
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ fn handle_issue(
     cfg: &Config,
     door: &Door<'_>,
     state: &Path,
-    issue: &burrow_door::Issue,
+    issue: &burrow_github::door::Issue,
 ) -> Result<(), Error> {
     // A non-author's text is ignored, including edits by outsiders.
     let Ok((text, cycle)) = door.written_cycle(api, issue)? else {

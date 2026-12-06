@@ -12,7 +12,7 @@
 # of its own, with no network and no git. Every Claude of burrow.user gets
 # them, and `why`, as the `conary` MCP server (conary-mcp). With `door`, an
 # `undo` issue in a repo (the probe's, by default) asks the ledger for an
-# undo with no Claude in between (crates/burrow-ledger-door). With
+# undo with no Claude in between (crates/burrow-conary, ledger_door.rs). With
 # `gateReuse`, a conaryd of its own answers CI's gate-reuse lookups over
 # HTTP (Conary's docs/gate-reuse.md), apart from the socket's.
 inputs:
@@ -37,7 +37,7 @@ let
   flowWatchDir = "${config.burrow.stateDir}/ledger-flow-watch";
   flowWatchFile = "${flowWatchDir}/watch.json";
   flowOwnerNoticesFile = "${flowWatchDir}/owner-notices.json";
-  landingPkg = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-landing;
+  landingPkg = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary;
   flowWatchSpec = {
     settings = config.burrow.settings.file;
     inherit data;
@@ -75,8 +75,8 @@ let
   # What the controller may do in the ledger (cfg.dir), so the flow signs
   # its ops (train join and leave, evidence) as burrow.user's writers do:
   # POSIX ACLs naming the controller user, never its group, which every
-  # producer joins (flow.producer). crates/burrow-ledger-access says which
-  # (the key read, the files Conary's writer opens in place written, the
+  # producer joins (flow.producer). crates/burrow-conary's ledger_access.rs
+  # says which (the key read, the files Conary's writer opens in place written, the
   # train locks' directory shared unless its owner kept it private, any
   # cache/index/legacy etags directory in the ledger no one's) and sets them whole, so a controller changed or turned off
   # keeps nothing. It runs as root in a directory the controller may
@@ -85,7 +85,7 @@ let
   # and once the first sync has made the key (burrow-ledger-access-key),
   # which the directory's default entries don't reach.
   access = lib.escapeShellArgs ([
-    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-access}/bin/burrow-ledger-access"
+    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-ledger-access"
     cfg.dir user
   ] ++ lib.optional (controller != null) controller);
   # The flow's mutable state (Conary's docs/flow.md, "State and workers"),
@@ -97,11 +97,11 @@ let
   # or turns it off carries the state over (burrow-flow-data, below):
   # without that, every PR would start over on the flow's next pass, its
   # reviews asked again, its stall clocks and fix rounds reset and a pause
-  # lifted. crates/burrow-ledger-access's `flow` says how.
+  # lifted. crates/burrow-conary's ledger_access/flow.rs says how.
   legacyData = "${cfg.dir}/data";
   data = if controller == null then legacyData else flowData;
   carry = lib.escapeShellArgs [
-    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-access}/bin/burrow-flow-data"
+    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-flow-data"
     data
     (if controller == null then user else controller)
     (if controller == null then flowData else legacyData)
@@ -186,7 +186,7 @@ let
   doorPausesRoot = "/run/burrow-ledger-door";
   doorPausesDir = "${doorPausesRoot}/pauses";
   doorPauses = lib.escapeShellArgs [
-    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-access}/bin/burrow-flow-pauses"
+    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-flow-pauses"
     flowData
     doorPausesDir
     user
@@ -200,7 +200,8 @@ let
     '';
   };
 
-  # What crates/burrow-ledger-door reads (its Config).
+  # What burrow-ledger-door reads (crates/burrow-conary: ledger_door.rs's
+  # Config).
   doorConfig = pkgs.writeText "burrow-ledger-door.json" (builtins.toJSON {
     inherit (cfg.door) repo label;
     inherit (config.burrow) authors;
@@ -210,8 +211,8 @@ let
     pipeline = config.burrow.pipeline.file;
   });
 
-  # The pass (crates/burrow-ledger-sync), as a writer of the ledger: every
-  # owner's repos, or the one it's given, in one `cn sync`.
+  # The pass (crates/burrow-conary, ledger_sync.rs), as a writer of the
+  # ledger: every owner's repos, or the one it's given, in one `cn sync`.
   syncConfig = pkgs.writeText "burrow-ledger-sync.json" (builtins.toJSON {
     inherit (cfg) owners;
     inherit wake;
@@ -220,7 +221,7 @@ let
     name = "burrow-ledger-sync";
     runtimeInputs = [ cfg.package cfg.gh ];
     text = writer + ''
-      exec ${lib.getExe inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-sync} ${syncConfig} "$@"
+      exec ${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary "burrow-ledger-sync"} ${syncConfig} "$@"
     '';
   };
 in
@@ -790,8 +791,9 @@ in
         then "ledger: record every repo's PRs in Conary's ledger"
         else "ledger: record %I's PRs in Conary's ledger";
       # GitHub being unavailable isn't a failure: it books the repo's next
-      # pass (crates/burrow-ledger-sync). After the ledger's access, so what
-      # a first sync makes takes the directory's default entries.
+      # pass (crates/burrow-conary, ledger_sync.rs). After the ledger's
+      # access, so what a first sync makes takes the directory's default
+      # entries.
       after = [ "network-online.target" "burrow-ledger-access.service" ];
       wants = [ "network-online.target" ];
       serviceConfig = {
@@ -869,7 +871,7 @@ in
           # burrow.user, whose key signs the ledger's ops; cn takes the
           # ledger's lock, so it queues behind a pass.
           User = user;
-          ExecStart = "${lib.getExe inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ledger-door} ${doorConfig}";
+          ExecStart = "${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary "burrow-ledger-door"} ${doorConfig}";
           TimeoutStartSec = "30min";
         } // lib.optionalAttrs (controller != null) {
           ExecStartPre = "+${doorPauses}";

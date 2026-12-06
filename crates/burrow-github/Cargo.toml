@@ -1,6 +1,6 @@
 [package]
 name = "burrow-github"
-description = "GitHub's REST API through gh, for every burrow program that talks to it"
+description = "GitHub's REST API through gh, for every burrow program that talks to it, and the door on a repo's issues the programs that answer one themselves share"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

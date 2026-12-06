@@ -27,11 +27,12 @@
 # does. `autoland-flow-configs` writes each base with each role's choice
 # into the live directory every reader of the flow's configs reads (the
 # flow, its shadow and the plugins), at boot, at each switch and whenever
-# the role settings change (crates/burrow-flow-files, render.rs). conaryd
-# reads its config at each pass, so `proj settings role`, `model` or `proj
-# engines use` takes effect with no deploy (burrow#1393). A role whose
-# choice its jobs would refuse (no model, or one its engine doesn't offer)
-# fails the render, which then writes nothing.
+# the role settings change (crates/burrow-conary's burrow-flow-files,
+# render.rs). conaryd reads its config at each pass, so `proj settings
+# role`, `model` or `proj engines use` takes effect with no deploy
+# (burrow#1393). A role whose choice its jobs would refuse (no model, or
+# one its engine doesn't offer) fails the render, which then writes
+# nothing.
 { lib, pkgs, cfg, settings, ledger, flowFiles, config }:
 let
   inherit (config.burrow) stateDir;
@@ -277,9 +278,9 @@ let
     name = "${lib.toLower repo}.json";
     path = flowFile repo;
   }) cfg.shadow);
-  # What renders the live configs from the base (crates/burrow-flow-files,
-  # render.rs): the settings source, whose role overlay it reads, and each
-  # role-run plugin's role.
+  # What renders the live configs from the base (crates/burrow-conary's
+  # burrow-flow-files, render.rs): the settings source, whose role overlay
+  # it reads, and each role-run plugin's role.
   manifest = pkgs.writeText "autoland-flow-configs.json" (builtins.toJSON {
     settings = settingsSource.file;
     inherit base;

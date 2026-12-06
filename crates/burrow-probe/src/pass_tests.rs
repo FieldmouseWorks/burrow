@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use std::fs;
 
-use burrow_door::MAX_COMMENT;
+use burrow_github::door::MAX_COMMENT;
 
 use super::{Done, MAX_QUESTIONS, pass};
 use crate::query::Query;

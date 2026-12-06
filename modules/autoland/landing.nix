@@ -5,7 +5,7 @@
 # the setting no longer hands a repo back to it. The way back from conaryd
 # is a pause (`settings pause OWNER/REPO`, or Conary's `cn flow pause`).
 #
-# burrow-landing (crates/burrow-landing) moves a repo once the one letting
+# burrow-landing (crates/burrow-conary) moves a repo once the one letting
 # go has nothing left at work there, and alone writes the record that says
 # who holds it (landing/owners.json) and conaryd's events file, whose `repos` are the
 # ones the record gives it. Everything that could land reads the record:
@@ -32,14 +32,14 @@ let
   wake = "${dir}/wake.json";
   # There while the events file gives conaryd a repo, holding the count of
   # the publication that put it there: conaryd runs only then
-  # (crates/burrow-landing).
+  # (crates/burrow-conary's landing.rs).
   given = "${dir}/conaryd-given";
   inherit (ledger.flow) data;
   # The repos' hooks' secret as burrow-events and the hooks have it,
   # trimmed: conaryd reads a secret file's bytes as they are.
   secret = "/run/conary-flow/webhook";
   socket = "/run/conary-flow/conaryd.sock";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-landing;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary;
   # conaryd's events file for every repo it may have, each reading its own
   # flow configuration (`flow_config`, keyed OWNER/NAME: its shadow's, as
   # the machine renders it live, autoland/shadow.nix),

@@ -10,7 +10,7 @@
 # the repo back to the steward is refused; and paused, its last repo
 # taken off its events file, conaryd's restart stops it. A handover's
 # burst of starts doesn't cost burrow-landing its path unit.
-# crates/burrow-landing's tests hold the files to the same, without systemd.
+# crates/burrow-conary's landing tests hold the files to the same, without systemd.
 #
 #   nix build .#checks.x86_64-linux.landing-flow -L
 { self, pkgs }:

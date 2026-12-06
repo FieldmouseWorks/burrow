@@ -10,7 +10,6 @@ publish.workspace = true
 burrow-house = { path = "../burrow-house" }
 burrow-process = { path = "../burrow-process" }
 burrow-settings = { path = "../burrow-settings" }
-burrow-door = { path = "../burrow-door" }
 burrow-events = { path = "../burrow-events" }
 burrow-github = { path = "../burrow-github" }
 jiff.workspace = true

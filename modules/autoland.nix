@@ -125,7 +125,7 @@ let
   # seal keys (autoland/shadow.nix).
   shadow = import ./autoland/shadow.nix {
     inherit lib pkgs cfg settings ledger config;
-    flowFiles = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-flow-files;
+    flowFiles = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary;
   };
 in
 {

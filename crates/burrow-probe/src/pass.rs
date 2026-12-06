@@ -1,10 +1,10 @@
-//! A pass over the repo's probe issues, at its door (burrow-door): each
+//! A pass over the repo's probe issues, at its door (burrow-github's door): each
 //! open one an author opened, and only authors wrote, gets its answers in
 //! comments and is closed; one anyone else wrote gets a line saying no
 //! probe ran, and is closed too. A repo GitHub doesn't say is private gets
 //! nothing: the answers are the machine's own business.
 
-use burrow_door::{Door, MAX_COMMENT, asked, clip, fenced};
+use burrow_github::door::{Door, MAX_COMMENT, asked, clip, fenced};
 use burrow_github::{Api, Error, call};
 use serde_json::Value;
 

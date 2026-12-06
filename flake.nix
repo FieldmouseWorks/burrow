@@ -205,6 +205,9 @@
           # Compatibility aliases for a machine's flake that runs a
           # dependency-upkeep program by its old crate's package.
           // nixpkgs.lib.genAttrs [ "burrow-renovate" "cargo-follow" "advisory-watch" "lock-age" ] (alias "burrow-deps")
+          # And for one that runs a Conary glue program (S4) by its old
+          # crate's package.
+          // nixpkgs.lib.genAttrs [ "burrow-landing" "burrow-flow-files" "burrow-ledger-access" "burrow-ledger-door" "burrow-ledger-sync" ] (alias "burrow-conary")
         ) crates.packages)
         { ${system}.flake-gate = pkgs.callPackage ./tools/flake-gate/package.nix { }; }
         # Conary at that pin: burrow.ledger.package's default, for every

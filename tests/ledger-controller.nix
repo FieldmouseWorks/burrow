@@ -461,9 +461,13 @@ pkgs.testers.runNixOSTest {
         assert access_said(off) == "", access_said(off)
 
     # The access unit's own tests that set ACLs on files, which a Nix
-    # build's seccomp filter refuses (crates/burrow-ledger-access's
-    # #[ignore]d ones), with the rest, as a user, in a tmp that takes ACLs.
+    # build's seccomp filter refuses (crates/burrow-conary's ledger_access
+    # #[ignore]d ones), with the rest of ledger_access's, as a user, in a tmp
+    # that takes ACLs: the library's test program, filtered to that module,
+    # which fails here if the filter finds none.
     with subtest("the access unit's tests that set ACLs pass"):
-        print(off.succeed("for t in ${accessTests}/bin/*; do runuser -u dev -- $t --include-ignored 2>&1 || exit 1; done"))
+        said = off.succeed("for t in ${accessTests}/bin/burrow_conary-*; do runuser -u dev -- $t --include-ignored ledger_access:: 2>&1 || exit 1; done")
+        print(said)
+        assert "test result: ok." in said and "ok. 0 passed" not in said, "no ledger_access test ran"
   '';
 }

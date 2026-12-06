@@ -25,7 +25,7 @@ let
   kickExec = on.systemd.services."conary-flow-kick@".serviceConfig.ExecStart;
   watchCfgPath = lib.last (lib.splitString " " watchExec);
   kickCfgPath = lib.elemAt (lib.splitString " " kickExec) 2;
-  landingBin = "${self.packages.${system}.burrow-landing}/bin/burrow-landing";
+  landingBin = "${self.packages.${system}.burrow-conary}/bin/burrow-landing";
   wrong = lib.filter (x: x != null) [
     (if plain.burrow.watchdog.sources ? conary-flow then "plain machine with no conaryd repos registers conary-flow watchdog source" else null)
     (if plain.burrow.watchdog.ownerNotices ? conary-flow then "plain machine registers conary-flow owner notices" else null)
