@@ -59,6 +59,9 @@ impl Jobs for Jobber {
             .push((repo.into(), key.into(), task.into(), self.role.clone()));
         Ok(id)
     }
+    fn flags(&self) -> Vec<String> {
+        vec!["--role".into(), self.role.clone()]
+    }
     fn find(&self, key: &str) -> Result<Option<String>, String> {
         self.alive();
         let r = self.runner.lock().unwrap();

@@ -138,11 +138,11 @@ fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
 /// The key taken for the new job `id`, started as `start` (its
 /// [`super::New::fingerprint`]), or the job that has it: refused, or, with
 /// `join`, joined while it's still at work (`Some`, its id), and let go
-/// once it has ended. Joined only by a start made as the one that took it
-/// was: one that differs in any setting or its project is refused while
-/// that job is at work, never handed a job routed or scheduled otherwise.
-/// What it's told is its key's to name. All of it under the key's lock, so
-/// two starters joining at once get one job.
+/// once it has ended. Joined only by a start the same as the one that took
+/// it: one that differs in any setting, its project or its task is
+/// refused while that job is at work, never handed a job routed, scheduled
+/// or told otherwise. All of it under the key's lock, so two starters
+/// joining at once get one job.
 pub(super) fn take_key(
     cfg: &Config,
     key: &str,

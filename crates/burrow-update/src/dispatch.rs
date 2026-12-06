@@ -3,10 +3,13 @@
 //!
 //! It goes to a Claude job in the machine's own project, one per problem
 //! and what it's about (the inputs that don't build) while that job is at
-//! work, however long it waits for a slot: proj keeps it under its key
-//! (`proj run --key KEY --join`) and a run that finds it at work joins it.
-//! A problem whose job has ended gets another, 6 hours after the last run
-//! handed it on at the soonest.
+//! work, however long it waits for a slot: the job a run handed it to
+//! keeps it while it's at work (jobs/KEY, as `proj lifecycle` says), and
+//! proj keeps it under a key made from the problem and all it was started
+//! with, its prompt too (`proj run --key KEY --join`), so a run that starts
+//! it the same again (its record of it lost, say) joins it, and none is
+//! joined told it otherwise. A problem whose job has ended gets another, 6
+//! hours after the last run handed it on at the soonest.
 //! Fixing what deploys everything is work on the pipeline itself (proj run
 //! --pipeline): it goes ahead of everyone's jobs, in the slot kept for it,
 //! never behind a project's long ones. proj counts the machine's flake as
@@ -17,6 +20,8 @@
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
+
+use burrow_process::lifecycle::Lifecycle;
 
 use crate::Config;
 use crate::status::epoch;
@@ -30,6 +35,41 @@ const RECENT: Duration = Duration::from_secs(6 * 3600);
 /// there is one, or nothing when a run handed it on recently or proj didn't
 /// take it (proj says why, in the journal). jobs/KEY keeps the id.
 pub fn dispatch(cfg: &Config, key: &str, of: &[String], prompt: &str) -> Option<String> {
+    let id = handed(cfg, key)?;
+    if let Some(id) = id.filter(|id| at_work(cfg, id)) {
+        return Some(id);
+    }
+    let mut start = vec!["--pipeline", "--role", "update"];
+    if let Some(app) = &cfg.app {
+        start.extend(["--app", app]);
+    }
+    start.extend([cfg.project.as_str(), prompt]);
+    let (flags, job) = start.split_at(start.len() - 2);
+    let out = cfg
+        .run_as_user("proj")
+        .arg("run")
+        .args(flags)
+        .args(["--key", &job_key(cfg, key, of, &start), "--join"])
+        .args(job)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let id = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_string();
+    let f = cfg.state.join("jobs").join(key);
+    if let Err(e) = fs::write(&f, format!("{id}\n")) {
+        eprintln!("{}: jobs/{key}: {e}", cfg.update);
+    }
+    Some(id)
+}
+
+/// The job a run last handed `key`'s problem to, as jobs/KEY keeps it
+/// (none when no run has, or its record is empty): nothing at all when a
+/// run handed it on recently.
+fn handed(cfg: &Config, key: &str) -> Option<Option<String>> {
     let f = cfg.state.join("jobs").join(key);
     if let Ok(meta) = fs::metadata(&f) {
         // A time still to come, as a clock set back leaves one, is recent.
@@ -42,33 +82,37 @@ pub fn dispatch(cfg: &Config, key: &str, of: &[String], prompt: &str) -> Option<
             return None;
         }
     }
-    let mut c = cfg.run_as_user("proj");
-    c.args(["run", "--pipeline", "--role", "update"]);
-    c.args(["--key", &job_key(cfg, key, of), "--join"]);
-    if let Some(app) = &cfg.app {
-        c.args(["--app", app]);
-    }
-    let out = c
-        .args([&cfg.project, prompt])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let id = String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches('\n')
-        .to_string();
-    if let Err(e) = fs::write(&f, format!("{id}\n")) {
-        eprintln!("{}: jobs/{key}: {e}", cfg.update);
-    }
-    Some(id)
+    let id = fs::read_to_string(&f).unwrap_or_default();
+    Some(Some(id.trim().to_owned()).filter(|id| !id.is_empty()))
 }
 
-/// What proj keeps `key`'s problem about `of` under: UPDATE/KEY, then the
-/// inputs, sorted, so the same failure is the same job whichever run sees
-/// it. Inputs too many for a key, or named past what one takes, are their
-/// hash.
-pub fn job_key(cfg: &Config, key: &str, of: &[String]) -> String {
+/// Whether job `id` is still at work, as `proj lifecycle` says
+/// ([`Lifecycle::at_work`]): not when proj can't say of it at all (a job
+/// removed by hand is none), so one that's gone holds no problem off.
+fn at_work(cfg: &Config, id: &str) -> bool {
+    cfg.run_as_user("proj")
+        .args(["lifecycle", id])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| Lifecycle::parse(&String::from_utf8_lossy(&o.stdout)).at_work(None))
+}
+
+/// What proj keeps `key`'s problem about `of` under, started as `start`
+/// (all it passes `proj run` but its key and join: its flags, the project
+/// and the prompt): the [`problem`], then a digest of all of `start`, so
+/// the same failure said the same is the same job whichever run sees it,
+/// and one said otherwise (main has moved since, say) another.
+pub fn job_key<S: AsRef<str>>(cfg: &Config, key: &str, of: &[String], start: &[S]) -> String {
+    burrow_process::job_key::of_start(&problem(cfg, key, of), start)
+}
+
+/// The problem a key names: UPDATE/KEY, then the inputs, sorted, so the
+/// same failure is the same problem whichever run sees it. Inputs too many
+/// for a key, or named past what one takes, are their hash.
+pub fn problem(cfg: &Config, key: &str, of: &[String]) -> String {
     let problem = format!("{}/{key}", cfg.update);
     if of.is_empty() {
         return problem;
@@ -81,7 +125,7 @@ pub fn job_key(cfg: &Config, key: &str, of: &[String]) -> String {
     let named = of
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
-    if named && whole.len() <= burrow_process::job_key::MAX {
+    if named && whole.len() + burrow_process::job_key::START <= burrow_process::job_key::MAX {
         return whole;
     }
     // FNV-1a: the same on every run, unlike std's hasher.

@@ -241,20 +241,29 @@ impl Config {
         }
         // Each one's key, and the handover's that names its job, is kept
         // before its job starts, so a key that can't be kept hands nothing
-        // over pass after pass; a job that doesn't start gives them back to
-        // the next pass.
-        let (kept, was, handover, broke) = job::keep(&self.name, repo, handed);
-        if broke {
+        // over pass after pass; a job that reads as not started gives the
+        // PRs back to the next pass, and keeps the handover, which names
+        // one that started all the same.
+        let start = |handed: &[Handed]| self.start(project, repo, &info, handed);
+        let kept = match job::keep(&self.name, repo, handed, start) {
+            Ok(kept) => kept,
+            Err(Broke(why)) => {
+                complain(&format!("{}: {why}", self.name));
+                pass.failed = true;
+                return;
+            }
+        };
+        if kept.broke {
             pass.failed = true;
         }
-        if kept.is_empty() {
+        if kept.handed.is_empty() {
             return;
         }
-        if let Err(Broke(why)) = self.hand(project, repo, &info, &kept, &handover) {
+        if let Err(Broke(why)) = self.hand(repo, &kept.handed, &kept.start, &kept.handover) {
             complain(&format!("{}: {why}", self.name));
             pass.failed = true;
-            for (files, before) in was {
-                job::put_back(&self.name, &files, before);
+            for (files, before) in kept.was {
+                job::give_back(&self.name, &files, before);
             }
         }
     }

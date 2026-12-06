@@ -1,14 +1,19 @@
 use super::*;
 
-#[test]
-fn its_config_is_every_setting_and_only_those() {
-    let config = serde_json::json!({
+/// A sweep's config, every setting set.
+fn config() -> Value {
+    serde_json::json!({
         "name": "renovate-sweep", "state": "/s/renovate-sweep", "projects": "/p", "owner": "Sam",
         "settled": "review-settled", "steward": "/s/autoland/repos.json",
         "landing": "/s/landing/owners.json", "flow": "/s/flow-configs", "pipeline": "/s/settings/pipeline.json",
         "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200, "held": ["hold", "needs-owner"],
         "tools": {"gh": "/b/gh", "git": "/b/git", "proj": "/b/proj", "notify": "/b/notify"},
-    });
+    })
+}
+
+#[test]
+fn its_config_is_every_setting_and_only_those() {
+    let config = config();
     let cfg: Config = serde_json::from_value(config.clone()).unwrap();
     assert_eq!(cfg.app.unwrap().bot, "sam-workers");
     assert_eq!(cfg.renovate.as_deref(), Some("sam-renovate[bot]"));
@@ -70,34 +75,81 @@ fn a_request_taken_back_is_its_head_tries_and_when() {
     );
 }
 
-#[test]
-fn a_handovers_key_is_one_proj_takes_made_from_what_it_hands() {
-    let handed = |n: u32, want: &str| Handed {
-        line: format!("- #{n}\n"),
+/// PR `n` handed over on `branch` for `want` (its head and the rest), its
+/// key's files under `dir`.
+fn handed(dir: &Path, n: u32, branch: &str, want: &str) -> Handed {
+    Handed {
+        line: format!("- #{n} \"Update foo{n} to v2\" (branch {branch}): its CI fails\n"),
         major: None,
-        key: PathBuf::from(format!("/s/sam_r-{n}")),
+        key: dir.join(format!("sam_r-{n}")),
         want: want.into(),
+    }
+}
+
+/// The key `handed` is kept under, handed over by `cfg` in project `r`.
+fn kept(cfg: &Config, handed: Vec<Handed>) -> String {
+    let info = steward::Repo::default();
+    let start = |h: &[Handed]| cfg.start("r", "sam/r", &info, h);
+    job::keep("renovate-sweep", "sam/r", handed, start)
+        .unwrap_or_else(|_| panic!("a start"))
+        .handover
+}
+
+#[test]
+fn a_handovers_key_is_one_proj_takes_made_from_all_it_hands_and_how() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cfg: Config = serde_json::from_value(config()).unwrap();
+    let both = || {
+        vec![
+            handed(d, 1, "renovate/a", "a"),
+            handed(d, 2, "renovate/b", "b"),
+        ]
     };
-    let both = [handed(1, "a"), handed(2, "b")];
-    let k = job::key("Sam-1/a_b.c-d", &both);
-    assert!(k.starts_with("renovate-sweep/sam-1/a_b.c-d/"), "{k}");
+    let k = kept(&cfg, both());
+    assert!(k.starts_with("renovate-sweep/sam/r/"), "{k}");
     assert!(burrow_process::job_key::valid(&k), "{k}");
     // The same handover, in whatever order, is the same job.
-    assert_eq!(
-        k,
-        job::key("sam-1/a_b.c-d", &[handed(2, "b"), handed(1, "a")])
-    );
-    // Any other is another.
+    assert_eq!(k, kept(&cfg, both()));
+    assert_eq!(k, kept(&cfg, both().into_iter().rev().collect()));
+    // Any other is another: a PR more or less, another head, another PR.
     for other in [
-        vec![handed(1, "a")],
-        vec![handed(1, "a"), handed(2, "c")],
-        vec![handed(1, "a"), handed(3, "b")],
+        vec![handed(d, 1, "renovate/a", "a")],
+        vec![
+            handed(d, 1, "renovate/a", "a"),
+            handed(d, 2, "renovate/b", "c"),
+        ],
+        vec![
+            handed(d, 1, "renovate/a", "a"),
+            handed(d, 3, "renovate/b", "b"),
+        ],
     ] {
-        assert_ne!(k, job::key("sam-1/a_b.c-d", &other));
+        assert_ne!(k, kept(&cfg, other));
     }
-    assert_ne!(k, job::key("sam-1/other", &both));
+    // So is one started otherwise: as no App.
+    let mut user = config();
+    user["app"] = Value::Null;
+    let user: Config = serde_json::from_value(user).unwrap();
+    assert_ne!(k, kept(&user, both()));
     assert_eq!(
         job::path(Path::new("/s/sam_r-1")),
         Path::new("/s/sam_r-1.job")
     );
+}
+
+// A PR whose branch is renamed on the same head is handed over otherwise:
+// its job is told the branch it pushes to, so it's another key, never
+// joined to the job told the branch as it was.
+#[test]
+fn a_branch_renamed_on_the_same_head_is_another_handover() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cfg: Config = serde_json::from_value(config()).unwrap();
+    let was = kept(&cfg, vec![handed(d, 1, "renovate/foo1-2.x", "abc")]);
+    assert_eq!(
+        was,
+        kept(&cfg, vec![handed(d, 1, "renovate/foo1-2.x", "abc")])
+    );
+    let renamed = kept(&cfg, vec![handed(d, 1, "renovate/foo1", "abc")]);
+    assert_ne!(was, renamed);
 }

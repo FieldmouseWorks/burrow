@@ -273,7 +273,7 @@ P2 and turns on in P3c.
 
 | Step | Contract |
 |---|---|
-| Request | every job the machine starts carries a key (repo, number, kind, head) and starts with `--join`; one without a key is refused, and a join takes only the job at work under its key started with the same settings (role, engine, slot, App, layer) and project |
+| Request | every job the machine starts carries a key (repo, number, kind, head) and starts with `--join`; one without a key is refused, and a join takes only the job at work under its key started the same: the same settings (role, engine, slot, App, layer), project and task |
 | Admit | in order: the level allows the job's layer; the repo is allowed and not paused; role and engine resolved from S4; a slot free, per project and overall; usage budget. The answer is a typed wait, never a silent queue |
 | Run | in a sandbox; heavy steps nest through heavy |
 | Answer | recorded before any GitHub write: the record is the truth |

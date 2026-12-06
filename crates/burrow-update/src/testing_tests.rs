@@ -167,7 +167,8 @@ echo "$sys"
 /// - proj logs each call to HOME/proj.log and says its job's id, unless
 ///   HOME/proj-down is there: then it fails. A run under a --key whose job
 ///   is at work (HOME/keys/KEY, `/` as `+`, holds its id) joins it: says
-///   that id. Taking the file away is that job ending.
+///   that id. Taking the file away is that job ending. `proj lifecycle ID`
+///   (not logged) says running while a key's file holds ID, done if not.
 /// - claude says its version, the claude-code.json of the system that runs
 ///   (T/current-system), and answers a prompt (logged in HOME/claude.log)
 ///   with OK, unless HOME/claude-mute is there.
@@ -254,6 +255,10 @@ exec nix build --no-link -L --max-jobs 1 "$drv^*" >&2
             (
                 "proj",
                 r#"#!/bin/sh
+if [ "$1" = lifecycle ]; then
+  if cat "$HOME"/keys/* 2>/dev/null | grep -qx "$2"; then echo running; else echo done; fi
+  exit 0
+fi
 printf '%s\n' "$*" >>"$HOME/proj.log"
 [ ! -e "$HOME/proj-down" ] || { echo "proj: no slot for it" >&2; exit 1; }
 key=

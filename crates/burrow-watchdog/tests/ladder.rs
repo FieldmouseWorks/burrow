@@ -128,7 +128,7 @@ fn kick_then_job() {
         (st.job.as_deref(), wake),
         (Some("job-1"), Some(T + GRACE + START))
     );
-    assert_eq!(job[12], burrow_watchdog::ladder::job_key(&[st]));
+    assert_eq!(job[12], burrow_watchdog::ladder::job_key(&m.cfg, &[st]));
 
     m.write(
         &m.steward,
@@ -171,10 +171,14 @@ fn a_pass_that_lost_its_job_asks_for_it_again_by_its_key() {
     };
     let mut other = (*st).clone();
     other.key = "sam/r#8".into();
-    assert_ne!(
-        burrow_watchdog::ladder::job_key(&[st]),
-        burrow_watchdog::ladder::job_key(&[st, &other])
-    );
+    let key = |stalls: &[&burrow_watchdog::state::Stall]| {
+        burrow_watchdog::ladder::job_key(&m.cfg, stalls)
+    };
+    assert_ne!(key(&[st]), key(&[st, &other]));
+    // Told otherwise (its wait said anew, say), it's another job.
+    let mut told = (*st).clone();
+    told.said = Some("its CI is still running".into());
+    assert_ne!(key(&[st]), key(&[&told]));
 }
 
 // With a machinery App, the job acts on GitHub as it.

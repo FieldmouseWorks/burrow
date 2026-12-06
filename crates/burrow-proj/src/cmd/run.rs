@@ -72,18 +72,14 @@ pub struct New {
 }
 
 impl New {
-    /// How a start is made, for a key it joins by
-    /// ([`held_keys::take_key`]): every setting but the key and the join
-    /// themselves, each in its place and with whether it's set, and the
-    /// project as named, as one digest. Read off what the starter asked,
-    /// before proj derives anything, so a start retried the same is the
-    /// same, and one routed or scheduled otherwise (a role, an engine, a
-    /// slot, an App, a layer) is another. Not its task: what a job is
-    /// handed is its starter's key's to name (the inbox's, the fix
-    /// broker's, a backup's), so a starter whose key names the problem (the
-    /// watchdog's stalls, an update's failing inputs) joins the job at work
-    /// on it, however it words it now.
-    pub fn fingerprint(&self, p: &str) -> String {
+    /// What a start is, for a key it joins by ([`held_keys::take_key`]):
+    /// every setting but the key and the join themselves, each in its
+    /// place and with whether it's set, the project as named and the task,
+    /// as one digest. Read off what the starter asked, before proj derives
+    /// anything, so a start retried the same is the same, and one routed,
+    /// scheduled or told otherwise (a role, an engine, a slot, an App, a
+    /// layer, a word of its task) is another, whatever key it came under.
+    pub fn fingerprint(&self, p: &str, task: &str) -> String {
         let New {
             inbox_issue,
             task_source,
@@ -116,6 +112,7 @@ impl New {
             .map(|a| serde_json::to_string(a).unwrap_or_default());
         let mut parts = vec![
             p.to_owned(),
+            task.to_owned(),
             flag(inbox_issue),
             set(task_source.as_deref()),
             set(usage_kind.as_deref()),
@@ -395,7 +392,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
     // What a start under a key joins by, as its starter asked it.
-    let fingerprint = new.fingerprint(p);
+    let fingerprint = new.fingerprint(p, task);
     // Work the machine starts carries the key it joins by, before anything.
     if new.machinery() {
         super::starter::keyed(new)?;

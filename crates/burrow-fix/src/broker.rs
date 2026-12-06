@@ -270,19 +270,22 @@ fn pr_key(kind: &str, repo: &str, pr: u64) -> String {
 }
 
 /// The proj key one request's job is held under, made from what the job
-/// is handed: the PR's (`pr`: its kind, repo and number), then a digest of
-/// the head, what it's asked ([`asked`]) and its task (for a stuck-role
+/// is handed and how it starts: the PR's (`pr`: its kind, repo and number),
+/// then a digest of the head, what it's asked ([`asked`]), the `flags` its
+/// runner starts it with ([`Jobs::flags`]) and its task (for a stuck-role
 /// job, the discussion and follow-up it's shown, as its record keeps them).
 /// The same request on the PR as it was is the same job, joined while it's
 /// at work (`proj run --join`): a start retried after an error past it
-/// never starts a second. One asking anything else of the PR, or the PR
-/// changed under it, is another job, started once the broker lets it
-/// ([`Broker::hold`]). Always a key proj takes: a PR's is at most 155.
-fn job_key(pr: &str, head: &str, asks: &str, task: &str) -> String {
-    format!(
-        "{pr}/{}",
-        burrow_process::job_key::digest([head, asks, task])
-    )
+/// never starts a second. One asking anything else of the PR, the PR
+/// changed under it, or one started otherwise, is another job, started
+/// once the broker lets it ([`Broker::hold`]). Always a key proj takes: a
+/// PR's is at most 155.
+fn job_key(pr: &str, head: &str, asks: &str, flags: &[String], task: &str) -> String {
+    let start = [head, asks]
+        .into_iter()
+        .chain(flags.iter().map(String::as_str))
+        .chain([task]);
+    burrow_process::job_key::of_start(pr, start)
 }
 
 impl Broker {
@@ -450,7 +453,7 @@ impl Broker {
             &asks,
             head,
             current,
-            &task,
+            (&self.jobs.flags(), &task),
         )?;
         // The job it repeats was handed this head, which it may have moved
         // since: what it pushed is held to that head below, as its own
@@ -540,13 +543,14 @@ impl Broker {
         asks: &str,
         head: &str,
         now: Option<&str>,
-        task: &str,
+        (flags, task): (&[String], &str),
     ) -> Result<Held<'_>, String> {
         let mut live = self
             .live
             .lock()
             .map_err(|_| "the broker's lock is poisoned")?;
-        let (mut job, mut joined, mut kept) = (job_key(&key, head, asks, task), None, None);
+        let job = job_key(&key, head, asks, flags, task);
+        let (mut job, mut joined, mut kept) = (job, None, None);
         match live.get(&key) {
             None => {}
             Some(Live::Asked) => return Err(format!("{what} is at work already")),
@@ -721,7 +725,7 @@ impl Broker {
             &asks,
             &now,
             Some(&now),
-            &task,
+            (&starter.flags(), &task),
         )?;
         let (id, head, handed) = match held.joined.take() {
             // The job it repeats, held to the head and follow-up it was
@@ -937,5 +941,43 @@ mod entry_tests {
                 ..Entry::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::job_key;
+
+    // A request's job is held under the PR's key and all it's handed and
+    // started with: the same is the same job, and a head, an ask, a task or
+    // a flag otherwise is another.
+    #[test]
+    fn a_requests_key_is_all_its_job_is_handed_and_started_with() {
+        let flags = ["--role".to_owned(), "fix".to_owned()];
+        let k = job_key("fix/sam/box/7", "abc", "asks", &flags, "task");
+        assert!(k.starts_with("fix/sam/box/7/"), "{k}");
+        assert!(burrow_process::job_key::valid(&k), "{k}");
+        assert_eq!(k, job_key("fix/sam/box/7", "abc", "asks", &flags, "task"));
+        let other = ["--role".to_owned(), "stuck".to_owned()];
+        for (what, key) in [
+            (
+                "head",
+                job_key("fix/sam/box/7", "abd", "asks", &flags, "task"),
+            ),
+            (
+                "ask",
+                job_key("fix/sam/box/7", "abc", "more", &flags, "task"),
+            ),
+            (
+                "flags",
+                job_key("fix/sam/box/7", "abc", "asks", &other, "task"),
+            ),
+            (
+                "task",
+                job_key("fix/sam/box/7", "abc", "asks", &flags, "other"),
+            ),
+        ] {
+            assert_ne!(k, key, "{what}");
+        }
     }
 }

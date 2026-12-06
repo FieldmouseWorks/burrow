@@ -776,6 +776,7 @@ name = "burrow-ops"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "burrow-process",
  "burrow-test",
  "jiff 1.0.3",
  "rustix",

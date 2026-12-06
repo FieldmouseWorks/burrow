@@ -115,6 +115,9 @@ impl Jobs for Fake {
         }
         Ok(id)
     }
+    fn flags(&self) -> Vec<String> {
+        vec!["--fake".into()]
+    }
     fn find(&self, key: &str) -> Result<Option<String>, String> {
         let r = self.0.lock().unwrap();
         Ok(r.held
@@ -694,6 +697,9 @@ impl Jobs for Inert {
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String> {
         self.alive();
         self.runner.start(repo, key, task)
+    }
+    fn flags(&self) -> Vec<String> {
+        self.runner.flags()
     }
     fn find(&self, key: &str) -> Result<Option<String>, String> {
         self.alive();

@@ -96,7 +96,7 @@ fn hand_over(cfg: &Config, st: &mut State) -> Result<(), String> {
             continue;
         }
         let found: Vec<&Finding> = found.iter().collect();
-        match job(cfg, &p, &found, &task::text(cfg, &p, &found)) {
+        match job(cfg, &start(cfg, &p, &found)) {
             Ok(id) => {
                 st.handed(&p)?;
                 st.log(&[format!("{} {p}: handed to Claude, proj log {id}", stamp())])?;
@@ -125,29 +125,37 @@ fn as_user(cfg: &Config, program: &Path) -> Command {
     c
 }
 
-/// What the job handed project `p`'s `found` is held under (`proj run
-/// --key KEY --join`): the project and those findings, by their keys,
-/// whichever pass hands them. A pass that started it and couldn't keep
-/// them as handed joins it while it's at work, never starting a second.
-pub fn job_key(p: &str, found: &[&Finding]) -> String {
-    let mut keys: Vec<&str> = found.iter().map(|f| f.key.as_str()).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let named = std::iter::once(p).chain(keys);
-    format!("advisory/{}", burrow_process::job_key::digest(named))
+/// How the job handed project `p`'s `found` starts, as `proj run` is given
+/// it but for its key and join: its flags, then the project and its task,
+/// which says each finding.
+fn start(cfg: &Config, p: &str, found: &[&Finding]) -> Vec<String> {
+    let mut start: Vec<String> = ["--first", "--role", "advisory"].map(String::from).into();
+    if let Some(app) = &cfg.app {
+        start.extend(["--app".to_owned(), app.clone()]);
+    }
+    start.extend([p.to_owned(), task::text(cfg, p, found)]);
+    start
 }
 
-/// The job's id, from proj: the one at work on the same findings already,
+/// What the job started as `start` ([`start`]) is held under (`proj run
+/// --key KEY --join`): a digest of all of it, its flags, project and task,
+/// which says each finding, whichever pass hands them. A pass that started
+/// it and couldn't keep them as handed joins it while it's at work, as it
+/// tells it the same; one that tells it otherwise is another job.
+pub fn job_key<S: AsRef<str>>(start: &[S]) -> String {
+    burrow_process::job_key::of_start("advisory", start)
+}
+
+/// The job's id, from proj: the one at work started the same already,
 /// when there is one.
-fn job(cfg: &Config, p: &str, found: &[&Finding], task: &str) -> Result<String, String> {
+fn job(cfg: &Config, start: &[String]) -> Result<String, String> {
+    let (flags, job) = start.split_at(start.len() - 2);
     let mut c = as_user(cfg, &cfg.tools.proj);
-    c.args(["run", "--first", "--role", "advisory"]);
-    c.args(["--key", &job_key(p, found), "--join"]);
-    if let Some(app) = &cfg.app {
-        c.args(["--app", app]);
-    }
     let out = c
-        .args([p, task])
+        .arg("run")
+        .args(flags)
+        .args(["--key", &job_key(start), "--join"])
+        .args(job)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("{}: {e}", cfg.tools.proj.display()))?;

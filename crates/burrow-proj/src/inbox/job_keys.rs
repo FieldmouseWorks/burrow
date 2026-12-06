@@ -32,8 +32,11 @@ pub(super) fn job_key(
     project: &str,
     task: &str,
 ) -> String {
-    let start = new.fingerprint(project);
-    format!("{}/{}", subject(kind, repo, n), digest([&start, task]))
+    format!(
+        "{}/{}",
+        subject(kind, repo, n),
+        digest([new.fingerprint(project, task)])
+    )
 }
 
 /// A key [`job_key`] gives, as its subject and its parts: kind, owner,

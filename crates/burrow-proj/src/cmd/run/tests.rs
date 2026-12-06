@@ -176,12 +176,12 @@ fn keyed(tmp: &std::path::Path, load: &str) -> crate::config::Config {
 }
 
 /// `key` held by job `id` (one that has started a turn, with `turns`), as
-/// a start in project `p` with no setting but the key took it.
+/// a start of `task` in project `p` with no setting but the key took it.
 fn hold(tmp: &std::path::Path, key: &str, id: &str, turns: bool) {
     held_untold(tmp, key, id, turns);
     let starts = tmp.join("jobs/.keys/.starts");
     std::fs::create_dir_all(&starts).unwrap();
-    let start = New::default().fingerprint("p");
+    let start = New::default().fingerprint("p", "task");
     std::fs::write(starts.join(key.replace('/', "+")), format!("{start}\n")).unwrap();
 }
 
@@ -426,7 +426,7 @@ fn a_key_whose_job_ended_goes_to_the_next_run_that_joins() {
     let held = std::fs::read_link(tmp.path().join("jobs/.keys/k")).unwrap();
     assert!(held.to_str() != Some("p-1") && held.to_str().unwrap().starts_with("p-"));
     let start = std::fs::read_to_string(tmp.path().join("jobs/.keys/.starts/k")).unwrap();
-    assert_eq!(start.trim_end(), joining.fingerprint("p"));
+    assert_eq!(start.trim_end(), joining.fingerprint("p", "task"));
 }
 
 // A run --join with nothing to join by is refused before anything starts.
@@ -1041,11 +1041,11 @@ fn lower_layers_require_a_configured_system_unit() {
     assert!(!cfg.jobs.exists(), "jobs: no job created by validation");
 }
 
-// A key is joined only by a start made as the one that took it was: one
-// that differs in its project or any setting (its slot, its line, its App,
-// its limits, what it's about, its role, its sandbox, its layer) is
-// refused while that job is at work, with nothing launched or made and the
-// key still that job's. What it's told is its key's to name.
+// A key is joined only by a start the same as the one that took it: one
+// that differs in its project, its task or any setting (its slot, its
+// line, its App, its limits, what it's about, its role, its sandbox, its
+// layer) is refused while that job is at work, with nothing launched or
+// made and the key still that job's.
 #[test]
 fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -1069,8 +1069,8 @@ fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
         ids
     };
     std::fs::create_dir_all(tmp.path().join("projects/q")).unwrap();
-    let other = |what: &str, new: New, p: &str| {
-        let fail = start_job(&cfg, &new, p, "task").unwrap_err();
+    let other = |what: &str, new: New, p: &str, task: &str| {
+        let fail = start_job(&cfg, &new, p, task).unwrap_err();
         assert_eq!(fail.code, 1, "{what}: {:?}", fail.say);
         let said = fail.say.unwrap_or_default();
         assert!(said.contains("started otherwise"), "{what}: {said}");
@@ -1079,7 +1079,8 @@ fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
         let held = std::fs::read_link(tmp.path().join("jobs/.keys/fix+sam+box+7+abc")).unwrap();
         assert_eq!(held.to_str(), Some(id.as_str()), "{what}: the key went");
     };
-    other("its project", first.clone(), "q");
+    other("its project", first.clone(), "q", "task");
+    other("its task", first.clone(), "p", "task, worded anew");
     let made = |set: fn(&mut New)| {
         let mut new = first.clone();
         set(&mut new);
@@ -1102,24 +1103,18 @@ fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
             made(|n| n.layer = Some(burrow_settings::pipeline::Layer::Proofs)),
         ),
     ] {
-        other(what, new, "p");
+        other(what, new, "p", "task");
     }
     assert_eq!(
         start_job(&cfg, &first, "p", "task").unwrap(),
         id,
         "the same, still joined"
     );
-    // What it's told is its key's to name: a starter whose key names the
-    // problem joins the job at work on it, however it words it now.
-    assert_eq!(
-        start_job(&cfg, &first, "p", "task, worded anew").unwrap(),
-        id
-    );
     assert_eq!(launched(), 1);
 }
 
-// Each of a start's settings, and its project, is how it was made, in its
-// own place, whether it's set or not; neither its key nor its join is.
+// Each of a start's settings, its project and its task is what it is, in
+// its own place, whether it's set or not; neither its key nor its join is.
 #[test]
 fn a_start_is_made_as_every_setting_it_was_given() {
     let base = New::default();
@@ -1149,19 +1144,20 @@ fn a_start_is_made_as_every_setting_it_was_given() {
         |n| n.role = Some("x".into()),
         |n| n.layer = Some(burrow_settings::pipeline::Layer::Jobs),
     ];
-    let mut seen = std::collections::HashSet::from([base.fingerprint("p")]);
-    assert!(seen.insert(base.fingerprint("q")), "its project");
+    let mut seen = std::collections::HashSet::from([base.fingerprint("p", "t")]);
+    assert!(seen.insert(base.fingerprint("q", "t")), "its project");
+    assert!(seen.insert(base.fingerprint("p", "u")), "its task");
     for set in made {
         let mut new = New::default();
         set(&mut new);
-        assert!(seen.insert(new.fingerprint("p")), "{new:?}");
+        assert!(seen.insert(new.fingerprint("p", "t")), "{new:?}");
     }
     let keyed = New {
         key: Some("k".into()),
         join: true,
         ..New::default()
     };
-    assert_eq!(keyed.fingerprint("p"), base.fingerprint("p"));
+    assert_eq!(keyed.fingerprint("p", "t"), base.fingerprint("p", "t"));
 }
 
 // A key a proj that kept no start took is no start's: joined by none

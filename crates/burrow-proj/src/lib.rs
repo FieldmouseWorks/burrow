@@ -40,9 +40,9 @@
 //! proj run --key KEY --join PROJECT "task"  one job at work a key: while
 //!                             the key's job is at work, the run joins it
 //!                             (says its id, starts nothing) if that job was
-//!                             started with the same settings and project,
-//!                             and is refused if not; once it has ended, the
-//!                             key is the new job's
+//!                             started with the same settings, project and
+//!                             task, and is refused if not; once it has
+//!                             ended, the key is the new job's
 //! proj reply [--first] ID "message"  continue that job's conversation
 //! proj reply --cut-off N ID "message"  so, if its turn N was cut off
 //!                             (else exit 3)

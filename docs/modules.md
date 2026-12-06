@@ -212,12 +212,15 @@ see [README.md](../README.md).
   unit's, `--pipeline`, `--owned`, the inbox's) a key it joins by
   (`--key KEY --join`, the canon's [jobs and admission](CANON.md#33-jobs-and-admission)):
   proj refuses one without, so a start retried after an error past it joins
-  the job it started. A key names what its job is handed (an issue's text,
-  a PR's head and task) and, for the inbox, how the issue's labels route and
-  schedule it, so a start on changed input or labels is another job, and the
-  inbox stops the one started for its issue as it was. A join takes only the
-  job at work started with the same settings and project; one started
-  otherwise is refused until that job ends. A job is admitted at the pipeline's
+  the job it started. A key names its whole start: what it's about, then a
+  digest of every flag, the project and the task it passes (`burrow_process::job_key`,
+  and for the inbox how an issue's labels route and schedule it), so a start
+  on changed input, labels or flags is another job: the inbox stops the
+  one started for its issue as it was, and every other starter keeps a
+  record of the job it handed the work to and hands it to no other while
+  that one is at work. proj holds every join to the same: it
+  takes only the job at work started with the same settings, project and
+  task, and refuses one started otherwise until that job ends. A job is admitted at the pipeline's
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing

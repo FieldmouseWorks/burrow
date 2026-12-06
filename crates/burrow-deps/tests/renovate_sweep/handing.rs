@@ -24,11 +24,11 @@ fn a_major_without_a_verdict_goes_to_a_job_that_is_told_what_to_trust() {
     assert_eq!(
         p.jobs[0][4..10],
         [
+            "--kick",
+            "renovate-sweep/sam/r",
             "--key",
             handover.trim_end(),
             "--join",
-            "--kick",
-            "renovate-sweep/sam/r",
             "r"
         ]
     );
@@ -459,7 +459,7 @@ fn a_majors_job_is_handed_its_verdicts_sealed_on_the_head_and_base_it_reads() {
 }
 
 #[test]
-fn a_job_that_doesnt_start_keeps_nothing_and_fails_the_pass() {
+fn a_job_that_doesnt_start_gives_its_prs_back_and_fails_the_pass() {
     let m = Machine::new();
     m.prs(&[pr(1)]);
     m.set("proj-fails", "");
@@ -468,9 +468,11 @@ fn a_job_that_doesnt_start_keeps_nothing_and_fails_the_pass() {
     assert_eq!(p.err, "renovate-sweep: sam/r: proj run: exit status: 3\n");
     assert_eq!(p.out, "");
     assert_eq!(p.jobs.len(), 1);
-    // The PR's key isn't kept: the next pass hands it over again. The
+    // The PR's key isn't kept: the next pass hands it over again. Its
+    // handover is, and names no job: one that never started is none. The
     // notices go out all the same.
     assert_eq!(m.key(1, ""), "");
+    assert!(m.key(1, ".job").starts_with("renovate-sweep/sam/r/"));
     assert_eq!(p.majors().0, "close");
     m.unset("proj-fails");
     assert!(m.pass().task().contains("#1 "));
@@ -757,7 +759,7 @@ fn a_pr_whose_job_is_still_at_work_goes_to_no_other() {
     m.prs(&[red(15)]);
     m.set("proj-fails", "");
     assert_eq!(m.sweep(&[]).code, Some(1));
-    assert_eq!(m.key(15, ".job"), "");
+    assert_eq!(m.key(15, ""), "");
     m.keep(15, ".job", "renovate-sweep/sam/r/0-0\n");
     m.unset("proj-fails");
     assert!(m.pass().task().contains("#15 "));
@@ -772,4 +774,39 @@ fn a_pr_whose_job_is_still_at_work_goes_to_no_other() {
     assert_eq!(p.code, Some(1));
     assert!(p.jobs.is_empty(), "{:#?}", p.jobs);
     assert!(p.err.contains("proj lifecycle id-1 can't say"), "{}", p.err);
+}
+
+// A start that got past proj's start and read as failed: the PR goes back
+// for the next pass, and its handover stays, naming the job that did
+// start. Its branch renamed on the same head meanwhile, the next pass
+// neither joins that job (told the branch as it was) nor starts a second
+// on the PR beside it: it waits for it. Once it has ended, the PR goes to
+// a job told the branch it's on now, under another key.
+#[test]
+fn a_handover_read_as_failed_keeps_its_pr_from_any_other_job_while_its_job_works() {
+    let m = Machine::new();
+    m.prs(&[red(1)]);
+    m.set("proj-fails-after", "");
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1));
+    assert_eq!(p.jobs.len(), 1);
+    assert_eq!(m.key(1, ""), "");
+    let handover = m.key(1, ".job");
+    assert!(handover.starts_with("renovate-sweep/sam/r/"), "{handover}");
+    m.unset("proj-fails-after");
+    m.set("life-id-1", "running\n");
+    let renamed = || {
+        let mut p = red(1);
+        p["headRefName"] = "renovate/foo1".into();
+        p
+    };
+    m.prs(&[renamed()]);
+    let p = m.pass();
+    assert!(p.jobs.is_empty(), "{:#?}", p.jobs);
+    assert!(p.out.contains("its job id-1 is still at work"), "{}", p.out);
+    m.set("life-id-1", "done\n");
+    let p = m.pass();
+    assert_eq!(p.jobs.len(), 1);
+    assert!(p.task().contains("(branch renovate/foo1)"), "{}", p.task());
+    assert_ne!(m.key(1, ".job"), handover);
 }

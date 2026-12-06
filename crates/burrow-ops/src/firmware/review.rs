@@ -24,25 +24,31 @@ pub fn run(cfg: &Config) -> Result<(), Broke> {
         .unwrap_or_else(unknown);
     let (host, notify, owner) = (&cfg.host, &cfg.notify, &cfg.owner);
     let hints = &cfg.review_hints;
-    let now = jiff::ZonedDateTime::now();
-    let today = now.strftime("%F").to_string();
+    // The day it finds everything current is the job's to say: a task the
+    // same all month is the same start, whichever day it's made.
     let task = format!(
         "Monthly firmware review. Don't flash or change anything; look and report.
 {host}: board {board}, BIOS {bios} ({bios_date}), NVMe: {nvme}. CPU: {cpu}. fwupd's view: `fwupdmgr get-devices` and `fwupdmgr get-updates`.
-Find the newest firmware the vendors publish for each ({hints}; microcode itself arrives with NixOS). Say what's out of date and whether any of it fixes a security problem that matters for a server on the internet. If something is worth flashing, run `{notify} open firmware-review \"title\" \"what, why, and how it would be flashed on {host}\"` so {owner} sees it; flashing is their call. If everything is current, `{notify} close firmware-review \"current as of {today}\"`."
+Find the newest firmware the vendors publish for each ({hints}; microcode itself arrives with NixOS). Say what's out of date and whether any of it fixes a security problem that matters for a server on the internet. If something is worth flashing, run `{notify} open firmware-review \"title\" \"what, why, and how it would be flashed on {host}\"` so {owner} sees it; flashing is their call. If everything is current, `{notify} close firmware-review \"current as of $(date +%F)\"`."
     );
+    let mut flags = vec!["--role", "firmware"];
+    if let Some(app) = &cfg.app {
+        flags.extend(["--app", app]);
+    }
+    // Held under the month's review and all it's started with, joining it
+    // while it's at work: a review run again that month (its unit
+    // restarted, say) on what it found the same starts no second.
+    let month = jiff::ZonedDateTime::now().strftime("%Y-%m").to_string();
+    let start = flags.iter().copied().chain([cfg.project.as_str(), &task]);
+    let key = burrow_process::job_key::of_start(&format!("firmware-review/{month}"), start);
     // As the user, whose job it is; proj finds the user's runtime dir itself.
-    // Held under the month's review, joining it while it's at work: a review
-    // run again that month (its unit restarted, say) starts no second.
-    let key = format!("firmware-review/{}", now.strftime("%Y-%m"));
     let runuser = &cfg.tools.runuser;
     let mut c = Command::new(runuser);
     c.args(["-u", &cfg.user, "--"])
         .arg(&cfg.tools.proj)
-        .args(["run", "--role", "firmware", "--key", &key, "--join"]);
-    if let Some(app) = &cfg.app {
-        c.args(["--app", app]);
-    }
+        .arg("run")
+        .args(&flags)
+        .args(["--key", &key, "--join"]);
     match c
         .arg(&cfg.project)
         .arg(&task)

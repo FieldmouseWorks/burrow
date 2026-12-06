@@ -14,7 +14,6 @@ fn program() -> &'static str {
     burrow_test::program!("advisory-watch")
 }
 
-use burrow_deps::advisory_watch::Finding;
 use burrow_test::executable as script;
 
 /// Shared stand-ins, installed by burrow_test and cached for the test binary.
@@ -337,6 +336,25 @@ impl Machine {
     }
 }
 
+/// A job's words, its key put as KEY, and that key, which is the one all it
+/// was started with (its task too) gives.
+fn keyed((words, task): &(String, String)) -> (String, String) {
+    let words: Vec<&str> = words.split(' ').collect();
+    let at = words.iter().position(|w| *w == "--key").expect("a --key");
+    assert_eq!(words[at + 2], "--join", "{words:?}");
+    let key = words[at + 1].to_owned();
+    let start: Vec<&str> = words[1..at]
+        .iter()
+        .chain(&words[at + 3..])
+        .copied()
+        .chain([task.as_str()])
+        .collect();
+    assert_eq!(key, burrow_deps::advisory_watch::pass::job_key(&start));
+    let mut shown = words.clone();
+    shown[at + 1] = "KEY";
+    (shown.join(" "), key)
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -419,17 +437,12 @@ fn a_later_pass_hands_whats_new_to_each_projects_job() {
     m.pass();
     let jobs = m.jobs();
     assert_eq!(jobs.len(), 2, "{jobs:?}");
-    // Each held under its project and findings, joining the job at work on
-    // them, if one is.
-    let key = |p: &str, keys: &[&str]| {
-        let found: Vec<_> = keys.iter().map(|k| Finding::new(p, k, "")).collect();
-        let found: Vec<&Finding> = found.iter().collect();
-        burrow_deps::advisory_watch::pass::job_key(p, &found)
-    };
-    let app = key("app", &["osv:app:RUSTSEC-2:idna"]);
+    // Each held under all it's started with, its task, which says its
+    // findings, too, joining the job at work started the same, if one is.
+    let (words, app) = keyed(&jobs[0]);
     assert_eq!(
-        jobs[0].0,
-        format!("run --first --role advisory --key {app} --join --app box-bot app")
+        words,
+        "run --first --role advisory --app box-bot --key KEY --join app"
     );
     assert!(
         jobs[0].1.starts_with(
@@ -439,14 +452,11 @@ fn a_later_pass_hands_whats_new_to_each_projects_job() {
         "{}",
         jobs[0].1
     );
-    let boxed = key(
-        "box",
-        &["osv:box:RUSTSEC-3:serde", "kev:CVE-4", "kev:CVE-3"],
-    );
+    let (words, boxed) = keyed(&jobs[1]);
     assert!(boxed.starts_with("advisory/") && boxed != app, "{boxed}");
     assert_eq!(
-        jobs[1].0,
-        format!("run --first --role advisory --key {boxed} --join --app box-bot box")
+        words,
+        "run --first --role advisory --app box-bot --key KEY --join box"
     );
     assert!(
         jobs[1].1.starts_with(
@@ -483,6 +493,30 @@ fn a_later_pass_hands_whats_new_to_each_projects_job() {
     // Nothing new, nothing handed over.
     m.pass();
     assert_eq!(m.jobs().len(), 2);
+    // Something new for box while its job is at work is another job, told
+    // only what's new: started otherwise, so held under another key, never
+    // joined to the job told what it had before.
+    m.set_kev(&[
+        ("CVE-1", "OpenSSL", "OpenSSL"),
+        ("CVE-3", "Exim", "Exim"),
+        ("CVE-4", "Linux", "Kernel"),
+        ("CVE-5", "Exim", "Exim"),
+    ]);
+    m.pass();
+    let jobs = m.jobs();
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    let (words, again) = keyed(&jobs[2]);
+    assert_eq!(
+        words,
+        "run --first --role advisory --app box-bot --key KEY --join box"
+    );
+    assert!(
+        jobs[2].1.contains("- CVE-5 (KNOWN EXPLOITED)"),
+        "{}",
+        jobs[2].1
+    );
+    assert!(!jobs[2].1.contains("CVE-3"), "{}", jobs[2].1);
+    assert_ne!(again, boxed);
 }
 
 #[test]
@@ -632,11 +666,9 @@ fn a_project_whose_checkout_has_gone_drops_what_it_had_waiting() {
     fs::remove_dir_all(m.path("src/box/.git")).unwrap();
     m.pass();
     assert_eq!(m.jobs().len(), 1);
-    let found = Finding::new("box", "kev:CVE-3", "");
-    let key = burrow_deps::advisory_watch::pass::job_key("box", &[&found]);
     assert_eq!(
-        m.jobs()[0].0,
-        format!("run --first --role advisory --key {key} --join --app box-bot box")
+        keyed(&m.jobs()[0]).0,
+        "run --first --role advisory --app box-bot --key KEY --join box"
     );
     // Back, it's new again.
     fs::create_dir(m.path("src/app/.git")).unwrap();
