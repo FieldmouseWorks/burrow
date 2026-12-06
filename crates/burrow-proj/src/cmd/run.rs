@@ -2,18 +2,19 @@
 //! proj-inbox ([`crate::inbox`]) starts as these functions too.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
+
+use burrow_process::job_key;
 
 use super::{arg, put};
 use crate::config::Config;
 use crate::job::Job;
 use crate::pick::demoted;
 use crate::record::JobFile;
-use crate::systemd;
 use crate::turn::start;
 use crate::{Fail, filled, io_fail, now};
 
@@ -46,7 +47,9 @@ pub struct New {
     pub app: Option<String>,
     /// When every turn's place in line dates from (slot::entry).
     pub since: Option<String>,
-    /// What its starter knows it by before it has its id (`proj find`).
+    /// What its starter knows it by before it has its id (`proj find`),
+    /// whatever became of the id: one proj takes
+    /// ([`job_key::valid`]).
     pub key: Option<String>,
     /// One job at work a key: a run under a key whose job is still at work
     /// joins that job (its id, nothing started), and one whose job has
@@ -68,135 +71,89 @@ pub struct New {
     pub layer: Option<burrow_settings::pipeline::Layer>,
 }
 
-/// A --key: what a starter names a job by before it has its id, so it can
-/// find the job (`proj find`) whatever became of the id. Letters, digits
-/// and `._/:-`, at most 200 of them, starting with a letter or digit.
-pub fn key_name(k: &str) -> bool {
-    k.len() <= 200
-        && k.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
-}
-
-/// Where a key is held: a link, in the jobs dir's `.keys`, to the job
-/// holding it, made at once or not at all, so two starters can't both
-/// take it. Its name is the key's, `/` as `+`, which no key has.
-fn key_path(cfg: &Config, key: &str) -> std::path::PathBuf {
-    cfg.jobs.join(".keys").join(key.replace('/', "+"))
-}
-
-/// A key's own lock, in `.keys/.locks` (no key's link starts with a dot),
-/// held while its link is read and judged, let go or taken: so a link a
-/// starter has just taken over is never let go on a judgment of the job it
-/// pointed at before.
-fn key_lock(cfg: &Config, key: &str) -> Result<crate::held::Held, Fail> {
-    let dir = cfg.jobs.join(".keys").join(".locks");
-    fs::create_dir_all(&dir).map_err(|e| io_fail(&dir, e))?;
-    let path = dir.join(key.replace('/', "+"));
-    let f = File::options()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .map_err(|e| io_fail(&path, e))?;
-    crate::held::Held::lock(f).map_err(|e| io_fail(&path, e))
-}
-
-/// The job holding the key, once it has started a turn. One that never
-/// did (its first turn or its sandbox failed to start) lets the key go,
-/// so it can be asked for again. That's judged under the key's lock and
-/// the job's, which its starter holds until it has started, or failed to:
-/// a start under way is waited for, never taken for one that failed. What
-/// can't be read fails: absence is only ever what was read.
-pub fn find(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    // No link, nothing to judge: a key no job has.
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_fail(&path, e)),
+impl New {
+    /// What a start is, for a key it joins by ([`held_keys::take_key`]):
+    /// every setting but the key and the join themselves, each in its
+    /// place and with whether it's set, the project as named and the task,
+    /// as one digest. Read off what the starter asked, before proj derives
+    /// anything, so a start retried the same is the same, and one routed,
+    /// scheduled or told otherwise (a role, an engine, a slot, an App, a
+    /// layer, a word of its task) is another, whatever key it came under.
+    pub fn fingerprint(&self, p: &str, task: &str) -> String {
+        let New {
+            inbox_issue,
+            task_source,
+            usage_kind,
+            local_work,
+            admission,
+            vm,
+            first,
+            pipeline,
+            unstick,
+            owned,
+            kicks,
+            limit,
+            idle,
+            link,
+            app,
+            since,
+            key: _,
+            join: _,
+            engine,
+            model,
+            effort,
+            role,
+            layer,
+        } = self;
+        let flag = |b: &bool| if *b { "1" } else { "0" }.to_owned();
+        let set = |o: Option<&str>| o.map_or_else(|| "-".to_owned(), |s| format!("+{s}"));
+        let admission = admission
+            .as_ref()
+            .map(|a| serde_json::to_string(a).unwrap_or_default());
+        let mut parts = vec![
+            p.to_owned(),
+            task.to_owned(),
+            flag(inbox_issue),
+            set(task_source.as_deref()),
+            set(usage_kind.as_deref()),
+            flag(local_work),
+            set(admission.as_deref()),
+            flag(vm),
+            flag(first),
+            flag(pipeline),
+            flag(unstick),
+            flag(owned),
+            set(limit.as_deref()),
+            set(idle.as_deref()),
+            set(link.as_deref()),
+            set(app.as_deref()),
+            set(since.as_deref()),
+            set(engine.as_deref()),
+            set(model.as_deref()),
+            set(effort.as_deref()),
+            set(role.as_deref()),
+            set(layer.map(burrow_settings::pipeline::Layer::name)),
+            kicks.len().to_string(),
+        ];
+        parts.extend(kicks.iter().cloned());
+        job_key::digest(parts)
     }
-    let _key = key_lock(cfg, key)?;
-    find_held(cfg, key)
-}
 
-/// `find`, with the key's lock held.
-fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    let id = match fs::read_link(&path) {
-        Ok(id) => id.to_string_lossy().into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_fail(&path, e)),
-    };
-    let job = Job::new(cfg, &id);
-    // A pruned job is the ended job it was: its key stays its own.
-    if crate::prune::gone(cfg, &id).is_some() {
-        return Ok(Some(id));
-    }
-    // Pruned while this waited for its lock: still the ended job it was.
-    let _held = match job.lock() {
-        Ok(held) => held,
-        Err(_) if crate::prune::gone(cfg, &id).is_some() => return Ok(Some(id)),
-        Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
-    };
-    if job.turns().is_some() {
-        return Ok(Some(id));
-    }
-    // A turn whose start read as failed may have started all the same.
-    match systemd::show(cfg, &job.unit(), "LoadState").as_str() {
-        "not-found" => {}
-        "loaded" => return Ok(Some(id)),
-        other => {
-            return Err(Fail::new(
-                1,
-                format!(
-                    "proj find: can't tell whether {id} started (its unit's LoadState: {other:?})"
-                ),
-            ));
-        }
-    }
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_fail(&path, e)),
+    /// Work the machine starts, whoever runs it: on the pipeline, owned by
+    /// the starter that acts on each turn's end, or the inbox's (the one
+    /// starter that attributes usage). It's named before it starts and
+    /// joins the job at work under that name ([`super::starter::keyed`]),
+    /// as a machine unit's `proj run` is ([`super::starter::check`]).
+    fn machinery(&self) -> bool {
+        self.pipeline || self.owned || self.inbox_issue || self.usage_kind.is_some()
     }
 }
 
-/// The key taken for the new job `id`, or the job that has it: refused,
-/// or, with `join`, joined while it's still at work (`Some`, its id) and
-/// let go once it has ended. All of it under the key's lock, so two
-/// starters joining at once get one job.
-fn take_key(cfg: &Config, key: &str, id: &str, join: bool) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    let _key = key_lock(cfg, key)?;
-    match std::os::unix::fs::symlink(id, &path) {
-        Ok(()) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(io_fail(&path, e)),
-    }
-    // One that never started lets it go, and, under the key's lock, it's
-    // this job's before anything else can judge or take it.
-    if let Some(had) = find_held(cfg, key)? {
-        if !join {
-            return Err(Fail::new(1, format!("proj run: {had} has the key {key}")));
-        }
-        let at_work = Job::new(cfg, &had).at_work().map_err(|e| {
-            Fail::new(
-                1,
-                format!("proj run: can't tell whether {had}, which has the key {key}, is still at work: {e}"),
-            )
-        })?;
-        if at_work {
-            return Ok(Some(had));
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_fail(&path, e)),
-        }
-    }
-    std::os::unix::fs::symlink(id, &path).map_err(|e| io_fail(&path, e))?;
-    Ok(None)
-}
+mod held_keys;
+pub use held_keys::find;
+#[cfg(test)]
+use held_keys::key_lock;
+pub(crate) use held_keys::{keys, let_go};
 
 /// A --kick: HANDLER or HANDLER/OWNER/REPO.
 fn kick_name(k: &str) -> bool {
@@ -299,7 +256,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
             Some("--key") => {
                 only_run("--key: the job's own is kept")?;
                 let k = value
-                    .filter(|k| key_name(k))
+                    .filter(|k| job_key::valid(k))
                     .ok_or_else(|| Fail::new(2, KEY))?;
                 new.key = Some(k.to_owned());
                 i += 1;
@@ -423,7 +380,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                 "proj run --join needs a --key: what it joins by",
             ));
         }
-        super::starter::check(new.role.as_deref())?;
+        super::starter::check(&new)?;
         super::starter::check_layer(cfg, new.layer)?;
         start_job(cfg, &new, p, &args[i + 1])?
     };
@@ -434,6 +391,12 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 /// A new job in the project, its first turn started with the task: its id.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
+    // What a start under a key joins by, as its starter asked it.
+    let fingerprint = new.fingerprint(p, task);
+    // Work the machine starts carries the key it joins by, before anything.
+    if new.machinery() {
+        super::starter::keyed(new)?;
+    }
     // A repo, OWNER/NAME, is its own clone among the projects (no folder's
     // name has a slash): what a starter that knows the repo alone names.
     let folder;
@@ -476,7 +439,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             "proj run --owned needs a --kick: what acts on each turn's end",
         ));
     }
-    if !new.key.as_deref().is_none_or(key_name) {
+    if !new.key.as_deref().is_none_or(job_key::valid) {
         return Err(Fail::new(2, KEY));
     }
     if new.app.is_some() && new.vm {
@@ -537,7 +500,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         .lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
     if let Some(k) = &new.key {
-        let joined = take_key(cfg, k, &id, new.join);
+        let joined = held_keys::take_key(cfg, k, &id, new.join, &fingerprint);
         if !matches!(joined, Ok(None)) {
             let _ = fs::remove_dir_all(&job.dir);
         }

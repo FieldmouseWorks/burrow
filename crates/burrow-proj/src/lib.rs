@@ -39,7 +39,9 @@
 //!                             (a key a started job has is refused)
 //! proj run --key KEY --join PROJECT "task"  one job at work a key: while
 //!                             the key's job is at work, the run joins it
-//!                             (says its id, starts nothing); once it has
+//!                             (says its id, starts nothing) if that job was
+//!                             started with the same settings, project and
+//!                             task, and is refused if not; once it has
 //!                             ended, the key is the new job's
 //! proj reply [--first] ID "message"  continue that job's conversation
 //! proj reply --cut-off N ID "message"  so, if its turn N was cut off
@@ -54,9 +56,11 @@
 //!                             the meters and holds, and the N jobs most
 //!                             recently changed (15); --schema for its schema
 //! proj lifecycle ID           its state, then what it holds open, a line each
-//!                             (Job::lifecycle): ask, owner, await TARGET
+//!                             (Job::lifecycle): ask, owner, await TARGET,
 //!                             usage ENGINE RESET, released ENGINE RELEASE
-//!                             (epoch seconds, including release grace)
+//!                             (epoch seconds, including release grace);
+//!                             exits 3 for a job that's none (no folder, no
+//!                             kept line), 1 for one it can't read
 //! proj find KEY               the id of the job run --key KEY, once it has
 //!                             started a turn; nothing for none, and one
 //!                             that never started lets its key go

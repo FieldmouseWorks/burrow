@@ -412,9 +412,19 @@ fn task(board: &str, bios: &str, date: &str, nvme: &str, cpu: &str) -> String {
     format!(
         "Monthly firmware review. Don't flash or change anything; look and report.
 box: board {board}, BIOS {bios} ({date}), NVMe: {nvme}. CPU: {cpu}. fwupd's view: `fwupdmgr get-devices` and `fwupdmgr get-updates`.
-Find the newest firmware the vendors publish for each (the board vendor's page; microcode itself arrives with NixOS). Say what's out of date and whether any of it fixes a security problem that matters for a server on the internet. If something is worth flashing, run `box-notify open firmware-review \"title\" \"what, why, and how it would be flashed on box\"` so Sam sees it; flashing is their call. If everything is current, `box-notify close firmware-review \"current as of {}\"`.",
-        today()
+Find the newest firmware the vendors publish for each (the board vendor's page; microcode itself arrives with NixOS). Say what's out of date and whether any of it fixes a security problem that matters for a server on the internet. If something is worth flashing, run `box-notify open firmware-review \"title\" \"what, why, and how it would be flashed on box\"` so Sam sees it; flashing is their call. If everything is current, `box-notify close firmware-review \"current as of $(date +%F)\"`."
     )
+}
+
+/// The key a review started as `words` (`run`, its flags, `--key KEY
+/// --join`, its project and task) is held under: the month's, then all it
+/// was started with.
+fn key(words: &[String]) -> String {
+    let start = words[1..]
+        .iter()
+        .filter(|w| !w.starts_with("firmware-review/"));
+    let start: Vec<&String> = start.filter(|w| *w != "--key" && *w != "--join").collect();
+    burrow_process::job_key::of_start(&format!("firmware-review/{}", &today()[..7]), start)
 }
 
 #[test]
@@ -439,14 +449,20 @@ fn a_review_is_a_job_told_what_the_machine_runs() {
     assert_eq!(m.fake("nvme"), "list -o json\n");
     // As the user, without root's runtime dir: proj finds the user's.
     assert_eq!(m.fake("runuser"), "-u sam -- unset\n");
+    let words = proj_words(&m);
     assert_eq!(
-        proj_words(&m),
+        words,
         [
             "run".to_owned(),
             "--role".into(),
             "firmware".into(),
             "--app".into(),
             "box-app".into(),
+            // The month's review, as it was started, joined while it's at
+            // work.
+            "--key".into(),
+            key(&words),
+            "--join".into(),
             "box-project".into(),
             task(
                 "B665D4U-1L",
@@ -470,9 +486,25 @@ fn what_a_review_cant_find_out_is_unknown() {
     fs::write(m.path("cpuinfo"), "processor\t: 0\nCPU part\t: 0xd0c\n").unwrap();
     assert_eq!(said(&m.run(&["--review"])), ok());
     let words = proj_words(&m);
-    assert_eq!(&words[..4], ["run", "--role", "firmware", "box-project"]);
+    let key = key(&words);
+    assert!(key.starts_with(&format!("firmware-review/{}/", &today()[..7])));
     assert_eq!(
-        words[4],
+        &words[..7],
+        [
+            "run",
+            "--role",
+            "firmware",
+            "--key",
+            &key,
+            "--join",
+            "box-project"
+        ]
+    );
+    // Run again that month on what it found the same: the same start.
+    m.run(&["--review"]);
+    assert_eq!(proj_words(&m)[4], key);
+    assert_eq!(
+        words[7],
         task("unknown", "unknown", "unknown", "unknown", "unknown")
     );
     // No drives is none, and no cpuinfo at all is unknown.
@@ -480,7 +512,7 @@ fn what_a_review_cant_find_out_is_unknown() {
     fs::remove_file(m.path("cpuinfo")).unwrap();
     m.run(&["--review"]);
     assert_eq!(
-        proj_words(&m)[4],
+        proj_words(&m)[7],
         task("unknown", "unknown", "unknown", "", "unknown")
     );
 }

@@ -128,7 +128,8 @@ cat "$2/.origin"
     (
         // A job, kept whether or not it starts (FAKE/proj-fails), that
         // starts once FAKE/proj-blocks is gone, as id-N (the Nth to start),
-        // the job its --key finds (FAKE/key-KEY, `/` as `+`) once it has. FAKE/proj-held-lock
+        // the job its --key finds (FAKE/key-KEY, `/` as `+`) once it has;
+        // with FAKE/proj-fails-after, it starts and then fails. FAKE/proj-held-lock
         // says it was handed the sweep's lock. ls says nothing on stderr,
         // which the sweep passes on: a descriptor that closes while it lists
         // them (one the shell had for a moment) is no failure of the
@@ -149,6 +150,7 @@ while [ -e "$FAKE/proj-blocks" ]; do sleep 0.05; done
 echo >>"$FAKE/ids"; id=id-$(wc -l <"$FAKE/ids")
 key=; was=; for a; do [ "$was" != --key ] || key=$a; was=$a; done
 [ -z "$key" ] || echo "$id" >"$FAKE/key-$(printf %s "$key" | tr / +)"
+[ ! -e "$FAKE/proj-fails-after" ] || exit 3
 echo "$id"
 "#,
     ),

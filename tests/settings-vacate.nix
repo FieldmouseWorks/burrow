@@ -111,27 +111,31 @@ in pkgs.testers.runNixOSTest {
       "repos/o/r/pulls/1/reviews":[], "repos/o/r/commits/a/check-runs":{"check_runs":[]},
       "repos/o/r/commits/a/status":{"state":"success","total_count":0}, "repos/o/r/issues/1/comments":[]
     }.items(): data(path,val)
-    baseopts="--owned --kick proj-inbox/o/r "
-    opts="--role testing "+baseopts
-    ask=dev("proj run "+opts+"ib fixture-ask")
+    # Work the machine starts, each start under a key of its own.
+    started=[0]
+    def baseopts():
+      started[0]+=1
+      return "--owned --kick proj-inbox/o/r --key vacate/"+str(started[0])+" --join "
+    def opts(): return "--role testing "+baseopts()
+    ask=dev("proj run "+opts()+"ib fixture-ask")
     eventually(ask,"done")
-    aw=dev("proj run "+opts+"ib fixture-await")
+    aw=dev("proj run "+opts()+"ib fixture-await")
     eventually(aw,"done")
     question=machine.succeed("cat /var/lib/burrow/proj-questions/"+ask+"/question")
     awaiting=machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")
-    run=dev("proj run "+opts+"ib hold")
+    run=dev("proj run "+opts()+"ib hold")
     eventually(run,"running")
-    queued=dev("proj run --first "+opts+"ib hold")
+    queued=dev("proj run --first "+opts()+"ib hold")
     eventually(queued,"queued")
     queued_turn=machine.succeed("cat /data/dev/jobs/"+queued+"/turns")
     # The other slot it can run in beside the one that's taken.
-    code=dev("proj run --unstick --role coding "+baseopts+"ib hold")
+    code=dev("proj run --unstick --role coding "+baseopts()+"ib hold")
     eventually(code,"running")
     for j in [run,code]: machine.wait_until_succeeds("test -s /data/dev/jobs/"+j+"/session")
     sessions={j:machine.succeed("cat /data/dev/jobs/"+j+"/session") for j in [run,code]}
     machine.succeed("install -d -o dev -g dev /var/lib/burrow/proj-inbox/o_r-20")
     dev("printf 'o/r#20\\n' >/var/lib/burrow/proj-inbox/o_r-20/drained; printf '%s\\n' "+code+" >/var/lib/burrow/proj-inbox/o_r-20/job")
-    permitted=dev("proj run --role testing --owned --kick proj-inbox/o/web web fixture-finish")
+    permitted=dev("proj run --role testing --owned --kick proj-inbox/o/web --key vacate/permitted --join web fixture-finish")
     eventually(permitted,"queued")
     dev("settings pause o/r")
     for j in [ask,aw,run,queued,code]: eventually(j,"parked")
@@ -172,7 +176,7 @@ in pkgs.testers.runNixOSTest {
     # one-shot the pass books for it.
     until=int(machine.succeed("date +%s"))+20
     dev("settings pipeline "+str(until))
-    scoped=dev("proj run "+opts+"ib fixture-finish")
+    scoped=dev("proj run "+opts()+"ib fixture-finish")
     eventually(scoped,"parked")
     machine.succeed("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user list-timers --all --no-legend 'proj-policy-expiry-*' | grep -q proj-policy-expiry-"+str(until))
     eventually(scoped,"done")

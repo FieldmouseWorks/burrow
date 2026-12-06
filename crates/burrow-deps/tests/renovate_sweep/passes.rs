@@ -134,7 +134,13 @@ fn what_it_cant_do_it_says_and_fails_the_pass() {
     );
     assert_eq!(p.notices.len(), 2);
     // A key it can't keep: what it's for goes to no job, this pass or the
-    // next, while the others still do.
+    // next, while the others still do, under the key of what they are
+    // alone: the one a sweep that only ever had them gives their job.
+    let alone = Machine::new();
+    alone.prs(&[red(2)]);
+    let a = alone.sweep(&[]);
+    assert_eq!(a.code, Some(0), "{}", a.err);
+    let others = a.jobs[0][7].clone();
     let m = Machine::new();
     m.prs(&[pr(1), red(2)]);
     fs::create_dir_all(m.state("sam_r-1/x")).unwrap();
@@ -151,6 +157,8 @@ fn what_it_cant_do_it_says_and_fails_the_pass() {
         );
         assert_eq!(p.jobs.len(), 1);
         assert!(!p.task().contains("#1 ") && p.task().contains("#2 "));
+        assert_eq!(p.jobs[0][6..8], ["--key", others.as_str()]);
+        assert_eq!(m.key(2, ".job").trim_end(), others);
         fs::remove_file(m.state("sam_r-2")).unwrap();
     }
 }

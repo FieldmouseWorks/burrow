@@ -70,7 +70,7 @@ fn validate(args: &[String]) -> Result<(), String> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let valid = match words.as_slice() {
         ["status" | "list"] => true,
-        ["find", key] => crate::cmd::key_name(key),
+        ["find", key] => burrow_process::job_key::valid(key),
         ["status", n] => *n == "--line" || number(n),
         ["state", "--schema" | "--json"] => true,
         ["state", "--json", n] => number(n),
