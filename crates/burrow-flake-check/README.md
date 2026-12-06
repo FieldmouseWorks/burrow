@@ -236,7 +236,9 @@ sorted:
 ```
 
 `workflow` is this workflow (`job.workflow_*`), `inputs` its inputs that
-can change a result, `build-skip` as a sorted set, and `builds` the build
+can change a result (`legs` holds the resolved effective leg cap from
+`BURROW_MAX_LEGS` with fallback to `inputs.legs` in multi-job mode, or `1` in
+single-job mode; `build-skip` is a sorted set), and `builds` the build
 store when configured (`BURROW_BUILDS_URL` and `BURROW_BUILDS_PUBLIC_KEY`,
 with `install-nix` on). With `gate-reuse` or a build store configured,
 every result the workflow attests carries it as the predicate's `gate`,

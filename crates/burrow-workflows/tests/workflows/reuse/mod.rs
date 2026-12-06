@@ -446,6 +446,7 @@ fn identity_env<'a>(over: &[(&'a str, &'a str)], sha: &'a str) -> Vec<(&'a str, 
         ("RUNNER_LABEL", "ubuntu-latest"),
         ("INSTALL_NIX", "true"),
         ("APART", "true"),
+        ("BURROW_MAX_LEGS", ""),
         ("LEGS", "4"),
         ("SKIP", "agents"),
         ("FLAKY", "true"),
@@ -495,6 +496,7 @@ fn the_identity_is_the_workflows_commit_and_the_inputs_that_change_a_result() {
     let id = step(&wf["jobs"]["reuse"], "identity");
     assert_eq!(id, step(&wf["jobs"]["check"], "identity"));
     assert_eq!(id, step(&wf["jobs"]["gate"], "identity"));
+    assert_eq!(id["env"]["BURROW_MAX_LEGS"], "${{ vars.BURROW_MAX_LEGS }}");
     assert_eq!(
         id["if"],
         "${{ (inputs.gate-reuse || (inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '')) && steps.tools.outcome == 'success' }}"
@@ -547,6 +549,77 @@ fn the_identity_is_the_workflows_commit_and_the_inputs_that_change_a_result() {
     assert_ne!(code, 0, "{said}");
     assert!(said.contains("not 0000"), "{said}");
     let _ = gate;
+}
+
+/// The gate identity records the effective leg cap that `plan` (multi-job) or
+/// `run` (single-job) actually uses: `BURROW_MAX_LEGS` when set in multi-job
+/// mode (falling back to `inputs.legs`, or `12` if both are blank), and `1` in
+/// single-job mode (`install-nix: false` and `legs <= 1`).
+#[test]
+fn the_identity_records_the_effective_leg_cap() {
+    let s = Scratch::default();
+    let at = s.mkdtemp();
+    let sha = workflow_repo(&s, &at, "v1");
+
+    let gate_json = |over: &[(&str, &str)]| -> serde_json::Value {
+        let (code, said, gate) = identity(&s, &at, &identity_env(over, &sha));
+        assert_eq!(code, 0, "{over:?}: {said}");
+        serde_json::from_str(gate.as_deref().unwrap()).unwrap()
+    };
+
+    // Unset or whitespace-only BURROW_MAX_LEGS falls back identically to LEGS.
+    let unset = gate_json(&[]);
+    let blank = gate_json(&[("BURROW_MAX_LEGS", "   ")]);
+    assert_eq!(unset, blank);
+    assert_eq!(unset["inputs"]["legs"], 4);
+
+    // Setting BURROW_MAX_LEGS overrides LEGS in multi-job mode, changing gate
+    // identity and matching an equivalent LEGS value when unset.
+    let capped = gate_json(&[("BURROW_MAX_LEGS", "16")]);
+    assert_eq!(capped["inputs"]["legs"], 16);
+    assert_ne!(capped, unset);
+    assert_eq!(capped, gate_json(&[("LEGS", "16")]));
+    assert_eq!(capped, gate_json(&[("BURROW_MAX_LEGS", " 016 ")]));
+
+    // Multi-job mode via LEGS > 1 (even with install-nix: false) uses BURROW_MAX_LEGS.
+    let multi_no_nix = gate_json(&[
+        ("INSTALL_NIX", "false"),
+        ("LEGS", "4"),
+        ("BURROW_MAX_LEGS", "16"),
+    ]);
+    assert_eq!(multi_no_nix["inputs"]["legs"], 16);
+
+    // Multi-job with both BURROW_MAX_LEGS and LEGS blank uses planner default 12.
+    let default_cap = gate_json(&[("LEGS", "")]);
+    assert_eq!(default_cap["inputs"]["legs"], 12);
+
+    // Single-job mode (install-nix: false, legs <= 1) always runs with max_legs=1,
+    // ignoring BURROW_MAX_LEGS.
+    let single = gate_json(&[
+        ("INSTALL_NIX", "false"),
+        ("LEGS", "1"),
+        ("BURROW_MAX_LEGS", "16"),
+    ]);
+    assert_eq!(single["inputs"]["legs"], 1);
+    assert_eq!(
+        single,
+        gate_json(&[("INSTALL_NIX", "false"), ("LEGS", "1")])
+    );
+
+    // Invalid caps in multi-job mode fail the identity step rather than writing
+    // a misleading gate.json.
+    for bad in [
+        &[("BURROW_MAX_LEGS", "0")][..],
+        &[("BURROW_MAX_LEGS", "-2")][..],
+        &[("BURROW_MAX_LEGS", "abc")][..],
+        &[("BURROW_MAX_LEGS", "1.5")][..],
+        &[("BURROW_MAX_LEGS", "10000000000000000000")][..],
+        &[("LEGS", "0")][..],
+    ] {
+        let (code, said, gate) = identity(&s, &at, &identity_env(bad, &sha));
+        assert_ne!(code, 0, "{bad:?}: {said}");
+        assert!(gate.is_none(), "{bad:?}: wrote gate.json");
+    }
 }
 
 /// With gate-reuse on, what a gate attests names the gate it was, as the

@@ -363,6 +363,18 @@ fn an_exact_match_is_a_hit() {
         },
     );
     assert!(a.hit(), "{}", a.said);
+    // Setting BURROW_MAX_LEGS to the same effective leg cap as inputs.legs
+    // produces the same gate identity and still hits.
+    let a = l.ask(
+        &at,
+        &same,
+        &Case {
+            evidence: Some(&key),
+            inputs: &[("BURROW_MAX_LEGS", "4")],
+            ..Case::default()
+        },
+    );
+    assert!(a.hit(), "{}", a.said);
 }
 
 /// Anything but that exact tree and gate is a miss, and the whole gate
@@ -386,6 +398,7 @@ fn another_tree_workflow_or_input_misses() {
         ("RUNNER_LABEL", "remi"),
         ("INSTALL_NIX", "false"),
         ("APART", "false"),
+        ("BURROW_MAX_LEGS", "16"),
         ("LEGS", "1"),
         ("SKIP", ""),
         ("SKIP", "agents vm"),

@@ -141,8 +141,9 @@ on:
           gate-reuse-lookup whether CI already attested a pass of this same
           gate on this exact tree: the push's tree, this workflow's
           repository, file and commit (by the commit's tree), and its inputs
-          that can change a result (runner, install-nix, eval-apart, legs,
-          build-skip and flaky), and the build store if configured. Only a hit,
+          that can change a result (runner, install-nix, eval-apart, resolved
+          effective leg cap from `BURROW_MAX_LEGS` / `legs`, build-skip and
+          flaky), and the build store if configured. Only a hit,
           the lookup answering this request and naming a run of this
           repository, skips the gate: the job named check reports the pass,
           linking the run it reused, and builds and attests nothing. A miss,
@@ -344,10 +345,11 @@ jobs:
             crates
             lib
       # The gate this run is: this workflow, by its repository, file, commit
-      # and the commit's tree, its inputs that can change a result, and the
-      # build store when configured. Every job that attests names it in its
-      # predicate as `gate`, and the lookup is asked for it: one home, so
-      # the two can't drift.
+      # and the commit's tree, its inputs that can change a result (using the
+      # resolved effective leg cap from `vars.BURROW_MAX_LEGS` / `inputs.legs`
+      # in multi-job mode, or `1` in single-job mode), and the build store when
+      # configured. Every job that attests names it in its predicate as `gate`,
+      # and the lookup is asked for it: one home, so the two can't drift.
       - &identity
         id: identity
         if: ${{ (inputs.gate-reuse || (inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '')) && steps.tools.outcome == 'success' }}
@@ -359,6 +361,7 @@ jobs:
           RUNNER_LABEL: ${{ inputs.runner }}
           INSTALL_NIX: ${{ inputs.install-nix }}
           APART: ${{ inputs.eval-apart }}
+          BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
           SKIP: ${{ inputs.build-skip }}
           FLAKY: ${{ inputs.flaky }}
@@ -368,9 +371,49 @@ jobs:
         run: |
           commit=$(git -C .flake-check rev-parse 'HEAD^{commit}')
           [ "$commit" = "$WORKFLOW_SHA" ] || { echo "the workflow's checkout is $commit, not $WORKFLOW_SHA"; exit 1; }
+          parse_max_legs() {
+            local name=$1 raw=$2
+            raw=${raw#"${raw%%[![:space:]]*}"}
+            raw=${raw%"${raw##*[![:space:]]}"}
+            if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+              echo "$name: '$2' is not a positive integer" >&2
+              return 1
+            fi
+            raw=${raw#"${raw%%[!0]*}"}
+            if [ -z "$raw" ]; then
+              echo "$name must be at least 1" >&2
+              return 1
+            fi
+            if [ "${#raw}" -gt 18 ]; then
+              echo "$name: '$2' is out of range" >&2
+              return 1
+            fi
+            printf '%s' "$raw"
+          }
+          multi=false
+          if [ "$INSTALL_NIX" = true ] || jq -ne --argjson n "${LEGS:-1}" '$n > 1' >/dev/null 2>&1; then
+            multi=true
+          fi
+          if [ "$multi" = true ]; then
+            max_legs=${BURROW_MAX_LEGS:-}
+            max_legs=${max_legs#"${max_legs%%[![:space:]]*}"}
+            max_legs=${max_legs%"${max_legs##*[![:space:]]}"}
+            raw_legs=${LEGS:-}
+            raw_legs=${raw_legs#"${raw_legs%%[![:space:]]*}"}
+            raw_legs=${raw_legs%"${raw_legs##*[![:space:]]}"}
+            if [ -n "$max_legs" ]; then
+              effective_legs=$(parse_max_legs BURROW_MAX_LEGS "$BURROW_MAX_LEGS")
+            elif [ -n "$raw_legs" ]; then
+              effective_legs=$(parse_max_legs LEGS "$LEGS")
+            else
+              effective_legs=12
+            fi
+          else
+            effective_legs=1
+          fi
           jq -cnS --arg repository "$WORKFLOW_REPOSITORY" --arg file "$WORKFLOW_FILE" --arg commit "$commit" \
             --arg tree "$(git -C .flake-check rev-parse 'HEAD^{tree}')" --arg runner "$RUNNER_LABEL" \
-            --argjson nix "$INSTALL_NIX" --argjson apart "$APART" --argjson legs "$LEGS" --arg skip "$SKIP" \
+            --argjson nix "$INSTALL_NIX" --argjson apart "$APART" --argjson legs "$effective_legs" --arg skip "$SKIP" \
             --argjson flaky "$FLAKY" --argjson reuse "$REUSE" --arg builds "$BUILDS" --arg builds_key "$BUILDS_KEY" \
             '{source: (if $reuse then "tree" else "commit" end), workflow: {$repository, $file, $commit, $tree},
               inputs: {$runner, "install-nix": $nix, "eval-apart": $apart, $legs,
