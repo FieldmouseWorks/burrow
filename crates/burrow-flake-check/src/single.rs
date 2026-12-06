@@ -272,6 +272,7 @@ fn build_planned_work(
             leg_results.push(LegResult {
                 contract: LEG_CONTRACT.to_owned(),
                 leg: 1,
+                run_attempt: None,
                 plan_digest: plan_out.digest.clone(),
                 tree: plan_out.plan.tree.clone(),
                 status: GateVerdict::Error,
@@ -295,6 +296,7 @@ fn build_planned_work(
                 plan: plan_path.to_path_buf(),
                 plan_digest: plan_out.digest.clone(),
                 leg: 1,
+                run_attempt: None,
                 out: None,
                 log: Some(leg_log_path.clone()),
                 tree: opts.tree_override.clone(),

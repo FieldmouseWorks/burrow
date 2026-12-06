@@ -171,6 +171,7 @@ impl RealEnv {
             .env_remove("SKIP")
             .env_remove("FLAKY_EXPIRED")
             .env_remove("FLAKY_REPORT")
+            .env_remove("GITHUB_RUN_ATTEMPT")
             .env_remove("GITHUB_STEP_SUMMARY")
             .stdin(Stdio::null());
         for (k, v) in extra_env {
