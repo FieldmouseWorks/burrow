@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use burrow_github::{Api, Failed, Response};
-use house_sync::pass::Notify;
+use burrow_house::sync::pass::Notify;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq)]

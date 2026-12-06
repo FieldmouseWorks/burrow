@@ -1,5 +1,5 @@
 # house: every repo's copies of the house blocks (the files in house/, each
-# between its markers in AGENTS.md) kept the same as burrow's (crates/house-sync).
+# between its markers in AGENTS.md) kept the same as burrow's (crates/burrow-house).
 # A change to a block here reaches each repo as one PR, which the steward
 # lands: the machine's own App's (burrow.github.machinery), when it has one.
 # Nothing waits for a timer: a switch that brings new blocks starts a pass
@@ -19,7 +19,7 @@ let
   stateDir = "${config.burrow.stateDir}/house-sync";
   wake = "${stateDir}/wake.json";
 
-  # What a pass is told (crates/house-sync), and the command with it built
+  # What a pass is told (crates/burrow-house), and the command with it built
   # in. gh is the machine's: as its own App, when it has one.
   syncConfig = pkgs.writeText "house-sync.json" (builtins.toJSON {
     house = ../house;
@@ -33,7 +33,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "house-sync";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.house-sync}/bin/house-sync \
+    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-house}/bin/house-sync \
       $out/bin/house-sync --add-flags ${syncConfig} \
       --prefix PATH : ${lib.makeBinPath [ config.burrow.github.machineGh ]}
   '';
@@ -61,7 +61,7 @@ in
       default = [ ];
       description = ''
         Repos to leave alone, as OWNER/NAME, each side a name or a glob of one
-        with `*` and `?`, in any case (crates/house-sync/src/exclude.rs). Not
+        with `*` and `?`, in any case (crates/burrow-house/src/sync/exclude.rs). Not
         autoland's exclude: a repo that lands its own PRs still keeps the
         house blocks, and gets its house PR to land its own way.
       '';

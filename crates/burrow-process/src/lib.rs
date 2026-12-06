@@ -6,6 +6,7 @@ pub mod lifecycle;
 pub mod lock;
 pub mod scrub;
 pub mod state_reads;
+pub mod systemd;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     process::{Pid, Signal, getpgid, kill_process, kill_process_group},

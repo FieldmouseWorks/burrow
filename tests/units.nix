@@ -9,7 +9,7 @@
 # passes (a pass that can't read the whole journal is refused), so a clear
 # by a user who can't keeps everyone else's crashes. A crash in a Nix build,
 # or in a proj job's slice, is theirs and never lands. What an item says, and when it's due, are
-# crates/burrow-units' tests.
+# crates/burrow-watchdog's units tests.
 #
 #   nix build .#checks.x86_64-linux.units -L
 { self, pkgs }:

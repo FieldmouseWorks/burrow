@@ -479,7 +479,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-github",
- "burrow-systemd",
+ "burrow-process",
  "burrow-test",
  "burrow-watchdog",
  "gh-token",
@@ -652,8 +652,8 @@ dependencies = [
 name = "burrow-guidance"
 version = "0.0.0"
 dependencies = [
+ "burrow-house",
  "burrow-settings",
- "house-sync",
  "regex",
  "serde_json",
  "tempfile",
@@ -663,6 +663,7 @@ dependencies = [
 name = "burrow-health"
 version = "0.0.0"
 dependencies = [
+ "burrow-github",
  "burrow-test",
  "rustix",
  "serde",
@@ -692,9 +693,10 @@ dependencies = [
  "burrow-github",
  "burrow-review-ask",
  "burrow-test",
- "house-sync",
  "regex",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -763,17 +765,6 @@ version = "0.0.0"
 dependencies = [
  "burrow-test",
  "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-notify"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "burrow-test",
  "serde",
  "serde_json",
  "tempfile",
@@ -851,8 +842,8 @@ dependencies = [
  "burrow-events",
  "burrow-github",
  "burrow-grants",
+ "burrow-health",
  "burrow-heavy",
- "burrow-notify",
  "burrow-probe",
  "burrow-process",
  "burrow-scratch",
@@ -948,7 +939,7 @@ dependencies = [
 name = "burrow-switch"
 version = "0.0.0"
 dependencies = [
- "burrow-systemd",
+ "burrow-process",
  "burrow-test",
  "rustix",
  "serde",
@@ -958,30 +949,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-systemd"
-version = "0.0.0"
-dependencies = [
- "tempfile",
-]
-
-[[package]]
 name = "burrow-test"
 version = "0.0.0"
 dependencies = [
  "rustix",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-units"
-version = "0.0.0"
-dependencies = [
- "burrow-events",
- "burrow-process",
- "burrow-test",
- "burrow-watchdog",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -1920,19 +1891,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest",
-]
-
-[[package]]
-name = "house-sync"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-github",
- "burrow-test",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]

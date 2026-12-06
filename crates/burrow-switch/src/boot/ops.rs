@@ -520,7 +520,8 @@ impl<'a> Boot<'a> {
             let cg = String::from_utf8_lossy(&out.stdout);
             let cg = cg.trim().trim_start_matches('/');
             cg.is_empty()
-                || burrow_systemd::working(&Path::new("/sys/fs/cgroup").join(cg)).unwrap_or(true)
+                || burrow_process::systemd::working(&Path::new("/sys/fs/cgroup").join(cg))
+                    .unwrap_or(true)
         })
     }
 

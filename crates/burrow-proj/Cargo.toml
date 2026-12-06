@@ -16,7 +16,7 @@ burrow-grants = { path = "../burrow-grants" }
 burrow-usage-reset = { path = "../burrow-usage-reset" }
 burrow-events = { path = "../burrow-events" }
 burrow-watchdog = { path = "../burrow-watchdog" }
-burrow-notify = { path = "../burrow-notify" }
+burrow-health = { path = "../burrow-health" }
 burrow-scratch = { path = "../burrow-scratch" }
 conary-core.workspace = true
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

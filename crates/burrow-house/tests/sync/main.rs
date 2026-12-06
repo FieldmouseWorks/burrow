@@ -15,11 +15,11 @@ use std::{fs, thread};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use burrow_house::sync::blocks::House;
+use burrow_house::sync::config::Config;
+use burrow_house::sync::exclude::Exclude;
+use burrow_house::sync::pass::{self, Ask};
 use github::{Asked, Fails, GitHub, Notices, Repo, repo};
-use house_sync::blocks::House;
-use house_sync::config::Config;
-use house_sync::exclude::Exclude;
-use house_sync::pass::{self, Ask};
 use serde_json::json;
 
 fn house() -> PathBuf {

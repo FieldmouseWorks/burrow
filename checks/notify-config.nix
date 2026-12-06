@@ -1,6 +1,6 @@
 # HOST-notify as the example machine has it: the config built into it
 # reads (a field the binary doesn't know fails it), and `pending`
-# answers without GitHub. Its rules are crates/burrow-notify's tests.
+# answers without GitHub. Its rules are crates/burrow-health's notify tests.
 { self, pkgs, ... }:
 let
   notify = pkgs.lib.getExe self.nixosConfigurations.example.config.burrow.tools.notify;

@@ -33,8 +33,8 @@ use serde::Deserialize;
 
 mod clear_door;
 
-use burrow_units::{Found, Owned, cores, failed_names, items, shown, unit_key};
 use burrow_watchdog::now;
+use burrow_watchdog::units::{Found, Owned, cores, failed_names, items, shown, unit_key};
 use burrow_watchdog::watch::{File as Watch, Item, read};
 
 /// systemd's own (pid 1's) word that a service or socket failed

@@ -74,7 +74,7 @@ impl Contents<'_> {
 
     /// An AGENTS.md's own lines at a commit.
     fn own_lines(&mut self, path: &str, at: &str) -> Result<usize, String> {
-        Ok(house_sync::blocks::own_lines(self.get(path, at)?))
+        Ok(crate::sync::blocks::own_lines(self.get(path, at)?))
     }
 
     /// A file's text at a commit, or None for a binary one: one with a NUL

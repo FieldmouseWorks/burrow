@@ -112,7 +112,7 @@
       # to read their origins, gh-token's make keys with openssl, lock-age's
       # check its wait against what Renovate's lock-file wait reads
       # (lock_wait.py), burrow-brief's that no other code holds its text, and
-      # house-sync's read burrow's own house blocks, burrow-settings' the
+      # burrow-house's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
       # token server of their own with curl, burrow-house's the canon's crate
       # map (docs/CANON.md), and baseline_docs's the docs those tests read
@@ -191,8 +191,16 @@
             };
           in
           builtins.removeAttrs p [ "default" ] // {
-            # Compatibility alias for out-of-band `nix run ...#burrow-robot` recovery instructions.
+            # Compatibility aliases for folded S5 crates whose programs keep
+            # their old names (out-of-band `nix run ...#burrow-robot` recovery
+            # instructions, and downstream machine flakes).
+            burrow-boot = alias "burrow-switch" "burrow-boot";
+            burrow-heartbeat = alias "burrow-health" "burrow-heartbeat";
+            burrow-notify = alias "burrow-health" "burrow-notify";
             burrow-robot = alias "burrow-ops" "burrow-robot";
+            burrow-firmware = alias "burrow-ops" "burrow-firmware";
+            burrow-units = alias "burrow-watchdog" "burrow-units";
+            house-sync = alias "burrow-house" "house-sync";
           }
           # Compatibility aliases for a machine's flake that runs a
           # dependency-upkeep program by its old crate's package.
