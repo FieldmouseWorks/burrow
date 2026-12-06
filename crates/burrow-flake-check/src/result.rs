@@ -140,6 +140,8 @@ pub struct LegCheckResult {
 pub struct LegResult {
     pub contract: String,
     pub leg: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     pub plan_digest: String,
     pub tree: TreeIdentity,
     pub status: GateVerdict,

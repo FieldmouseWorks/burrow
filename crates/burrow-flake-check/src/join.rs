@@ -63,6 +63,9 @@ fn validate_legs(
                 lr.leg, lr.contract
             )));
         }
+        if lr.run_attempt == Some(0) {
+            return Err(err(format!("leg {} has invalid run_attempt 0", lr.leg)));
+        }
         let leg_digest = lr
             .plan_digest
             .trim()

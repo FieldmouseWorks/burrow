@@ -20,6 +20,7 @@ pub struct LegOptions {
     pub plan: PathBuf,
     pub plan_digest: String,
     pub leg: usize,
+    pub run_attempt: Option<u32>,
     pub out: Option<PathBuf>,
     pub log: Option<PathBuf>,
     pub tree: Option<String>,
@@ -643,6 +644,7 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
     let result = LegResult {
         contract: LEG_CONTRACT.to_owned(),
         leg: opts.leg,
+        run_attempt: opts.run_attempt,
         plan_digest: verified.plan_digest,
         tree: verified.plan.tree,
         status,
@@ -711,6 +713,7 @@ struct LegCliFlags {
     plan: Option<PathBuf>,
     plan_digest: Option<String>,
     leg: Option<usize>,
+    run_attempt: Option<u32>,
     out: Option<PathBuf>,
     log: Option<PathBuf>,
     tree: Option<String>,
@@ -743,6 +746,9 @@ fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
             "--plan" => f.plan = Some(PathBuf::from(next(&mut i)?)),
             "--plan-digest" => f.plan_digest = Some(next(&mut i)?),
             "--leg" => f.leg = Some(planner::parse_max_legs(&next(&mut i)?, "--leg")?),
+            "--run-attempt" => {
+                f.run_attempt = Some(parse_u32_pos(&next(&mut i)?, "--run-attempt")?)
+            }
             "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
             "--log" => f.log = Some(PathBuf::from(next(&mut i)?)),
             "--tree" => f.tree = Some(next(&mut i)?),
@@ -803,6 +809,13 @@ where
         Some(ms) => Some(ms),
         None => queue_wait_from_env(&mut env_var)?,
     };
+    let run_attempt = match f.run_attempt {
+        Some(v) => Some(v),
+        None => match non_empty(env_var("GITHUB_RUN_ATTEMPT")) {
+            Some(raw) => Some(parse_u32_pos(&raw, "GITHUB_RUN_ATTEMPT")?),
+            None => None,
+        },
+    };
     let build_timeout = match f.build_timeout {
         Some(v) => Some(v),
         None => match non_empty(env_var("BURROW_BUILD_TIMEOUT")) {
@@ -814,6 +827,7 @@ where
         plan,
         plan_digest,
         leg,
+        run_attempt,
         out: f.out,
         log: f.log,
         tree: f.tree,
@@ -839,6 +853,7 @@ Options:
   --plan <PATH>             Canonical plan JSON emitted by `plan`
   --plan-digest <DIGEST>    Expected SHA-256 digest of --plan (default: PLAN_DIGEST)
   --leg <N>                 1-based leg number to build (default: LEG)
+  --run-attempt <N>         Workflow run attempt number (default: GITHUB_RUN_ATTEMPT)
   --out <PATH>              Write leg result JSON (`burrow-flake-leg/v1`) to PATH
   --log <PATH>              Write leg build log to PATH
   --tree <OID>              Expected git tree OID to verify against plan

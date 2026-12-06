@@ -552,6 +552,7 @@ jobs:
           BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
         run: |
+          rm -rf "$RUNNER_TEMP/plan-artifact"
           mkdir -p "$RUNNER_TEMP/plan-artifact"
           artifact="flake-plan-$(cat /proc/sys/kernel/random/uuid)"
           echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
@@ -775,12 +776,14 @@ jobs:
           PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
           DRVS_DIGEST: ${{ needs.plan.outputs.drvs-digest }}
           LEG: ${{ matrix.leg }}
+          ATTEMPT: ${{ github.run_attempt }}
           TREE: ${{ needs.plan.outputs.tree }}
           TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
           BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
         run: |
+          rm -rf "$RUNNER_TEMP/leg-artifact"
           mkdir -p "$RUNNER_TEMP/leg-artifact"
           args=(
             --plan "$RUNNER_TEMP/plan/plan.json"
@@ -789,6 +792,8 @@ jobs:
             --out "$RUNNER_TEMP/leg-artifact/leg-result.json"
             --log "$RUNNER_TEMP/leg-artifact/leg.log"
           )
+          attempt=${ATTEMPT:-${GITHUB_RUN_ATTEMPT:-}}
+          if [ -n "$attempt" ]; then args+=(--run-attempt "$attempt"); fi
           if [ -n "$TREE" ]; then args+=(--tree "$TREE"); fi
           if [ -f "$RUNNER_TEMP/plan/drvs.export" ] && [ -n "$DRVS_DIGEST" ]; then
             args+=(--import-drvs "$RUNNER_TEMP/plan/drvs.export" --drvs-digest "$DRVS_DIGEST")
@@ -803,12 +808,20 @@ jobs:
         if: ${{ !cancelled() && (steps.leg.outcome == 'success' || steps.leg.outcome == 'failure') }}
         shell: bash
         env:
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
           LEG: ${{ matrix.leg }}
+          ATTEMPT: ${{ github.run_attempt }}
           FILED: ${{ steps.flaky-file.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/leg-artifact"
           if [ "$FILED" = failure ]; then : > "$RUNNER_TEMP/leg-artifact/flaky-failed"; fi
-          echo "name=flake-leg-$LEG-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          attempt=${ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}
+          digest=${PLAN_DIGEST#sha256:}
+          if [ -n "$digest" ]; then
+            echo "name=flake-leg-$digest-$LEG-a$attempt-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=flake-leg-$LEG-a$attempt-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          fi
       - if: ${{ !cancelled() && steps.leg-artifact.outputs.name }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -887,7 +900,7 @@ jobs:
       - if: ${{ needs.reuse.outputs.hit != 'true' && needs.plan.result == 'success' && needs.plan.outputs.has-legs == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: flake-leg-*
+          pattern: flake-leg-${{ needs.plan.outputs.digest }}-*
           path: ${{ runner.temp }}/legs
       - id: gate
         if: needs.reuse.outputs.hit != 'true'
@@ -937,21 +950,9 @@ jobs:
           if [ -f "$RUNNER_TEMP/plan/shared.log" ]; then
             args+=(--shared-log "$RUNNER_TEMP/plan/shared.log")
           fi
-          flaky_failed=0
           if [ -d "$RUNNER_TEMP/legs" ]; then
-            shopt -s nullglob
-            for dir in "$RUNNER_TEMP/legs"/flake-leg-*; do
-              if [ -f "$dir/leg-result.json" ]; then
-                args+=(--leg-result "$dir/leg-result.json")
-                k=$(jq -r '.leg // empty' "$dir/leg-result.json" 2>/dev/null || true)
-                if [ -n "$k" ] && [ -f "$dir/leg.log" ]; then
-                  args+=(--leg-log "$k=$dir/leg.log")
-                fi
-              fi
-              if [ -f "$dir/flaky-failed" ]; then flaky_failed=1; fi
-            done
+            args+=(--legs-dir "$RUNNER_TEMP/legs")
           fi
-          if [ "$flaky_failed" = 1 ]; then args+=(--flaky-filed false); fi
           bash "$TOOLS/run.sh" join "${args[@]}"
       # Sign the byte-identical Conary v1 attestation predicate generated from
       # the unified result file (`burrow-flake-check predicate`).

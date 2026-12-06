@@ -675,3 +675,283 @@ fn without_writable_build_store_plan_skips_shared_cold_and_join_succeeds() {
     assert_eq!(res2["result"], "pass");
     assert_eq!(res2["shared_cold"].as_array().unwrap().len(), 1);
 }
+
+struct LegAttemptSpec<'a> {
+    leg: usize,
+    attempt: &'a str,
+    build_fail_text: &'a str,
+    filed: &'a str,
+}
+
+fn run_leg_attempt(
+    g: &Gate,
+    d: &Path,
+    plan_temp: &Path,
+    plan_out: &BTreeMap<String, String>,
+    spec: &LegAttemptSpec<'_>,
+) -> (std::path::PathBuf, crate::harness::Ran, String) {
+    let leg_temp = g.s.mkdtemp();
+    stage_plan_for_leg(plan_temp, &leg_temp);
+    let k_s = spec.leg.to_string();
+    let digest = plan_out["digest"].as_str();
+    let (ran, _) = g.run_wf_step(
+        "leg",
+        "leg",
+        d,
+        &leg_temp,
+        &[
+            ("PLAN_DIGEST", digest),
+            ("DRVS_DIGEST", &plan_out["drvs-digest"]),
+            ("LEG", &k_s),
+            ("ATTEMPT", spec.attempt),
+            ("GITHUB_RUN_ATTEMPT", spec.attempt),
+            ("TREE", &plan_out["tree"]),
+            ("BUILD_FAIL_TEXT", spec.build_fail_text),
+            ("BUILDS", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
+        ],
+    );
+    let (art, _) = g.run_wf_step(
+        "leg",
+        "leg-artifact",
+        d,
+        &leg_temp,
+        &[
+            ("PLAN_DIGEST", digest),
+            ("LEG", &k_s),
+            ("ATTEMPT", spec.attempt),
+            ("GITHUB_RUN_ATTEMPT", spec.attempt),
+            ("FILED", spec.filed),
+        ],
+    );
+    assert_eq!(
+        art.code,
+        0,
+        "leg-artifact {} a{}: {}",
+        spec.leg,
+        spec.attempt,
+        art.said()
+    );
+    let name = parse_outputs(&art.outputs)["name"].clone();
+    (leg_temp, ran, name)
+}
+
+fn stage_leg_artifact_dir(src_temp: &Path, join_temp: &Path, dst_name: &str) {
+    let dst = join_temp.join("legs").join(dst_name);
+    fs::create_dir_all(&dst).unwrap();
+    for f in ["leg-result.json", "leg.log", "flaky-failed"] {
+        let src = src_temp.join("leg-artifact").join(f);
+        if src.is_file() {
+            burrow_test::copy_file(src, dst.join(f));
+        }
+    }
+}
+
+fn run_gate_join_step(
+    g: &Gate,
+    d: &Path,
+    join_temp: &Path,
+    digest: &str,
+) -> (crate::harness::Ran, Vec<String>) {
+    g.run_wf_step(
+        "gate",
+        "gate",
+        d,
+        join_temp,
+        &[
+            ("PLAN_RESULT", "success"),
+            ("PLAN_DIGEST", digest),
+            ("PLAN_STATUS", "pass"),
+            ("PLAN_ERROR", ""),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    )
+}
+
+fn assert_workflow_download_scoping(digest: &str, artifact_names: &[(usize, &str, String)]) {
+    for (k, attempt, name) in artifact_names {
+        assert!(
+            name.starts_with(&format!("flake-leg-{digest}-{k}-a{attempt}-")),
+            "unexpected artifact name: {name}"
+        );
+    }
+    let wf = crate::harness::workflow(".github/workflows/flake-check.yml");
+    let leg_dl = crate::harness::steps(&wf["jobs"]["gate"])
+        .iter()
+        .find(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/download-artifact@"))
+                && s["with"].get("pattern").is_some()
+        })
+        .expect("gate leg download-artifact step");
+    assert_eq!(
+        leg_dl["with"]["pattern"],
+        "flake-leg-${{ needs.plan.outputs.digest }}-*"
+    );
+    for job_name in ["leg", "gate"] {
+        let plan_dl = crate::harness::steps(&wf["jobs"][job_name])
+            .iter()
+            .find(|s| {
+                s["uses"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("actions/download-artifact@"))
+                    && s["with"].get("name").is_some()
+            })
+            .unwrap_or_else(|| panic!("{job_name} plan download-artifact step"));
+        assert_eq!(
+            plan_dl["with"]["name"],
+            "${{ needs.plan.outputs.artifact }}"
+        );
+    }
+}
+
+fn assert_winning_flaky_failed_fails_closed(
+    g: &Gate,
+    d: &Path,
+    join_temp: &Path,
+    digest: &str,
+    winning_dir: &str,
+) {
+    fs::write(
+        join_temp
+            .join("legs")
+            .join(winning_dir)
+            .join("flaky-failed"),
+        "",
+    )
+    .unwrap();
+    let (joined_flaky, _) = run_gate_join_step(g, d, join_temp, digest);
+    assert_ne!(
+        joined_flaky.code, 0,
+        "winning-attempt flaky-failed must fail"
+    );
+    let res_flaky: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(res_flaky["result"], "error", "{res_flaky}");
+    assert!(
+        res_flaky["error"].as_str().unwrap_or("").contains("flaky"),
+        "{res_flaky}"
+    );
+}
+
+fn read_leg_result_json(leg_temp: &Path) -> serde_json::Value {
+    serde_json::from_str(&read(&leg_temp.join("leg-artifact/leg-result.json"))).unwrap()
+}
+
+/// Regression test for burrow#1763: when a failed leg is rerun via
+/// `gh run rerun --failed`, `actions/download-artifact` downloads leg artifacts
+/// from every attempt of the plan. `leg-artifact` tags each leg with the plan
+/// digest and `a$ATTEMPT`, `burrow-flake-check leg` records `run_attempt`, and
+/// `gate` (`join --legs-dir`) selects ONLY the highest attempt per leg —
+/// pairing that winning attempt's `leg-result.json`, `leg.log`, and
+/// `flaky-failed` marker — even when Attempt 1's UUID sorts lexicographically
+/// AFTER Attempt 2's UUID. Also checks that `plan`/`shared` downloads stay
+/// exact-named and `gate`'s leg download pattern is scoped to the plan digest.
+#[test]
+fn rerun_failed_leg_selects_highest_attempt_regardless_of_uuid_order() {
+    let g = Gate::new();
+    let d = g.flake(
+        r#"{ checks.${system} = { a = drv "a"; b = drv "b"; c = drv "c"; d = drv "d"; }; }"#,
+    );
+    let plan_temp = g.s.mkdtemp();
+    let (planned, plan_out, _) = run_plan_step(
+        &g,
+        &d,
+        &plan_temp,
+        &[("LEGS", "4"), ("BURROW_MAX_LEGS", "4")],
+    );
+    assert_eq!(planned.code, 0, "{}", planned.said());
+    let digest = plan_out["digest"].as_str();
+    assert_eq!(plan_out["legs"], "[1,2,3,4]");
+
+    let plan_json: serde_json::Value =
+        serde_json::from_str(&read(&plan_temp.join("plan-artifact/plan.json"))).unwrap();
+    let leg4_check = plan_json["legs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["leg"] == 4)
+        .unwrap()["checks"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        join_temp.join("plan/plan.json"),
+    );
+
+    let mut artifact_names = Vec::new();
+    for k in 1..=3 {
+        let spec = LegAttemptSpec {
+            leg: k,
+            attempt: "1",
+            build_fail_text: "",
+            filed: "success",
+        };
+        let (leg_temp, ran, name) = run_leg_attempt(&g, &d, &plan_temp, &plan_out, &spec);
+        assert_eq!(ran.code, 0, "leg {k}: {}", ran.said());
+        artifact_names.push((k, "1", name.clone()));
+        stage_leg_artifact_dir(&leg_temp, &join_temp, &name);
+    }
+
+    let fail_pat = format!(r#""name":"{leg4_check}""#);
+    let a1_spec = LegAttemptSpec {
+        leg: 4,
+        attempt: "1",
+        build_fail_text: &fail_pat,
+        filed: "failure",
+    };
+    let (leg4_a1, a1_ran, a1_name) = run_leg_attempt(&g, &d, &plan_temp, &plan_out, &a1_spec);
+    assert_ne!(a1_ran.code, 0, "attempt 1 leg 4 should fail");
+    assert!(leg4_a1.join("leg-artifact/flaky-failed").is_file());
+    artifact_names.push((4, "1", a1_name));
+    let a1_json = read_leg_result_json(&leg4_a1);
+
+    let a2_spec = LegAttemptSpec {
+        leg: 4,
+        attempt: "2",
+        build_fail_text: "",
+        filed: "success",
+    };
+    let (leg4_a2, a2_ran, a2_name) = run_leg_attempt(&g, &d, &plan_temp, &plan_out, &a2_spec);
+    assert_eq!(a2_ran.code, 0, "attempt 2 leg 4: {}", a2_ran.said());
+    assert!(!leg4_a2.join("leg-artifact/flaky-failed").is_file());
+    artifact_names.push((4, "2", a2_name));
+    let a2_json = read_leg_result_json(&leg4_a2);
+    assert_ne!(a1_json["log_sha256"], a2_json["log_sha256"]);
+
+    // Stage BOTH attempts with Attempt 1's UUID sorting lexicographically AFTER Attempt 2's.
+    let a1_dir = format!("flake-leg-{digest}-4-a1-ffffffff-ffff-4fff-8fff-ffffffffffff");
+    let a2_dir = format!("flake-leg-{digest}-4-a2-00000000-0000-4000-8000-000000000000");
+    stage_leg_artifact_dir(&leg4_a1, &join_temp, &a1_dir);
+    stage_leg_artifact_dir(&leg4_a2, &join_temp, &a2_dir);
+
+    let (joined, join_calls) = run_gate_join_step(&g, &d, &join_temp, digest);
+    assert_eq!(joined.code, 0, "join failed: {}", joined.said());
+    assert!(join_calls.is_empty(), "join ran nix: {join_calls:?}");
+    let result: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(result["result"], "pass", "{result}");
+    assert!(result["error"].is_null(), "{result}");
+    for c in result["checks"].as_array().unwrap() {
+        assert_eq!(c["outcome"], "built", "{c}");
+    }
+    let combined_log = read(&join_temp.join("flake.log"));
+    assert!(
+        !combined_log.contains("error: Cannot build"),
+        "{combined_log}"
+    );
+    assert_eq!(a1_json["run_attempt"], 1);
+    assert_eq!(a2_json["run_attempt"], 2);
+    assert_workflow_download_scoping(digest, &artifact_names);
+    assert_winning_flaky_failed_fails_closed(&g, &d, &join_temp, digest, &a2_dir);
+}

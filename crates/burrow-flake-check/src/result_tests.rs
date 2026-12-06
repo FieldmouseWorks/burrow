@@ -211,6 +211,7 @@ fn leg_result(
     LegResult {
         contract: LEG_CONTRACT.to_owned(),
         leg,
+        run_attempt: None,
         plan_digest: digest.to_owned(),
         tree: plan.tree.clone(),
         status,
@@ -1277,4 +1278,346 @@ fn join_passes_with_shared_cold_drvs_when_shared_result_omitted() {
     assert_eq!(res.result, GateVerdict::Pass);
     assert_eq!(res.shared_cold.len(), 1);
     assert_eq!(res.timing.shared_build_ms, 0);
+}
+
+#[test]
+fn parse_leg_dir_name_handles_plan_scoped_attempts_and_legacy_names() {
+    use crate::join_cli::{ParsedLegDir, parse_leg_dir_name};
+
+    let dig = "a".repeat(64);
+    assert_eq!(
+        parse_leg_dir_name(&format!(
+            "flake-leg-{dig}-4-a2-00000000-0000-4000-8000-000000000000"
+        ))
+        .unwrap(),
+        Some(ParsedLegDir {
+            digest: Some(dig.clone()),
+            leg: 4,
+            attempt: Some(2),
+        })
+    );
+    assert_eq!(
+        parse_leg_dir_name("flake-leg-4-a1-ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap(),
+        Some(ParsedLegDir {
+            digest: None,
+            leg: 4,
+            attempt: Some(1),
+        })
+    );
+    assert_eq!(
+        parse_leg_dir_name("flake-leg-4-a10-00000000-0000-4000-8000-000000000000").unwrap(),
+        Some(ParsedLegDir {
+            digest: None,
+            leg: 4,
+            attempt: Some(10),
+        })
+    );
+    // Legacy single-attempt formats (no attempt tag).
+    assert_eq!(
+        parse_leg_dir_name("flake-leg-1-u").unwrap(),
+        Some(ParsedLegDir {
+            digest: None,
+            leg: 1,
+            attempt: None,
+        })
+    );
+    assert_eq!(
+        parse_leg_dir_name("flake-leg-2-test").unwrap(),
+        Some(ParsedLegDir {
+            digest: None,
+            leg: 2,
+            attempt: None,
+        })
+    );
+    // A legacy UUID whose first 8-hex-char segment happens to be `a` + 7 digits
+    // must not be misread as an attempt tag.
+    assert_eq!(
+        parse_leg_dir_name("flake-leg-4-a1234567-1234-4123-8123-123456789abc").unwrap(),
+        Some(ParsedLegDir {
+            digest: None,
+            leg: 4,
+            attempt: None,
+        })
+    );
+    // Attempt 0 is invalid and rejected.
+    let err = parse_leg_dir_name("flake-leg-4-a0-uuid").unwrap_err();
+    assert!(err.to_string().contains("invalid attempt 0"), "{err}");
+}
+
+#[test]
+fn leg_parse_args_reads_run_attempt_from_flag_and_env() {
+    let base = ["--plan", "plan.json", "--plan-digest", "abc", "--leg", "2"].map(String::from);
+    let opts = crate::leg::parse_args(&base, |_| None).unwrap().unwrap();
+    assert_eq!(opts.run_attempt, None);
+
+    let opts = crate::leg::parse_args(&base, |k| {
+        (k == "GITHUB_RUN_ATTEMPT").then(|| "2".to_owned())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(opts.run_attempt, Some(2));
+
+    let mut with_flag = base.to_vec();
+    with_flag.extend(["--run-attempt".to_owned(), "3".to_owned()]);
+    let opts = crate::leg::parse_args(&with_flag, |k| {
+        (k == "GITHUB_RUN_ATTEMPT").then(|| "1".to_owned())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(opts.run_attempt, Some(3));
+
+    let err = crate::leg::parse_args(&base, |k| {
+        (k == "GITHUB_RUN_ATTEMPT").then(|| "0".to_owned())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("at least 1"), "{err}");
+}
+
+fn write_leg_artifact_dir(
+    legs_dir: &std::path::Path,
+    name: &str,
+    lr: &LegResult,
+    log_body: &str,
+    flaky_failed: bool,
+) {
+    let d = legs_dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let log_path = d.join("leg.log");
+    std::fs::write(&log_path, log_body).unwrap();
+    let mut with_sha = lr.clone();
+    with_sha.log_sha256 = Some(sha256_file(&log_path).unwrap());
+    std::fs::write(
+        d.join("leg-result.json"),
+        serde_json::to_vec_pretty(&with_sha).unwrap(),
+    )
+    .unwrap();
+    if flaky_failed {
+        std::fs::write(d.join("flaky-failed"), "").unwrap();
+    }
+}
+
+#[test]
+fn join_legs_dir_picks_highest_attempt_regardless_of_uuid_order_and_ignores_stale_flaky_failed() {
+    let (plan, bytes, digest) = sample_plan();
+    let dir = tempfile::tempdir().unwrap();
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, &bytes).unwrap();
+    let legs_dir = dir.path().join("legs");
+
+    // Leg 1 passed on attempt 1.
+    let mut l1 = leg_result(
+        &plan,
+        &digest,
+        1,
+        "b",
+        &plan.checks[2].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    l1.run_attempt = Some(1);
+    write_leg_artifact_dir(
+        &legs_dir,
+        &format!("flake-leg-{digest}-1-a1-11111111-1111-4111-8111-111111111111"),
+        &l1,
+        "leg 1 attempt 1 ok\n",
+        false,
+    );
+
+    // Leg 2 FAILED on attempt 1 with a UUID sorting lexicographically AFTER
+    // attempt 2's UUID, plus a stale `flaky-failed` marker and distinct digest A.
+    let mut l2_a1 = leg_result(
+        &plan,
+        &digest,
+        2,
+        "c",
+        &plan.checks[3].drv,
+        LegCheckOutcome::Failed,
+        2,
+    );
+    l2_a1.run_attempt = Some(1);
+    write_leg_artifact_dir(
+        &legs_dir,
+        &format!("flake-leg-{digest}-2-a1-ffffffff-ffff-4fff-8fff-ffffffffffff"),
+        &l2_a1,
+        "leg 2 attempt 1 FAILED\n",
+        true,
+    );
+
+    // Leg 2 PASSED on attempt 2 with a UUID sorting lexicographically BEFORE
+    // attempt 1's UUID, distinct digest B, and NO `flaky-failed` marker.
+    let mut l2_a2 = leg_result(
+        &plan,
+        &digest,
+        2,
+        "c",
+        &plan.checks[3].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    l2_a2.run_attempt = Some(2);
+    write_leg_artifact_dir(
+        &legs_dir,
+        &format!("flake-leg-{digest}-2-a2-00000000-0000-4000-8000-000000000000"),
+        &l2_a2,
+        "leg 2 attempt 2 PASSED\n",
+        false,
+    );
+
+    let out_path = dir.path().join("result.json");
+    let log_out = dir.path().join("flake.log");
+    let args = [
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--plan-digest",
+        &digest,
+        "--legs-dir",
+        legs_dir.to_str().unwrap(),
+        "--out",
+        out_path.to_str().unwrap(),
+        "--log-out",
+        log_out.to_str().unwrap(),
+    ]
+    .map(String::from);
+    assert!(crate::join_cli::cli(&args).unwrap());
+
+    let res = crate::result::read_gate_result(&out_path).unwrap();
+    assert_eq!(res.result, GateVerdict::Pass);
+    assert_eq!(res.error, None);
+    let combined = std::fs::read_to_string(&log_out).unwrap();
+    assert!(combined.contains("leg 2 attempt 2 PASSED"), "{combined}");
+    assert!(!combined.contains("leg 2 attempt 1 FAILED"), "{combined}");
+
+    // Double-digit attempt 10 beats attempt 2 numerically even though "a10" < "a2".
+    let mut l2_a10 = l2_a2.clone();
+    l2_a10.run_attempt = Some(10);
+    write_leg_artifact_dir(
+        &legs_dir,
+        &format!("flake-leg-{digest}-2-a10-00000000-0000-4000-8000-000000000000"),
+        &l2_a10,
+        "leg 2 attempt 10 PASSED\n",
+        false,
+    );
+    assert!(crate::join_cli::cli(&args).unwrap());
+    let combined10 = std::fs::read_to_string(&log_out).unwrap();
+    assert!(
+        combined10.contains("leg 2 attempt 10 PASSED"),
+        "{combined10}"
+    );
+    assert!(
+        !combined10.contains("leg 2 attempt 2 PASSED"),
+        "{combined10}"
+    );
+}
+
+#[test]
+fn join_legs_dir_handles_crashed_earlier_attempt_and_fails_closed_on_ambiguous_or_broken_latest() {
+    let (plan, bytes, digest) = sample_plan();
+    let dir = tempfile::tempdir().unwrap();
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, &bytes).unwrap();
+
+    let mut l1 = leg_result(
+        &plan,
+        &digest,
+        1,
+        "b",
+        &plan.checks[2].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    l1.run_attempt = Some(1);
+    let mut l2 = leg_result(
+        &plan,
+        &digest,
+        2,
+        "c",
+        &plan.checks[3].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    l2.run_attempt = Some(2);
+
+    // 1. Attempt 1 wrote corrupt/truncated JSON + flaky-failed, attempt 2 succeeded -> passes.
+    let d1 = dir.path().join("case1");
+    let l1_dir = d1.join("flake-leg-1-a1-uuid");
+    let l2_a1_dir = d1.join("flake-leg-2-a1-ffff");
+    let l2_a2_dir = d1.join("flake-leg-2-a2-0000");
+    for d in [&l1_dir, &l2_a1_dir, &l2_a2_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        l1_dir.join("leg-result.json"),
+        serde_json::to_vec(&l1).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(l2_a1_dir.join("leg-result.json"), "{truncated").unwrap();
+    std::fs::write(l2_a1_dir.join("flaky-failed"), "").unwrap();
+    std::fs::write(
+        l2_a2_dir.join("leg-result.json"),
+        serde_json::to_vec(&l2).unwrap(),
+    )
+    .unwrap();
+    let sel = crate::join_cli::select_leg_artifacts(&d1).unwrap();
+    assert_eq!(sel.leg_results.len(), 2);
+    assert!(!sel.flaky_failed);
+
+    // 2. Attempt 1 passed, attempt 2 crashed before writing leg-result.json -> fails closed.
+    let d2 = dir.path().join("case2");
+    let a1_ok = d2.join("flake-leg-2-a1-ffff");
+    let a2_empty = d2.join("flake-leg-2-a2-0000");
+    std::fs::create_dir_all(&a1_ok).unwrap();
+    std::fs::create_dir_all(&a2_empty).unwrap();
+    let mut l2_a1 = l2.clone();
+    l2_a1.run_attempt = Some(1);
+    std::fs::write(
+        a1_ok.join("leg-result.json"),
+        serde_json::to_vec(&l2_a1).unwrap(),
+    )
+    .unwrap();
+    let err = crate::join_cli::select_leg_artifacts(&d2).unwrap_err();
+    assert!(err.to_string().contains("missing leg-result.json"), "{err}");
+
+    // 3. Duplicate artifacts for the same leg at the same attempt -> fails closed.
+    let d3 = dir.path().join("case3");
+    for name in ["flake-leg-2-a2-1111", "flake-leg-2-a2-2222"] {
+        let p = d3.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("leg-result.json"), serde_json::to_vec(&l2).unwrap()).unwrap();
+    }
+    let err = crate::join_cli::select_leg_artifacts(&d3).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("duplicate result for leg 2 (attempt 2)"),
+        "{err}"
+    );
+
+    // 4. Directory attempt tag disagrees with leg-result.json run_attempt -> fails closed.
+    let d4 = dir.path().join("case4");
+    let mismatch = d4.join("flake-leg-2-a3-uuid");
+    std::fs::create_dir_all(&mismatch).unwrap();
+    std::fs::write(
+        mismatch.join("leg-result.json"),
+        serde_json::to_vec(&l2).unwrap(),
+    )
+    .unwrap();
+    let err = crate::join_cli::select_leg_artifacts(&d4).unwrap_err();
+    assert!(err.to_string().contains("attempt mismatch"), "{err}");
+
+    // 5. Duplicate `--leg-log` for the same leg on CLI -> fails closed instead of silently overwriting.
+    let dup_args = [
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--plan-digest",
+        &digest,
+        "--leg-log",
+        "1=/tmp/a.log",
+        "--leg-log",
+        "1=/tmp/b.log",
+    ]
+    .map(String::from);
+    let err = crate::join_cli::cli(&dup_args).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate --leg-log for leg 1"),
+        "{err}"
+    );
 }
