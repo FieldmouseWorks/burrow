@@ -1,5 +1,5 @@
 # A finished job's scratch goes once proj sets it aside, by the root-side
-# unit that alone removes it (modules/proj/scratch.nix, crates/burrow-scratch):
+# unit that alone removes it (modules/proj/scratch.nix, crates/burrow-proj/src/scratch.rs):
 # whatever is in it that the job's own user can't remove (root's files,
 # another service user's behind a dir only they can open, its own build
 # output left read-only) goes too, its worktree off the repo with the unit

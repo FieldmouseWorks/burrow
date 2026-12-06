@@ -399,14 +399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-brief"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "serde_json",
-]
-
-[[package]]
 name = "burrow-builds"
 version = "0.0.0"
 dependencies = [
@@ -561,7 +553,6 @@ dependencies = [
 name = "burrow-fix"
 version = "0.0.0"
 dependencies = [
- "burrow-brief",
  "burrow-github",
  "burrow-process",
  "burrow-producer",
@@ -581,12 +572,17 @@ dependencies = [
 name = "burrow-flake-check"
 version = "0.0.0"
 dependencies = [
+ "burrow-github",
  "burrow-process",
  "burrow-test",
+ "proc-macro2",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
+ "syn 3.0.10",
  "tempfile",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -642,8 +638,8 @@ name = "burrow-house"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "burrow-fix",
  "burrow-github",
- "burrow-review-ask",
  "burrow-test",
  "regex",
  "serde",
@@ -657,7 +653,6 @@ name = "burrow-judge"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "burrow-brief",
  "burrow-github",
  "burrow-process",
  "burrow-producer",
@@ -749,7 +744,6 @@ dependencies = [
  "burrow-heavy",
  "burrow-probe",
  "burrow-process",
- "burrow-scratch",
  "burrow-settings",
  "burrow-test",
  "burrow-watchdog",
@@ -761,6 +755,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -785,20 +780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-review-ask"
-version = "0.0.0"
-dependencies = [
- "burrow-fix",
- "burrow-github",
- "burrow-process",
- "burrow-test",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-rustc-wrapper"
 version = "0.0.0"
 dependencies = [
@@ -806,16 +787,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-scratch"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "rustix",
- "sha2",
  "tempfile",
 ]
 
@@ -886,20 +857,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "burrow-workflows"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "proc-macro2",
- "regex",
- "serde_json",
- "sha2",
- "syn 3.0.10",
- "tempfile",
- "yaml_serde",
 ]
 
 [[package]]
@@ -1523,14 +1480,6 @@ name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
-
-[[package]]
-name = "flaky"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "serde_json",
-]
 
 [[package]]
 name = "flate2"

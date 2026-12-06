@@ -1,4 +1,4 @@
-# The owner's door (crates/burrow-review-ask, burrow.autoland.askAsOwner):
+# The owner's door (crates/burrow-fix/src/review_ask.rs, burrow.autoland.askAsOwner):
 # the one thing the pipeline does as the owner, a bare review ask to Codex's
 # connector, which takes one from nobody else. Whoever asks (the steward's
 # reviewers.py as burrow.user, or Conary's flow in conaryd, its
@@ -16,9 +16,9 @@ let
   inherit (config.burrow) user stateDir;
   inherit (lib) mkOption types;
   dir = "${stateDir}/review-ask";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-review-ask;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-fix;
   bin = "${package}/bin/burrow-review-ask";
-  # What crates/burrow-review-ask's door reads (its Config).
+  # What crates/burrow-fix/src/review_ask.rs's door reads (its Config).
   doorConfig = pkgs.writeText "burrow-review-ask.json" (builtins.toJSON {
     inherit (cfg.askAsOwner) repos perDay;
     stateDir = dir;
@@ -65,7 +65,7 @@ in
         from nobody else, an App included. When a head has no review half
         an hour after its push, or its findings are all answered without a
         push, the steward asks through the owner's door
-        (crates/burrow-review-ask), a service of burrow.user's, which posts
+        (crates/burrow-fix/src/review_ask.rs), a service of burrow.user's, which posts
         the bare ask with that user's own gh login, once a head, and only on an open, ready PR at
         that head, with no hold or release-age label, that the connector
         hasn't reviewed and has no ask in hand. The steward's own units

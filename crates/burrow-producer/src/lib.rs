@@ -15,6 +15,7 @@
 //! - [`sign`]: the producer's key, from its systemd credential only, and
 //!   the results it signs, each from its record as it's published. Nothing
 //!   signs a statement a caller hands it.
+//! - [`brief`]: the review, fix and judge briefs' policy text, in one place.
 //! - [`credential`]: a producer's secrets, from its systemd credentials
 //!   only.
 //! - [`jobs`]: work a producer runs as a proj job, on a role from the role
@@ -31,6 +32,7 @@
 //!   committed; and startup reconciliation, which does the same for what a
 //!   crash left.
 
+pub mod brief;
 pub mod credential;
 pub mod egress;
 pub mod jobs;

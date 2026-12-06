@@ -59,7 +59,7 @@ sandboxes and needs `/dev/kvm`: a proof the machine builds, not a check.
 The programs the modules run are Rust, one Cargo workspace in `crates/`: each
 crate is a package of its own (`packages.SYSTEM.CRATE`) and a check
 (`checks.crates-*`), and `cargo test` there runs the same tests.
-`crates/burrow-workflows` tests the shared workflows' own steps and needs git,
+`crates/burrow-flake-check`'s `workflows` tests check the shared workflows' own steps and need git,
 jq, nix and rustc on PATH. [The Rust runner](crates/burrow-flake-check/README.md)
 owns the shared gate and negative run.
 

@@ -95,6 +95,6 @@ fn edited() {
 #[test]
 fn the_asks_own() {
     use burrow_house::rules::{MENTION, mentions};
-    assert!(burrow_review_ask::ASK.starts_with(MENTION));
-    assert!(mentions(burrow_review_ask::ASK));
+    assert!(burrow_fix::review_ask::ASK.starts_with(MENTION));
+    assert!(mentions(burrow_fix::review_ask::ASK));
 }

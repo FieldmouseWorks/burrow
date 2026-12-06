@@ -894,17 +894,17 @@ fn a_brief_shows_every_thread_and_answer_whatever_the_flow_asked_for() {
         ] {
             assert!(text.contains(said), "{why:?} leaves out {said:?}");
         }
-        assert!(text.contains(burrow_brief::FAILING));
-        assert!(text.contains(burrow_brief::MUST_FIX));
-        assert!(text.contains(&burrow_brief::land_or_owner("Sam")));
+        assert!(text.contains(burrow_producer::brief::FAILING));
+        assert!(text.contains(burrow_producer::brief::MUST_FIX));
+        assert!(text.contains(&burrow_producer::brief::land_or_owner("Sam")));
         // Where the producer laid out the head, its base and the diff.
         for laid in ["/looks/1/head", "/looks/1/base", "/looks/1/changes.diff"] {
             assert!(text.contains(laid), "{why:?} leaves out {laid}");
         }
     }
-    assert!(brief(&[Trigger::RoundLimit]).contains(burrow_brief::PAST_LIMIT));
-    assert!(brief(&[Trigger::MajorDependency]).contains(burrow_brief::DEP_SEEN));
-    assert!(brief(&[Trigger::Asked]).contains(burrow_brief::REVIEWED));
+    assert!(brief(&[Trigger::RoundLimit]).contains(burrow_producer::brief::PAST_LIMIT));
+    assert!(brief(&[Trigger::MajorDependency]).contains(burrow_producer::brief::DEP_SEEN));
+    assert!(brief(&[Trigger::Asked]).contains(burrow_producer::brief::REVIEWED));
     assert!(brief(&[Trigger::Asked]).contains("CI is green"));
     // Green on the flow's word alone: what the producer read or built
     // otherwise.

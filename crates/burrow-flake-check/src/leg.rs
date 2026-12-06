@@ -4,12 +4,12 @@
 //! slots, `flaky` retries/reporting, `max-silent-time`, and deadlines), and
 //! writes a leg result record (`burrow-flake-leg/v1`) and leg log.
 use super::*;
-use crate::flaky::{Check, CheckBuildOutcome, Flaky};
 use crate::planner::{CheckStatus, GatePlan, PlannedCheck, PlannedLeg};
 use crate::result::{
     DiskSpace, GateVerdict, LEG_CONTRACT, LegCheckOutcome, LegCheckResult, LegResult, parse_u64,
     queue_wait_from_env, sha256_file, write_file_creating_parents,
 };
+use crate::retry::{Check, CheckBuildOutcome, Flaky};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};

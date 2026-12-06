@@ -179,19 +179,19 @@ pub fn checks(link: Option<&Path>, targets: &[String], roots: &Path) -> Result<b
     announce_cold(targets);
     built(link, targets, roots)
 }
-/// The gate's checks, with a second try for a flaky one (`flaky.rs`),
+/// The gate's checks, with a second try for a flaky one (`retry.rs`),
 /// returning each check's built/failed/flaked outcome, attempt count, and
 /// measured build duration.
 pub fn gated_detailed(
-    flaky: Option<&super::flaky::Flaky>,
+    flaky: Option<&super::retry::Flaky>,
     link: Option<&Path>,
-    checks: &[super::flaky::Check],
+    checks: &[super::retry::Check],
     roots: &Path,
-) -> Result<(bool, Vec<super::flaky::CheckBuildRecord>)> {
+) -> Result<(bool, Vec<super::retry::CheckBuildRecord>)> {
     if checks.is_empty() {
         return Ok((true, Vec::new()));
     }
-    super::flaky::build_detailed(flaky, checks, &mut RealNix::new(link, roots))
+    super::retry::build_detailed(flaky, checks, &mut RealNix::new(link, roots))
 }
 
 struct RealNix<'a> {
@@ -210,7 +210,7 @@ impl<'a> RealNix<'a> {
     }
 }
 
-impl super::flaky::Nix for RealNix<'_> {
+impl super::retry::Nix for RealNix<'_> {
     fn build(&mut self, targets: &[String]) -> Result<bool> {
         self.tries += 1;
         if self.tries == 1 {

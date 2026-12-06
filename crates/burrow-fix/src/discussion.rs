@@ -113,7 +113,7 @@ pub fn shown(comments: &[Value], reviews: &[Value], authors: &Ids) -> String {
         format!(
             "{} wrote:\n{}\n",
             login(v).unwrap_or("(someone deleted)"),
-            burrow_brief::quote(v["body"].as_str().unwrap_or(""))
+            burrow_producer::brief::quote(v["body"].as_str().unwrap_or(""))
         )
     };
     let mut left = 0;

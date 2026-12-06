@@ -13,7 +13,7 @@ use std::process::Command;
 use std::slice::from_ref;
 use std::thread;
 
-use super::{clear, dir, over};
+use super::{GONE, STUCK, aside, clear, dir, over};
 use crate::config::Config;
 use crate::config::tests::example;
 use crate::job::Job;
@@ -109,18 +109,14 @@ fn left(cfg: &Config) -> Vec<PathBuf> {
     fs::read_dir(cfg.scratch.join("jobs"))
         .unwrap()
         .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(burrow_scratch::GONE)
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(super::GONE))
         .map(|e| e.path())
         .collect()
 }
 
 /// What the root-side unit does once something is set aside.
 fn sweep(cfg: &Config) {
-    let done = burrow_scratch::sweep(&cfg.scratch.join("jobs")).unwrap();
+    let done = super::sweep(&cfg.scratch.join("jobs")).unwrap();
     assert!(done.stuck.is_empty() && done.held.is_empty(), "{done:?}");
 }
 
@@ -387,4 +383,30 @@ fn clearing_repacks_excess_loose_objects_without_excess_packs() {
         "expected excess loose objects to be packed and pruned"
     );
     assert_eq!(pack_files(&web).len(), 1);
+}
+
+#[test]
+fn set_aside_names_are_the_watched_ones() {
+    let (a, b) = (aside("j1"), aside("j1"));
+    assert!(a.starts_with(".gone-j1-") && a.starts_with(GONE), "{a}");
+    assert_ne!(a, b);
+    assert!(!STUCK.starts_with(GONE) && !GONE.starts_with(STUCK));
+}
+
+#[test]
+fn long_ids_stay_within_name_max() {
+    let long = "a".repeat(255);
+    let (a, b) = (aside(&long), aside(&long));
+    assert!(a.starts_with(GONE) && a.len() <= 255, "len={}", a.len());
+    assert!(b.starts_with(GONE) && b.len() <= 255, "len={}", b.len());
+    assert_ne!(a, b);
+
+    let utf8 = "é".repeat(127);
+    let u = aside(&utf8);
+    assert!(u.starts_with(GONE) && u.len() <= 255, "len={}", u.len());
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join(&long);
+    std::fs::create_dir(&src).unwrap();
+    std::fs::rename(&src, dir.path().join(&a)).unwrap();
 }

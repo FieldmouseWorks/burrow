@@ -65,7 +65,7 @@ pub fn task(
          in order: fixed is true only for one your push fixes, and reply says what you did, or why it's wrong \
          or out of scope, without naming a commit. End your turn done: this job is one turn, so never await \
          or ask.",
-        burrow_brief::FINDINGS.trim_end()
+        burrow_producer::brief::FINDINGS.trim_end()
     );
     out
 }
@@ -73,7 +73,7 @@ pub fn task(
 /// The task for the stuck role on `repo`'s PR `pr`, handed at `head` on
 /// `branch`, for the flow's reason and its own account of it, with the
 /// discussion its configured authors wrote ([`crate::discussion`]): B1's policy
-/// for weighing findings and the stuck role's ([`burrow_brief::STUCK`]),
+/// for weighing findings and the stuck role's ([`burrow_producer::brief::STUCK`]),
 /// never a copy. `followup` is the PR's follow-up issue the broker found
 /// ([`crate::broker::Broker`]), or none, when the job opens it.
 #[allow(clippy::too_many_arguments)]
@@ -111,7 +111,7 @@ pub fn stuck(
         let _ = write!(
             out,
             " What the flow saw, in its own words:\n\n{}\n",
-            burrow_brief::quote(detail)
+            burrow_producer::brief::quote(detail)
         );
     }
     let _ = write!(
@@ -130,9 +130,9 @@ pub fn stuck(
          nothing. unable is why you couldn't settle the PR, or null; never both. followup is the follow-up issue's \
          number, or null if you left no finding unfixed. summary says what you did. End your turn done: this job is \
          one turn, so never await or ask.",
-        burrow_brief::STUCK,
+        burrow_producer::brief::STUCK,
         checkout(repo, pr, head, branch),
-        burrow_brief::FINDINGS.trim_end()
+        burrow_producer::brief::FINDINGS.trim_end()
     );
     out
 }

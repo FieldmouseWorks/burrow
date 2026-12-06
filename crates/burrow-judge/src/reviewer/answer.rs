@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How much a finding holds a merge up, as the brief grades it
-/// (`burrow_brief::review`).
+/// (`burrow_producer::brief::review`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     P0,

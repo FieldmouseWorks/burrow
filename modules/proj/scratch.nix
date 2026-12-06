@@ -1,4 +1,4 @@
-# The one owner of removing a finished job's scratch (crates/burrow-scratch).
+# The one owner of removing a finished job's scratch (crates/burrow-proj/src/scratch.rs).
 # proj sets SCRATCH/jobs/ID aside under a name starting .gone- and takes its
 # worktrees off their repos (burrow-proj's scratch.rs); a path unit starts the
 # sweep, as root, whenever such a name exists, so what the job's own user
@@ -13,14 +13,14 @@ inputs:
 let
   inherit (config.burrow) stateDir;
   jobs = "${config.burrow.scratchDir}/jobs";
-  sweeper = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-scratch}/bin/burrow-scratch";
+  sweeper = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-proj}/bin/burrow-scratch";
   # The prefix proj sets a job's scratch aside under, read from the one line
   # that spells it, so the glob can't drift from it: evaluation fails if the
   # line isn't there.
   spelled = builtins.match ''.*pub const GONE: &str = "([^"]+)";.*''
-    (builtins.readFile ../../crates/burrow-scratch/src/lib.rs);
+    (builtins.readFile ../../crates/burrow-proj/src/scratch.rs);
   gone = if spelled == null
-    then throw "crates/burrow-scratch/src/lib.rs no longer spells GONE as this module reads it"
+    then throw "crates/burrow-proj/src/scratch.rs no longer spells GONE as this module reads it"
     else builtins.head spelled;
   records = "${stateDir}/proj-scratch-stuck";
   notify = lib.optionals (config.burrow.tools ? notify) [ (lib.getExe config.burrow.tools.notify) ];

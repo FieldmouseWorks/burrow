@@ -86,18 +86,18 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 37 crates; the
+crate arrives with its owner named. Today's workspace has 32 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
 
 | Subsystem | Target crate | Today's crates in it | What the fold does |
 |---|---|---|---|
-| S2 | `burrow-producer` | `burrow-producer`, `burrow-brief` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/`; the producers' bare mirrors (`mirror`) |
+| S2 | `burrow-producer` | `burrow-producer` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/`; the producers' bare mirrors (`mirror`) |
 | S2 | `burrow-proof` | `burrow-proof` | the producer's prepare and prove (steward-era CLI deleted) |
 | S2 | `burrow-judge` | `burrow-judge` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
-| S2 | `burrow-fix` | `burrow-fix`, `burrow-review-ask` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
-| S3 | `burrow-proj` | `burrow-proj`, `burrow-scratch` | proj and its scratch sweeper |
+| S2 | `burrow-fix` | `burrow-fix` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
+| S3 | `burrow-proj` | `burrow-proj` | proj and its scratch sweeper |
 | S3 | `burrow-heavy` | `burrow-heavy` | slots, plus a cgroup fence and the evaluation budget |
 | S3 | `burrow-agent` | `burrow-agent` | microVM sandboxes, admitted through heavy |
 | S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic` | one owner for one provider's plugin, host guard and usage reset |
@@ -117,7 +117,7 @@ what depends on it).
 | S5 | `burrow-deps` | `burrow-deps` | dependency upkeep, all in layer `jobs` |
 | S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
 | S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |
-| S5 | `burrow-flake-check` | `burrow-flake-check`, `flaky`, `burrow-workflows` | one CI program, served from the build store |
+| S5 | `burrow-flake-check` | `burrow-flake-check` | one CI program, served from the build store |
 | S5 | `burrow-house` | `burrow-house` | the house check, this crate map's check and the house sync |
 | S5 | `burrow-watchdog` | `burrow-watchdog` | detection (essential) apart from escalation (`jobs`) |
 | S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub, proj job keys |
@@ -343,7 +343,7 @@ way back from conaryd is a pause. The pieces are
   never written or lifted by burrow. A pause names a whole repo on both
   sides; nothing hands one PR past a pause.
 - A late connector review in a repo conaryd lands is asked for through the
-  owner's door ([burrow-review-ask](../crates/burrow-review-ask)), which
+  owner's door ([burrow-review-ask](../crates/burrow-fix/src/review_ask.rs)), which
   serves only its configured users by their socket's peer and exits 0 only
   once the head is asked.
 
@@ -639,7 +639,7 @@ says how it names a check and which get a second try.
 
 #### Around a gate
 
-The flaky tool ([crates/flaky](../crates/flaky/src/lib.rs)) reads the
+The flaky tool ([burrow-flake-check's flaky module](../crates/burrow-flake-check/src/flaky.rs)) reads the
 quarantine before the gate and files its report after, each read
 conditional on the last answer's etag, so a run with nothing new costs no
 rate limit. A quarantine it can't read sets both variables empty (no second
@@ -666,7 +666,7 @@ The shared workflow records each as a step named `degraded/KEY`, and the
 same line in the step summary; keys are letters, digits, dots, underscores
 and hyphens, stable across revisions. A `continue-on-error` step has an id,
 a name `soft/KEY` and an `always()` reporter for its failed outcome;
-burrow-workflows rejects an unreported soft step, and its negative fixture
+`burrow-flake-check`'s workflow tests reject an unreported soft step, and its negative fixture
 proves it.
 
 The build store's keys: `degraded/builds` (unreachable before Nix

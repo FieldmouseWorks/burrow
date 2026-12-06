@@ -1,4 +1,4 @@
-# The owner's door's broker (autoland/review-ask.nix, crates/burrow-review-ask
+# The owner's door's broker (autoland/review-ask.nix, crates/burrow-fix/src/review_ask.rs
 # broker.rs), for real, with the flow's controller of its own
 # (burrow.ledger.controllerUser), as conaryd runs it in a repo the door asks
 # in (burrow#1379):

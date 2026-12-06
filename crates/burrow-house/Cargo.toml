@@ -15,7 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-burrow-review-ask = { path = "../burrow-review-ask" }
+burrow-fix = { path = "../burrow-fix" }
 burrow-test = { path = "../burrow-test" }
 burrow-github = { path = "../burrow-github", features = ["fake"] }
 tempfile.workspace = true
