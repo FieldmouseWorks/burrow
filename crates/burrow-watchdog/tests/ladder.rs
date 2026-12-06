@@ -87,7 +87,7 @@ fn kick_then_job() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     assert_eq!(
-        job[..12],
+        job[..11],
         [
             "run",
             "--pipeline",
@@ -100,10 +100,14 @@ fn kick_then_job() {
             "--role",
             "watchdog",
             "--owned",
-            "homelab"
         ]
     );
-    let task = &job[12];
+    // Held under the stalls it's handed, joining a job at work under them.
+    assert_eq!(
+        (job[11].as_str(), job[13].as_str(), job[14].as_str()),
+        ("--key", "--join", "homelab")
+    );
+    let task = &job[15];
     for want in [
         "PR #7 in sam/r",
         "https://github.com/sam/r/pull/7",
@@ -124,6 +128,7 @@ fn kick_then_job() {
         (st.job.as_deref(), wake),
         (Some("job-1"), Some(T + GRACE + START))
     );
+    assert_eq!(job[12], burrow_watchdog::ladder::job_key(&m.cfg, &[st]));
 
     m.write(
         &m.steward,
@@ -131,6 +136,49 @@ fn kick_then_job() {
         T,
     );
     assert_eq!(m.run(T + GRACE + 2.0 * MIN), (Some(T + H), BTreeMap::new()));
+}
+
+// A pass that handed stalls to a job and lost it (its state unsaved, say)
+// hands the same stalls on under the same key, with --join: proj gives it
+// the job at work under that key, never a second beside it. Other stalls
+// are another job's.
+#[test]
+fn a_pass_that_lost_its_job_asks_for_it_again_by_its_key() {
+    let m = Machine::new();
+    m.write(
+        &m.steward,
+        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+        T,
+    );
+    m.run(T);
+    // The pass's state is lost after its job started.
+    fs::remove_file(m.cfg.state_dir.join("state.json")).unwrap();
+    m.run(T);
+    let runs = m.runs();
+    let [first, again] = &runs[..] else {
+        panic!("{runs:?}")
+    };
+    let keyed = |job: &[String]| {
+        let at = job.iter().position(|a| a == "--key").expect("a --key");
+        assert_eq!(job[at + 2], "--join", "{job:?}");
+        job[at + 1].clone()
+    };
+    assert!(keyed(first).starts_with("watchdog/"), "{first:?}");
+    assert_eq!(keyed(first), keyed(again));
+    let stalls = m.state().stalls;
+    let [st] = &stalls.values().collect::<Vec<_>>()[..] else {
+        panic!("{stalls:?}")
+    };
+    let mut other = (*st).clone();
+    other.key = "sam/r#8".into();
+    let key = |stalls: &[&burrow_watchdog::state::Stall]| {
+        burrow_watchdog::ladder::job_key(&m.cfg, stalls)
+    };
+    assert_ne!(key(&[st]), key(&[st, &other]));
+    // Told otherwise (its wait said anew, say), it's another job.
+    let mut told = (*st).clone();
+    told.said = Some("its CI is still running".into());
+    assert_ne!(key(&[st]), key(&[&told]));
 }
 
 // With a machinery App, the job acts on GitHub as it.
@@ -548,7 +596,7 @@ fn one_job_a_pass() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     for want in ["PR #7", "PR #2", "proj job homelab-1"] {
-        assert!(job[12].contains(want), "{want}");
+        assert!(job[job.len() - 1].contains(want), "{want}");
     }
     m.write(
         &m.line,
@@ -604,8 +652,8 @@ fn in_line() {
     m.run(T + MIN);
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
-    assert!(job[12].contains("PR #7"));
-    assert!(!job[12].contains("homelab-1"));
+    assert!(job[job.len() - 1].contains("PR #7"));
+    assert!(!job[job.len() - 1].contains("homelab-1"));
     m.run(T + 86400.0);
     assert!(m.notices().is_empty());
 }
@@ -751,8 +799,8 @@ fn stale_source() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     assert!(
-        job[12].contains("the PR steward")
-            && job[12].contains("burrow-watchdog wait autoland - MINUTES CONDITION")
+        job[job.len() - 1].contains("the PR steward")
+            && job[job.len() - 1].contains("burrow-watchdog wait autoland - MINUTES CONDITION")
     );
     m.state_of("job-1", "running");
     m.pass(T + GRACE + 7200.0, false);

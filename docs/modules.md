@@ -208,7 +208,19 @@ see [README.md](../README.md).
   set, so that role chooses the engine and tuning each turn while engine
   labels only enroll them; leaving `ownerRole` unset keeps label routing.
   A machine unit invoking `proj run` must supply `--role`, including units
-  declared by the machine itself. A job is admitted at the pipeline's
+  declared by the machine itself, and every job the machine starts (a
+  unit's, `--pipeline`, `--owned`, the inbox's) a key it joins by
+  (`--key KEY --join`, the canon's [jobs and admission](CANON.md#33-jobs-and-admission)):
+  proj refuses one without, so a start retried after an error past it joins
+  the job it started. A key names its whole start: what it's about, then a
+  digest of every flag, the project and the task it passes (`burrow_process::job_key`,
+  and for the inbox how an issue's labels route and schedule it), so a start
+  on changed input, labels or flags is another job: the inbox stops the
+  one started for its issue as it was, and every other starter keeps a
+  record of the job it handed the work to and hands it to no other while
+  that one is at work. proj holds every join to the same: it
+  takes only the job at work started with the same settings, project and
+  task, and refuses one started otherwise until that job ends. A job is admitted at the pipeline's
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing

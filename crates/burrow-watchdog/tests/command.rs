@@ -105,8 +105,8 @@ fn command() {
     assert!(
         // Whether the machine is out of Claude usage, which would hold it.
         log.starts_with(
-            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned homelab "
-        ),
+            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key watchdog/"
+        ) && log.contains(" --join homelab "),
         "{log}"
     );
     assert!(log.contains("PR #2") && !log.contains("PR #7"), "{log}");

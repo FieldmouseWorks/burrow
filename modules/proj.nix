@@ -794,7 +794,9 @@ in
           proj list                         projects in ${projectsDir}
           proj run web "the task"           start a job; prints its id
           proj run --first web "the task"   the same, ahead of the line
-          proj run --pipeline burrow "..."  work on the pipeline itself: first of all, in its own slot
+          proj run --pipeline --key KEY --join burrow "..."
+                                            work on the pipeline itself: first of all, in its own slot;
+                                            KEY names the work, and a run under one at work, started the same way, joins its job
           proj run --app NAME web "task"    acting on GitHub as the App NAME
           proj run --role NAME web "task"   on the engine the settings give the role NAME
           proj status                       what's running, what finished

@@ -1,5 +1,6 @@
-//! Require a routing role for unattended unit starts, while preserving the
-//! ordinary CLI used in interactive shells and existing agent jobs, and
+//! Require a routing role, a key and a join for unattended unit starts,
+//! and a key and a join for any work the machine starts, while preserving
+//! the ordinary CLI used in interactive shells and existing agent jobs, and
 //! restrict lower pipeline layers to configured system service units.
 
 use std::collections::BTreeMap;
@@ -8,20 +9,45 @@ use std::fs;
 
 use burrow_settings::pipeline::Layer;
 
+use super::New;
 use crate::Fail;
 use crate::config::Config;
 
-pub(super) fn check(role: Option<&str>) -> Result<(), Fail> {
-    if role.is_some()
-        || env::var_os("INVOCATION_ID").is_none()
-        || env::var_os("PROJ_JOB").is_some_and(|id| !id.is_empty())
-    {
+const UNKEYED: &str = "proj run: work the machine starts (--pipeline, --owned, or from a machine unit) needs --key KEY --join, so a retried start joins the job it started";
+
+/// Whether this run is a machine unit's: started by systemd, outside any
+/// proj job, as against an interactive shell or a job's own agent.
+fn machine_unit() -> bool {
+    env::var_os("INVOCATION_ID").is_some()
+        && !env::var_os("PROJ_JOB").is_some_and(|id| !id.is_empty())
+}
+
+/// A machine unit's `proj run` names the kind of work it is, which routes
+/// it, and is work the machine starts ([`keyed`]).
+pub(super) fn check(new: &New) -> Result<(), Fail> {
+    if !machine_unit() {
         return Ok(());
     }
-    Err(Fail::new(
-        2,
-        "proj run from a machine unit needs --role NAME",
-    ))
+    if new.role.is_none() {
+        return Err(Fail::new(
+            2,
+            "proj run from a machine unit needs --role NAME",
+        ));
+    }
+    keyed(new)
+}
+
+/// Work the machine starts is named before it starts, from what it's
+/// about, and joins the job at work under that name (docs/CANON.md, Jobs
+/// and admission): a start retried after an error past it (its record
+/// unwritten, its id lost) joins the job it started, never a second
+/// beside it. Refused, before any job is made, without both.
+pub(super) fn keyed(new: &New) -> Result<(), Fail> {
+    if new.key.is_some() && new.join {
+        Ok(())
+    } else {
+        Err(Fail::new(2, UNKEYED))
+    }
 }
 
 /// Restrict `--layer` values below `jobs` to configured systemd system units

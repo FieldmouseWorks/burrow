@@ -299,10 +299,10 @@ fn the_kind_is_named_up_the_ladder() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     assert!(
-        job[12]
+        job[job.len() - 1]
             .contains("It's can't end (it names no wait, so nothing ends it). Its wait: orphan."),
         "{}",
-        job[12]
+        job[job.len() - 1]
     );
     m.state_of("job-1", "done");
     m.run(T + GRACE + MIN);

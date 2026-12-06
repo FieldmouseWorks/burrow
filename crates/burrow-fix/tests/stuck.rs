@@ -59,12 +59,16 @@ impl Jobs for Jobber {
             .push((repo.into(), key.into(), task.into(), self.role.clone()));
         Ok(id)
     }
+    fn flags(&self) -> Vec<String> {
+        vec!["--role".into(), self.role.clone()]
+    }
     fn find(&self, key: &str) -> Result<Option<String>, String> {
         self.alive();
         let r = self.runner.lock().unwrap();
+        // The key's holder: the latest job started under it.
         Ok(r.started
             .iter()
-            .position(|(_, k, _, _)| k == key)
+            .rposition(|(_, k, _, _)| k == key)
             .map(|i| format!("job-{}", i + 1)))
     }
     fn why(&self, _: &str) -> Result<Record, String> {
@@ -851,6 +855,54 @@ fn a_readopted_stuck_job_keeps_the_followup_it_was_handed() {
         "{summary}"
     );
     assert_eq!(r.started().len(), 1, "a second stuck-role job started");
+}
+
+/// A stuck request cut off by a restart that lost the broker's records of
+/// it (`live/`), remade once the repo's open issues are `open`: the keys
+/// its two starts asked proj for, which proj joins by while the first job
+/// is at work (the runner here starts each).
+fn remade_with_its_record_lost(open: Value) -> (String, String) {
+    let r = rig();
+    let gone = r.serve();
+    r.github(&[HEAD, PUSHED]);
+    r.script("running", json!({}));
+    let why = Stuck::ALL[0].word();
+    {
+        let (plugin, log) = (r.plugin.clone(), r.log.clone());
+        thread::spawn(move || {
+            let limits = Limits {
+                deadline: Duration::from_secs(30),
+                response_bytes: 1 << 20,
+            };
+            let runner = Plugin::describe(&plugin, limits).unwrap();
+            let _ = call(&runner, &log, handoff(why, None));
+        });
+    }
+    wait_for(|| !r.started().is_empty());
+    gone.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(r.cfg.state.join("live")).unwrap();
+    r.github_listing(&[HEAD, PUSHED], open);
+    r.serve();
+    r.script(
+        "done",
+        json!({"pushed": PUSHED, "unable": null, "followup": 40, "summary": "fixed the blocker"}),
+    );
+    let _ = call(&r.runner(), &r.log, handoff(why, None));
+    let started = r.started();
+    assert_eq!(started.len(), 2, "{started:?}");
+    (started[0].1.clone(), started[1].1.clone())
+}
+
+// With nothing kept of its job, a remade request finds it by its key alone:
+// the PR as it was is the same key, joined while its job is at work, and a
+// PR whose follow-up changed meanwhile is another, never the job handed the
+// one before, which the broker would hold to the follow-up it hands now.
+#[test]
+fn a_remade_request_with_its_record_lost_asks_for_its_job_by_what_it_was_handed() {
+    let (was, now) = remade_with_its_record_lost(open_issues());
+    assert_eq!(was, now, "the same handoff, under another key");
+    let (was, now) = remade_with_its_record_lost(json!([issue(37), issue(40)]));
+    assert_ne!(was, now, "another follow-up, under the same key");
 }
 
 // A hold the broker kept on disk outlives a crash however it was cut short:

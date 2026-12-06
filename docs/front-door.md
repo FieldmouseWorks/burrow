@@ -154,7 +154,8 @@ reversible default resumes it, or `proj stop` ends it, the job is still at work:
 question, a one-way one left for the owner, the PRs and issues it awaits),
 read together under its turn-start lock, and nothing takes one that holds
 anything for ended, however its turn ended, or starts a second job on its
-work. `proj why ID` says the rest of its record: what each wait is and what
+work. It exits 3 only for a job that's none (no folder, no kept line), and
+1 for one it can't read, which nothing takes for ended either. `proj why ID` says the rest of its record: what each wait is and what
 ends it, since when, when it's overdue, what happens next, and the changes
 its history noted (`--json` for the record whole, with how its latest turn
 said it ends and the engine, model, effort and session that turn ran on).

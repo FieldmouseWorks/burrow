@@ -16,14 +16,14 @@ use crate::turn::exec;
 use crate::waits::rewatch;
 use crate::{Fail, io_fail, now, scratch, slot, systemd, usage, watch};
 
+mod lifecycle;
 mod run;
 mod starter;
 
 #[cfg(test)]
 pub(crate) use run::find;
-pub(crate) use run::key_name;
-pub(crate) use run::reply_answer;
 pub use run::{New, reply, start_job};
+pub(crate) use run::{keys, let_go, reply_answer};
 
 /// What a command prints: a reader that's gone (`proj status | head`) is no
 /// failure of the command's.
@@ -116,16 +116,11 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             Ok(())
         }
         Some("lifecycle") => {
-            let id = arg(args, 1, "usage: proj lifecycle ID")?;
-            let job = Job::new(cfg, id);
-            if !job.dir.is_dir() && crate::prune::kept(cfg, id).is_none() {
-                return Err(Fail::new(1, format!("no job {id}")));
-            }
-            let (state, held) = job.lifecycle().map_err(|e| Fail::new(1, e))?;
-            put(&std::iter::once(state)
-                .chain(held)
-                .map(|l| format!("{}\n", view.plain(&l)))
-                .collect::<String>());
+            put(&lifecycle::said(
+                cfg,
+                arg(args, 1, "usage: proj lifecycle ID")?,
+                view,
+            )?);
             Ok(())
         }
         Some("why") => {

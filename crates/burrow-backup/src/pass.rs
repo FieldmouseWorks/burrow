@@ -263,11 +263,13 @@ pub fn failed(run: &Run, why: &str) {
     }
 }
 
-/// How long a job has a failure before another is started for it.
+/// How long a job has a failure before it's handed on again: joining that
+/// job while it's at work ([`job_key`]), or to a fresh one once it has
+/// ended.
 const JOB: Duration = Duration::from_secs(6 * 3600);
 
-/// Whether a failure goes to a new job: none has one, or the last was
-/// started 6 hours ago or more.
+/// Whether a failure is handed on: no job has it, or it was last handed on
+/// 6 hours ago or more.
 fn job_due(job: &Path, now: SystemTime) -> bool {
     match std::fs::metadata(job) {
         Ok(m) if m.len() > 0 => m
@@ -328,15 +330,35 @@ fn task(cfg: &Config, why: &str) -> String {
     )
 }
 
+/// How the job told `task` starts, as `proj run` is given it but for its
+/// key and join: its flags, then the project and the task.
+fn start<'a>(cfg: &'a Config, task: &'a str) -> [&'a str; 4] {
+    ["--role", "backup", &cfg.project, task]
+}
+
+/// What the job told `task` is held under (`proj run --key KEY --join`):
+/// the backup's name and a digest of its whole start ([`start`]: its flags,
+/// project and task, which says what failed). A run that hands the same
+/// failure on while its job is still at work joins it, so one whose record
+/// of it was lost, or that comes past [`JOB`] with it still at work, starts
+/// no second beside it; another failure, or a start made otherwise, is
+/// another job.
+fn job_key(cfg: &Config, task: &str) -> String {
+    burrow_process::job_key::of_start(&format!("backup/{}", cfg.name), start(cfg, task))
+}
+
 fn hand_over(run: &Run, proj: &Path, task: &str, job: &Path) {
     let cfg = run.cfg;
     // runuser sets HOME from the user's entry; proj finds the user's
     // runtime dir itself, so root's isn't passed on.
+    let [role, backup, project, task] = start(cfg, task);
     let out = run
         .command("runuser")
         .args(["-u", &cfg.user, "--"])
         .arg(proj)
-        .args(["run", "--role", "backup", &cfg.project, task])
+        .args(["run", role, backup])
+        .args(["--key", &job_key(cfg, task), "--join"])
+        .args([project, task])
         .env_remove("XDG_RUNTIME_DIR")
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -680,6 +702,13 @@ mod tests {
         failed(&run, "boom");
 
         assert!(runuser_log.exists(), "jobs layer must spawn proj");
+        // Held under a key made from what it's told, joining its job at work.
+        let ran = std::fs::read_to_string(&runuser_log).unwrap();
+        let key = job_key(&cfg, &task(&cfg, "boom"));
+        assert!(
+            ran.contains(&format!(" run --role backup --key {key} --join box ")),
+            "{ran}"
+        );
         assert_eq!(
             std::fs::read_to_string(state.join("job")).unwrap(),
             "job-99\n"
@@ -688,6 +717,22 @@ mod tests {
             !notify_log.exists(),
             "fresh backup defers notice when proj runs"
         );
+    }
+
+    #[test]
+    fn a_failures_job_is_held_under_what_its_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::for_tests(dir.path());
+        let key = job_key(&cfg, &task(&cfg, "boom"));
+        assert!(key.starts_with("backup/box-backup/"), "{key}");
+        assert!(burrow_process::job_key::valid(&key), "{key}");
+        // The same failure is the same job, and another failure another,
+        // as is the same one handed to another project.
+        assert_eq!(key, job_key(&cfg, &task(&cfg, "boom")));
+        assert_ne!(key, job_key(&cfg, &task(&cfg, "bang")));
+        let mut elsewhere = crate::config::for_tests(dir.path());
+        elsewhere.project = "elsewhere".into();
+        assert_ne!(key, job_key(&elsewhere, &task(&cfg, "boom")));
     }
 
     #[test]

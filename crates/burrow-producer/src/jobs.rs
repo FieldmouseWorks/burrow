@@ -18,9 +18,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What a producer needs of the job runner.
 pub trait Jobs: Send + Sync {
-    /// A new job on `repo`'s clone for `task`, held under `key` (proj
-    /// refuses a key a live job holds): its id.
+    /// A new job on `repo`'s clone for `task`, held under `key`, or the
+    /// job still at work under it (`proj run --key KEY --join`, which
+    /// every job the machine starts carries), started with its [`flags`]:
+    /// its id. A key names one piece of work and all it's started with
+    /// (its flags too), so a start retried after an error past it joins
+    /// the job it started, and none joins a job started otherwise.
+    ///
+    /// [`flags`]: Jobs::flags
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String>;
+    /// What it starts each job with, as `proj run` is given it but for its
+    /// key and join, its project and its task: for a key to name.
+    fn flags(&self) -> Vec<String>;
     /// The job holding `key`, if any.
     fn find(&self, key: &str) -> Result<Option<String>, String>;
     /// The job's record, as `proj why --json` says it.
@@ -107,25 +116,37 @@ impl Proj {
 
 impl Jobs for Proj {
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String> {
-        let mut args = vec![
-            "run",
-            "--pipeline",
-            "--role",
-            &self.role,
-            "--layer",
-            self.layer.name(),
-            "--key",
-            key,
-        ];
-        if let Some(app) = &self.app {
-            args.extend(["--app", app]);
-        }
-        args.extend(["--timeout", &self.timeout, "--idle", &self.idle, repo, task]);
+        let flags = self.flags();
+        let mut args = vec!["run"];
+        args.extend(flags.iter().map(String::as_str));
+        args.extend(["--key", key, "--join", repo, task]);
         let id = self.run(&args)?;
         if id.is_empty() || id.contains(char::is_whitespace) {
             return Err(format!("proj run named no job: {id:?}"));
         }
         Ok(id)
+    }
+
+    fn flags(&self) -> Vec<String> {
+        let mut flags: Vec<String> = [
+            "--pipeline",
+            "--role",
+            &self.role,
+            "--layer",
+            self.layer.name(),
+        ]
+        .map(String::from)
+        .into();
+        if let Some(app) = &self.app {
+            flags.extend(["--app".to_owned(), app.clone()]);
+        }
+        flags.extend([
+            "--timeout".to_owned(),
+            self.timeout.clone(),
+            "--idle".to_owned(),
+            self.idle.clone(),
+        ]);
+        flags
     }
 
     fn find(&self, key: &str) -> Result<Option<String>, String> {
@@ -350,4 +371,58 @@ pub fn chosen(choice: Option<&Choice>) -> Result<&Choice, String> {
     choice.filter(|c| c.model.is_some()).ok_or_else(|| {
         "the flow chose no model, so what ran couldn't be held to what it negotiated".to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Jobs, Proj};
+    use burrow_settings::pipeline::Layer;
+
+    /// A producer's start is work the machine starts: proj is asked to
+    /// join the job at work under its key, so a start retried after an
+    /// error past it never starts a second.
+    #[test]
+    fn a_start_joins_the_job_at_work_under_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = dir.path().join("said");
+        let proj = Proj {
+            proj: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '%s\\n' \"$@\" >'{}'; echo j9", said.display()),
+                "proj".into(),
+            ],
+            jobs: dir.path().into(),
+            role: "judge".into(),
+            layer: Layer::Review,
+            app: None,
+            timeout: "30m".into(),
+            idle: "5m".into(),
+        };
+        assert_eq!(proj.start("box", "judge/7", "look").unwrap(), "j9");
+        let words = std::fs::read_to_string(&said).unwrap();
+        let words: Vec<&str> = words.lines().collect();
+        assert_eq!(
+            words,
+            [
+                "run",
+                "--pipeline",
+                "--role",
+                "judge",
+                "--layer",
+                "review",
+                "--timeout",
+                "30m",
+                "--idle",
+                "5m",
+                "--key",
+                "judge/7",
+                "--join",
+                "box",
+                "look"
+            ]
+        );
+        // What it names for a key is all it started the job with.
+        assert_eq!(proj.flags(), words[1..words.len() - 5]);
+    }
 }

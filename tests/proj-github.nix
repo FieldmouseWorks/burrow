@@ -406,7 +406,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-github" ''
       machine.succeed("su - dev -c 'git -C /data/dev/src/uk init -q && git -C /data/dev/src/uk remote add origin https://github.com/o/u'")
       ua = proj('run web "sleep 600"')
       ub = proj('run web "sleep 600"')
-      uq = proj('run --pipeline web "sleep 600"')
+      uq = proj('run --pipeline --key github/uq --join web "sleep 600"')
       for j in (ua, ub, uq):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
       def inbox_jobs():

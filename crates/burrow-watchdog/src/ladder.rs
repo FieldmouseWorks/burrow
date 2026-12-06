@@ -415,6 +415,48 @@ fn out_of_usage(world: &dyn World, now: f64) -> Option<(f64, String)> {
     None
 }
 
+/// How the job handed `stalls` starts, as `proj run` is given it but for
+/// its key and join: its flags, then the project and its task, which says
+/// each stall, its wait and why.
+fn start(cfg: &Config, stalls: &[&Stall]) -> Vec<String> {
+    let mut start = vec!["--pipeline".to_owned()];
+    // It's the machine's own work, so it acts on GitHub as the machinery's
+    // App, where there is one.
+    if let Some(app) = &cfg.app {
+        start.extend(["--app".to_owned(), app.clone()]);
+    }
+    start.extend([
+        "--timeout".to_owned(),
+        format!("{}m", cfg.job_timeout),
+        "--idle".to_owned(),
+        format!("{}m", cfg.job_idle),
+        "--kick".to_owned(),
+        "watchdog".to_owned(),
+        // The kind of work it is, which the machine may give a model of its own.
+        "--role".to_owned(),
+        "watchdog".to_owned(),
+        "--owned".to_owned(),
+        cfg.project.clone(),
+        task(cfg, stalls),
+    ]);
+    start
+}
+
+/// What the job handed `stalls` is held under (`proj run --key KEY
+/// --join`): its whole start ([`start`]: every flag, the project, and the
+/// task, which names each stall by source and key), whichever pass hands
+/// them. A pass that started it and lost it (its state unsaved) joins it
+/// while it's at work, as it tells it the same; one that tells it
+/// otherwise is another job, and once it has ended, they go to a fresh one.
+pub fn job_key(cfg: &Config, stalls: &[&Stall]) -> String {
+    key_of(&start(cfg, stalls))
+}
+
+/// The key a job started as `start` ([`start`]) is held under.
+fn key_of(start: &[String]) -> String {
+    burrow_process::job_key::of_start("watchdog", start)
+}
+
 /// The job's id, when one could start. Its end kicks the next pass, which
 /// acts on what the job did (--owned).
 fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<String> {
@@ -429,31 +471,13 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
         println!("no job: the pipeline is at {level}, below the jobs layer");
         return None;
     }
-    let (timeout, idle) = (
-        format!("{}m", cfg.job_timeout),
-        format!("{}m", cfg.job_idle),
-    );
-    let task = task(cfg, stalls);
-    let mut args = vec!["run", "--pipeline"];
-    // It's the machine's own work, so it acts on GitHub as the machinery's
-    // App, where there is one.
-    if let Some(app) = &cfg.app {
-        args.extend(["--app", app.as_str()]);
-    }
-    args.extend([
-        "--timeout",
-        &timeout,
-        "--idle",
-        &idle,
-        "--kick",
-        "watchdog",
-        // The kind of work it is, which the machine may give a model of its own.
-        "--role",
-        "watchdog",
-        "--owned",
-        &cfg.project,
-        &task,
-    ]);
+    let start = start(cfg, stalls);
+    let key = key_of(&start);
+    let (flags, job) = start.split_at(start.len() - 2);
+    let mut args = vec!["run"];
+    args.extend(flags.iter().map(String::as_str));
+    args.extend(["--key", &key, "--join"]);
+    args.extend(job.iter().map(String::as_str));
     let (ok, out) = world.proj(&args);
     (ok && !out.is_empty()).then_some(out)
 }
