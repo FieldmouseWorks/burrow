@@ -560,8 +560,10 @@ reached a run builds cold and says so ([degradations](#degradations)).
 
 **Where it stands.** Stages 0, 1, and 2 have landed: every job that installs Nix
 substitutes from the build store; `plan` evaluates the flake once, builds
-shared cold derivations and uploads them to the build store before any leg
-starts, exports planned leg `.drv` closures with a SHA-256 digest, and emits a
+shared cold derivations and uploads them before any leg starts when the build
+store is writable (otherwise skipping shared prebuilds so legs build their
+assigned checks directly), exports planned leg `.drv` closures with a SHA-256
+digest, and emits a
 dynamic leg matrix sized `min(derivations_to_build, max_legs)` using
 `vars.BURROW_MAX_LEGS` (falling back to `inputs.legs`, emitting zero legs when
 nothing needs building); build-only legs evaluate nothing and upload what they

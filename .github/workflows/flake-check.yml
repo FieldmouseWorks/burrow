@@ -440,11 +440,12 @@ jobs:
         shell: bash
         run: echo 'degraded/gate-reuse' >> "$GITHUB_STEP_SUMMARY"
   # Multi-job Stage 2 gate: plan once, build derivations shared cold across
-  # multiple checks and upload them to the build store before any leg starts,
-  # export planned leg `.drv` closures with a SHA-256 digest, and emit the
-  # dynamic leg matrix sized `min(derivations_to_build, max_legs)` using
-  # `vars.BURROW_MAX_LEGS` (falling back to `inputs.legs`), emitting zero legs
-  # when there is nothing to build.
+  # multiple checks and upload them to the build store before any leg starts
+  # (only when the build store is writable, so legs can substitute them rather
+  # than rebuilding), export planned leg `.drv` closures with a SHA-256 digest,
+  # and emit the dynamic leg matrix sized `min(derivations_to_build, max_legs)`
+  # using `vars.BURROW_MAX_LEGS` (falling back to `inputs.legs`), emitting zero
+  # legs when there is nothing to build.
   plan:
     needs: [lane, reuse]
     if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' && needs.reuse.outputs.hit != 'true' }}
@@ -545,6 +546,7 @@ jobs:
           SKIP: ${{ inputs.build-skip }}
           BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
+          CAN_SHARE_COLD: ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
           TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
           BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
@@ -555,14 +557,19 @@ jobs:
           echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           rm -f -- "$RUNNER_TEMP/plan.status"
+          plan_args=(
+            --out "$RUNNER_TEMP/plan-artifact/plan.json"
+            --digest-out "$RUNNER_TEMP/plan.digest"
+            --roots-dir "$RUNNER_TEMP/plan-roots"
+            --export-drvs "$RUNNER_TEMP/plan-artifact/drvs.export"
+            --drvs-digest-out "$RUNNER_TEMP/drvs.digest"
+            --status-out "$RUNNER_TEMP/plan.status"
+          )
+          if [ "$CAN_SHARE_COLD" != true ]; then
+            plan_args+=(--no-shared-cold)
+          fi
           set +e
-          bash "$TOOLS/run.sh" plan \
-            --out "$RUNNER_TEMP/plan-artifact/plan.json" \
-            --digest-out "$RUNNER_TEMP/plan.digest" \
-            --roots-dir "$RUNNER_TEMP/plan-roots" \
-            --export-drvs "$RUNNER_TEMP/plan-artifact/drvs.export" \
-            --drvs-digest-out "$RUNNER_TEMP/drvs.digest" \
-            --status-out "$RUNNER_TEMP/plan.status" \
+          bash "$TOOLS/run.sh" plan "${plan_args[@]}" \
             2>&1 | tee "$RUNNER_TEMP/plan-artifact/plan.log"
           rc=${PIPESTATUS[0]}
           set -e
@@ -606,9 +613,10 @@ jobs:
             echo "shared-count=$shared_count"
           } >> "$GITHUB_OUTPUT"
       # Build derivations shared cold across multiple checks once in the plan
-      # job so legs substitute them instead of rebuilding them in parallel.
+      # job only when the build store is writable (the same condition as
+      # `builds-write`), so legs can substitute them instead of rebuilding.
       - id: shared
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.shared-count != '0' }}
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.shared-count != '0' && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         shell: bash
         env:
           PLAN_DIGEST: ${{ steps.plan.outputs.digest }}

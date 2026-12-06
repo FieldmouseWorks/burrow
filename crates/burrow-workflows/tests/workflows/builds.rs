@@ -323,6 +323,76 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
     assert!(repo_file("crates/burrow-builds/src/bin/burrow-keep-upload.rs").is_file());
 }
 
+/// `plan`'s `shared` cold prebuild step runs only when `builds-write` can
+/// upload its outputs (both build-store variables set, `install-nix: true`,
+/// not a fork PR, not cancelled, and `shared-count != '0'`), and `plan`
+/// passes the same condition in `CAN_SHARE_COLD`.
+#[test]
+fn shared_cold_prebuild_runs_only_when_build_store_is_writable() {
+    let wf = wf();
+    let plan = &wf["jobs"]["plan"];
+    let plan_step = step(plan, "plan");
+    assert_eq!(
+        plan_step["env"]["CAN_SHARE_COLD"],
+        "${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}"
+    );
+
+    let shared_runs = |event: &str,
+                       git_ref: &str,
+                       head: Option<&str>,
+                       nix: bool,
+                       url: &str,
+                       key: &str,
+                       shared_count: &str,
+                       cancelled: bool|
+     -> bool {
+        let mut c = ctx_for(plan, event, git_ref, head, nix, url, key);
+        c.insert(
+            "steps.plan.outputs.shared-count".into(),
+            shared_count.into(),
+        );
+        c.insert("cancelled()".into(), cancelled.into());
+        ran(plan, &c, &BTreeMap::new())
+            .iter()
+            .any(|s| s == "shared")
+    };
+
+    // Unset build-store vars: shared prebuild is skipped even with shared_count > 0.
+    for (u, k) in [("", ""), (URL, ""), ("", KEY)] {
+        assert!(
+            !shared_runs("push", MAIN, None, true, u, k, "2", false),
+            "shared ran without writable build store ({u:?}, {k:?})"
+        );
+    }
+
+    // Fork PRs: shared prebuild is skipped (matching builds-write).
+    for head in [Some("someone/repo"), None] {
+        assert!(
+            !shared_runs("pull_request", PR, head, true, URL, KEY, "2", false),
+            "shared ran on fork PR ({head:?})"
+        );
+    }
+
+    // Self-hosted multi-leg (`install-nix: false`), cancelled, or zero shared drvs: skipped.
+    assert!(!shared_runs(
+        "push", MAIN, None, false, URL, KEY, "2", false
+    ));
+    assert!(!shared_runs("push", MAIN, None, true, URL, KEY, "2", true));
+    assert!(!shared_runs("push", MAIN, None, true, URL, KEY, "0", false));
+
+    // Writable build store on same-repo PR, push, or train candidate: runs.
+    for (event, git_ref, head) in [
+        ("push", MAIN, None),
+        ("push", "refs/heads/conary/train/1", None),
+        ("pull_request", PR, Some("owner/repo")),
+    ] {
+        assert!(
+            shared_runs(event, git_ref, head, true, URL, KEY, "2", false),
+            "shared did not run for writable {event} {git_ref} {head:?}"
+        );
+    }
+}
+
 /// When the store is unreachable (or does not answer as a Nix binary cache),
 /// `soft/builds` fails, `degraded/builds` reports the degradation in the
 /// step summary, and `install-nix-action` omits the dead substituter so the

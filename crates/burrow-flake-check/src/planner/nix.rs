@@ -668,6 +668,7 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         system,
         eval_apart: true,
         max_legs: opts.max_legs,
+        share_cold: opts.share_cold,
         store: StoreInfo {
             store_dir,
             build_store: opts.build_store.clone(),

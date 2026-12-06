@@ -321,7 +321,9 @@ without GitHub or workflow YAML:
   `skipped`.
 - Extracts shared cold derivations (`shared_cold`, needed by more than one
   check and held by no store) in topological order for the plan job to build
-  and upload before any leg starts, and excludes them from all per-leg work.
+  and upload before any leg starts, and excludes them from all per-leg work
+  (disabled with `--no-shared-cold` when the build store is not writable, so
+  every check is assigned directly to a leg and no unshared prebuild is wasted).
 - Shares out remaining checks across `min(leg_derivations_to_build, max_legs)`
   legs using cost-weighted LPT bin-packing (configurable via `--max-legs` or
   `BURROW_MAX_LEGS`, including large caps such as 32–40+; 0 legs when nothing
@@ -335,9 +337,15 @@ without GitHub or workflow YAML:
 ## Build-only legs, shared cold builds, join, unified result file, and single-job mode
 
 - **`burrow-flake-check shared`** (`src/shared.rs`) runs in the `plan` job
-  before any leg starts: verifies `--plan` against `--plan-digest`, builds all
+  before any leg starts when the build store is writable (the same condition as
+  `builds-write`): verifies `--plan` against `--plan-digest`, builds all
   derivations in `plan.shared_cold` once, and writes `shared-result.json` +
-  `shared.log` before `builds-write` uploads them to the build store.
+  `shared.log` before `builds-write` uploads them to the build store. When no
+  build store is writable (unset variables, fork PRs, or `install-nix: false`),
+  `plan` passes `--no-shared-cold` and the `shared` step is skipped. Single-job
+  mode (`burrow-flake-check run`, used on self-hosted runners with
+  `install-nix: false` and `legs: 1`) shares one local Nix store and keeps
+  shared cold builds enabled.
 - **`burrow-flake-check leg`** (`src/leg.rs`) verifies `--plan` against
   `--plan-digest` (and optional `--tree`), optionally verifies and imports the
   exported `.drv` archive (`--import-drvs` / `--drvs-digest`), failing

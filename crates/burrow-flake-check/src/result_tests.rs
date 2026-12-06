@@ -1233,3 +1233,48 @@ fn summary_renders_batch_for_unmeasured_built_checks_and_dash_for_unbuilt() {
         "{summary}"
     );
 }
+
+#[test]
+fn join_passes_with_shared_cold_drvs_when_shared_result_omitted() {
+    let (mut plan, _, _) = sample_plan();
+    let shared_dep = "/nix/store/66666666666666666666666666666666-shared-dep.drv".to_owned();
+    plan.shared_cold.push(crate::planner::SharedColdDrv {
+        drv: shared_dep.clone(),
+        name: "shared-dep".to_owned(),
+        outputs: mk_out_map('6', "shared-dep"),
+        needed_by: vec!["b".to_owned(), "c".to_owned()],
+        is_root: true,
+    });
+    plan.summary.shared_cold_drvs = 1;
+    plan.checks[2].shared_cold_drvs.push(shared_dep.clone());
+    plan.checks[3].shared_cold_drvs.push(shared_dep);
+
+    let bytes = canonical_json(&plan).unwrap();
+    let digest = plan_digest(&bytes);
+    let l1 = leg_result(
+        &plan,
+        &digest,
+        1,
+        "b",
+        &plan.checks[2].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    let l2 = leg_result(
+        &plan,
+        &digest,
+        2,
+        "c",
+        &plan.checks[3].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    let mut inputs = base_join_inputs(bytes, digest, vec![l1, l2]);
+    inputs.shared_build_status = None;
+    inputs.shared_build_ms = 0;
+
+    let res = join_plan(inputs).unwrap();
+    assert_eq!(res.result, GateVerdict::Pass);
+    assert_eq!(res.shared_cold.len(), 1);
+    assert_eq!(res.timing.shared_build_ms, 0);
+}

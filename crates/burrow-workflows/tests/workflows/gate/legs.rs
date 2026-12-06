@@ -38,6 +38,7 @@ fn run_plan_step(
         ("SKIP", ""),
         ("LEGS", "4"),
         ("BURROW_MAX_LEGS", ""),
+        ("CAN_SHARE_COLD", "true"),
         ("TREE_SOURCE", "false"),
         ("BUILDS", ""),
         ("BUILDS_SUBSTITUTER", ""),
@@ -546,4 +547,131 @@ fn plan_bootstrap_failure_is_error_while_explicit_plan_failure_is_fail() {
     assert_eq!(read(&fail_temp.join("plan.status")).trim(), "fail");
     assert_eq!(o_fail["status"], "fail", "{o_fail:?}");
     assert_plan_failure_join_verdict(&g, &broken_flake, &fail_temp, &o_fail, "fail");
+}
+
+/// Run every planned leg and the `gate` (`join`) step with no
+/// `shared-result.json`, returning the parsed unified `result.json`.
+fn run_legs_and_join_without_shared(
+    g: &Gate,
+    d: &Path,
+    plan_temp: &Path,
+    plan_out: &BTreeMap<String, String>,
+    leg_nums: &[&str],
+) -> serde_json::Value {
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        join_temp.join("plan/plan.json"),
+    );
+    for &leg_num in leg_nums {
+        let leg_temp = g.s.mkdtemp();
+        fs::create_dir_all(leg_temp.join("plan")).unwrap();
+        burrow_test::copy_file(
+            plan_temp.join("plan-artifact/plan.json"),
+            leg_temp.join("plan/plan.json"),
+        );
+        let (leg_ran, _) = g.run_wf_step(
+            "leg",
+            "leg",
+            d,
+            &leg_temp,
+            &[
+                ("PLAN_DIGEST", &plan_out["digest"]),
+                ("DRVS_DIGEST", ""),
+                ("LEG", leg_num),
+                ("TREE", &plan_out["tree"]),
+                ("BUILDS", ""),
+                ("BUILDS_SUBSTITUTER", ""),
+                ("BURROW_BUILDS_PUBLIC_KEY", ""),
+            ],
+        );
+        assert_eq!(leg_ran.code, 0, "leg {leg_num}: {}", leg_ran.said());
+        let dst = join_temp.join(format!("legs/flake-leg-{leg_num}-test"));
+        fs::create_dir_all(&dst).unwrap();
+        burrow_test::copy_file(
+            leg_temp.join("leg-artifact/leg-result.json"),
+            dst.join("leg-result.json"),
+        );
+        burrow_test::copy_file(leg_temp.join("leg-artifact/leg.log"), dst.join("leg.log"));
+    }
+    let (joined, _) = g.run_wf_step(
+        "gate",
+        "gate",
+        d,
+        &join_temp,
+        &[
+            ("PLAN_RESULT", "success"),
+            ("PLAN_DIGEST", &plan_out["digest"]),
+            ("PLAN_STATUS", "pass"),
+            ("PLAN_ERROR", ""),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    );
+    assert_eq!(joined.code, 0, "{}", joined.said());
+    serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap()
+}
+
+/// When the build store is not writable (`CAN_SHARE_COLD=false`), `plan` skips
+/// shared cold extraction (`shared-count=0`) and assigns every check (including
+/// duplicate-derivation aliases and checks sharing a common dependency) directly
+/// to legs so `join` passes cleanly without `shared-result.json`; `join` also
+/// passes cleanly if `shared-result.json` is absent on a plan whose
+/// `shared_cold` contains only intermediate dependencies.
+#[test]
+fn without_writable_build_store_plan_skips_shared_cold_and_join_succeeds() {
+    let g = Gate::new();
+    let d_all = g.flake(
+        r#"{
+      checks.${system} =
+        let
+          shared = derivation { name = "shared-dep"; inherit system; builder = "/bin/sh"; args = [ "-c" "echo shared > $out" ]; };
+          using = name: derivation { inherit name system shared; builder = "/bin/sh"; args = [ "-c" "cat $shared > $out" ]; };
+          aliased = derivation { name = "aliased"; inherit system; builder = "/bin/sh"; args = [ "-c" "echo alias > $out" ]; };
+        in { a = using "a"; b = using "b"; c1 = aliased; c2 = aliased; };
+    }"#,
+    );
+
+    // 1. CAN_SHARE_COLD=false -> shared-count=0, all 4 checks assigned to legs,
+    //    legs + join pass with no shared-result.json.
+    let plan_temp = g.s.mkdtemp();
+    let (planned, plan_out, _) = run_plan_step(
+        &g,
+        &d_all,
+        &plan_temp,
+        &[("LEGS", "2"), ("CAN_SHARE_COLD", "false")],
+    );
+    assert_eq!(planned.code, 0, "{}", planned.said());
+    assert_eq!(plan_out["shared-count"], "0", "{plan_out:?}");
+    assert_eq!(plan_out["leg-count"], "2", "{plan_out:?}");
+    let res = run_legs_and_join_without_shared(&g, &d_all, &plan_temp, &plan_out, &["1", "2"]);
+    assert_eq!(res["result"], "pass");
+    assert_eq!(res["checks"].as_array().unwrap().len(), 4);
+
+    // 2. Plan with intermediate shared_cold_drvs > 0 joined without shared-result.json.
+    let d_dep = g.flake(
+        r#"{
+      checks.${system} =
+        let
+          shared = derivation { name = "shared-dep"; inherit system; builder = "/bin/sh"; args = [ "-c" "echo shared > $out" ]; };
+          using = name: derivation { inherit name system shared; builder = "/bin/sh"; args = [ "-c" "cat $shared > $out" ]; };
+        in { a = using "a"; b = using "b"; };
+    }"#,
+    );
+    let dep_temp = g.s.mkdtemp();
+    let (dep_planned, dep_out, _) = run_plan_step(
+        &g,
+        &d_dep,
+        &dep_temp,
+        &[("LEGS", "2"), ("CAN_SHARE_COLD", "true")],
+    );
+    assert_eq!(dep_planned.code, 0, "{}", dep_planned.said());
+    assert_eq!(dep_out["shared-count"], "1", "{dep_out:?}");
+    let res2 = run_legs_and_join_without_shared(&g, &d_dep, &dep_temp, &dep_out, &["1", "2"]);
+    assert_eq!(res2["result"], "pass");
+    assert_eq!(res2["shared_cold"].as_array().unwrap().len(), 1);
 }

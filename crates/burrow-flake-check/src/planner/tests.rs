@@ -63,6 +63,7 @@ fn base_inputs(
         system: "x86_64-linux".to_owned(),
         eval_apart: true,
         max_legs,
+        share_cold: true,
         store: StoreInfo {
             store_dir: "/nix/store".to_owned(),
             build_store: Some("https://builds.example/builds".to_owned()),
@@ -732,4 +733,63 @@ fn multi_output_check_split_between_local_and_build_store_is_mixed_not_substitut
         check.built_by.as_deref(),
         Some("https://github.com/owner/repo/actions/runs/77")
     );
+}
+
+#[test]
+fn no_shared_cold_assigns_every_build_check_to_a_leg() {
+    let shared_dep = node("shared-dep", &[]);
+    let alias_drv = drv("alias-check");
+    let graph: BTreeMap<_, _> = [
+        shared_dep,
+        node("a", &["shared-dep"]),
+        node("b", &["shared-dep"]),
+        node("alias-check", &[]),
+    ]
+    .into_iter()
+    .collect();
+    let mut facts = StoreFacts::default();
+    for name in ["shared-dep", "a", "b", "alias-check"] {
+        facts.cold_drvs.insert(drv(name));
+    }
+    let outputs = vec![
+        check_out("a", 10),
+        check_out("b", 12),
+        EvaluatedOutput {
+            what: "checks.x86_64-linux.alias1".to_owned(),
+            check: true,
+            name: Some("alias1".to_owned()),
+            nixos: false,
+            drv: Some(alias_drv.clone()),
+            eval_ms: 5,
+        },
+        EvaluatedOutput {
+            what: "checks.x86_64-linux.alias2".to_owned(),
+            check: true,
+            name: Some("alias2".to_owned()),
+            nixos: false,
+            drv: Some(alias_drv),
+            eval_ms: 5,
+        },
+    ];
+
+    let mut inputs = base_inputs(outputs, graph, facts, 4);
+    inputs.share_cold = false;
+    let plan = compute_plan(inputs).unwrap();
+
+    assert!(plan.shared_cold.is_empty());
+    assert_eq!(plan.summary.shared_cold_drvs, 0);
+    assert_eq!(plan.summary.checks_to_build, 4);
+    assert_eq!(plan.summary.leg_derivations_to_build, 4);
+    for c in &plan.checks {
+        assert_eq!(c.status, CheckStatus::Build);
+        assert!(c.shared_cold_drvs.is_empty(), "{}", c.name);
+        assert!(c.assigned_leg.is_some(), "{}", c.name);
+    }
+
+    let opts = parse_args(&["--no-shared-cold".to_owned()], |_| None)
+        .unwrap()
+        .unwrap();
+    assert!(!opts.share_cold);
+    let default_opts = parse_args(&[], |_| None).unwrap().unwrap();
+    assert!(default_opts.share_cold);
 }

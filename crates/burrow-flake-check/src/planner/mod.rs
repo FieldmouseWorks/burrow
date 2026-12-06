@@ -174,6 +174,7 @@ pub struct PlanOptions {
     pub flake: PathBuf,
     pub system: Option<String>,
     pub max_legs: usize,
+    pub share_cold: bool,
     pub skip: BTreeSet<String>,
     pub build_store: Option<String>,
     pub build_store_key: Option<String>,
@@ -269,6 +270,7 @@ struct CliOverrides {
     flake: PathBuf,
     system: Option<String>,
     max_legs: Option<usize>,
+    no_shared_cold: bool,
     skip: Vec<String>,
     skip_seen: bool,
     build_store: Option<String>,
@@ -306,6 +308,7 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
                 let v = next(&mut i, "--max-legs")?;
                 cli.max_legs = Some(parse_max_legs(&v, "--max-legs")?);
             }
+            "--no-shared-cold" => cli.no_shared_cold = true,
             "--skip" => {
                 cli.skip_seen = true;
                 cli.skip.push(next(&mut i, "--skip")?);
@@ -405,6 +408,7 @@ where
         flake: cli.flake,
         system: cli.system,
         max_legs,
+        share_cold: !cli.no_shared_cold,
         skip,
         build_store,
         build_store_key,
@@ -427,6 +431,7 @@ Options:
   --flake <PATH>            Flake directory (default: .)
   --system <SYSTEM>         Target Nix system (default: nix config show system)
   --max-legs <N>            Maximum legs to emit (default: BURROW_MAX_LEGS, LEGS, or 12)
+  --no-shared-cold          Do not extract shared cold derivations for prebuilding
   --skip <NAMES>            Space-separated check names to skip (default: SKIP)
   --build-store <URL>       Build store URL (default: BUILDS_SUBSTITUTER or BUILDS)
   --build-store-key <KEY>   Build store public key (default: BURROW_BUILDS_PUBLIC_KEY)
