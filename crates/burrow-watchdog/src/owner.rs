@@ -177,10 +177,21 @@ fn render(cfg: &Config, item: &NoticeItem) -> (String, String) {
     (title, body)
 }
 
-fn repo_paused(cfg: &Config, repo: &str) -> bool {
-    cfg.settings
-        .as_ref()
-        .is_some_and(|s| !s.allows(repo).unwrap_or(false))
+enum RepoAdmission {
+    Allowed,
+    Paused,
+    Unreadable(String),
+}
+
+fn repo_admission(cfg: &Config, repo: &str) -> RepoAdmission {
+    let Some(settings) = &cfg.settings else {
+        return RepoAdmission::Allowed;
+    };
+    match settings.allows(repo) {
+        Ok(true) => RepoAdmission::Allowed,
+        Ok(false) => RepoAdmission::Paused,
+        Err(e) => RepoAdmission::Unreadable(e),
+    }
 }
 
 /// Reconcile active owner notices from `cfg.owner_notices` against durable
@@ -193,8 +204,8 @@ pub fn sync(
     state: &mut State,
     now: f64,
 ) -> (Vec<[String; 3]>, Vec<f64>) {
-    let (active, unreadable) = collect_active(cfg);
-    let mut wakes = reconcile_cleared(cfg, world, state, &active, &unreadable, now);
+    let (active, preserve) = collect_active(cfg);
+    let mut wakes = reconcile_cleared(cfg, world, state, &active, &preserve, now);
     for (id, (source, item)) in active {
         if let Some(wake) = publish_one(cfg, world, state, id, source, item, now) {
             wakes.push(wake);
@@ -212,26 +223,40 @@ pub fn sync(
 
 fn collect_active(cfg: &Config) -> (BTreeMap<String, (String, NoticeItem)>, BTreeSet<String>) {
     let mut active = BTreeMap::new();
-    let mut unreadable = BTreeSet::new();
+    let mut preserve = BTreeSet::new();
     for (source, path) in &cfg.owner_notices {
         match read_file(path) {
-            ReadFile::Missing => {}
+            ReadFile::Missing => {
+                // Non-authoritative for clearing: cold start has no tracked
+                // notices, while a temporary absence after tracking preserves
+                // open alerts until a valid file explicitly reports them gone.
+                preserve.insert(source.clone());
+            }
             ReadFile::Unreadable(e) => {
                 println!("owner notices unread, keeping existing state: {e}");
-                unreadable.insert(source.clone());
+                preserve.insert(source.clone());
             }
             ReadFile::Ok(items) => {
                 for (key, item) in items {
-                    if repo_paused(cfg, &item.repo) {
-                        continue;
+                    match repo_admission(cfg, &item.repo) {
+                        RepoAdmission::Allowed => {
+                            let id = format!("{source}\t{key}");
+                            active.insert(id, (source.clone(), item));
+                        }
+                        RepoAdmission::Paused => {}
+                        RepoAdmission::Unreadable(e) => {
+                            println!(
+                                "owner notices: settings unread for {}, keeping existing state: {e}",
+                                item.repo
+                            );
+                            preserve.insert(source.clone());
+                        }
                     }
-                    let id = format!("{source}\t{key}");
-                    active.insert(id, (source.clone(), item));
                 }
             }
         }
     }
-    (active, unreadable)
+    (active, preserve)
 }
 
 fn reconcile_cleared(
@@ -239,13 +264,13 @@ fn reconcile_cleared(
     world: &dyn World,
     state: &mut State,
     active: &BTreeMap<String, (String, NoticeItem)>,
-    unreadable: &BTreeSet<String>,
+    preserve: &BTreeSet<String>,
     now: f64,
 ) -> Vec<f64> {
     let gone: Vec<String> = state
         .owner_notices
         .iter()
-        .filter(|(id, tr)| !unreadable.contains(&tr.source) && !active.contains_key(*id))
+        .filter(|(id, tr)| !preserve.contains(&tr.source) && !active.contains_key(*id))
         .map(|(id, _)| id.clone())
         .collect();
     for id in gone {

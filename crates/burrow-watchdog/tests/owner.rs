@@ -407,3 +407,71 @@ fn cleared_notified_notice_retains_close_while_notify_disabled_and_closes_when_r
     assert_eq!(m.opened(), 0);
     assert!(m.state().closing_owner_notices.is_empty());
 }
+
+#[test]
+fn missing_notice_file_is_harmless_at_cold_start_and_preserves_prior_alerts() {
+    let (mut m, path) = machine();
+    m.cfg.sources.clear();
+
+    // (a) Cold start with configured file absent: harmless, zero alerts, no wake.
+    assert!(!path.exists());
+    let (wake, _) = m.run(T);
+    assert_eq!(wake, None);
+    assert!(m.notices().is_empty());
+    assert_eq!(m.opened(), 0);
+    assert!(m.owner_digest().is_empty());
+    assert!(m.state().owner_notices.is_empty());
+
+    // Track an active owner notice.
+    let key = "door:r2:sam/r#55:fedcba9876543210";
+    let id = format!("conary-flow\t{key}");
+    write_notices(
+        &path,
+        json!({
+            key: {
+                "key": key,
+                "repo": "sam/r",
+                "pr": 55,
+                "kind": "r2",
+                "since": T - H,
+                "what": "PR #55 in sam/r",
+                "link": "https://github.com/sam/r/pull/55",
+                "why": "R2: a person must decide before it lands"
+            }
+        }),
+        T + 30.0,
+    );
+    m.run(T + 30.0);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+    assert!(m.state().owner_notices.contains_key(&id));
+
+    // (b) Removing the configured file after tracking preserves the alert and
+    // sends no close.
+    fs::remove_file(&path).unwrap();
+    let (wake, _) = m.run(T + 60.0);
+    assert_eq!(wake, None);
+    assert_eq!(
+        m.notices().len(),
+        1,
+        "missing file must not trigger notify close"
+    );
+    assert_eq!(m.opened(), 1);
+    assert!(m.state().owner_notices.contains_key(&id));
+    assert!(m.state().closing_owner_notices.is_empty());
+    assert_eq!(m.owner_digest().len(), 1);
+
+    // (c) Writing back a valid file with empty `notices` cleanly closes and
+    // removes the tracked alert.
+    write_notices(&path, json!({}), T + 120.0);
+    let (wake, _) = m.run(T + 120.0);
+    assert_eq!(wake, None);
+    let sent = m.notices();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1][0], "close");
+    assert_eq!(sent[1][1], notify_key("conary-flow", key));
+    assert_eq!(m.opened(), 0);
+    assert!(m.state().owner_notices.is_empty());
+    assert!(m.state().closing_owner_notices.is_empty());
+    assert!(m.owner_digest().is_empty());
+}
