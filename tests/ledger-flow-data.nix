@@ -112,6 +112,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { config, lib, ... }: let ledger = config.burrow.ledger; in {
     imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.ledger = {
       enable = true;
       package = cn;
@@ -122,7 +123,6 @@ pkgs.testers.runNixOSTest {
       door = {
         enable = true;
         repo = "sam/homelab";
-        authors = [ { login = "sam"; id = 1; } ];
       };
     };
     burrow.events.enable = lib.mkForce false;

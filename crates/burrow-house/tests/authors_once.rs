@@ -142,6 +142,106 @@ fn rejects_second_canonical_option_outside_common() {
 }
 
 #[test]
+fn rejects_repeated_canonical_declarations_in_common_nix() {
+    // 1. Two direct `options.burrow.authors` declarations across imported modules in common.nix.
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "modules/common.nix",
+        r#"inputs: {
+          imports = [
+            ({ lib, ... }: {
+              options.burrow.authors = lib.mkOption {
+                type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
+                default = [ ];
+              };
+            })
+            ({ lib, ... }: {
+              options.burrow.authors = lib.mkOption {
+                type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
+                default = [ ];
+              };
+            })
+          ];
+        }"#,
+    );
+    let report = check_tree(dir.path(), &Options::default()).unwrap();
+    assert!(
+        report.findings.iter().any(|f| {
+            f.path == "modules/common.nix"
+                && f.kind == Kind::DuplicateOption
+                && f.detail.contains("repeated declaration of burrow.authors")
+                && f.detail.contains("first declared at line 4")
+        }),
+        "expected repeated canonical finding, got {:?}",
+        report.findings
+    );
+
+    // 2. Quoted attribute alias (`"authors"`) and let-bound mkOption / helper alias in common.nix.
+    let alias_cases = [
+        (
+            "quoted second declaration",
+            r#"inputs: {
+              imports = [
+                ({ lib, ... }: { options.burrow.authors = lib.mkOption { default = [ ]; }; })
+                ({ lib, ... }: { options.burrow."authors" = lib.mkOption { default = [ ]; }; })
+              ];
+            }"#,
+        ),
+        (
+            "let-bound mkOption alias",
+            r#"inputs: {
+              imports = [
+                ({ lib, ... }:
+                let
+                  authorsOpt = lib.mkOption { default = [ ]; };
+                in {
+                  options.burrow.authors = lib.mkOption { default = [ ]; };
+                  options.burrow."authors" = authorsOpt;
+                })
+              ];
+            }"#,
+        ),
+        (
+            "helper call repeat",
+            r#"inputs: {
+              imports = [
+                ({ lib, ... }: { options.burrow.authors = lib.mkOption { default = [ ]; }; })
+                ({ lib, ... }: { options.burrow.authors = mkAuthorsOption lib; })
+              ];
+            }"#,
+        ),
+    ];
+    for (label, src) in alias_cases {
+        let findings = check_nix("modules/common.nix", src);
+        assert!(
+            findings.iter().any(|f| {
+                f.kind == Kind::DuplicateOption
+                    && f.detail.contains("repeated declaration of burrow.authors")
+            }),
+            "{label}: expected DuplicateOption, got {findings:?}"
+        );
+    }
+
+    // 3. Repeated declaration of an exempted non-door option also fails.
+    let repeated_exempt = check_nix(
+        "modules/autoland.nix",
+        r#"{ lib, ... }: {
+          options.burrow.autoland.authors = lib.mkOption { default = [ ]; };
+          options.burrow.autoland."authors" = lib.mkOption { default = [ ]; };
+        }"#,
+    );
+    assert!(
+        repeated_exempt.iter().any(|f| {
+            f.kind == Kind::DuplicateOption
+                && f.detail
+                    .contains("repeated declaration of burrow.autoland.authors")
+        }),
+        "got {repeated_exempt:?}"
+    );
+}
+
+#[test]
 fn catches_quoted_commented_and_indirect_github_author_options() {
     let quoted = check_nix(
         "modules/door.nix",
