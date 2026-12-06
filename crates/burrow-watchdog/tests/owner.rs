@@ -348,3 +348,62 @@ fn notice_recorded_with_notify_disabled_delivers_once_when_notifier_enabled() {
     assert_eq!(m.notices().len(), 1);
     assert_eq!(m.opened(), 1);
 }
+
+#[test]
+fn cleared_notified_notice_retains_close_while_notify_disabled_and_closes_when_reenabled() {
+    let (mut m, path) = machine();
+    m.cfg.sources.clear();
+    let key = "door:judge:sam/r#44:abcdef0123456789";
+    let id = format!("conary-flow\t{key}");
+    let notice = json!({
+        key: {
+            "key": key,
+            "repo": "sam/r",
+            "pr": 44,
+            "kind": "judge",
+            "since": T - H,
+            "what": "PR #44 in sam/r",
+            "link": "https://github.com/sam/r/pull/44",
+            "why": "The judge sent it to the owner"
+        }
+    });
+
+    // Step 1: notice delivered with `cfg.notify` enabled (`told = Some(T)`).
+    write_notices(&path, notice.clone(), T);
+    m.run(T);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+    assert_eq!(m.state().owner_notices[&id].told, Some(T));
+
+    // Step 2: disable `cfg.notify` and clear source -> retained in
+    // `closing_owner_notices`, no close attempted yet, no retry wake.
+    let notifier = std::mem::take(&mut m.cfg.notify);
+    write_notices(&path, json!({}), T + 60.0);
+    let (wake, _) = m.run(T + 60.0);
+    assert_eq!(wake, None);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+    assert!(m.state().owner_notices.is_empty());
+    assert!(m.state().closing_owner_notices.contains_key(&id));
+
+    // Reappearing and clearing again while still disabled must not lose the
+    // pending close either.
+    write_notices(&path, notice, T + 90.0);
+    m.run(T + 90.0);
+    assert_eq!(m.state().owner_notices[&id].told, Some(T));
+    write_notices(&path, json!({}), T + 120.0);
+    m.run(T + 120.0);
+    assert!(m.state().closing_owner_notices.contains_key(&id));
+    assert_eq!(m.notices().len(), 1);
+
+    // Step 3: re-enable `cfg.notify` -> closes once and empties pending closes.
+    m.cfg.notify = notifier;
+    let (wake, _) = m.run(T + 180.0);
+    assert_eq!(wake, None);
+    let sent = m.notices();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1][0], "close");
+    assert_eq!(sent[1][1], notify_key("conary-flow", key));
+    assert_eq!(m.opened(), 0);
+    assert!(m.state().closing_owner_notices.is_empty());
+}

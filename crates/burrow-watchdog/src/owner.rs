@@ -251,7 +251,7 @@ fn reconcile_cleared(
     for id in gone {
         let tr = state.owner_notices.remove(&id).expect("tracked notice");
         println!("owner notice cleared: {} ({})", tr.item.what, tr.item.kind);
-        if tr.told.is_some() && !cfg.notify.is_empty() {
+        if tr.told.is_some() {
             state.closing_owner_notices.insert(id, tr);
         }
     }
@@ -266,25 +266,29 @@ fn reconcile_cleared(
             .closing_owner_notices
             .remove(&id)
             .expect("closing notice");
-        // A prior close may have taken effect before the notice reappeared:
-        // force `publish_one` to re-confirm delivery via `notify ensure`.
-        tr.told = None;
+        // When a notifier is active, a prior close attempt may have partially
+        // completed before the notice reappeared: clear `told` so `publish_one`
+        // immediately re-confirms via `notify ensure`. When notifications are
+        // disabled, preserve `told` so a subsequent clear still retains the
+        // pending close until a notifier is re-enabled.
+        if !cfg.notify.is_empty() {
+            tr.told = None;
+        }
         tr.confirmed = false;
         state.owner_notices.insert(id, tr);
     }
     let mut wakes = Vec::new();
-    state.closing_owner_notices.retain(|_, tr| {
-        if cfg.notify.is_empty() {
-            return false;
-        }
-        let nkey = notify_key(&tr.source, &tr.key);
-        world.notify(&["close", &nkey, "Cleared."]);
-        let still_open = world.notify(&["pending", &nkey]) != Some(1);
-        if still_open {
-            wakes.push(now + RENOTIFY);
-        }
-        still_open
-    });
+    if !cfg.notify.is_empty() {
+        state.closing_owner_notices.retain(|_, tr| {
+            let nkey = notify_key(&tr.source, &tr.key);
+            world.notify(&["close", &nkey, "Cleared."]);
+            let still_open = world.notify(&["pending", &nkey]) != Some(1);
+            if still_open {
+                wakes.push(now + RENOTIFY);
+            }
+            still_open
+        });
+    }
     wakes
 }
 
