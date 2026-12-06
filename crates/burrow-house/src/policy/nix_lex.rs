@@ -19,6 +19,8 @@ pub(crate) enum TokKind {
     InterpStr(Vec<InterpPart>),
     /// Unquoted dynamic attribute interpolation (`${expr}` in attrpaths).
     DynAttr(Vec<Tok>),
+    /// Sentinel emitted when nested `${...}` interpolation depth exceeds the cap.
+    DepthOverflow,
     Punct(char),
 }
 
@@ -121,7 +123,10 @@ pub(crate) fn tokenize(src: &str) -> Vec<Tok> {
 
 fn tokenize_from(src: &str, start_line: usize, depth: usize) -> Vec<Tok> {
     if depth > 16 {
-        return Vec::new();
+        return vec![Tok {
+            kind: TokKind::DepthOverflow,
+            line: start_line,
+        }];
     }
     let b = src.as_bytes();
     let mut tokens = Vec::new();
@@ -211,7 +216,7 @@ fn tokenize_from(src: &str, start_line: usize, depth: usize) -> Vec<Tok> {
         let c = ch as char;
         if matches!(
             c,
-            '{' | '}' | '[' | ']' | '(' | ')' | '=' | ';' | '.' | ':' | ',' | '@' | '+'
+            '{' | '}' | '[' | ']' | '(' | ')' | '=' | ';' | '.' | ':' | ',' | '@' | '+' | '?'
         ) {
             tokens.push(Tok {
                 kind: TokKind::Punct(c),

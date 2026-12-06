@@ -241,8 +241,8 @@ fn block_selects_engine<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 {
-        return false;
+    if depth > 16 {
+        return engine_context;
     }
     for (i, tok) in slice.iter().enumerate() {
         if tok.is_ident("Engine")
@@ -551,8 +551,8 @@ pub(crate) fn slice_contains_engine_fallback_value<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 {
-        return false;
+    if depth > 16 {
+        return allow_any_name;
     }
     if allow_any_name && rhs_pins_engine(tokens, slice_start, slice, visited, depth) {
         return true;

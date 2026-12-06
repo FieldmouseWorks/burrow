@@ -218,6 +218,48 @@ pub(crate) fn eval_role_record_ident<'a>(
     false
 }
 
+/// Collect `param ? default` bindings from an attrset-lambda parameter header.
+pub(crate) fn collect_lambda_param_defaults<'a>(
+    inside: &'a [Tok],
+    env: &mut Vec<(&'a str, Binding<'a>)>,
+) {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < inside.len() {
+        match inside[i].kind {
+            TokKind::Punct('(' | '{' | '[') => {
+                depth += 1;
+                i += 1;
+            }
+            TokKind::Punct(')' | '}' | ']') => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            TokKind::Ident(ref name)
+                if depth == 0 && inside.get(i + 1).is_some_and(|t| t.is_punct('?')) =>
+            {
+                let start = i + 2;
+                let mut end = start;
+                let mut d = 0usize;
+                while end < inside.len() {
+                    match inside[end].kind {
+                        TokKind::Punct('(' | '{' | '[') => d += 1,
+                        TokKind::Punct(')' | '}' | ']') => d = d.saturating_sub(1),
+                        TokKind::Punct(',') if d == 0 => break,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if end > start {
+                    env.push((name.as_str(), Binding::Expr(&inside[start..end])));
+                }
+                i = (end + 1).min(inside.len());
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// Fail-closed evaluator for a Nix scalar policy-target RHS expression.
 pub(crate) fn eval_policy_rhs<'a>(
     expr: &'a [Tok],
@@ -226,7 +268,11 @@ pub(crate) fn eval_policy_rhs<'a>(
     depth: usize,
     out: &mut Vec<PolicyValue>,
 ) {
-    if depth > 16 || expr.is_empty() {
+    if expr.is_empty() {
+        return;
+    }
+    if depth > 16 {
+        out.push(PolicyValue::Unresolved(expr[0].line));
         return;
     }
     let expr = unwrap_nix_wrappers(expr);
@@ -536,7 +582,11 @@ pub(crate) fn eval_selected_values<'a>(
     depth: usize,
     out: &mut Vec<PolicyValue>,
 ) {
-    if depth > 16 || src.is_empty() {
+    if src.is_empty() {
+        return;
+    }
+    if depth > 16 {
+        out.push(PolicyValue::Unresolved(src[0].line));
         return;
     }
     let Some((&first_attr, _)) = attrs.split_first() else {

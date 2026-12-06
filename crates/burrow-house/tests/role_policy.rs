@@ -1601,3 +1601,104 @@ fn scans_dot_prefixed_source_files_and_subdirs_while_ignoring_metadata_dirs() {
         );
     }
 }
+
+/// Regression: hitting the expression/lexer depth limit in Nix or Rust policy
+/// targets must fail closed rather than silently reporting clean.
+#[test]
+fn fails_closed_when_policy_evaluation_hits_depth_limit() {
+    let mut deep_if = "\"local-provider\"".to_owned();
+    for _ in 0..18 {
+        deep_if = format!("(if cond then null else {deep_if})");
+    }
+    let nix_deep_if =
+        format!("{{ cond, ... }}: {{ burrow.proj.roles.judge.engine = {deep_if}; }}\n");
+    let f1 = policy::check_nix("modules/deep_if.nix", &nix_deep_if);
+    assert!(
+        f1.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected fail-closed role engine finding on 18 nested ifs, got: {f1:?}"
+    );
+
+    let mut deep_interp = "\"budget\"".to_owned();
+    for _ in 0..18 {
+        deep_interp = format!("\"${{{deep_interp}}}\"");
+    }
+    let nix_deep_interp = format!("{{ ... }}: {{ burrow.claude.effort = {deep_interp}; }}\n");
+    let f2 = policy::check_nix("modules/deep_interp.nix", &nix_deep_interp);
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected fail-closed effort finding on 18 nested interpolations, got: {f2:?}"
+    );
+
+    let mut rust_deep = "Some(\"budget\".into())".to_owned();
+    for _ in 0..18 {
+        rust_deep = format!("if c {{ None }} else {{ {rust_deep} }}");
+    }
+    let rust_src =
+        format!("fn f(c: bool, choice: &mut Choice) {{ choice.effort = {rust_deep}; }}\n");
+    let f3 = policy::check_rust("src/deep_if.rs", &rust_src);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected fail-closed Rust effort finding on 18 nested ifs, got: {f3:?}"
+    );
+}
+
+/// Regression: unresolved leading dynamic Nix path segments (with or without
+/// lambda default parameters) must preserve AI/role policy context while
+/// non-policy OS namespaces stay clean.
+#[test]
+fn preserves_policy_context_for_unresolved_leading_nix_path_segments() {
+    let with_default = r#"
+{ prefix ? "burrow", ... }: {
+  ${prefix}.roles.judge.engine = "local-provider";
+}
+"#;
+    let f1 = policy::check_nix("modules/leading_default.nix", with_default);
+    assert!(
+        f1.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected role engine override via default-bound leading prefix, got: {f1:?}"
+    );
+
+    let opaque_leading = r#"
+{ ns, k, ... }: {
+  ${ns}.roles.judge.engine = "local-provider";
+  ${ns}.claude.effort = "budget";
+  ${ns}.model = "fast-tier";
+  burrow.proj.${k}.judge.engine = "local-provider";
+}
+"#;
+    let f2 = policy::check_nix("modules/leading_opaque.nix", opaque_leading);
+    assert_eq!(
+        f2.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count(),
+        2,
+        "expected 2 role engine overrides for dynamic root & roles segments, got: {f2:?}"
+    );
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin under dynamic root segment, got: {f2:?}"
+    );
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected model pin under dynamic root segment, got: {f2:?}"
+    );
+
+    let default_effort = r#"
+{ effort ? "budget", ... }: {
+  burrow.claude.effort = effort;
+}
+"#;
+    let f3 = policy::check_nix("modules/default_effort_param.nix", default_effort);
+    assert!(
+        f3.iter().any(|x| x.kind == Kind::HardcodedEffortPin),
+        "expected effort pin via lambda default parameter, got: {f3:?}"
+    );
+
+    let clean_os = r#"
+{ account, ... }: {
+  systemd.user.services."${account}".model = "unrelated";
+  hardware.sound.model = "alc295";
+}
+"#;
+    assert_eq!(policy::check_nix("modules/clean_os.nix", clean_os), vec![]);
+}

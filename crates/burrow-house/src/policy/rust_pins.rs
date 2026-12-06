@@ -303,8 +303,11 @@ fn rhs_pins_effort<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 || rhs.is_empty() {
+    if rhs.is_empty() {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
     if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_effort) {
@@ -358,8 +361,11 @@ fn rhs_pins_some_model<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 || rhs.is_empty() {
+    if rhs.is_empty() {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
     if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_some_model)
@@ -388,8 +394,11 @@ fn rhs_pins_model<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 || rhs.is_empty() {
+    if rhs.is_empty() {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
     if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_model) {
@@ -434,8 +443,11 @@ pub(crate) fn rhs_pins_engine<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 || rhs.is_empty() {
+    if rhs.is_empty() {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
     if let Some(res) = eval_structured(tokens, rhs_start, rhs, visited, depth, rhs_pins_engine) {

@@ -176,8 +176,11 @@ pub(crate) fn block_expr_matches<'a>(
     depth: usize,
     pred: RhsPred,
 ) -> bool {
-    if depth > 8 || body.is_empty() {
+    if body.is_empty() {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     if scan_returns(tokens, body_start, body, visited, depth, pred) {
         return true;
@@ -544,7 +547,7 @@ pub(crate) fn rhs_calls_role_helper<'a>(
     visited: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth > 8 || rhs.is_empty() {
+    if depth > 16 || rhs.is_empty() {
         return false;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);

@@ -11,9 +11,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::nix_eval::{
-    AttrSegment, Binding, PolicyValue, collect_let_bindings, eval_policy_rhs,
-    eval_role_record_ident, eval_selected_values, format_attr_path, is_attrset_builder_call,
-    is_attrset_record_rhs, parse_attrpath_eq, unwrap_mk_option, unwrap_nix_wrappers,
+    AttrSegment, Binding, PolicyValue, collect_lambda_param_defaults, collect_let_bindings,
+    eval_policy_rhs, eval_role_record_ident, eval_selected_values, format_attr_path,
+    is_attrset_builder_call, is_attrset_record_rhs, parse_attrpath_eq, unwrap_mk_option,
+    unwrap_nix_wrappers,
 };
 use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
@@ -131,8 +132,17 @@ fn walk_expr<'a>(
             && let Some(close) = find_matching(tokens, i, '{', '}')
         {
             if is_lambda_params(tokens, close) {
-                i = close + 1;
-                continue;
+                let mut next_env = env.to_vec();
+                collect_lambda_param_defaults(&tokens[i + 1..close], &mut next_env);
+                let mut after = close + 1;
+                if tokens.get(after).is_some_and(|t| t.is_punct('@')) {
+                    after += 2;
+                }
+                if tokens.get(after).is_some_and(|t| t.is_punct(':')) {
+                    after += 1;
+                }
+                walk_expr(path, &tokens[after..], scope, in_option_doc, &next_env, out);
+                return;
             }
             walk_bindings(path, &tokens[i + 1..close], scope, env, out);
             i = close + 1;
@@ -312,11 +322,8 @@ fn is_role_map_target(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegme
         && in_ai_context(&full_path[..full_path.len() - 1])
 }
 
-fn is_dynamic_policy_leaf(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
-    if scope.is_mk_option() || !leaf.is_dynamic() || full_path.len() < 2 {
-        return false;
-    }
-    let mut trimmed = &full_path[..full_path.len() - 1];
+fn is_non_policy_root(path: &[AttrSegment]) -> bool {
+    let mut trimmed = path;
     while let Some(first) = trimmed.first().and_then(AttrSegment::as_static) {
         if matches!(first, "config" | "options" | "services") {
             trimmed = &trimmed[1..];
@@ -324,7 +331,7 @@ fn is_dynamic_policy_leaf(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrS
             break;
         }
     }
-    if trimmed
+    trimmed
         .first()
         .and_then(AttrSegment::as_static)
         .is_some_and(|s| {
@@ -337,12 +344,25 @@ fn is_dynamic_policy_leaf(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrS
                     | "boot"
                     | "hardware"
                     | "programs"
+                    | "fileSystems"
+                    | "security"
+                    | "fonts"
+                    | "i18n"
+                    | "time"
+                    | "nix"
+                    | "nixpkgs"
+                    | "pkgs"
+                    | "inputs"
             )
         })
-    {
+}
+
+fn is_dynamic_policy_leaf(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
+    if scope.is_mk_option() || !leaf.is_dynamic() || full_path.len() < 2 {
         return false;
     }
-    in_ai_context(trimmed)
+    let prefix = &full_path[..full_path.len() - 1];
+    !is_non_policy_root(prefix) && in_ai_context(prefix)
 }
 
 fn is_scalar_policy_target(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
@@ -584,46 +604,55 @@ fn is_default_model_attr(name: &str) -> bool {
 }
 
 fn in_ai_context(path: &[AttrSegment]) -> bool {
+    if is_non_policy_root(path) {
+        return false;
+    }
     path.iter().any(|seg| {
-        seg.as_static().is_some_and(|s| {
-            matches!(
-                s,
-                "burrow"
-                    | "claude"
-                    | "codex"
-                    | "antigravity"
-                    | "engines"
-                    | "engine"
-                    | "plugin"
-                    | "plugins"
-                    | "reviewer"
-                    | "reviewers"
-                    | "judge"
-                    | "proj"
-                    | "autoland"
-                    | "extraSettings"
-                    | "managed"
-                    | "roles"
-                    | "models"
-                    | "routing"
-            )
-        })
+        seg.is_dynamic()
+            || seg.as_static().is_some_and(|s| {
+                matches!(
+                    s,
+                    "burrow"
+                        | "claude"
+                        | "codex"
+                        | "antigravity"
+                        | "engines"
+                        | "engine"
+                        | "plugin"
+                        | "plugins"
+                        | "reviewer"
+                        | "reviewers"
+                        | "judge"
+                        | "proj"
+                        | "autoland"
+                        | "extraSettings"
+                        | "managed"
+                        | "roles"
+                        | "models"
+                        | "routing"
+                )
+            })
     })
 }
 
 fn is_role_engine_path(full_path: &[AttrSegment]) -> bool {
-    let Some(roles_pos) = full_path.iter().position(|s| s.is_str("roles")) else {
-        return false;
-    };
-    if !in_ai_context(&full_path[..roles_pos]) {
-        return false;
+    if let Some(roles_pos) = full_path.iter().position(|s| s.is_str("roles")) {
+        if !in_ai_context(&full_path[..roles_pos]) {
+            return false;
+        }
+        let tail = &full_path[roles_pos + 1..];
+        return tail.len() == 1
+            || (tail.len() >= 2
+                && tail
+                    .last()
+                    .is_some_and(|s| s.is_str("engine") || s.is_dynamic()));
     }
-    let tail = &full_path[roles_pos + 1..];
-    tail.len() == 1
-        || (tail.len() >= 2
-            && tail
-                .last()
-                .is_some_and(|s| s.is_str("engine") || s.is_dynamic()))
+    full_path.len() >= 3
+        && full_path.last().is_some_and(|s| s.is_str("engine"))
+        && in_ai_context(&full_path[..full_path.len() - 1])
+        && full_path[..full_path.len() - 1]
+            .iter()
+            .any(AttrSegment::is_dynamic)
 }
 
 fn check_string_flags<'a>(

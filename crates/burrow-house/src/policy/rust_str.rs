@@ -18,8 +18,11 @@ pub(crate) fn eval_string_builder<'a>(
     pred: RhsPred,
     is_pinned_lit: fn(&str) -> bool,
 ) -> bool {
-    if depth > 8 || rhs.len() < 3 {
+    if rhs.len() < 3 {
         return false;
+    }
+    if depth > 16 {
+        return true;
     }
     if let Some((macro_name, args_start, args)) = unwrap_string_macro(start, rhs) {
         return eval_string_macro(
