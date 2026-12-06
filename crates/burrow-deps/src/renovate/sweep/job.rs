@@ -46,6 +46,59 @@ pub(super) fn key(repo: &str, handed: &[Handed]) -> String {
     )
 }
 
+/// What a PR's files held before a pass kept its handover in them.
+pub(super) type Was = ([PathBuf; 2], [Option<String>; 2]);
+
+/// The handover of `handed`, kept before its job starts: each PR's key
+/// (what it's handed for) and the handover's beside it ([`path`]), the
+/// handover's made from the PRs kept ([`key`]). One whose files can't be
+/// written is put back and complained of, and the rest are kept again
+/// under a key made from them alone, so no job is joined under a key that
+/// names a PR it wasn't told of. The PRs kept, what their files held
+/// before, the handover's key, and whether any couldn't be kept.
+pub(super) fn keep(
+    name: &str,
+    repo: &str,
+    handed: Vec<Handed>,
+) -> (Vec<Handed>, Vec<Was>, String, bool) {
+    let mut was: Vec<Was> = handed
+        .iter()
+        .map(|h| {
+            let files = [h.key.clone(), path(&h.key)];
+            let before = files.clone().map(|f| fs::read_to_string(f).ok());
+            (files, before)
+        })
+        .collect();
+    let mut kept = handed;
+    let mut broke = false;
+    loop {
+        let handover = key(repo, &kept);
+        let all = kept.len();
+        let mut i = 0;
+        while i < kept.len() {
+            let texts = [format!("{}\n", kept[i].want), format!("{handover}\n")];
+            match was[i]
+                .0
+                .iter()
+                .zip(&texts)
+                .try_for_each(|(f, t)| write(f, t))
+            {
+                Ok(()) => i += 1,
+                Err(Broke(why)) => {
+                    complain(&format!("{name}: {why}"));
+                    broke = true;
+                    kept.remove(i);
+                    let (files, before) = was.remove(i);
+                    put_back(name, &files, before);
+                }
+            }
+        }
+        if kept.len() == all {
+            return (kept, was, handover, broke);
+        }
+    }
+}
+
 impl Config {
     /// The job PR `key` was last handed to, if it's still at work
     /// (Lifecycle::at_work). One proj can't say about breaks the pass:

@@ -243,24 +243,9 @@ impl Config {
         // before its job starts, so a key that can't be kept hands nothing
         // over pass after pass; a job that doesn't start gives them back to
         // the next pass.
-        let handover = job::key(repo, &handed);
-        let mut kept = Vec::new();
-        let mut was = Vec::new();
-        for h in handed {
-            let files = [h.key.clone(), job::path(&h.key)];
-            let texts = [format!("{}\n", h.want), format!("{handover}\n")];
-            let before = files.clone().map(|f| fs::read_to_string(f).ok());
-            match files.iter().zip(&texts).try_for_each(|(f, t)| write(f, t)) {
-                Ok(()) => {
-                    kept.push(h);
-                    was.push((files, before));
-                }
-                Err(Broke(why)) => {
-                    complain(&format!("{}: {why}", self.name));
-                    pass.failed = true;
-                    job::put_back(&self.name, &files, before);
-                }
-            }
+        let (kept, was, handover, broke) = job::keep(&self.name, repo, handed);
+        if broke {
+            pass.failed = true;
         }
         if kept.is_empty() {
             return;
