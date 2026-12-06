@@ -56,9 +56,11 @@
 //!                             the meters and holds, and the N jobs most
 //!                             recently changed (15); --schema for its schema
 //! proj lifecycle ID           its state, then what it holds open, a line each
-//!                             (Job::lifecycle): ask, owner, await TARGET
+//!                             (Job::lifecycle): ask, owner, await TARGET,
 //!                             usage ENGINE RESET, released ENGINE RELEASE
-//!                             (epoch seconds, including release grace)
+//!                             (epoch seconds, including release grace);
+//!                             exits 3 for a job that's none (no folder, no
+//!                             kept line), 1 for one it can't read
 //! proj find KEY               the id of the job run --key KEY, once it has
 //!                             started a turn; nothing for none, and one
 //!                             that never started lets its key go

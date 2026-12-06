@@ -114,6 +114,55 @@ fn a_problem_gets_one_pipeline_job_while_its_at_work() {
     );
 }
 
+// A problem whose job proj can't say has ended stays its: the job may be
+// at work, so no run starts another beside it, whatever it says now, and
+// its record stays as it was. One proj says has ended, or is none (removed
+// by hand), goes to a fresh job.
+#[test]
+fn a_problem_stays_with_its_job_while_proj_cant_say_it_ended() {
+    let m = Machine::new();
+    let run = |prompt: &str| dispatch(&m.cfg, "build-main", &[], prompt);
+    assert_eq!(run("main doesn't build"), Some("homelab-1".into()));
+    let says = |rc: &str, said: Option<&str>| {
+        m.job_made(
+            "build-main",
+            SystemTime::now() - Duration::from_secs(7 * 3600),
+        );
+        fs::write(m.home("lifecycle-rc"), rc).unwrap();
+        match said {
+            Some(said) => fs::write(m.home("lifecycle-said"), said).unwrap(),
+            None => {
+                let _ = fs::remove_file(m.home("lifecycle-said"));
+            }
+        }
+    };
+    // It can't read the job (1), isn't asked right (2), can't run (126,
+    // 127), or says nothing.
+    for (rc, said) in [
+        ("1", None),
+        ("2", None),
+        ("126", None),
+        ("127", None),
+        ("0", None),
+        ("0", Some("\n")),
+    ] {
+        says(rc, said);
+        assert_eq!(run("main (moved) doesn't build"), None, "{rc} {said:?}");
+        assert_eq!(m.kept("proj.log").lines().count(), 1, "{rc} {said:?}");
+        assert_eq!(m.job("build-main"), Some("homelab-1".into()));
+    }
+    // Ended: the next is a fresh job, told the problem as it is now.
+    says("0", Some("done\n"));
+    assert_eq!(run("main (moved) doesn't build"), Some("homelab-2".into()));
+    // None, as proj says of a job removed by hand: likewise.
+    says(&NONE.to_string(), None);
+    assert_eq!(
+        run("main (moved again) doesn't build"),
+        Some("homelab-3".into())
+    );
+    assert_eq!(m.job("build-main"), Some("homelab-3".into()));
+}
+
 #[test]
 fn inputs_that_dont_build_are_one_job_a_set() {
     let m = Machine::new();

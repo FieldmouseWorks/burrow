@@ -355,7 +355,13 @@ impl Store {
 /// Job `id`'s kept line, when it's been pruned: what reads it once its
 /// folder is gone. Never asked while its folder is there, which wins.
 pub fn kept(cfg: &Config, id: &str) -> Option<Pruned> {
-    Store::new(cfg).latest(id).ok().flatten()
+    latest(cfg, id).ok().flatten()
+}
+
+/// [`kept`], or why the kept record can't be read: for what must tell a
+/// job with no line from one whose line it couldn't see.
+pub fn latest(cfg: &Config, id: &str) -> io::Result<Option<Pruned>> {
+    Store::new(cfg).latest(id)
 }
 
 /// Whether job `id` has been pruned: its folder gone and its line there.

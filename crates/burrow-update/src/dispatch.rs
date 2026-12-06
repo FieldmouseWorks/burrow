@@ -4,12 +4,13 @@
 //! It goes to a Claude job in the machine's own project, one per problem
 //! and what it's about (the inputs that don't build) while that job is at
 //! work, however long it waits for a slot: the job a run handed it to
-//! keeps it while it's at work (jobs/KEY, as `proj lifecycle` says), and
-//! proj keeps it under a key made from the problem and all it was started
-//! with, its prompt too (`proj run --key KEY --join`), so a run that starts
-//! it the same again (its record of it lost, say) joins it, and none is
-//! joined told it otherwise. A problem whose job has ended gets another, 6
-//! hours after the last run handed it on at the soonest.
+//! keeps it while it's at work (jobs/KEY, as `proj lifecycle` says) or
+//! proj can't say it has ended, and proj keeps it under a key made from
+//! the problem and all it was started with, its prompt too (`proj run
+//! --key KEY --join`), so a run that starts it the same again (its record
+//! of it lost, say) joins it, and none is joined told it otherwise. A
+//! problem whose job has ended, or is none, gets another, 6 hours after the
+//! last run handed it on at the soonest.
 //! Fixing what deploys everything is work on the pipeline itself (proj run
 //! --pipeline): it goes ahead of everyone's jobs, in the slot kept for it,
 //! never behind a project's long ones. proj counts the machine's flake as
@@ -21,7 +22,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-use burrow_process::lifecycle::Lifecycle;
+use burrow_process::lifecycle::{Lifecycle, NONE};
 
 use crate::Config;
 use crate::status::epoch;
@@ -32,12 +33,16 @@ const RECENT: Duration = Duration::from_secs(6 * 3600);
 
 /// `key`'s problem about `of` (none for the problem as a whole), said in
 /// `prompt`, handed to a job: its id, the one at work on it already when
-/// there is one, or nothing when a run handed it on recently or proj didn't
-/// take it (proj says why, in the journal). jobs/KEY keeps the id.
+/// there is one, or nothing when a run handed it on recently, proj can't
+/// say whether the job it was handed to has ended, or proj didn't take it
+/// (each said in the journal). jobs/KEY keeps the id.
 pub fn dispatch(cfg: &Config, key: &str, of: &[String], prompt: &str) -> Option<String> {
-    let id = handed(cfg, key)?;
-    if let Some(id) = id.filter(|id| at_work(cfg, id)) {
-        return Some(id);
+    if let Some(id) = handed(cfg, key)? {
+        match job(cfg, &id) {
+            Job::AtWork => return Some(id),
+            Job::Unknown => return None,
+            Job::EndedOrMissing => {}
+        }
     }
     let mut start = vec!["--pipeline", "--role", "update"];
     if let Some(app) = &cfg.app {
@@ -86,18 +91,52 @@ fn handed(cfg: &Config, key: &str) -> Option<Option<String>> {
     Some(Some(id.trim().to_owned()).filter(|id| !id.is_empty()))
 }
 
-/// Whether job `id` is still at work, as `proj lifecycle` says
-/// ([`Lifecycle::at_work`]): not when proj can't say of it at all (a job
-/// removed by hand is none), so one that's gone holds no problem off.
-fn at_work(cfg: &Config, id: &str) -> bool {
-    cfg.run_as_user("proj")
+/// What proj says of the job a run handed a problem to.
+#[derive(Debug, PartialEq)]
+enum Job {
+    /// Still at work ([`Lifecycle::at_work`]): the problem is its.
+    AtWork,
+    /// Ended, or none ([`NONE`]: removed by hand, say): the problem may go
+    /// to another.
+    EndedOrMissing,
+    /// Nothing proj could say (it failed, or said nothing): it may be at
+    /// work, so the problem stays its, and no other starts beside it.
+    Unknown,
+}
+
+/// What `proj lifecycle` says of job `id` ([`Job`]); what it couldn't, in
+/// the journal.
+fn job(cfg: &Config, id: &str) -> Job {
+    let out = match cfg
+        .run_as_user("proj")
         .args(["lifecycle", id])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| Lifecycle::parse(&String::from_utf8_lossy(&o.stdout)).at_work(None))
+    {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!(
+                "{}: proj lifecycle {id}: {e}; its problem stays its",
+                cfg.update
+            );
+            return Job::Unknown;
+        }
+    };
+    let said = Lifecycle::parse(&String::from_utf8_lossy(&out.stdout));
+    match out.status.code() {
+        Some(0) if said.state.is_some() && said.at_work(None) => Job::AtWork,
+        Some(0) if said.state.is_some() => Job::EndedOrMissing,
+        Some(code) if code == i32::from(NONE) => Job::EndedOrMissing,
+        _ => {
+            eprintln!(
+                "{}: proj lifecycle {id}: {}, saying {:?}; its problem stays its",
+                cfg.update,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Job::Unknown
+        }
+    }
 }
 
 /// What proj keeps `key`'s problem about `of` under, started as `start`
