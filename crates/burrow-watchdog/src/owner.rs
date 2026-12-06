@@ -302,7 +302,9 @@ fn publish_one(
     let entry = digest_entry(&item);
     let nkey = notify_key(&source, &item.key);
     let existing = state.owner_notices.get(&id);
-    if existing.is_some_and(|tr| tr.fingerprint == fp && tr.confirmed) {
+    if existing.is_some_and(|tr| {
+        tr.fingerprint == fp && (cfg.notify.is_empty() || (tr.confirmed && tr.told.is_some()))
+    }) {
         if let Some(tr) = state.owner_notices.get_mut(&id) {
             tr.item = item;
             tr.entry = entry;
@@ -318,7 +320,9 @@ fn publish_one(
         .unwrap_or((None, false));
     let mut wake = None;
     if cfg.notify.is_empty() {
-        confirmed = true;
+        // Keep unconfirmed while notifications are disabled so enabling a
+        // notifier in a later deployment delivers the active notice once.
+        confirmed = false;
     } else if retry_due {
         println!("owner notice ({}): {}", item.kind, item.what);
         let sent = world.notify(&["ensure", &nkey, &title, &body]);

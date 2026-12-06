@@ -283,3 +283,68 @@ fn malformed_single_notice_entry_fails_closed_and_retains_tracked_issues() {
     assert_eq!(m.opened(), 1);
     assert_eq!(m.state().owner_notices.len(), 1);
 }
+
+#[test]
+fn notice_recorded_with_notify_disabled_delivers_once_when_notifier_enabled() {
+    let (mut m, path) = machine();
+    m.cfg.sources.clear();
+    let notifier = std::mem::take(&mut m.cfg.notify);
+    assert!(!notifier.is_empty());
+
+    let key = "door:r2:sam/r#33:0123456789abcdef";
+    let id = format!("conary-flow\t{key}");
+    write_notices(
+        &path,
+        json!({
+            key: {
+                "key": key,
+                "repo": "sam/r",
+                "pr": 33,
+                "kind": "r2",
+                "since": T - H,
+                "what": "PR #33 in sam/r",
+                "link": "https://github.com/sam/r/pull/33",
+                "why": "R2: a person must decide before it lands"
+            }
+        }),
+        T,
+    );
+
+    // Pass 1 with `cfg.notify` empty: records the digest entry, sends no
+    // notification, and leaves `told = None` and `confirmed = false`.
+    let (wake, _) = m.run(T);
+    assert_eq!(
+        wake, None,
+        "disabled notifier must not schedule retry wakes"
+    );
+    assert!(m.notices().is_empty());
+    assert_eq!(m.opened(), 0);
+    assert_eq!(m.owner_digest().len(), 1);
+    let tr = &m.state().owner_notices[&id];
+    assert_eq!(tr.told, None);
+    assert!(!tr.confirmed);
+
+    // Repeat with `cfg.notify` still empty: stays recorded without churning.
+    m.run(T + 30.0);
+    assert!(m.notices().is_empty());
+    assert!(!m.state().owner_notices[&id].confirmed);
+
+    // Pass 2 with the same fingerprint after enabling `cfg.notify`: delivers
+    // once via `notify ensure`, confirms delivery, and keeps one open issue.
+    m.cfg.notify = notifier;
+    let (wake, _) = m.run(T + 60.0);
+    assert_eq!(wake, None);
+    let sent = m.notices();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0][0], "ensure");
+    assert_eq!(sent[0][1], notify_key("conary-flow", key));
+    assert_eq!(m.opened(), 1);
+    let tr = &m.state().owner_notices[&id];
+    assert_eq!(tr.told, Some(T + 60.0));
+    assert!(tr.confirmed);
+
+    // Pass 3 with the same fingerprint: does not re-send or duplicate.
+    m.run(T + 120.0);
+    assert_eq!(m.notices().len(), 1);
+    assert_eq!(m.opened(), 1);
+}
