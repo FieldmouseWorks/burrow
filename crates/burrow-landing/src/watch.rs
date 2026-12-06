@@ -215,7 +215,7 @@ where
 
     for pass in 0..MAX_PASSES {
         let before = input_fingerprint(cfg);
-        let (watch, notices) = match project(cfg, now) {
+        let (watch, notices, notices_authoritative) = match project_checked(cfg, now) {
             Ok(projected) => projected,
             Err(e) => {
                 // Retry if inputs mutated mid-read; fail closed immediately on
@@ -236,16 +236,20 @@ where
         let watch_changed = prev_watch
             .as_ref()
             .is_none_or(|old| old.items != watch.items);
-        let notices_changed = prev_notices
-            .as_ref()
-            .is_none_or(|old| old.notices != notices.notices);
+        let notices_changed = notices_authoritative
+            && prev_notices
+                .as_ref()
+                .is_none_or(|old| old.notices != notices.notices);
         any_watch_changed |= watch_changed;
         any_notices_changed |= notices_changed;
 
         // Always refresh `watch.json` so its `at` timestamp stays current for
-        // `staleMinutes` monitoring.
+        // `staleMinutes` monitoring and degraded-record stalls reach watchdog.
+        // Only write `owner-notices.json` when the projection is authoritative;
+        // if prior notices were missing while a PR record was unreadable, keep
+        // `owner-notices.json` absent so watchdog preserves prior alerts.
         write_public_json(&cfg.watch, &watch).map_err(WatchError::Permanent)?;
-        if notices_changed || !cfg.owner_notices.exists() {
+        if notices_authoritative && (notices_changed || !cfg.owner_notices.exists()) {
             write_public_json(&cfg.owner_notices, &notices).map_err(WatchError::Permanent)?;
         }
         last = Some((watch, notices));
@@ -283,6 +287,14 @@ where
 /// owner notices, failing closed if settings, the landing record, or any pause
 /// file cannot be read.
 pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFile), String> {
+    let (watch, notices, _) = project_checked(cfg, now)?;
+    Ok((watch, notices))
+}
+
+fn project_checked(
+    cfg: &WatchConfig,
+    now: u64,
+) -> Result<(WatchFile, OwnerNoticesFile, bool), String> {
     let settings: burrow_settings::Config = crate::read_json(&cfg.settings)?;
     let record_path = settings
         .landing_record
@@ -297,6 +309,7 @@ pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFi
 
     let mut items = BTreeMap::new();
     let mut notices = BTreeMap::new();
+    let mut notices_authoritative = true;
 
     for (repo_key, holding) in &record.repos {
         if !holding.lands(Owner::Conaryd) {
@@ -313,6 +326,7 @@ pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFi
             &prior_notices,
             &mut items,
             &mut notices,
+            &mut notices_authoritative,
         )?;
     }
 
@@ -325,9 +339,11 @@ pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFi
             at: now as f64,
             notices,
         },
+        notices_authoritative,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_repo(
     cfg: &WatchConfig,
     repo: &Repo,
@@ -336,6 +352,7 @@ fn project_repo(
     prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
     notices: &mut BTreeMap<String, ProjectedNotice>,
+    notices_authoritative: &mut bool,
 ) -> Result<(), String> {
     let repo_canon = repo.canonical();
     let flow_pause = conary_github::flow::pause::read(&cfg.data, repo)
@@ -365,6 +382,7 @@ fn project_repo(
                     prior_notices,
                     items,
                     notices,
+                    notices_authoritative,
                 )?;
                 continue;
             }
@@ -436,6 +454,7 @@ fn project_repo(
         prior_notices,
         items,
         notices,
+        notices_authoritative,
     )?;
     Ok(())
 }
@@ -575,6 +594,7 @@ fn collect_degraded(
     prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
     notices: &mut BTreeMap<String, ProjectedNotice>,
+    notices_authoritative: &mut bool,
 ) -> Result<(), String> {
     for deg in degraded {
         if deg.degradation.what != Degraded::Record {
@@ -591,6 +611,7 @@ fn collect_degraded(
             prior_notices,
             items,
             notices,
+            notices_authoritative,
         )?;
     }
     Ok(())
@@ -608,6 +629,7 @@ fn insert_degraded_record(
     prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
     notices: &mut BTreeMap<String, ProjectedNotice>,
+    notices_authoritative: &mut bool,
 ) -> Result<(), String> {
     let key = format!("{repo_canon}#{pr}");
     items.entry(key).or_insert_with(|| {
@@ -629,7 +651,16 @@ fn insert_degraded_record(
         }
     });
     if paused_why.is_none() {
-        preserve_pr_notices(repo_canon, pr, prior_notices, notices)?;
+        preserve_pr_notices(
+            repo_canon,
+            pr,
+            prior_notices,
+            notices,
+            notices_authoritative,
+        )?;
+    } else if matches!(prior_notices, PriorNotices::Missing) {
+        // Never recreate a missing `owner-notices.json` during a degraded pass.
+        *notices_authoritative = false;
     }
     Ok(())
 }
@@ -639,9 +670,16 @@ fn preserve_pr_notices(
     pr: u64,
     prior_notices: &PriorNotices,
     notices: &mut BTreeMap<String, ProjectedNotice>,
+    notices_authoritative: &mut bool,
 ) -> Result<(), String> {
     match prior_notices {
-        PriorNotices::Missing => Ok(()),
+        PriorNotices::Missing => {
+            // Without prior persisted notices we cannot prove this degraded PR
+            // had no tracked alert: keep `owner-notices.json` unwritten so
+            // watchdog treats the missing source as non-authoritative.
+            *notices_authoritative = false;
+            Ok(())
+        }
         PriorNotices::Ok(prev) => {
             for (k, notice) in prev {
                 if notice.repo == repo_canon && notice.pr == pr {

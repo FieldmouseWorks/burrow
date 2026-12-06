@@ -1074,3 +1074,52 @@ fn kick_all_exercises_cn_flow_kick_and_never_refreshes_watch_on_failure() {
         after_ok.at
     );
 }
+
+#[test]
+fn missing_owner_notices_stays_unwritten_while_pr_record_is_unreadable() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let repo_dir = fx.repo_dir("sam/app");
+    fx.write_open("sam/app", NOW - 30, &[12]);
+    // PR #12's flow record is corrupted while `owner-notices.json` is missing.
+    fs::write(repo_dir.join("12.json"), "{corrupt").unwrap();
+    assert!(!fx.watch_cfg.owner_notices.exists());
+
+    let degraded = run_at(&fx.watch_cfg, NOW).unwrap();
+    assert_eq!(
+        degraded.watch.items["sam/app#12"].wait.as_deref(),
+        Some("degraded record")
+    );
+    assert!(
+        fx.watch_cfg.watch.exists(),
+        "watch.json must still update with degraded-record stall"
+    );
+    assert!(
+        !fx.watch_cfg.owner_notices.exists(),
+        "missing owner-notices.json must NOT be fabricated while a PR record is unreadable"
+    );
+    assert!(!degraded.notices_changed);
+
+    // Even while the repo is paused, a degraded pass must not recreate a
+    // missing owner-notices.json.
+    fx.settings
+        .command(&["pause".into(), "sam/app".into()], "test")
+        .unwrap();
+    let degraded_paused = run_at(&fx.watch_cfg, NOW + 30).unwrap();
+    assert!(!fx.watch_cfg.owner_notices.exists());
+    assert!(!degraded_paused.notices_changed);
+    fx.settings
+        .command(&["allow".into(), "sam/app".into()], "test")
+        .unwrap();
+
+    // Once PR #12's record becomes readable again with no active owner notice,
+    // owner-notices.json is written authoritatively so watchdog can clear alerts.
+    fx.write_pr("sam/app", 12, &queued_record("head12", NOW + 60));
+    let recovered = run_at(&fx.watch_cfg, NOW + 60).unwrap();
+    assert!(!recovered.watch.items.contains_key("sam/app#12"));
+    assert!(
+        fx.watch_cfg.owner_notices.exists(),
+        "owner-notices.json must be written once all open PR records are readable"
+    );
+    assert!(recovered.notices_changed);
+    assert!(recovered.notices.notices.is_empty());
+}
