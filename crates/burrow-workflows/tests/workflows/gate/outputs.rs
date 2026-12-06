@@ -574,8 +574,8 @@ fn a_failing_check_fails_it() {
     assert!(r.code != 0 && !r.builds().is_empty(), "{}", r.out);
 }
 
-/// A check that doesn't evaluate fails it, once the rest are evaluated and
-/// built.
+/// A check that doesn't evaluate fails planning once the rest are evaluated,
+/// and builds nothing.
 #[test]
 fn a_check_that_doesnt_evaluate_fails_it() {
     let g = Gate::new();
@@ -587,7 +587,7 @@ fn a_check_that_doesnt_evaluate_fails_it() {
     ));
     assert!(r.fails_with("broken check"), "{}", r.out);
     assert_eq!(r.entries().len(), 3, "{:?}", r.calls);
-    assert!(r.build().contains("-a.drv^*"));
+    assert!(r.builds().is_empty(), "{:?}", r.calls);
 }
 
 /// An output nix flake check checks some other way is refused, before
@@ -786,23 +786,20 @@ fn every_check_is_built_under_its_own_name() {
       };
     }"#,
     );
-    for whole in [false, true] {
-        let r = g.run(
-            &d,
-            Run {
-                whole,
-                skip: "a",
-                ..Run::default()
-            },
-        );
-        assert_eq!(r.code, 0, "{}", r.out);
-        let b = r.build();
-        assert!(!b.contains("-n0.drv"), "{b}");
-        for n in 1..8 {
-            assert!(b.contains(&format!("-n{n}.drv^*")), "{n}: {b}");
-        }
-        assert!(!d.join("pwned").exists(), "a name ran as a command");
+    let r = g.run(
+        &d,
+        Run {
+            skip: "a",
+            ..Run::default()
+        },
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let b = r.build();
+    assert!(!b.contains("-n0.drv"), "{b}");
+    for n in 1..8 {
+        assert!(b.contains(&format!("-n{n}.drv^*")), "{n}: {b}");
     }
+    assert!(!d.join("pwned").exists(), "a name ran as a command");
     let d = g.flake(r#"{ checks.${system} = { "back\\slash" = drv "n2"; ok = drv "ok"; }; }"#);
     let r = g.run(
         &d,
@@ -836,15 +833,32 @@ fn every_output_of_a_check_is_built() {
       name = "multi"; inherit system; builder = "/bin/sh"; outputs = [ "dev" "out" ]; args = [ "-c" "echo > $dev; echo > $out" ];
     }; }"#,
     );
-    for whole in [false, true] {
+    let r = g.run(&d, Run::default());
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.build().ends_with("-multi.drv^*"));
+}
+
+/// A build that stops making progress fails rather than hold its runner for
+/// hours (#1102): every build the gate runs reads nix's max-silent-time as an
+/// hour, as nix itself reads its config, and the case's own config still holds
+/// (its store, without which nothing here would build).
+#[test]
+fn every_build_gives_up_on_an_hour_of_silence() {
+    let g = Gate::new();
+    let every = g.flake(EVERY);
+    for skip in ["", "vm"] {
         let r = g.run(
-            &d,
+            &every,
             Run {
-                whole,
+                skip,
                 ..Run::default()
             },
         );
-        assert_eq!(r.code, 0, "{}", r.out);
-        assert!(r.build().ends_with("-multi.drv^*"));
+        assert_eq!(r.code, 0, "{skip}: {}", r.out);
+        let builds = r.builds().len();
+        let silent = super::lines(&g.s.join("nix.log.silent"));
+        assert!(builds > 0, "{skip}: {:?}", r.calls);
+        assert_eq!(silent.len(), builds, "{skip}: {:?}", r.calls);
+        assert!(silent.iter().all(|s| s == "3600"), "{skip}: {silent:?}");
     }
 }

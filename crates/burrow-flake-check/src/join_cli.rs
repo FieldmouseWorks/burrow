@@ -1,0 +1,335 @@
+//! CLI flag parsing and entrypoint for `burrow-flake-check join`.
+use super::*;
+use crate::join::{JoinInputs, join_plan, load_gate_file};
+use crate::result::{
+    DiskSpace, GateVerdict, LegResult, Revision, emit_outputs, parse_u64, queue_wait_from_env,
+    write_file_creating_parents,
+};
+use std::collections::BTreeMap;
+
+fn parse_revision(raw: &str) -> Result<Revision> {
+    let (base, head) = raw
+        .split_once(':')
+        .ok_or_else(|| err(format!("--revision expects BASE:HEAD, got {raw:?}")))?;
+    if base.is_empty() || head.is_empty() {
+        return Err(err(format!(
+            "--revision expects non-empty BASE:HEAD, got {raw:?}"
+        )));
+    }
+    Ok(Revision {
+        base: base.to_owned(),
+        head: head.to_owned(),
+    })
+}
+
+fn parse_leg_log_arg(raw: &str) -> Result<(usize, PathBuf)> {
+    let (k, p) = raw
+        .split_once('=')
+        .ok_or_else(|| err(format!("--leg-log expects LEG=PATH, got {raw:?}")))?;
+    let leg = planner::parse_max_legs(k, "--leg-log")?;
+    Ok((leg, PathBuf::from(p)))
+}
+
+#[derive(Default)]
+struct JoinCliFlags {
+    plan: Option<PathBuf>,
+    plan_digest: Option<String>,
+    tree: Option<String>,
+    leg_results: Vec<PathBuf>,
+    leg_logs: BTreeMap<usize, PathBuf>,
+    shared_log: Option<PathBuf>,
+    shared_result: Option<PathBuf>,
+    plan_failed: Option<GateVerdict>,
+    plan_error: Option<String>,
+    plan_log: Option<PathBuf>,
+    log_out: Option<PathBuf>,
+    log_sha256: Option<String>,
+    log_artifact: Option<String>,
+    gate_file: Option<PathBuf>,
+    commit: Option<String>,
+    revision: Option<Revision>,
+    skip: Option<String>,
+    shared_build_ms: u64,
+    shared_build_status: Option<GateVerdict>,
+    shared_build_error: Option<String>,
+    plan_queue_wait_ms: Option<u64>,
+    queue_wait_ms: Option<u64>,
+    flaky_filed: Option<bool>,
+    degradations: Vec<String>,
+    out: Option<PathBuf>,
+    summary_out: Option<PathBuf>,
+    predicate_out: Option<PathBuf>,
+    predicate_compact_out: Option<PathBuf>,
+    subject_out: Option<PathBuf>,
+    error_out: Option<PathBuf>,
+}
+
+fn parse_join_flags(args: &[String]) -> Result<Option<JoinCliFlags>> {
+    let mut f = JoinCliFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |i: &mut usize| -> Result<String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| err(format!("{flag} requires a value")))
+        };
+        match flag {
+            "-h" | "--help" => return Ok(None),
+            "--plan" => f.plan = Some(PathBuf::from(next(&mut i)?)),
+            "--plan-digest" => f.plan_digest = Some(next(&mut i)?),
+            "--tree" => f.tree = Some(next(&mut i)?),
+            "--leg-result" => f.leg_results.push(PathBuf::from(next(&mut i)?)),
+            "--leg-log" => {
+                let (k, p) = parse_leg_log_arg(&next(&mut i)?)?;
+                f.leg_logs.insert(k, p);
+            }
+            "--shared-log" => f.shared_log = Some(PathBuf::from(next(&mut i)?)),
+            "--shared-result" => f.shared_result = Some(PathBuf::from(next(&mut i)?)),
+            "--plan-failed" => {
+                let raw = next(&mut i)?;
+                f.plan_failed = match raw.as_str() {
+                    "fail" => Some(GateVerdict::Fail),
+                    "error" => Some(GateVerdict::Error),
+                    _ => return Err(err(format!("--plan-failed: invalid value {raw:?}"))),
+                };
+            }
+            "--plan-error" => f.plan_error = Some(next(&mut i)?),
+            "--plan-log" => f.plan_log = Some(PathBuf::from(next(&mut i)?)),
+            "--log-out" => f.log_out = Some(PathBuf::from(next(&mut i)?)),
+            "--log-sha256" => f.log_sha256 = Some(next(&mut i)?),
+            "--log-artifact" => f.log_artifact = Some(next(&mut i)?),
+            "--gate-file" => f.gate_file = Some(PathBuf::from(next(&mut i)?)),
+            "--commit" => f.commit = Some(next(&mut i)?),
+            "--revision" => f.revision = Some(parse_revision(&next(&mut i)?)?),
+            "--skip" => f.skip = Some(next(&mut i)?),
+            "--shared-build-ms" => {
+                f.shared_build_ms = parse_u64(&next(&mut i)?, "--shared-build-ms")?;
+            }
+            "--shared-build-status" => {
+                let raw = next(&mut i)?;
+                f.shared_build_status = match raw.as_str() {
+                    "pass" | "true" | "success" => Some(GateVerdict::Pass),
+                    "fail" | "false" | "failure" => Some(GateVerdict::Fail),
+                    "error" => Some(GateVerdict::Error),
+                    _ => {
+                        return Err(err(format!("--shared-build-status: invalid value {raw:?}")));
+                    }
+                };
+            }
+            "--shared-build-error" => f.shared_build_error = Some(next(&mut i)?),
+            "--plan-queue-wait-ms" => {
+                f.plan_queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--plan-queue-wait-ms")?);
+            }
+            "--queue-wait-ms" => {
+                f.queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--queue-wait-ms")?);
+            }
+            "--flaky-filed" => {
+                let raw = next(&mut i)?;
+                f.flaky_filed = match raw.as_str() {
+                    "true" | "success" => Some(true),
+                    "false" | "failure" => Some(false),
+                    _ => return Err(err(format!("--flaky-filed: invalid value {raw:?}"))),
+                };
+            }
+            "--degradation" => f.degradations.push(next(&mut i)?),
+            "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
+            "--summary-out" => f.summary_out = Some(PathBuf::from(next(&mut i)?)),
+            "--predicate-out" => f.predicate_out = Some(PathBuf::from(next(&mut i)?)),
+            "--predicate-compact-out" => {
+                f.predicate_compact_out = Some(PathBuf::from(next(&mut i)?))
+            }
+            "--subject-out" => f.subject_out = Some(PathBuf::from(next(&mut i)?)),
+            "--error-out" => f.error_out = Some(PathBuf::from(next(&mut i)?)),
+            other => return Err(err(format!("unknown flag {other:?}"))),
+        }
+        i += 1;
+    }
+    Ok(Some(f))
+}
+
+fn usage() -> &'static str {
+    "usage: burrow-flake-check join --plan <PATH> --plan-digest <DIGEST> [OPTIONS]
+
+Options:
+  --plan <PATH>                    Canonical plan JSON emitted by `plan`
+  --plan-digest <DIGEST>           Expected SHA-256 digest of --plan (default: PLAN_DIGEST)
+  --tree <OID>                     Expected git tree OID to verify against plan
+  --leg-result <PATH>              Leg result JSON file (repeatable)
+  --leg-log <N=PATH>               Leg log file to verify and combine (repeatable)
+  --shared-log <PATH>              Shared cold build log to prepend when combining logs
+  --shared-result <PATH>           Shared cold build outcome JSON written by `shared`
+  --plan-failed <fail|error>       Synthesize unified result when `plan` failed before writing plan
+  --plan-error <MSG>               Plan failure error reason (with --plan-failed error)
+  --plan-log <PATH>                Plan log to copy into combined log (with --plan-failed)
+  --log-out <PATH>                 Write combined log to PATH
+  --log-sha256 <HEX>               Combined log SHA-256 (when not combining via --log-out)
+  --log-artifact <NAME>            Log artifact name for attestation predicate
+  --gate-file <PATH>               Gate identity JSON (`gate.json`)
+  --commit <SHA>                   Commit SHA for commit subject
+  --revision <BASE:HEAD>           Revision base:head for PR subject
+  --skip <NAMES>                   Space-separated skipped check names
+  --shared-build-ms <MS>           Shared cold build duration in milliseconds
+  --shared-build-status <STATE>    Shared cold build status (pass, fail, error)
+  --shared-build-error <MSG>       Shared cold build infrastructure error reason
+  --plan-queue-wait-ms <MS>        Plan job runner queue wait in milliseconds
+  --queue-wait-ms <MS>             Join job runner queue wait in milliseconds
+  --flaky-filed <true|false>       Whether flaky check reports were filed
+  --degradation <KEY>              Degradation key observed outside legs (repeatable)
+  --out <PATH>                     Write unified result JSON (`burrow-flake-result/v1`) to PATH
+  --summary-out <PATH>             Write GitHub step summary Markdown to PATH
+  --predicate-out <PATH>           Write pretty Conary predicate JSON to PATH
+  --predicate-compact-out <PATH>   Write compact Conary predicate JSON to PATH
+  --subject-out <PATH>             Write Conary subject file to PATH
+  --error-out <PATH>               Write infrastructure error message to PATH on failure"
+}
+
+fn load_leg_results(paths: &[PathBuf]) -> Result<Vec<LegResult>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let bytes = fs::read(p)
+            .map_err(|e| err(format!("couldn't read leg result {}: {e}", p.display())))?;
+        let lr: LegResult = serde_json::from_slice(&bytes)
+            .map_err(|e| err(format!("invalid leg result {}: {e}", p.display())))?;
+        out.push(lr);
+    }
+    Ok(out)
+}
+
+fn run_join_with_plan(
+    f: JoinCliFlags,
+    gate: Option<serde_json::Value>,
+    skip_override: Option<Vec<String>>,
+    mut extra_degradations: Vec<String>,
+) -> Result<bool> {
+    let join_disk = DiskSpace::start(None);
+    let plan_path = f.plan.ok_or_else(|| err("join requires --plan <PATH>"))?;
+    let plan_digest = f
+        .plan_digest
+        .or_else(|| {
+            env::var("PLAN_DIGEST")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| err("join requires --plan-digest <DIGEST> (or PLAN_DIGEST)"))?;
+    let plan_bytes = fs::read(&plan_path)
+        .map_err(|e| err(format!("couldn't read plan {}: {e}", plan_path.display())))?;
+    let leg_results = load_leg_results(&f.leg_results)?;
+    let join_queue_wait_ms = match f.queue_wait_ms {
+        Some(ms) => Some(ms),
+        None => queue_wait_from_env(|k| env::var(k).ok())?,
+    };
+    let (mut shared_ms, mut shared_status, mut shared_err) = (
+        f.shared_build_ms,
+        f.shared_build_status,
+        f.shared_build_error,
+    );
+    if let Some(sp) = &f.shared_result {
+        let so = crate::shared::read_shared_outcome(sp)?;
+        shared_ms = so.duration_ms;
+        shared_status = Some(so.status);
+        shared_err = so.error;
+        extra_degradations.extend(so.degradations);
+    }
+    let shared_build_status =
+        shared_status.or_else(|| shared_err.as_ref().map(|_| GateVerdict::Error));
+    let result = join_plan(JoinInputs {
+        plan_bytes,
+        expected_plan_digest: plan_digest,
+        expected_tree: f.tree,
+        leg_results,
+        leg_logs: f.leg_logs,
+        shared_log: f.shared_log,
+        log_out: f.log_out,
+        log_sha256: f.log_sha256,
+        log_artifact: f.log_artifact,
+        gate,
+        commit: f.commit,
+        revision: f.revision,
+        skip_override,
+        shared_build_ms: shared_ms,
+        shared_build_status,
+        shared_build_error: shared_err,
+        plan_queue_wait_ms: f.plan_queue_wait_ms,
+        plan_disk: None,
+        join_queue_wait_ms,
+        join_disk,
+        flaky_filed: f.flaky_filed,
+        extra_degradations,
+        deadline: None,
+    })?;
+    emit_outputs(
+        &result,
+        f.out.as_deref(),
+        f.summary_out.as_deref(),
+        f.predicate_out.as_deref(),
+        f.predicate_compact_out.as_deref(),
+        f.subject_out.as_deref(),
+        None,
+    )?;
+    Ok(result.result == GateVerdict::Pass)
+}
+
+/// CLI entrypoint for `burrow-flake-check join`. Returns `Ok(true)` on pass,
+/// `Ok(false)` on fail/error after writing the unified result file, or `Err`
+/// on plan/leg verification failure.
+pub fn cli(args: &[String]) -> Result<bool> {
+    let Some(f) = parse_join_flags(args)? else {
+        println!("{}", usage());
+        return Ok(true);
+    };
+    let error_out = f.error_out.clone();
+    let outcome = (|| -> Result<bool> {
+        let gate = match &f.gate_file {
+            Some(p) => Some(load_gate_file(p)?),
+            None => None,
+        };
+        let skip_override = f.skip.clone().map(|s| {
+            s.split(' ')
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
+        let mut extra_degradations = f.degradations.clone();
+        if builds::was_dropped() {
+            extra_degradations.push(builds::DEGRADED_BUILDS_FALLBACK.to_owned());
+        }
+        if let Some(verdict) = f.plan_failed {
+            return crate::attest::join_plan_failed(
+                crate::attest::PlanFailureInputs {
+                    verdict,
+                    error: f.plan_error,
+                    tree: f.tree,
+                    commit: f.commit,
+                    revision: f.revision,
+                    gate,
+                    skipped: skip_override.unwrap_or_default(),
+                    plan_log: f.plan_log.as_deref(),
+                    log_out: f.log_out.as_deref(),
+                    log_artifact: f.log_artifact,
+                    degradations: extra_degradations,
+                    duration_ms: 0,
+                },
+                crate::attest::EmitPaths {
+                    out: f.out.as_deref(),
+                    summary_out: f.summary_out.as_deref(),
+                    predicate_out: f.predicate_out.as_deref(),
+                    predicate_compact_out: f.predicate_compact_out.as_deref(),
+                    subject_out: f.subject_out.as_deref(),
+                },
+            );
+        }
+        run_join_with_plan(f, gate, skip_override, extra_degradations)
+    })();
+    if let Err(e) = &outcome {
+        let msg = e.to_string();
+        verdict::note(&msg);
+        if let Some(err_path) = &error_out {
+            let line = msg.replace(['\r', '\n'], " ");
+            let _ = write_file_creating_parents(err_path, format!("{line}\n"));
+        }
+    }
+    outcome
+}

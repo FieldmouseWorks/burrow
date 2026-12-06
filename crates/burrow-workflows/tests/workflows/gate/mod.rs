@@ -1,25 +1,23 @@
-//! The shared CI's gate step: nix evaluates test flakes for real, in a store
-//! of its own, with stand-ins for `nix build` and `nix flake check`. With
-//! eval-apart, each derivation gets a nix process of its own and stays a GC
-//! root until it's built, only the checks are built, every output is checked
-//! as nix flake check checks it, a failed evaluation or build fails the gate,
-//! every evaluation reads one snapshot of the checkout, and a flake with an
-//! output eval-apart doesn't check, or with a nixConfig, is refused rather
-//! than half checked. With legs, each leg evaluates its own share of the
-//! outputs, those whose names hash to it, and builds only the checks among
-//! them. Without it, the checks are built first, by derivation,
-//! kept as GC roots, once the one nix process that evaluated them has
-//! exited, so no evaluation stays in memory beside the builds; nix flake
-//! check then finds them built and its outputs still roots. A flake with a
-//! nixConfig is left to nix flake check alone, and the flake is only ever
-//! read purely. Where the machine has heavy's slots (the real heavy, on a
-//! slot of its own), a check with a VM test to run waits for one, once the
-//! others are built, and a runner without them takes none.
+//! The shared CI's Stage 2 gate steps (`plan` -> build-only `leg` -> `gate`
+//! join, and single-job `check` for machine runners): nix evaluates test
+//! flakes for real, in a store of its own, with stand-ins for `nix build`.
+//! Each derivation gets a nix process of its own and stays a GC root until
+//! it's built, only the checks are built, every output is checked as nix
+//! flake check checks it, a failed evaluation or build fails the gate, every
+//! evaluation reads one snapshot of the checkout, and a flake with an output
+//! the planner doesn't check, or with a nixConfig, is refused rather than
+//! half checked. In multi-job runs, `plan` evaluates once, builds shared cold
+//! derivations once, exports planned leg `.drv` closures with a SHA-256
+//! digest, and emits a dynamic leg matrix; build-only legs evaluate nothing;
+//! and `gate` joins every leg's result and log into the unified result file.
+//! Where the machine has heavy's slots (the real heavy, on a slot of its
+//! own), a check with a VM test to run waits for one, once the others are
+//! built, and a runner without them takes none.
 //!
 //! Each case has a store, and a scratch directory, of its own. The cases are
 //! by what they hold the gate to: the outputs it checks, the derivations it
-//! takes, the checkout it reads, the gate split across legs, the gate without
-//! eval-apart, and the slot its VM tests wait for.
+//! takes, the checkout it reads, the Stage 2 plan/leg/join split, and the
+//! slot its VM tests wait for.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,7 +35,6 @@ mod negative;
 mod outputs;
 mod slots;
 mod store;
-mod whole;
 
 /// What the stand-ins keep beside their log, `nix.log`, cleared before
 /// each run.
@@ -94,14 +91,11 @@ impl Ran {
     }
 }
 
-/// How a case runs the gate.
+/// How a case runs the single-job gate (`check` job's `gate` step).
 #[derive(Default)]
 struct Run<'a> {
-    whole: bool,
     skip: &'a str,
     build_fail: &'a str,
-    /// The leg it runs and how many there are; none for the one leg.
-    legs: Option<(&'a str, &'a str)>,
     env: &'a [(&'a str, &'a str)],
 }
 
@@ -133,6 +127,7 @@ impl Gate {
             &format!(
                 r#"{runner_hook}case $1 in
   build)
+    case " $* " in *" --dry-run "*) exec {real_nix} "$@" ;; esac
     echo "$*" >> "$NIX_LOG"
     {real_nix} config show max-silent-time >> "$NIX_LOG.silent"
     echo "$({real_nix} config show timeout) $*" >> "$NIX_LOG.timeout"
@@ -386,25 +381,32 @@ exec {real_bin}/nix-store "$@"
         self.s.join("nix.log")
     }
 
-    /// The gate step's script, and its environment for a run, with the logs
-    /// of a run before cleared.
-    fn gate_step(&self, r: &Run) -> (String, Vec<(String, String)>) {
+    /// Clear the stand-ins' logs and any prior run outputs before a step.
+    fn clear_logs(&self) {
         for suffix in LOGS {
             let _ = fs::remove_file(self.s.join(&format!("nix.log{suffix}")));
         }
+        for name in ["result.json", "flake.log", "gate-error"] {
+            let p = self.s.join(name);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    /// The single-job gate step's script (`check` job, `burrow-flake-check run`),
+    /// and its environment for a run, with the logs of a run before cleared.
+    fn gate_step(&self, r: &Run) -> (String, Vec<(String, String)>) {
+        self.clear_logs();
         let wf = workflow(".github/workflows/flake-check.yml");
         let path = |p: PathBuf| p.to_str().unwrap().to_owned();
-        let (leg, legs) = r.legs.unwrap_or(("1", "1"));
         // A case's own env comes last, so it wins (PATH among it).
         let env: Vec<(String, String)> = [
             ("NIX_CONFIG", self.nix_config.clone()),
             ("XDG_CACHE_HOME", path(self.s.join("cache"))),
             ("NIX_LOG", path(self.log())),
-            ("APART", (if r.whole { "false" } else { "true" }).to_owned()),
             ("SKIP", r.skip.to_owned()),
             ("BUILD_FAIL", r.build_fail.to_owned()),
-            ("LEG", leg.to_owned()),
-            ("LEGS", legs.to_owned()),
             ("RUNNER_TEMP", path(self.s.path().to_path_buf())),
             ("TOOLS", path(repo_file(".github/flake-check"))),
         ]
@@ -413,6 +415,40 @@ exec {real_bin}/nix-store "$@"
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
         (script(step(&wf["jobs"]["check"], "gate")).to_owned(), env)
+    }
+
+    /// Run a Stage 2 workflow job step (`plan`/`plan`, `plan`/`shared`,
+    /// `leg`/`leg`, or `gate`/`gate`) in `dir` with the gate's Nix stand-ins.
+    fn run_wf_step(
+        &self,
+        job: &str,
+        step_id: &str,
+        dir: &Path,
+        runner_temp: &Path,
+        extra: &[(&str, &str)],
+    ) -> (crate::harness::Ran, Vec<String>) {
+        for suffix in LOGS {
+            let _ = fs::remove_file(self.s.join(&format!("nix.log{suffix}")));
+        }
+        let wf = workflow(".github/workflows/flake-check.yml");
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        let env: Vec<(String, String)> = [
+            ("NIX_CONFIG", self.nix_config.clone()),
+            ("XDG_CACHE_HOME", path(&self.s.join("cache"))),
+            ("NIX_LOG", path(&self.log())),
+            ("RUNNER_TEMP", path(runner_temp)),
+            ("TOOLS", path(&repo_file(".github/flake-check"))),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied().map(|(k, v)| (k, v.to_owned())))
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let env_ref: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let ran = self
+            .s
+            .bash(script(step(&wf["jobs"][job], step_id)), dir, &env_ref);
+        (ran, self.calls())
     }
 
     fn run(&self, dir: &Path, r: Run) -> Ran {
@@ -428,7 +464,12 @@ exec {real_bin}/nix-store "$@"
         let left: Vec<_> = fs::read_dir(self.s.path())
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n.starts_with("eval-apart."))
+            .filter(|n| {
+                n.starts_with("eval-apart.")
+                    || n.starts_with("flake-plan.")
+                    || n.starts_with("flake-run.")
+                    || n.starts_with("flake-leg.")
+            })
             .collect();
         assert!(
             left.is_empty(),
@@ -463,20 +504,39 @@ fn lines(path: &Path) -> Vec<String> {
 #[test]
 fn the_step_takes_its_inputs_and_runs_its_files_at_the_workflows_commit() {
     let wf = workflow(".github/workflows/flake-check.yml");
+    // Single-job machine runner (`check`): runs `burrow-flake-check run`.
     let check = &wf["jobs"]["check"];
     let s = step(check, "gate");
     assert_eq!(s["shell"], "bash");
     assert_eq!(
         s["env"],
         crate::harness::yaml(
-            "{TREE_SOURCE: '${{ inputs.gate-reuse }}', APART: '${{ inputs.eval-apart }}', SKIP: '${{ inputs.build-skip }}', \
-             LEGS: '${{ inputs.legs }}', LEG: '${{ matrix.leg }}', \
+            "{TREE_SOURCE: '${{ inputs.gate-reuse }}', SKIP: '${{ inputs.build-skip }}', \
              TOOLS: '${{ github.workspace }}/.flake-check/.github/flake-check', \
              BUILDS: \"${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}\", \
-             BUILDS_SUBSTITUTER: \"${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}\"}"
+             BUILDS_SUBSTITUTER: \"${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}\", \
+             BURROW_BUILDS_PUBLIC_KEY: \"${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}\"}"
         )
     );
-    assert_eq!(s["run"], r#"bash "$TOOLS/gate.sh""#);
+    assert!(text(&s["run"]).contains(r#"bash "$TOOLS/run.sh" run"#));
+    assert!(!text(&s["run"]).contains("gate.sh"));
+    // Multi-job Stage 2 (`plan`, `leg`, `gate`): each runs `run.sh` with its
+    // own subcommand from the workflow's pinned commit.
+    assert!(
+        text(&step(&wf["jobs"]["plan"], "plan")["run"]).contains(r#"bash "$TOOLS/run.sh" plan"#)
+    );
+    assert!(
+        text(&step(&wf["jobs"]["plan"], "shared")["run"])
+            .contains(r#"bash "$TOOLS/run.sh" shared"#)
+    );
+    assert!(text(&step(&wf["jobs"]["leg"], "leg")["run"]).contains(r#"bash "$TOOLS/run.sh" leg"#));
+    assert!(
+        text(&step(&wf["jobs"]["gate"], "gate")["run"]).contains(r#"bash "$TOOLS/run.sh" join"#)
+    );
+    assert!(
+        !repo_file(".github/flake-check/gate.sh").exists(),
+        "replaced gate.sh must be deleted"
+    );
     // Its files, as the workflow's own commit has them (whatever ref its
     // caller named), checked out where TOOLS says, before it: the gate's
     // tools, the flaky action its flaky steps use, and the crates.

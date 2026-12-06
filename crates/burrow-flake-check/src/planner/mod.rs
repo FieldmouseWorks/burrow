@@ -180,7 +180,10 @@ pub struct PlanOptions {
     pub out: Option<PathBuf>,
     pub digest_out: Option<PathBuf>,
     pub roots_dir: Option<PathBuf>,
+    pub export_drvs: Option<PathBuf>,
+    pub drvs_digest_out: Option<PathBuf>,
     pub tree_override: Option<String>,
+    pub tree_source: bool,
     pub queue_wait_ms: Option<u64>,
 }
 
@@ -272,7 +275,10 @@ struct CliOverrides {
     out: Option<PathBuf>,
     digest_out: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
+    export_drvs: Option<PathBuf>,
+    drvs_digest_out: Option<PathBuf>,
     tree_override: Option<String>,
+    tree_source: bool,
     queue_wait_ms: Option<u64>,
 }
 
@@ -313,6 +319,12 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
             "--out" => cli.out = Some(PathBuf::from(next(&mut i, "--out")?)),
             "--digest-out" => cli.digest_out = Some(PathBuf::from(next(&mut i, "--digest-out")?)),
             "--roots-dir" => cli.roots_dir = Some(PathBuf::from(next(&mut i, "--roots-dir")?)),
+            "--export-drvs" => {
+                cli.export_drvs = Some(PathBuf::from(next(&mut i, "--export-drvs")?));
+            }
+            "--drvs-digest-out" => {
+                cli.drvs_digest_out = Some(PathBuf::from(next(&mut i, "--drvs-digest-out")?));
+            }
             "--tree" => {
                 let trimmed = next(&mut i, "--tree")?.trim().to_owned();
                 if trimmed.is_empty() {
@@ -320,6 +332,7 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
                 }
                 cli.tree_override = Some(trimmed);
             }
+            "--tree-source" => cli.tree_source = true,
             "--queue-wait-ms" => {
                 let v = next(&mut i, "--queue-wait-ms")?;
                 cli.queue_wait_ms = Some(crate::result::parse_u64(&v, "--queue-wait-ms")?);
@@ -378,8 +391,10 @@ where
 
     let queue_wait_ms = match cli.queue_wait_ms {
         Some(ms) => Some(ms),
-        None => crate::result::queue_wait_from_env(env_var)?,
+        None => crate::result::queue_wait_from_env(&mut env_var)?,
     };
+
+    let tree_source = cli.tree_source || env_var("TREE_SOURCE").as_deref() == Some("true");
 
     Ok(Some(PlanOptions {
         flake: cli.flake,
@@ -391,7 +406,10 @@ where
         out: cli.out,
         digest_out: cli.digest_out,
         roots_dir: cli.roots_dir,
+        export_drvs: cli.export_drvs,
+        drvs_digest_out: cli.drvs_digest_out,
         tree_override: cli.tree_override,
+        tree_source,
         queue_wait_ms,
     }))
 }
@@ -409,7 +427,10 @@ Options:
   --out <PATH>              Write canonical JSON plan to PATH (default: stdout)
   --digest-out <PATH>       Write SHA-256 plan digest to PATH
   --roots-dir <PATH>        Keep GC roots for evaluated derivations in PATH
+  --export-drvs <PATH>      Export planned leg `.drv` closure archive to PATH
+  --drvs-digest-out <PATH>  Write SHA-256 digest of `--export-drvs` archive to PATH
   --tree <OID>              Explicit tree identity override
+  --tree-source             Evaluate from a private commit of the tree alone (default: TREE_SOURCE)
   --queue-wait-ms <MS>      Runner queue wait in milliseconds (default: BURROW_QUEUE_WAIT_MS)"
 }
 
@@ -426,13 +447,64 @@ pub fn run_plan(opts: &PlanOptions) -> Result<PlanOutput> {
     })
 }
 
+fn resolve_rel(cwd: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
 /// CLI entrypoint for `burrow-flake-check plan`.
 pub fn cli(args: &[String]) -> Result<()> {
-    let Some(opts) = parse_args(args, |k| env::var(k).ok())? else {
+    let Some(mut opts) = parse_args(args, |k| env::var(k).ok())? else {
         println!("{}", usage());
         return Ok(());
     };
+    let cwd = env::current_dir()?;
+    opts.flake = resolve_rel(&cwd, &opts.flake);
+    opts.out = opts.out.as_deref().map(|p| resolve_rel(&cwd, p));
+    opts.digest_out = opts.digest_out.as_deref().map(|p| resolve_rel(&cwd, p));
+    opts.roots_dir = opts.roots_dir.as_deref().map(|p| resolve_rel(&cwd, p));
+    opts.export_drvs = opts.export_drvs.as_deref().map(|p| resolve_rel(&cwd, p));
+    opts.drvs_digest_out = opts
+        .drvs_digest_out
+        .as_deref()
+        .map(|p| resolve_rel(&cwd, p));
+
+    let (_tree_source, flake_dir) = if opts.tree_source {
+        (
+            Some(source::TreeSource::enter_in(&opts.flake)?),
+            PathBuf::from("."),
+        )
+    } else {
+        (None, opts.flake.clone())
+    };
+    opts.flake = flake_dir;
+
     let output = run_plan(&opts)?;
+    let mut drvs_digest = None;
+    if let Some(export_path) = &opts.export_drvs {
+        let leg_drvs: Vec<String> = output
+            .plan
+            .legs
+            .iter()
+            .flat_map(|l| l.drvs.iter().cloned())
+            .collect();
+        drvs_digest = crate::drvs::export_drvs(&leg_drvs, export_path)?;
+        if let Some(dd_path) = &opts.drvs_digest_out {
+            if let Some(parent) = dd_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let body = drvs_digest
+                .as_deref()
+                .map(|d| format!("{d}\n"))
+                .unwrap_or_default();
+            save(dd_path, body)?;
+        }
+    }
     if let Some(digest_path) = &opts.digest_out {
         if let Some(parent) = digest_path.parent()
             && !parent.as_os_str().is_empty()
@@ -449,8 +521,12 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
         save(out_path, &output.canonical_json)?;
         let s = &output.plan.summary;
+        let drvs_part = drvs_digest
+            .as_deref()
+            .map(|d| format!(" drvs_digest=sha256:{d}"))
+            .unwrap_or_default();
         println!(
-            "plan_digest=sha256:{} legs={} shared_cold={} checks_to_build={} cached_checks={} nothing_to_build={}",
+            "plan_digest=sha256:{} legs={} shared_cold={} checks_to_build={} cached_checks={} nothing_to_build={}{drvs_part}",
             output.digest,
             s.leg_count,
             s.shared_cold_drvs,
@@ -466,4 +542,10 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// CLI entrypoint returning `verdict::worker` exit codes (`0` pass, `1` flake
+/// failure, `3` infrastructure error).
+pub fn cli_exit(args: &[String]) -> i32 {
+    verdict::worker(cli(args).map(|()| true))
 }

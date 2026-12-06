@@ -35,6 +35,7 @@ pub struct SingleOptions {
     pub predicate_out: Option<PathBuf>,
     pub predicate_compact_out: Option<PathBuf>,
     pub subject_out: Option<PathBuf>,
+    pub error_out: Option<PathBuf>,
     pub queue_wait_ms: Option<u64>,
     pub max_silent_time: u32,
     pub build_timeout: Option<u32>,
@@ -72,6 +73,7 @@ impl SingleOptions {
             .as_deref()
             .map(|p| resolve_path(cwd, p));
         resolved.subject_out = self.subject_out.as_deref().map(|p| resolve_path(cwd, p));
+        resolved.error_out = self.error_out.as_deref().map(|p| resolve_path(cwd, p));
         resolved.flaky_expired = self
             .flaky_expired
             .as_deref()
@@ -110,6 +112,17 @@ struct PlannedBuildOutput {
     shared_log: Option<PathBuf>,
 }
 
+struct PlanFailure {
+    verdict: GateVerdict,
+    error: Option<String>,
+    duration_ms: u64,
+}
+
+enum PlanOutcome {
+    Planned(Box<PlanOutput>),
+    Failed(PlanFailure),
+}
+
 /// Run `burrow-flake-check plan` in a watched child process bounded by the
 /// shared run `deadline` so a hung evaluation or store query cannot outlive
 /// `run --run-timeout`.
@@ -121,7 +134,8 @@ fn run_plan_bounded(
     roots: &Path,
     plan_log_path: &Path,
     deadline: Instant,
-) -> Result<PlanOutput> {
+) -> Result<PlanOutcome> {
+    let started = Instant::now();
     let mut plan_log = fs::File::create(plan_log_path)
         .map_err(|e| err(format!("couldn't create {}: {e}", plan_log_path.display())))?;
     let mut args = vec![
@@ -161,6 +175,7 @@ fn run_plan_bounded(
         "SKIP",
         "BURROW_MAX_LEGS",
         "LEGS",
+        "TREE_SOURCE",
         "BUILDS_SUBSTITUTER",
         "BUILDS",
         "BURROW_BUILDS_PUBLIC_KEY",
@@ -173,11 +188,31 @@ fn run_plan_bounded(
     let rem = deadline.saturating_duration_since(Instant::now());
     let ended = watch_duration(c, rem, &mut plan_log, &mut io::stderr())?;
     drop(plan_log);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if ended.code == 1 {
+        return Ok(PlanOutcome::Failed(PlanFailure {
+            verdict: GateVerdict::Fail,
+            error: None,
+            duration_ms,
+        }));
+    }
     if ended.code != 0 {
-        return Err(err(if ended.last.is_empty() {
-            format!("plan exited with {}", ended.code)
-        } else {
+        let why = if ended.code == verdict::BROKEN && !ended.last.is_empty() {
             ended.last
+        } else if !ended.last.is_empty() {
+            format!("plan ended with {}: {}", ended.code, ended.last)
+        } else {
+            format!("plan exited with {}", ended.code)
+        };
+        let _ = writeln!(
+            io::stdout(),
+            "::error title=The gate broke::{}",
+            why.replace('%', "%25")
+        );
+        return Ok(PlanOutcome::Failed(PlanFailure {
+            verdict: GateVerdict::Error,
+            error: Some(why),
+            duration_ms,
         }));
     }
     let canonical_json = fs::read(plan_path)
@@ -187,11 +222,11 @@ fn run_plan_bounded(
         .trim()
         .to_owned();
     let plan = planner::verify_plan(&canonical_json, &digest)?;
-    Ok(PlanOutput {
+    Ok(PlanOutcome::Planned(Box::new(PlanOutput {
         plan,
         canonical_json,
         digest,
-    })
+    })))
 }
 
 fn build_planned_work(
@@ -277,6 +312,8 @@ fn build_planned_work(
                 flaky_expired: opts.flaky_expired.clone(),
                 flaky_report: opts.flaky_report.clone(),
                 roots_dir: Some(roots.to_path_buf()),
+                import_drvs: None,
+                drvs_digest: None,
             })?;
             leg_results.push(leg_res);
             leg_logs.insert(1, leg_log_path);
@@ -292,6 +329,61 @@ fn build_planned_work(
         leg_results,
         leg_logs,
         shared_log,
+    })
+}
+
+fn single_plan_failure_result(
+    opts: &SingleOptions,
+    caller_cwd: &Path,
+    plan_flake: &Path,
+    plan_log_path: &Path,
+    failure: PlanFailure,
+    deadline: Instant,
+) -> Result<GateResult> {
+    check_deadline(Some(deadline), "writing plan failure result")?;
+    let gate = match &opts.gate_file {
+        Some(p) => Some(load_gate_file(p)?),
+        None => None,
+    };
+    let log_out = opts.log.clone().or_else(|| {
+        let rt = var("RUNNER_TEMP");
+        (!rt.is_empty()).then(|| resolve_path(caller_cwd, &PathBuf::from(rt).join("flake.log")))
+    });
+    let tree = opts.tree_override.clone().or_else(|| {
+        output(cmd(
+            "git",
+            &["-C", s(plan_flake), "rev-parse", "HEAD^{tree}"],
+        ))
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| text_output(o.stdout).ok())
+    });
+    let commit = opts.commit.clone().or_else(|| {
+        output(cmd(
+            "git",
+            &["-C", s(plan_flake), "rev-parse", "HEAD^{commit}"],
+        ))
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| text_output(o.stdout).ok())
+    });
+    crate::attest::build_plan_failure_result(crate::attest::PlanFailureInputs {
+        verdict: failure.verdict,
+        error: failure.error,
+        tree,
+        commit,
+        revision: opts.revision.clone(),
+        gate,
+        skipped: opts.skip.clone(),
+        plan_log: Some(plan_log_path),
+        log_out: log_out.as_deref(),
+        log_artifact: opts.log_artifact.clone(),
+        degradations: if builds::was_dropped() {
+            vec![builds::DEGRADED_BUILDS_FALLBACK.to_owned()]
+        } else {
+            Vec::new()
+        },
+        duration_ms: failure.duration_ms,
     })
 }
 
@@ -319,7 +411,7 @@ fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
     let plan_path = work.0.join("plan.json");
     let digest_path = work.0.join("plan.digest");
     let plan_log_path = work.0.join("plan.log");
-    let plan_out = run_plan_bounded(
+    let plan_out = match run_plan_bounded(
         opts,
         &plan_flake,
         &plan_path,
@@ -327,7 +419,19 @@ fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
         &roots,
         &plan_log_path,
         deadline,
-    )?;
+    )? {
+        PlanOutcome::Planned(p) => *p,
+        PlanOutcome::Failed(failure) => {
+            return single_plan_failure_result(
+                opts,
+                &caller_cwd,
+                &plan_flake,
+                &plan_log_path,
+                failure,
+                deadline,
+            );
+        }
+    };
 
     if let Some(p) = &opts.plan_out {
         check_deadline(Some(deadline), "writing plan output")?;
@@ -421,6 +525,7 @@ struct SingleCliFlags {
     predicate_out: Option<PathBuf>,
     predicate_compact_out: Option<PathBuf>,
     subject_out: Option<PathBuf>,
+    error_out: Option<PathBuf>,
     queue_wait_ms: Option<u64>,
     max_silent_time: Option<u32>,
     build_timeout: Option<u32>,
@@ -480,6 +585,7 @@ fn parse_single_flags(args: &[String]) -> Result<Option<SingleCliFlags>> {
                 f.predicate_compact_out = Some(PathBuf::from(next(&mut i)?))
             }
             "--subject-out" => f.subject_out = Some(PathBuf::from(next(&mut i)?)),
+            "--error-out" => f.error_out = Some(PathBuf::from(next(&mut i)?)),
             "--queue-wait-ms" => {
                 f.queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--queue-wait-ms")?)
             }
@@ -569,6 +675,7 @@ where
         predicate_out: f.predicate_out,
         predicate_compact_out: f.predicate_compact_out,
         subject_out: f.subject_out,
+        error_out: f.error_out,
         queue_wait_ms,
         max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
         build_timeout,
@@ -604,6 +711,7 @@ Options:
   --predicate-out <PATH>           Write pretty Conary predicate JSON to PATH
   --predicate-compact-out <PATH>   Write compact Conary predicate JSON to PATH
   --subject-out <PATH>             Write Conary subject file to PATH
+  --error-out <PATH>               Write infrastructure error message to PATH on failure
   --queue-wait-ms <MS>             Runner queue wait in milliseconds
   --max-silent-time <SECS>         Per-build silence timeout (default: 3600)
   --build-timeout <SECS>           Per-build hard deadline in seconds
@@ -622,15 +730,26 @@ pub fn cli(args: &[String]) -> Result<bool> {
     };
     let deadline = Instant::now() + Duration::from_secs(u64::from(opts.run_timeout));
     let opts = opts.resolve_paths(&env::current_dir()?);
-    let result = run_single(&opts, deadline)?;
-    emit_outputs(
-        &result,
-        opts.out.as_deref(),
-        opts.summary_out.as_deref(),
-        opts.predicate_out.as_deref(),
-        opts.predicate_compact_out.as_deref(),
-        opts.subject_out.as_deref(),
-        Some(deadline),
-    )?;
-    Ok(result.result == GateVerdict::Pass)
+    let outcome = (|| -> Result<bool> {
+        let result = run_single(&opts, deadline)?;
+        emit_outputs(
+            &result,
+            opts.out.as_deref(),
+            opts.summary_out.as_deref(),
+            opts.predicate_out.as_deref(),
+            opts.predicate_compact_out.as_deref(),
+            opts.subject_out.as_deref(),
+            Some(deadline),
+        )?;
+        Ok(result.result == GateVerdict::Pass)
+    })();
+    if let Err(e) = &outcome {
+        let msg = e.to_string();
+        verdict::note(&msg);
+        if let Some(err_path) = &opts.error_out {
+            let line = msg.replace(['\r', '\n'], " ");
+            let _ = write_file_creating_parents(err_path, format!("{line}\n"));
+        }
+    }
+    outcome
 }

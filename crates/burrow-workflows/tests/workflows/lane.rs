@@ -19,9 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value as JsonValue, json};
 use yaml_serde::Value;
 
-use crate::harness::{
-    Scratch, max_legs, read, repo_file, script, step, steps, text, workflow, write, yaml,
-};
+use crate::harness::{Scratch, read, repo_file, script, step, steps, workflow, write, yaml};
 
 const LANE: &str = "lane into ";
 const DOCS: &str = "docs only into ";
@@ -43,7 +41,7 @@ fn leg(job: &str) -> Option<(u64, u64)> {
     };
     let (k, n) = job.strip_prefix("leg ")?.split_once(" of ")?;
     let (k, n) = (number(k)?, number(n)?);
-    (n >= 2 && k <= n).then_some((k, n))
+    (n >= 1 && k >= 1 && k <= n).then_some((k, n))
 }
 
 fn gate_job(job: &str) -> bool {
@@ -129,12 +127,11 @@ fn the_jobs_are_wired_as_autoland_reads_them() {
     assert_eq!(tip["shell"], "bash");
     assert_eq!(paths["id"], "paths");
     assert_eq!(paths["shell"], "bash");
-    // The base's tip for the docs lane or the legs, which docs only for the
-    // docs lane.
+    // The base's tip for the docs lane or multi-job runs (plan + join).
     for s in [checkout, tip] {
         assert_eq!(
             s["if"],
-            "steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.legs > 1)",
+            "steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)",
             "{s:?}"
         );
     }
@@ -158,34 +155,41 @@ fn the_jobs_are_wired_as_autoland_reads_them() {
         )
     );
 
-    // The whole gate and the docs lane go by what the lane says (whether each
-    // runs, case by case, is pr_base's). The docs lane is a job of its own,
-    // under the name autoland looks for.
-    let (check, docs) = (&wf["jobs"]["check"], &wf["jobs"]["docs"]);
-    // And gate-reuse's lookup, whose hit checks nothing out (reuse.rs).
-    assert_eq!(check["needs"], crate::harness::yaml("[lane, reuse]"));
-    assert_eq!(docs["needs"], crate::harness::yaml("[lane, reuse]"));
-    // Named check with one leg, as it always was, and after its leg with
-    // more, each a name autoland knows for a share of the gate's work.
+    // The whole gate (multi-job plan -> leg -> gate, or single-job check) and
+    // the docs lane go by what the lane says (whether each runs, case by case,
+    // is pr_base's). The docs lane is a job of its own, under the name autoland
+    // looks for.
+    let (plan, leg_job, gate, check, docs) = (
+        &wf["jobs"]["plan"],
+        &wf["jobs"]["leg"],
+        &wf["jobs"]["gate"],
+        &wf["jobs"]["check"],
+        &wf["jobs"]["docs"],
+    );
+    assert_eq!(plan["needs"], yaml("[lane, reuse]"));
+    assert_eq!(leg_job["needs"], yaml("[lane, reuse, plan]"));
+    assert_eq!(gate["needs"], yaml("[lane, reuse, plan, leg]"));
+    assert_eq!(check["needs"], yaml("[lane, reuse]"));
+    assert_eq!(docs["needs"], yaml("[lane, reuse]"));
+    assert_eq!(
+        leg_job["name"],
+        "${{ format('leg {0} of {1}', matrix.leg, needs.plan.outputs.leg-count) }}"
+    );
+    assert_eq!(
+        gate["name"],
+        "${{ (inputs.install-nix || inputs.legs > 1) && 'check' || 'gate' }}"
+    );
     assert_eq!(
         check["name"],
-        "${{ inputs.legs > 1 && format('leg {0} of {1}', matrix.leg, inputs.legs) || 'check' }}"
+        "${{ !inputs.install-nix && inputs.legs <= 1 && 'check' || 'single' }}"
     );
-    // Every name a leg can get, up to the gate's cap (the_legs_go_to_the_cap),
-    // is one autoland knows.
     assert!(gate_job("check"));
     assert!(gate_job(&format!("{DOCS}main from deadbeef")));
-    for bad in [
-        "leg 0 of 2",
-        "leg 3 of 2",
-        "leg 1 of 1",
-        "leg 01 of 2",
-        "other",
-    ] {
+    for bad in ["leg 0 of 2", "leg 3 of 2", "leg 01 of 2", "other"] {
         assert!(!gate_job(bad), "{bad}");
     }
-    for n in 2..=max_legs() {
-        for k in 1..=n {
+    for n in [1u64, 2, 12, 40] {
+        for k in [1, n] {
             assert!(gate_job(&format!("leg {k} of {n}")), "{k} of {n}");
         }
     }
@@ -711,48 +715,49 @@ fn the_docs_lane_builds_only_the_docs_checks() {
     );
 }
 
-/// The workflow's own lists of legs go to the gate's cap and no further:
-/// the matrix's list of each leg count's legs (`legs` indexes it, so entry
-/// i is 1 to i, and entry 0 is one leg), the cap its `legs` input states,
-/// and every caller in the repo, the template's included, within it. The
-/// legs' outputs are attestation.rs's.
+/// Stage 2 cutover: dynamic leg matrix from `plan` (using `vars.BURROW_MAX_LEGS`
+/// falling back to `inputs.legs`), zero static `fromJSON('[[1], ...` matrix
+/// lists, zero static `leg-1..N` job outputs, and no deleted name-hash cap.
 #[test]
-fn the_legs_go_to_the_cap() {
-    let max = max_legs();
+fn dynamic_leg_matrix_replaces_static_lists_and_leg_outputs() {
     let wf = workflow(FLAKE_CHECK);
-    let leg = text(&wf["jobs"]["check"]["strategy"]["matrix"]["leg"]);
-    let list = leg
-        .strip_prefix("${{ fromJSON('")
-        .and_then(|l| l.strip_suffix("')[inputs.legs] }}"))
-        .unwrap_or_else(|| panic!("not one list per leg count: {leg}"));
-    let list: Vec<Vec<usize>> = serde_json::from_str(list).unwrap();
-    assert_eq!(list.len(), max + 1, "{list:?}");
-    for (i, legs) in list.iter().enumerate() {
-        assert_eq!(*legs, (1..=i.max(1)).collect::<Vec<_>>(), "entry {i}");
+    let raw = read(&repo_file(FLAKE_CHECK));
+    assert_eq!(
+        wf["jobs"]["leg"]["strategy"]["matrix"]["leg"],
+        "${{ fromJSON(needs.plan.outputs.legs) }}"
+    );
+    assert!(
+        wf["jobs"]["leg"].get("outputs").is_none(),
+        "build-only leg job must not declare static leg-1..N outputs"
+    );
+    assert!(
+        wf["jobs"]["check"].get("strategy").is_none()
+            && wf["jobs"]["check"].get("outputs").is_none(),
+        "single-job check must have no matrix or leg outputs"
+    );
+    for gone in [
+        "fromJSON('[[1]",
+        "leg-1:",
+        "leg-12:",
+        "flake-log-leg-",
+        "gate-result",
+        "$TOOLS/gate.sh",
+    ] {
+        assert!(
+            !raw.contains(gone),
+            "replaced Stage 1 path {gone:?} still in {FLAKE_CHECK}"
+        );
     }
-    let said = text(&wf["on"]["workflow_call"]["inputs"]["legs"]["description"]);
-    assert!(said.contains(&format!(", 1 to {max}, ")), "{said}");
-    let mut callers = 0;
-    for dir in [".github/workflows", "templates/project/.github/workflows"] {
-        for file in std::fs::read_dir(repo_file(dir)).unwrap() {
-            let file = file.unwrap().path();
-            if file.extension().is_none_or(|e| e != "yml") {
-                continue;
-            }
-            let caller = yaml(&read(&file));
-            for (name, call) in calls(&caller) {
-                let legs = match &call["with"]["legs"] {
-                    Value::Null => 1,
-                    v => v.as_u64().unwrap_or_else(|| panic!("{name:?}: legs {v:?}")),
-                };
-                assert!(
-                    (1..=max as u64).contains(&legs),
-                    "{}: {name:?} runs {legs} legs, past {max}",
-                    file.display()
-                );
-                callers += 1;
-            }
-        }
+    let plan_step = step(&wf["jobs"]["plan"], "plan");
+    assert_eq!(
+        plan_step["env"]["BURROW_MAX_LEGS"],
+        "${{ vars.BURROW_MAX_LEGS }}"
+    );
+    assert_eq!(plan_step["env"]["LEGS"], "${{ inputs.legs }}");
+    // Deleted legacy files and name-hash symbols must stay gone.
+    assert!(!repo_file(".github/flake-check/gate.sh").exists());
+    let gate_rs = read(&repo_file("crates/burrow-flake-check/src/gate.rs"));
+    for gone in ["MAX_LEGS", "hash_what", "annotate_entries"] {
+        assert!(!gate_rs.contains(gone), "{gone} still in gate.rs");
     }
-    assert!(callers >= CALLERS.len() * 2, "{callers} callers");
 }

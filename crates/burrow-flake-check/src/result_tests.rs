@@ -1085,6 +1085,7 @@ fn single_options_resolve_paths_anchors_relative_paths_to_caller_cwd() {
         predicate_out: Some(std::path::PathBuf::from("rel/pred.json")),
         predicate_compact_out: Some(std::path::PathBuf::from("/abs/pred.compact.json")),
         subject_out: Some(std::path::PathBuf::from("rel/subject.txt")),
+        error_out: None,
         queue_wait_ms: None,
         max_silent_time: 3600,
         build_timeout: None,

@@ -210,129 +210,171 @@ fn off_by_default_and_only_a_default_branch_push_asks() {
 }
 
 /// Off (the default), every run's steps are what they were: the lookup's
-/// job is skipped and leaves no hit, so the gate builds, attests and keeps
-/// as before, names no gate in what it attests, and nothing reports a
-/// reuse.
+/// job is skipped and leaves no hit, so the gate runs, names no gate in what
+/// it attests (without a build store), and nothing reports a reuse.
 #[test]
 fn off_nothing_changes() {
     let wf = wf();
-    let (check, gate) = (&wf["jobs"]["check"], &wf["jobs"]["gate"]);
+    let (plan, leg, gate, check) = (
+        &wf["jobs"]["plan"],
+        &wf["jobs"]["leg"],
+        &wf["jobs"]["gate"],
+        &wf["jobs"]["check"],
+    );
+    // Machine runner (single-job mode: install-nix: false, legs: 1).
+    let mut single = push(MAIN, 1, false, V::Null);
+    single.insert("inputs.install-nix".into(), false.into());
+    assert!(job_runs(check, &single));
+    assert!(!job_runs(plan, &single));
+    let single_steps = ran(check, &single);
+    for want in ["actions/checkout", "tools", "gate", "subject"] {
+        assert!(
+            single_steps.iter().any(|s| s == want),
+            "single: {want}: {single_steps:?}"
+        );
+    }
+    for never in ["identity", "reused"] {
+        assert!(
+            !single_steps.iter().any(|s| s == never),
+            "single: {never}: {single_steps:?}"
+        );
+    }
+
+    // Multi-job mode (`install-nix: true`).
     for legs in [1, 4] {
-        let c = push(MAIN, legs, false, V::Null);
-        assert!(job_runs(check, &c), "{legs} legs");
-        let steps = ran(check, &c);
+        let mut c = push(MAIN, legs, false, V::Null);
+        assert!(job_runs(plan, &c), "{legs} legs");
+        assert!(!job_runs(check, &c), "{legs} legs");
+        let plan_steps = ran(plan, &c);
         for want in [
             "actions/checkout",
             "cachix/install-nix-action",
             "tools",
-            "gate",
+            "plan",
         ] {
             assert!(
-                steps.iter().any(|s| s == want),
-                "{legs} legs: {want}: {steps:?}"
+                plan_steps.iter().any(|s| s == want),
+                "{legs} legs plan: {want}: {plan_steps:?}"
             );
         }
-        for never in ["identity", "reused"] {
-            assert!(
-                !steps.iter().any(|s| s == never),
-                "{legs} legs: {never}: {steps:?}"
-            );
-        }
-        if legs > 1 {
-            let mut c = c.clone();
-            c.insert("needs.check.result".into(), "success".into());
-            assert!(job_runs(gate, &c));
-            let steps = ran(gate, &c);
-            assert!(steps.iter().any(|s| s == "gate"), "{steps:?}");
-            assert!(
-                !steps.iter().any(|s| s == "identity" || s == "reused"),
-                "{steps:?}"
-            );
-        }
+        c.insert("needs.plan.result".into(), "success".into());
+        c.insert("needs.plan.outputs.has-legs".into(), "true".into());
+        c.insert("needs.plan.outputs.artifact".into(), "flake-plan-1".into());
+        assert!(job_runs(leg, &c), "{legs} legs");
+        let leg_steps = ran(leg, &c);
+        assert!(leg_steps.iter().any(|s| s == "leg"), "{leg_steps:?}");
+        c.insert("needs.leg.result".into(), "success".into());
+        assert!(job_runs(gate, &c), "{legs} legs");
+        let gate_steps = ran(gate, &c);
+        assert!(gate_steps.iter().any(|s| s == "gate"), "{gate_steps:?}");
+        assert!(
+            !gate_steps.iter().any(|s| s == "identity" || s == "reused"),
+            "{gate_steps:?}"
+        );
     }
 }
 
-/// A hit, with one leg: the job named check runs, and of its steps only the
-/// one that reports the reuse does. Nothing is checked out, no Nix is
-/// installed, no kept build is restored, the gate doesn't build, and
-/// nothing is attested or kept.
+/// A hit in single-job mode (`install-nix: false`, `legs: 1`): the job named
+/// check runs, and of its steps only the one that reports the reuse does.
 #[test]
 fn a_hit_with_one_leg_builds_nothing() {
     let wf = wf();
-    let c = push(MAIN, 1, true, "true".into());
+    let mut c = push(MAIN, 1, true, "true".into());
+    c.insert("inputs.install-nix".into(), false.into());
     assert!(job_runs(&wf["jobs"]["check"], &c));
     assert_eq!(ran(&wf["jobs"]["check"], &c), ["reused"]);
-    let mut c = c;
-    c.insert("needs.check.result".into(), "success".into());
+    assert!(!job_runs(&wf["jobs"]["plan"], &c));
+    c.insert("needs.plan.result".into(), "skipped".into());
+    c.insert("needs.leg.result".into(), "skipped".into());
     assert!(
         !job_runs(&wf["jobs"]["gate"], &c),
-        "the gate job runs with one leg"
+        "the gate job runs in single-job mode"
     );
 }
 
 /// flaky, when the caller asks: the flaky action's start step right before
-/// each leg's gate, from the workflow's own commit, and its file step after
-/// it, before the result is signed. Never on a hit, which builds nothing,
-/// and never unless asked: a caller that grants no issues write is left as
-/// it was (docs/CANON.md#flaky-tests).
+/// each build-only leg (and before single-job `gate`), from the workflow's own
+/// commit, and its file step after it. Never on a hit, which builds nothing,
+/// and never unless asked.
 #[test]
 fn flaky_runs_around_the_gate_only_when_asked() {
     let wf = wf();
-    let check = &wf["jobs"]["check"];
-    for legs in [1, 4] {
-        let mut c = push(MAIN, legs, false, V::Null);
-        let off = ran(check, &c);
-        assert!(!off.iter().any(|s| s.starts_with("flaky")), "{off:?}");
-        c.insert("inputs.flaky".into(), true.into());
-        let on = ran(check, &c);
-        let at = |id: &str| {
-            on.iter()
-                .position(|s| s == id)
-                .unwrap_or_else(|| panic!("{id}: {on:?}"))
-        };
-        assert_eq!(at("flaky-start") + 1, at("gate"), "{on:?}");
-        assert!(at("gate") < at("flaky-file"), "{on:?}");
-        if legs == 1 {
-            assert_eq!(at("flaky-file") + 1, at("subject"), "{on:?}");
-        }
-        let without: Vec<_> = on.iter().filter(|s| !s.starts_with("flaky")).collect();
-        assert_eq!(without, off.iter().collect::<Vec<_>>(), "{legs}");
-    }
-    let mut c = push(MAIN, 1, true, "true".into());
+    let (leg, check) = (&wf["jobs"]["leg"], &wf["jobs"]["check"]);
+
+    // Build-only leg job (multi-job mode).
+    let mut c = push(MAIN, 4, false, V::Null);
+    c.insert("needs.plan.result".into(), "success".into());
+    c.insert("needs.plan.outputs.has-legs".into(), "true".into());
+    let off = ran(leg, &c);
+    assert!(!off.iter().any(|s| s.starts_with("flaky")), "{off:?}");
     c.insert("inputs.flaky".into(), true.into());
-    assert_eq!(ran(check, &c), ["reused"]);
-    for id in ["flaky-start", "flaky-file"] {
-        assert_eq!(
-            step(check, id)["uses"],
-            "./.flake-check/.github/actions/flaky",
-            "{id}"
+    let on = ran(leg, &c);
+    let at = |list: &[String], id: &str| {
+        list.iter()
+            .position(|s| s == id)
+            .unwrap_or_else(|| panic!("{id}: {list:?}"))
+    };
+    assert_eq!(at(&on, "flaky-start") + 1, at(&on, "leg"), "{on:?}");
+    assert_eq!(at(&on, "leg") + 1, at(&on, "flaky-file"), "{on:?}");
+    let without: Vec<_> = on.iter().filter(|s| !s.starts_with("flaky")).collect();
+    assert_eq!(without, off.iter().collect::<Vec<_>>());
+
+    // Single-job mode (`check`).
+    let mut sc = push(MAIN, 1, false, V::Null);
+    sc.insert("inputs.install-nix".into(), false.into());
+    let soff = ran(check, &sc);
+    assert!(!soff.iter().any(|s| s.starts_with("flaky")), "{soff:?}");
+    sc.insert("inputs.flaky".into(), true.into());
+    let son = ran(check, &sc);
+    assert_eq!(at(&son, "flaky-start") + 1, at(&son, "gate"), "{son:?}");
+    assert_eq!(at(&son, "gate") + 1, at(&son, "flaky-file"), "{son:?}");
+    assert_eq!(at(&son, "flaky-file") + 1, at(&son, "subject"), "{son:?}");
+
+    let mut hit = push(MAIN, 1, true, "true".into());
+    hit.insert("inputs.install-nix".into(), false.into());
+    hit.insert("inputs.flaky".into(), true.into());
+    assert_eq!(ran(check, &hit), ["reused"]);
+    for (job_name, job) in [("leg", leg), ("check", check)] {
+        for id in ["flaky-start", "flaky-file"] {
+            assert_eq!(
+                step(job, id)["uses"],
+                "./.flake-check/.github/actions/flaky",
+                "{job_name}/{id}"
+            );
+        }
+        let tools = text(&step(job, "tools")["with"]["sparse-checkout"]);
+        assert!(
+            tools.lines().any(|l| l == ".github/actions/flaky"),
+            "{job_name}: {tools}"
         );
     }
-    let tools = text(&step(check, "tools")["with"]["sparse-checkout"]);
-    assert!(
-        tools.lines().any(|l| l == ".github/actions/flaky"),
-        "{tools}"
-    );
     let input = &wf["on"]["workflow_call"]["inputs"]["flaky"];
     assert_eq!(input["type"], "boolean");
     assert_eq!(input["default"], false);
 }
 
-/// A hit, with legs: no leg runs, and the gate job, named check, runs only
-/// the step that reports the reuse, with the run it names.
+/// A hit in multi-job mode: neither plan nor any leg runs, and the join job
+/// (`gate`, named `check`) runs only the step that reports the reuse.
 #[test]
 fn a_hit_with_legs_runs_no_leg() {
     let wf = wf();
-    let (check, gate) = (&wf["jobs"]["check"], &wf["jobs"]["gate"]);
-    for legs in [2, 4, 8, 12] {
+    let (plan, leg, gate, check) = (
+        &wf["jobs"]["plan"],
+        &wf["jobs"]["leg"],
+        &wf["jobs"]["gate"],
+        &wf["jobs"]["check"],
+    );
+    for legs in [1, 2, 4, 8, 12] {
         let mut c = push(MAIN, legs, true, "true".into());
-        assert!(!job_runs(check, &c), "{legs} legs: a leg runs");
-        c.insert("needs.check.result".into(), "skipped".into());
+        assert!(!job_runs(plan, &c), "{legs} legs: plan runs");
+        c.insert("needs.plan.result".into(), "skipped".into());
+        c.insert("needs.plan.outputs.has-legs".into(), V::Null);
+        assert!(!job_runs(leg, &c), "{legs} legs: a leg runs");
+        c.insert("needs.leg.result".into(), "skipped".into());
         assert!(job_runs(gate, &c), "{legs} legs");
         assert_eq!(value(text(&gate["name"]), &c).text(), "check");
         assert_eq!(ran(gate, &c), ["reused"], "{legs} legs");
     }
-    // The step that reports it is one step, in both jobs, linking the run.
     let reused = step(check, "reused");
     assert_eq!(reused, step(gate, "reused"));
     assert_eq!(reused["env"]["RUN"], "${{ needs.reuse.outputs.run }}");
@@ -354,41 +396,43 @@ fn a_hit_with_legs_runs_no_leg() {
     );
 }
 
-/// No hit (a miss, or no answer at all): the whole gate, as without
-/// gate-reuse, which also names the gate in what it attests.
+/// No hit (a miss, or no answer at all): the whole gate runs and names the
+/// gate in what it attests.
 #[test]
 fn no_hit_runs_the_whole_gate() {
     let wf = wf();
-    let (check, gate) = (&wf["jobs"]["check"], &wf["jobs"]["gate"]);
+    let (plan, gate, check) = (
+        &wf["jobs"]["plan"],
+        &wf["jobs"]["gate"],
+        &wf["jobs"]["check"],
+    );
     for hit in [V::from("false"), V::from(""), V::Null] {
+        // Single-job machine runner (`install-nix: false`, `legs: 1`).
+        let mut single = push(MAIN, 1, true, hit.clone());
+        single.insert("inputs.install-nix".into(), false.into());
+        assert!(job_runs(check, &single), "{hit:?} single");
+        let steps = ran(check, &single);
+        for want in ["actions/checkout", "tools", "identity", "gate", "subject"] {
+            assert!(
+                steps.iter().any(|s| s == want),
+                "{hit:?} single: {want}: {steps:?}"
+            );
+        }
+        assert!(!steps.iter().any(|s| s == "reused"), "{steps:?}");
+
+        // Multi-job mode (`install-nix: true`).
         for legs in [1, 4] {
-            let c = push(MAIN, legs, true, hit.clone());
-            assert!(job_runs(check, &c), "{hit:?} {legs}");
-            let steps = ran(check, &c);
-            for want in [
-                "actions/checkout",
-                "cachix/install-nix-action",
-                "tools",
-                "identity",
-                "gate",
-            ] {
-                assert!(
-                    steps.iter().any(|s| s == want),
-                    "{hit:?} {legs}: {want}: {steps:?}"
-                );
+            let mut c = push(MAIN, legs, true, hit.clone());
+            assert!(job_runs(plan, &c), "{hit:?} {legs}");
+            c.insert("needs.plan.result".into(), "success".into());
+            c.insert("needs.leg.result".into(), "success".into());
+            c.insert("needs.plan.outputs.artifact".into(), "flake-plan-1".into());
+            c.insert("needs.plan.outputs.has-legs".into(), "true".into());
+            let steps = ran(gate, &c);
+            for want in ["tools", "identity", "gate", "subject"] {
+                assert!(steps.iter().any(|s| s == want), "{want}: {steps:?}");
             }
             assert!(!steps.iter().any(|s| s == "reused"), "{steps:?}");
-            if legs == 1 {
-                assert!(steps.iter().any(|s| s == "subject"), "{steps:?}");
-            } else {
-                let mut c = c.clone();
-                c.insert("needs.check.result".into(), "success".into());
-                let steps = ran(gate, &c);
-                for want in ["tools", "identity", "gate", "subject"] {
-                    assert!(steps.iter().any(|s| s == want), "{want}: {steps:?}");
-                }
-                assert!(!steps.iter().any(|s| s == "reused"), "{steps:?}");
-            }
         }
     }
 }
@@ -511,8 +555,14 @@ fn the_identity_is_the_workflows_commit_and_the_inputs_that_change_a_result() {
 #[test]
 fn the_attestation_names_the_gate() {
     let wf = wf();
-    let subject = step(&wf["jobs"]["check"], "subject");
+    let subject = step(&wf["jobs"]["gate"], "subject");
     let s = Scratch::default();
+    let hook = crate::harness::runner_build_hook(&s);
+    let real_nix = crate::harness::which("nix");
+    s.stub(
+        "nix",
+        &format!("{hook}exec {} \"$@\"\n", real_nix.display()),
+    );
     s.stub(
         "curl",
         "echo '{\"count\": 1, \"value\": \"eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln\"}'\n",
@@ -522,11 +572,32 @@ fn the_attestation_names_the_gate() {
     s.git(&repo, &["init", "-q"]);
     s.commit(&repo, "a", "a");
     let sha = s.git(&repo, &["rev-parse", "HEAD"]);
+    let tree = s.git(&repo, &["rev-parse", "HEAD^{tree}"]);
     let gate = "{\"inputs\":{\"legs\":1},\"workflow\":{\"commit\":\"c\"}}";
+    let base_result = serde_json::json!({
+        "contract": "burrow-flake-result/v1",
+        "result": "pass",
+        "tree": {"git_tree": tree, "git_commit": sha, "dirty": false, "flake_subpath": ""},
+        "commit": sha,
+        "revision": null,
+        "plan_digest": "a".repeat(64),
+        "system": "x86_64-linux",
+        "store": {"store_dir": "/nix/store", "build_store": null, "build_store_public_key": null, "substituters": []},
+        "skipped": [],
+        "timing": {"plan": {"discovery_ms": 0, "eval_ms": 0, "eval_outputs_sum_ms": 0, "store_query_ms": 0, "total_ms": 0}, "shared_build_ms": 0, "build_ms": 0, "build_sum_ms": 0, "queue_wait_ms": null, "join_ms": 0},
+        "unknown_outputs": [],
+        "outputs": [],
+        "checks": [],
+        "shared_cold": [],
+        "jobs": [],
+        "flaky_checks": [],
+        "degradations": []
+    });
     let mut predicates = Vec::new();
     for with in [true, false] {
         let temp = s.mkdtemp();
         write(&temp.join("flake.log"), "checks passed\n");
+        write(&temp.join("result.json"), &base_result.to_string());
         if with {
             write(&temp.join("gate.json"), &format!("{gate}\n"));
         }
@@ -539,8 +610,15 @@ fn the_attestation_names_the_gate() {
                 ("GITHUB_SHA", &sha),
                 ("GITHUB_REPOSITORY", "owner/repo"),
                 ("OUTCOME", "success"),
+                ("FILED", ""),
                 ("SKIP", ""),
                 ("PR_HEAD", ""),
+                (
+                    "TOOLS",
+                    crate::harness::repo_file(".github/flake-check")
+                        .to_str()
+                        .unwrap(),
+                ),
                 (
                     "ACTIONS_ID_TOKEN_REQUEST_URL",
                     "https://token.example/x?a=1",
@@ -564,13 +642,17 @@ fn the_attestation_names_the_gate() {
     assert!(!predicates[1].contains("gate"), "{}", predicates[1]);
 }
 
-/// The gate checks from the tree source when gate-reuse is on.
+/// Both `plan` (multi-job) and `check` (single-job) check from the tree source
+/// when gate-reuse is on.
 #[test]
 fn the_gate_checks_the_tree_source() {
     let wf = wf();
-    let check = &wf["jobs"]["check"];
     assert_eq!(
-        step(check, "gate")["env"]["TREE_SOURCE"],
+        step(&wf["jobs"]["plan"], "plan")["env"]["TREE_SOURCE"],
+        "${{ inputs.gate-reuse }}"
+    );
+    assert_eq!(
+        step(&wf["jobs"]["check"], "gate")["env"]["TREE_SOURCE"],
         "${{ inputs.gate-reuse }}"
     );
 }

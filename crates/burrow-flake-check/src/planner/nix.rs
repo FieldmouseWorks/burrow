@@ -390,6 +390,11 @@ fn evaluate_outputs(
 ) -> Result<Vec<EvaluatedOutput>> {
     let indices: Vec<usize> = (0..entries.len()).collect();
     let side = memory::side();
+    eprintln!(
+        "{} outputs to evaluate, {} side by side",
+        indices.len(),
+        side.get()
+    );
     let results = memory::parallel(&indices, &side, |&i, slot| -> Result<EvaluatedOutput> {
         let entry = &entries[i];
         let what = &entry.what;
@@ -427,6 +432,16 @@ fn evaluate_outputs(
             let has = output(cmd("nix-store", &["--check-validity", &drv]))?;
             return Err(if has.status.success() { e } else { none() });
         }
+        let valid = output(cmd("nix-store", &["--check-validity", &drv]))?;
+        if !valid.status.success() {
+            let msg = String::from_utf8_lossy(&valid.stderr);
+            let trimmed = msg.trim();
+            return Err(failed(if trimmed.is_empty() {
+                format!("path '{drv}' is not valid")
+            } else {
+                trimmed.to_owned()
+            }));
+        }
         Ok(EvaluatedOutput {
             what: what.clone(),
             check: entry.check,
@@ -438,7 +453,8 @@ fn evaluate_outputs(
     })?;
 
     let mut evaluated = Vec::with_capacity(results.len());
-    for res in results {
+    for (entry, res) in entries.iter().zip(results) {
+        eprintln!("evaluating {}", entry.what);
         evaluated.push(res?);
     }
     Ok(evaluated)
@@ -548,6 +564,20 @@ fn reject_nix_config(flake: &Path) -> Result<()> {
     Ok(())
 }
 
+fn collect_check_drvs(evaluated: &[EvaluatedOutput], skip: &BTreeSet<String>) -> Vec<String> {
+    let mut unique = BTreeSet::new();
+    for o in evaluated {
+        if o.check {
+            if o.name.as_deref().is_some_and(|n| skip.contains(n)) {
+                eprintln!("not building {}", o.what);
+            } else if let Some(drv) = &o.drv {
+                unique.insert(drv.clone());
+            }
+        }
+    }
+    unique.into_iter().collect()
+}
+
 /// Evaluate the flake once under `eval-apart`, query local and build stores,
 /// and return the computed [`GatePlan`].
 pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
@@ -582,6 +612,9 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
             serde_json::to_string(&raw_plan.other)?
         )));
     }
+    for unknown in &raw_plan.unknown {
+        eprintln!("warning: unknown flake output '{unknown}'");
+    }
 
     let roots = match &opts.roots_dir {
         Some(dir) => {
@@ -605,13 +638,7 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
         opts.build_store.as_deref(),
         opts.build_store_key.as_deref(),
     );
-    let unique_check_drvs: Vec<String> = evaluated
-        .iter()
-        .filter(|o| o.check && o.name.as_deref().is_none_or(|n| !opts.skip.contains(n)))
-        .filter_map(|o| o.drv.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique_check_drvs = collect_check_drvs(&evaluated, &opts.skip);
     let store_dir = unique_check_drvs
         .first()
         .and_then(|d| Path::new(d).parent().map(|p| s(p).to_owned()))

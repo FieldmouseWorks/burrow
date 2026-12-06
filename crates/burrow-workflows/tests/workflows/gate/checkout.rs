@@ -232,53 +232,42 @@ fn with_gate_reuse_a_tree_is_checked_as_its_tree_alone() {
         ],
     );
     g.s.git(&encoded, &["config", "i18n.commitEncoding", "ISO-8859-1"]);
-    for whole in [false, true] {
-        let build = |at: &Path, source: bool| {
-            let head = g.s.git(at, &["rev-parse", "HEAD"]);
-            let r = g.run(
-                at,
-                Run {
-                    whole,
-                    env: &[("TREE_SOURCE", if source { "true" } else { "false" })],
-                    ..Run::default()
-                },
-            );
-            assert_eq!(r.code, 0, "{}", r.out);
-            // The caller's checkout, as it was.
-            assert_eq!(g.s.git(at, &["rev-parse", "HEAD"]), head);
-            assert_eq!(g.s.git(at, &["status", "--porcelain"]), "");
-            // The derivation it built, not where it linked it.
-            r.build()
-                .split_whitespace()
-                .find(|a| a.ends_with(".drv^*"))
-                .expect("a derivation")
-                .to_owned()
-        };
-        let tree = build(&d, true);
-        assert!(
-            tree.contains("-1-1.drv^*") && !tree.contains("-none-"),
-            "{tree}"
+    let build = |at: &Path, source: bool| {
+        let head = g.s.git(at, &["rev-parse", "HEAD"]);
+        let r = g.run(
+            at,
+            Run {
+                env: &[("TREE_SOURCE", if source { "true" } else { "false" })],
+                ..Run::default()
+            },
         );
-        for other in [&shallow, &worktree, &encoded] {
-            assert_eq!(
-                build(other, true),
-                tree,
-                "whole {whole}: {}",
-                other.display()
-            );
-        }
-        // Without it, the full and the shallow checkout of one commit, and
-        // two commits of one tree, are other sources: the test can tell.
-        let (full, cut, older) = (
-            build(&d, false),
-            build(&shallow, false),
-            build(&worktree, false),
-        );
-        assert!(
-            full != cut && full != older,
-            "whole {whole}: {full} {cut} {older}"
-        );
+        assert_eq!(r.code, 0, "{}", r.out);
+        // The caller's checkout, as it was.
+        assert_eq!(g.s.git(at, &["rev-parse", "HEAD"]), head);
+        assert_eq!(g.s.git(at, &["status", "--porcelain"]), "");
+        // The derivation it built, not where it linked it.
+        r.build()
+            .split_whitespace()
+            .find(|a| a.ends_with(".drv^*"))
+            .expect("a derivation")
+            .to_owned()
+    };
+    let tree = build(&d, true);
+    assert!(
+        tree.contains("-1-1.drv^*") && !tree.contains("-none-"),
+        "{tree}"
+    );
+    for other in [&shallow, &worktree, &encoded] {
+        assert_eq!(build(other, true), tree, "{}", other.display());
     }
+    // Without it, the full and the shallow checkout of one commit, and
+    // two commits of one tree, are other sources: the test can tell.
+    let (full, cut, older) = (
+        build(&d, false),
+        build(&shallow, false),
+        build(&worktree, false),
+    );
+    assert!(full != cut && full != older, "{full} {cut} {older}");
     assert_eq!(g.s.git(&d, &["symbolic-ref", "HEAD"]), "refs/heads/main");
 }
 
@@ -327,21 +316,18 @@ fn with_gate_reuse_uncommitted_changes_are_refused() {
     ];
     for (what, make) in change {
         make();
-        for whole in [false, true] {
-            let r = g.run(
-                &d,
-                Run {
-                    whole,
-                    env: &[("TREE_SOURCE", "true")],
-                    ..Run::default()
-                },
-            );
-            assert!(
-                r.fails_with("changes it doesn't hold") && r.builds().is_empty(),
-                "{what}, whole {whole}: {}",
-                r.out
-            );
-        }
+        let r = g.run(
+            &d,
+            Run {
+                env: &[("TREE_SOURCE", "true")],
+                ..Run::default()
+            },
+        );
+        assert!(
+            r.fails_with("changes it doesn't hold") && r.builds().is_empty(),
+            "{what}: {}",
+            r.out
+        );
         g.s.git(&d, &["reset", "-q", "--hard"]);
         g.s.git(&d.join("sub"), &["reset", "-q", "--hard"]);
         assert_eq!(g.s.git(&d, &["status", "--porcelain"]), "", "clean again");
@@ -387,18 +373,15 @@ fn with_gate_reuse_relative_submodules_resolve_as_the_checkouts() {
         ],
     );
     for at in [&top, &elsewhere, &worktree] {
-        for whole in [false, true] {
-            let r = g.run(
-                at,
-                Run {
-                    whole,
-                    env: &[("TREE_SOURCE", "true")],
-                    ..Run::default()
-                },
-            );
-            assert_eq!(r.code, 0, "{} whole {whole}: {}", at.display(), r.out);
-            assert!(r.build().contains("-beside.drv^*"), "{}", at.display());
-        }
+        let r = g.run(
+            at,
+            Run {
+                env: &[("TREE_SOURCE", "true")],
+                ..Run::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{}: {}", at.display(), r.out);
+        assert!(r.build().contains("-beside.drv^*"), "{}", at.display());
     }
 }
 
@@ -431,9 +414,8 @@ fn with_gate_reuse_git_locations_in_the_environment_stay_the_callers() {
     assert_eq!(g.s.git(&d, &["status", "--porcelain"]), "");
 }
 
-/// gate-reuse, without eval-apart (whose snapshot refuses it already): a
-/// lock file that needs changing fails the gate, rather than pass on inputs
-/// the tree doesn't lock, and the checkout's is left as it was.
+/// gate-reuse: a lock file that needs changing fails the gate, rather than
+/// pass on inputs the tree doesn't lock, and the checkout's is left as it was.
 #[test]
 fn with_gate_reuse_the_lock_file_is_the_trees() {
     let g = Gate::new();
@@ -445,7 +427,6 @@ fn with_gate_reuse_the_lock_file_is_the_trees() {
     let r = g.run(
         &d,
         Run {
-            whole: true,
             env: &[("TREE_SOURCE", "true")],
             ..Run::default()
         },
@@ -491,11 +472,33 @@ fn an_uncommitted_checkout_is_evaluated_as_it_is() {
             r#"{{
   outputs = {{ self }}: {{
     checks.{system}.changed = {changed};
-    checks.{system}.pure = if builtins.getEnv "GATE_ENV" == "" then throw "only pure" else null;
     # What nix flake check gives self for a checkout with changes.
     checks.{system}.meta = if self ? dirtyShortRev && self.lastModified > 0
       then derivation {{ name = "meta-${{builtins.replaceStrings [ "-" ] [ "" ] self.dirtyShortRev}}"; system = "{system}"; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }}
       else throw "lost the source's metadata";
+  }};
+}}
+"#,
+            changed = g.drv("changed")
+        ),
+    );
+    let r = g.apart(&d);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let b = r.build();
+    assert!(b.contains("-changed.drv^*"), "{b}");
+    let meta = b.split_whitespace().any(|a| {
+        a.strip_suffix("dirty.drv^*")
+            .and_then(|a| a.rsplit_once("-meta-"))
+            .is_some_and(|(_, h)| !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()))
+    });
+    assert!(meta, "{b}");
+    // Even uncommitted, evaluation stays pure and ignores the runner's env.
+    write(
+        &d.join("flake.nix"),
+        &format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    checks.{system}.pure = if builtins.getEnv "GATE_ENV" == "" then throw "only pure" else {changed};
   }};
 }}
 "#,
@@ -509,15 +512,11 @@ fn an_uncommitted_checkout_is_evaluated_as_it_is() {
             ..Run::default()
         },
     );
-    assert!(r.fails_with("only pure"), "{}", r.out);
-    let b = r.build();
-    assert!(b.contains("-changed.drv^*"), "{b}");
-    let meta = b.split_whitespace().any(|a| {
-        a.strip_suffix("dirty.drv^*")
-            .and_then(|a| a.rsplit_once("-meta-"))
-            .is_some_and(|(_, h)| !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()))
-    });
-    assert!(meta, "{b}");
+    assert!(
+        r.fails_with("only pure") && r.builds().is_empty(),
+        "{}",
+        r.out
+    );
 }
 
 /// Only Git's output terminator may be removed: trimming the caller path

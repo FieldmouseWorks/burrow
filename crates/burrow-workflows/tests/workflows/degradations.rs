@@ -59,7 +59,7 @@ fn soft_steps_have_degradation_reporters() {
 #[test]
 fn refuses_unreported_soft_steps() {
     let mut old = workflow(".github/workflows/flake-check.yml");
-    for step in old["jobs"]["check"]["steps"].as_sequence_mut().unwrap() {
+    for step in old["jobs"]["plan"]["steps"].as_sequence_mut().unwrap() {
         if step["continue-on-error"] == true {
             step.as_mapping_mut()
                 .unwrap()
@@ -79,9 +79,13 @@ fn reporters_fire_only_when_their_soft_step_fails() {
     for (job_name, id, key) in [
         ("reuse", "builds", "builds"),
         ("reuse", "lookup", "gate-reuse"),
-        ("check", "builds", "builds"),
-        ("check", "builds-write", "builds-write"),
-        ("check", "builds-fallback", "builds-fallback"),
+        ("plan", "builds", "builds"),
+        ("plan", "builds-write", "builds-write"),
+        ("plan", "builds-fallback", "builds-fallback"),
+        ("leg", "builds", "builds"),
+        ("leg", "builds-write", "builds-write"),
+        ("leg", "builds-fallback", "builds-fallback"),
+        ("gate", "builds", "builds"),
         ("docs", "builds", "builds"),
         ("docs", "builds-fallback", "builds-fallback"),
         ("negative", "builds", "builds"),

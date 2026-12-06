@@ -60,12 +60,10 @@ fn anything_but_a_derivation_fails_it() {
             },
         );
         assert!(r.fails_with(&error), "{outputs}: {}", r.out);
-        // The rest are still built.
-        assert!(
-            r.builds().iter().any(|b| b.contains("-ok.drv^*")),
-            "{outputs}: {:?}",
-            r.calls
-        );
+        // Every output is evaluated in parallel, and planning stops before
+        // building legs when any output fails.
+        assert_eq!(r.entries().len(), 2, "{outputs}: {:?}", r.calls);
+        assert!(r.builds().is_empty(), "{outputs}: {:?}", r.calls);
     }
 }
 
@@ -186,8 +184,9 @@ fn invalid_derivations_fail(at: At) {
             },
         );
         assert!(r.fails_with(error), "{value} {outputs}: {}", r.out);
+        assert_eq!(r.entries().len(), 3, "{value} {outputs}: {:?}", r.calls);
         assert!(
-            r.builds().iter().any(|b| b.contains("-ok.drv^*")),
+            r.builds().is_empty(),
             "{value} {outputs}: {} {:?}",
             r.out,
             r.calls

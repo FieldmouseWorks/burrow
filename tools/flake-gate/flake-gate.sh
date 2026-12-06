@@ -1,9 +1,9 @@
-# flake-gate: a repo's CI gate, run here. It runs the gate step of the shared
-# flake-check workflow the repo's .github/workflows/flake.yml calls, that
-# step's own script, with the inputs the repo gives it (eval-apart,
-# build-skip), as GitHub runs it, and the gate's own files (the step's
-# TOOLS, the workflow's .github/flake-check) at the workflow's own commit.
-# The workflow stays the gate's one home.
+# flake-gate: a repo's CI gate, run here. It runs the single-job gate step of
+# the shared flake-check workflow the repo's .github/workflows/flake.yml calls
+# (`burrow-flake-check run`: plan + build + join), with the inputs the repo
+# gives it (build-skip, gate-reuse), as GitHub runs it, and the gate's own
+# files (the step's TOOLS, the workflow's .github/flake-check) at the
+# workflow's own commit. The workflow stays the gate's one home.
 #
 #   flake-gate           run it in the repo this is in
 #   flake-gate --print   print the inputs and the script, and run nothing
@@ -79,11 +79,18 @@ env=$(jq -c --argjson with "$with" --argjson inputs "$inputs" --arg tools "$tool
         elif $inputs[$m.i] | has("default") then $inputs[$m.i].default
         else {boolean: "false", number: "0"}[$inputs[$m.i].type] // "" end | tostring)}
       end) | from_entries' <<<"$step") || { echo "flake-gate: can't run $uses's gate step as GitHub would" >&2; exit 1; }
-if jq -e 'has("TOOLS")' <<<"$env" > /dev/null && [ ! -f "$tools/gate.sh" ]; then
-  echo "flake-gate: $uses's gate step runs its files, and there's no .github/flake-check/gate.sh beside it" >&2
-  exit 1
-fi
 jq -r '.[0].run' <<<"$step" > "$tmp/gate.sh"
+if jq -e 'has("TOOLS")' <<<"$env" > /dev/null; then
+  if grep -q 'TOOLS/gate\.sh' "$tmp/gate.sh"; then
+    [ -f "$tools/gate.sh" ] || {
+      echo "flake-gate: $uses's gate step runs its files, and there's no .github/flake-check/gate.sh beside it" >&2
+      exit 1
+    }
+  elif [ ! -f "$tools/run.sh" ]; then
+    echo "flake-gate: $uses's gate step runs its files, and there's no .github/flake-check/run.sh beside it" >&2
+    exit 1
+  fi
+fi
 
 if [ -n "$print" ]; then
   echo "workflow: $uses"

@@ -1,237 +1,450 @@
-//! The gate split across legs: each leg makes the whole plan, evaluates the
-//! outputs whose names hash to it, and builds only the checks among them, so
-//! the legs together evaluate each output once and build each check once.
+//! Stage 2 `plan` -> build-only `leg` -> `gate` (`join`) workflow steps:
+//! - `plan` evaluates the flake once, builds derivations shared cold across
+//!   multiple checks before any leg starts, exports planned `.drv` closures
+//!   with a SHA-256 digest, and emits a dynamic leg matrix sized
+//!   `min(derivations_to_build, max_legs)` using `vars.BURROW_MAX_LEGS` with
+//!   fallback to `inputs.legs` (including caps above 12, and zero legs when
+//!   there is nothing to build);
+//! - each `leg` evaluates nothing, verifies the plan and `.drv` archive
+//!   digests, builds only its assigned share, and writes `leg-result.json` +
+//!   `leg.log`;
+//! - `gate` (`join`) verifies every planned build and tree match (including
+//!   zero-leg runs and shared-build failures), writes the unified result file
+//!   `result.json`, and prints the step summary from it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use super::{EVERY, Gate, Run};
-use crate::harness::{max_legs, read};
+use super::{Gate, Run};
+use crate::harness::read;
 
-/// With legs, each leg evaluates its own share of the outputs, said in the
-/// plan's order, and builds only its checks: together, each once.
+fn parse_outputs(raw: &str) -> BTreeMap<String, String> {
+    raw.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// Run the workflow's `plan` step on `flake_dir`, returning its outputs and
+/// Nix calls.
+fn run_plan_step(
+    g: &Gate,
+    flake_dir: &Path,
+    plan_temp: &Path,
+    extra: &[(&str, &str)],
+) -> (crate::harness::Ran, BTreeMap<String, String>, Vec<String>) {
+    let mut env = vec![
+        ("SKIP", ""),
+        ("LEGS", "4"),
+        ("BURROW_MAX_LEGS", ""),
+        ("TREE_SOURCE", "false"),
+        ("BUILDS", ""),
+        ("BUILDS_SUBSTITUTER", ""),
+        ("BURROW_BUILDS_PUBLIC_KEY", ""),
+    ];
+    env.extend_from_slice(extra);
+    let (ran, calls) = g.run_wf_step("plan", "plan", flake_dir, plan_temp, &env);
+    let outs = parse_outputs(&ran.outputs);
+    (ran, outs, calls)
+}
+
+/// Stage 2 `plan` evaluates once and emits a dynamic leg matrix sized
+/// `min(derivations_to_build, max_legs)`, honoring `BURROW_MAX_LEGS` with
+/// fallback to `LEGS` (`inputs.legs`) and supporting caps beyond 12.
 #[test]
-#[expect(clippy::too_many_lines, reason = "legacy test")]
-fn each_leg_takes_its_own_share() {
+fn plan_evaluates_once_and_emits_dynamic_matrix_with_max_legs_fallback() {
+    let g = Gate::new();
+    let d = g.flake(
+        r#"{
+      checks.${system} = {
+        a = drv "a"; b = drv "b"; c = drv "c"; d = drv "d"; vm = drv "vm";
+      };
+      packages.${system}.p = drv "p";
+      nixosConfigurations.box.config.system.build.toplevel = drv "box";
+    }"#,
+    );
+
+    // 4 buildable checks (vm skipped): BURROW_MAX_LEGS=2 caps to 2 legs even
+    // when inputs.legs is 8.
+    let t1 = g.s.mkdtemp();
+    let (r1, o1, calls1) = run_plan_step(
+        &g,
+        &d,
+        &t1,
+        &[("SKIP", "vm"), ("LEGS", "8"), ("BURROW_MAX_LEGS", "2")],
+    );
+    assert_eq!(r1.code, 0, "{}", r1.said());
+    assert_eq!(calls1[0], "eval plan", "{calls1:?}");
+    let eval_entries = calls1
+        .iter()
+        .filter(|c| c.starts_with("eval entry "))
+        .count();
+    assert_eq!(eval_entries, 7, "{calls1:?}");
+    assert_eq!(o1["status"], "pass");
+    assert_eq!(o1["legs"], "[1,2]");
+    assert_eq!(o1["leg-count"], "2");
+    assert_eq!(o1["has-legs"], "true");
+    assert!(!o1["digest"].is_empty());
+    assert!(!o1["drvs-digest"].is_empty());
+
+    // Empty BURROW_MAX_LEGS falls back to LEGS (`inputs.legs`): LEGS=3 -> 3 legs.
+    let t2 = g.s.mkdtemp();
+    let (r2, o2, _) = run_plan_step(
+        &g,
+        &d,
+        &t2,
+        &[("SKIP", "vm"), ("LEGS", "3"), ("BURROW_MAX_LEGS", "")],
+    );
+    assert_eq!(r2.code, 0, "{}", r2.said());
+    assert_eq!(o2["legs"], "[1,2,3]");
+    assert_eq!(o2["leg-count"], "3");
+
+    // BURROW_MAX_LEGS > 12 (no old 12-leg static cap): 4 buildable checks with
+    // cap 32 emits min(4, 32) = 4 legs.
+    let t3 = g.s.mkdtemp();
+    let (r3, o3, _) = run_plan_step(
+        &g,
+        &d,
+        &t3,
+        &[("SKIP", "vm"), ("LEGS", "1"), ("BURROW_MAX_LEGS", "32")],
+    );
+    assert_eq!(r3.code, 0, "{}", r3.said());
+    assert_eq!(o3["legs"], "[1,2,3,4]");
+    assert_eq!(o3["leg-count"], "4");
+}
+
+fn stage_plan_for_leg(plan_temp: &Path, leg_temp: &Path) {
+    fs::create_dir_all(leg_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        leg_temp.join("plan/plan.json"),
+    );
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/drvs.export"),
+        leg_temp.join("plan/drvs.export"),
+    );
+}
+
+fn assert_tampered_digests_rejected(
+    g: &Gate,
+    d: &Path,
+    plan_temp: &Path,
+    plan_out: &BTreeMap<String, String>,
+) {
+    let bad_temp = g.s.mkdtemp();
+    stage_plan_for_leg(plan_temp, &bad_temp);
+    let zeros = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    for (label, p_dig, d_dig) in [
+        ("tampered plan", zeros, plan_out["drvs-digest"].as_str()),
+        ("tampered drv archive", plan_out["digest"].as_str(), zeros),
+    ] {
+        let (ran, calls) = g.run_wf_step(
+            "leg",
+            "leg",
+            d,
+            &bad_temp,
+            &[
+                ("PLAN_DIGEST", p_dig),
+                ("DRVS_DIGEST", d_dig),
+                ("LEG", "1"),
+                ("TREE", &plan_out["tree"]),
+                ("BUILDS", ""),
+                ("BUILDS_SUBSTITUTER", ""),
+                ("BURROW_BUILDS_PUBLIC_KEY", ""),
+            ],
+        );
+        assert_ne!(ran.code, 0, "{label}: {}", ran.said());
+        assert!(
+            ran.said().contains("digest mismatch"),
+            "{label}: {}",
+            ran.said()
+        );
+        assert!(calls.is_empty(), "{label} ran nix: {calls:?}");
+    }
+}
+
+fn run_all_legs(
+    g: &Gate,
+    d: &Path,
+    plan_temp: &Path,
+    plan_out: &BTreeMap<String, String>,
+    leg_ids: &[usize],
+    join_temp: &Path,
+) -> Vec<String> {
+    let mut built_targets = Vec::new();
+    for k in leg_ids {
+        let leg_temp = g.s.mkdtemp();
+        stage_plan_for_leg(plan_temp, &leg_temp);
+        let k_s = k.to_string();
+        let (ran, calls) = g.run_wf_step(
+            "leg",
+            "leg",
+            d,
+            &leg_temp,
+            &[
+                ("PLAN_DIGEST", &plan_out["digest"]),
+                ("DRVS_DIGEST", &plan_out["drvs-digest"]),
+                ("LEG", &k_s),
+                ("TREE", &plan_out["tree"]),
+                ("BUILDS", ""),
+                ("BUILDS_SUBSTITUTER", ""),
+                ("BURROW_BUILDS_PUBLIC_KEY", ""),
+            ],
+        );
+        assert_eq!(ran.code, 0, "leg {k}: {}", ran.said());
+        assert!(
+            calls.iter().all(|c| !c.starts_with("eval ")),
+            "leg {k} evaluated the flake: {calls:?}"
+        );
+        for b in calls.iter().filter(|c| c.starts_with("build ")) {
+            built_targets.extend(
+                b.split_whitespace()
+                    .filter(|t| t.ends_with(".drv^*"))
+                    .map(|t| t.split_once('-').unwrap().1.to_owned()),
+            );
+        }
+        let dst = join_temp.join("legs").join(format!("flake-leg-{k}-test"));
+        fs::create_dir_all(&dst).unwrap();
+        burrow_test::copy_file(
+            leg_temp.join("leg-artifact/leg-result.json"),
+            dst.join("leg-result.json"),
+        );
+        burrow_test::copy_file(leg_temp.join("leg-artifact/leg.log"), dst.join("leg.log"));
+    }
+    built_targets.sort();
+    built_targets
+}
+
+/// Build-only legs evaluate nothing, verify plan and `.drv` digests before
+/// building, build only their assigned share, and `gate` (`join`) combines
+/// every leg into the unified result file, log, and step summary.
+#[test]
+fn build_only_legs_evaluate_nothing_and_verify_plan_and_drv_digests() {
     let g = Gate::new();
     let d = g.flake(
         r#"{
       checks.${system} = { a = drv "a"; b = drv "b"; c = drv "c"; d = drv "d"; vm = drv "vm"; };
       packages.${system}.p = drv "p";
-      nixosConfigurations.box.config.system.build.toplevel = drv "box";
     }"#,
     );
-    let r = g.run(
+    let plan_temp = g.s.mkdtemp();
+    let (planned, plan_out, _) = run_plan_step(
+        &g,
+        &d,
+        &plan_temp,
+        &[("SKIP", "vm"), ("LEGS", "3"), ("BURROW_MAX_LEGS", "3")],
+    );
+    assert_eq!(planned.code, 0, "{}", planned.said());
+    let leg_ids: Vec<usize> = serde_json::from_str(&plan_out["legs"]).unwrap();
+    assert_eq!(leg_ids, [1, 2, 3]);
+
+    assert_tampered_digests_rejected(&g, &d, &plan_temp, &plan_out);
+
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        join_temp.join("plan/plan.json"),
+    );
+    let built_targets = run_all_legs(&g, &d, &plan_temp, &plan_out, &leg_ids, &join_temp);
+    assert_eq!(built_targets, ["a.drv^*", "b.drv^*", "c.drv^*", "d.drv^*"]);
+
+    let (joined, join_calls) = g.run_wf_step(
+        "gate",
+        "gate",
+        &d,
+        &join_temp,
+        &[
+            ("PLAN_RESULT", "success"),
+            ("PLAN_DIGEST", &plan_out["digest"]),
+            ("PLAN_STATUS", "pass"),
+            ("PLAN_ERROR", ""),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", "vm"),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    );
+    assert_eq!(joined.code, 0, "{}", joined.said());
+    assert!(join_calls.is_empty(), "join ran nix: {join_calls:?}");
+    let result: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(result["contract"], "burrow-flake-result/v1");
+    assert_eq!(result["result"], "pass");
+    assert_eq!(result["plan_digest"], plan_out["digest"]);
+    let names: BTreeSet<&str> = result["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["a", "b", "c", "d", "vm"]));
+    let log = read(&join_temp.join("flake.log"));
+    assert!(
+        log.contains("leg 1 of 3:") && log.contains("leg 3 of 3:"),
+        "{log}"
+    );
+}
+
+/// Shared cold derivations referenced by multiple checks are built once in
+/// `plan`'s `shared` step before legs start; when `shared` fails, legs are
+/// skipped and `join` records `result: "fail"` with zero leg results.
+#[test]
+fn shared_cold_derivations_built_once_before_legs_and_failure_skips_legs() {
+    let g = Gate::new();
+    let d = g.flake(
+        r#"{
+      checks.${system} =
+        let
+          shared = derivation {
+            name = "shared-dep";
+            inherit system;
+            builder = "/bin/sh";
+            args = [ "-c" "echo shared > $out" ];
+          };
+          using = name: derivation {
+            inherit name system shared;
+            builder = "/bin/sh";
+            args = [ "-c" "cat $shared > $out" ];
+          };
+        in {
+          a = using "a";
+          b = using "b";
+        };
+    }"#,
+    );
+    let plan_temp = g.s.mkdtemp();
+    let (planned, plan_out, _) = run_plan_step(&g, &d, &plan_temp, &[("LEGS", "2")]);
+    assert_eq!(planned.code, 0, "{}", planned.said());
+    assert_eq!(plan_out["shared-count"], "1", "{plan_out:?}");
+
+    // Passing shared step builds shared-dep once and writes shared-result.json.
+    let (shared_ok, shared_calls) = g.run_wf_step(
+        "plan",
+        "shared",
+        &d,
+        &plan_temp,
+        &[
+            ("PLAN_DIGEST", &plan_out["digest"]),
+            ("BUILDS", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
+        ],
+    );
+    assert_eq!(shared_ok.code, 0, "{}", shared_ok.said());
+    assert!(
+        shared_calls
+            .iter()
+            .any(|c| c.starts_with("build ") && c.contains("-shared-dep.drv^*")),
+        "{shared_calls:?}"
+    );
+    let shared_json: serde_json::Value =
+        serde_json::from_str(&read(&plan_temp.join("plan-artifact/shared-result.json"))).unwrap();
+    assert_eq!(shared_json["status"], "pass");
+
+    // Failing shared step writes status=fail and exits non-zero; join with 0
+    // leg results produces unified result=fail.
+    let fail_temp = g.s.mkdtemp();
+    let (planned2, plan_out2, _) = run_plan_step(&g, &d, &fail_temp, &[("LEGS", "2")]);
+    assert_eq!(planned2.code, 0, "{}", planned2.said());
+    let (shared_fail, _) = g.run_wf_step(
+        "plan",
+        "shared",
+        &d,
+        &fail_temp,
+        &[
+            ("PLAN_DIGEST", &plan_out2["digest"]),
+            ("BUILD_FAIL", "-shared-dep.drv"),
+            ("BUILDS", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+            ("BURROW_BUILDS_PUBLIC_KEY", ""),
+        ],
+    );
+    assert_ne!(shared_fail.code, 0, "{}", shared_fail.said());
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    for f in ["plan.json", "shared-result.json", "shared.log"] {
+        burrow_test::copy_file(
+            fail_temp.join("plan-artifact").join(f),
+            join_temp.join("plan").join(f),
+        );
+    }
+    let (joined, _) = g.run_wf_step(
+        "gate",
+        "gate",
+        &d,
+        &join_temp,
+        &[
+            ("PLAN_RESULT", "failure"),
+            ("PLAN_DIGEST", &plan_out2["digest"]),
+            ("PLAN_STATUS", "pass"),
+            ("PLAN_ERROR", ""),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", ""),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    );
+    assert_ne!(joined.code, 0, "{}", joined.said());
+    let result: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(result["result"], "fail", "{result}");
+}
+
+/// When there is nothing to build (all checks skipped or already cached),
+/// `plan` emits zero legs (`legs=[]`, `has-legs=false`) and `gate` (`join`)
+/// passes cleanly with zero leg results.
+#[test]
+fn zero_leg_run_when_nothing_to_build_passes_join() {
+    let g = Gate::new();
+    let d = g.flake(r#"{ checks.${system}.vm = drv "vm"; packages.${system}.p = drv "p"; }"#);
+    let plan_temp = g.s.mkdtemp();
+    let (planned, plan_out, _) = run_plan_step(&g, &d, &plan_temp, &[("SKIP", "vm")]);
+    assert_eq!(planned.code, 0, "{}", planned.said());
+    assert_eq!(plan_out["legs"], "[]");
+    assert_eq!(plan_out["leg-count"], "0");
+    assert_eq!(plan_out["has-legs"], "false");
+
+    let join_temp = g.s.mkdtemp();
+    fs::create_dir_all(join_temp.join("plan")).unwrap();
+    burrow_test::copy_file(
+        plan_temp.join("plan-artifact/plan.json"),
+        join_temp.join("plan/plan.json"),
+    );
+    let (joined, _) = g.run_wf_step(
+        "gate",
+        "gate",
+        &d,
+        &join_temp,
+        &[
+            ("PLAN_RESULT", "success"),
+            ("PLAN_DIGEST", &plan_out["digest"]),
+            ("PLAN_STATUS", "pass"),
+            ("PLAN_ERROR", ""),
+            ("PLAN_BUILDS_DEGRADED", "false"),
+            ("PLAN_BUILDS_FALLBACK", "false"),
+            ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+            ("SKIP", "vm"),
+            ("BUILDS_SUBSTITUTER", ""),
+        ],
+    );
+    assert_eq!(joined.code, 0, "{}", joined.said());
+    let result: serde_json::Value =
+        serde_json::from_str(&read(&join_temp.join("result.json"))).unwrap();
+    assert_eq!(result["result"], "pass", "{result}");
+    assert_eq!(result["checks"][0]["name"], "vm");
+    assert_eq!(result["checks"][0]["outcome"], "skipped");
+    // Single-job mode (`check` job) handles the same zero-build flake cleanly.
+    let single = g.run(
         &d,
         Run {
             skip: "vm",
             ..Run::default()
         },
     );
-    assert_eq!(r.code, 0, "{}", r.out);
-    let mut whole: Vec<String> = r.entries().into_iter().map(str::to_owned).collect();
-    assert_eq!(whole.len(), 7, "{:?}", r.calls);
-    whole.sort();
-    let plan = g.s.join("plan.json");
-    for n in [1, 2, 3, 7, 8] {
-        let (mut seen, mut built, mut plans) = (Vec::new(), Vec::new(), BTreeSet::new());
-        for k in 1..=n {
-            let _ = fs::remove_file(&plan);
-            let (leg, legs) = (k.to_string(), n.to_string());
-            let r = g.run(
-                &d,
-                Run {
-                    skip: "vm",
-                    legs: Some((&leg, &legs)),
-                    ..Run::default()
-                },
-            );
-            assert_eq!(r.code, 0, "leg {k} of {n}: {}", r.out);
-            // The plan it shares out, where the leg's step reads it for the
-            // gate job to hold it to every other leg's.
-            plans.insert(read(&plan));
-            // Every leg makes the plan, then evaluates its own share.
-            assert_eq!(r.calls[0], "eval plan", "leg {k} of {n}: {:?}", r.calls);
-            // Each said in the plan's order, however they ran.
-            let plan_json: serde_json::Value = serde_json::from_str(&read(&plan)).unwrap();
-            let order: Vec<&str> = plan_json["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| e["what"].as_str().unwrap())
-                .collect();
-            let said: Vec<usize> = r
-                .out
-                .lines()
-                .filter_map(|l| l.strip_prefix("evaluating "))
-                .map(|w| order.iter().position(|o| *o == w).unwrap())
-                .collect();
-            assert_eq!(said.len(), r.entries().len(), "leg {k} of {n}: {}", r.out);
-            assert!(said.is_sorted(), "leg {k} of {n}: {}", r.out);
-            assert_eq!(
-                r.out.contains(&format!("leg {k} of {n}:")),
-                n > 1,
-                "leg {k} of {n}: {}",
-                r.out
-            );
-            seen.extend(r.entries().into_iter().map(str::to_owned));
-            for b in r.builds() {
-                built.extend(b.split_whitespace().skip(4).map(|t| {
-                    t.split_once('-')
-                        .unwrap_or_else(|| panic!("{t}"))
-                        .1
-                        .to_owned()
-                }));
-            }
-        }
-        seen.sort();
-        assert_eq!(seen, whole, "{n} legs");
-        assert_eq!(plans.len(), 1, "{n} legs: {plans:?}");
-        // Each check built once, by the leg that evaluated it, and the
-        // skipped one by none.
-        built.sort();
-        assert_eq!(
-            built,
-            ["a.drv^*", "b.drv^*", "c.drv^*", "d.drv^*"],
-            "{n} legs"
-        );
-    }
-    // A failure in one leg fails that leg, and only that one.
-    let c = legs_of(&g, &d, 3)[&format!("checks.{}.c", g.system)];
-    let failed: Vec<usize> = (1..=3)
-        .filter(|k| {
-            g.run(
-                &d,
-                Run {
-                    skip: "vm",
-                    build_fail: "-c.drv",
-                    legs: Some((&k.to_string(), "3")),
-                    ..Run::default()
-                },
-            )
-            .code
-                != 0
-        })
-        .collect();
-    assert_eq!(failed, [c]);
-    let broken = g.flake(r#"{ checks.${system} = { a = drv "a"; b = throw "broken check"; }; }"#);
-    let runs: Vec<_> = ["1", "2"]
-        .into_iter()
-        .map(|k| {
-            g.run(
-                &broken,
-                Run {
-                    legs: Some((k, "2")),
-                    ..Run::default()
-                },
-            )
-        })
-        .collect();
-    let failed: Vec<_> = runs.iter().filter(|r| r.code != 0).collect();
-    assert!(
-        failed.len() == 1 && failed[0].fails_with("broken check"),
-        "{:?}",
-        runs.iter().map(|r| &r.out).collect::<Vec<_>>()
-    );
-}
-
-/// Each output's leg is its name's: one added that sorts first, ahead of
-/// every other in the plan, moves none of them to another leg, away from
-/// the builds main's gate kept for it there (keep-builds).
-#[test]
-fn an_output_added_moves_no_other_to_another_leg() {
-    let g = Gate::new();
-    let checks = r#"a = drv "a"; b = drv "b"; c = drv "c"; d = drv "d"; e = drv "e"; f = drv "f";"#;
-    let before = g.flake(&format!(
-        r#"{{ checks.${{system}} = {{ {checks} }}; packages.${{system}}.p = drv "p"; }}"#
-    ));
-    let after = g.flake(&format!(
-        r#"{{ checks.${{system}} = {{ "0" = drv "zero"; {checks} }}; packages.${{system}}.p = drv "p"; }}"#
-    ));
-    for n in [2, 3, 4, 8] {
-        let (was, now) = (legs_of(&g, &before, n), legs_of(&g, &after, n));
-        assert_eq!(now.len(), was.len() + 1, "{n} legs: {now:?}");
-        // Shared out, not all one leg's.
-        assert!(
-            was.values().collect::<BTreeSet<_>>().len() > 1,
-            "{n} legs: {was:?}"
-        );
-        for (what, leg) in &was {
-            assert_eq!(
-                now.get(what),
-                Some(leg),
-                "{n} legs: {what} moved: {was:?} then {now:?}"
-            );
-        }
-    }
-}
-
-/// Which leg of `n` evaluates each of the flake's outputs, by name.
-fn legs_of(g: &Gate, d: &Path, n: usize) -> BTreeMap<String, usize> {
-    let mut legs = BTreeMap::new();
-    for k in 1..=n {
-        let (leg, of) = (k.to_string(), n.to_string());
-        let r = g.run(
-            d,
-            Run {
-                legs: Some((&leg, &of)),
-                ..Run::default()
-            },
-        );
-        assert_eq!(r.code, 0, "leg {k} of {n}: {}", r.out);
-        let plan: serde_json::Value = serde_json::from_str(&read(&g.s.join("plan.json"))).unwrap();
-        for e in r.entries() {
-            let i: usize = e.strip_prefix("eval entry ").unwrap().parse().unwrap();
-            let what = plan["entries"][i]["what"].as_str().unwrap().to_owned();
-            assert_eq!(legs.insert(what, k), None, "leg {k} of {n}: {e} twice");
-        }
-    }
-    legs
-}
-
-/// Legs without eval-apart, or a leg that isn't one of 1 to the cap
-/// (`MAX_LEGS`), are refused before anything is evaluated.
-#[test]
-fn legs_it_cant_run_are_refused() {
-    let g = Gate::new();
-    let every = g.flake(EVERY);
-    let (max, past) = (max_legs().to_string(), (max_legs() + 1).to_string());
-    let past_why = format!("can't run leg 1 of {past}: there are 1 to {max} legs");
-    let zero_why = format!("can't run leg 01 of {max}");
-    for (apart, leg, legs, why) in [
-        (false, "1", "2", "legs need eval-apart"),
-        (true, "3", "2", "can't run leg 3 of 2"),
-        (true, "1", past.as_str(), past_why.as_str()),
-        (true, "01", max.as_str(), zero_why.as_str()),
-        (true, "0", "1", "can't run leg 0 of 1"),
-        (true, "", "", "can't run leg  of"),
-        (true, "1", "x", "can't run leg 1 of x"),
-    ] {
-        let r = g.run(
-            &every,
-            Run {
-                whole: !apart,
-                legs: Some((leg, legs)),
-                ..Run::default()
-            },
-        );
-        assert!(r.fails_with(why), "{apart} {leg} {legs}: {}", r.out);
-        assert!(r.calls.is_empty(), "{apart} {leg} {legs}: {:?}", r.calls);
-    }
-}
-
-/// As many legs as the cap, two-digit leg numbers included, partition a
-/// flake's outputs cleanly across legs.
-#[test]
-fn legs_to_the_cap_partition_outputs_cleanly() {
-    let g = Gate::new();
-    let every = g.flake(EVERY);
-    let max = max_legs();
-    let assigned = legs_of(&g, &every, max);
-    assert!(!assigned.is_empty());
-    assert!(
-        assigned.values().all(|k| (1..=max).contains(k)),
-        "{assigned:?}"
-    );
+    assert_eq!(single.code, 0, "{}", single.out);
+    assert!(single.builds().is_empty(), "{:?}", single.calls);
 }

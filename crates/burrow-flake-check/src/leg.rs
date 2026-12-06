@@ -33,6 +33,8 @@ pub struct LegOptions {
     pub flaky_expired: Option<PathBuf>,
     pub flaky_report: Option<PathBuf>,
     pub roots_dir: Option<PathBuf>,
+    pub import_drvs: Option<PathBuf>,
+    pub drvs_digest: Option<String>,
 }
 
 /// Options for building `plan.shared_cold` derivations via [`run_shared_cold`].
@@ -52,7 +54,7 @@ pub struct SharedColdOptions<'a> {
 /// Outcome of building `plan.shared_cold` derivations, preserving the
 /// distinction between a build failure (`Fail`) and an infrastructure or
 /// deadline error (`Error`), plus any degradations observed by the worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedBuildOutcome {
     pub status: GateVerdict,
     pub error: Option<String>,
@@ -536,6 +538,34 @@ pub fn worker_cli(args: &[String]) -> i32 {
     verdict::worker(result)
 }
 
+fn leg_worker_args(opts: &LegOptions, plan_digest: &str, report_path: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--worker".to_owned(),
+        "leg".to_owned(),
+        "--plan".to_owned(),
+        s(&opts.plan).to_owned(),
+        "--plan-digest".to_owned(),
+        plan_digest.to_owned(),
+        "--leg".to_owned(),
+        opts.leg.to_string(),
+        "--worker-report".to_owned(),
+        s(report_path).to_owned(),
+    ];
+    if let Some(t) = &opts.tree {
+        args.extend(["--tree".to_owned(), t.clone()]);
+    }
+    if let Some(p) = &opts.flaky_expired {
+        args.extend(["--flaky-expired".to_owned(), s(p).to_owned()]);
+    }
+    if let Some(p) = &opts.flaky_report {
+        args.extend(["--flaky-report".to_owned(), s(p).to_owned()]);
+    }
+    if let Some(p) = &opts.roots_dir {
+        args.extend(["--roots-dir".to_owned(), s(p).to_owned()]);
+    }
+    args
+}
+
 /// Execute a verified build-only leg under `watch()` with deadline enforcement,
 /// capturing the leg log, free disk at start/end, queue wait, and per-check
 /// results, and writing the [`LegResult`] JSON when `opts.out` is set.
@@ -547,6 +577,13 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
         opts.leg,
         opts.tree.as_deref(),
     )?;
+    if let Some(archive) = &opts.import_drvs {
+        let digest = opts
+            .drvs_digest
+            .as_deref()
+            .ok_or_else(|| err("--import-drvs requires --drvs-digest <DIGEST> (or DRVS_DIGEST)"))?;
+        crate::drvs::import_drvs(archive, digest, &verified.planned_leg.drvs)?;
+    }
 
     let mut disk = DiskSpace::start(Some(Path::new(&verified.plan.store.store_dir)));
     let started = Instant::now();
@@ -574,30 +611,7 @@ pub fn run_leg(opts: &LegOptions) -> Result<LegResult> {
     let mut log_file = fs::File::create(&log_path)
         .map_err(|e| err(format!("couldn't create {}: {e}", log_path.display())))?;
 
-    let mut worker_args = vec![
-        "--worker".to_owned(),
-        "leg".to_owned(),
-        "--plan".to_owned(),
-        s(&opts.plan).to_owned(),
-        "--plan-digest".to_owned(),
-        verified.plan_digest.clone(),
-        "--leg".to_owned(),
-        opts.leg.to_string(),
-        "--worker-report".to_owned(),
-        s(&report_path).to_owned(),
-    ];
-    if let Some(t) = &opts.tree {
-        worker_args.extend(["--tree".to_owned(), t.clone()]);
-    }
-    if let Some(p) = &opts.flaky_expired {
-        worker_args.extend(["--flaky-expired".to_owned(), s(p).to_owned()]);
-    }
-    if let Some(p) = &opts.flaky_report {
-        worker_args.extend(["--flaky-report".to_owned(), s(p).to_owned()]);
-    }
-    if let Some(p) = &opts.roots_dir {
-        worker_args.extend(["--roots-dir".to_owned(), s(p).to_owned()]);
-    }
+    let worker_args = leg_worker_args(opts, &verified.plan_digest, &report_path);
     let refs: Vec<&str> = worker_args.iter().map(String::as_str).collect();
     let mut c = merged(s(&env::current_exe()?), &refs);
     apply_worker_build_env(
@@ -709,6 +723,8 @@ struct LegCliFlags {
     flaky_expired: Option<PathBuf>,
     flaky_report: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
+    import_drvs: Option<PathBuf>,
+    drvs_digest: Option<String>,
 }
 
 fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
@@ -753,6 +769,8 @@ fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
             "--flaky-expired" => f.flaky_expired = Some(PathBuf::from(next(&mut i)?)),
             "--flaky-report" => f.flaky_report = Some(PathBuf::from(next(&mut i)?)),
             "--roots-dir" => f.roots_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--import-drvs" => f.import_drvs = Some(PathBuf::from(next(&mut i)?)),
+            "--drvs-digest" => f.drvs_digest = Some(next(&mut i)?),
             other => return Err(err(format!("unknown flag {other:?}"))),
         }
         i += 1;
@@ -809,6 +827,8 @@ where
         flaky_expired: f.flaky_expired,
         flaky_report: f.flaky_report,
         roots_dir: f.roots_dir,
+        import_drvs: f.import_drvs,
+        drvs_digest: f.drvs_digest.or_else(|| non_empty(env_var("DRVS_DIGEST"))),
     }))
 }
 
@@ -830,7 +850,9 @@ Options:
   --run-timeout <SECS>      Whole-leg wall-clock deadline (default: 10800)
   --flaky-expired <PATH>    Path to expired flaky checks list (default: FLAKY_EXPIRED)
   --flaky-report <PATH>     Path to flaky JSONL report (default: FLAKY_REPORT)
-  --roots-dir <PATH>        Directory for temporary GC roots"
+  --roots-dir <PATH>        Directory for temporary GC roots
+  --import-drvs <PATH>      Derivation closure archive exported by `plan`
+  --drvs-digest <DIGEST>    Expected SHA-256 digest of `--import-drvs` (default: DRVS_DIGEST)"
 }
 
 /// CLI entrypoint for `burrow-flake-check leg`. Returns `Ok(true)` if the leg

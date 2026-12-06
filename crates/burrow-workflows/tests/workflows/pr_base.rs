@@ -55,48 +55,98 @@ fn the_gate_runs_where_it_should() {
         ("pull_request", "success", "full".into(), true, false, false),
         ("pull_request", "success", "docs".into(), true, false, false),
     ] {
+        // Machine runner (`install-nix: false`, `legs: 1`): single-job `check`.
         let c = ctx([
             ("cancelled()", cancelled.into()),
             ("github.event_name", event.into()),
             ("needs.lane.result", lane_result.into()),
             ("needs.lane.outputs.gate", lane_gate.clone()),
-            // gate-reuse off, or no hit: reuse.rs has the rest.
             ("needs.reuse.outputs.hit", V::Null),
+            ("inputs.install-nix", false.into()),
             ("inputs.legs", V::from(1)),
         ]);
         let case = format!("{event} {lane_result} {lane_gate:?} cancelled {cancelled}");
         assert_eq!(
             value(text(&jobs["check"]["if"]), &c).truthy(),
             whole,
-            "{case}"
+            "single {case}"
+        );
+        assert!(
+            !value(text(&jobs["plan"]["if"]), &c).truthy(),
+            "plan ran in single mode: {case}"
         );
         assert_eq!(
             value(text(&jobs["docs"]["if"]), &c).truthy(),
             docs_lane,
-            "{case}"
+            "docs {case}"
+        );
+
+        // Multi-job mode (`install-nix: true`): `plan` runs, not single-job `check`.
+        let mut multi = c.clone();
+        multi.insert("inputs.install-nix".into(), true.into());
+        assert_eq!(
+            value(text(&jobs["plan"]["if"]), &multi).truthy(),
+            whole,
+            "plan {case}"
+        );
+        assert!(
+            !value(text(&jobs["check"]["if"]), &multi).truthy(),
+            "single check ran in multi mode: {case}"
         );
     }
-    // The gate job: with legs, once they've all passed or failed; never with
-    // one leg, nor once a leg was cancelled or none ran, nor once the run was.
-    for (legs, check, cancelled, verdict) in [
-        (4, "success", false, true),
-        (4, "failure", false, true),
-        (4, "cancelled", false, false),
-        (4, "skipped", false, false),
-        (4, "success", true, false),
-        (1, "success", false, false),
-        (1, "failure", false, false),
+    // Build-only legs: run only when plan succeeded and emitted at least one leg.
+    assert_leg_and_gate_conditions(&jobs);
+}
+
+fn assert_leg_and_gate_conditions(jobs: &yaml_serde::Value) {
+    for (install_nix, legs, plan_res, has_legs, cancelled, runs) in [
+        (true, 4, "success", "true", false, true),
+        (true, 1, "success", "true", false, true),
+        (true, 4, "success", "false", false, false), // zero-leg run!
+        (true, 4, "failure", "true", false, false),
+        (true, 4, "cancelled", "true", false, false),
+        (true, 4, "success", "true", true, false),
+        (false, 1, "success", "true", false, false), // single-job machine runner
     ] {
         let c = ctx([
             ("cancelled()", cancelled.into()),
+            ("inputs.install-nix", install_nix.into()),
             ("inputs.legs", V::from(legs)),
-            ("needs.check.result", check.into()),
+            ("needs.plan.result", plan_res.into()),
+            ("needs.plan.outputs.has-legs", has_legs.into()),
+        ]);
+        assert_eq!(
+            value(text(&jobs["leg"]["if"]), &c).truthy(),
+            runs,
+            "leg nix={install_nix} legs={legs} plan={plan_res} has_legs={has_legs} cancelled={cancelled}"
+        );
+    }
+    // The join job (`gate`, named `check` in multi-job mode): runs once plan
+    // passed or failed (including zero-leg runs where leg is skipped), never
+    // when leg was cancelled or in single-job mode.
+    for (install_nix, legs, plan_res, leg_res, cancelled, verdict) in [
+        (true, 4, "success", "success", false, true),
+        (true, 4, "success", "failure", false, true),
+        (true, 4, "success", "skipped", false, true), // zero-leg run!
+        (true, 4, "failure", "skipped", false, true), // plan failed -> join attests fail/error
+        (true, 4, "success", "cancelled", false, false),
+        (true, 4, "cancelled", "skipped", false, false),
+        (true, 4, "skipped", "skipped", false, false),
+        (true, 4, "success", "success", true, false),
+        (false, 1, "success", "success", false, false),
+    ] {
+        let c = ctx([
+            ("cancelled()", cancelled.into()),
+            ("inputs.install-nix", install_nix.into()),
+            ("inputs.legs", V::from(legs)),
+            ("needs.plan.result", plan_res.into()),
+            ("needs.leg.result", leg_res.into()),
             ("needs.reuse.outputs.hit", V::Null),
         ]);
         assert_eq!(
             value(text(&jobs["gate"]["if"]), &c).truthy(),
             verdict,
-            "{legs} legs, the legs {check}, cancelled {cancelled}"
+            "gate nix={install_nix} legs={legs} plan={plan_res} leg={leg_res} cancelled={cancelled}"
         );
     }
 }
@@ -150,7 +200,7 @@ fn inputs() -> Vec<(&'static str, V)> {
 fn group(jobs: &Value, name: &str, r: &Run) -> String {
     let c = &jobs[name]["concurrency"];
     assert_eq!(c["cancel-in-progress"], true, "{name}: {c:?}");
-    group_of(c, name == "check", r)
+    group_of(c, name == "leg", r)
 }
 
 /// A concurrency group (`c`, cancelling) for a run, a check job's leg's
@@ -193,7 +243,9 @@ fn group_of(c: &Value, leg: bool, r: &Run) -> String {
     value(text(&c["group"]), &c2).text()
 }
 
-const JOBS: [&str; 6] = ["lane", "check", "gate", "docs", "commits", "negative"];
+const JOBS: [&str; 8] = [
+    "lane", "plan", "leg", "gate", "check", "docs", "commits", "negative",
+];
 const TITLE: &[&str] = &["title"];
 const BODY: &[&str] = &["body"];
 const BASE: &[&str] = &["base"];
@@ -331,7 +383,7 @@ fn only_a_prs_newer_run_cancels() {
     let mut legs: Vec<_> = (1..=4)
         .map(|leg| {
             g(
-                "check",
+                "leg",
                 Run {
                     inputs: &[("legs", "4")],
                     leg,
@@ -523,7 +575,7 @@ fn a_prs_newer_run_cancels_its_last_when_made() {
 #[test]
 fn the_merge_comes_first() {
     let jobs = jobs();
-    let job = &jobs["check"];
+    let job = &jobs["plan"];
     let names: Vec<&str> = steps(job)
         .iter()
         .map(|s| {
@@ -537,7 +589,7 @@ fn the_merge_comes_first() {
     assert!(
         names
             .iter()
-            .position(|n| *n == "gate")
+            .position(|n| *n == "plan")
             .is_some_and(|i| i > 1),
         "{names:?}"
     );
@@ -560,15 +612,25 @@ fn the_merge_comes_first() {
             r#"
             BASE: "${{ github.event.pull_request.base.ref }}"
             HEAD_SHA: "${{ github.event.pull_request.head.sha }}"
-            LEGS: "${{ inputs.legs }}"
+            PIN_TIP: "${{ inputs.install-nix || inputs.legs > 1 }}"
             TIP: "${{ needs.lane.outputs.tip }}"
             "#
         )
     );
-    // YAML aliases.
-    for other in ["docs", "gate"] {
+    // YAML aliases across plan, gate, check, and docs.
+    for other in ["gate", "check", "docs"] {
         assert_eq!(steps(&jobs[other])[..2], steps(job)[..2], "{other}");
     }
+    // Build-only legs never check out the caller's repository.
+    assert!(
+        !steps(&jobs["leg"]).iter().any(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/checkout@"))
+                && s["with"]["path"].is_null()
+        }),
+        "build-only leg checked out caller repo"
+    );
 }
 
 /// GitHub: main, and a PR branch off it.
@@ -614,28 +676,27 @@ impl Repo {
     }
 
     /// The checkout as the action leaves it for a PR (every branch fetched,
-    /// the head checked out), then the merge step.
+    /// the head checked out), then the merge step (single-job mode).
     fn run(&self) -> (Ran, PathBuf) {
-        self.run_legs("1", "")
+        self.run_pinned("false", "")
     }
 
-    /// The same, on `legs` legs, with the base's tip as the lane job found
-    /// it.
-    fn run_legs(&self, legs: &str, tip: &str) -> (Ran, PathBuf) {
+    /// The same, with `PIN_TIP` and the base's tip as the lane job found it.
+    fn run_pinned(&self, pin_tip: &str, tip: &str) -> (Ran, PathBuf) {
         let ws = self.s.mkdtemp();
         let (origin, at) = (self.origin.to_str().unwrap(), ws.to_str().unwrap());
         self.s
             .git(self.s.path(), &["clone", "-q", "--no-checkout", origin, at]);
         self.s.git(&ws, &["checkout", "-q", "--detach", &self.head]);
         let jobs = jobs();
-        let merge = script(&steps(&jobs["check"])[1]);
+        let merge = script(&steps(&jobs["plan"])[1]);
         let ran = self.s.bash(
             merge,
             &ws,
             &[
                 ("BASE", "main"),
                 ("HEAD_SHA", &self.head),
-                ("LEGS", legs),
+                ("PIN_TIP", pin_tip),
                 ("TIP", tip),
             ],
         );
@@ -700,7 +761,7 @@ fn a_head_that_conflicts_with_its_base_fails() {
 fn with_legs_the_base_is_where_the_lane_job_found_it() {
     let (r, event_base) = Repo::new();
     r.main_moves("c", "later\n");
-    let (ran, ws) = r.run_legs("4", &event_base);
+    let (ran, ws) = r.run_pinned("true", &event_base);
     assert_eq!(ran.code, 0, "{}", ran.said());
     let head = &r.head;
     assert!(
@@ -716,7 +777,7 @@ fn with_legs_the_base_is_where_the_lane_job_found_it() {
         ("", "the lane job didn't say where main was"),
         (&"0".repeat(40), "isn't in this checkout"),
     ] {
-        let (ran, ws) = r.run_legs("4", tip);
+        let (ran, ws) = r.run_pinned("true", tip);
         assert!(
             ran.code != 0
                 && ran.stdout.contains("::error title=No base to merge with::")
@@ -728,16 +789,16 @@ fn with_legs_the_base_is_where_the_lane_job_found_it() {
     }
 }
 
-/// Every leg, whenever it starts, and a leg run again, checks one commit,
-/// with one rev and lastModified: the merge is dated when the newer of the
-/// two was committed, whatever the clock says now.
+/// Plan and join, whenever they start, check one commit, with one rev and
+/// lastModified: the merge is dated when the newer of the two was committed,
+/// whatever the clock says now.
 #[test]
 fn every_leg_checks_one_commit_whenever_it_starts() {
     let (r, event_base) = Repo::new();
     r.main_moves("c", "later\n");
-    let (first, ws) = r.run_legs("4", &event_base);
+    let (first, ws) = r.run_pinned("true", &event_base);
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let (again, ws2) = r.run_legs("4", &event_base);
+    let (again, ws2) = r.run_pinned("true", &event_base);
     assert!(
         first.code == 0 && again.code == 0,
         "{} {}",

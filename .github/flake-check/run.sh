@@ -48,4 +48,4 @@ while true; do
   upstream_try=$((upstream_try + 1))
 done
 printf 'flake-check: built runner in %ss\n' "$((SECONDS - started))"
-"$work/runner/bin/burrow-flake-check" "$1"
+"$work/runner/bin/burrow-flake-check" "$@"

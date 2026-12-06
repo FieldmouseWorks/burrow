@@ -4,17 +4,21 @@
 //! the token (FieldmouseWorks/Conary, docs/ci-attestation.md), the only
 //! evidence Conary's train reads, a public repo's too, whose result
 //! actions/attest also bundles; a gate a check failed is attested as failed,
-//! one that broke as an error, and a run with no OIDC token attests nothing. With legs, no leg attests: the
-//! gate job does, with the same steps, and passes only when every leg passed
-//! on its commit, each sharing out one plan, its log the legs' own, each as
-//! its leg wrote it.
+//! one that broke as an error, and a run with no OIDC token attests nothing.
+//! In Stage 2 multi-job runs, `plan` plans once, `leg` jobs evaluate nothing
+//! and attest nothing, and `gate` (named `check`) runs `burrow-flake-check
+//! join` to verify every planned build and tree match, writes the unified
+//! result file, and attests from it with the same `subject` step as
+//! single-job `check` (`burrow-flake-check run`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-use crate::harness::{Scratch, max_legs, read, script, step, steps, workflow, write, yaml};
+use crate::harness::{
+    Scratch, read, repo_file, runner_build_hook, script, step, steps, which, workflow, write, yaml,
+};
 
 const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln";
 
@@ -31,20 +35,86 @@ fn subject(job: &yaml_serde::Value) -> (usize, &yaml_serde::Value) {
         .expect("a subject step")
 }
 
+/// Build a minimal valid `burrow-flake-result/v1` JSON document for testing
+/// `subject` (`burrow-flake-check predicate`).
+fn sample_result(
+    verdict: &str,
+    error: Option<&str>,
+    tree: &str,
+    checks: &[&str],
+    skipped: &[&str],
+) -> String {
+    let check_entries: Vec<serde_json::Value> = checks
+        .iter()
+        .map(|name| {
+            let outcome = if skipped.contains(name) {
+                "skipped"
+            } else if verdict == "fail" {
+                "failed"
+            } else {
+                "built"
+            };
+            serde_json::json!({
+                "name": name,
+                "what": format!("checks.x86_64-linux.{name}"),
+                "drv": format!("/nix/store/00000000000000000000000000000000-{name}.drv"),
+                "eval_ms": 1,
+                "outcome": outcome,
+                "cold_drvs": [],
+                "attempts": if outcome == "skipped" { 0 } else { 1 }
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "contract": "burrow-flake-result/v1",
+        "result": verdict,
+        "error": error,
+        "tree": {
+            "git_tree": tree,
+            "dirty": false,
+            "flake_subpath": ""
+        },
+        "plan_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "system": "x86_64-linux",
+        "store": {
+            "store_dir": "/nix/store",
+            "substituters": []
+        },
+        "skipped": skipped,
+        "timing": {
+            "plan": { "discovery_ms": 0, "eval_ms": 1, "eval_outputs_sum_ms": 1, "store_query_ms": 0, "total_ms": 1 },
+            "shared_build_ms": 0,
+            "build_ms": 0,
+            "build_sum_ms": 0,
+            "queue_wait_ms": null,
+            "join_ms": 0
+        },
+        "unknown_outputs": [],
+        "outputs": [],
+        "checks": check_entries,
+        "shared_cold": [],
+        "jobs": [],
+        "flaky_checks": [],
+        "degradations": []
+    })
+    .to_string()
+}
+
 #[test]
 fn every_push_and_pr_attests_and_uploads() {
-    let job = job();
-    // The leg inherits the caller's OIDC and attestations grants, checked
-    // for every shipped caller below.
-    assert!(job.get("permissions").is_none());
+    let wf = workflow(".github/workflows/flake-check.yml");
+    let check_job = &wf["jobs"]["check"];
+    // Single-job `check` inherits the caller's OIDC and attestations grants,
+    // checked for every shipped caller below.
+    assert!(check_job.get("permissions").is_none());
     for path in [
         ".github/workflows/flake.yml",
         ".github/workflows/flake-retarget.yml",
         "templates/project/.github/workflows/flake.yml",
         "templates/project/.github/workflows/flake-retarget.yml",
     ] {
-        let wf = workflow(path);
-        for (name, call) in wf["jobs"].as_mapping().unwrap() {
+        let caller_wf = workflow(path);
+        for (name, call) in caller_wf["jobs"].as_mapping().unwrap() {
             if call["uses"]
                 .as_str()
                 .is_some_and(|u| u.contains("/flake-check.yml"))
@@ -62,47 +132,56 @@ fn every_push_and_pr_attests_and_uploads() {
             }
         }
     }
-    let (at, step) = subject(&job);
-    assert_eq!(step["shell"], "bash");
-    // Every repo's push and PR, a private one's included; with legs, the
-    // gate job's, not a leg's.
-    assert_eq!(
-        step["if"],
-        "${{ !cancelled() && steps.gate.outcome != 'skipped' && inputs.legs <= 1 && (github.event_name == 'push' || github.event_name == 'pull_request') }}"
-    );
-    // Whether the repo is private doesn't decide whether it signs: Conary's
-    // train reads only the token, a public repo's candidates' too.
-    assert!(step["env"].get("PRIVATE").is_none(), "{:?}", step["env"]);
-    assert_eq!(step["env"]["OUTCOME"], "${{ steps.gate.outcome }}");
-    assert_eq!(step["env"]["FILED"], "${{ steps.flaky-file.outcome }}");
-    // After it: the log, the token's attestation (only when there is one),
-    // and the Sigstore bundle, for a public repo only.
-    let after = &steps(&job)[at + 1..at + 4];
-    let uses = |s: &yaml_serde::Value, action: &str| {
-        s["uses"].as_str().is_some_and(|u| u.starts_with(action))
-    };
-    let (log_up, token_up, bundle) = (&after[0], &after[1], &after[2]);
-    assert!(uses(log_up, "actions/upload-artifact@"), "{log_up:?}");
-    assert_eq!(log_up["with"]["name"], "${{ steps.subject.outputs.log }}");
-    assert!(uses(token_up, "actions/upload-artifact@"), "{token_up:?}");
-    assert_eq!(
-        token_up["if"],
-        "${{ !cancelled() && steps.subject.outputs.attestation }}"
-    );
-    assert_eq!(
-        token_up["with"],
-        yaml(
-            r#"
-            name: "${{ steps.subject.outputs.attestation-name }}"
-            path: "${{ steps.subject.outputs.attestation }}"
-            "#
-        )
-    );
-    assert!(uses(bundle, "actions/attest@"), "{bundle:?}");
-    assert_eq!(
-        bundle["if"],
-        "${{ !cancelled() && steps.subject.outputs.path && !github.event.repository.private }}"
-    );
+    for j in [check_job, &wf["jobs"]["gate"]] {
+        let (at, step) = subject(j);
+        assert_eq!(step["shell"], "bash");
+        assert_eq!(
+            step["if"],
+            "${{ !cancelled() && steps.gate.outcome != 'skipped' && (github.event_name == 'push' || github.event_name == 'pull_request') }}"
+        );
+        assert!(step["env"].get("PRIVATE").is_none(), "{:?}", step["env"]);
+        assert_eq!(step["env"]["OUTCOME"], "${{ steps.gate.outcome }}");
+        assert_eq!(step["env"]["FILED"], "${{ steps.flaky-file.outcome }}");
+        assert!(
+            script(step).contains(r#"bash "$TOOLS/run.sh" predicate"#),
+            "{}",
+            script(step)
+        );
+        // After it: the log, the token's attestation, the Sigstore bundle
+        // (public repos only), and the unified result file.
+        let after = &steps(j)[at + 1..at + 5];
+        let uses = |s: &yaml_serde::Value, action: &str| {
+            s["uses"].as_str().is_some_and(|u| u.starts_with(action))
+        };
+        let (log_up, token_up, bundle, result_up) = (&after[0], &after[1], &after[2], &after[3]);
+        assert!(uses(log_up, "actions/upload-artifact@"), "{log_up:?}");
+        assert_eq!(log_up["with"]["name"], "${{ steps.subject.outputs.log }}");
+        assert!(uses(token_up, "actions/upload-artifact@"), "{token_up:?}");
+        assert_eq!(
+            token_up["if"],
+            "${{ !cancelled() && steps.subject.outputs.attestation }}"
+        );
+        assert_eq!(
+            token_up["with"],
+            yaml(
+                r#"
+                name: "${{ steps.subject.outputs.attestation-name }}"
+                path: "${{ steps.subject.outputs.attestation }}"
+                "#
+            )
+        );
+        assert!(uses(bundle, "actions/attest@"), "{bundle:?}");
+        assert_eq!(
+            bundle["if"],
+            "${{ !cancelled() && steps.subject.outputs.path && !github.event.repository.private }}"
+        );
+        assert!(uses(result_up, "actions/upload-artifact@"), "{result_up:?}");
+        assert_eq!(
+            result_up["with"]["name"],
+            "${{ steps.subject.outputs.result-name }}"
+        );
+        assert_eq!(result_up["with"]["path"], "${{ runner.temp }}/result.json");
+    }
 }
 
 /// A repo, curl answering with a token (every call logged), and gh answering
@@ -128,6 +207,12 @@ struct Attested {
 impl Repo {
     fn new() -> Repo {
         let s = Scratch::default();
+        let hook = runner_build_hook(&s);
+        let real_nix = which("nix");
+        s.stub(
+            "nix",
+            &format!("{hook}exec {} \"$@\"\n", real_nix.display()),
+        );
         s.stub(
             "curl",
             &format!(
@@ -149,11 +234,19 @@ impl Repo {
     fn run(&self, c: Case) -> Attested {
         let runner_temp = self.s.mkdtemp();
         write(&runner_temp.join("flake.log"), "checks passed\n");
-        if let Some(said) = c.said {
-            write(&runner_temp.join("gate-result"), said);
+        let tree = self.rev("HEAD^{tree}");
+        match c.result_json {
+            Some(raw) => write(&runner_temp.join("result.json"), raw),
+            None if c.write_result => {
+                write(
+                    &runner_temp.join("result.json"),
+                    &sample_result(c.verdict, c.error, &tree, c.checks, &["agents"]),
+                );
+            }
+            None => {}
         }
-        if let Some(checks) = c.checks {
-            write(&runner_temp.join("checks.json"), checks);
+        if let Some(err_text) = c.gate_error {
+            write(&runner_temp.join("gate-error"), err_text);
         }
         if let Some(gate) = c.gate {
             write(&runner_temp.join("gate.json"), gate);
@@ -166,8 +259,10 @@ impl Repo {
             None if c.event == "pull_request" => self.rev("HEAD^2"),
             None => String::new(),
         };
+        let tools = repo_file(".github/flake-check");
         let mut env = vec![
             ("RUNNER_TEMP", runner_temp.to_str().unwrap()),
+            ("TOOLS", tools.to_str().unwrap()),
             ("GITHUB_EVENT_NAME", c.event),
             ("GITHUB_SHA", &sha),
             ("GITHUB_REPOSITORY", "owner/repo"),
@@ -218,25 +313,24 @@ impl Repo {
 }
 
 /// A run of the step: a push with a passing gate and an OIDC token, unless
-/// it says otherwise. Public or private, a repo's run signs the same.
+/// it says otherwise.
 struct Case<'a> {
     outcome: &'a str,
-    /// What the gate left in gate-result, if it left anything.
-    said: Option<&'a str>,
+    write_result: bool,
+    verdict: &'a str,
+    error: Option<&'a str>,
+    /// Raw `result.json` override, if testing malformed/custom files.
+    result_json: Option<&'a str>,
+    /// Error message left in `gate-error` when `result.json` wasn't written.
+    gate_error: Option<&'a str>,
     event: &'a str,
     oidc: bool,
     token_fails: bool,
-    /// Where the job asks for its token.
     token_url: &'a str,
-    /// What gh says the PR left its base at.
     merge_base: &'a str,
-    /// The PR's head as the event gives it, when it isn't the merge's.
     pr_head: Option<&'a str>,
-    /// How the flaky action's file step ended (empty: it didn't run).
     filed: &'a str,
-    /// The checks the gate listed as evaluated (checks.json), if it did.
-    checks: Option<&'a str>,
-    /// The gate's identity (gate.json, gate-reuse's), if the run has one.
+    checks: &'a [&'a str],
     gate: Option<&'a str>,
 }
 
@@ -244,7 +338,11 @@ impl Default for Case<'_> {
     fn default() -> Self {
         Case {
             outcome: "success",
-            said: None,
+            write_result: true,
+            verdict: "pass",
+            error: None,
+            result_json: None,
+            gate_error: None,
             event: "push",
             oidc: true,
             token_fails: false,
@@ -252,7 +350,7 @@ impl Default for Case<'_> {
             merge_base: "",
             pr_head: None,
             filed: "",
-            checks: None,
+            checks: &[],
             gate: None,
         }
     }
@@ -273,15 +371,12 @@ fn predicate(statement: &str, line: usize) -> serde_json::Value {
 
 /// A push: the subject, the predicate on one line, the token. Its audience
 /// names the statement's digest, the request carries the run's own request
-/// token, and the attestation's artifact shares the log's uuid. A public
-/// repo's too: Conary's train reads only this, never the Sigstore bundle
-/// (Conary's docs/ci-attestation.md, "Checking one"), and the steps after
-/// this one leave the bundle to a public repo alone.
+/// token, and the attestation's artifact shares the log's uuid.
 #[test]
 fn a_push_attests_with_its_own_token() {
     let r = Repo::new();
     let a = r.run(Case::default());
-    assert_eq!(a.code, 0);
+    assert_eq!(a.code, 0, "{}", a.said);
     let (statement, token) = statement_of(a.attested.as_deref().expect("an attestation"));
     assert_eq!(token, TOKEN);
     let lines: Vec<&str> = statement.lines().collect();
@@ -291,7 +386,7 @@ fn a_push_attests_with_its_own_token() {
     assert_eq!(
         p,
         serde_json::json!({"result": "pass", "revision": null, "tree": r.rev("HEAD^{tree}"),
-                           "skipped": ["agents"], "log": p["log"]})
+                           "skipped": ["agents"], "checks": [], "log": p["log"]})
     );
     assert_eq!(
         format!("{}{}\n", read(a.outputs["path"].as_ref()), lines[2]),
@@ -313,15 +408,6 @@ fn a_push_attests_with_its_own_token() {
         url,
         &format!("https://token.example/idtoken?api-version=2.0&audience={audience}")
     );
-    let (host, query) = url
-        .strip_prefix("https://")
-        .and_then(|u| u.split_once('/'))
-        .and_then(|(host, rest)| Some((host, rest.split_once('?')?.1)))
-        .expect("a URL with a query");
-    assert_eq!(host, "token.example");
-    let mut query: Vec<&str> = query.split('&').collect();
-    query.sort();
-    assert_eq!(query, ["api-version=2.0", &format!("audience={audience}")]);
     let uuid = a.outputs["log"]
         .strip_prefix("flake-log-")
         .expect("a log name");
@@ -329,24 +415,24 @@ fn a_push_attests_with_its_own_token() {
         a.outputs["attestation-name"],
         format!("conary-attestation-{uuid}")
     );
+    assert_eq!(a.outputs["result-name"], format!("flake-result-{uuid}"));
     assert_eq!(p["log"]["artifact"], a.outputs["log"].as_str());
 }
 
-/// A gate that passed names the checks it evaluated (#1691), sorted, as
-/// the gate listed them; one that listed none says nothing of them (the
-/// push above). The list is beside the gate's identity, not in it, so
-/// gate-reuse's key is the same with it as without: the two predicates
-/// differ in `checks` alone.
+/// A gate that passed names the checks it evaluated (#1691), sorted, beside
+/// the gate's identity; an empty list is preserved as `[]`; a corrupt
+/// `result.json` fails rather than signing.
 #[test]
 fn a_pass_names_the_checks_it_evaluated() {
     let r = Repo::new();
     let gate = r#"{"workflow":{"repository":"o/w","commit":"c"},"inputs":{"legs":1}}"#;
     let with = r.run(Case {
-        checks: Some(r#"["vm","a"]"#),
+        checks: &["vm", "a"],
         gate: Some(gate),
         ..Case::default()
     });
-    let without = r.run(Case {
+    let none = r.run(Case {
+        checks: &[],
         gate: Some(gate),
         ..Case::default()
     });
@@ -355,76 +441,85 @@ fn a_pass_names_the_checks_it_evaluated() {
         let (statement, _) = statement_of(a.attested.as_deref().expect("an attestation"));
         predicate(&statement, 2)
     };
-    let (mut with, without) = (predicate_of(&with), predicate_of(&without));
+    let (mut with, mut none) = (predicate_of(&with), predicate_of(&none));
     assert_eq!(with["checks"], serde_json::json!(["a", "vm"]));
-    assert!(without.get("checks").is_none(), "{without}");
+    assert_eq!(none["checks"], serde_json::json!([]));
     assert_eq!(
         with["gate"],
         serde_json::from_str::<serde_json::Value>(gate).unwrap()
     );
-    with.as_object_mut().unwrap().remove("checks");
-    with["log"] = without["log"].clone();
-    assert_eq!(with, without);
-    // An empty list is a list: a gate that evaluated no check says so.
-    let none = r.run(Case {
-        checks: Some("[]"),
-        ..Case::default()
-    });
-    assert_eq!(predicate_of(&none)["checks"], serde_json::json!([]));
-    // A list it can't read is no pass to sign.
+    with["checks"] = none["checks"].clone();
+    with["log"] = none["log"].clone();
+    assert_eq!(with, none);
+    none.as_object_mut().unwrap().remove("checks");
+    // A result file it can't parse is no pass to sign.
     let bad = r.run(Case {
-        checks: Some(r#"{"a":1}"#),
+        result_json: Some(r#"{"not":"a result"}"#),
         ..Case::default()
     });
     assert!(bad.code != 0 && bad.attested.is_none(), "{}", bad.said);
 }
 
-/// A gate a check failed is attested too, as failed.
+/// A gate a check failed is attested too, as failed (omitting `checks`).
 #[test]
 fn a_failed_gate_attests_a_fail() {
     let r = Repo::new();
     let a = r.run(Case {
         outcome: "failure",
-        said: Some("fail\n"),
+        verdict: "fail",
+        checks: &["a"],
         ..Case::default()
     });
-    assert_eq!(a.code, 0);
+    assert_eq!(a.code, 0, "{}", a.said);
     let (statement, _) = statement_of(a.attested.as_deref().expect("an attestation"));
-    assert_eq!(predicate(&statement, 2)["result"], "fail");
+    let p = predicate(&statement, 2);
+    assert_eq!(p["result"], "fail");
+    assert!(p.get("checks").is_none(), "{p}");
 }
 
-/// Any other gate that didn't pass is an error, with the reason it left or
-/// that it left none (#1400): only a whole `fail` is a fail.
+/// Any gate that ended without writing a result file (or with an error
+/// verdict / `gate-error`) attests `error` with the reason (#1400).
 #[test]
 fn a_gate_that_didnt_say_fail_attests_an_error() {
     const NONE: &str = "the gate ended without saying a check failed";
-    for (said, why) in [
-        (None, NONE),
-        (Some(""), NONE),
-        (Some("fai"), NONE),
+    for (write_result, verdict, error, gate_error, why) in [
+        (false, "error", None, None, NONE),
+        (false, "error", None, Some(""), NONE),
         (
-            Some("error couldn't write \"its\" log: 100% full\n"),
+            false,
+            "error",
+            None,
+            Some("couldn't write \"its\" log: 100% full\n"),
             "couldn't write \"its\" log: 100% full",
+        ),
+        (
+            true,
+            "error",
+            Some("leg 2 of 3 missing"),
+            None,
+            "leg 2 of 3 missing",
         ),
     ] {
         let r = Repo::new();
         let a = r.run(Case {
             outcome: "failure",
-            said,
+            write_result,
+            verdict,
+            error,
+            gate_error,
             ..Case::default()
         });
         assert_eq!(a.code, 0, "{}", a.said);
         let (statement, _) = statement_of(a.attested.as_deref().expect("an attestation"));
         let p = predicate(&statement, 2);
-        assert_eq!(p["result"], "error", "{said:?}");
-        let error = p["error"].as_str().unwrap_or_default();
-        assert!(error.starts_with(why), "{said:?}: {error}");
+        assert_eq!(p["result"], "error", "{why}");
+        let got = p["error"].as_str().unwrap_or_default();
+        assert!(got.starts_with(why), "{why}: {got}");
     }
 }
 
 /// A pass whose flaky checks' report wasn't filed is an error: an
-/// unrecorded flake is one nobody fixes (docs/CANON.md#flaky-tests). Filed, or
-/// with no flaky steps, it's a pass.
+/// unrecorded flake is one nobody fixes (docs/CANON.md#flaky-tests).
 #[test]
 fn a_pass_whose_flaky_report_wasnt_filed_attests_an_error() {
     for (filed, result) in [("failure", "error"), ("success", "pass"), ("", "pass")] {
@@ -474,13 +569,11 @@ fn a_token_request_that_fails_fails_the_step() {
     );
 }
 
-/// GitHub's token service sometimes answers with a 503 (a LoK-web PR's
-/// passing gate, 2026-11-05): the job asks again, as it would after any
-/// answer that says try later, rather than fail a gate that passed.
+/// GitHub's token service sometimes answers with a 503: the job asks again
+/// rather than fail a gate that passed.
 #[test]
 fn a_token_request_answered_try_later_is_asked_again() {
     let r = Repo::new();
-    // The machine's curl, past the stand-in, which still logs what it's asked.
     r.s.stub(
         "curl",
         "printf '%s\\n' \"$@\" >> \"$CURL_LOG\"\nPATH=${PATH#*:} exec curl \"$@\"\n",
@@ -534,7 +627,7 @@ fn a_pr_attests_its_revision() {
         merge_base: &r.tip,
         ..Case::default()
     });
-    assert_eq!(a.code, 0);
+    assert_eq!(a.code, 0, "{}", a.said);
     let (statement, _) = statement_of(a.attested.as_deref().expect("an attestation"));
     let lines: Vec<&str> = statement.lines().collect();
     assert_eq!(
@@ -548,7 +641,7 @@ fn a_pr_attests_its_revision() {
 }
 
 /// A checked commit that isn't the merge of the PR's head, as the event
-/// names it, attests nothing: its revision would be some other head's.
+/// names it, attests nothing.
 #[test]
 fn a_pr_whose_checked_commit_isnt_its_merge_attests_nothing() {
     let r = Repo::new();
@@ -567,458 +660,326 @@ fn a_pr_whose_checked_commit_isnt_its_merge_attests_nothing() {
     );
 }
 
-/// With legs: each leg's log goes up as an artifact named for it, with its
-/// digest, its commit and its plan's digest as the leg's output, one name per
-/// leg, which the job passes on. The gate job, once every leg has finished,
-/// passed or failed, checks out and merges as they did, judges them, and
-/// attests with the very same steps as the gate's job with one leg, but for
-/// whether it runs.
+/// Stage 2 multi-job structure: `plan` emits dynamic legs and uploads the
+/// plan artifact; `leg` downloads the plan, attests nothing, and uploads
+/// `flake-leg-*`; `gate` (named `check`) runs `burrow-flake-check join` and
+/// shares the exact same `subject`, artifact upload, bundle, and `reused`
+/// steps as single-job `check`.
 #[test]
-fn with_legs_the_gate_job_attests_for_them() {
+fn multi_job_gate_joins_legs_and_attests_from_unified_result() {
     let wf = workflow(".github/workflows/flake-check.yml");
-    let (job, gate) = (&wf["jobs"]["check"], &wf["jobs"]["gate"]);
-    let all = steps(job);
-    let (at, subject_step) = subject(job);
-    let leg_at = all
-        .iter()
-        .position(|s| s["id"] == "leg")
-        .expect("a leg step");
-    let (leg, leg_up) = (&all[leg_at], &all[leg_at + 1]);
-    assert!(all[leg_at - 1]["id"] == "gate" && leg_at < at, "{all:?}");
-    assert_eq!(
-        leg["if"],
-        "${{ !cancelled() && steps.gate.outcome != 'skipped' && inputs.legs > 1 }}"
+    let (plan, leg, gate, check) = (
+        &wf["jobs"]["plan"],
+        &wf["jobs"]["leg"],
+        &wf["jobs"]["gate"],
+        &wf["jobs"]["check"],
     );
-    assert_eq!(leg["env"], yaml("LEG: '${{ matrix.leg }}'"));
+    assert_eq!(plan["outputs"]["legs"], "${{ steps.plan.outputs.legs }}");
+    assert_eq!(
+        plan["outputs"]["digest"],
+        "${{ steps.plan.outputs.digest }}"
+    );
+    assert_eq!(
+        plan["outputs"]["drvs-digest"],
+        "${{ steps.plan.outputs.drvs-digest }}"
+    );
+    assert_eq!(
+        leg["strategy"]["matrix"]["leg"],
+        "${{ fromJSON(needs.plan.outputs.legs) }}"
+    );
+    assert!(leg.get("outputs").is_none(), "no static leg-1..N outputs");
     assert!(
-        leg_up["uses"]
-            .as_str()
-            .is_some_and(|u| u.starts_with("actions/upload-artifact@")),
-        "{leg_up:?}"
+        steps(leg).iter().all(|s| s["id"] != "subject"),
+        "legs never attest"
     );
-    assert_eq!(
-        leg_up["if"],
-        "${{ !cancelled() && steps.leg.outputs.name }}"
-    );
-    assert_eq!(
-        leg_up["with"],
-        yaml(
-            "{name: '${{ steps.leg.outputs.name }}', \
-             path: \"${{ runner.temp }}/flake.log\\n${{ runner.temp }}/checks.json\\n\"}"
-        )
-    );
-    let outputs: String = (1..=max_legs())
-        .map(|k| format!("leg-{k}: '${{{{ steps.leg.outputs.leg-{k} }}}}'\n"))
-        .collect();
-    assert_eq!(job["outputs"], yaml(&outputs));
-    assert_eq!(gate["needs"], yaml("[lane, reuse, check]"));
-    // Or, with no leg run, gate-reuse's hit (reuse.rs).
-    assert_eq!(
-        gate["if"],
-        "${{ !cancelled() && inputs.legs > 1 && (needs.check.result == 'success' || needs.check.result == 'failure' || needs.reuse.outputs.hit == 'true') }}"
-    );
+    assert_eq!(gate["needs"], yaml("[lane, reuse, plan, leg]"));
     assert_eq!(
         gate["permissions"],
         yaml("contents: read\nid-token: write\nattestations: write")
     );
-    let g = steps(gate);
-    assert_eq!(g[..2], all[..2]);
+    let (g_at, g_subj) = subject(gate);
+    let (c_at, c_subj) = subject(check);
+    assert_eq!(g_subj, c_subj);
+    assert_eq!(
+        steps(gate)[g_at + 1..g_at + 6],
+        steps(check)[c_at + 1..c_at + 6]
+    );
+    // Join step invokes `run.sh join` (no shell join).
+    let join_script = script(step(gate, "gate"));
     assert!(
-        g[2]["uses"]
-            .as_str()
-            .is_some_and(|u| u.starts_with("actions/download-artifact@")),
-        "{:?}",
-        g[2]
+        join_script.contains(r#"bash "$TOOLS/run.sh" join"#),
+        "{join_script}"
     );
-    assert_eq!(
-        g[2]["with"],
-        yaml("{pattern: flake-log-leg-*, path: '${{ runner.temp }}/legs'}")
-    );
-    // gate-reuse: a hit builds and combines nothing, and the gate this run
-    // is gets named in the predicate, from the step the legs' jobs have
-    // (reuse.rs).
-    assert_eq!(g[2]["if"], "needs.reuse.outputs.hit != 'true'");
-    assert_eq!(g[3]["id"], "tools");
-    assert_eq!(g[4], *step(job, "identity"));
-    let verdict = &g[5];
-    assert!(
-        verdict["id"] == "gate"
-            && verdict["shell"] == "bash"
-            && verdict["if"] == "needs.reuse.outputs.hit != 'true'",
-        "{verdict:?}"
-    );
-    assert_eq!(
-        verdict["env"],
-        yaml(
-            "{LEGS: '${{ inputs.legs }}', RESULT: '${{ needs.check.result }}', \
-             OUTPUTS: '${{ toJSON(needs.check.outputs) }}'}"
-        )
-    );
-    assert_eq!(g[6]["id"], "subject");
-    let mut same = g[6].clone();
-    same["if"] = subject_step["if"].clone();
-    assert_eq!(&same, subject_step);
-    assert_eq!(
-        g[6]["if"],
-        "${{ !cancelled() && steps.gate.outcome != 'skipped' && (github.event_name == 'push' || github.event_name == 'pull_request') }}"
-    );
-    // The log, the token and the bundle, as a leg attests them; the build
-    // store's upload that follows them in a leg is the leg's alone.
-    assert_eq!(g[7..10], all[at + 1..at + 4]);
-    // Then what reports a hit, as a leg's own job does with one leg.
-    assert_eq!(g[10..], [step(job, "reused").clone()]);
+    assert!(!join_script.contains("gate-result"), "{join_script}");
 }
 
-const LEGS: usize = 3;
-const LOGS: [&str; LEGS] = ["first leg\n", "second leg\n", "third leg\n"];
-
-/// What a run of the legs does to them, by leg: none, unless it says so.
-#[derive(Default)]
-struct Legs<'a> {
-    /// The check job's result, as GitHub gives it: success unless it says.
-    result: Option<&'a str>,
-    /// Whose log is changed after the leg wrote it.
-    tamper: Option<usize>,
-    /// Whose output names another commit.
-    wrong_commit: Option<usize>,
-    /// Whose output never reaches the gate job.
-    missing: Option<usize>,
-    /// Whose output names another leg's log.
-    rename: Option<usize>,
-    /// Who shared out another plan.
-    other_plan: Option<usize>,
-    /// Who stopped before it read the plan.
-    no_plan: Option<usize>,
-    /// What legs' gates left in their gate-result.
-    said: &'a [(usize, &'a str)],
-    /// The checks each leg listed as evaluated: none for a leg not named.
-    checks: &'a [(usize, &'a str)],
-    /// Whose list of checks is changed after the leg wrote it.
-    tamper_checks: Option<usize>,
+fn synthetic_leg_result(tree: &str, digest: &str, k: usize) -> String {
+    let log_body = format!("built c{k}\n");
+    let log_sha: String = Sha256::digest(log_body.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("c{k}");
+    let drv = format!("/nix/store/{k:032}-c{k}.drv");
+    serde_json::json!({
+        "contract": "burrow-flake-leg/v1",
+        "plan_digest": digest,
+        "leg": k,
+        "tree": { "git_tree": tree, "dirty": false, "flake_subpath": "" },
+        "status": "pass",
+        "duration_ms": 5,
+        "queue_wait_ms": null,
+        "disk": { "path": "/nix/store", "free_before_bytes": 1000, "free_after_bytes": 900 },
+        "checks": [{
+            "name": name,
+            "drv": drv,
+            "outcome": "built",
+            "duration_ms": 5,
+            "cold_drvs": [drv],
+            "attempts": 1,
+            "flaky_reported": false
+        }],
+        "degradations": [],
+        "log_sha256": log_sha
+    })
+    .to_string()
 }
 
-/// Each leg's step, then the gate job's, as GitHub gives it the legs'
-/// combined outputs and their artifacts: its exit code, what it said and the
-/// log it leaves to attest.
-#[expect(clippy::too_many_lines, reason = "legacy test")]
-fn legs(r: &Repo, l: Legs) -> (i32, String, String, String, Option<String>) {
-    let wf = workflow(".github/workflows/flake-check.yml");
-    let leg_step = step(&wf["jobs"]["check"], "leg");
-    let verdict = step(&wf["jobs"]["gate"], "gate");
-    let runner_temp = r.s.mkdtemp();
-    let commit = r.rev("HEAD^{commit}");
-    let mut outputs = serde_json::Map::new();
-    for k in 1..=LEGS {
-        let leg_temp = r.s.mkdtemp();
-        write(&leg_temp.join("flake.log"), LOGS[k - 1]);
-        if let Some((_, said)) = l.said.iter().find(|(j, _)| *j == k) {
-            write(&leg_temp.join("gate-result"), said);
-        }
-        if let Some((_, checks)) = l.checks.iter().find(|(j, _)| *j == k) {
-            write(&leg_temp.join("checks.json"), checks);
-        }
-        if l.no_plan != Some(k) {
-            let plan = if l.other_plan == Some(k) {
-                r#"{"entries": []}"#
-            } else {
-                r#"{"entries": [1]}"#
-            };
-            write(&leg_temp.join("plan.json"), plan);
-        }
-        let leg = k.to_string();
-        let ran = r.s.bash(
-            script(leg_step),
-            &r.repo,
-            &[("RUNNER_TEMP", leg_temp.to_str().unwrap()), ("LEG", &leg)],
-        );
-        assert_eq!(ran.code, 0, "{}", ran.said());
-        let said: BTreeMap<&str, &str> = ran
-            .outputs
-            .lines()
-            .map(|l| l.split_once('=').expect("name=value"))
-            .collect();
-        let name = said["name"];
-        let uuid = name
-            .strip_prefix(&format!("flake-log-leg-{k}-"))
-            .unwrap_or_else(|| panic!("{name}"));
-        assert!(
-            uuid.len() == 36 && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
-            "{name}"
-        );
-        let mine = format!("leg-{k}");
-        assert_eq!(
-            said.keys().copied().collect::<Vec<_>>(),
-            [mine.as_str(), "name"]
-        );
-        if l.missing == Some(k) {
-            continue;
-        }
-        let value = said[mine.as_str()];
-        let [name_, _, checked, plan, ..] = value.split(' ').collect::<Vec<_>>()[..] else {
-            panic!("{value}")
-        };
-        assert!(name_ == name && checked == commit, "{value}");
-        let want_plan = if l.no_plan == Some(k) {
-            "none".to_owned()
-        } else {
-            Sha256::digest(read(&leg_temp.join("plan.json")).as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
-        };
-        assert_eq!(plan, want_plan, "{value}");
-        let mut value = value.to_owned();
-        if l.wrong_commit == Some(k) {
-            value = value.replace(checked, &"0".repeat(40));
-        }
-        if l.rename == Some(k) {
-            value = value.replacen(&format!("leg-{k}-"), "leg-9-", 1);
-        }
-        outputs.insert(mine, value.into());
-        // download-artifact: each artifact in a directory of its own name.
-        let tampered = if l.tamper == Some(k) {
-            "tampered\n"
-        } else {
-            ""
-        };
-        write(
-            &runner_temp.join("legs").join(name).join("flake.log"),
-            &(read(&leg_temp.join("flake.log")) + tampered),
-        );
-        if leg_temp.join("checks.json").exists() {
-            let tampered = if l.tamper_checks == Some(k) { " " } else { "" };
-            write(
-                &runner_temp.join("legs").join(name).join("checks.json"),
-                &(read(&leg_temp.join("checks.json")) + tampered),
-            );
-        }
+/// Helper to construct a synthetic canonical plan + matching leg results for
+/// testing `gate`'s `join` step and its attestation error handling.
+fn make_plan_and_legs(tree: &str, leg_count: usize) -> (String, String, Vec<(usize, String)>) {
+    let mut checks = Vec::new();
+    let mut legs = Vec::new();
+    for k in 1..=leg_count {
+        let name = format!("c{k}");
+        let drv = format!("/nix/store/{k:032}-c{k}.drv");
+        checks.push(serde_json::json!({
+            "name": name,
+            "what": format!("checks.x86_64-linux.{name}"),
+            "drv": drv,
+            "outputs": {},
+            "eval_ms": 1,
+            "status": "build",
+            "cache_source": null,
+            "output_cache_sources": {},
+            "built_by": null,
+            "cold_drvs": [drv],
+            "shared_cold_drvs": [],
+            "leg_cold_drvs": [drv],
+            "cost": 1,
+            "assigned_leg": k
+        }));
+        legs.push(serde_json::json!({
+            "leg": k, "cost": 1, "checks": [name], "drvs": [drv], "cold_drvs": [drv]
+        }));
     }
-    let (legs, outputs) = (
-        LEGS.to_string(),
-        serde_json::Value::Object(outputs).to_string(),
+    let plan = serde_json::json!({
+        "contract": "burrow-flake-plan/v1",
+        "system": "x86_64-linux",
+        "eval_apart": true,
+        "tree": { "git_tree": tree, "git_commit": null, "dirty": false, "flake_subpath": "" },
+        "store": { "store_dir": "/nix/store", "build_store": null, "build_store_public_key": null, "substituters": [] },
+        "unknown_outputs": [],
+        "outputs": [],
+        "checks": checks,
+        "shared_cold": [],
+        "legs": legs,
+        "max_legs": leg_count.max(1),
+        "timing": {
+            "discovery_ms": 0, "eval_ms": 1, "eval_outputs_sum_ms": 1,
+            "store_query_ms": 0, "total_ms": 1, "build_ms": null, "queue_wait_ms": null
+        },
+        "summary": {
+            "total_outputs": leg_count,
+            "total_checks": leg_count,
+            "cached_checks": 0,
+            "skipped_checks": 0,
+            "checks_to_build": leg_count,
+            "shared_cold_drvs": 0,
+            "leg_derivations_to_build": leg_count,
+            "leg_count": leg_count,
+            "nothing_to_build": leg_count == 0
+        }
+    });
+    let plan_bytes = serde_json::to_string(&plan).unwrap();
+    let digest = format!(
+        "sha256:{}",
+        Sha256::digest(plan_bytes.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
-    let ran = r.s.bash(
-        script(verdict),
+    let leg_results = (1..=leg_count)
+        .map(|k| (k, synthetic_leg_result(tree, &digest, k)))
+        .collect();
+    (plan_bytes, digest, leg_results)
+}
+
+fn run_join_and_subject(
+    r: &Repo,
+    temp: &std::path::Path,
+    extra: &[(&str, &str)],
+) -> (i32, String, serde_json::Value) {
+    let wf = workflow(".github/workflows/flake-check.yml");
+    let join_step = step(&wf["jobs"]["gate"], "gate");
+    let subj_step = step(&wf["jobs"]["gate"], "subject");
+    let tools = repo_file(".github/flake-check");
+    let mut env = vec![
+        ("RUNNER_TEMP", temp.to_str().unwrap()),
+        ("TOOLS", tools.to_str().unwrap()),
+        ("PLAN_RESULT", "success"),
+        ("PLAN_STATUS", "pass"),
+        ("PLAN_ERROR", ""),
+        ("PLAN_BUILDS_DEGRADED", "false"),
+        ("PLAN_BUILDS_FALLBACK", "false"),
+        ("PLAN_BUILDS_WRITE_DEGRADED", "false"),
+        ("SKIP", ""),
+        ("BUILDS_SUBSTITUTER", ""),
+    ];
+    env.extend_from_slice(extra);
+    let joined = r.s.bash(script(join_step), &r.repo, &env);
+    let outcome = if joined.code == 0 {
+        "success"
+    } else {
+        "failure"
+    };
+    let head = r.rev("HEAD^2");
+    let sha = r.rev("HEAD");
+    let curl_log = temp.join("curl.log");
+    write(&curl_log, "");
+    let subj = r.s.bash(
+        script(subj_step),
         &r.repo,
         &[
-            ("RUNNER_TEMP", runner_temp.to_str().unwrap()),
-            ("LEGS", &legs),
-            ("RESULT", l.result.unwrap_or("success")),
-            ("OUTPUTS", &outputs),
+            ("RUNNER_TEMP", temp.to_str().unwrap()),
+            ("TOOLS", tools.to_str().unwrap()),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_SHA", &sha),
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("OUTCOME", outcome),
+            ("FILED", ""),
+            ("SKIP", ""),
+            ("PR_HEAD", &head),
+            ("MERGE_BASE", &r.tip),
+            ("GH_TOKEN", "t"),
+            ("CURL_LOG", curl_log.to_str().unwrap()),
+            ("CURL_FAIL", ""),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "https://token.example/idtoken?api-version=2.0",
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token"),
         ],
     );
-    let result = runner_temp.join("gate-result");
-    let result = if result.exists() {
-        read(&result)
-    } else {
-        String::new()
-    };
-    let checks = runner_temp.join("checks.json");
-    (
-        ran.code,
-        ran.said(),
-        read(&runner_temp.join("flake.log")),
-        result,
-        checks.exists().then(|| read(&checks)),
-    )
+    assert_eq!(subj.code, 0, "subject failed: {}", subj.said());
+    let pred: serde_json::Value =
+        serde_json::from_str(&read(&temp.join("conary/predicate.json"))).unwrap();
+    (joined.code, joined.said(), pred)
 }
 
-/// The gate job's log when every leg's is its own: each, under its name.
-fn all_logs() -> String {
-    (1..=LEGS)
-        .map(|k| format!("leg {k} of {LEGS}:\n{}", LOGS[k - 1]))
-        .collect()
-}
-
-/// With legs, the gate job passes when every leg did, its log theirs.
+/// Stage 2 `gate` (`join`) verifies plan digest, tree identity, every leg's
+/// result and log digest, zero-leg runs, flaky-failed markers, and plan
+/// failures, then `subject` attests the unified result file.
 #[test]
-fn with_legs_the_gate_job_passes_when_every_leg_did() {
+fn stage2_join_verifies_legs_and_handles_zero_leg_and_failure_modes() {
     let r = Repo::new();
     r.merge_a_pr();
-    let (code, said, log, _, _) = legs(&r, Legs::default());
-    assert_eq!(code, 0, "{said}");
-    assert_eq!(log, all_logs());
-}
+    let tree = r.rev("HEAD^{tree}");
 
-/// With legs, the gate's list of checks is every leg's together, sorted,
-/// each list held to the digest its leg gave (#1691): a leg whose share has
-/// no check lists none, and a leg that listed none (it didn't pass, or
-/// wrote no list) leaves the gate's predicate saying nothing of them.
-#[test]
-fn with_legs_the_gate_lists_every_legs_checks() {
-    let r = Repo::new();
-    r.merge_a_pr();
-    let every = [(1, r#"["c","a"]"#), (2, "[]"), (3, r#"["b"]"#)];
-    let (code, said, _, _, checks) = legs(
-        &r,
-        Legs {
-            checks: &every,
-            ..Legs::default()
-        },
-    );
-    assert_eq!(code, 0, "{said}");
-    assert_eq!(checks.as_deref(), Some("[\"a\",\"b\",\"c\"]\n"), "{said}");
-    let (code, said, _, _, checks) = legs(
-        &r,
-        Legs {
-            checks: &every[..2],
-            ..Legs::default()
-        },
-    );
-    assert_eq!(code, 0, "{said}");
-    assert_eq!(checks, None, "{said}");
-    let (code, said, _, _, checks) = legs(
-        &r,
-        Legs {
-            checks: &every,
-            tamper_checks: Some(3),
-            ..Legs::default()
-        },
-    );
-    assert!(
-        code != 0 && said.contains("leg 3 of 3: its checks here aren't the ones it listed"),
-        "{code} {said}"
-    );
-    assert_eq!(checks, None, "{said}");
-}
-
-/// A failed leg, a leg's log missing, changed or for another commit, or legs
-/// that split different plans, fail the gate job. A leg whose log is its own
-/// keeps it in the gate's, however the leg went.
-#[test]
-fn a_leg_that_failed_or_cant_be_held_to_its_log_fails_the_gate_job() {
-    let r = Repo::new();
-    r.merge_a_pr();
-    for (l, why, own_logs) in [
-        (
-            Legs {
-                result: Some("failure"),
-                ..Legs::default()
-            },
-            "the legs: failure",
-            true,
-        ),
-        (
-            Legs {
-                missing: Some(2),
-                ..Legs::default()
-            },
-            "leg 2 of 3 left no log",
-            false,
-        ),
-        (
-            Legs {
-                tamper: Some(3),
-                ..Legs::default()
-            },
-            "leg 3 of 3: its log here isn't the one it wrote",
-            false,
-        ),
-        (
-            Legs {
-                rename: Some(1),
-                ..Legs::default()
-            },
-            "leg 1 of 3: its log here isn't the one it wrote",
-            false,
-        ),
-        (
-            Legs {
-                wrong_commit: Some(2),
-                ..Legs::default()
-            },
-            "leg 2 of 3 checked 0000000000000000000000000000000000000000, not",
-            false,
-        ),
-        (
-            Legs {
-                other_plan: Some(3),
-                ..Legs::default()
-            },
-            "leg 3 of 3 took its share of another plan than leg 1",
-            true,
-        ),
-        (
-            Legs {
-                other_plan: Some(1),
-                ..Legs::default()
-            },
-            "leg 2 of 3 took its share of another plan than leg 1",
-            true,
-        ),
-        (
-            Legs {
-                no_plan: Some(2),
-                ..Legs::default()
-            },
-            "leg 2 of 3 stopped before it read the plan",
-            true,
-        ),
-    ] {
-        let (code, said, log, _, _) = legs(&r, l);
-        assert!(code != 0 && said.contains(why), "{why}: {code} {said}");
-        if own_logs {
-            assert_eq!(log, all_logs(), "{why}");
+    // 1. Multi-leg pass -> pass predicate listing all sorted checks.
+    let (plan_json, digest, legs) = make_plan_and_legs(&tree, 3);
+    let stage = |missing: Option<usize>, tamper_log: Option<usize>, flaky_fail: bool| {
+        let temp = r.s.mkdtemp();
+        write(&temp.join("plan/plan.json"), &plan_json);
+        for (k, lr) in &legs {
+            if missing == Some(*k) {
+                continue;
+            }
+            let dir = temp.join("legs").join(format!("flake-leg-{k}-u"));
+            write(&dir.join("leg-result.json"), lr);
+            let body = if tamper_log == Some(*k) {
+                format!("built c{k}\ntampered\n")
+            } else {
+                format!("built c{k}\n")
+            };
+            write(&dir.join("leg.log"), &body);
+            if flaky_fail && *k == 2 {
+                write(&dir.join("flaky-failed"), "");
+            }
         }
-    }
-}
-
-/// The gate job says `fail` only for a leg that said a check failed, in a log
-/// and on a commit it can hold it to; what else fails it is an error, named.
-#[test]
-fn with_legs_only_a_legs_failed_check_is_a_fail() {
-    const FULL: &str = "error couldn't write its log: No space left on device\n";
-    let r = Repo::new();
-    r.merge_a_pr();
-    let failed = |said| Legs {
-        result: Some("failure"),
-        said,
-        ..Legs::default()
+        temp
     };
-    for (l, want) in [
-        (failed(&[(2, "fail\n")]), "fail"),
-        (failed(&[(1, FULL), (3, "fail\n")]), "fail"),
+
+    let t_ok = stage(None, None, false);
+    let (code, said, pred) = run_join_and_subject(&r, &t_ok, &[("PLAN_DIGEST", &digest)]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(pred["result"], "pass", "{pred}");
+    assert_eq!(pred["checks"], serde_json::json!(["c1", "c2", "c3"]));
+
+    // 2. Missing leg, tampered leg log, wrong plan digest, flaky-failed -> error.
+    let zeros = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    for (temp, dig, want) in [
+        (stage(Some(2), None, false), digest.as_str(), "missing"),
         (
-            Legs {
-                no_plan: Some(1),
-                ..failed(&[(1, "fail\n")])
-            },
-            "fail",
+            stage(None, Some(3), false),
+            digest.as_str(),
+            "digest mismatch",
         ),
-        (
-            failed(&[(2, FULL)]),
-            "error leg 2 of 3: couldn't write its log: No space left on device",
-        ),
-        (
-            failed(&[]),
-            "error the legs ended in failure, and none said a check failed",
-        ),
-        (
-            Legs {
-                missing: Some(2),
-                ..failed(&[])
-            },
-            "error leg 2 of 3 left no log",
-        ),
-        (
-            Legs {
-                tamper: Some(2),
-                ..failed(&[(2, "fail\n")])
-            },
-            "error leg 2 of 3: its log here isn't the one it wrote",
-        ),
-        (
-            Legs {
-                wrong_commit: Some(2),
-                ..failed(&[(2, "fail\n")])
-            },
-            "error leg 2 of 3 checked 0000",
-        ),
+        (stage(None, None, false), zeros, "digest mismatch"),
+        (stage(None, None, true), digest.as_str(), "flaky"),
     ] {
-        let (code, said, _, result, _) = legs(&r, l);
-        assert_ne!(code, 0, "{want}: {said}");
-        assert!(result.starts_with(want), "{want}: {result} {said}");
+        let (code, _, pred) = run_join_and_subject(&r, &temp, &[("PLAN_DIGEST", dig)]);
+        assert_ne!(code, 0, "{want}");
+        assert_eq!(pred["result"], "error", "{want}: {pred}");
+        assert!(
+            pred["error"].as_str().unwrap().contains(want),
+            "{want}: {pred}"
+        );
     }
-    let (code, said, _, result, _) = legs(&r, Legs::default());
-    assert!(code == 0 && result.is_empty(), "{said} {result}");
+
+    // 3. Zero-leg plan -> pass.
+    let (zero_plan, zero_digest, _) = make_plan_and_legs(&tree, 0);
+    let t_zero = r.s.mkdtemp();
+    write(&t_zero.join("plan/plan.json"), &zero_plan);
+    let (code, said, pred) = run_join_and_subject(&r, &t_zero, &[("PLAN_DIGEST", &zero_digest)]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(pred["result"], "pass", "{pred}");
+    assert_eq!(pred["checks"], serde_json::json!([]));
+
+    // 4. Plan failed with flake/eval failure -> fail; plan broken -> error.
+    let t_pfail = r.s.mkdtemp();
+    write(&t_pfail.join("plan/plan.log"), "error: broken flake\n");
+    let (code, _, pred) = run_join_and_subject(
+        &r,
+        &t_pfail,
+        &[
+            ("PLAN_RESULT", "failure"),
+            ("PLAN_DIGEST", ""),
+            ("PLAN_STATUS", "fail"),
+        ],
+    );
+    assert_ne!(code, 0);
+    assert_eq!(pred["result"], "fail", "{pred}");
+
+    let t_perr = r.s.mkdtemp();
+    write(&t_perr.join("plan/plan.log"), "killed\n");
+    let (code, _, pred) = run_join_and_subject(
+        &r,
+        &t_perr,
+        &[
+            ("PLAN_RESULT", "failure"),
+            ("PLAN_DIGEST", ""),
+            ("PLAN_STATUS", "error"),
+            ("PLAN_ERROR", "nix eval killed by signal 9"),
+        ],
+    );
+    assert_ne!(code, 0);
+    assert_eq!(pred["result"], "error", "{pred}");
+    assert!(
+        pred["error"]
+            .as_str()
+            .unwrap()
+            .contains("nix eval killed by signal 9"),
+        "{pred}"
+    );
 }

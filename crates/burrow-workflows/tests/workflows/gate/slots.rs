@@ -172,51 +172,21 @@ fn slots_the_vm_tests_wait_for_one() {
     t.split(&r);
 }
 
-/// Without eval-apart too; and a failed half fails the gate with the other
-/// still built.
+/// A failed half fails the gate with the other still built.
 #[test]
-fn slots_split_without_eval_apart_and_on_failure() {
+fn slots_split_on_failure() {
     let t = Slotted::new();
-    let r = t.run(
-        &t.vms,
-        Run {
-            whole: true,
-            ..Run::default()
-        },
-    );
-    assert_eq!(r.code, 0, "{}", r.out);
-    t.split(&r);
-    // Both halves' outputs stay roots for nix flake check, which then takes
-    // no slot.
-    assert_eq!(
-        r.calls.last().map(String::as_str),
-        Some("flake check -L --keep-going"),
-        "{:?}",
-        r.calls
-    );
-    let links: Vec<&str> = r
-        .builds()
-        .iter()
-        .map(|b| b.split_whitespace().nth(3).unwrap_or_default())
-        .collect();
-    assert_eq!(links[1], format!("{}-vm", links[0]), "{links:?}");
-    for (fail, whole) in [
-        ("-a.drv", false),
-        ("-needs-kvm.drv", false),
-        ("-a.drv", true),
-        ("-needs-kvm.drv", true),
-    ] {
+    for fail in ["-a.drv", "-needs-kvm.drv"] {
         let r = t.run(
             &t.vms,
             Run {
-                whole,
                 build_fail: fail,
                 ..Run::default()
             },
         );
         assert!(
             r.code != 0 && r.builds().len() == 2,
-            "{fail} {whole}: {}\n{:?}",
+            "{fail}: {}\n{:?}",
             r.out,
             r.calls
         );
@@ -228,42 +198,38 @@ fn slots_split_without_eval_apart_and_on_failure() {
 #[test]
 fn slots_built_vm_tests_wait_for_nothing() {
     let t = Slotted::new();
-    for whole in [false, true] {
-        let r = t.run(
-            &t.vms,
-            Run {
-                whole,
-                env: &[("ALL_BUILT", "1")],
-                ..Run::default()
-            },
-        );
-        assert_eq!(r.code, 0, "{}", r.out);
-        let b = r.build();
-        assert!(
-            VM_CHECKS.iter().chain(&["-a.drv^*"]).all(|c| b.contains(c)),
-            "{b}"
-        );
-        assert!(t.in_slot().is_empty(), "{:?}", t.in_slot());
-        let roots = lines(&t.g.s.join("nix.log.roots"));
-        // One each: the four VM tests, the one inside the wrapper among
-        // them.
-        assert!(
-            roots.len() == 4
-                && roots.iter().all(|r| {
-                    r.split_whitespace().nth(2).is_some_and(|o| {
-                        ["-needs-kvm", "-structured", "-tabbed", "-inner"]
-                            .iter()
-                            .any(|n| o.ends_with(n))
-                    })
-                }),
-            "{roots:?}"
-        );
-        let links: std::collections::HashSet<_> = roots
-            .iter()
-            .filter_map(|r| r.split_whitespace().nth(1))
-            .collect();
-        assert_eq!(links.len(), 4, "{roots:?}");
-    }
+    let r = t.run(
+        &t.vms,
+        Run {
+            env: &[("ALL_BUILT", "1")],
+            ..Run::default()
+        },
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    let b = r.build();
+    assert!(
+        VM_CHECKS.iter().chain(&["-a.drv^*"]).all(|c| b.contains(c)),
+        "{b}"
+    );
+    assert!(t.in_slot().is_empty(), "{:?}", t.in_slot());
+    let roots = lines(&t.g.s.join("nix.log.roots"));
+    // One each: the four VM tests, the one inside the wrapper among them.
+    assert!(
+        roots.len() == 4
+            && roots.iter().all(|r| {
+                r.split_whitespace().nth(2).is_some_and(|o| {
+                    ["-needs-kvm", "-structured", "-tabbed", "-inner"]
+                        .iter()
+                        .any(|n| o.ends_with(n))
+                })
+            }),
+        "{roots:?}"
+    );
+    let links: std::collections::HashSet<_> = roots
+        .iter()
+        .filter_map(|r| r.split_whitespace().nth(1))
+        .collect();
+    assert_eq!(links.len(), 4, "{roots:?}");
 }
 
 /// An older nix's JSON tells the same VM tests apart, structured attrs and
@@ -325,48 +291,6 @@ fn slots_unsure_takes_the_slot() {
     );
     assert_eq!(r.code, 0, "{}", r.out);
     assert_eq!(t.in_slot(), [r.build()]);
-}
-
-/// What nix builds by name, a nixConfig flake's, builds in a slot; its
-/// check that only evaluates takes none, and the build does.
-#[test]
-fn slots_what_nix_builds_by_name() {
-    let t = Slotted::new();
-    let d = t.g.flake_with(
-        r#"{ checks.${system} = { a = drv "a"; vm = drv "vm"; }; }"#,
-        r#"nixConfig.bash-prompt = "x";"#,
-    );
-    let r = t.run(
-        &d,
-        Run {
-            whole: true,
-            ..Run::default()
-        },
-    );
-    assert!(
-        r.code == 0
-            && t.in_slot().len() == 1
-            && t.in_slot()[0].starts_with("flake check -L --keep-going"),
-        "{}\n{:?}",
-        r.out,
-        t.in_slot()
-    );
-    let r = t.run(
-        &d,
-        Run {
-            whole: true,
-            skip: "vm",
-            ..Run::default()
-        },
-    );
-    assert_eq!(r.code, 0, "{}", r.out);
-    let [line] = &t.in_slot()[..] else {
-        panic!("{:?}", t.in_slot())
-    };
-    assert!(
-        line.starts_with("build -L --no-link --keep-going"),
-        "{line}"
-    );
 }
 
 /// A runner without slots, a hosted one, builds it all at once, as it
