@@ -1,6 +1,6 @@
 [package]
 name = "burrow-settings"
-description = "Typed pipeline settings and live repository admission through an independent write door"
+description = "Typed pipeline settings, live repository admission, engine plugin grants, the engines door, and the example plugin fixture"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 burrow-github = { path = "../burrow-github" }
-burrow-grants = { path = "../burrow-grants" }
 burrow-process = { path = "../burrow-process" }
 conary-core.workspace = true
 rustix = { version = "1.1.6", features = ["fs", "event"] }

@@ -75,12 +75,8 @@ impl Live<'_> {
         !self.sandboxed && credit::has_key(self.cfg.claude_api_key_file.as_deref())
     }
 
-    fn reading(&self, engine: &str) -> Option<burrow_usage_reset::meter::Snapshot> {
-        burrow_usage_reset::meter::Snapshot::read(
-            self.cfg.meters.as_deref()?,
-            engine,
-            self.now as f64,
-        )
+    fn reading(&self, engine: &str) -> Option<burrow_settings::meter::Snapshot> {
+        burrow_settings::meter::Snapshot::read(self.cfg.meters.as_deref()?, engine, self.now as f64)
     }
 }
 

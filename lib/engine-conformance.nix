@@ -17,7 +17,7 @@
 let
   inherit (pkgs) lib;
   inherit (import ../tests/agents/capabilities.nix) grantable withheld;
-  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin;
+  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
   fixture = pkgs.runCommand "${name}-conformance-fixture" {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "conformance-fixture";

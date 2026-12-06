@@ -208,6 +208,10 @@
           # And for one that runs a Conary glue program (S4) by its old
           # crate's package.
           // nixpkgs.lib.genAttrs [ "burrow-landing" "burrow-flow-files" "burrow-ledger-access" "burrow-ledger-door" "burrow-ledger-sync" ] (alias "burrow-conary")
+          # And for one that runs a settings-side (S4) or Anthropic-side (S3)
+          # program by its old crate's package.
+          // nixpkgs.lib.genAttrs [ "burrow-engines-door" "burrow-example-plugin" ] (alias "burrow-settings")
+          // nixpkgs.lib.genAttrs [ "burrow-guard" "burrow-usage-reset" ] (alias "burrow-engine-anthropic")
         ) crates.packages)
         { ${system}.flake-gate = pkgs.callPackage ./tools/flake-gate/package.nix { }; }
         # Conary at that pin: burrow.ledger.package's default, for every

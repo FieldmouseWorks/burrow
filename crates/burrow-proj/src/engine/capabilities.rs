@@ -5,7 +5,7 @@ use crate::{
     config::{Config, McpServer},
     job::Job,
 };
-pub use burrow_grants::Capability;
+pub use burrow_settings::grants::Capability;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,

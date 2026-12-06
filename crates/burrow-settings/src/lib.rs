@@ -3,8 +3,12 @@
 //! to change it. Other settings can join this document without another store.
 pub mod credit;
 pub mod door;
+pub mod engines_door;
+pub mod example_plugin;
+pub mod grants;
 pub mod landing;
 mod live;
+pub mod meter;
 pub mod pipeline;
 mod set;
 pub use live::{path_exists, publish, receipt_key};

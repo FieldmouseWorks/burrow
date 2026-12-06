@@ -2,8 +2,8 @@
 //! memory, and tuning resolution for `burrow-reviewer`.
 
 use crate::reviewer::config::{Config, EngineConfig};
+use burrow_settings::meter::Snapshot;
 use burrow_settings::roles::{InForce, Route};
-use burrow_usage_reset::meter::Snapshot;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;

@@ -9,7 +9,7 @@
 { self, pkgs }:
 let
   system = pkgs.stdenv.hostPlatform.system;
-  examplePlugin = self.packages.${system}.burrow-example-plugin;
+  examplePlugin = self.packages.${system}.burrow-settings;
 
   # Third conformance plugin v1 (Nix-built package in /nix/store).
   thirdV1 = pkgs.runCommand "third-conformance-plugin-1.0.0" {

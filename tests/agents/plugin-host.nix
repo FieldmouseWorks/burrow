@@ -52,7 +52,7 @@ in
 
   programs.git.enable = true;
   environment.systemPackages = [
-    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin
+    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings
     pkgs.socat
   ];
   boot.kernelModules = [ "vhost_vsock" ];

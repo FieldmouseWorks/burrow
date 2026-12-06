@@ -23,7 +23,7 @@ and conformance harness:
 - [The canon's engines and plugins](CANON.md#engines-and-plugins) — capability
   grants, sandbox isolation rules, and conformance contract (`cn plugin check`
   + capability probe).
-- [crates/burrow-example-plugin/src/lib.rs](../crates/burrow-example-plugin/src/lib.rs) —
+- [crates/burrow-settings/src/example_plugin.rs](../crates/burrow-settings/src/example_plugin.rs) —
   minimal `conary-plugin v5` plugin showing the bare `describe` and `job`
   request/response contract.
 - [crates/burrow-engine-antigravity/src/plugin.rs](../crates/burrow-engine-antigravity/src/plugin.rs)

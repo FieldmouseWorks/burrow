@@ -175,7 +175,7 @@ pub struct PluginCapabilities {
     pub mcp: bool,
     #[serde(default)]
     pub devices: Vec<String>,
-    /// Grantable capability names from `burrow_grants::declared` (never
+    /// Grantable capability names from `crate::grants::declared` (never
     /// includes forbidden `github` or `environment`).
     #[serde(default)]
     pub declared: Vec<String>,
@@ -699,7 +699,7 @@ pub(crate) fn sandboxed_check(
         Sandbox::Brings => "brings",
         Sandbox::Needs => "needs",
     };
-    let declared = burrow_grants::declared(plugin.kinds(), &offers.capabilities)
+    let declared = crate::grants::declared(plugin.kinds(), &offers.capabilities)
         .into_iter()
         .map(|cap| cap.name().to_owned())
         .collect();

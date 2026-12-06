@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn fresh_meter_runs_the_held_turn_and_closes_its_notice() {
-    use burrow_usage_reset::meter::{FRESH, Snapshot, Window};
+    use burrow_settings::meter::{FRESH, Snapshot, Window};
     let tmp = TempDir::new().unwrap();
     let jobs = jobs_dir(&tmp);
     let notices = jobs.join("notices");

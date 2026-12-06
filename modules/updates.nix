@@ -716,12 +716,12 @@ in
         '';
         # Whether Claude Code can authenticate: a live reading of its usage
         # meter, which only an answer from its endpoint is (burrow-claude-login,
-        # of crates/burrow-usage-reset; no model call, and the token never
+        # of crates/burrow-engine-anthropic; no model call, and the token never
         # leaves Claude Code). An expired login fails every job turn at once,
         # so this names it rather than its symptoms. The probe says why it
         # failed, and alone knows whether that takes logging in again.
         claude-login = let
-          probe = "${inputs.self.packages.${system}.burrow-usage-reset}/bin/burrow-claude-login";
+          probe = "${inputs.self.packages.${system}.burrow-engine-anthropic}/bin/burrow-claude-login";
           claude = lib.getExe' config.burrow.claude.package "claude";
         in ''
           if [ "$(id -un)" = ${user} ]; then ${probe} ${claude} ${user}

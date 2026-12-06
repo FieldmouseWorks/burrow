@@ -610,7 +610,7 @@ pub(crate) fn held(
 
 /// Latest engine and installation readings and their holds.
 fn meters(cfg: &Config, at: i64) -> Vec<Meter> {
-    use burrow_usage_reset::meter::{FRESH, Snapshot as Read, Span};
+    use burrow_settings::meter::{FRESH, Snapshot as Read, Span};
     use std::collections::BTreeSet;
     let holds = usage::all_out(cfg);
     let mut engines = BTreeSet::new();

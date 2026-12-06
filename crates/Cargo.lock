@@ -371,9 +371,9 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 name = "burrow-agent"
 version = "0.0.0"
 dependencies = [
- "burrow-grants",
  "burrow-heavy",
  "burrow-process",
+ "burrow-settings",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
@@ -513,13 +513,13 @@ dependencies = [
 name = "burrow-engine-anthropic"
 version = "0.0.0"
 dependencies = [
- "burrow-grants",
  "burrow-probe",
  "burrow-process",
  "burrow-settings",
  "burrow-test",
  "conary-core",
  "jiff 1.0.3",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -541,20 +541,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-engines-door"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "burrow-process",
- "burrow-settings",
- "burrow-test",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-events"
 version = "0.0.0"
 dependencies = [
@@ -568,17 +554,6 @@ dependencies = [
  "sha2",
  "signal-hook",
  "tempfile",
-]
-
-[[package]]
-name = "burrow-example-plugin"
-version = "0.0.0"
-dependencies = [
- "burrow-grants",
- "burrow-test",
- "conary-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -619,27 +594,6 @@ version = "0.0.0"
 dependencies = [
  "burrow-process",
  "burrow-test",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-grants"
-version = "0.0.0"
-dependencies = [
- "conary-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "burrow-guard"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "jiff 1.0.3",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -709,7 +663,6 @@ dependencies = [
  "burrow-proof",
  "burrow-settings",
  "burrow-test",
- "burrow-usage-reset",
  "conary-core",
  "conary-github",
  "ed25519-dalek",
@@ -790,7 +743,6 @@ dependencies = [
  "burrow-agent",
  "burrow-events",
  "burrow-github",
- "burrow-grants",
  "burrow-health",
  "burrow-heavy",
  "burrow-probe",
@@ -798,7 +750,6 @@ dependencies = [
  "burrow-scratch",
  "burrow-settings",
  "burrow-test",
- "burrow-usage-reset",
  "burrow-watchdog",
  "conary-core",
  "gh-token",
@@ -871,7 +822,6 @@ name = "burrow-settings"
 version = "0.0.0"
 dependencies = [
  "burrow-github",
- "burrow-grants",
  "burrow-process",
  "burrow-test",
  "conary-core",
@@ -917,20 +867,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-usage-reset"
-version = "0.0.0"
-dependencies = [
- "burrow-settings",
- "burrow-test",
- "jiff 1.0.3",
- "rustix",
- "serde",
- "serde_json",
- "signal-hook",
  "tempfile",
 ]
 
