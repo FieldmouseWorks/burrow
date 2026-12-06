@@ -11,8 +11,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::nix_eval::{
-    Binding, collect_let_bindings, collect_rhs_string_values, collect_selected_values,
-    parse_attrpath_eq, unwrap_mk_option, unwrap_nix_wrappers,
+    Binding, PolicyValue, collect_let_bindings, eval_policy_rhs, eval_role_record_ident,
+    eval_selected_values, is_attrset_record_rhs, parse_attrpath_eq, unwrap_mk_option,
+    unwrap_nix_wrappers,
 };
 use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
@@ -201,9 +202,9 @@ fn check_inherit_in_attrset<'a>(
             if is_scalar_policy_target(scope, &full_path, name) {
                 let mut values = Vec::new();
                 let mut visited = Vec::new();
-                collect_selected_values(src, &[name], env, &mut visited, 0, &mut values);
-                for (str_line, val) in values {
-                    check_string_assignment(path, scope, &full_path, name, str_line, &val, out);
+                eval_selected_values(src, &[name], env, &mut visited, 0, &mut values);
+                for val in values {
+                    check_policy_value(path, scope, &full_path, name, val, out);
                 }
             }
         }
@@ -237,9 +238,14 @@ fn check_binding<'a>(
     if is_scalar_policy_target(scope, &full_path, leaf) {
         let mut values = Vec::new();
         let mut visited = Vec::new();
-        collect_rhs_string_values(unwrapped, env, &mut visited, 0, &mut values);
-        for (str_line, val) in values {
-            check_string_assignment(path, scope, &full_path, leaf, str_line, &val, out);
+        let skip_record = is_role_record_target(scope, &full_path)
+            && (is_attrset_record_rhs(unwrapped)
+                || eval_role_record_ident(unwrapped, env, &mut visited, &mut values));
+        if !skip_record {
+            eval_policy_rhs(unwrapped, env, &mut visited, 0, &mut values);
+        }
+        for val in values {
+            check_policy_value(path, scope, &full_path, leaf, val, out);
         }
     }
 
@@ -268,6 +274,74 @@ fn is_scalar_policy_target(scope: &Scope, full_path: &[String], leaf: &str) -> b
         || is_default_model_attr(leaf)
         || (leaf == "model" && in_ai_context(full_path))
         || is_role_engine_path(full_path)
+}
+
+fn is_role_record_target(scope: &Scope, full_path: &[String]) -> bool {
+    if scope.is_mk_option() {
+        return false;
+    }
+    let Some(roles_pos) = full_path.iter().position(|s| s == "roles") else {
+        return false;
+    };
+    in_ai_context(&full_path[..roles_pos]) && full_path.len() == roles_pos + 2
+}
+
+fn check_policy_value(
+    path: &str,
+    scope: &Scope,
+    full_path: &[String],
+    leaf: &str,
+    value: PolicyValue,
+    out: &mut Vec<Finding>,
+) {
+    match value {
+        PolicyValue::Literal(line, val) => {
+            check_string_assignment(path, scope, full_path, leaf, line, &val, out);
+        }
+        PolicyValue::Unresolved(line) => {
+            check_unresolved_assignment(path, scope, full_path, leaf, line, out);
+        }
+    }
+}
+
+fn check_unresolved_assignment(
+    path: &str,
+    scope: &Scope,
+    full_path: &[String],
+    leaf: &str,
+    line: usize,
+    out: &mut Vec<Finding>,
+) {
+    let target_path = if scope.is_mk_option() {
+        scope.path()
+    } else {
+        full_path
+    };
+    let target_leaf = if scope.is_mk_option() {
+        scope.path().last().map(String::as_str).unwrap_or_default()
+    } else {
+        leaf
+    };
+    let (kind, what) = if is_effort_attr(target_leaf) {
+        (Kind::HardcodedEffortPin, "effort")
+    } else if is_default_model_attr(target_leaf)
+        || (target_leaf == "model" && in_ai_context(target_path))
+    {
+        (Kind::HardcodedModelPin, "model")
+    } else if is_role_engine_path(target_path) {
+        (Kind::RoleEngineOverride, "role engine")
+    } else {
+        return;
+    };
+    out.push(Finding {
+        path: path.to_owned(),
+        line,
+        kind,
+        detail: format!(
+            "tracked Nix setting `{}` sets {what} via an unresolved/computed expression; pass null or a dynamic config option directly",
+            target_path.join(".")
+        ),
+    });
 }
 
 fn check_string_assignment(
@@ -524,15 +598,26 @@ fn check_interp_flag_expr<'a>(
     };
     let mut vals = Vec::new();
     let mut visited = Vec::new();
-    collect_rhs_string_values(inner, env, &mut visited, 0, &mut vals);
-    for (val_line, val) in vals {
-        if !is_value_placeholder(&val) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: val_line,
-                kind,
-                detail: detail.into(),
-            });
+    eval_policy_rhs(inner, env, &mut visited, 0, &mut vals);
+    for val in vals {
+        match val {
+            PolicyValue::Literal(val_line, s) if !is_value_placeholder(&s) => {
+                out.push(Finding {
+                    path: path.to_owned(),
+                    line: val_line,
+                    kind,
+                    detail: detail.into(),
+                });
+            }
+            PolicyValue::Unresolved(val_line) => {
+                out.push(Finding {
+                    path: path.to_owned(),
+                    line: val_line,
+                    kind,
+                    detail: detail.into(),
+                });
+            }
+            _ => {}
         }
     }
 }

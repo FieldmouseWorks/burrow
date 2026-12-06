@@ -23,6 +23,7 @@ mod rust_expr;
 mod rust_lex;
 mod rust_pins;
 mod rust_role;
+mod rust_str;
 
 /// The class of undeclared policy pin a finding reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

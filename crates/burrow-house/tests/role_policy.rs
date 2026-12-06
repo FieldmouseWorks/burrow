@@ -1356,3 +1356,118 @@ fn dispatch(engine: &str) -> &'static str {
 "#;
     assert_eq!(policy::check_rust("src/clean_parser.rs", clean), vec![]);
 }
+
+/// Regression: Nix scalar policy targets must fail closed on string-building
+/// function calls (`builtins.concatStringsSep`, `lib.concatStrings`, `toLower`),
+/// inline lambda applications, `with` expressions, attrset merges `//`, and
+/// local lambdas passing or returning literals, while allowing clean passthrough
+/// lambdas and role submodule records.
+#[test]
+fn fails_closed_on_nix_function_calls_lambdas_with_and_merges_in_policy_targets() {
+    let bad = r#"
+{ lib, cfg, ... }:
+let
+  id = x: x;
+  constEffort = _: "budget";
+in {
+  burrow.proj.roles.judge.engine = builtins.concatStringsSep "" [ "local" "-provider" ];
+  burrow.proj.roles.review.engine = lib.concatStrings [ "local" "-provider" ];
+  burrow.proj.roles.fix.engine = ({ a = "x"; } // { b = "local-provider"; }).b;
+  burrow.claude.effort = ((x: x) "budget");
+  burrow.engines.antigravity.defaultModel = with { x = "fast-tier"; }; x;
+  burrow.engines.antigravity.defaultEffort = lib.toLower "BUDGET";
+  burrow.claude.api.defaultEffort = id "budget";
+  burrow.claude.api.defaultModel = constEffort cfg;
+}
+"#;
+    let f = policy::check_nix("modules/obfuscated.nix", bad);
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count(),
+        3,
+        "expected 3 role engine failures (concatStringsSep, concatStrings, // merge), got: {f:?}"
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        3,
+        "expected 3 effort failures (inline lambda, toLower, local lambda arg), got: {f:?}"
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedModelPin)
+            .count(),
+        2,
+        "expected 2 model failures (with expr, const local lambda), got: {f:?}"
+    );
+
+    let clean = r#"
+{ lib, cfg, defaultEffort, ... }:
+let
+  resolveEffort = { defaultEffort }:
+    if defaultEffort != null then defaultEffort else cfg.effort;
+in {
+  burrow.claude.api.defaultEffort = resolveEffort { inherit defaultEffort; };
+  burrow.proj.roles.judge = {
+    engine = cfg.judgeEngine;
+  };
+  script = "tool --effort ${lib.escapeShellArg cfg.effort}";
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/clean_passthrough_lambda.nix", clean),
+        vec![]
+    );
+}
+
+/// Regression: Rust static string builders (`concat!`, `format!`, `[...].concat()`,
+/// `[...].join(...)`, `.to_lowercase()`, `.replace(...)`) in policy-target RHS
+/// positions must be caught while dynamic formatting/transforms stay clean.
+#[test]
+fn rejects_rust_static_string_builders_and_allows_dynamic_formatting() {
+    let bad = r#"
+fn build(role: &str, choice: &mut Choice) {
+    choice.effort = Some(concat!("bud", "get").into());
+    choice.effort = Some(format!("{}{}", "bud", "get"));
+    choice.effort = Some("BUDGET".to_lowercase());
+    choice.effort = Some("audget".replace("a", "b"));
+    choice.model = Some(["fast", "tier"].join("-"));
+    choice.engine = ["local", "-provider"].concat();
+}
+"#;
+    let f = policy::check_rust("src/builders.rs", bad);
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        4,
+        "expected 4 effort builder pins, got: {f:?}"
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::HardcodedModelPin)
+            .count(),
+        1,
+        "expected 1 model builder pin, got: {f:?}"
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count(),
+        1,
+        "expected 1 engine builder override, got: {f:?}"
+    );
+
+    let clean = r#"
+fn build(role: &str, cfg: &Config, a: &str, b: &str, choice: &mut Choice) {
+    let _ = role;
+    choice.effort = Some(format!("{}", cfg.effort));
+    choice.model = Some(cfg.model.to_lowercase());
+    choice.effort = Some(cfg.effort.replace("_", "-"));
+    choice.engine = [a, b].join("-");
+}
+"#;
+    assert_eq!(policy::check_rust("src/clean_builders.rs", clean), vec![]);
+}

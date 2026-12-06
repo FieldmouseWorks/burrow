@@ -629,7 +629,12 @@ pub(crate) fn extract_call_name(rhs: &[Tok]) -> Option<&str> {
     None
 }
 
-fn find_matching_back(tokens: &[Tok], close_idx: usize, open: char, close: char) -> Option<usize> {
+pub(crate) fn find_matching_back(
+    tokens: &[Tok],
+    close_idx: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = close_idx + 1;
     while i > 0 {

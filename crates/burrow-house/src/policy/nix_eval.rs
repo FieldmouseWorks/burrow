@@ -1,15 +1,18 @@
-//! Nix scalar expression, `let`/sourced-`inherit`, attrset selection, and
-//! interpolated-string evaluator for `burrow-house role-policy`.
+//! Nix scalar expression and `let`/`inherit` binding evaluator for
+//! `burrow-house role-policy`.
+//!
+//! Policy-target RHS evaluation is fail-closed: only `null`, clean dynamic
+//! config/option/parameter references, NixOS module combinators (`mkDefault`,
+//! `mkForce`, `mkOverride`, `mkOrder`, `mkIf`, `optionalString`, `mkMerge`),
+//! transparent `toString`/`escapeShellArg` wrappers, clean `if`/`let`/`or`/
+//! interpolation/concatenation expressions, and local `let`-bound lambdas whose
+//! arguments and body are clean are accepted. Unresolved expressions and
+//! arbitrary function calls (such as `builtins.concatStringsSep`, `with`,
+//! `//`, or external calls) emit `PolicyValue::Unresolved` and fail closed.
 
 use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi,
 };
-
-#[derive(Clone, Copy)]
-pub(crate) enum Binding<'a> {
-    Expr(&'a [Tok]),
-    Select { src: &'a [Tok], attr: &'a str },
-}
 
 pub(crate) fn parse_attrpath_eq(
     tokens: &[Tok],
@@ -38,17 +41,84 @@ pub(crate) fn parse_attrpath_eq(
     }
 }
 
-/// Extract all plain string literal values that a Nix scalar RHS expression
-/// can evaluate to (handling plain and interpolated strings, `+` concatenation,
-/// `if/then/else`, `let/in`, sourced `inherit`, `lib.mkIf`/`mkDefault`/`mkForce`/
-/// `mkOverride`/`mkOrder`/`optionalString`, `mkMerge`, parenthesized expressions,
-/// dotted attrset selection, and `or`).
-pub(crate) fn collect_rhs_string_values<'a>(
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    Expr(&'a [Tok]),
+    Select {
+        src: &'a [Tok],
+        attr: &'a str,
+    },
+    /// Lambda parameter: opaque runtime value shadowing outer `let` bindings.
+    Opaque,
+}
+
+/// Result of evaluating a Nix scalar policy-target expression.
+#[derive(Clone, Debug)]
+pub(crate) enum PolicyValue {
+    /// Concrete string value discovered at `line`.
+    Literal(usize, String),
+    /// Non-passthrough or unresolved expression (function call, `with`,
+    /// attrset merge `//`, lambda application, etc.) that fails closed.
+    Unresolved(usize),
+}
+
+/// Whether `expr` (after unwrapping module combinators) is a role submodule
+/// attrset record `{ ... }` (or `mkMerge` of attrsets) rather than a scalar
+/// engine value.
+pub(crate) fn is_attrset_record_rhs(expr: &[Tok]) -> bool {
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.is_empty() {
+        return false;
+    }
+    if expr[0].is_punct('{') && find_matching(expr, 0, '{', '}') == Some(expr.len() - 1) {
+        return true;
+    }
+    if expr[0].is_ident("rec")
+        && expr.get(1).is_some_and(|t| t.is_punct('{'))
+        && find_matching(expr, 1, '{', '}') == Some(expr.len() - 1)
+    {
+        return true;
+    }
+    if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf"]) {
+        return is_attrset_record_rhs(after_cond);
+    }
+    if let Some(after) = strip_call_prefix(expr, &["mkMerge"])
+        && after.first().is_some_and(|t| t.is_punct('['))
+        && let Some(close) = find_matching(after, 0, '[', ']')
+    {
+        let items = split_nix_list_items(&after[1..close]);
+        return !items.is_empty() && items.into_iter().all(is_attrset_record_rhs);
+    }
+    false
+}
+
+/// If `expr` is a single `let`-bound identifier that resolves to an attrset
+/// record `{ ... }`, inspect its `"engine"` attribute and return `true`.
+pub(crate) fn eval_role_record_ident<'a>(
+    expr: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    out: &mut Vec<PolicyValue>,
+) -> bool {
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.len() == 1
+        && let Some(id) = expr[0].as_ident()
+        && let Some((_, Binding::Expr(bound))) = env.iter().rev().find(|(k, _)| *k == id)
+        && is_attrset_record_rhs(bound)
+    {
+        eval_selected_values(bound, &["engine"], env, visited, 1, out);
+        return true;
+    }
+    false
+}
+
+/// Fail-closed evaluator for a Nix scalar policy-target RHS expression.
+pub(crate) fn eval_policy_rhs<'a>(
     expr: &'a [Tok],
     env: &[(&'a str, Binding<'a>)],
     visited: &mut Vec<(&'a str, Option<&'a str>)>,
     depth: usize,
-    out: &mut Vec<(usize, String)>,
+    out: &mut Vec<PolicyValue>,
 ) {
     if depth > 16 || expr.is_empty() {
         return;
@@ -59,50 +129,26 @@ pub(crate) fn collect_rhs_string_values<'a>(
     }
 
     if expr.len() == 1 {
-        match &expr[0].kind {
-            TokKind::Str(s) => out.push((expr[0].line, s.clone())),
-            TokKind::InterpStr(parts) => {
-                collect_interp_values(expr[0].line, parts, env, visited, depth, out);
-            }
-            TokKind::Ident(id)
-                if !visited.contains(&(id.as_str(), None))
-                    && let Some((_, binding)) =
-                        env.iter().rev().find(|(k, _)| *k == id.as_str()) =>
-            {
-                let id_ref = id.as_str();
-                visited.push((id_ref, None));
-                match *binding {
-                    Binding::Expr(bound) => {
-                        collect_rhs_string_values(bound, env, visited, depth + 1, out);
-                    }
-                    Binding::Select { src, attr } => {
-                        collect_selected_values(src, &[attr], env, visited, depth + 1, out);
-                    }
-                }
-                visited.pop();
-            }
-            _ => {}
-        }
+        eval_single_token(&expr[0], env, visited, depth, out);
         return;
     }
 
     if let Some(plus_idx) = find_top_level_punct(expr, '+') {
-        collect_concat_part(&expr[..plus_idx], env, visited, depth + 1, out);
-        collect_concat_part(&expr[plus_idx + 1..], env, visited, depth + 1, out);
+        eval_concat_part(&expr[..plus_idx], env, visited, depth + 1, out);
+        eval_concat_part(&expr[plus_idx + 1..], env, visited, depth + 1, out);
         return;
     }
 
-    // Dotted selection (`choices.effort`, `pins.nested.x`, `{ x = "budget"; }.x`).
     if let Some((base, attrs)) = parse_select_chain(expr) {
-        collect_selected_values(base, &attrs, env, visited, depth + 1, out);
+        eval_selected_values(base, &attrs, env, visited, depth + 1, out);
         return;
     }
 
     if expr[0].is_ident("if")
         && let Some((then_idx, else_idx)) = find_if_then_else(expr)
     {
-        collect_rhs_string_values(&expr[then_idx + 1..else_idx], env, visited, depth + 1, out);
-        collect_rhs_string_values(&expr[else_idx + 1..], env, visited, depth + 1, out);
+        eval_policy_rhs(&expr[then_idx + 1..else_idx], env, visited, depth + 1, out);
+        eval_policy_rhs(&expr[else_idx + 1..], env, visited, depth + 1, out);
         return;
     }
 
@@ -111,12 +157,12 @@ pub(crate) fn collect_rhs_string_values<'a>(
     {
         let mut local_env = env.to_vec();
         collect_let_bindings(&expr[1..in_idx], &mut local_env);
-        collect_rhs_string_values(&expr[in_idx + 1..], &local_env, visited, depth + 1, out);
+        eval_policy_rhs(&expr[in_idx + 1..], &local_env, visited, depth + 1, out);
         return;
     }
 
     if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf", "optionalString"]) {
-        collect_rhs_string_values(after_cond, env, visited, depth + 1, out);
+        eval_policy_rhs(after_cond, env, visited, depth + 1, out);
         return;
     }
 
@@ -125,76 +171,270 @@ pub(crate) fn collect_rhs_string_values<'a>(
         && let Some(close) = find_matching(after, 0, '[', ']')
     {
         for item in split_nix_list_items(&after[1..close]) {
-            collect_rhs_string_values(item, env, visited, depth + 1, out);
+            eval_policy_rhs(item, env, visited, depth + 1, out);
         }
         return;
     }
 
     if let Some(or_idx) = find_top_level_ident(expr, "or") {
-        collect_rhs_string_values(&expr[..or_idx], env, visited, depth + 1, out);
-        collect_rhs_string_values(&expr[or_idx + 1..], env, visited, depth + 1, out);
+        eval_policy_rhs(&expr[..or_idx], env, visited, depth + 1, out);
+        eval_policy_rhs(&expr[or_idx + 1..], env, visited, depth + 1, out);
+        return;
     }
+
+    // Local `let`-bound helper lambda call (e.g. `resolveDefaultEffort { ... }`).
+    if let Some(fn_name) = expr[0].as_ident()
+        && !visited.contains(&(fn_name, None))
+        && let Some((_, Binding::Expr(bound))) = env.iter().rev().find(|(k, _)| *k == fn_name)
+        && let Some((params, body)) = parse_nix_lambda(bound)
+    {
+        visited.push((fn_name, None));
+        eval_lambda_call_args(&expr[1..], env, visited, depth + 1, out);
+        let mut fn_env = env.to_vec();
+        for p in params {
+            fn_env.push((p, Binding::Opaque));
+        }
+        eval_policy_rhs(body, &fn_env, visited, depth + 1, out);
+        visited.pop();
+        return;
+    }
+
+    // Fail closed on any unresolved expression (function applications such as
+    // `builtins.concatStringsSep`, `lib.concatStrings`, `with`, inline lambda
+    // applications `((x: x) "budget")`, attrset merges `//`, imports, etc.).
+    out.push(PolicyValue::Unresolved(expr[0].line));
 }
 
-fn collect_interp_values<'a>(
-    fallback_line: usize,
-    parts: &'a [InterpPart],
+fn eval_single_token<'a>(
+    tok: &'a Tok,
     env: &[(&'a str, Binding<'a>)],
     visited: &mut Vec<(&'a str, Option<&'a str>)>,
     depth: usize,
-    out: &mut Vec<(usize, String)>,
+    out: &mut Vec<PolicyValue>,
 ) {
-    let mut literal_buf = String::new();
-    let mut first_lit_line = fallback_line;
-    for part in parts {
-        match part {
-            InterpPart::Literal(line, s) => {
-                if literal_buf.is_empty() && !s.trim().is_empty() {
-                    first_lit_line = *line;
-                }
-                literal_buf.push_str(s);
+    match &tok.kind {
+        TokKind::Str(s) => out.push(PolicyValue::Literal(tok.line, s.clone())),
+        TokKind::InterpStr(parts) => {
+            eval_interp_values(tok.line, parts, env, visited, depth, out);
+        }
+        TokKind::Ident(id) => {
+            let id = id.as_str();
+            if id == "null" {
+                return;
             }
-            InterpPart::Expr(_, inner) => {
-                collect_rhs_string_values(inner, env, visited, depth + 1, out);
+            if !visited.contains(&(id, None))
+                && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
+            {
+                visited.push((id, None));
+                match *binding {
+                    Binding::Opaque => {}
+                    Binding::Expr(bound) => {
+                        eval_policy_rhs(bound, env, visited, depth + 1, out);
+                    }
+                    Binding::Select { src, attr } => {
+                        eval_selected_values(src, &[attr], env, visited, depth + 1, out);
+                    }
+                }
+                visited.pop();
             }
         }
-    }
-    let cleaned = literal_buf.trim().trim_matches('-');
-    if !cleaned.is_empty() {
-        out.push((first_lit_line, cleaned.to_owned()));
+        _ => out.push(PolicyValue::Unresolved(tok.line)),
     }
 }
 
-fn collect_concat_part<'a>(
+fn eval_concat_part<'a>(
     part: &'a [Tok],
     env: &[(&'a str, Binding<'a>)],
     visited: &mut Vec<(&'a str, Option<&'a str>)>,
     depth: usize,
-    out: &mut Vec<(usize, String)>,
+    out: &mut Vec<PolicyValue>,
 ) {
     let start_len = out.len();
-    collect_rhs_string_values(part, env, visited, depth, out);
-    for (_, val) in &mut out[start_len..] {
-        let cleaned = val.trim().trim_matches('-').to_owned();
-        *val = cleaned;
+    eval_policy_rhs(part, env, visited, depth, out);
+    let mut i = start_len;
+    while i < out.len() {
+        if let PolicyValue::Literal(_, ref mut val) = out[i] {
+            let cleaned = val.trim().trim_matches('-').to_owned();
+            if cleaned.is_empty() {
+                out.remove(i);
+                continue;
+            }
+            *val = cleaned;
+        }
+        i += 1;
     }
-    out.retain(|(_, v)| !v.is_empty());
 }
 
-/// Evaluate `(src).attrs[0].attrs[1]...` and collect all string literal values.
-pub(crate) fn collect_selected_values<'a>(
+fn eval_interp_values<'a>(
+    line: usize,
+    parts: &'a [InterpPart],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<PolicyValue>,
+) {
+    let mut literal_buf = String::new();
+    let mut first_lit_line = line;
+    for part in parts {
+        match part {
+            InterpPart::Literal(seg_line, s) => {
+                if literal_buf.is_empty() && !s.trim().is_empty() {
+                    first_lit_line = *seg_line;
+                }
+                literal_buf.push_str(s);
+            }
+            InterpPart::Expr(_, inner) => {
+                eval_policy_rhs(inner, env, visited, depth + 1, out);
+            }
+        }
+    }
+    let trimmed = literal_buf.trim().trim_matches('-');
+    if !trimmed.is_empty() {
+        out.push(PolicyValue::Literal(first_lit_line, trimmed.to_owned()));
+    }
+}
+
+fn eval_lambda_call_args<'a>(
+    args: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<PolicyValue>,
+) {
+    let args = unwrap_nix_wrappers(args);
+    if args.is_empty() {
+        return;
+    }
+    if args[0].is_punct('{') && find_matching(args, 0, '{', '}') == Some(args.len() - 1) {
+        let body = &args[1..args.len() - 1];
+        let mut i = 0;
+        while i < body.len() {
+            if body[i].is_ident("inherit") {
+                let Some(semi) = find_top_level_semi(body, i + 1) else {
+                    break;
+                };
+                let clause = &body[i + 1..semi];
+                if clause.first().is_some_and(|t| t.is_punct('('))
+                    && let Some(close) = find_matching(clause, 0, '(', ')')
+                {
+                    let src = &clause[1..close];
+                    for tok in &clause[close + 1..] {
+                        if let Some(name) = tok.as_ident().or_else(|| tok.as_plain_str()) {
+                            eval_selected_values(src, &[name], env, visited, depth + 1, out);
+                        }
+                    }
+                } else {
+                    for idx in 0..clause.len() {
+                        if clause[idx].as_ident().is_some() {
+                            eval_policy_rhs(&clause[idx..=idx], env, visited, depth + 1, out);
+                        }
+                    }
+                }
+                i = semi + 1;
+                continue;
+            }
+            let Some((_, eq_idx, _)) = parse_attrpath_eq(body, i) else {
+                i += 1;
+                continue;
+            };
+            let Some(semi) = find_top_level_semi(body, eq_idx + 1) else {
+                break;
+            };
+            eval_policy_rhs(&body[eq_idx + 1..semi], env, visited, depth + 1, out);
+            i = semi + 1;
+        }
+        return;
+    }
+    eval_policy_rhs(args, env, visited, depth + 1, out);
+}
+
+fn parse_nix_lambda(expr: &[Tok]) -> Option<(Vec<&str>, &[Tok])> {
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.len() >= 3
+        && let Some(p) = expr[0].as_ident()
+        && expr[1].is_punct(':')
+    {
+        return Some((vec![p], &expr[2..]));
+    }
+    let (brace_open, mut params) = if expr.first().is_some_and(|t| t.is_punct('{')) {
+        (0usize, Vec::new())
+    } else if expr.len() >= 4
+        && let Some(alias) = expr[0].as_ident()
+        && expr[1].is_punct('@')
+        && expr[2].is_punct('{')
+    {
+        (2usize, vec![alias])
+    } else {
+        return None;
+    };
+    let close = find_matching(expr, brace_open, '{', '}')?;
+    collect_lambda_attr_params(&expr[brace_open + 1..close], &mut params);
+    let mut after = close + 1;
+    if expr.get(after).is_some_and(|t| t.is_punct('@'))
+        && let Some(alias) = expr.get(after + 1).and_then(Tok::as_ident)
+    {
+        params.push(alias);
+        after += 2;
+    }
+    if expr.get(after).is_some_and(|t| t.is_punct(':')) && after + 1 < expr.len() {
+        return Some((params, &expr[after + 1..]));
+    }
+    None
+}
+
+fn collect_lambda_attr_params<'a>(inside: &'a [Tok], out: &mut Vec<&'a str>) {
+    let mut depth = 0usize;
+    let mut expect_name = true;
+    for tok in inside {
+        match tok.kind {
+            TokKind::Punct('(' | '{' | '[') => depth += 1,
+            TokKind::Punct(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            TokKind::Punct(',') if depth == 0 => expect_name = true,
+            TokKind::Ident(ref id) if depth == 0 && expect_name => {
+                out.push(id.as_str());
+                expect_name = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_selected_binding<'a>(
+    binding: Binding<'a>,
+    attrs: &[&'a str],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<(&'a str, Option<&'a str>)>,
+    depth: usize,
+    out: &mut Vec<PolicyValue>,
+) {
+    match binding {
+        Binding::Opaque => {}
+        Binding::Expr(rhs) => {
+            eval_selected_values(rhs, attrs, env, visited, depth + 1, out);
+        }
+        Binding::Select { src, attr } => {
+            let mut next = vec![attr];
+            next.extend_from_slice(attrs);
+            eval_selected_values(src, &next, env, visited, depth + 1, out);
+        }
+    }
+}
+
+/// Evaluate `(src).attrs[0].attrs[1]...` and emit literals or fail-closed
+/// `Unresolved` markers.
+pub(crate) fn eval_selected_values<'a>(
     src: &'a [Tok],
     attrs: &[&'a str],
     env: &[(&'a str, Binding<'a>)],
     visited: &mut Vec<(&'a str, Option<&'a str>)>,
     depth: usize,
-    out: &mut Vec<(usize, String)>,
+    out: &mut Vec<PolicyValue>,
 ) {
     if depth > 16 || src.is_empty() {
         return;
     }
     let Some((&first_attr, _)) = attrs.split_first() else {
-        collect_rhs_string_values(src, env, visited, depth + 1, out);
+        eval_policy_rhs(src, env, visited, depth + 1, out);
         return;
     };
     let mut expr = unwrap_nix_wrappers(src);
@@ -205,62 +445,36 @@ pub(crate) fn collect_selected_values<'a>(
         return;
     }
 
-    // Inline attrset `{ ... }`: look up `attrs` directly.
     if expr[0].is_punct('{') && find_matching(expr, 0, '{', '}') == Some(expr.len() - 1) {
         if let Some((binding, consumed)) = lookup_attr_in_body(&expr[1..expr.len() - 1], attrs) {
-            let rest_attrs = &attrs[consumed..];
-            match binding {
-                Binding::Expr(rhs) => {
-                    collect_selected_values(rhs, rest_attrs, env, visited, depth + 1, out);
-                }
-                Binding::Select {
-                    src: inner_src,
-                    attr,
-                } => {
-                    let mut next = vec![attr];
-                    next.extend_from_slice(rest_attrs);
-                    collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
-                }
-            }
+            eval_selected_binding(binding, &attrs[consumed..], env, visited, depth, out);
         }
         return;
     }
 
-    // Single identifier `pins`: resolve in `env` with cycle guard.
     if expr.len() == 1
         && let Some(id) = expr[0].as_ident()
-        && !visited.contains(&(id, Some(first_attr)))
-        && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
     {
-        visited.push((id, Some(first_attr)));
-        match *binding {
-            Binding::Expr(bound) => {
-                collect_selected_values(bound, attrs, env, visited, depth + 1, out);
-            }
-            Binding::Select {
-                src: inner_src,
-                attr,
-            } => {
-                let mut next = vec![attr];
-                next.extend_from_slice(attrs);
-                collect_selected_values(inner_src, &next, env, visited, depth + 1, out);
-            }
+        if !visited.contains(&(id, Some(first_attr)))
+            && let Some((_, binding)) = env.iter().rev().find(|(k, _)| *k == id)
+        {
+            visited.push((id, Some(first_attr)));
+            eval_selected_binding(*binding, attrs, env, visited, depth, out);
+            visited.pop();
         }
-        visited.pop();
         return;
     }
 
-    // Dotted source `pins.nested` or `({ ... }).nested`: prepend segments.
     if let Some((base, mut prefix)) = parse_select_chain(expr) {
         prefix.extend_from_slice(attrs);
-        collect_selected_values(base, &prefix, env, visited, depth + 1, out);
+        eval_selected_values(base, &prefix, env, visited, depth + 1, out);
         return;
     }
 
     if expr[0].is_ident("if")
         && let Some((then_idx, else_idx)) = find_if_then_else(expr)
     {
-        collect_selected_values(
+        eval_selected_values(
             &expr[then_idx + 1..else_idx],
             attrs,
             env,
@@ -268,7 +482,7 @@ pub(crate) fn collect_selected_values<'a>(
             depth + 1,
             out,
         );
-        collect_selected_values(&expr[else_idx + 1..], attrs, env, visited, depth + 1, out);
+        eval_selected_values(&expr[else_idx + 1..], attrs, env, visited, depth + 1, out);
         return;
     }
 
@@ -277,7 +491,7 @@ pub(crate) fn collect_selected_values<'a>(
     {
         let mut local_env = env.to_vec();
         collect_let_bindings(&expr[1..in_idx], &mut local_env);
-        collect_selected_values(
+        eval_selected_values(
             &expr[in_idx + 1..],
             attrs,
             &local_env,
@@ -289,8 +503,19 @@ pub(crate) fn collect_selected_values<'a>(
     }
 
     if let Some(after_cond) = strip_cond_wrapper(expr, &["mkIf"]) {
-        collect_selected_values(after_cond, attrs, env, visited, depth + 1, out);
+        eval_selected_values(after_cond, attrs, env, visited, depth + 1, out);
+        return;
     }
+
+    if let Some(or_idx) = find_top_level_ident(expr, "or") {
+        eval_selected_values(&expr[..or_idx], attrs, env, visited, depth + 1, out);
+        eval_selected_values(&expr[or_idx + 1..], attrs, env, visited, depth + 1, out);
+        return;
+    }
+
+    // Fail closed on selections from unresolved expressions (e.g. `//` merges,
+    // `builtins.listToAttrs`, function calls).
+    out.push(PolicyValue::Unresolved(expr[0].line));
 }
 
 fn parse_select_chain(expr: &[Tok]) -> Option<(&[Tok], Vec<&str>)> {
@@ -508,7 +733,11 @@ pub(crate) fn unwrap_nix_wrappers(mut rhs: &[Tok]) -> &[Tok] {
             rhs = &rhs[1..rhs.len() - 1];
             continue;
         }
-        if let Some(after) = strip_call_prefix(rhs, &["mkDefault", "mkForce"]) {
+        if let Some(after) = strip_call_prefix(rhs, &["mkDefault", "mkForce", "escapeShellArg"]) {
+            rhs = after;
+            continue;
+        }
+        if let Some(after) = strip_builtin_prefix(rhs, &["toString"]) {
             rhs = after;
             continue;
         }
@@ -523,12 +752,26 @@ pub(crate) fn unwrap_nix_wrappers(mut rhs: &[Tok]) -> &[Tok] {
     }
 }
 
-fn strip_call_prefix<'a>(rhs: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
+pub(crate) fn strip_call_prefix<'a>(rhs: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
     if rhs.len() >= 2 && rhs[0].as_ident().is_some_and(|id| names.contains(&id)) {
         return Some(&rhs[1..]);
     }
     if rhs.len() >= 4
         && rhs[0].is_ident("lib")
+        && rhs[1].is_punct('.')
+        && rhs[2].as_ident().is_some_and(|id| names.contains(&id))
+    {
+        return Some(&rhs[3..]);
+    }
+    None
+}
+
+fn strip_builtin_prefix<'a>(rhs: &'a [Tok], names: &[&str]) -> Option<&'a [Tok]> {
+    if rhs.len() >= 2 && rhs[0].as_ident().is_some_and(|id| names.contains(&id)) {
+        return Some(&rhs[1..]);
+    }
+    if rhs.len() >= 4
+        && rhs[0].is_ident("builtins")
         && rhs[1].is_punct('.')
         && rhs[2].as_ident().is_some_and(|id| names.contains(&id))
     {

@@ -13,6 +13,7 @@ use super::rust_expr::{
 };
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
 use super::rust_role::is_direct_role_conditional;
+use super::rust_str::eval_string_builder;
 use crate::policy::{Finding, Kind, is_engine_placeholder, is_value_placeholder};
 
 /// Resolve a local `let`/`const`/`static` binding for `name` visible at
@@ -336,6 +337,17 @@ fn rhs_pins_effort<'a>(
         visited.pop();
         return found;
     }
+    if eval_string_builder(
+        tokens,
+        rhs_start,
+        rhs,
+        visited,
+        depth,
+        rhs_pins_effort,
+        |s| !is_value_placeholder(s),
+    ) {
+        return true;
+    }
     call_helper_matches(tokens, rhs, visited, depth, rhs_pins_effort)
 }
 
@@ -401,6 +413,17 @@ fn rhs_pins_model<'a>(
         visited.pop();
         return found;
     }
+    if eval_string_builder(
+        tokens,
+        rhs_start,
+        rhs,
+        visited,
+        depth,
+        rhs_pins_model,
+        |s| !is_value_placeholder(s),
+    ) {
+        return true;
+    }
     call_helper_matches(tokens, rhs, visited, depth, rhs_pins_model)
 }
 
@@ -444,6 +467,17 @@ pub(crate) fn rhs_pins_engine<'a>(
         let found = rhs_pins_engine(tokens, b_start, bound, visited, depth + 1);
         visited.pop();
         return found;
+    }
+    if eval_string_builder(
+        tokens,
+        rhs_start,
+        rhs,
+        visited,
+        depth,
+        rhs_pins_engine,
+        |s| !is_engine_placeholder(s),
+    ) {
+        return true;
     }
     call_helper_matches(tokens, rhs, visited, depth, rhs_pins_engine)
 }
