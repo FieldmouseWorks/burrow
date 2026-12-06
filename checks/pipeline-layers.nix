@@ -41,8 +41,8 @@ let
       };
       burrow.autoland.repos."sam/homelab".trainNegative = "negative";
       burrow.landing.conaryd = [ "sam/homelab" ];
-      burrow.settings.door = { enable = true; repo = "sam/homelab"; authors = [ { login = "sam"; id = 1; } ]; };
-      burrow.proj.inbox = { enable = true; authors = [ { login = "sam"; id = 1; } ]; };
+      burrow.settings.door = { enable = true; repo = "sam/homelab"; };
+      burrow.proj.inbox = { enable = true; };
       burrow.proj.engines.door = { enable = true; repo = "sam/homelab"; label = "switch-engines"; };
     }];
   }).config;

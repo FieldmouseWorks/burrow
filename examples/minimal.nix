@@ -6,6 +6,7 @@
 
   burrow = {
     owner = "Sam";
+    authors = [ { login = "sam"; id = 1; } ];
     undo.datasets = [ "rpool/safe/home" "rpool/safe/data" ];
     claude.enable = true;
     undo.enable = true;
@@ -49,7 +50,6 @@
     probe = {
       enable = true;
       repo = "sam/homelab";
-      authors = [ { login = "sam"; id = 1; } ];
     };
     autoland = {
       enable = true;
@@ -114,7 +114,7 @@
       daemon = true;
       # A change to docs alone lands on green CI with no review round.
       policy.docs = [ "^docs/" "(^|/)README\\.md$" ];
-      # `undo` issues in the probe's repo, from its authors.
+      # `undo` issues in the probe's repo, from burrow.authors.
       door.enable = true;
     };
     events = {

@@ -18,6 +18,7 @@ again at their next decision.
 
 | Option | Type | Allowed | Default | Live | Owner | Kept in | What it is |
 |---|---|---|---|---|---|---|---|
+| `authors` | list of {login: text, id: integer} | each login: any; id: 1 or more | `[]` | no | doors | `burrow.authors` in the flake | GitHub accounts ({login, id}) authorized to drive this machine's issue doors (proj inbox, engines door, probe, undo door and settings door); only the positive numeric account id grants access. |
 | `proj.maxJobs` | integer | 1 or more | `4` | no | proj | `burrow.proj.maxJobs` in the flake | How many turns run Claude at once; the rest wait in line. |
 | `proj.pipelineSlots` | integer | 0 or more | 1 when maxJobs is more than 1, else 0 | no | proj | `burrow.proj.pipelineSlots` in the flake | Of maxJobs, how many only the pipeline's own repos' jobs may take. |
 | `proj.maxJobsPerProject` | integer | 1 or more | max 1 (maxJobs - pipelineSlots - 1) | no | proj | `burrow.proj.maxJobsPerProject` in the flake | The most slots one project's jobs hold at once. |

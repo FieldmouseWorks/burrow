@@ -1,12 +1,15 @@
 //! burrow-house, as burrow's house action runs it (`check`, for the PR its
 //! event names) and as the flake gate runs it (`role-policy`, scanning Rust
-//! and Nix sources for undeclared engine/model/effort policy pins).
+//! and Nix sources for undeclared engine/model/effort policy pins;
+//! `authors-once`, holding every Nix module to the single `burrow.authors`
+//! door-authors option).
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use burrow_github::Gh;
+use burrow_house::authors::{self, Options as AuthorsOptions};
 use burrow_house::check::{self, Event};
 use burrow_house::github::Real;
 use burrow_house::policy::{self, Options};
@@ -17,9 +20,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("check") if args.len() == 1 => run_check(),
         Some("role-policy") => run_role_policy(&args[1..]),
+        Some("authors-once") => run_authors_once(&args[1..]),
         _ => {
             eprintln!(
-                "usage: burrow-house check\n       burrow-house role-policy [--scan PATH]... [--test-path PATH]... [ROOT]"
+                "usage: burrow-house check\n       burrow-house role-policy [--scan PATH]... [--test-path PATH]... [ROOT]\n       burrow-house authors-once [--scan PATH]... [ROOT]"
             );
             ExitCode::FAILURE
         }
@@ -116,6 +120,73 @@ fn parse_role_policy_args(args: &[String]) -> Result<(PathBuf, Options), String>
             paths
         },
         test_paths: test_paths.unwrap_or(defaults.test_paths),
+    };
+    Ok((root.unwrap_or_else(|| PathBuf::from(".")), options))
+}
+
+fn run_authors_once(args: &[String]) -> ExitCode {
+    let (root, options) = match parse_authors_once_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match authors::check_tree(&root, &options) {
+        Ok(report) if report.findings.is_empty() => {
+            println!("authors-once: ok ({} files checked)", report.files_checked);
+            ExitCode::SUCCESS
+        }
+        Ok(report) => {
+            for finding in &report.findings {
+                eprintln!("{finding}");
+            }
+            eprintln!(
+                "authors-once: {} violation(s) in {} files checked",
+                report.findings.len(),
+                report.files_checked
+            );
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_authors_once_args(args: &[String]) -> Result<(PathBuf, AuthorsOptions), String> {
+    let mut root: Option<PathBuf> = None;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scan" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "authors-once: --scan requires a path".to_owned())?;
+                paths.push(value.clone());
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("authors-once: unknown option {flag:?}"));
+            }
+            pos => {
+                if root.is_some() {
+                    return Err(format!("authors-once: unexpected extra argument {pos:?}"));
+                }
+                root = Some(PathBuf::from(pos));
+                i += 1;
+            }
+        }
+    }
+    let defaults = AuthorsOptions::default();
+    let options = AuthorsOptions {
+        paths: if paths.is_empty() {
+            defaults.paths
+        } else {
+            paths
+        },
     };
     Ok((root.unwrap_or_else(|| PathBuf::from(".")), options))
 }

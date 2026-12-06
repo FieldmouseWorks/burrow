@@ -19,6 +19,8 @@ pub(crate) enum TokKind {
     InterpStr(Vec<InterpPart>),
     /// Unquoted dynamic attribute interpolation (`${expr}` in attrpaths).
     DynAttr(Vec<Tok>),
+    /// A Nix path literal (`./foo.nix`, `../lib/github-author.nix`, `/abs/path`).
+    Path(String),
     /// Sentinel emitted when nested `${...}` interpolation depth exceeds the cap.
     DepthOverflow,
     Punct(char),
@@ -181,9 +183,14 @@ fn tokenize_from(src: &str, start_line: usize, depth: usize) -> Vec<Tok> {
             continue;
         }
         if is_nix_path_start(b, i) {
+            let start = i;
             while i < b.len() && is_path_byte(b[i]) {
                 i += 1;
             }
+            tokens.push(Tok {
+                kind: TokKind::Path(src[start..i].to_owned()),
+                line,
+            });
             continue;
         }
         if ch.is_ascii_digit() {

@@ -679,7 +679,7 @@ in
     burrow.evalReserve.enable = true;
     # What the pipeline is stuck on goes to the inbox as an issue the App
     # opens.
-    burrow.proj.inbox.authors = [ settings.accounts.steward ];
+    burrow.authors = [ settings.accounts.steward ];
 
     systemd.services = shadow.keys.services // shadow.renderer.services;
     systemd.paths = shadow.renderer.paths // shadow.keys.paths;

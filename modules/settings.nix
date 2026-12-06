@@ -46,7 +46,8 @@ let
   '';
   door = pkgs.writeText "settings-door.json" (builtins.toJSON {
     inherit settings;
-    inherit (cfg.door) repo label authors;
+    inherit (cfg.door) repo label;
+    inherit (config.burrow) authors;
     state = "${stateDir}/settings-door";
   });
 in {
@@ -63,9 +64,9 @@ in {
     };
     owners = lib.mkOption {
       type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-      default = cfg.door.authors;
-      defaultText = lib.literalExpression "config.burrow.settings.door.authors";
-      description = "Authorized owner identities (by positive numeric GitHub account ID) allowed to install, update, or remove pinned engine plugins through the settings write door. Empty fails closed.";
+      default = lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors;
+      defaultText = lib.literalExpression ''lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors'';
+      description = "Authorized owner identities (by positive numeric GitHub account ID) allowed to install, update, or remove pinned engine plugins through the settings write door. Defaults to non-bot accounts in burrow.authors; empty fails closed.";
     };
     plugins = {
       dir = lib.mkOption {
@@ -108,7 +109,6 @@ in {
       gh = lib.mkOption { type = lib.types.package; default = config.burrow.github.machineGh; internal = true; };
       repo = lib.mkOption { type = lib.types.str; default = ""; description = "Repository accepting settings requests."; };
       label = lib.mkOption { type = lib.types.str; default = "settings"; };
-      authors = lib.mkOption { type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; }); default = [ ]; };
     };
   };
   config = lib.mkMerge [ {
@@ -117,7 +117,7 @@ in {
     # The settings directory itself is the switch's (pipeline.nix).
     systemd.tmpfiles.rules = [ "d ${cfg.plugins.dir} 0755 ${user} - -" ];
   } (lib.mkIf cfg.door.enable {
-    assertions = [ { assertion = cfg.door.authors != [ ] && cfg.door.repo != ""; message = "The settings door requires a repository and authorized authors."; } ];
+    assertions = [ { assertion = config.burrow.authors != [ ] && cfg.door.repo != ""; message = "The settings door requires a repository and authorized authors (burrow.authors)."; } ];
     systemd.tmpfiles.rules = [
       "d ${stateDir}/settings-door 0700 ${user} - -"
       "d ${dirOf doorWake} 0755 ${user} - -"

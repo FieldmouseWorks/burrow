@@ -192,6 +192,18 @@ const CREDIT_STAMPED: &str = "the door stamps when it's set, so what it has spen
 const PROJ_HOLDS: &str =
     "it's proj's own record in its jobs directory: proj usage hold UNTIL or proj usage back";
 const REPOS: Kind = Kind::List(&Kind::Repo);
+const POSITIVE_ID: Kind = Kind::Count { min: 1 };
+const AUTHOR: Kind = Kind::Record(&[
+    Field {
+        name: "login",
+        kind: &Kind::Text,
+    },
+    Field {
+        name: "id",
+        kind: &POSITIVE_ID,
+    },
+]);
+const AUTHORS: Kind = Kind::List(&AUTHOR);
 const LANDING_OWNER: Kind = Kind::OneOf(&["conaryd"]);
 const MINUTES: Kind = Kind::Count { min: 1 };
 const SLOTS: Kind = Kind::Count { min: 1 };
@@ -458,6 +470,14 @@ fn renovate_app(values: &Values) -> Option<Value> {
 
 /// Every option, in the order `settings show` lists them.
 pub static SETTINGS: &[Setting] = &[
+    // Doors: who may drive the machine's issue doors.
+    flake(
+        "authors",
+        &AUTHORS,
+        Is("[]"),
+        "doors",
+        "GitHub accounts ({login, id}) authorized to drive this machine's issue doors (proj inbox, engines door, probe, undo door and settings door); only the positive numeric account id grants access.",
+    ),
     // proj: its slots and what it holds back.
     flake(
         "proj.maxJobs",
@@ -998,6 +1018,9 @@ mod tests {
         assert!(HOLD.check(&json!({"until": -1})).is_err());
         assert!(REPOS.check(&json!(["sam/box"])).is_ok());
         assert!(REPOS.check(&json!(["sam"])).is_err());
+        assert!(AUTHORS.check(&json!([{"login": "sam", "id": 1}])).is_ok());
+        assert!(AUTHORS.check(&json!([{"login": "sam", "id": 0}])).is_err());
+        assert!(AUTHORS.check(&json!([{"login": "sam"}])).is_err());
         let credit = json!({"budgetUsd": 214.37, "renews": "2026-12-05", "monthlyUsd": 200, "reserveUsd": 5.5, "since": 1});
         assert!(CREDIT.check(&credit).is_ok());
         assert!(CREDIT.check(&Value::Null).is_ok());

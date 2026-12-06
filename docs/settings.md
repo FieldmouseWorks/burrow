@@ -117,7 +117,8 @@ current scope, allowed repositories, and paused repositories. Every
 unlisted repository, including a newly discovered one, is paused.
 
 To keep the off switch available when pipeline services are stopped,
-enable `burrow.settings.door` and set its `repo` and authorized `authors`.
+enable `burrow.settings.door`, set its `repo`, and set `burrow.authors`
+([settings reference](settings-reference.md)).
 An issue with its configured label (default `settings`) takes one command
 line from above, omitting the `settings` prefix: `pipeline stop` is a full
 stop from GitHub. Use `pipeline TIMESTAMP` and `back` for scoped mode. The separate `burrow-settings-door` unit checks
@@ -360,8 +361,8 @@ settings plugin remove ENGINE [--fallback ENGINE]
 ```
 
 - **Owner authentication:** plugin mutations authenticate the caller by
-  immutable GitHub account ID against `burrow.settings.owners` (which inherits
-  `burrow.settings.door.authors`), using the same account-ID identity check as
+  immutable GitHub account ID against `burrow.settings.owners` (which defaults
+  to the non-bot accounts in `burrow.authors`), using the same account-ID identity check as
   the issue doors ([front-door.md](front-door.md)). An empty owner list fails
   closed. Host CLI mutations reject any job, sandbox, agent/model, or App-token
   caller environment and authenticate the operator through `GET /user`; jobs

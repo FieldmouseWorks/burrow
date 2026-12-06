@@ -31,7 +31,7 @@ let
   tracked = fixture.config.environment.etc."burrow/settings.json".source;
   # The settings door, on a machine GitHub sends its events to (the
   # example) and on one it doesn't (proj alone).
-  doorOn = { burrow.settings.door = { enable = true; repo = "sam/kept"; authors = [ { login = "sam"; id = 1; } ]; }; };
+  doorOn = { burrow.authors = [ { login = "sam"; id = 1; } ]; burrow.settings.door = { enable = true; repo = "sam/kept"; }; };
   hooked = (fixture.extendModules { modules = [ doorOn ]; }).config;
   unhooked = (nixpkgs.lib.nixosSystem {
     modules = [ self.nixosModules.proj ../examples/machine.nix { burrow.proj.enable = true; } doorOn ];
@@ -106,6 +106,7 @@ pkgs.runCommand "settings-check" { nativeBuildInputs = [ pkgs.jq pkgs.check-json
   check-jsonschema --schemafile schema.json show.json
 
   want() { got=$(jq -cS "$1" show.json); [ "$got" = "$(echo "$2" | jq -cS .)" ] || { echo "$1: $got, not $2"; exit 1; }; }
+  want '.options["authors"] | .value |= sort_by(.id)' '{"value":[{"id":1,"login":"sam"},{"id":123457,"login":"sams-steward[bot]"}],"origin":"flake"}'
   want '.options["autoland.rounds"]' '{"value":3,"origin":"flake"}'
   want '.options["proj.maxJobs"]' '{"value":6,"origin":"flake"}'
   want '.options["autoland.jobIdleMinutes"]' '{"value":20,"origin":"default"}'
@@ -144,6 +145,7 @@ pkgs.runCommand "settings-check" { nativeBuildInputs = [ pkgs.jq pkgs.check-json
   cp ${alone} settings.json
   run settings show --json >alone.json
   want() { got=$(jq -cS "$1" alone.json); [ "$got" = "$(echo "$2" | jq -cS .)" ] || { echo "proj alone: $1: $got, not $2"; exit 1; }; }
+  want '.options["authors"]' '{"value":[],"origin":"default"}'
   want '.options["updates.renovate.app"]' '{"value":null,"origin":"default"}'
   want '.options["autoland.rounds"]' '{"value":5,"origin":"default"}'
   cp ${aloneApp} settings.json
