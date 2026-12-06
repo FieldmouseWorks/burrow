@@ -84,6 +84,7 @@ pkgs.testers.runNixOSTest {
       (import ./pipeline-on.nix { }) self.nixosModules.proj
       ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; })
     ];
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
@@ -99,7 +100,6 @@ pkgs.testers.runNixOSTest {
       door = {
         enable = true;
         repo = "sam/box";
-        authors = [ { login = "sam"; id = 1; } ];
         inherit gh;
       };
     };

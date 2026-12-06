@@ -59,9 +59,11 @@ fn naming_an_option_without_its_value_passes() {
         // A number too far from the name to be its value.
         "open PR's wait as its status says it (`stallAfterMinutes`, longer for a\nhold), due at once when one of its steps has failed three times in a row",
         // Not a declared option: proj's own wait, or a word every option's
-        // tail could be.
+        // tail could be, or a one-part lowercase option without `burrow.`.
         "every job's turn waiting in line (`proj.stallAfterMinutes`, 30 by default)",
         "the review `rounds` (5 by default)",
+        "configured authors within 24 hours, is a stall.",
+        "authors defaults to [].",
         // A path that only starts like a live file's.
         "the `settings/overlay.roles.json-old` file",
         // A value in a sentence of its own.
@@ -82,7 +84,11 @@ fn the_owner_may_state_its_facts() {
 fn every_option_is_known_by_its_names() {
     let facts = facts();
     for s in SETTINGS {
-        for name in [s.name.to_owned(), format!("burrow.{}", s.name)] {
+        let mut names = vec![format!("burrow.{}", s.name)];
+        if s.name.contains('.') || s.name.chars().any(|c| c.is_ascii_uppercase()) {
+            names.push(s.name.to_owned());
+        }
+        for name in names {
             let text = format!("`{name}` defaults to 9.");
             let hits = check_text("a.md", &text, &facts);
             assert!(
@@ -96,6 +102,14 @@ fn every_option_is_known_by_its_names() {
 
 fn aliases(name: &str) -> Vec<String> {
     let parts: Vec<_> = name.split('.').collect();
+    if parts.len() == 1 {
+        let last = parts[0];
+        let mut names = vec![format!("burrow.{last}")];
+        if last.chars().any(|c| c.is_ascii_uppercase()) {
+            names.push(last.to_owned());
+        }
+        return names;
+    }
     let mut names: Vec<_> = (0..parts.len() - 1).map(|i| parts[i..].join(".")).collect();
     let last = parts.last().unwrap();
     if last.chars().any(|c| c.is_ascii_uppercase()) {

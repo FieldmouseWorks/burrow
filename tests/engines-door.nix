@@ -17,6 +17,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { config, ... }: {
     imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj ];
     users.users.dev.isNormalUser = true;
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
@@ -25,7 +26,6 @@ pkgs.testers.runNixOSTest {
       engines.door = {
         enable = true;
         repo = "sam/box";
-        authors = [ { login = "sam"; id = 1; } ];
       };
     };
     # Prove readable wake permissions even with a restrictive service umask.

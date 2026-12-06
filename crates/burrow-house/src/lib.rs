@@ -54,6 +54,7 @@
 //!     a `::warning` in the run's log (I4). It changes no verdict: the
 //!     option and its check come with the pipeline switch.
 
+pub mod authors;
 pub mod canon;
 pub mod check;
 pub mod diff;

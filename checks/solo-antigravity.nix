@@ -25,12 +25,6 @@ let
         };
         burrow.proj.inbox = {
           enable = true;
-          authors = [
-            {
-              login = "octocat";
-              id = 1;
-            }
-          ];
           ownerRole = "inbox";
           triage = {
             enable = true;

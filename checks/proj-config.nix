@@ -8,12 +8,6 @@ let
       {
         burrow.proj.inbox = {
           enable = true;
-          authors = [
-            {
-              login = "octocat";
-              id = 1;
-            }
-          ];
         };
         burrow.proj.engines.door = {
           enable = true;
@@ -70,7 +64,7 @@ let
     modules = [ { burrow.proj.plugins.claude-api = pkgs.hello; } ];
   };
   refused = builtins.filter (a: !a.assertion) replaced.config.assertions;
-  injected = inbox.config.burrow.proj.inbox.authors ++ [
+  injected = inbox.config.burrow.authors ++ [
     {
       login = "renamed-machinery";
       id = inbox.config.burrow.github.machineApp.accountId;
@@ -88,7 +82,7 @@ assert builtins.elem "proj-config" inbox.config.burrow.updates.requiredHealth;
 assert builtins.elem "switch-engines" inbox.config.burrow.proj.inbox.triage.skip;
 assert builtins.elem "custom" inbox.config.burrow.proj.inbox.triage.skip;
 assert inbox.config.burrow.proj.inbox.planning;
-assert excludesMachinery inbox.config.burrow.proj.inbox.authors;
+assert excludesMachinery inbox.config.burrow.authors;
 assert !(excludesMachinery injected);
 assert builtins.elem "pull_request" inbox.config.burrow.events.handlers.proj-inbox.events;
 # An issue's event tells the inbox's pass that issue alone, in burrow-events'

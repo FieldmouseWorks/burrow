@@ -93,6 +93,18 @@ inputs:
             description = "Who the agents answer to, as the machine's CLAUDE.md names them.";
           };
 
+          authors = mkOption {
+            type = types.listOf (import ../lib/github-author.nix { inherit lib; });
+            default = [ ];
+            example = [ { login = "sam"; id = 1; } ];
+            description = ''
+              GitHub accounts, with immutable numeric IDs, whose issues, comments
+              and edits this machine's issue doors accept (proj inbox, engines
+              door, probe, undo door and settings door). Anyone else's text is
+              ignored.
+            '';
+          };
+
           undo.datasets = mkOption {
             type = types.listOf types.str;
             default = [ ];

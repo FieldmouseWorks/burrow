@@ -39,10 +39,11 @@ in pkgs.testers.runNixOSTest {
     # No pipeline-on.nix: the switch was never set, so the machine is `off`.
     imports = [ self.nixosModules.proj ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; boot = { }; fileSystems = { }; }) ];
     burrow = {
+      authors = [ { login = "sam"; id = 1; } ];
       claude.package = stand-ins.claude;
       settings = {
         allowed = [ "o/r" "o/web" ];
-        door = { enable = true; repo = "o/box"; authors = [ { login = "sam"; id = 1; } ]; gh = door; };
+        door = { enable = true; repo = "o/box"; gh = door; };
       };
       github = {
         apps.workers = { id = 7; accountId = 8; slug = "test-workers"; keyFile = "/run/keys/workers.pem"; users = [ "dev" ]; };
@@ -53,7 +54,7 @@ in pkgs.testers.runNixOSTest {
         claude.enable = true;
         inherit (stand-ins) gh;
         maxJobs = 1; pipelineSlots = 0; minFreeMemory = 0;
-        inbox = { enable = true; planning = false; authors = [ { login = "sam"; id = 1; } ]; };
+        inbox = { enable = true; planning = false; };
       };
     };
     environment.etc."settings-tracked".source = config.burrow.settings.file;

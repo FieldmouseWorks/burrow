@@ -16,8 +16,8 @@ use regex::Regex;
 use crate::rules;
 
 mod nix;
-mod nix_eval;
-mod nix_lex;
+pub(crate) mod nix_eval;
+pub(crate) mod nix_lex;
 mod rust;
 mod rust_expr;
 mod rust_lex;

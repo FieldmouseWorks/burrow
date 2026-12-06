@@ -45,6 +45,7 @@ pkgs.testers.runNixOSTest {
       # On, so proj keeps its waits and kicks it; it never runs here (no
       # burrow-events), the test reads what proj writes.
       watchdog.enable = true;
+      authors = [ { login = "sam"; id = 1; } { login = "sam-steward[bot]"; id = 2; } ];
       proj = {
         enable = true;
         claude.enable = true;
@@ -70,7 +71,6 @@ pkgs.testers.runNixOSTest {
           # configuration. proj-planning runs this fixture with planning on.
           inherit planning;
           enable = true;
-          authors = [ { login = "sam"; id = 1; } { login = "sam-steward[bot]"; id = 2; } ];
         };
       };
       # The App the machine's own work acts as. Its socket isn't asked here:

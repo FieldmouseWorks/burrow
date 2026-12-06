@@ -202,7 +202,8 @@ let
 
   # What crates/burrow-ledger-door reads (its Config).
   doorConfig = pkgs.writeText "burrow-ledger-door.json" (builtins.toJSON {
-    inherit (cfg.door) repo label authors;
+    inherit (cfg.door) repo label;
+    inherit (config.burrow) authors;
     host = config.networking.hostName;
     cn = lib.getExe (if controller == null then cfg.writer else doorCn);
     # Below `train` a pass does nothing.
@@ -574,7 +575,7 @@ in
     door = {
       enable = lib.mkEnableOption ''
         the undo door: an issue labelled `label` in `repo`, from one of
-        `authors`, asks for one `cn undo` (a PR, a session, or since a time),
+        `burrow.authors`, asks for one `cn undo` (a PR, a session, or since a time),
         which runs as the ledger's writers do and answers with the undo's PR,
         with no Claude in between. The PR is the steward's to settle like any
         other, and an undo can itself be undone
@@ -589,12 +590,6 @@ in
         type = types.str;
         default = "undo";
         description = "The label that makes an issue an undo request.";
-      };
-      authors = mkOption {
-        type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-        default = config.burrow.probe.authors or [ ];
-        defaultText = lib.literalExpression "config.burrow.probe.authors";
-        description = "Who may ask for an undo (GitHub accounts and numeric IDs): the probe's, by default.";
       };
     };
 
@@ -646,8 +641,8 @@ in
       assertion = notBots == [ ];
       message = "burrow.ledger: ${lib.concatStringsSep ", " notBots} in reviewers or reviewAuthors isn't a GitHub App's bot (SLUG[bot]).";
     } {
-      assertion = cfg.door.enable -> cfg.door.authors != [ ];
-      message = "burrow.ledger.door.authors: name who may ask for an undo.";
+      assertion = cfg.door.enable -> config.burrow.authors != [ ];
+      message = "burrow.authors: name who may ask for an undo.";
     } {
       assertion = cfg.door.enable -> cfg.door.repo != null;
       message = "burrow.ledger.door.repo: name the repo whose issues ask for undos.";
@@ -746,7 +741,7 @@ in
     burrow.watchdog.ownerNotices.conary-flow = lib.mkIf hasFlow flowOwnerNoticesFile;
     burrow.claude.referenceMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
       An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
-      `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) cfg.door.authors)}), its body one line:
+      `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) config.burrow.authors)}), its body one line:
       `undo OWNER/REPO#N`, `undo --actor SESSION_URL` or
       `undo --since RFC3339_TIME --repo OWNER/REPO`, then `--reason WHY`, which
       the undo keeps for good (no secrets or prompt text). The undo's PR comes
