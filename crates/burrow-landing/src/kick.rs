@@ -114,6 +114,14 @@ pub fn run_with(
         )));
     }
     let admission = settings.snapshot()?;
+    if let Some(pause) = conary_github::flow::pause::read_machine(&cfg.watch.data)
+        .map_err(|e| format!("machine pause: {e}"))?
+    {
+        return Ok(Outcome::Skipped(format!(
+            "conary-flow machine is paused ({})",
+            pause.reason
+        )));
+    }
     if !admission.repo_allowed(&repo_canon) {
         return Ok(Outcome::Skipped(format!(
             "{repo_canon} is paused in settings"

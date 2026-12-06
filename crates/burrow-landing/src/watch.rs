@@ -302,8 +302,8 @@ fn project_checked(
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let record = Record::read(&record_path)?;
     let admission = settings.snapshot()?;
-    // Fail closed if the machine pause file is corrupt/unreadable.
-    let _machine_pause = conary_github::flow::pause::read_machine(&cfg.data)
+    // Read machine-wide pause once for the pass, failing closed if corrupt.
+    let machine_pause = conary_github::flow::pause::read_machine(&cfg.data)
         .map_err(|e| format!("machine pause: {e}"))?;
     let prior_notices = read_prior_notices(&cfg.owner_notices);
 
@@ -322,6 +322,7 @@ fn project_checked(
             cfg,
             &repo,
             admission.repo_allowed(repo_key),
+            machine_pause.as_ref(),
             now,
             &prior_notices,
             &mut items,
@@ -348,6 +349,7 @@ fn project_repo(
     cfg: &WatchConfig,
     repo: &Repo,
     allowed_by_settings: bool,
+    machine_pause: Option<&Pause>,
     now: u64,
     prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
@@ -355,8 +357,11 @@ fn project_repo(
     notices_authoritative: &mut bool,
 ) -> Result<(), String> {
     let repo_canon = repo.canonical();
-    let flow_pause = conary_github::flow::pause::read(&cfg.data, repo)
-        .map_err(|e| format!("{repo_canon}: pause: {e}"))?;
+    let flow_pause = match machine_pause {
+        Some(pause) => Some(pause.clone()),
+        None => conary_github::flow::pause::read(&cfg.data, repo)
+            .map_err(|e| format!("{repo_canon}: pause: {e}"))?,
+    };
     let paused_why = pause_reason(&repo_canon, flow_pause.as_ref(), allowed_by_settings);
     let flow_cfg = load_flow_config(cfg.flow_configs.as_deref(), repo)?;
     let status = conary_github::flow::status(&cfg.data, repo, &flow_cfg, now)

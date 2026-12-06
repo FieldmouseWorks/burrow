@@ -387,12 +387,14 @@ fn paused_repo_in_settings_or_conary_flow_is_never_overdue() {
         },
     )
     .unwrap();
-    let (watch, _) = project(&fx.watch_cfg, NOW).unwrap();
+    let (watch, notices) = project(&fx.watch_cfg, NOW).unwrap();
     assert_eq!(watch.items["sam/b#5"].due, None);
+    assert_eq!(watch.items["sam/b#5"].kick, None);
     assert_eq!(
         watch.items["sam/b#5"].paused.as_deref(),
         Some("conary-flow's machine pause to lift (pipeline off)")
     );
+    assert!(notices.notices.is_empty());
 }
 
 #[test]
@@ -1122,4 +1124,72 @@ fn missing_owner_notices_stays_unwritten_while_pr_record_is_unreadable() {
     );
     assert!(recovered.notices_changed);
     assert!(recovered.notices.notices.is_empty());
+}
+
+#[test]
+fn per_repo_kick_honors_machine_pause_and_fails_closed_when_corrupt() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    // Active machine-wide pause: per-repo kick skips without invoking cn.
+    conary_github::flow::pause::pause_machine(
+        &kick_cfg.watch.data,
+        &Pause {
+            scope: Scope::Machine,
+            reason: "maintenance".into(),
+            at: NOW,
+        },
+    )
+    .unwrap();
+    let mut called = 0usize;
+    let outcome = crate::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Skipped("conary-flow machine is paused (maintenance)".into())
+    );
+    assert_eq!(called, 0);
+
+    // Corrupt machine pause file: per-repo kick fails closed without invoking cn.
+    fs::write(
+        kick_cfg.watch.data.join("flow").join("machine.pause"),
+        "{corrupt",
+    )
+    .unwrap();
+    let err = crate::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .expect_err("corrupt machine.pause must fail closed");
+    assert!(err.contains("machine pause"), "{err}");
+    assert_eq!(called, 0);
+
+    // Once machine pause is removed, per-repo kick runs normally.
+    conary_github::flow::pause::resume_machine(&kick_cfg.watch.data).unwrap();
+    let outcome = crate::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, 1);
 }
