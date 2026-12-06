@@ -11,9 +11,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::nix_eval::{
-    Binding, PolicyValue, collect_let_bindings, eval_policy_rhs, eval_role_record_ident,
-    eval_selected_values, is_attrset_record_rhs, parse_attrpath_eq, unwrap_mk_option,
-    unwrap_nix_wrappers,
+    AttrSegment, Binding, PolicyValue, collect_let_bindings, eval_policy_rhs,
+    eval_role_record_ident, eval_selected_values, format_attr_path, is_attrset_builder_call,
+    is_attrset_record_rhs, parse_attrpath_eq, unwrap_mk_option, unwrap_nix_wrappers,
 };
 use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
@@ -24,12 +24,12 @@ use crate::policy::{
 
 #[derive(Clone, Debug)]
 enum Scope {
-    AttrPath(Vec<String>),
-    MkOption(Vec<String>),
+    AttrPath(Vec<AttrSegment>),
+    MkOption(Vec<AttrSegment>),
 }
 
 impl Scope {
-    fn path(&self) -> &[String] {
+    fn path(&self) -> &[AttrSegment] {
         match self {
             Scope::AttrPath(p) | Scope::MkOption(p) => p,
         }
@@ -87,6 +87,7 @@ fn check_all_model_ids(path: &str, tokens: &[Tok], out: &mut Vec<Finding>) {
                     }
                 }
             }
+            TokKind::DynAttr(inner) => check_all_model_ids(path, inner, out),
             _ => {}
         }
     }
@@ -145,6 +146,8 @@ fn walk_expr<'a>(
                         walk_expr(path, inner, &Scope::AttrPath(Vec::new()), false, env, out);
                     }
                 }
+            } else if let TokKind::DynAttr(inner) = &tokens[i].kind {
+                walk_expr(path, inner, &Scope::AttrPath(Vec::new()), false, env, out);
             }
         }
         i += 1;
@@ -168,7 +171,7 @@ fn walk_bindings<'a>(
             i = semi + 1;
             continue;
         }
-        let Some((attr_segs, eq_idx, _binding_line)) = parse_attrpath_eq(body, i) else {
+        let Some((attr_segs, eq_idx, binding_line)) = parse_attrpath_eq(body, i, env) else {
             i += 1;
             continue;
         };
@@ -176,7 +179,7 @@ fn walk_bindings<'a>(
             break;
         };
         let rhs = &body[eq_idx + 1..semi];
-        check_binding(path, scope, &attr_segs, rhs, env, out);
+        check_binding(path, scope, &attr_segs, binding_line, rhs, env, out);
         i = semi + 1;
     }
 }
@@ -197,14 +200,22 @@ fn check_inherit_in_attrset<'a>(
             let Some(name) = tok.as_ident().or_else(|| tok.as_plain_str()) else {
                 continue;
             };
+            let leaf = AttrSegment::Static(name.to_owned());
             let mut full_path = scope.path().to_vec();
-            full_path.push(name.to_owned());
-            if is_scalar_policy_target(scope, &full_path, name) {
+            full_path.push(leaf.clone());
+            if is_scalar_policy_target(scope, &full_path, &leaf) {
                 let mut values = Vec::new();
                 let mut visited = Vec::new();
                 eval_selected_values(src, &[name], env, &mut visited, 0, &mut values);
                 for val in values {
-                    check_policy_value(path, scope, &full_path, name, val, out);
+                    check_policy_value(path, scope, &full_path, &leaf, val, out);
+                }
+            } else if is_role_map_target(scope, &full_path, &leaf) {
+                let mut values = Vec::new();
+                let mut visited = Vec::new();
+                eval_selected_values(src, &[name], env, &mut visited, 0, &mut values);
+                for val in values {
+                    check_role_map_value(path, &full_path, val, out);
                 }
             }
         }
@@ -212,7 +223,15 @@ fn check_inherit_in_attrset<'a>(
     }
     for idx in 0..clause.len() {
         if let Some(id) = clause[idx].as_ident() {
-            check_binding(path, scope, &[id.to_owned()], &clause[idx..=idx], env, out);
+            check_binding(
+                path,
+                scope,
+                &[AttrSegment::Static(id.to_owned())],
+                clause[idx].line,
+                &clause[idx..=idx],
+                env,
+                out,
+            );
         }
     }
 }
@@ -220,14 +239,17 @@ fn check_inherit_in_attrset<'a>(
 fn check_binding<'a>(
     path: &str,
     scope: &Scope,
-    attr_segs: &[String],
+    attr_segs: &[AttrSegment],
+    binding_line: usize,
     rhs: &'a [Tok],
     env: &[(&'a str, Binding<'a>)],
     out: &mut Vec<Finding>,
 ) {
     let mut full_path = scope.path().to_vec();
     full_path.extend(attr_segs.iter().cloned());
-    let leaf = attr_segs.last().map(String::as_str).unwrap_or_default();
+    let Some(leaf) = attr_segs.last() else {
+        return;
+    };
     let unwrapped = unwrap_nix_wrappers(rhs);
 
     if let Some(opt_body) = unwrap_mk_option(unwrapped) {
@@ -235,10 +257,32 @@ fn check_binding<'a>(
         return;
     }
 
-    if is_scalar_policy_target(scope, &full_path, leaf) {
+    if is_role_map_target(scope, &full_path, leaf) {
+        if !is_attrset_record_rhs(unwrapped) {
+            let mut values = Vec::new();
+            let mut visited = Vec::new();
+            eval_policy_rhs(unwrapped, env, &mut visited, 0, &mut values);
+            for val in values {
+                check_role_map_value(path, &full_path, val, out);
+            }
+        }
+    } else if !scope.is_mk_option()
+        && in_ai_context(&full_path)
+        && is_attrset_builder_call(unwrapped)
+    {
+        out.push(Finding {
+            path: path.to_owned(),
+            line: unwrapped.first().map_or(binding_line, |t| t.line),
+            kind: Kind::RoleEngineOverride,
+            detail: format!(
+                "tracked Nix setting `{}` builds a policy attrset dynamically; declare roles and engine tuning via live role settings",
+                format_attr_path(&full_path)
+            ),
+        });
+    } else if is_scalar_policy_target(scope, &full_path, leaf) {
         let mut values = Vec::new();
         let mut visited = Vec::new();
-        let skip_record = is_role_record_target(scope, &full_path)
+        let skip_record = (is_role_record_target(scope, &full_path) || leaf.is_dynamic())
             && (is_attrset_record_rhs(unwrapped)
                 || eval_role_record_ident(unwrapped, env, &mut visited, &mut values));
         if !skip_record {
@@ -249,8 +293,10 @@ fn check_binding<'a>(
         }
     }
 
-    let in_option_doc =
-        scope.is_mk_option() && matches!(leaf, "description" | "example" | "defaultText" | "type");
+    let in_option_doc = scope.is_mk_option()
+        && leaf
+            .as_static()
+            .is_some_and(|l| matches!(l, "description" | "example" | "defaultText" | "type"));
     let next_scope = if scope.is_mk_option() {
         scope.clone()
     } else {
@@ -259,38 +305,104 @@ fn check_binding<'a>(
     walk_expr(path, rhs, &next_scope, in_option_doc, env, out);
 }
 
-fn is_scalar_policy_target(scope: &Scope, full_path: &[String], leaf: &str) -> bool {
+fn is_role_map_target(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
+    !scope.is_mk_option()
+        && leaf.is_str("roles")
+        && full_path.len() >= 2
+        && in_ai_context(&full_path[..full_path.len() - 1])
+}
+
+fn is_dynamic_policy_leaf(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
+    if scope.is_mk_option() || !leaf.is_dynamic() || full_path.len() < 2 {
+        return false;
+    }
+    let mut trimmed = &full_path[..full_path.len() - 1];
+    while let Some(first) = trimmed.first().and_then(AttrSegment::as_static) {
+        if matches!(first, "config" | "options" | "services") {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    if trimmed
+        .first()
+        .and_then(AttrSegment::as_static)
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "systemd"
+                    | "environment"
+                    | "users"
+                    | "networking"
+                    | "boot"
+                    | "hardware"
+                    | "programs"
+            )
+        })
+    {
+        return false;
+    }
+    in_ai_context(trimmed)
+}
+
+fn is_scalar_policy_target(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegment) -> bool {
     if scope.is_mk_option() {
-        if leaf != "default" {
+        if !leaf.is_str("default") {
             return false;
         }
-        let opt_leaf = scope.path().last().map(String::as_str).unwrap_or_default();
+        let opt_leaf = scope
+            .path()
+            .last()
+            .and_then(AttrSegment::as_static)
+            .unwrap_or_default();
         return is_effort_attr(opt_leaf)
             || is_default_model_attr(opt_leaf)
             || (opt_leaf == "model" && in_ai_context(scope.path()))
             || is_role_engine_path(scope.path());
     }
-    is_effort_attr(leaf)
-        || is_default_model_attr(leaf)
-        || (leaf == "model" && in_ai_context(full_path))
+    let leaf_str = leaf.as_static().unwrap_or_default();
+    is_effort_attr(leaf_str)
+        || is_default_model_attr(leaf_str)
+        || (leaf_str == "model" && in_ai_context(full_path))
         || is_role_engine_path(full_path)
+        || is_dynamic_policy_leaf(scope, full_path, leaf)
 }
 
-fn is_role_record_target(scope: &Scope, full_path: &[String]) -> bool {
+fn is_role_record_target(scope: &Scope, full_path: &[AttrSegment]) -> bool {
     if scope.is_mk_option() {
         return false;
     }
-    let Some(roles_pos) = full_path.iter().position(|s| s == "roles") else {
+    let Some(roles_pos) = full_path.iter().position(|s| s.is_str("roles")) else {
         return false;
     };
     in_ai_context(&full_path[..roles_pos]) && full_path.len() == roles_pos + 2
 }
 
+fn check_role_map_value(
+    path: &str,
+    full_path: &[AttrSegment],
+    value: PolicyValue,
+    out: &mut Vec<Finding>,
+) {
+    let line = match value {
+        PolicyValue::Literal(line, _) | PolicyValue::Unresolved(line) => line,
+    };
+    out.push(Finding {
+        path: path.to_owned(),
+        line,
+        kind: Kind::RoleEngineOverride,
+        detail: format!(
+            "tracked Nix setting `{}` computes role routing dynamically; configure role routing via live role settings",
+            format_attr_path(full_path)
+        ),
+    });
+}
+
 fn check_policy_value(
     path: &str,
     scope: &Scope,
-    full_path: &[String],
-    leaf: &str,
+    full_path: &[AttrSegment],
+    leaf: &AttrSegment,
     value: PolicyValue,
     out: &mut Vec<Finding>,
 ) {
@@ -307,8 +419,8 @@ fn check_policy_value(
 fn check_unresolved_assignment(
     path: &str,
     scope: &Scope,
-    full_path: &[String],
-    leaf: &str,
+    full_path: &[AttrSegment],
+    leaf: &AttrSegment,
     line: usize,
     out: &mut Vec<Finding>,
 ) {
@@ -318,18 +430,20 @@ fn check_unresolved_assignment(
         full_path
     };
     let target_leaf = if scope.is_mk_option() {
-        scope.path().last().map(String::as_str).unwrap_or_default()
+        scope.path().last().unwrap_or(leaf)
     } else {
         leaf
     };
-    let (kind, what) = if is_effort_attr(target_leaf) {
+    let leaf_str = target_leaf.as_static().unwrap_or_default();
+    let (kind, what) = if is_effort_attr(leaf_str) {
         (Kind::HardcodedEffortPin, "effort")
-    } else if is_default_model_attr(target_leaf)
-        || (target_leaf == "model" && in_ai_context(target_path))
+    } else if is_default_model_attr(leaf_str) || (leaf_str == "model" && in_ai_context(target_path))
     {
         (Kind::HardcodedModelPin, "model")
     } else if is_role_engine_path(target_path) {
         (Kind::RoleEngineOverride, "role engine")
+    } else if is_dynamic_policy_leaf(scope, full_path, leaf) {
+        (Kind::HardcodedEffortPin, "policy attribute")
     } else {
         return;
     };
@@ -339,16 +453,60 @@ fn check_unresolved_assignment(
         kind,
         detail: format!(
             "tracked Nix setting `{}` sets {what} via an unresolved/computed expression; pass null or a dynamic config option directly",
-            target_path.join(".")
+            format_attr_path(target_path)
         ),
     });
+}
+
+fn check_mk_option_default(
+    path: &str,
+    scope: &Scope,
+    line: usize,
+    trimmed: &str,
+    out: &mut Vec<Finding>,
+) {
+    let opt_leaf = scope
+        .path()
+        .last()
+        .and_then(AttrSegment::as_static)
+        .unwrap_or_default();
+    let rendered = format_attr_path(scope.path());
+    if is_effort_attr(opt_leaf) && !is_value_placeholder(trimmed) {
+        out.push(Finding {
+            path: path.to_owned(),
+            line,
+            kind: Kind::HardcodedEffortPin,
+            detail: format!(
+                "Nix option `{rendered}` declares hardcoded non-null effort default {trimmed:?}"
+            ),
+        });
+    } else if (is_default_model_attr(opt_leaf)
+        || (opt_leaf == "model" && in_ai_context(scope.path())))
+        && !is_value_placeholder(trimmed)
+    {
+        out.push(Finding {
+            path: path.to_owned(),
+            line,
+            kind: Kind::HardcodedModelPin,
+            detail: format!(
+                "Nix option `{rendered}` declares hardcoded non-null model default {trimmed:?}"
+            ),
+        });
+    } else if is_role_engine_path(scope.path()) && !is_engine_placeholder(trimmed) {
+        out.push(Finding {
+            path: path.to_owned(),
+            line,
+            kind: Kind::RoleEngineOverride,
+            detail: format!("Nix option `{rendered}` declares hardcoded non-null role engine default {trimmed:?}"),
+        });
+    }
 }
 
 fn check_string_assignment(
     path: &str,
     scope: &Scope,
-    full_path: &[String],
-    leaf: &str,
+    full_path: &[AttrSegment],
+    leaf: &AttrSegment,
     line: usize,
     val: &str,
     out: &mut Vec<Finding>,
@@ -357,60 +515,25 @@ fn check_string_assignment(
     if trimmed.is_empty() {
         return;
     }
-
     if scope.is_mk_option() {
-        if leaf != "default" {
-            return;
-        }
-        let opt_leaf = scope.path().last().map(String::as_str).unwrap_or_default();
-        if is_effort_attr(opt_leaf) && !is_value_placeholder(trimmed) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line,
-                kind: Kind::HardcodedEffortPin,
-                detail: format!(
-                    "Nix option `{}` declares hardcoded non-null effort default {trimmed:?}",
-                    scope.path().join(".")
-                ),
-            });
-        } else if (is_default_model_attr(opt_leaf)
-            || (opt_leaf == "model" && in_ai_context(scope.path())))
-            && !is_value_placeholder(trimmed)
-        {
-            out.push(Finding {
-                path: path.to_owned(),
-                line,
-                kind: Kind::HardcodedModelPin,
-                detail: format!(
-                    "Nix option `{}` declares hardcoded non-null model default {trimmed:?}",
-                    scope.path().join(".")
-                ),
-            });
-        } else if is_role_engine_path(scope.path()) && !is_engine_placeholder(trimmed) {
-            out.push(Finding {
-                path: path.to_owned(),
-                line,
-                kind: Kind::RoleEngineOverride,
-                detail: format!(
-                    "Nix option `{}` declares hardcoded non-null role engine default {trimmed:?}",
-                    scope.path().join(".")
-                ),
-            });
+        if leaf.is_str("default") {
+            check_mk_option_default(path, scope, line, trimmed, out);
         }
         return;
     }
 
-    if is_effort_attr(leaf) && !is_value_placeholder(trimmed) {
+    let leaf_str = leaf.as_static().unwrap_or_default();
+    let rendered = format_attr_path(full_path);
+    if is_effort_attr(leaf_str) && !is_value_placeholder(trimmed) {
         out.push(Finding {
             path: path.to_owned(),
             line,
             kind: Kind::HardcodedEffortPin,
             detail: format!(
-                "tracked Nix setting `{}` pins effort to {trimmed:?}; configure via live role settings",
-                full_path.join(".")
+                "tracked Nix setting `{rendered}` pins effort to {trimmed:?}; configure via live role settings"
             ),
         });
-    } else if (is_default_model_attr(leaf) || (leaf == "model" && in_ai_context(full_path)))
+    } else if (is_default_model_attr(leaf_str) || (leaf_str == "model" && in_ai_context(full_path)))
         && !is_value_placeholder(trimmed)
     {
         out.push(Finding {
@@ -418,8 +541,7 @@ fn check_string_assignment(
             line,
             kind: Kind::HardcodedModelPin,
             detail: format!(
-                "tracked Nix setting `{}` pins model to {trimmed:?}; configure via live role settings",
-                full_path.join(".")
+                "tracked Nix setting `{rendered}` pins model to {trimmed:?}; configure via live role settings"
             ),
         });
     } else if is_role_engine_path(full_path) && !is_engine_placeholder(trimmed) {
@@ -428,8 +550,16 @@ fn check_string_assignment(
             line,
             kind: Kind::RoleEngineOverride,
             detail: format!(
-                "tracked Nix setting `{}` pins role engine to {trimmed:?}; configure via live role settings",
-                full_path.join(".")
+                "tracked Nix setting `{rendered}` pins role engine to {trimmed:?}; configure via live role settings"
+            ),
+        });
+    } else if is_dynamic_policy_leaf(scope, full_path, leaf) && !is_value_placeholder(trimmed) {
+        out.push(Finding {
+            path: path.to_owned(),
+            line,
+            kind: Kind::HardcodedEffortPin,
+            detail: format!(
+                "tracked Nix setting `{rendered}` pins a dynamic policy attribute to {trimmed:?}; configure via live role settings"
             ),
         });
     }
@@ -453,41 +583,47 @@ fn is_default_model_attr(name: &str) -> bool {
     matches!(name, "defaultModel" | "default_model")
 }
 
-fn in_ai_context(path: &[String]) -> bool {
+fn in_ai_context(path: &[AttrSegment]) -> bool {
     path.iter().any(|seg| {
-        matches!(
-            seg.as_str(),
-            "burrow"
-                | "claude"
-                | "codex"
-                | "antigravity"
-                | "engines"
-                | "engine"
-                | "plugin"
-                | "plugins"
-                | "reviewer"
-                | "reviewers"
-                | "judge"
-                | "proj"
-                | "autoland"
-                | "extraSettings"
-                | "managed"
-                | "roles"
-                | "models"
-                | "routing"
-        )
+        seg.as_static().is_some_and(|s| {
+            matches!(
+                s,
+                "burrow"
+                    | "claude"
+                    | "codex"
+                    | "antigravity"
+                    | "engines"
+                    | "engine"
+                    | "plugin"
+                    | "plugins"
+                    | "reviewer"
+                    | "reviewers"
+                    | "judge"
+                    | "proj"
+                    | "autoland"
+                    | "extraSettings"
+                    | "managed"
+                    | "roles"
+                    | "models"
+                    | "routing"
+            )
+        })
     })
 }
 
-fn is_role_engine_path(full_path: &[String]) -> bool {
-    let Some(roles_pos) = full_path.iter().position(|s| s == "roles") else {
+fn is_role_engine_path(full_path: &[AttrSegment]) -> bool {
+    let Some(roles_pos) = full_path.iter().position(|s| s.is_str("roles")) else {
         return false;
     };
     if !in_ai_context(&full_path[..roles_pos]) {
         return false;
     }
     let tail = &full_path[roles_pos + 1..];
-    tail.len() == 1 || (tail.len() >= 2 && tail.last().map(String::as_str) == Some("engine"))
+    tail.len() == 1
+        || (tail.len() >= 2
+            && tail
+                .last()
+                .is_some_and(|s| s.is_str("engine") || s.is_dynamic()))
 }
 
 fn check_string_flags<'a>(

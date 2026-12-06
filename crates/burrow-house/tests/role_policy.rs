@@ -1471,3 +1471,66 @@ fn build(role: &str, cfg: &Config, a: &str, b: &str, choice: &mut Choice) {
 "#;
     assert_eq!(policy::check_rust("src/clean_builders.rs", clean), vec![]);
 }
+
+/// Regression: dynamic Nix attrpaths (`${role}`, `"${attr}"`, `${"burrow"}`,
+/// `${"claude"}`) and computed policy attrsets (`builtins.listToAttrs`,
+/// `lib.genAttrs`) must preserve path context and fail closed, while clean
+/// non-AI dynamic attrpaths and dynamic `roles = cfg.roles` passthrough pass.
+#[test]
+fn fails_closed_on_dynamic_nix_attrpaths_and_computed_policy_attrsets() {
+    let bad = r#"
+{ lib, role, attr, field, ... }: {
+  burrow.proj.roles.${role}.engine = "local-provider";
+  burrow.proj.roles.judge.${attr} = "local-provider";
+  ${"burrow"}.proj.roles.judge.engine = "local-provider";
+  burrow.${"claude"}.effort = "budget";
+  burrow.claude.${field} = "budget";
+  burrow.proj.roles = builtins.listToAttrs [
+    { name = "judge"; value = { engine = "local-provider"; }; }
+  ];
+  burrow.proj.roles = lib.genAttrs [ "judge" ] (_: { engine = "local-provider"; });
+  burrow.claude = builtins.listToAttrs [ { name = "effort"; value = "budget"; } ];
+}
+"#;
+    let f = policy::check_nix("modules/dynamic_paths.nix", bad);
+    for (line, expected_kind, label) in [
+        (3, Kind::RoleEngineOverride, "roles.${role}.engine"),
+        (4, Kind::RoleEngineOverride, "roles.judge.${attr}"),
+        (
+            5,
+            Kind::RoleEngineOverride,
+            "${\"burrow\"}.proj.roles.judge.engine",
+        ),
+        (6, Kind::HardcodedEffortPin, "burrow.${\"claude\"}.effort"),
+        (7, Kind::HardcodedEffortPin, "burrow.claude.${field}"),
+        (8, Kind::RoleEngineOverride, "roles = builtins.listToAttrs"),
+        (11, Kind::RoleEngineOverride, "roles = lib.genAttrs"),
+        (
+            12,
+            Kind::RoleEngineOverride,
+            "claude = builtins.listToAttrs",
+        ),
+    ] {
+        assert!(
+            f.iter().any(|x| x.line == line && x.kind == expected_kind),
+            "missing expected {expected_kind} on line {line} ({label}), got: {f:?}"
+        );
+    }
+
+    let clean = r#"
+{ lib, cfg, account, runner, tool, stateDir, ... }: {
+  burrow.proj.roles = cfg.roles;
+  systemd.user.services."${account}" = {
+    description = "browser";
+  };
+  systemd.tmpfiles.settings.burrow = {
+    "${stateDir}/autoland" = { d = { mode = "0755"; }; };
+  };
+  environment.etc."${runner}".source = lib.getExe tool;
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/clean_dynamic_paths.nix", clean),
+        vec![]
+    );
+}

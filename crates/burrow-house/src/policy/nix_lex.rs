@@ -17,6 +17,8 @@ pub(crate) enum TokKind {
     /// Ordered static text segments and tokenized `${ ... }` expressions of an
     /// interpolated Nix string.
     InterpStr(Vec<InterpPart>),
+    /// Unquoted dynamic attribute interpolation (`${expr}` in attrpaths).
+    DynAttr(Vec<Tok>),
     Punct(char),
 }
 
@@ -159,6 +161,16 @@ fn tokenize_from(src: &str, start_line: usize, depth: usize) -> Vec<Tok> {
         if ch == b'"' {
             let (tok, next, added) = lex_double_string(src, i, line, depth);
             tokens.push(tok);
+            i = next;
+            line += added;
+            continue;
+        }
+        if b[i..].starts_with(b"${") {
+            let (inner, next, added) = lex_antiquote(src, i + 2, line, depth);
+            tokens.push(Tok {
+                kind: TokKind::DynAttr(inner),
+                line,
+            });
             i = next;
             line += added;
             continue;

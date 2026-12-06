@@ -14,21 +14,63 @@ use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttrSegment {
+    Static(String),
+    Dynamic,
+}
+
+impl AttrSegment {
+    pub(crate) fn is_str(&self, s: &str) -> bool {
+        matches!(self, AttrSegment::Static(v) if v == s)
+    }
+
+    pub(crate) fn as_static(&self) -> Option<&str> {
+        match self {
+            AttrSegment::Static(v) => Some(v.as_str()),
+            AttrSegment::Dynamic => None,
+        }
+    }
+
+    pub(crate) fn is_dynamic(&self) -> bool {
+        matches!(self, AttrSegment::Dynamic)
+    }
+
+    pub(crate) fn display(&self) -> &str {
+        match self {
+            AttrSegment::Static(v) => v.as_str(),
+            AttrSegment::Dynamic => "<dynamic>",
+        }
+    }
+}
+
+pub(crate) fn format_attr_path(path: &[AttrSegment]) -> String {
+    path.iter()
+        .map(AttrSegment::display)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 pub(crate) fn parse_attrpath_eq(
     tokens: &[Tok],
     start: usize,
-) -> Option<(Vec<String>, usize, usize)> {
+    env: &[(&str, Binding<'_>)],
+) -> Option<(Vec<AttrSegment>, usize, usize)> {
     let mut segs = Vec::new();
     let mut i = start;
     let line = tokens.get(start)?.line;
     loop {
         let tok = tokens.get(i)?;
-        if let Some(id) = tok.as_ident() {
-            segs.push(id.to_owned());
-        } else {
-            let s = tok.as_plain_str()?;
-            segs.push(s.to_owned());
-        }
+        let seg = match &tok.kind {
+            TokKind::Ident(id) => AttrSegment::Static(id.clone()),
+            TokKind::Str(s) => AttrSegment::Static(s.clone()),
+            TokKind::DynAttr(inner) => resolve_static_attr_expr(inner, env)
+                .map_or(AttrSegment::Dynamic, AttrSegment::Static),
+            TokKind::InterpStr(parts) => resolve_static_interp_name(parts, env)
+                .map_or(AttrSegment::Dynamic, AttrSegment::Static),
+            _ => return None,
+        };
+        segs.push(seg);
         i += 1;
         if tokens.get(i).is_some_and(|t| t.is_punct('.')) {
             i += 1;
@@ -39,6 +81,70 @@ pub(crate) fn parse_attrpath_eq(
         }
         return None;
     }
+}
+
+fn resolve_static_attr_expr(expr: &[Tok], env: &[(&str, Binding<'_>)]) -> Option<String> {
+    let mut visited = Vec::new();
+    resolve_static_attr_expr_inner(expr, env, &mut visited, 0)
+}
+
+fn resolve_static_attr_expr_inner<'a>(
+    expr: &'a [Tok],
+    env: &[(&'a str, Binding<'a>)],
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 || expr.is_empty() {
+        return None;
+    }
+    let expr = unwrap_nix_wrappers(expr);
+    if expr.len() == 1 {
+        return match &expr[0].kind {
+            TokKind::Str(s) => Some(s.clone()),
+            TokKind::InterpStr(parts) => resolve_static_interp_name(parts, env),
+            TokKind::Ident(id) => {
+                let id = id.as_str();
+                if visited.contains(&id) {
+                    return None;
+                }
+                let (_, Binding::Expr(bound)) = env.iter().rev().find(|(k, _)| *k == id)? else {
+                    return None;
+                };
+                visited.push(id);
+                let res = resolve_static_attr_expr_inner(bound, env, visited, depth + 1);
+                visited.pop();
+                res
+            }
+            _ => None,
+        };
+    }
+    if let Some(plus_idx) = find_top_level_punct(expr, '+') {
+        let lhs = resolve_static_attr_expr_inner(&expr[..plus_idx], env, visited, depth + 1)?;
+        let rhs = resolve_static_attr_expr_inner(&expr[plus_idx + 1..], env, visited, depth + 1)?;
+        return Some(format!("{lhs}{rhs}"));
+    }
+    None
+}
+
+fn resolve_static_interp_name(parts: &[InterpPart], env: &[(&str, Binding<'_>)]) -> Option<String> {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            InterpPart::Literal(_, s) => out.push_str(s),
+            InterpPart::Expr(_, inner) => {
+                out.push_str(&resolve_static_attr_expr(inner, env)?);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether `expr` invokes a dynamic attrset-building function (`listToAttrs`,
+/// `genAttrs`, `nameValuePair`).
+pub(crate) fn is_attrset_builder_call(expr: &[Tok]) -> bool {
+    let expr = unwrap_nix_wrappers(expr);
+    strip_builtin_prefix(expr, &["listToAttrs"]).is_some()
+        || strip_call_prefix(expr, &["listToAttrs", "genAttrs", "nameValuePair"]).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -333,7 +439,7 @@ fn eval_lambda_call_args<'a>(
                 i = semi + 1;
                 continue;
             }
-            let Some((_, eq_idx, _)) = parse_attrpath_eq(body, i) else {
+            let Some((_, eq_idx, _)) = parse_attrpath_eq(body, i, env) else {
                 i += 1;
                 continue;
             };
@@ -576,14 +682,17 @@ fn lookup_attr_in_body<'a>(body: &'a [Tok], attrs: &[&'a str]) -> Option<(Bindin
             i = semi + 1;
             continue;
         }
-        let Some((segs, eq_idx, _)) = parse_attrpath_eq(body, i) else {
+        let Some((segs, eq_idx, _)) = parse_attrpath_eq(body, i, &[]) else {
             i += 1;
             continue;
         };
         let semi = find_top_level_semi(body, eq_idx + 1)?;
         if !segs.is_empty()
             && segs.len() <= attrs.len()
-            && segs.iter().zip(attrs.iter()).all(|(s, a)| s == a)
+            && segs
+                .iter()
+                .zip(attrs.iter())
+                .all(|(s, a)| s.as_static() == Some(*a))
         {
             return Some((Binding::Expr(&body[eq_idx + 1..semi]), segs.len()));
         }
