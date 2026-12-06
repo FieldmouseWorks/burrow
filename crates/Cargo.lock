@@ -9,19 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "advisory-watch"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "jiff 1.0.3",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
-]
-
-[[package]]
 name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,6 +449,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "burrow-deps"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "burrow-github",
+ "burrow-house",
+ "burrow-process",
+ "burrow-settings",
+ "burrow-test",
+ "conary-core",
+ "conary-github",
+ "jiff 1.0.3",
+ "json5",
+ "md-5",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "burrow-dispatch"
 version = "0.0.0"
 dependencies = [
@@ -880,27 +892,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-renovate"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "burrow-house",
- "burrow-process",
- "burrow-settings",
- "burrow-test",
- "conary-core",
- "conary-github",
- "jiff 1.0.3",
- "md-5",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-review-ask"
 version = "0.0.0"
 dependencies = [
@@ -1059,19 +1050,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "cargo-follow"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "burrow-github",
- "burrow-process",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
-]
 
 [[package]]
 name = "cbc"
@@ -2451,20 +2429,6 @@ name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
-
-[[package]]
-name = "lock-age"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "jiff 1.0.3",
- "json5",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "ureq",
-]
 
 [[package]]
 name = "log"

@@ -1,5 +1,5 @@
 # follow: a Cargo pin on another repo's default branch kept at its head
-# (crates/cargo-follow). A manifest says in its `metadata.follow` which git
+# (crates/burrow-deps). A manifest says in its `metadata.follow` which git
 # URL it follows and what changes there are inert; a push to either repo's
 # default branch starts a pass over that repo's follows, which opens (or
 # refreshes) one PR moving the pin when something past it counts, and opens
@@ -53,7 +53,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "cargo-follow";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.cargo-follow}/bin/cargo-follow \
+    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-deps}/bin/cargo-follow \
       $out/bin/cargo-follow --add-flags ${followConfig} \
       --prefix PATH : ${lib.makeBinPath [ machineGh config.programs.git.package pkgs.cargo ]}
   '';
@@ -88,7 +88,7 @@ in
         The manifests whose `[workspace.metadata.follow."URL"]` (or
         `[package.metadata.follow."URL"]`) tables it keeps: each table's URL
         is the `git` of the dependencies it moves, and its `inert` and
-        `inert-lines` what changes there move nothing (crates/cargo-follow).
+        `inert-lines` what changes there move nothing (crates/burrow-deps).
       '';
     };
   };

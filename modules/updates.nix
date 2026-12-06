@@ -167,7 +167,7 @@ let
     makeBinaryWrapper ${inputs.self.packages.${system}.burrow-update}/bin/burrow-update $out/bin/${update} \
       --add-flags ${updateConfig}
   '';
-  # advisory-watch (crates/advisory-watch), with what a pass is told built in.
+  # advisory-watch (crates/burrow-deps), with what a pass is told built in.
   advisoryConfig = pkgs.writeText "advisory-watch.json" (builtins.toJSON {
     state = "${stateDir}/advisories";
     src = config.burrow.projectsDir;
@@ -204,7 +204,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "advisory-watch";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.advisory-watch}/bin/advisory-watch \
+    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-deps}/bin/advisory-watch \
       $out/bin/advisory-watch --add-flags ${advisoryConfig}
     $out/bin/advisory-watch not-affected >/dev/null
   '';
@@ -248,9 +248,9 @@ let
   # policy from the store, so the command Renovate runs has only the branch
   # the refresh is for, which Renovate fills in: a ref name has no spaces,
   # and one with anything but these characters isn't allowed to run
-  # (crates/lock-age).
+  # (crates/burrow-deps).
   lockAge = pkgs.writeShellScriptBin "lock-age" ''
-    exec ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.lock-age}/bin/lock-age \
+    exec ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-deps}/bin/lock-age \
       ${pkgs.writeText "lock-age-policy.json" (builtins.toJSON renovatePolicy)} ${releaseAges}/bin/release-ages "$@"
   '';
   lockAgeCommand = "${lockAge}/bin/lock-age {{{baseBranch}}}";
@@ -277,7 +277,7 @@ let
   landingRecord = if autoland.enable or false then lib.attrByPath [ "burrow" "landing" "record" ] null config else null;
   flowConfigs = if autoland.enable or false then autoland.flowConfigs or null else null;
   flowRender = lib.optionals (autoland.enable or false) (autoland.flow.render or [ ]);
-  # renovate-run (crates/burrow-renovate), with its config built in.
+  # renovate-run (crates/burrow-deps), with its config built in.
   renovateWake = "${cfg.renovate.dir}/wake.json";
   renovateRunConfig = pkgs.writeText "renovate-run.json" (builtins.toJSON {
     name = "renovate-run";
@@ -307,10 +307,10 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "renovate-run";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-renovate}/bin/burrow-renovate \
+    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-deps}/bin/burrow-renovate \
       $out/bin/renovate-run --add-flags ${renovateRunConfig}
   '';
-  # renovate-sweep (crates/burrow-renovate), with its config built in.
+  # renovate-sweep (crates/burrow-deps), with its config built in.
   renovateSweepConfig = pkgs.writeText "renovate-sweep.json" (builtins.toJSON {
     name = "renovate-sweep";
     state = "${stateDir}/renovate-sweep";
@@ -345,7 +345,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "renovate-sweep";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-renovate}/bin/burrow-renovate-sweep \
+    makeBinaryWrapper ${inputs.self.packages.${system}.burrow-deps}/bin/burrow-renovate-sweep \
       $out/bin/renovate-sweep --add-flags ${renovateSweepConfig}
   '';
 
@@ -554,7 +554,7 @@ in
         What vulnix matches on a package's name alone and is another product's
         (a plugin, a library in another language, that shares the name),
         handed to vulnix as its whitelist so no version of the package brings
-        it back to a job (crates/advisory-watch/src/not_affected.rs). Only a
+        it back to a job (crates/burrow-deps/src/advisory_watch/not_affected.rs). Only a
         verdict that holds for the name belongs here: one that holds for a
         version (fixed in it, affected but below the bar) must be judged again
         when the version moves. advisory-watch refuses an entry with a version
@@ -644,7 +644,7 @@ in
         readOnly = true;
         default = "${cfg.renovate.dir}/run.lock";
         defaultText = lib.literalExpression ''"''${config.burrow.updates.renovate.dir}/run.lock"'';
-        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-renovate): burrow-landing gives a repo conaryd doesn't hold, where Renovate merges, to conaryd only while none holds it.";
+        description = "The lock each run of Renovate holds, from before it reads who lands each repo until it has exited (crates/burrow-deps): burrow-landing gives a repo conaryd doesn't hold, where Renovate merges, to conaryd only while none holds it.";
       };
       settings = lib.mkOption {
         type = lib.types.attrs;

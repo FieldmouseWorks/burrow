@@ -2,7 +2,7 @@
 //! moved as `settings landing OWNER/REPO conaryd` says (Conary#313). The
 //! steward is gone (burrow#1310): any repo not given to conaryd is landed
 //! by nobody, though Renovate still merges only where conaryd doesn't hold
-//! a repo (`burrow-renovate`'s `run.rs`).
+//! a repo (`burrow-deps`'s `renovate/run.rs`).
 //!
 //! It alone writes the record (`burrow_settings::landing`), conaryd's events
 //! file (whose `repos` are the ones the record gives conaryd and whose
