@@ -208,11 +208,6 @@ fn collect_files(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if name.starts_with('.') || name == "target" || name == "result" || name.starts_with("result-")
-    {
-        return Ok(());
-    }
-
     let rel = current
         .strip_prefix(root)
         .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
@@ -224,6 +219,9 @@ fn collect_files(
     let meta = fs::symlink_metadata(current)
         .map_err(|e| format!("role-policy: {}: {e}", current.display()))?;
     if meta.file_type().is_symlink() {
+        if current.parent() == Some(root) && (name == "result" || name.starts_with("result-")) {
+            return Ok(());
+        }
         let is_source_ext = rel.ends_with(".rs") || rel.ends_with(".nix");
         return match fs::metadata(current) {
             Ok(target) if target.is_dir() => Err(format!(
@@ -247,7 +245,14 @@ fn collect_files(
     if !meta.is_dir() {
         return Ok(());
     }
+    if is_ignored_metadata_dir(name) {
+        return Ok(());
+    }
     walk_dir(root, current, test_prefixes, out)
+}
+
+fn is_ignored_metadata_dir(name: &str) -> bool {
+    matches!(name, ".git" | ".direnv" | ".jj" | ".hg" | ".svn" | "target")
 }
 
 fn target_has_source_ext(path: &Path) -> bool {

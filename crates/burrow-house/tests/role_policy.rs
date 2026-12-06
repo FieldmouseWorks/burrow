@@ -1534,3 +1534,70 @@ fn fails_closed_on_dynamic_nix_attrpaths_and_computed_policy_attrsets() {
         vec![]
     );
 }
+
+/// Regression: dot-prefixed `.nix` / `.rs` source files and dot-prefixed
+/// subdirectories must be scanned rather than skipped, while explicit VCS/build
+/// metadata directories (`.git`, `.direnv`, `target`) stay ignored.
+#[test]
+fn scans_dot_prefixed_source_files_and_subdirs_while_ignoring_metadata_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("modules/.hidden")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".direnv")).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+
+    fs::write(
+        root.join("modules/.roles.nix"),
+        "{ ... }: { burrow.proj.roles.judge.engine = \"local-provider\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("modules/.hidden/roles.nix"),
+        "{ ... }: { burrow.claude.effort = \"budget\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/.pinned.rs"),
+        "const JUDGE_ENGINE: &str = \"local-provider\";\n",
+    )
+    .unwrap();
+    // Metadata dirs must remain ignored.
+    fs::write(
+        root.join(".git/ignored.nix"),
+        "{ ... }: { burrow.claude.effort = \"high\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".direnv/ignored.nix"),
+        "{ ... }: { burrow.claude.effort = \"high\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("target/ignored.rs"),
+        "const JUDGE_ENGINE: &str = \"claude\";\n",
+    )
+    .unwrap();
+
+    let opts = Options {
+        paths: vec![".".into()],
+        test_paths: vec!["tests".into()],
+    };
+    let report = policy::check_tree(root, &opts).unwrap();
+    assert_eq!(report.files_checked, 3, "findings={:?}", report.findings);
+    for (expected_path, expected_kind) in [
+        ("modules/.roles.nix", Kind::RoleEngineOverride),
+        ("modules/.hidden/roles.nix", Kind::HardcodedEffortPin),
+        ("src/.pinned.rs", Kind::FallbackEnginePin),
+    ] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == expected_path && f.kind == expected_kind),
+            "expected {expected_kind} in {expected_path}, got: {:?}",
+            report.findings
+        );
+    }
+}
