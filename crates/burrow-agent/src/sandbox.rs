@@ -134,26 +134,12 @@ impl Sandbox {
             .collect())
     }
 
-    /// Deletes it: its clone, the snapshot that came from, its directory.
-    /// Its work is saved first, by whoever calls.
+    /// Deletes it: its project first, so what a delete that stops halfway
+    /// leaves is `agent gc`'s to finish, then its clone, the snapshot that
+    /// came from, and its directory ([`crate::zfs::teardown`]). Its work is
+    /// saved first, by whoever calls.
     pub fn destroy(&self, agent: &Agent) -> Result<(), String> {
-        let cfg = agent.cfg;
-        agent.run(
-            "zfs",
-            &["destroy", "-r", &format!("{}/{}", cfg.dataset, self.id)],
-        )?;
-        agent.run(
-            "zfs",
-            &[
-                "destroy",
-                &format!("{}@agent-{}", cfg.data_dataset, self.id),
-            ],
-        )?;
-        // zfs usually removes the mountpoint itself.
-        if self.dir.is_dir() {
-            fs::remove_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        }
-        Ok(())
+        crate::zfs::teardown(agent, &self.id, true, true)
     }
 
     /// Writes its QEMU arguments, which the runner reads at every start, with

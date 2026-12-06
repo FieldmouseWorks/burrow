@@ -234,8 +234,10 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
 
 /// RAII rollback guard for a newly created ZFS sandbox clone and snapshot.
 /// Unless [`disarm`](Self::disarm) is called, dropping it stops any units
-/// started for the sandbox and destroys the newly created ZFS dataset and
-/// snapshot so failures never leak orphaned clones.
+/// started for the sandbox, un-claims it (its project) and destroys the
+/// newly created ZFS dataset and snapshot ([`crate::zfs::teardown`]). What a
+/// rollback that fails, or a make that's killed, leaves, `agent gc` finds
+/// in ZFS and destroys (`zfs::sweep`).
 pub(crate) struct CreatedClone<'a> {
     agent: &'a Agent<'a>,
     pub n: u32,
@@ -263,7 +265,6 @@ impl Drop for CreatedClone<'_> {
         if !self.armed {
             return;
         }
-        let cfg = self.agent.cfg;
         if self.units_started {
             let _ = self.agent.quietly(
                 "systemctl",
@@ -275,20 +276,16 @@ impl Drop for CreatedClone<'_> {
                 ],
             );
         }
-        if self.dataset_created {
-            let mine = format!("{}/{}", cfg.dataset, self.id);
-            if let Err(e) = self.agent.run("zfs", &["destroy", "-r", &mine]) {
-                eprintln!("agent: rollback of {mine} failed: {e}");
-            }
-        }
-        if self.snapshot_created {
-            let snap = format!("{}@agent-{}", cfg.data_dataset, self.id);
-            if let Err(e) = self.agent.run("zfs", &["destroy", &snap]) {
-                eprintln!("agent: rollback of {snap} failed: {e}");
-            }
-        }
-        if self.dir.is_dir() {
-            let _ = fs::remove_dir(&self.dir);
+        if let Err(e) = crate::zfs::teardown(
+            self.agent,
+            &self.id,
+            self.dataset_created,
+            self.snapshot_created,
+        ) {
+            eprintln!(
+                "agent: rollback of {} failed, so `agent gc` destroys what's left: {e}",
+                self.id
+            );
         }
     }
 }
@@ -302,8 +299,8 @@ pub(crate) fn clone_guarded<'a>(
     let cfg = agent.cfg;
     let n = next_number(&cfg.root)?;
     let id = format!("{}-{n}", slug(project));
-    let snapshot = format!("{}@agent-{id}", cfg.data_dataset);
-    let mine = format!("{}/{id}", cfg.dataset);
+    let snapshot = crate::zfs::snapshot_name(cfg, &id);
+    let mine = crate::zfs::dataset_name(cfg, &id);
     let dir = cfg.root.join(&id);
     let mut guard = CreatedClone {
         agent,

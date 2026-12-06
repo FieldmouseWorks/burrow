@@ -32,7 +32,9 @@
 //! push from the host.
 //!
 //! A sandbox nobody has used for 7 days is saved (agent fetch) and deleted by
-//! `agent gc`; one left running unused for a day is stopped first.
+//! `agent gc`; one left running unused for a day is stopped first. gc also
+//! lists ZFS itself, and destroys what a make or a delete that died halfway
+//! left there, once nothing has claimed it for an hour (zfs.rs).
 
 pub mod admission;
 pub mod confine;
@@ -44,6 +46,7 @@ pub mod plugin;
 pub mod sandbox;
 pub mod save;
 pub mod ssh;
+pub mod zfs;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -365,7 +368,7 @@ pub(crate) fn stderr() -> Result<Stdio, String> {
         .map_err(|e| format!("stderr: {e}"))
 }
 
-fn shown<S: AsRef<OsStr>>(prog: &str, args: &[S]) -> String {
+pub(crate) fn shown<S: AsRef<OsStr>>(prog: &str, args: &[S]) -> String {
     let mut out = prog.to_owned();
     for a in args {
         out.push(' ');

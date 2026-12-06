@@ -316,5 +316,26 @@ pkgs.testers.runNixOSTest {
         dev("agent stop demo-4")
         assert "stopped" in dev("agent ls")
         assert vm("demo-4", "hostname").strip() == "demo-4"
+
+    with subtest("gc destroys what no sandbox claims in ZFS, an hour after it was made"):
+        # What a make killed after its clone leaves (no project claims it),
+        # and what a delete that stopped halfway does (its snapshot alone).
+        host.succeed("zfs snapshot rpool/safe/data@agent-demo-90")
+        host.succeed("zfs create rpool/agents/demo-90")
+        host.succeed("zfs clone rpool/safe/data@agent-demo-90 rpool/agents/demo-90/data")
+        host.succeed("zfs snapshot rpool/safe/data@agent-demo-91")
+        # Nobody's here: never touched.
+        host.succeed("zfs snapshot rpool/safe/data@kept")
+        host.succeed("zfs create rpool/agents/notes")
+        left = "rpool/agents/demo-90 rpool/safe/data@agent-demo-90 rpool/safe/data@agent-demo-91"
+        host.succeed("systemctl start agent-gc.service")
+        host.succeed(f"zfs list {left}")
+        host.succeed("date -s '+2 hours'")
+        host.succeed("systemctl start agent-gc.service")
+        for name in left.split():
+            host.fail(f"zfs list {name}")
+        host.fail("test -e /agents/demo-90")
+        host.succeed("zfs list rpool/safe/data@kept rpool/agents/notes rpool/agents/demo-4")
+        assert vm("demo-4", "hostname").strip() == "demo-4"
   '';
 }

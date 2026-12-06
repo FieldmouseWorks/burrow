@@ -12,7 +12,9 @@
 # ledger's writers run cn) whether the job may sign, then takes only a public repo
 # this machine lists, and writes each NAR only once its hash is the
 # manifest's. Past `maxSize` it drops what nginx served longest ago: nginx
-# appends a line to fetched/NAR each time it serves that NAR.
+# appends a line to fetched/NAR each time it serves that NAR. What an upload
+# killed midway leaves (a temporary file, a NAR with no narinfo) counts
+# toward `maxSize` too, and goes once it's older than a door may run.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -137,7 +139,7 @@ in
       type = types.ints.positive;
       default = 100 * 1024 * 1024 * 1024;
       defaultText = lib.literalExpression "100 GiB";
-      description = "The most bytes its NARs and narinfos take; past it, what was fetched longest ago goes.";
+      description = "The most bytes its NARs and narinfos take, with what uploads killed midway left; past it, what was fetched longest ago goes.";
     };
 
     maxUpload = mkOption {

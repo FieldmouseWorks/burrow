@@ -290,7 +290,10 @@ see [README.md](../README.md).
   (`lib.engineConformance`) there. `agent fetch` runs
   git confined to the sandbox's clone and the project's repository, so a
   link planted in a clone reaches nothing else. Idle ones stop after a day
-  and are saved and deleted after a week. Opt-in per task.
+  and are saved and deleted after a week; `agent gc` also lists ZFS itself
+  and destroys any sandbox dataset or `@agent-` snapshot no sandbox has
+  claimed for an hour, which is what a make or a delete that died halfway
+  leaves. Opt-in per task.
 - **`probe`** (`burrow.probe`): `burrow-probe`: read-only questions about the
   box, asked as an issue labelled `probe` in a private repo
   (`burrow.probe.repo`) and answered there in seconds, with no agent:
@@ -659,6 +662,9 @@ see [README.md](../README.md).
   without a job's token can't make nginx buffer an upload; then for the
   manifest's audience), takes only a public repo in `repos`, writes each NAR only once its hash is
   the manifest's, and past `maxSize` drops what nginx served longest ago.
+  What it counts is what the store's directory holds, so what an upload
+  killed midway leaves (a temporary file, a NAR with no narinfo) counts
+  too, and goes once it's three hours old, past the longest a door runs.
   flake-check.yml writes it, and every job that installs Nix substitutes
   from it, once a repo's or its organization's Actions variables name it: `BURROW_BUILDS_URL`
   (`https://HOST/PATH`) and `BURROW_BUILDS_PUBLIC_KEY` (`PATH/public-key`).

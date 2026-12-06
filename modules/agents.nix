@@ -423,7 +423,8 @@ in
     systemd.services.agent-proxy-open = proxy { port = 3129; what = "open"; filter = null; };
 
     # Stop sandboxes nobody has used for a day; save and delete the ones past
-    # their expiry (crates/burrow-agent).
+    # their expiry; destroy what no sandbox claims in ZFS, as a make or a
+    # delete that died halfway leaves it (crates/burrow-agent, zfs.rs).
     systemd.services.agent-gc = {
       burrow.pipeline.layer = "essential";
       description = "Stop idle agent sandboxes, delete expired ones";
