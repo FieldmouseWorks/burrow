@@ -120,6 +120,9 @@ fn upload_in(store: &Store, nars: &dyn Nars, door: &dyn Door, batch: u64) -> Res
                 sent.refused = Some(refusal(&said));
                 return Ok(sent);
             }
+            // nginx's own page, past the most it takes: what was too big
+            // is what to look at.
+            413 => return Err(too_big(&manifest.paths)),
             _ => {
                 return Err(format!(
                     "the store answered HTTP {status}: {}",
@@ -129,6 +132,27 @@ fn upload_in(store: &Store, nars: &dyn Nars, door: &dyn Door, batch: u64) -> Res
         }
     }
     Ok(sent)
+}
+
+/// What a store that won't take an upload this big (HTTP 413) is told of
+/// it: its size, and its biggest path's, which is alone in its upload when
+/// it's bigger than [`BATCH`].
+fn too_big(paths: &[Entry]) -> String {
+    let mib = |b: u64| b.div_ceil(1 << 20);
+    let all: u64 = paths.iter().map(|e| e.nar_size).sum();
+    let mut said = format!(
+        "the store answered HTTP 413: it won't take an upload of {} MiB of NARs in {} paths",
+        mib(all),
+        paths.len()
+    );
+    if let Some(big) = paths.iter().max_by_key(|e| e.nar_size) {
+        said.push_str(&format!(
+            ", the biggest {} at {} MiB",
+            big.path,
+            mib(big.nar_size)
+        ));
+    }
+    said
 }
 
 /// What the door's refusal says, or the answer as it is.

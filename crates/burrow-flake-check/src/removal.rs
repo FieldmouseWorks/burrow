@@ -325,7 +325,7 @@ impl Negative {
             }
             match self.alone(&drv, &self.work.0.join("roots"))? {
                 Alone::Passed => return Ok(tree_made(&what)),
-                Alone::Unsure => return Ok(false),
+                Alone::Unsure | Alone::Stopped => return Ok(false),
                 Alone::Failed(log) => log,
             }
         };

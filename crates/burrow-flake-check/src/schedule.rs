@@ -1,6 +1,7 @@
 //! Target scheduling for negative check builds: pause sibling launches while
-//! any caught failure is being verified (`caught` / `tests_own`), exit early
-//! once confirmed, and resume cleanly on false alarms.
+//! any caught failure is being verified (`caught` / `tests_own`), each
+//! build's next step included, stop what siblings still run once a catch is
+//! confirmed (`stop_rest`), and resume cleanly on false alarms.
 use super::*;
 use std::sync::{
     Condvar, Mutex,
@@ -109,12 +110,16 @@ type ReadyFn<'a> = &'a (dyn Fn() -> bool + Sync + 'a);
 type WorkerFn<'a, T> = &'a (dyn Fn(&T, &memory::Slot) -> Result<Built> + Sync + 'a);
 
 /// Build `targets` across `side` workers, pausing new launches whenever any
-/// worker enters failure verification (`caught`).
+/// worker enters failure verification (`caught`). `build` asks the `go_on`
+/// it's given before each step it starts, which waits out a verification and
+/// says no once a catch is confirmed; then `stop_rest` is called once, to
+/// stop what the other workers still have running.
 pub(super) fn run<T: Sync>(
     targets: &[T],
     side: &memory::Side,
-    build: impl Fn(&T) -> Result<Alone> + Sync,
+    build: impl Fn(&T, &dyn Fn() -> bool) -> Result<Alone> + Sync,
     caught: impl Fn(&T, &[u8], &memory::Slot) -> Result<bool> + Sync,
+    stop_rest: impl Fn() + Sync,
 ) -> Result<(bool, bool)> {
     run_with(
         targets,
@@ -122,6 +127,7 @@ pub(super) fn run<T: Sync>(
         |items, side, stop, ready, f| memory::parallel_until(items, side, stop, ready, f),
         build,
         caught,
+        stop_rest,
     )
 }
 
@@ -129,8 +135,9 @@ fn run_with<T: Sync, P>(
     targets: &[T],
     side: &memory::Side,
     parallel: P,
-    build: impl Fn(&T) -> Result<Alone> + Sync,
+    build: impl Fn(&T, &dyn Fn() -> bool) -> Result<Alone> + Sync,
     caught: impl Fn(&T, &[u8], &memory::Slot) -> Result<bool> + Sync,
+    stop_rest: impl Fn() + Sync,
 ) -> Result<(bool, bool)>
 where
     P: for<'a> FnOnce(
@@ -148,15 +155,20 @@ where
         if !gate.wait_to_start() {
             return Ok(Built::Skipped);
         }
-        match build(t)? {
+        match build(t, &ready)? {
             Alone::Passed => Ok(Built::Passed),
             Alone::Unsure => Ok(Built::Unsure),
+            Alone::Stopped => Ok(Built::Skipped),
             Alone::Failed(log) => {
                 let Some(mut guard) = gate.begin_verify() else {
                     return Ok(Built::Skipped);
                 };
                 if caught(t, &log, slot)? {
                     guard.mark_caught();
+                    // The run is stopped first, so a build stopped here
+                    // can never be taken for a failure to verify.
+                    drop(guard);
+                    stop_rest();
                     Ok(Built::Caught)
                 } else {
                     Ok(Built::Unsure)
@@ -189,6 +201,16 @@ mod tests {
         build: impl Fn(&T) -> Result<Alone> + Sync,
         caught: impl Fn(&T, &[u8], &memory::Slot) -> Result<bool> + Sync,
     ) -> Result<(bool, bool)> {
+        run_steps(targets, workers, |t, _| build(t), caught, || {})
+    }
+
+    fn run_steps<T: Sync>(
+        targets: &[T],
+        workers: usize,
+        build: impl Fn(&T, &dyn Fn() -> bool) -> Result<Alone> + Sync,
+        caught: impl Fn(&T, &[u8], &memory::Slot) -> Result<bool> + Sync,
+        stop_rest: impl Fn() + Sync,
+    ) -> Result<(bool, bool)> {
         let side = memory::test_side(workers);
         run_with(
             targets,
@@ -196,7 +218,102 @@ mod tests {
             |items, side, stop, ready, f| memory::parallel_until_test(items, side, stop, ready, f),
             build,
             caught,
+            stop_rest,
         )
+    }
+
+    /// A sibling past its first step when a failure is caught waits, before
+    /// its next step, for the verification to end; and once the catch is
+    /// confirmed, `stop_rest` is called once, after the run is stopped, so
+    /// the sibling it stops says nothing and starts no next step.
+    #[test]
+    fn a_siblings_next_step_waits_for_verification_and_a_confirmed_catch_stops_the_rest() {
+        let targets = [0usize, 1];
+        let in_flight = std::sync::Barrier::new(2);
+        let entered_verify = Latch::new();
+        let sibling_waiting = Latch::new();
+        let release_verify = Latch::new();
+        let stops = AtomicUsize::new(0);
+        let second_steps = AtomicUsize::new(0);
+        let res = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                run_steps(
+                    &targets,
+                    2,
+                    |&t, go_on| {
+                        in_flight.wait();
+                        if t == 0 {
+                            return Ok(Alone::Failed(b"boom".to_vec()));
+                        }
+                        // Its first step done as verification starts.
+                        entered_verify.wait();
+                        sibling_waiting.open();
+                        if !go_on() {
+                            return Ok(Alone::Stopped);
+                        }
+                        second_steps.fetch_add(1, Ordering::SeqCst);
+                        Ok(Alone::Passed)
+                    },
+                    |_, _, _| {
+                        entered_verify.open();
+                        release_verify.wait();
+                        Ok(true)
+                    },
+                    || {
+                        stops.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+            });
+            sibling_waiting.wait();
+            std::thread::sleep(Duration::from_millis(50));
+            // Looked at before the verification ends, asserted after, so
+            // a broken claim fails rather than leaves the run waiting.
+            let during = second_steps.load(Ordering::SeqCst);
+            release_verify.open();
+            (during, h.join().unwrap())
+        });
+        let (during, res) = (res.0, res.1.unwrap());
+        assert_eq!(
+            during, 0,
+            "a sibling's next step started while a catch was verified"
+        );
+        assert_eq!(res, (true, false));
+        assert_eq!(second_steps.load(Ordering::SeqCst), 0);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    /// A false alarm stops nothing: the sibling's next step goes on once
+    /// the verification ends.
+    #[test]
+    fn a_false_alarm_stops_nothing_and_the_next_step_goes_on() {
+        let targets = [0usize, 1];
+        let in_flight = std::sync::Barrier::new(2);
+        let entered_verify = Latch::new();
+        let stops = AtomicUsize::new(0);
+        let res = run_steps(
+            &targets,
+            2,
+            |&t, go_on| {
+                in_flight.wait();
+                if t == 0 {
+                    return Ok(Alone::Failed(b"base-broken".to_vec()));
+                }
+                entered_verify.wait();
+                assert!(go_on(), "a false alarm stopped a sibling");
+                Ok(Alone::Passed)
+            },
+            |_, _, _| {
+                entered_verify.open();
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(false)
+            },
+            || {
+                stops.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert_eq!(res, (false, true));
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
     }
 
     struct Latch {

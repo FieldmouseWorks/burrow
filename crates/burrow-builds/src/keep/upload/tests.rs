@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 
 use super::super::{Info, Store, picked};
-use super::{BATCH, Dump, Http, Nars, Sent, batches, nix_hash, ordered, upload_in};
+use super::{BATCH, Door, Dump, Http, Nars, Sent, batches, nix_hash, ordered, upload_in};
 use crate::door::{self, Config};
 use crate::{Key, Store as Cache, audience};
 
@@ -442,6 +442,46 @@ fn a_store_that_fails_or_isnt_there_fails_the_upload() {
     let door = Http::new(&url, &m.tokens, "request-token").unwrap();
     let e = upload_in(&run.store, &run, &door, BATCH).unwrap_err();
     assert!(e.contains("didn't answer"), "{e}");
+}
+
+/// A store whose nginx won't take an upload that big (413, the page nginx
+/// makes of it) fails the upload, naming how big it was and its biggest
+/// path, as burrow-test's 2.6 GiB of cargo target was on main (#1730).
+#[test]
+fn an_upload_too_big_for_the_store_names_its_biggest_path() {
+    struct Small(Mutex<usize>);
+    impl Door for Small {
+        fn holds(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn token(&self, _: &str) -> Result<String, String> {
+            Ok("token".into())
+        }
+        fn post(&self, _: &str, _: u64, body: &mut dyn Read) -> Result<(u16, String), String> {
+            let mut posts = self.0.lock().unwrap();
+            *posts += 1;
+            std::io::copy(body, &mut std::io::sink()).map_err(|e| e.to_string())?;
+            // What the app is built from fits; the app alone doesn't.
+            if *posts == 1 {
+                return Ok((200, r#"{"written":[],"skipped":[]}"#.into()));
+            }
+            Ok((
+                413,
+                "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n</html>\r\n"
+                    .into(),
+            ))
+        }
+    }
+    let mut run = Run::new();
+    let app = sp(&name('b', "app"));
+    run.store.paths.get_mut(&app).unwrap().nar_size = 2621 << 20;
+    let door = Small(Mutex::new(0));
+    let e = upload_in(&run.store, &run, &door, BATCH).unwrap_err();
+    assert!(e.contains("HTTP 413"), "{e}");
+    assert!(e.contains("2621 MiB of NARs in 1 paths"), "{e}");
+    assert!(e.contains(&format!("the biggest {app} at 2621 MiB")), "{e}");
+    assert!(!e.contains("<html>"), "{e}");
+    assert_eq!(*door.0.lock().unwrap(), 2, "a 413 was sent again");
 }
 
 /// The token goes to the store's URL, so it's https, or a test's own
