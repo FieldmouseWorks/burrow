@@ -71,18 +71,31 @@ fn a_request_taken_back_is_its_head_tries_and_when() {
 }
 
 #[test]
-fn a_handovers_key_is_one_proj_takes_and_no_other_has() {
-    // proj run --key's rule (burrow-proj's key_name): letters, digits and
-    // ._/:-, starting with a letter or digit, at most 200.
-    let k = job::key("Sam-1/a_b.c-d");
-    assert!(k.starts_with("renovate-sweep/Sam-1/a.b.c-d/"), "{k}");
-    assert!(k.len() <= 200);
-    assert!(
-        k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b)),
-        "{k}"
+fn a_handovers_key_is_one_proj_takes_made_from_what_it_hands() {
+    let handed = |n: u32, want: &str| Handed {
+        line: format!("- #{n}\n"),
+        major: None,
+        key: PathBuf::from(format!("/s/sam_r-{n}")),
+        want: want.into(),
+    };
+    let both = [handed(1, "a"), handed(2, "b")];
+    let k = job::key("Sam-1/a_b.c-d", &both);
+    assert!(k.starts_with("renovate-sweep/sam-1/a_b.c-d/"), "{k}");
+    assert!(burrow_process::job_key::valid(&k), "{k}");
+    // The same handover, in whatever order, is the same job.
+    assert_eq!(
+        k,
+        job::key("sam-1/a_b.c-d", &[handed(2, "b"), handed(1, "a")])
     );
-    assert_ne!(k, job::key("Sam-1/a_b.c-d"));
+    // Any other is another.
+    for other in [
+        vec![handed(1, "a")],
+        vec![handed(1, "a"), handed(2, "c")],
+        vec![handed(1, "a"), handed(3, "b")],
+    ] {
+        assert_ne!(k, job::key("sam-1/a_b.c-d", &other));
+    }
+    assert_ne!(k, job::key("sam-1/other", &both));
     assert_eq!(
         job::path(Path::new("/s/sam_r-1")),
         Path::new("/s/sam_r-1.job")

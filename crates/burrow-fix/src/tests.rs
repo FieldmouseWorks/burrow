@@ -83,9 +83,11 @@ struct Runner {
     records: VecDeque<Record>,
     stopped: Vec<String>,
     answers: Option<Value>,
-    /// Keys proj still holds a job under: never let go of, as proj never
-    /// lets go of a key once its job ran a turn.
+    /// Keys proj holds a job under: joined while that job is at work, and
+    /// handed to the next start once it has ended (`proj run --join`).
     held: Vec<(String, String)>,
+    /// Jobs whose record read as over: no longer at work, as proj says.
+    ended: Vec<String>,
     /// Whether a stop fails.
     stop_fails: bool,
     /// Whether a start reads as failed, though its job started.
@@ -98,8 +100,12 @@ struct Fake(Arc<Mutex<Runner>>);
 impl Jobs for Fake {
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String> {
         let mut r = self.0.lock().unwrap();
-        if r.held.iter().any(|(k, _)| k == key) {
-            return Err(format!("{key} is held"));
+        if let Some(i) = r.held.iter().position(|(k, _)| k == key) {
+            let id = r.held[i].1.clone();
+            if !r.stopped.contains(&id) && !r.ended.contains(&id) {
+                return Ok(id);
+            }
+            r.held.remove(i);
         }
         let id = format!("job-{}", r.started.len() + 1);
         r.started.push((repo.into(), key.into(), task.into()));
@@ -116,13 +122,16 @@ impl Jobs for Fake {
             .find(|(k, _)| k == key)
             .map(|(_, id)| id.clone()))
     }
-    fn why(&self, _: &str) -> Result<Record, String> {
+    fn why(&self, id: &str) -> Result<Record, String> {
         let mut r = self.0.lock().unwrap();
         let next = if r.records.len() > 1 {
             r.records.pop_front()
         } else {
             r.records.front().cloned()
         };
+        if next.as_ref().is_some_and(|n| !n.live()) {
+            r.ended.push(id.into());
+        }
         next.ok_or_else(|| "no record".into())
     }
     fn stop(&self, id: &str) -> Result<(), String> {
@@ -769,6 +778,32 @@ fn a_restart_leaves_its_fix_job_at_work_and_answers_the_remade_request_from_it()
     assert_eq!(runner.started.len(), 1, "a second fix job started");
     assert!(runner.stopped.is_empty(), "{:?}", runner.stopped);
     assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}
+
+// A request's job is named by the request alone, so a broker asked it
+// again with nothing of that job kept (its `live/` record lost) joins the
+// job still at work under the name, and answers from it: no second fix
+// starts beside it on the PR's branch.
+#[test]
+fn a_request_asked_again_with_its_record_lost_joins_its_job() {
+    let mut r = restarted();
+    let live = r.cfg.state.join("live");
+    std::fs::remove_dir_all(&live).unwrap();
+    r.broker = Arc::new(r.broker_on(Box::new(r.runner.clone())));
+    assert_eq!(r.broker.reconcile(), Ok(0));
+    r.script(
+        &[record("running"), record("done")],
+        answered(None),
+        &[HEAD],
+    );
+    let t = r.serve(1);
+    let got = r.ask(&fix(HEAD)).unwrap();
+    t.join().unwrap();
+    assert_eq!(got["result"], json!({"status": "unchanged"}));
+    let runner = r.runner.0.lock().unwrap();
+    assert_eq!(runner.started.len(), 1, "a second fix job started");
+    assert!(runner.stopped.is_empty(), "{:?}", runner.stopped);
+    assert_eq!(fs_count(&live), 0);
 }
 
 #[test]

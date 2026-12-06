@@ -21,7 +21,6 @@ mod starter;
 
 #[cfg(test)]
 pub(crate) use run::find;
-pub(crate) use run::key_name;
 pub(crate) use run::reply_answer;
 pub use run::{New, reply, start_job};
 

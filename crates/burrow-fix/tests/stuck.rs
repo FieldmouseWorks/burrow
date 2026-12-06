@@ -62,9 +62,10 @@ impl Jobs for Jobber {
     fn find(&self, key: &str) -> Result<Option<String>, String> {
         self.alive();
         let r = self.runner.lock().unwrap();
+        // The key's holder: the latest job started under it.
         Ok(r.started
             .iter()
-            .position(|(_, k, _, _)| k == key)
+            .rposition(|(_, k, _, _)| k == key)
             .map(|i| format!("job-{}", i + 1)))
     }
     fn why(&self, _: &str) -> Result<Record, String> {

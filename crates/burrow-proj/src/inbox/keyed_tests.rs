@@ -1,0 +1,128 @@
+//! An issue's worker is held under its key (`enrollment::job_key`): a pass
+//! that started one and failed to record it joins it on the next pass, and
+//! never starts a second on the same issue; one the inbox stopped (parked)
+//! lets the key go, so relabelling still starts a fresh job.
+use super::parking_tests::{fixture, on_github};
+use super::sorting_tests::{Box, issue};
+use crate::job::Job;
+use crate::read;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+
+/// The label that hands an issue to an engine, as the fixture's inbox has it.
+fn engine_label(b: &Box) -> String {
+    let labels = &b.cfg.inbox.as_ref().unwrap().labels;
+    labels.keys().next().expect("an engine label").clone()
+}
+
+fn listed(b: &Box, n: u64, more: &[&str]) -> Value {
+    let label = engine_label(b);
+    let labels: Vec<&str> = more.iter().copied().chain([label.as_str()]).collect();
+    let mut value = issue(n, "sam", &labels);
+    value["repository_url"] = json!("https://api.github.com/repos/sam/box");
+    value["created_at"] = json!("2026-01-01T00:00:00Z");
+    value["state"] = json!("open");
+    value
+}
+
+/// systemd as far as proj's jobs can tell, unit by unit: each turn
+/// launched is a line of `launches` (its unit's name), and runs until it's
+/// stopped (a line of `stopped`). Gives `launches`.
+fn units(b: &Box) -> PathBuf {
+    let (launches, stopped) = (b.path("launches"), b.path("stopped"));
+    burrow_test::executable(
+        &b.cfg.tools.systemd_run,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --unit=*) echo \"${{a#--unit=}}\" >>'{}';; esac; done\n",
+            launches.display()
+        ),
+    );
+    burrow_test::executable(
+        &b.cfg.tools.systemctl,
+        format!(
+            "#!/bin/sh\nu=\nfor a in \"$@\"; do case \"$a\" in proj-*.service) u=$a;; esac; done\ncase \" $* \" in *' stop '*|*' kill '*) [ -z \"$u\" ] || echo \"$u\" >>'{s}'; exit 0;; esac\nif [ -n \"$u\" ] && grep -qxF \"$u\" '{l}' 2>/dev/null && ! grep -qxF \"$u\" '{s}' 2>/dev/null; then\ncase \"$*\" in *is-active*) exit 0;; *LoadState*) echo loaded;; *ActiveState*) echo active;; esac\nelse\ncase \"$*\" in *is-active*) exit 3;; *LoadState*) echo not-found;; *ActiveState*) echo inactive;; esac\nfi\n",
+            l = launches.display(),
+            s = stopped.display()
+        ),
+    );
+    launches
+}
+
+/// The jobs proj has, but the fixture's own: each worker started.
+fn workers(b: &Box) -> Vec<String> {
+    let mut ids: Vec<String> = fs::read_dir(&b.cfg.jobs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|id| !id.starts_with('.') && id != "j1")
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_pass_that_couldnt_record_its_worker_joins_it_on_the_next() {
+    let b = fixture();
+    let launches = units(&b);
+    let snapshot = listed(&b, 9, &[]);
+    on_github(&b, &snapshot);
+    let record = b.cfg.inbox.as_ref().unwrap().state.join("sam_box-9");
+    // Where the pass records its worker can't be made: the error comes
+    // after the worker started.
+    fs::write(&record, "").unwrap();
+    let mut pass = b.pass();
+    assert!(
+        pass.new_issues("sam/box", std::slice::from_ref(&snapshot))
+            .is_err()
+    );
+    let launched = || {
+        fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!(launched(), 1);
+    let started = workers(&b);
+    let [id] = &started[..] else {
+        panic!("{started:?}")
+    };
+    // The next pass can record it, and joins the worker at work.
+    fs::remove_file(&record).unwrap();
+    pass.new_issues("sam/box", &[snapshot]).unwrap();
+    assert_eq!(workers(&b), started, "a second worker started");
+    assert_eq!(launched(), 1, "a second turn launched");
+    assert_eq!(read(&record.join("job")).as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn a_keyed_worker_parked_and_relabelled_is_a_fresh_job() {
+    let b = fixture();
+    let launches = units(&b);
+    let ready = listed(&b, 9, &[]);
+    on_github(&b, &ready);
+    b.pass()
+        .new_issues("sam/box", std::slice::from_ref(&ready))
+        .unwrap();
+    let record = b.cfg.inbox.as_ref().unwrap().state.join("sam_box-9");
+    let first = read(&record.join("job")).expect("a worker recorded");
+    assert!(Job::new(&b.cfg, &first).at_work().unwrap());
+    // Parked: the inbox stops it, and with it what held its key.
+    let parked = listed(&b, 9, &["later"]);
+    on_github(&b, &parked);
+    b.pass()
+        .jobs("sam/box", "box", std::slice::from_ref(&parked))
+        .unwrap();
+    let old = Job::new(&b.cfg, &first);
+    assert!(old.turn("1", "stopped").exists());
+    assert!(!old.at_work().unwrap(), "a parked worker still at work");
+    // Relabelled: a fresh job, under the same key, never the parked one.
+    let relabelled = listed(&b, 9, &["ready"]);
+    on_github(&b, &relabelled);
+    b.pass().new_issues("sam/box", &[relabelled]).unwrap();
+    let fresh = read(&record.join("job")).expect("a fresh worker recorded");
+    assert_ne!(fresh, first, "the parked worker was joined");
+    assert_eq!(workers(&b).len(), 2);
+    let launched = fs::read_to_string(&launches).unwrap();
+    assert_eq!(launched.lines().count(), 2, "{launched}");
+    assert_eq!(Job::new(&b.cfg, &fresh).turns().as_deref(), Some("1"));
+}

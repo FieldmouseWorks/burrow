@@ -106,8 +106,9 @@ fn conary_flow_overdue_pr_reaches_watchdog_with_kick_and_paused_repo_never_stall
     m.run(T + GRACE);
     let runs = m.runs();
     assert_eq!(runs.len(), 1);
-    assert!(runs[0][12].contains("PR #42 in sam/r"), "{}", runs[0][12]);
-    assert!(runs[0][12].contains("cn flow status"), "{}", runs[0][12]);
+    let task = runs[0].last().unwrap();
+    assert!(task.contains("PR #42 in sam/r"), "{task}");
+    assert!(task.contains("cn flow status"), "{task}");
 }
 
 #[test]

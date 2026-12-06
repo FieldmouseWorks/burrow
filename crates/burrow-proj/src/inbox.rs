@@ -384,6 +384,8 @@ impl Pass<'_> {
             kicks: vec![format!("proj-inbox/{repo}")],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
+            key: Some(enrollment::job_key("issue", repo, &raw(&issue["number"]))),
+            join: true,
             ..New::default()
         };
         let id = start_job(
@@ -941,6 +943,8 @@ mod drain_tests;
 mod enrollment_review_tests;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(test)]
+mod keyed_tests;
 #[cfg(test)]
 mod once_tests;
 #[cfg(test)]

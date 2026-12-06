@@ -8,6 +8,8 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
 
+use burrow_process::job_key;
+
 use super::{arg, put};
 use crate::config::Config;
 use crate::job::Job;
@@ -46,7 +48,9 @@ pub struct New {
     pub app: Option<String>,
     /// When every turn's place in line dates from (slot::entry).
     pub since: Option<String>,
-    /// What its starter knows it by before it has its id (`proj find`).
+    /// What its starter knows it by before it has its id (`proj find`),
+    /// whatever became of the id: one proj takes
+    /// ([`job_key::valid`]).
     pub key: Option<String>,
     /// One job at work a key: a run under a key whose job is still at work
     /// joins that job (its id, nothing started), and one whose job has
@@ -68,14 +72,15 @@ pub struct New {
     pub layer: Option<burrow_settings::pipeline::Layer>,
 }
 
-/// A --key: what a starter names a job by before it has its id, so it can
-/// find the job (`proj find`) whatever became of the id. Letters, digits
-/// and `._/:-`, at most 200 of them, starting with a letter or digit.
-pub fn key_name(k: &str) -> bool {
-    k.len() <= 200
-        && k.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
+impl New {
+    /// Work the machine starts, whoever runs it: on the pipeline, owned by
+    /// the starter that acts on each turn's end, or the inbox's (the one
+    /// starter that attributes usage). It's named before it starts and
+    /// joins the job at work under that name ([`super::starter::keyed`]),
+    /// as a machine unit's `proj run` is ([`super::starter::check`]).
+    fn machinery(&self) -> bool {
+        self.pipeline || self.owned || self.inbox_issue || self.usage_kind.is_some()
+    }
 }
 
 /// Where a key is held: a link, in the jobs dir's `.keys`, to the job
@@ -299,7 +304,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
             Some("--key") => {
                 only_run("--key: the job's own is kept")?;
                 let k = value
-                    .filter(|k| key_name(k))
+                    .filter(|k| job_key::valid(k))
                     .ok_or_else(|| Fail::new(2, KEY))?;
                 new.key = Some(k.to_owned());
                 i += 1;
@@ -423,7 +428,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                 "proj run --join needs a --key: what it joins by",
             ));
         }
-        super::starter::check(new.role.as_deref())?;
+        super::starter::check(&new)?;
         super::starter::check_layer(cfg, new.layer)?;
         start_job(cfg, &new, p, &args[i + 1])?
     };
@@ -434,6 +439,10 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 /// A new job in the project, its first turn started with the task: its id.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
+    // Work the machine starts carries the key it joins by, before anything.
+    if new.machinery() {
+        super::starter::keyed(new)?;
+    }
     // A repo, OWNER/NAME, is its own clone among the projects (no folder's
     // name has a slash): what a starter that knows the repo alone names.
     let folder;
@@ -476,7 +485,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             "proj run --owned needs a --kick: what acts on each turn's end",
         ));
     }
-    if !new.key.as_deref().is_none_or(key_name) {
+    if !new.key.as_deref().is_none_or(job_key::valid) {
         return Err(Fail::new(2, KEY));
     }
     if new.app.is_some() && new.vm {

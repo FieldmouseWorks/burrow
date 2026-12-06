@@ -18,8 +18,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What a producer needs of the job runner.
 pub trait Jobs: Send + Sync {
-    /// A new job on `repo`'s clone for `task`, held under `key` (proj
-    /// refuses a key a live job holds): its id.
+    /// A new job on `repo`'s clone for `task`, held under `key`, or the
+    /// job still at work under it (`proj run --key KEY --join`, which
+    /// every job the machine starts carries): its id. A key names one
+    /// piece of work, so a start retried after an error past it joins the
+    /// job it started.
     fn start(&self, repo: &str, key: &str, task: &str) -> Result<String, String>;
     /// The job holding `key`, if any.
     fn find(&self, key: &str) -> Result<Option<String>, String>;
@@ -116,6 +119,7 @@ impl Jobs for Proj {
             self.layer.name(),
             "--key",
             key,
+            "--join",
         ];
         if let Some(app) = &self.app {
             args.extend(["--app", app]);
@@ -350,4 +354,56 @@ pub fn chosen(choice: Option<&Choice>) -> Result<&Choice, String> {
     choice.filter(|c| c.model.is_some()).ok_or_else(|| {
         "the flow chose no model, so what ran couldn't be held to what it negotiated".to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Jobs, Proj};
+    use burrow_settings::pipeline::Layer;
+
+    /// A producer's start is work the machine starts: proj is asked to
+    /// join the job at work under its key, so a start retried after an
+    /// error past it never starts a second.
+    #[test]
+    fn a_start_joins_the_job_at_work_under_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = dir.path().join("said");
+        let proj = Proj {
+            proj: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '%s\\n' \"$@\" >'{}'; echo j9", said.display()),
+                "proj".into(),
+            ],
+            jobs: dir.path().into(),
+            role: "judge".into(),
+            layer: Layer::Review,
+            app: None,
+            timeout: "30m".into(),
+            idle: "5m".into(),
+        };
+        assert_eq!(proj.start("box", "judge/7", "look").unwrap(), "j9");
+        let words = std::fs::read_to_string(&said).unwrap();
+        let words: Vec<&str> = words.lines().collect();
+        assert_eq!(
+            words,
+            [
+                "run",
+                "--pipeline",
+                "--role",
+                "judge",
+                "--layer",
+                "review",
+                "--key",
+                "judge/7",
+                "--join",
+                "--timeout",
+                "30m",
+                "--idle",
+                "5m",
+                "box",
+                "look"
+            ]
+        );
+    }
 }

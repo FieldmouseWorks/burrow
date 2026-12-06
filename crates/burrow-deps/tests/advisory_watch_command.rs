@@ -14,6 +14,7 @@ fn program() -> &'static str {
     burrow_test::program!("advisory-watch")
 }
 
+use burrow_deps::advisory_watch::Finding;
 use burrow_test::executable as script;
 
 /// Shared stand-ins, installed by burrow_test and cached for the test binary.
@@ -418,7 +419,18 @@ fn a_later_pass_hands_whats_new_to_each_projects_job() {
     m.pass();
     let jobs = m.jobs();
     assert_eq!(jobs.len(), 2, "{jobs:?}");
-    assert_eq!(jobs[0].0, "run --first --role advisory --app box-bot app");
+    // Each held under its project and findings, joining the job at work on
+    // them, if one is.
+    let key = |p: &str, keys: &[&str]| {
+        let found: Vec<_> = keys.iter().map(|k| Finding::new(p, k, "")).collect();
+        let found: Vec<&Finding> = found.iter().collect();
+        burrow_deps::advisory_watch::pass::job_key(p, &found)
+    };
+    let app = key("app", &["osv:app:RUSTSEC-2:idna"]);
+    assert_eq!(
+        jobs[0].0,
+        format!("run --first --role advisory --key {app} --join --app box-bot app")
+    );
     assert!(
         jobs[0].1.starts_with(
             "advisory-watch found new vulnerabilities in this project's dependencies (osv-scanner):\n\
@@ -427,7 +439,15 @@ fn a_later_pass_hands_whats_new_to_each_projects_job() {
         "{}",
         jobs[0].1
     );
-    assert_eq!(jobs[1].0, "run --first --role advisory --app box-bot box");
+    let boxed = key(
+        "box",
+        &["osv:box:RUSTSEC-3:serde", "kev:CVE-4", "kev:CVE-3"],
+    );
+    assert!(boxed.starts_with("advisory/") && boxed != app, "{boxed}");
+    assert_eq!(
+        jobs[1].0,
+        format!("run --first --role advisory --key {boxed} --join --app box-bot box")
+    );
     assert!(
         jobs[1].1.starts_with(
             "advisory-watch found new vulnerabilities in what boxhost runs:\n\
@@ -612,9 +632,11 @@ fn a_project_whose_checkout_has_gone_drops_what_it_had_waiting() {
     fs::remove_dir_all(m.path("src/box/.git")).unwrap();
     m.pass();
     assert_eq!(m.jobs().len(), 1);
+    let found = Finding::new("box", "kev:CVE-3", "");
+    let key = burrow_deps::advisory_watch::pass::job_key("box", &[&found]);
     assert_eq!(
         m.jobs()[0].0,
-        "run --first --role advisory --app box-bot box"
+        format!("run --first --role advisory --key {key} --join --app box-bot box")
     );
     // Back, it's new again.
     fs::create_dir(m.path("src/app/.git")).unwrap();

@@ -208,7 +208,11 @@ see [README.md](../README.md).
   set, so that role chooses the engine and tuning each turn while engine
   labels only enroll them; leaving `ownerRole` unset keeps label routing.
   A machine unit invoking `proj run` must supply `--role`, including units
-  declared by the machine itself. A job is admitted at the pipeline's
+  declared by the machine itself, and every job the machine starts (a
+  unit's, `--pipeline`, `--owned`, the inbox's) a key it joins by
+  (`--key KEY --join`, the canon's [jobs and admission](CANON.md#33-jobs-and-admission)):
+  proj refuses one without, so a start retried after an error past it joins
+  the job it started. A job is admitted at the pipeline's
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing

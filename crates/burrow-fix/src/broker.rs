@@ -4,8 +4,9 @@
 //! - It checks the request's head against the PR's on GitHub.
 //! - It checks the fixing role would run as the flow chose, on the engine
 //!   the plugin names itself by, before anything starts.
-//! - It starts the fix as a proj job on the fixing role, under a key of its
-//!   own beneath the PR's. At most one live fix runs a PR: one held here,
+//! - It starts the fix as a proj job on the fixing role, under a key made
+//!   from the request beneath the PR's, joining the job at work under it
+//!   (`job_key`). At most one live fix runs a PR: one held here,
 //!   or one a request was waiting on when the broker last stopped
 //!   ([`Broker::reconcile`]).
 //! - It waits on the job through its record, books its own deadline from
@@ -51,7 +52,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// A GitHub to ask, new for each look.
 pub type GitHub = Box<dyn Fn() -> Box<dyn Api> + Send + Sync>;
@@ -268,14 +269,15 @@ fn pr_key(kind: &str, repo: &str, pr: u64) -> String {
     )
 }
 
-/// The proj key one request's job is held under: the PR's (`pr`), and a
-/// part of its own, since proj never lets go of a key a job that ran
-/// holds, and a PR is handed on again and again.
-fn job_key(pr: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{pr}/{now:x}")
+/// The proj key one request's job is held under, made from the request
+/// alone: the PR's (`pr`: its kind, repo and number), then a digest of the
+/// head the job is handed and what it's asked ([`asked`]). The same request
+/// is the same job, joined while it's at work (`proj run --join`): a start
+/// retried after an error past it never starts a second. One asking
+/// anything else of the PR is another job, started once the broker lets
+/// it ([`Broker::hold`]). Always a key proj takes: a PR's is at most 155.
+fn job_key(pr: &str, head: &str, asks: &str) -> String {
+    format!("{pr}/{}", burrow_process::job_key::digest([head, asks]))
 }
 
 impl Broker {
@@ -440,6 +442,7 @@ impl Broker {
             key(repo, pr),
             &format!("a fix of {repo}#{pr}"),
             &asks,
+            head,
             current,
         )?;
         // The job it repeats was handed this head, which it may have moved
@@ -515,7 +518,8 @@ impl Broker {
 
     /// The PR's live work under `key` ([`key`], [`stuck_key`]) for a
     /// request that `asks` ([`asked`]) of the head its PR has on GitHub,
-    /// `now` (none when it asks of another head), here, or why there's `what` at work already. A job re-adopted
+    /// `now` (none when it asks of another head), here, its job to be
+    /// handed `head` ([`job_key`]), or why there's `what` at work already. A job re-adopted
     /// from before a restart that was asked the same is joined
     /// ([`Held::joined`]), at work or ended. One handed a head other than
     /// `now` was superseded, as the flow's closed connection would have
@@ -528,13 +532,14 @@ impl Broker {
         key: String,
         what: &str,
         asks: &str,
+        head: &str,
         now: Option<&str>,
     ) -> Result<Held<'_>, String> {
         let mut live = self
             .live
             .lock()
             .map_err(|_| "the broker's lock is poisoned")?;
-        let (mut job, mut joined, mut kept) = (job_key(&key), None, None);
+        let (mut job, mut joined, mut kept) = (job_key(&key, head, asks), None, None);
         match live.get(&key) {
             None => {}
             Some(Live::Asked) => return Err(format!("{what} is at work already")),
@@ -702,6 +707,7 @@ impl Broker {
             stuck_key(repo, pr),
             &format!("a stuck-role job on {repo}#{pr}"),
             &asks,
+            &now,
             Some(&now),
         )?;
         let (id, head, handed) = match held.joined.take() {

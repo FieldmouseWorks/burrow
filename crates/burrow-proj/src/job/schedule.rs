@@ -379,6 +379,8 @@ mod tests {
             kicks: vec!["original-kick".into()],
             link: Some("https://github.com/sam/ordinary/issues/1".into()),
             local_work: true,
+            key: Some("sched/1".into()),
+            join: true,
             ..Default::default()
         };
         let id = crate::cmd::start_job(&cfg, &new, "ordinary", "turn 1").unwrap();
@@ -515,6 +517,8 @@ mod tests {
             kicks: vec!["watch".into()],
             idle: Some("1s".into()),
             local_work: true,
+            key: Some("watch/quiet".into()),
+            join: true,
             ..Default::default()
         };
         let id = crate::cmd::start_job(&cfg, &new, "quiet", "silent task").unwrap();

@@ -16,15 +16,17 @@ fn a_major_without_a_verdict_goes_to_a_job_that_is_told_what_to_trust() {
         p.jobs[0][..4],
         ["run", "--pipeline", "--role", "renovate-sweep"]
     );
-    // Named by a key of its own, kept beside the PR's, and each of its
-    // turns' ends brings the repo's pass again.
+    // Named by a key made from what it hands, kept beside the PR's, joining
+    // the job at work under it; and each of its turns' ends brings the
+    // repo's pass again.
     let handover = m.key(1, ".job");
     assert!(handover.starts_with("renovate-sweep/sam/r/"), "{handover}");
     assert_eq!(
-        p.jobs[0][4..9],
+        p.jobs[0][4..10],
         [
             "--key",
             handover.trim_end(),
+            "--join",
             "--kick",
             "renovate-sweep/sam/r",
             "r"
@@ -80,7 +82,7 @@ fn as_the_app_its_job_acts_as_it_and_only_its_bots_verdict_counts() {
             "workers",
         ]
     );
-    assert_eq!(p.jobs[0][10], "r");
+    assert_eq!(p.jobs[0][11], "r");
     assert!(
         !p.log.iter().any(|l| l.starts_with("gh api user")),
         "{:#?}",

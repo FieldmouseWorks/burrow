@@ -4,16 +4,17 @@
 //! jobs on one branch can only duplicate each other's work or race each
 //! other's pushes (burrow#1194).
 //!
-//! Each handover is named by a proj key of its own (`proj run --key`),
-//! kept beside each PR's key (`KEY.job`) before the job starts, so a sweep
-//! that dies while proj starts it still knows the job; one that never
-//! started is none (`proj find` lets its key go).
+//! Each handover is named by a proj key made from what it hands (`proj
+//! run --key KEY --join`), kept beside each PR's key (`KEY.job`) before the
+//! job starts, so a sweep that dies while proj starts it still knows the
+//! job; one that never started is none (`proj find` lets its key go). A
+//! handover made again after its records were given back (a start that
+//! read as failed) joins the job it started while that job is at work.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use burrow_process::lifecycle::Lifecycle;
 
@@ -26,18 +27,22 @@ pub(super) fn path(key: &Path) -> PathBuf {
     with_suffix(key, ".job")
 }
 
-/// A new handover's proj key, one no other handover has: proj holds a key
-/// for good once its job has started. A repo's name may hold `_`, which a
-/// key can't.
-pub(super) fn key(repo: &str) -> String {
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+/// A handover's proj key, made from what it hands: the repo, and a digest
+/// of each PR it hands (by its key's name) with what it's handed for. The
+/// same handover is the same job, and any other another.
+pub(super) fn key(repo: &str, handed: &[Handed]) -> String {
+    let mut prs: Vec<String> = handed
+        .iter()
+        .map(|h| {
+            let name = h.key.file_name().unwrap_or_default().to_string_lossy();
+            format!("{name}\t{}", h.want)
+        })
+        .collect();
+    prs.sort();
     format!(
-        "renovate-sweep/{}/{at}-{}",
-        repo.replace('_', "."),
-        std::process::id()
+        "renovate-sweep/{}/{}",
+        burrow_process::job_key::repo(repo),
+        burrow_process::job_key::digest(&prs)
     )
 }
 
@@ -121,6 +126,7 @@ impl Config {
         proj.args([
             "--key",
             handover,
+            "--join",
             "--kick",
             &format!("renovate-sweep/{repo}"),
         ]);

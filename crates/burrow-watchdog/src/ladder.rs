@@ -415,6 +415,19 @@ fn out_of_usage(world: &dyn World, now: f64) -> Option<(f64, String)> {
     None
 }
 
+/// What the job handed `stalls` is held under (`proj run --key KEY
+/// --join`): those stalls, by source and key, whichever pass hands them. A
+/// pass that started it and lost it (its state unsaved) joins it while it's
+/// at work, and hands them to a fresh one once it has ended.
+pub fn job_key(stalls: &[&Stall]) -> String {
+    let mut named: Vec<String> = stalls
+        .iter()
+        .map(|s| format!("{}\t{}", s.source, s.key))
+        .collect();
+    named.sort();
+    format!("watchdog/{}", burrow_process::job_key::digest(&named))
+}
+
 /// The job's id, when one could start. Its end kicks the next pass, which
 /// acts on what the job did (--owned).
 fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<String> {
@@ -434,6 +447,7 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
         format!("{}m", cfg.job_idle),
     );
     let task = task(cfg, stalls);
+    let key = job_key(stalls);
     let mut args = vec!["run", "--pipeline"];
     // It's the machine's own work, so it acts on GitHub as the machinery's
     // App, where there is one.
@@ -451,6 +465,9 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
         "--role",
         "watchdog",
         "--owned",
+        "--key",
+        &key,
+        "--join",
         &cfg.project,
         &task,
     ]);

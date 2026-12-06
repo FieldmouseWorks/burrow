@@ -120,7 +120,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       line = status[2:]
       assert [(l.split()[0], l.split()[1]) for l in line] == [(c, "first"), (q, "normal")], line
       proj(f"stop {q}")
-      p = proj('run --pipeline web "sleep 1"')
+      p = proj('run --pipeline --key slots/1 --join web "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
       proj(f'reply {p} "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
@@ -162,11 +162,11 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       b = proj('run web "sleep 600"')
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
-      q = proj('run --pipeline web "sleep 600"')
+      q = proj('run --pipeline --key slots/2 --join web "sleep 600"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
-      p = proj('run --pipeline web "sleep 1"')
+      p = proj('run --pipeline --key slots/3 --join web "sleep 1"')
       wait_queued(p, prefix="0-")
-      lead = proj('run --pipeline lead "sleep 1"')
+      lead = proj('run --pipeline --key slots/4 --join lead "sleep 1"')
       wait_queued(lead, prefix="0-")
       proj(f"stop {a}")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
@@ -180,18 +180,18 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       b = proj('run web "sleep 600"')
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
-      q = proj('run --pipeline web "sleep 600"')
+      q = proj('run --pipeline --key slots/5 --join web "sleep 600"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
-      lead = proj('run --pipeline lead "sleep 600"')
+      lead = proj('run --pipeline --key slots/6 --join lead "sleep 600"')
       wait_queued(lead, prefix="0-")
-      p = proj('run --pipeline web "sleep 1"')
+      p = proj('run --pipeline --key slots/7 --join web "sleep 1"')
       wait_queued(p, prefix="0-")
       proj(f"stop {q}")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
       machine.wait_until_succeeds(f"su - dev -c 'proj state {lead}' | grep -x running", timeout=120)
       assert started(p) < started(lead), (started(p), started(lead))
       proj(f"stop {lead}")
-      lead = proj('run --pipeline lead "sleep 1"')
+      lead = proj('run --pipeline --key slots/8 --join lead "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {lead}' | grep -x done", timeout=120)
       proj(f"stop {a}")
       proj(f"stop {b}")
@@ -207,7 +207,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       # a slower ordinary turn.
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
-      q = proj('run --pipeline web "sleep 600"')
+      q = proj('run --pipeline --key slots/9 --join web "sleep 600"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
       c = proj('run --first web "sleep 1"')
       wait_queued(c, prefix="1-")
@@ -241,7 +241,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
 
   with subtest("a pipeline job anywhere else goes as a steward job, and says so in proj status and its turn's journal"):
-      q = proj('run --pipeline ib "sleep 1"')
+      q = proj('run --pipeline --key slots/10 --join ib "sleep 1"')
       demoted = "asked as --pipeline, but its project has no origin: it goes as a steward job"
       listed = proj("status")
       assert f"[{demoted}]" in listed, listed

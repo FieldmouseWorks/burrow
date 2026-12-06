@@ -387,6 +387,7 @@ dependencies = [
 name = "burrow-backup"
 version = "0.0.0"
 dependencies = [
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "jiff 1.0.3",

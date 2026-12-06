@@ -243,7 +243,7 @@ impl Config {
         // before its job starts, so a key that can't be kept hands nothing
         // over pass after pass; a job that doesn't start gives them back to
         // the next pass.
-        let handover = job::key(repo);
+        let handover = job::key(repo, &handed);
         let mut kept = Vec::new();
         let mut was = Vec::new();
         for h in handed {

@@ -25,9 +25,6 @@ use crate::status::epoch;
 /// ended gets another: a job that gave up isn't started again each run.
 const RECENT: Duration = Duration::from_secs(6 * 3600);
 
-/// The most of a proj key (burrow-proj's `key_name`).
-const KEY_MAX: usize = 200;
-
 /// `key`'s problem about `of` (none for the problem as a whole), said in
 /// `prompt`, handed to a job: its id, the one at work on it already when
 /// there is one, or nothing when a run handed it on recently or proj didn't
@@ -84,7 +81,7 @@ pub fn job_key(cfg: &Config, key: &str, of: &[String]) -> String {
     let named = of
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
-    if named && whole.len() <= KEY_MAX {
+    if named && whole.len() <= burrow_process::job_key::MAX {
         return whole;
     }
     // FNV-1a: the same on every run, unlike std's hasher.

@@ -376,6 +376,11 @@ impl Pass<'_> {
             .clone()
             .filter(|m| !m.is_empty() && !self.inbox.vm)
             .filter(|_| issue["user"]["type"] == "Bot");
+        let role = if self.inbox.planning {
+            "planner"
+        } else {
+            "triage"
+        };
         let new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             unstick: self.lane(issue),
@@ -387,14 +392,9 @@ impl Pass<'_> {
             kicks: vec!["proj-inbox".into()],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
-            role: Some(
-                if self.inbox.planning {
-                    "planner"
-                } else {
-                    "triage"
-                }
-                .into(),
-            ),
+            role: Some(role.into()),
+            key: Some(super::enrollment::job_key(role, repo, &n)),
+            join: true,
             ..New::default()
         };
         start_job(self.cfg, &new, &self.project[repo], &task).map(|id| (id, input, seen))

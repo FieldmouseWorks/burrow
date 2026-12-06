@@ -1,7 +1,9 @@
-//! Bounded child transport, locks, fences and confined process-state reads.
+//! Bounded child transport, locks, fences, confined process-state reads,
+//! and the keys proj jobs are held under.
 pub mod durable;
 pub mod eval_reserve;
 pub mod fence;
+pub mod job_key;
 pub mod lifecycle;
 pub mod lock;
 pub mod scrub;

@@ -96,7 +96,7 @@ fn hand_over(cfg: &Config, st: &mut State) -> Result<(), String> {
             continue;
         }
         let found: Vec<&Finding> = found.iter().collect();
-        match job(cfg, &p, &task::text(cfg, &p, &found)) {
+        match job(cfg, &p, &found, &task::text(cfg, &p, &found)) {
             Ok(id) => {
                 st.handed(&p)?;
                 st.log(&[format!("{} {p}: handed to Claude, proj log {id}", stamp())])?;
@@ -125,10 +125,24 @@ fn as_user(cfg: &Config, program: &Path) -> Command {
     c
 }
 
-/// The job's id, from proj.
-fn job(cfg: &Config, p: &str, task: &str) -> Result<String, String> {
+/// What the job handed project `p`'s `found` is held under (`proj run
+/// --key KEY --join`): the project and those findings, by their keys,
+/// whichever pass hands them. A pass that started it and couldn't keep
+/// them as handed joins it while it's at work, never starting a second.
+pub fn job_key(p: &str, found: &[&Finding]) -> String {
+    let mut keys: Vec<&str> = found.iter().map(|f| f.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let named = std::iter::once(p).chain(keys);
+    format!("advisory/{}", burrow_process::job_key::digest(named))
+}
+
+/// The job's id, from proj: the one at work on the same findings already,
+/// when there is one.
+fn job(cfg: &Config, p: &str, found: &[&Finding], task: &str) -> Result<String, String> {
     let mut c = as_user(cfg, &cfg.tools.proj);
     c.args(["run", "--first", "--role", "advisory"]);
+    c.args(["--key", &job_key(p, found), "--join"]);
     if let Some(app) = &cfg.app {
         c.args(["--app", app]);
     }
