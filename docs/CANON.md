@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 51 crates; the
+crate arrives with its owner named. Today's workspace has 47 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -112,15 +112,15 @@ what depends on it).
 | S5 | `burrow-update` | `burrow-update` | HOST-update: `covers`, a drvPath memo, the toplevel in a slot |
 | S5 | `burrow-switch` | `burrow-switch` | switch with an armed revert, and the trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
-| S5 | `burrow-health` | `burrow-health`, `burrow-notify` | health checks, heartbeats and notices, out of the update module |
+| S5 | `burrow-health` | `burrow-health` | health checks, heartbeats and notices, out of the update module |
 | S5 | `burrow-ops` | `burrow-ops` | out-of-band recovery and the firmware check |
 | S5 | `burrow-deps` | `burrow-deps` | dependency upkeep, all in layer `jobs` |
 | S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
 | S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |
 | S5 | `burrow-flake-check` | `burrow-flake-check`, `flaky`, `burrow-workflows` | one CI program, served from the build store |
-| S5 | `burrow-house` | `burrow-house`, `house-sync` | the house check, this crate map's check and the house sync |
-| S5 | `burrow-watchdog` | `burrow-watchdog`, `burrow-units` | detection (essential) apart from escalation (`jobs`) |
-| S5 | `burrow-process` | `burrow-process`, `burrow-systemd` | durable writes, bounded locks, process fences, the environment scrub |
+| S5 | `burrow-house` | `burrow-house` | the house check, this crate map's check and the house sync |
+| S5 | `burrow-watchdog` | `burrow-watchdog` | detection (essential) apart from escalation (`jobs`) |
+| S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | kept apart: a hot-path binary |
 | dev | `burrow-test` | `burrow-test` | shared test fixtures |
 

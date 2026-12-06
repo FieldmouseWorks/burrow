@@ -760,5 +760,8 @@ pub(super) enum Step {
 ///   it once its problem clears, with a job of its own on it where there is
 ///   one. A second job would only redo the first's work.
 pub(super) fn notice(issue: &Value) -> bool {
-    crate::question::is_notice(issue) || issue["body"].as_str().is_some_and(burrow_notify::handled)
+    crate::question::is_notice(issue)
+        || issue["body"]
+            .as_str()
+            .is_some_and(burrow_health::notify::handled)
 }

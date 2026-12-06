@@ -388,7 +388,7 @@ fn a_notice_no_job_is_handed_is_never_sorted_nor_drained() {
     let b = Box::new();
     let t = b.cfg.inbox.as_ref().unwrap().triage.clone().unwrap();
     let question = "[proj-question-wend-20261110-153036-F5wP-5] A project job needs an answer";
-    let handled = format!("It's flaky.\n\n{}", burrow_notify::HANDLED);
+    let handled = format!("It's flaky.\n\n{}", burrow_health::notify::HANDLED);
     let notice = |n, kind: usize, labels: &[&str]| {
         let mut i = issue(n, "sam", labels);
         if kind == 0 {
@@ -415,7 +415,10 @@ fn a_notice_no_job_is_handed_is_never_sorted_nor_drained() {
         ("[proj] question", "It's broken."),
         ("proj-question-x-1", "It's broken."),
         ("[flaky-agents] VM test agents is flaky", "It's flaky."),
-        ("Fix it", &format!("Quoting `{}`", burrow_notify::HANDLED)),
+        (
+            "Fix it",
+            &format!("Quoting `{}`", burrow_health::notify::HANDLED),
+        ),
     ] {
         let mut i = issue(1, "sam", &[]);
         i["title"] = json!(title);

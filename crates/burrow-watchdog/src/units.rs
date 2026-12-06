@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use burrow_watchdog::watch::Item;
+use crate::watch::Item;
 
 /// A unit in the failed state: its name, how it failed (systemd's
 /// `Result`), and when it last changed state, in seconds since the epoch.

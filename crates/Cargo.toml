@@ -29,7 +29,6 @@ members = [
     "burrow-ledger-access",
     "burrow-ledger-door",
     "burrow-ledger-sync",
-    "burrow-notify",
     "burrow-ops",
     "burrow-probe",
     "burrow-proj",
@@ -45,16 +44,13 @@ members = [
     "burrow-review-ask",
     "burrow-rustc-wrapper",
     "burrow-switch",
-    "burrow-systemd",
     "burrow-test",
-    "burrow-units",
     "burrow-update",
     "burrow-usage-reset",
     "burrow-watchdog",
     "burrow-workflows",
     "flaky",
     "gh-token",
-    "house-sync",
 ]
 resolver = "3"
 

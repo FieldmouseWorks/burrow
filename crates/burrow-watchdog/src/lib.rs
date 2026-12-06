@@ -82,6 +82,7 @@ pub mod ladder;
 pub mod owner;
 pub mod rule;
 pub mod state;
+pub mod units;
 pub mod watch;
 pub mod words;
 pub mod world;

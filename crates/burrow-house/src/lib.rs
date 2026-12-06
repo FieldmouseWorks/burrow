@@ -61,5 +61,6 @@ pub mod github;
 pub mod policy;
 pub mod rules;
 mod rust_cfg_test;
+pub mod sync;
 
 pub use rules::{status_context, status_pr};

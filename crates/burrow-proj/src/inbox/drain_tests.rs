@@ -56,7 +56,7 @@ fn the_drain_picks() {
         // on, though a ready list kept from before still names it.
         {
             let mut i = found("sam/game", 4, "sam", &["ready"], old);
-            i["body"] = json!(format!("It's flaky.\n\n{}", burrow_notify::HANDLED));
+            i["body"] = json!(format!("It's flaky.\n\n{}", burrow_health::notify::HANDLED));
             i
         },
     ] {

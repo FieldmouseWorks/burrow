@@ -1,5 +1,5 @@
 # units: what's broken on the machine itself goes to the stall watchdog
-# (crates/burrow-units). A unit that fails, and a program that dumps core,
+# (crates/burrow-watchdog). A unit that fails, and a program that dumps core,
 # is an item in its watch file, due graceMinutes after it's seen; past that
 # the watchdog hands it to a Claude job, which finds out why and fixes the
 # cause, then to the stuck issue, then to the owner. A unit that runs again,
@@ -26,7 +26,7 @@ let
   name = "burrow-units";
   dir = "${config.burrow.stateDir}/units";
   file = "${dir}/watch.json";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-units;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-watchdog;
   inherit (config.burrow.events) kick;
 
   configFile = pkgs.writeText "${name}.json" (builtins.toJSON {

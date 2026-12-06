@@ -1,11 +1,11 @@
-//! house-sync CONFIG [status] [OWNER/REPO]: see lib.rs.
+//! house-sync CONFIG [status] [OWNER/REPO]: see sync.rs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use burrow_github::Gh;
-use house_sync::config::Config;
-use house_sync::pass::{self, Ask, Notify};
+use burrow_house::sync::config::Config;
+use burrow_house::sync::pass::{self, Ask, Notify};
 
 struct Notifier(PathBuf);
 

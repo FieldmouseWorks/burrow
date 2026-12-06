@@ -1,12 +1,13 @@
 [package]
 name = "burrow-health"
-description = "HOST-health and HOST-heartbeat: the machine's health checks, snapshots, regressions, and pings to an off-box Healthchecks watcher"
+description = "HOST-health, HOST-heartbeat and HOST-notify: the machine's health checks, snapshots, regressions, pings and owner notices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+burrow-github = { path = "../burrow-github" }
 rustix = { version = "1.1.6", features = ["fs", "process", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true

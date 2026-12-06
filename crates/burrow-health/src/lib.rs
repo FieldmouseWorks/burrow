@@ -45,6 +45,7 @@ use serde::Deserialize;
 
 mod diagnostic;
 pub mod heartbeat;
+pub mod notify;
 use diagnostic::Diagnostic;
 
 /// What modules/updates.nix tells HOST-health, as JSON.

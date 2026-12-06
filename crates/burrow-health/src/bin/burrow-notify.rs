@@ -1,5 +1,5 @@
 //! `burrow-notify CONFIG open|ensure|close|pending KEY ...`, which is HOST-notify
-//! (lib.rs) once modules/notify.nix builds the config in. It exits 0 whatever
+//! (notify.rs) once modules/notify.nix builds the config in. It exits 0 whatever
 //! GitHub does, 2 on a usage error, and `pending` answers 0 or 1.
 
 use std::env;
@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use burrow_github::Gh;
-use burrow_notify::{Ask, Config, Journal, Priority, USAGE, pending, run};
+use burrow_health::notify::{Ask, Config, Journal, Priority, USAGE, pending, run};
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = env::args_os().skip(1).collect();

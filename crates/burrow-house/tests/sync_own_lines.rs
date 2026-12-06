@@ -1,7 +1,7 @@
 //! An AGENTS.md's own lines: everything but the house blocks, whose markers
 //! are the blocks' too.
 
-use house_sync::blocks::own_lines;
+use burrow_house::sync::blocks::own_lines;
 
 #[test]
 fn blocks_are_not_the_repos() {

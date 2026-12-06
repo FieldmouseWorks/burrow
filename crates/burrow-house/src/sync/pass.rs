@@ -21,9 +21,9 @@ use std::io::Write;
 
 use burrow_github::{Api, Error, deferred};
 
-use crate::blocks::{House, Rewritten, rewrite, same_tree};
-use crate::config::Config;
-use crate::github::{self, Open, Opened, Pr, Repo};
+use super::blocks::{House, Rewritten, rewrite, same_tree};
+use super::config::Config;
+use super::github::{self, Open, Opened, Pr, Repo};
 
 /// Bounded retries when a repo's default branch moves or its house branch
 /// disappears between reading the repo and opening a PR.

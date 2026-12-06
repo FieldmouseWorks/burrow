@@ -6,7 +6,7 @@
 use std::fs;
 
 use burrow_github::{Api, Failed, Response};
-use burrow_notify::{Ask, Config, DAY, Journal, Priority, handled, pending, run};
+use burrow_health::notify::{Ask, Config, DAY, Journal, Priority, handled, pending, run};
 use serde_json::{Value, json};
 
 const REPO: &str = "repos/sam/homelab/";
