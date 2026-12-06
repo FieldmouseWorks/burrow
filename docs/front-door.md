@@ -186,7 +186,7 @@ stop those mistakes before new turns have to discover them.
 
 ## Undo with no Claude
 
-`burrow.ledger.door` (crates/burrow-ledger-door) asks Conary's ledger for an
+`burrow.ledger.door` (crates/burrow-conary's ledger_door.rs) asks Conary's ledger for an
 undo on the same kind of issue: `undo`-labelled (`door.label`), in the
 probe's repo unless set otherwise (`door.repo`) and from `burrow.authors`.
 

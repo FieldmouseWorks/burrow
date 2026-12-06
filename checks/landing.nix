@@ -16,7 +16,7 @@
 # registers for it, and Conary's own loaders take the events file and each
 # config. A trainFresh with no fresh runners is refused. A repo not shadowed,
 # or with a train and no evidence, is refused. Being listed gives conaryd
-# no repo: that's the live setting's (crates/burrow-landing's tests show
+# no repo: that's the live setting's (crates/burrow-conary's landing tests show
 # the handover, and narrow the events file to the repos it gives).
 { self, pkgs, nixpkgs, system, ... }:
 let
@@ -152,7 +152,7 @@ let
   ];
   askedConfig = "${askedFlow.burrow.autoland.flow.base}/sam/homelab.json";
   controlledConfig = "${(asked true).burrow.autoland.flow.base}/sam/homelab.json";
-  flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${system}.burrow-conary}/bin/burrow-flow-files";
 in pkgs.runCommand "landing-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fail() { echo "$*"; exit 1; }
   ${lib.concatMapStrings (w: "fail ${lib.escapeShellArg "landing: ${w}"}\n") wrong}

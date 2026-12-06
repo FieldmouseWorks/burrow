@@ -1,6 +1,6 @@
 # The flow's state (Conary's docs/flow.md, "State and workers"), carried
 # over whenever who runs the flow changes (burrow.ledger.flow.data,
-# crates/burrow-ledger-access's `flow`). The flow, as burrow.user, keeps a
+# crates/burrow-conary's ledger_access/flow.rs). The flow, as burrow.user, keeps a
 # PR's record and a pause; the controller turned on (burrow.ledger
 # .controllerUser) still sees both, and so does the next one when it's
 # changed, and burrow.user again when it's turned off, the user it had

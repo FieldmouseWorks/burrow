@@ -429,6 +429,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "burrow-conary"
+version = "0.0.0"
+dependencies = [
+ "burrow-events",
+ "burrow-github",
+ "burrow-producer",
+ "burrow-settings",
+ "burrow-test",
+ "conary-core",
+ "conary-github",
+ "jiff 1.0.3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "burrow-dashboard"
 version = "0.0.0"
 dependencies = [
@@ -491,14 +510,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-door"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "serde_json",
-]
-
-[[package]]
 name = "burrow-engine-anthropic"
 version = "0.0.0"
 dependencies = [
@@ -533,7 +544,6 @@ dependencies = [
 name = "burrow-engines-door"
 version = "0.0.0"
 dependencies = [
- "burrow-door",
  "burrow-github",
  "burrow-process",
  "burrow-settings",
@@ -600,19 +610,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-flow-files"
-version = "0.0.0"
-dependencies = [
- "burrow-producer",
- "burrow-settings",
- "conary-core",
- "conary-github",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -724,53 +721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-landing"
-version = "0.0.0"
-dependencies = [
- "burrow-events",
- "burrow-settings",
- "conary-core",
- "conary-github",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-ledger-access"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "rustix",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-ledger-door"
-version = "0.0.0"
-dependencies = [
- "burrow-door",
- "burrow-github",
- "burrow-settings",
- "jiff 1.0.3",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-ledger-sync"
-version = "0.0.0"
-dependencies = [
- "burrow-test",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-ops"
 version = "0.0.0"
 dependencies = [
@@ -788,7 +738,6 @@ dependencies = [
 name = "burrow-probe"
 version = "0.0.0"
 dependencies = [
- "burrow-door",
  "burrow-events",
  "burrow-github",
  "burrow-house",
@@ -921,7 +870,6 @@ dependencies = [
 name = "burrow-settings"
 version = "0.0.0"
 dependencies = [
- "burrow-door",
  "burrow-github",
  "burrow-grants",
  "burrow-process",

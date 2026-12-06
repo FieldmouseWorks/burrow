@@ -7,7 +7,7 @@
 # one), with evidence only where the repo has a train negative. The
 # machine's cn loads each as it's built (here the stand-in, which takes
 # any), so each, and the machine's class policy, is read here by Conary's
-# own loaders (crates/burrow-flow-files), which refuse a key Conary doesn't
+# own loaders (crates/burrow-conary's burrow-flow-files), which refuse a key Conary doesn't
 # know or a value of the wrong type. A flow config or policy set by hand
 # beside the rendered ones is refused. The steward's units, and the shadow's
 # own beside its passes, are gone (burrow#1310).
@@ -168,7 +168,7 @@ let
       (refused [{ systemd.services.conary-mine.environment.CONARY_POLICY = "/etc/conary/policy.json"; }]);
   };
   unrefused = lib.attrNames (lib.filterAttrs (_: ok: !ok) handWritten);
-  flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${system}.burrow-conary}/bin/burrow-flow-files";
   policy = machine.burrow.ledger.env.CONARY_POLICY;
 in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fail() { echo "$*"; exit 1; }

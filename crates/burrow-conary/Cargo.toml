@@ -1,0 +1,33 @@
+[package]
+name = "burrow-conary"
+description = "The Conary glue: burrow-landing (who lands each repository, conaryd or nobody, and conaryd's events file), burrow-flow-files (the files a machine renders for Conary, read with Conary's own loaders), burrow-ledger-access, burrow-flow-data and burrow-flow-pauses (the ledger's and the flow's access, set as root), burrow-ledger-door (undo through the ledger, asked on a repo's issues) and burrow-ledger-sync (the ledger's pass)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+burrow-events = { path = "../burrow-events" }
+burrow-github = { path = "../burrow-github" }
+burrow-producer = { path = "../burrow-producer" }
+burrow-settings = { path = "../burrow-settings" }
+# Conary's own types and loaders, never a copy of their keys: conaryd's
+# events file, the flow's repository lock and its workers, its configs and
+# policy. Pinned with the kit's by Cargo.lock.
+conary-core.workspace = true
+conary-github.workspace = true
+jiff.workspace = true
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Where `burrow-flow-files flow --stand-in-keys` puts its stand-in key and
+# config.
+tempfile.workspace = true
+
+[dev-dependencies]
+burrow-github = { path = "../burrow-github", features = ["fake"] }
+burrow-test = { path = "../burrow-test" }
+
+[lints]
+workspace = true

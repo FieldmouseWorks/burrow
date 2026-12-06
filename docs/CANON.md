@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 47 crates; the
+crate arrives with its owner named. Today's workspace has 42 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -103,8 +103,8 @@ what depends on it).
 | S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic`, `burrow-guard`, `burrow-usage-reset` | one owner for one provider's plugin, host guard and usage reset |
 | S3 | `burrow-engine-antigravity` | `burrow-engine-antigravity` | the second engine; one shared environment-scrub list |
 | S4 | `burrow-settings` | `burrow-settings`, `burrow-grants`, `burrow-engines-door`, `burrow-example-plugin` | the pipeline level, one overlay, grants, the engines door; the example plugin as its test fixture |
-| S4 | `burrow-conary` (new) | `burrow-landing`, `burrow-flow-files`, `burrow-ledger-access`, `burrow-ledger-door`, `burrow-ledger-sync` | the Conary glue in one crate: landing record and events file, flow files, ledger paths (read from Conary's exported list, never a copy) |
-| S4 | `burrow-github` | `burrow-github`, `burrow-door` | one client outside the control plane, with timeouts and output caps |
+| S4 | `burrow-conary` | `burrow-conary` | the Conary glue in one crate: landing record and events file, flow files, ledger paths (read from Conary's exported list, never a copy) |
+| S4 | `burrow-github` | `burrow-github` | one client outside the control plane, with timeouts and output caps |
 | S4 | `burrow-probe` | `burrow-probe` | the read-only diagnostic door |
 | S4 | `burrow-events` | `burrow-events` | webhook dispatch, gated per handler by the level |
 | S4 | `burrow-dashboard` | `burrow-dashboard` | kept apart for its web dependencies |
@@ -312,7 +312,7 @@ given to it; a repo it isn't given is landed by nobody. The steward that
 landed before is gone (burrow#1310) and nothing hands a repo back to it: the
 way back from conaryd is a pause. The pieces are
 [the landing module](../modules/autoland/landing.nix) and
-[burrow-landing](../crates/burrow-landing/src/lib.rs).
+[burrow-landing](../crates/burrow-conary/src/landing.rs).
 
 - **The switch** is a live setting, changed through the settings door and
   logged like `pause` and `allow`: `settings landing OWNER/REPO conaryd`

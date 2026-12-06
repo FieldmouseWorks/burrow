@@ -124,7 +124,7 @@ let
       (butServed { burrow.autoland.reviewer.app.slug = "other-reviewer"; });
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) held);
-  flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${system}.burrow-conary}/bin/burrow-flow-files";
 in pkgs.runCommand "autoland-reviewer-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fail() { echo "$*"; exit 1; }
   ${lib.concatMapStrings (w: "fail 'not held: ${w}'\n") wrong}

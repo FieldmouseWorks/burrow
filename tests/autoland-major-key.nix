@@ -14,7 +14,7 @@
 let
   cn = pkgs.writeShellScriptBin "cn" "exit 0";
   repo = "acme/widget";
-  flowFiles = "${self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-flow-files";
 in
 pkgs.testers.runNixOSTest {
   name = "autoland-major-key";

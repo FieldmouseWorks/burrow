@@ -1,7 +1,7 @@
 //! Independent issue door. Receipts bind a request to its open cycle, so a
 //! failed GitHub reply cannot replay an old allow over a newer host pause.
 use crate::Config;
-use burrow_door::{Door, asked, fenced};
+use burrow_github::door::{Door, asked, fenced};
 use burrow_github::{Api, Author, Error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ fn owner_change(
     api: &mut dyn Api,
     cfg: &DoorConfig,
     owner_door: &Door,
-    issue: &burrow_door::Issue,
+    issue: &burrow_github::door::Issue,
 ) -> Result<Option<(String, &'static str)>, Error> {
     if cfg.settings.owners.is_empty() {
         return Ok(Some((
