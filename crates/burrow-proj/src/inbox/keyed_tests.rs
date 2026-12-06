@@ -126,3 +126,31 @@ fn a_keyed_worker_parked_and_relabelled_is_a_fresh_job() {
     assert_eq!(launched.lines().count(), 2, "{launched}");
     assert_eq!(Job::new(&b.cfg, &fresh).turns().as_deref(), Some("1"));
 }
+
+#[test]
+fn a_worker_whose_dir_was_removed_is_taken_up_afresh() {
+    let b = fixture();
+    units(&b);
+    let ready = listed(&b, 9, &[]);
+    on_github(&b, &ready);
+    b.pass()
+        .new_issues("sam/box", std::slice::from_ref(&ready))
+        .unwrap();
+    let record = b.cfg.inbox.as_ref().unwrap().state.join("sam_box-9");
+    let first = read(&record.join("job")).expect("a worker recorded");
+    // Its turn over and its unit gone, its dir removed by hand (not pruned):
+    // the key it held is no one's, and the issue gets a job of its own.
+    let old = Job::new(&b.cfg, &first);
+    fs::write(b.path("stopped"), format!("{}\n", old.unit())).unwrap();
+    fs::remove_dir_all(&old.dir).unwrap();
+    for _ in 0..2 {
+        let mut pass = b.pass();
+        pass.jobs("sam/box", "box", std::slice::from_ref(&ready))
+            .unwrap();
+        pass.new_issues("sam/box", std::slice::from_ref(&ready))
+            .unwrap();
+    }
+    let again = read(&record.join("job")).expect("a fresh worker recorded");
+    assert_ne!(again, first);
+    assert!(Job::new(&b.cfg, &again).dir.is_dir());
+}

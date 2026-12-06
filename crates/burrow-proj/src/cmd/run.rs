@@ -138,9 +138,12 @@ fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
         return Ok(Some(id));
     }
     // Pruned while this waited for its lock: still the ended job it was.
+    // One whose dir went otherwise (removed by hand) has no turns left to
+    // hold its key by: it holds it only while its unit is loaded.
     let _held = match job.lock() {
-        Ok(held) => held,
+        Ok(held) => Some(held),
         Err(_) if crate::prune::gone(cfg, &id).is_some() => return Ok(Some(id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !job.dir.exists() => None,
         Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
     };
     if job.turns().is_some() {

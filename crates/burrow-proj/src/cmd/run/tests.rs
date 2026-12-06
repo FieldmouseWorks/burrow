@@ -209,6 +209,14 @@ fn a_key_finds_its_job() {
     hold(tmp.path(), "e/k", "e", false);
     assert!(find(&mute, "e/k").is_err(), "a systemd that can't say");
     assert!(link("e+k").is_ok(), "and the key is kept");
+    // A job whose dir was removed by hand, not pruned, holds its key only
+    // while its unit is loaded; once that's gone, the key is no one's.
+    hold(tmp.path(), "f/k", "f", true);
+    std::fs::remove_dir_all(tmp.path().join("jobs/f")).unwrap();
+    assert_eq!(find(&loaded, "f/k").unwrap().as_deref(), Some("f"));
+    assert_eq!(find(&cfg, "f/k").unwrap(), None);
+    assert!(link("f+k").is_err(), "its key goes");
+    assert!(!tmp.path().join("jobs/f").exists(), "and nothing's made");
 }
 
 // A key is judged and let go under its own lock: one a starter takes
