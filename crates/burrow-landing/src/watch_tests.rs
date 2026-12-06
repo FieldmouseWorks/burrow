@@ -811,3 +811,94 @@ fn closed_pr_and_old_job_files_do_not_churn_watch_fingerprint() {
     assert!(out.watch.items.contains_key("sam/app#11"));
     assert!(!out.watch.items.contains_key("sam/app#99"));
 }
+
+#[test]
+fn unreadable_flow_record_preserves_prior_owner_notices_and_fails_closed_if_unreadable() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let repo_dir = fx.repo_dir("sam/app");
+    fx.write_open("sam/app", NOW - 30, &[12, 13]);
+    fx.write_pr(
+        "sam/app",
+        12,
+        &owner_judge_record(
+            12,
+            "intent-sha-preserve",
+            "<!-- conary-owner:v1 head12 -->",
+            NOW - 500,
+        ),
+    );
+    let mut no_rev = base_next(
+        Stage::Review,
+        Step::Wait { until: None },
+        "Waiting for review",
+    );
+    no_rev.owner_notice = Some(OwnerNotice::NoReviewer);
+    fx.write_pr(
+        "sam/app",
+        13,
+        &FlowRecord {
+            memory: Memory {
+                head: "head13".into(),
+                seen: NOW - 4000,
+                ..Default::default()
+            },
+            decision: Some(no_rev),
+            ..Default::default()
+        },
+    );
+
+    let first = run_at(&fx.watch_cfg, NOW).unwrap();
+    assert_eq!(first.notices.notices.len(), 2);
+    let door_key = first
+        .notices
+        .notices
+        .keys()
+        .find(|k| k.starts_with("door:judge:sam/app#12:"))
+        .unwrap()
+        .clone();
+    let original_notice = first.notices.notices[&door_key].clone();
+
+    // PR #12's record becomes corrupted/unreadable while PR #13 clears its notice.
+    fs::write(repo_dir.join("12.json"), "{corrupt").unwrap();
+    fx.write_pr("sam/app", 13, &queued_record("head13", NOW - 10));
+
+    let second = run_at(&fx.watch_cfg, NOW + 60).unwrap();
+    let deg = &second.watch.items["sam/app#12"];
+    assert_eq!(deg.wait.as_deref(), Some("degraded record"));
+    assert!(
+        deg.phase.contains("flow record unreadable"),
+        "{}",
+        deg.phase
+    );
+    assert_eq!(
+        second.notices.notices.get(&door_key),
+        Some(&original_notice),
+        "prior owner notice for degraded PR #12 must be preserved"
+    );
+    assert_eq!(
+        second.notices.notices.len(),
+        1,
+        "cleared notice for readable PR #13 should still clear"
+    );
+
+    // If persisted owner-notices.json itself is unreadable while a PR record is
+    // degraded, fail closed so watchdog never receives an emptied notice file.
+    fs::write(&fx.watch_cfg.owner_notices, "{corrupt-notices").unwrap();
+    let err = run_at(&fx.watch_cfg, NOW + 120)
+        .expect_err("must fail closed when prior owner notices cannot be read for degraded PR");
+    assert!(
+        matches!(err, WatchError::Permanent(_)) && err.exit_code() == 1,
+        "{err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&fx.watch_cfg.owner_notices).unwrap(),
+        "{corrupt-notices",
+        "must not overwrite unreadable owner-notices.json with empty map"
+    );
+
+    // Once PR #12's record is readable again and cleared, notice clears cleanly.
+    fx.write_pr("sam/app", 12, &queued_record("head12", NOW + 180));
+    let third = run_at(&fx.watch_cfg, NOW + 180).unwrap();
+    assert!(!third.watch.items.contains_key("sam/app#12"));
+    assert!(third.notices.notices.is_empty());
+}

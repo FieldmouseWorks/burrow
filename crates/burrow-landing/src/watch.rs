@@ -8,9 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use burrow_settings::landing::{Owner, Record};
@@ -21,6 +19,12 @@ use conary_github::flow::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[cfg(test)]
+pub(crate) use crate::watch_io::input_fingerprint;
+#[cfg(not(test))]
+use crate::watch_io::input_fingerprint;
+use crate::watch_io::{PriorNotices, read_optional, read_prior_notices, write_public_json};
 
 fn default_kick_handler() -> String {
     "conary-flow".to_owned()
@@ -273,128 +277,6 @@ where
     })
 }
 
-/// Minimal view of `flow/<owner>/<repo>/open` for O(live) fingerprinting.
-#[derive(Deserialize)]
-struct OpenPrs {
-    #[serde(default)]
-    prs: Vec<u64>,
-}
-
-/// Fingerprint of the O(live) inputs `burrow-landing watch` reads or triggers on
-/// (`events.json`, `machine.pause`, settings, overlay, landing record, and each
-/// `conaryd`-held repo's `open`, `pause`, flow config, open PR records listed
-/// in `open`, and live job files referenced by those open PR records). Retained
-/// closed-PR and historical job files outside `open` are never scanned or read.
-pub(crate) fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hash_file(&mut hasher, "settings", &cfg.settings);
-    hash_file(&mut hasher, "events", &cfg.data.join("events.json"));
-    hash_file(
-        &mut hasher,
-        "machine.pause",
-        &cfg.data.join("flow").join("machine.pause"),
-    );
-
-    if let Ok(settings) = crate::read_json::<burrow_settings::Config>(&cfg.settings) {
-        hash_file(&mut hasher, "overlay", &settings.overlay);
-        if let Some(record_path) = &settings.landing_record {
-            hash_file(&mut hasher, "landing_record", record_path);
-            if let Ok(record) = Record::read(record_path) {
-                for (repo_key, holding) in &record.repos {
-                    if !holding.lands(Owner::Conaryd) {
-                        continue;
-                    }
-                    if let Ok(repo) = repo_key.parse::<Repo>() {
-                        hash_repo_inputs(&mut hasher, cfg, &repo);
-                    }
-                }
-            }
-        }
-    }
-
-    hasher.finalize().into()
-}
-
-fn hash_repo_inputs(hasher: &mut Sha256, cfg: &WatchConfig, repo: &Repo) {
-    let canon = repo.canonical();
-    let dir = cfg.data.join("flow").join(&canon);
-    let open_path = dir.join("open");
-    hash_file(hasher, &format!("repo:{canon}:open"), &open_path);
-    hash_file(hasher, &format!("repo:{canon}:pause"), &dir.join("pause"));
-    if let Some(flow_dir) = &cfg.flow_configs {
-        hash_file(
-            hasher,
-            &format!("repo:{canon}:config"),
-            &flow_dir.join(format!("{canon}.json")),
-        );
-    }
-    let Ok(open_bytes) = fs::read(&open_path) else {
-        return;
-    };
-    let Ok(open) = serde_json::from_slice::<OpenPrs>(&open_bytes) else {
-        return;
-    };
-    let mut prs = open.prs;
-    prs.sort_unstable();
-    prs.dedup();
-    for pr in prs {
-        hash_file(
-            hasher,
-            &format!("repo:{canon}:pr:{pr}"),
-            &dir.join(format!("{pr}.json")),
-        );
-        if let Ok(rec) = Data::read(&cfg.data, repo, pr) {
-            for (idx, work) in rec.jobs.iter().enumerate() {
-                hash_file(
-                    hasher,
-                    &format!("repo:{canon}:pr:{pr}:job:{idx}"),
-                    &work.path,
-                );
-                hash_file(
-                    hasher,
-                    &format!("repo:{canon}:pr:{pr}:wait:{idx}"),
-                    &work.path.with_extension("wait"),
-                );
-            }
-        }
-    }
-}
-
-fn hash_file(hasher: &mut Sha256, label: &str, path: &Path) {
-    hasher.update((label.len() as u64).to_le_bytes());
-    hasher.update(label.as_bytes());
-    match fs::metadata(path) {
-        Ok(meta) => {
-            hasher.update([1u8]);
-            hasher.update(meta.len().to_le_bytes());
-            if let Ok(mtime) = meta.modified()
-                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-            {
-                hasher.update(dur.as_secs().to_le_bytes());
-                hasher.update(dur.subsec_nanos().to_le_bytes());
-            }
-            match fs::read(path) {
-                Ok(bytes) => {
-                    hasher.update([1u8]);
-                    hasher.update((bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
-                }
-                Err(e) => {
-                    hasher.update([2u8]);
-                    hasher.update(format!("{:?}", e.kind()).as_bytes());
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update([0u8]);
-        }
-        Err(e) => {
-            hasher.update([3u8]);
-            hasher.update(format!("{:?}", e.kind()).as_bytes());
-        }
-    }
-}
-
 /// Pure projection from `conary-flow` state on disk into watchdog items and
 /// owner notices, failing closed if settings, the landing record, or any pause
 /// file cannot be read.
@@ -409,6 +291,7 @@ pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFi
     // Fail closed if the machine pause file is corrupt/unreadable.
     let _machine_pause = conary_github::flow::pause::read_machine(&cfg.data)
         .map_err(|e| format!("machine pause: {e}"))?;
+    let prior_notices = read_prior_notices(&cfg.owner_notices);
 
     let mut items = BTreeMap::new();
     let mut notices = BTreeMap::new();
@@ -425,6 +308,7 @@ pub fn project(cfg: &WatchConfig, now: u64) -> Result<(WatchFile, OwnerNoticesFi
             &repo,
             admission.repo_allowed(repo_key),
             now,
+            &prior_notices,
             &mut items,
             &mut notices,
         )?;
@@ -447,6 +331,7 @@ fn project_repo(
     repo: &Repo,
     allowed_by_settings: bool,
     now: u64,
+    prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
     notices: &mut BTreeMap<String, ProjectedNotice>,
 ) -> Result<(), String> {
@@ -459,10 +344,29 @@ fn project_repo(
         .map_err(|e| format!("{repo_canon}: flow status: {e}"))?;
 
     for watched in &status.prs {
-        let rec = Data::read(&cfg.data, repo, watched.pr).ok();
         let key = format!("{repo_canon}#{}", watched.pr);
         let what = format!("PR #{} in {repo_canon}", watched.pr);
         let link = format!("https://github.com/{repo_canon}/pull/{}", watched.pr);
+        let rec = match Data::read(&cfg.data, repo, watched.pr) {
+            Ok(rec) => rec,
+            Err(e) => {
+                // Record became unreadable after `flow::status` read it: emit a
+                // degraded-record watch item and preserve any prior notices.
+                insert_degraded_record(
+                    cfg,
+                    &repo_canon,
+                    watched.pr,
+                    &e.to_string(),
+                    status.read_at,
+                    paused_why.as_deref(),
+                    now,
+                    prior_notices,
+                    items,
+                    notices,
+                )?;
+                continue;
+            }
+        };
 
         if let Some(why) = &paused_why {
             if let Some(entry) = paused_entry(
@@ -470,7 +374,7 @@ fn project_repo(
                 &what,
                 &link,
                 watched.wait.as_ref().map(|w| (w.stage, w.wait_on, w.since)),
-                rec.as_ref(),
+                Some(&rec),
                 flow_pause.as_ref(),
                 status.read_at,
                 why,
@@ -491,7 +395,7 @@ fn project_repo(
                     &what,
                     &link,
                     (stall.stage, stall.wait_on, stall.since, stall.due),
-                    rec.as_ref(),
+                    Some(&rec),
                 ),
             );
         }
@@ -504,7 +408,7 @@ fn project_repo(
                 .owner
                 .as_ref()
                 .map(|l| (&l.key, l.since, l.reason.as_deref())),
-            rec.as_ref(),
+            Some(&rec),
             notices,
         );
         collect_owner_notice(
@@ -513,7 +417,7 @@ fn project_repo(
             &what,
             &link,
             watched.notice,
-            rec.as_ref(),
+            Some(&rec),
             status.read_at,
             now,
             notices,
@@ -527,8 +431,10 @@ fn project_repo(
         status.read_at,
         paused_why.as_deref(),
         now,
+        prior_notices,
         items,
-    );
+        notices,
+    )?;
     Ok(())
 }
 
@@ -656,6 +562,7 @@ fn collect_owner_notice(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_degraded(
     cfg: &WatchConfig,
     repo_canon: &str,
@@ -663,36 +570,87 @@ fn collect_degraded(
     read_at: Option<u64>,
     paused_why: Option<&str>,
     now: u64,
+    prior_notices: &PriorNotices,
     items: &mut BTreeMap<String, WatchEntry>,
-) {
+    notices: &mut BTreeMap<String, ProjectedNotice>,
+) -> Result<(), String> {
     for deg in degraded {
         if deg.degradation.what != Degraded::Record {
             continue;
         }
-        let key = format!("{repo_canon}#{}", deg.pr);
-        if items.contains_key(&key) {
-            continue;
-        }
+        insert_degraded_record(
+            cfg,
+            repo_canon,
+            deg.pr,
+            &deg.degradation.why,
+            read_at,
+            paused_why,
+            now,
+            prior_notices,
+            items,
+            notices,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_degraded_record(
+    cfg: &WatchConfig,
+    repo_canon: &str,
+    pr: u64,
+    why: &str,
+    read_at: Option<u64>,
+    paused_why: Option<&str>,
+    now: u64,
+    prior_notices: &PriorNotices,
+    items: &mut BTreeMap<String, WatchEntry>,
+    notices: &mut BTreeMap<String, ProjectedNotice>,
+) -> Result<(), String> {
+    let key = format!("{repo_canon}#{pr}");
+    items.entry(key).or_insert_with(|| {
         let at = read_at.unwrap_or(now) as f64;
-        let phase = format!("flow record unreadable: {}", deg.degradation.why);
-        items.insert(
-            key,
-            WatchEntry {
-                repo: repo_canon.to_owned(),
-                what: format!("PR #{} in {repo_canon}", deg.pr),
-                phase,
-                since: at,
-                due: paused_why.is_none().then_some(at),
-                link: Some(format!("https://github.com/{repo_canon}/pull/{}", deg.pr)),
-                kick: paused_why
-                    .is_none()
-                    .then(|| format!("{}/{repo_canon}", cfg.kick_handler)),
-                claude: false,
-                wait: Some("degraded record".to_owned()),
-                wait_on: Vec::new(),
-                paused: paused_why.map(str::to_owned),
-            },
-        );
+        WatchEntry {
+            repo: repo_canon.to_owned(),
+            what: format!("PR #{pr} in {repo_canon}"),
+            phase: format!("flow record unreadable: {why}"),
+            since: at,
+            due: paused_why.is_none().then_some(at),
+            link: Some(format!("https://github.com/{repo_canon}/pull/{pr}")),
+            kick: paused_why
+                .is_none()
+                .then(|| format!("{}/{repo_canon}", cfg.kick_handler)),
+            claude: false,
+            wait: Some("degraded record".to_owned()),
+            wait_on: Vec::new(),
+            paused: paused_why.map(str::to_owned),
+        }
+    });
+    if paused_why.is_none() {
+        preserve_pr_notices(repo_canon, pr, prior_notices, notices)?;
+    }
+    Ok(())
+}
+
+fn preserve_pr_notices(
+    repo_canon: &str,
+    pr: u64,
+    prior_notices: &PriorNotices,
+    notices: &mut BTreeMap<String, ProjectedNotice>,
+) -> Result<(), String> {
+    match prior_notices {
+        PriorNotices::Missing => Ok(()),
+        PriorNotices::Ok(prev) => {
+            for (k, notice) in prev {
+                if notice.repo == repo_canon && notice.pr == pr {
+                    notices.entry(k.clone()).or_insert_with(|| notice.clone());
+                }
+            }
+            Ok(())
+        }
+        PriorNotices::Unreadable(e) => Err(format!(
+            "{repo_canon}#{pr}: flow record unreadable and prior owner notices could not be read: {e}"
+        )),
     }
 }
 
@@ -865,38 +823,4 @@ fn short_hash(s: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     hex[..16].to_owned()
-}
-
-fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Durable atomic write with public `0644` permissions so `burrow-watchdog`
-/// (running as `burrow.user`) can read files written by `flowUser`.
-pub(crate) fn write_public_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{}: path has no parent", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let mut body = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    body.push(b'\n');
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let staging = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        fs::write(&staging, &body)?;
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o644))?;
-        fs::File::open(&staging)?.sync_all()?;
-        fs::rename(&staging, path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&staging);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    Ok(())
 }

@@ -471,6 +471,7 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
 
 pub mod kick;
 pub mod watch;
+mod watch_io;
 
 #[cfg(test)]
 mod tests;
