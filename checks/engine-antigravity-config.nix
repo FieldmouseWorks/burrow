@@ -128,7 +128,7 @@ let
   homeFilePlugin = withHomeFile.config.burrow.engines.antigravity.pluginPackage;
   hostPlugin = withDedicatedHost.config.burrow.engines.antigravity.hostPluginPackage;
   call = "${
-    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin
+    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings
   }/bin/burrow-example-plugin-call";
 in
 pkgs.runCommand "engine-antigravity-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''

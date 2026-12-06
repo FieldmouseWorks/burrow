@@ -210,7 +210,7 @@ so the machine isn't tied to one vendor or CLI:
   it replaces the review connector everywhere in the canon's phase P3c.
 - **Add an engine:** follow [docs/adding-an-engine.md](docs/adding-an-engine.md)
   (built on [the canon's engines and plugins](docs/CANON.md#engines-and-plugins),
-  [crates/burrow-example-plugin](crates/burrow-example-plugin), and
+  [crates/burrow-settings/src/example_plugin.rs](crates/burrow-settings/src/example_plugin.rs), and
   [modules/engines/antigravity.nix](modules/engines/antigravity.nix)) — laid out
   so you can point an agent at this repo to build and verify a new provider.
 

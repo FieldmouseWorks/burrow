@@ -2,7 +2,7 @@
 //! - Settings admission (`burrow_settings::Config::decision` + `Layer::Review`),
 //!   failing closed when settings or the pipeline switch are unreadable;
 //! - Usage holds (`jobs/.usage-holds.json` / `.usage.json`) and live meters
-//!   (`burrow_usage_reset::meter::Snapshot`);
+//!   (`burrow_settings::meter::Snapshot`);
 //! - Bounded concurrency under S3 (`parallel` and `proj.maxJobs`, acquiring
 //!   read-only `flock(LOCK_EX | LOCK_NB)` leases on `jobs/.slots/1..=max_jobs`
 //!   so `proj` and `autoland-judge` serialize atomically without exceeding
@@ -13,8 +13,8 @@
 
 pub use crate::vacate::{VacateAction, VacateWatcher};
 use burrow_producer::serve::Work;
+use burrow_settings::meter::{FRESH, Snapshot};
 use burrow_settings::pipeline::Layer;
-use burrow_usage_reset::meter::{FRESH, Snapshot};
 use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};

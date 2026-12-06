@@ -88,7 +88,7 @@ in
             example = [ "workspace" "job-state" "heavy" ];
             description = ''
               The job capabilities the owner approves for this engine's
-              plugin, by name (crates/burrow-grants lists them). It is granted
+              plugin, by name (crates/burrow-settings/src/grants.rs lists them). It is granted
               those of them its describe declares, and no others
               (docs/CANON.md, "A plugin's grants"). They narrow its
               plugin's sandbox; `agent new`'s are the same without them.

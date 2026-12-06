@@ -86,7 +86,7 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 42 crates; the
+crate arrives with its owner named. Today's workspace has 37 crates; the
 target is 30, reached in P2 (§5) by folding along the subsystem lines, never
 into one mega-crate (each crate is a compile boundary: one edit rebuilds only
 what depends on it).
@@ -100,9 +100,9 @@ what depends on it).
 | S3 | `burrow-proj` | `burrow-proj`, `burrow-scratch` | proj and its scratch sweeper |
 | S3 | `burrow-heavy` | `burrow-heavy` | slots, plus a cgroup fence and the evaluation budget |
 | S3 | `burrow-agent` | `burrow-agent` | microVM sandboxes, admitted through heavy |
-| S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic`, `burrow-guard`, `burrow-usage-reset` | one owner for one provider's plugin, host guard and usage reset |
+| S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic` | one owner for one provider's plugin, host guard and usage reset |
 | S3 | `burrow-engine-antigravity` | `burrow-engine-antigravity` | the second engine; one shared environment-scrub list |
-| S4 | `burrow-settings` | `burrow-settings`, `burrow-grants`, `burrow-engines-door`, `burrow-example-plugin` | the pipeline level, one overlay, grants, the engines door; the example plugin as its test fixture |
+| S4 | `burrow-settings` | `burrow-settings` | the pipeline level, one overlay, grants, the engines door; the example plugin as its test fixture |
 | S4 | `burrow-conary` | `burrow-conary` | the Conary glue in one crate: landing record and events file, flow files, ledger paths (read from Conary's exported list, never a copy) |
 | S4 | `burrow-github` | `burrow-github` | one client outside the control plane, with timeouts and output caps |
 | S4 | `burrow-probe` | `burrow-probe` | the read-only diagnostic door |
@@ -463,7 +463,7 @@ sessions adapt each harness's settings and `PreToolUse` hook format into
 An engine plugin is granted a capability only when its `describe` declares
 it **and** the owner lists it in that engine's
 `burrow.agents.engines.NAME.capabilities`; neither alone grants anything.
-[burrow-grants](../crates/burrow-grants/src/lib.rs) computes this and names
+[burrow-settings' grants module](../crates/burrow-settings/src/grants.rs) computes this and names
 each refusal and its reason.
 
 - `network`, `mcp` and the device `kvm` are declared by name; any other

@@ -28,7 +28,7 @@ fn seen_agrees(cfg: &Config, d: &tempfile::TempDir, held: bool) -> bool {
 
 #[test]
 fn scheduling_releases_only_a_fresh_meter_after_the_refusal() {
-    use burrow_usage_reset::meter::{FRESH, Snapshot, Window};
+    use burrow_settings::meter::{FRESH, Snapshot, Window};
     let (d, mut cfg) = rig();
     cfg.meters = Some(d.path().join("meters"));
     cfg.pipeline_slots = 0;

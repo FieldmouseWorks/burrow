@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use burrow_grants::Capability;
+use burrow_settings::grants::Capability;
 use serde::Deserialize;
 
 use crate::command::{DISABLE_CLAUDEAI_MCP_ENV, Grants, McpServer};

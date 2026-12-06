@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use burrow_usage_reset::meter::{Snapshot as MeterSnapshot, Window};
+use burrow_settings::meter::{Snapshot as MeterSnapshot, Window};
 use serde_json::{Value, json};
 
 use super::*;

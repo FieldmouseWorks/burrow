@@ -1539,7 +1539,7 @@ fn service_allows_engine_default_model_null() {
 }
 
 fn write_fresh_meter(meters: &Path, engine: &str, used: f64) {
-    use burrow_usage_reset::meter::{Snapshot, Window};
+    use burrow_settings::meter::{Snapshot, Window};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

@@ -1,5 +1,5 @@
 # Engine plugins in the sandbox, for real (docs/CANON.md, "A plugin's
-# sandbox"): a host VM runs the example plugin (crates/burrow-example-plugin)
+# sandbox"): a host VM runs the example plugin (crates/burrow-settings/src/example_plugin.rs)
 # through Conary's own runner, from inside a proj job so the host's services
 # are the real ones, and checks both halves of each grant: it works when
 # declared and approved, and is absent, to the VM's root too, when it isn't.
@@ -7,10 +7,10 @@
 #   nix build .#legacyPackages.x86_64-linux.proofs.agents -L
 { self, pkgs }:
 let
-  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin;
-  plugin = example.overrideAttrs (old: {
-    meta = (old.meta or { }) // { mainProgram = "burrow-example-plugin"; };
-  });
+  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
+  plugin = example // {
+    meta = (example.meta or { }) // { mainProgram = "burrow-example-plugin"; };
+  };
   brings = pkgs.runCommand "example-plugin-brings" {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "example-plugin-brings";

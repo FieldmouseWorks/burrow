@@ -1,6 +1,6 @@
 # usage-reset: the Claude plan's banked weekly reset gets used, once, when the
 # week's usage is nearly gone, rather than every Claude on the machine
-# stopping at the limit with a reset sitting unused (crates/burrow-usage-reset).
+# stopping at the limit with a reset sitting unused (crates/burrow-engine-anthropic/src/usage_reset.rs).
 # Each pass also keeps Claude's meter (its session and week) for proj's usage
 # hold, and books the next no more than 15 minutes on so it stays fresh.
 # Each pass reads the weekly meter through Claude Code itself, as burrow.user,
@@ -18,7 +18,7 @@ let
   name = "burrow-usage-reset";
   dir = "${config.burrow.stateDir}/usage-reset";
   meters = "${dir}/meters";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-usage-reset;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engine-anthropic;
 
   configFile = pkgs.writeText "${name}.json" (builtins.toJSON {
     claude = lib.getExe' config.burrow.claude.package "claude";
@@ -26,7 +26,7 @@ let
     inherit (cfg) below;
     inherit meters;
     stateDir = dir;
-    # Below `jobs` a pass does nothing (crates/burrow-usage-reset).
+    # Below `jobs` a pass does nothing (crates/burrow-engine-anthropic/src/usage_reset.rs).
     pipeline = config.burrow.pipeline.file;
     notify = lib.optionalString (config.burrow.tools ? notify) (lib.getExe config.burrow.tools.notify);
   });

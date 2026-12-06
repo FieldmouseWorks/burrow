@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use burrow_grants::{Approved, Capability, Grants, mcp};
+use burrow_settings::grants::{Approved, Capability, Grants, mcp};
 use conary_core::plugin::Kind;
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 

@@ -152,7 +152,7 @@ fn meter_start(cfg: &Config) -> Option<i64> {
 
 /// When a fresh meter reading for `engine` that proves `s` over was requested.
 fn meter_proves(cfg: &Config, engine: &str, s: &Spent) -> Option<i64> {
-    use burrow_usage_reset::meter::{FRESH, Snapshot};
+    use burrow_settings::meter::{FRESH, Snapshot};
     let dir = cfg.meters.as_ref()?;
     let now = now() as f64;
     let meter = Snapshot::read(dir, engine, now)?;

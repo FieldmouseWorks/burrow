@@ -99,7 +99,7 @@ For reviewers, the review bot included. Flag as P1:
 - behavior changed beyond what the PR says it does
 <!-- house:review end -->
 - a one-way door that stops asking: an R2 `ask` rule in `modules/engines/anthropic.nix`
-  dropped or narrowed, or the guard (`crates/burrow-guard`) letting a
+  dropped or narrowed, or the guard (`crates/burrow-engine-anthropic/src/guard.rs`) letting a
   delete through without its snapshot or a default-branch force-push without
   asking
 - a system change that can stay live without being confirmed: the switch's

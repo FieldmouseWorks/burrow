@@ -868,7 +868,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         User = user;
-        ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engines-door}/bin/burrow-engines-door ${enginesConfig}";
+        ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings}/bin/burrow-engines-door ${enginesConfig}";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "full";

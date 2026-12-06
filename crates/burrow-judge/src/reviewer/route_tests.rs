@@ -1,6 +1,6 @@
 use super::*;
+use burrow_settings::meter::{FRESH, Window};
 use burrow_settings::roles::{Hop, Offer};
-use burrow_usage_reset::meter::{FRESH, Window};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 

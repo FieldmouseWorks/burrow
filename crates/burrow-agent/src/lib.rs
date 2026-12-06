@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
-use burrow_grants::{Approved, Grants, mcp};
+use burrow_settings::grants::{Approved, Grants, mcp};
 use conary_core::plugin as contract;
 use serde::Deserialize;
 
@@ -473,7 +473,7 @@ pub fn stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use burrow_grants::Capability;
+    use burrow_settings::grants::Capability;
     use conary_core::plugin;
 
     #[test]
