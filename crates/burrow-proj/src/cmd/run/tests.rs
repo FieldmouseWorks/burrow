@@ -175,7 +175,18 @@ fn keyed(tmp: &std::path::Path, load: &str) -> crate::config::Config {
     serde_json::from_value(v).unwrap()
 }
 
+/// `key` held by job `id` (one that has started a turn, with `turns`), as
+/// a start in project `p` with no setting but the key took it.
 fn hold(tmp: &std::path::Path, key: &str, id: &str, turns: bool) {
+    held_untold(tmp, key, id, turns);
+    let starts = tmp.join("jobs/.keys/.starts");
+    std::fs::create_dir_all(&starts).unwrap();
+    let start = New::default().fingerprint("p");
+    std::fs::write(starts.join(key.replace('/', "+")), format!("{start}\n")).unwrap();
+}
+
+/// [`hold`], as a proj that kept no start took it.
+fn held_untold(tmp: &std::path::Path, key: &str, id: &str, turns: bool) {
     let jobs = tmp.join("jobs");
     std::fs::create_dir_all(jobs.join(".keys")).unwrap();
     std::fs::create_dir_all(jobs.join(id)).unwrap();
@@ -405,10 +416,17 @@ fn a_key_whose_job_ended_goes_to_the_next_run_that_joins() {
         ..New::default()
     };
     assert_eq!(start_job(&cfg, &refused, "p", "task").unwrap_err().code, 1);
-    // Its turn can't start here (no systemd-run), but the key is its.
+    // Its turn can't start here (no systemd-run), but the key is its,
+    // and so is the start that took it: made otherwise than p-1's.
+    let joining = New {
+        first: true,
+        ..joining
+    };
     let _ = start_job(&cfg, &joining, "p", "task");
     let held = std::fs::read_link(tmp.path().join("jobs/.keys/k")).unwrap();
     assert!(held.to_str() != Some("p-1") && held.to_str().unwrap().starts_with("p-"));
+    let start = std::fs::read_to_string(tmp.path().join("jobs/.keys/.starts/k")).unwrap();
+    assert_eq!(start.trim_end(), joining.fingerprint("p"));
 }
 
 // A run --join with nothing to join by is refused before anything starts.
@@ -487,19 +505,18 @@ fn machinery_needs_a_key_it_joins_by() {
 // A starter whose start went through, and that failed after it (its record
 // unwritten, its id lost), starts again under the same key: it joins the
 // job it started, which is at work, and nothing else is made.
-#[test]
-fn a_start_retried_after_an_error_past_it_joins_the_job_it_started() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let mut cfg = keyed(tmp.path(), "not-found");
-    std::fs::create_dir_all(tmp.path().join("projects/p")).unwrap();
-    // Its turn launches, and from then systemd has its unit running.
-    let launches = tmp.path().join("launches");
-    let run_fake = tmp.path().join("systemd-run");
+/// proj in `tmp`, with project `p`, where a turn launches (a line of the
+/// file it gives), and from then systemd has its unit running.
+fn launching(tmp: &std::path::Path) -> (crate::config::Config, std::path::PathBuf) {
+    let mut cfg = keyed(tmp, "not-found");
+    std::fs::create_dir_all(tmp.join("projects/p")).unwrap();
+    let launches = tmp.join("launches");
+    let run_fake = tmp.join("systemd-run");
     burrow_test::executable(
         &run_fake,
         format!("#!/bin/sh\necho >>'{}'\n", launches.display()),
     );
-    let ctl = tmp.path().join("systemctl-launched");
+    let ctl = tmp.join("systemctl-launched");
     burrow_test::executable(
         &ctl,
         format!(
@@ -509,6 +526,13 @@ fn a_start_retried_after_an_error_past_it_joins_the_job_it_started() {
     );
     cfg.tools.systemd_run = run_fake;
     cfg.tools.systemctl = ctl;
+    (cfg, launches)
+}
+
+#[test]
+fn a_start_retried_after_an_error_past_it_joins_the_job_it_started() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cfg, launches) = launching(tmp.path());
     let machinery = New {
         pipeline: true,
         key: Some("fix/sam/box/7/abc".into()),
@@ -1015,4 +1039,152 @@ fn lower_layers_require_a_configured_system_unit() {
         ))
     );
     assert!(!cfg.jobs.exists(), "jobs: no job created by validation");
+}
+
+// A key is joined only by a start made as the one that took it was: one
+// that differs in its project or any setting (its slot, its line, its App,
+// its limits, what it's about, its role, its sandbox, its layer) is
+// refused while that job is at work, with nothing launched or made and the
+// key still that job's. What it's told is its key's to name.
+#[test]
+fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cfg, launches) = launching(tmp.path());
+    let first = New {
+        pipeline: true,
+        key: Some("fix/sam/box/7/abc".into()),
+        join: true,
+        ..New::default()
+    };
+    let id = start_job(&cfg, &first, "p", "task").unwrap();
+    assert_eq!(start_job(&cfg, &first, "p", "task").unwrap(), id);
+    let launched = || std::fs::read_to_string(&launches).unwrap().lines().count();
+    let jobs = || {
+        let mut ids: Vec<String> = std::fs::read_dir(tmp.path().join("jobs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        ids.sort();
+        ids
+    };
+    std::fs::create_dir_all(tmp.path().join("projects/q")).unwrap();
+    let other = |what: &str, new: New, p: &str| {
+        let fail = start_job(&cfg, &new, p, "task").unwrap_err();
+        assert_eq!(fail.code, 1, "{what}: {:?}", fail.say);
+        let said = fail.say.unwrap_or_default();
+        assert!(said.contains("started otherwise"), "{what}: {said}");
+        assert_eq!(launched(), 1, "{what}: launched");
+        assert_eq!(jobs(), std::slice::from_ref(&id), "{what}: a job made");
+        let held = std::fs::read_link(tmp.path().join("jobs/.keys/fix+sam+box+7+abc")).unwrap();
+        assert_eq!(held.to_str(), Some(id.as_str()), "{what}: the key went");
+    };
+    other("its project", first.clone(), "q");
+    let made = |set: fn(&mut New)| {
+        let mut new = first.clone();
+        set(&mut new);
+        new
+    };
+    for (what, new) in [
+        ("its slot", made(|n| n.first = true)),
+        ("its line", made(|n| n.unstick = true)),
+        ("its App", made(|n| n.app = Some("workers".into()))),
+        ("its limit", made(|n| n.limit = Some("5m".into()))),
+        (
+            "what it's about",
+            made(|n| n.link = Some("https://github.com/sam/box/pull/7".into())),
+        ),
+        ("its kicks", made(|n| n.kicks = vec!["autoland".into()])),
+        ("its role", made(|n| n.role = Some("update".into()))),
+        ("its sandbox", made(|n| n.vm = true)),
+        (
+            "its layer",
+            made(|n| n.layer = Some(burrow_settings::pipeline::Layer::Proofs)),
+        ),
+    ] {
+        other(what, new, "p");
+    }
+    assert_eq!(
+        start_job(&cfg, &first, "p", "task").unwrap(),
+        id,
+        "the same, still joined"
+    );
+    // What it's told is its key's to name: a starter whose key names the
+    // problem joins the job at work on it, however it words it now.
+    assert_eq!(
+        start_job(&cfg, &first, "p", "task, worded anew").unwrap(),
+        id
+    );
+    assert_eq!(launched(), 1);
+}
+
+// Each of a start's settings, and its project, is how it was made, in its
+// own place, whether it's set or not; neither its key nor its join is.
+#[test]
+fn a_start_is_made_as_every_setting_it_was_given() {
+    let base = New::default();
+    let made: [fn(&mut New); 24] = [
+        |n| n.inbox_issue = true,
+        |n| n.task_source = Some("x".into()),
+        |n| n.usage_kind = Some("x".into()),
+        |n| n.local_work = true,
+        |n| n.admission = Some(crate::policy::Identity::Local),
+        |n| n.admission = Some(crate::policy::Identity::Repository("x".into())),
+        |n| n.vm = true,
+        |n| n.first = true,
+        |n| n.pipeline = true,
+        |n| n.unstick = true,
+        |n| n.owned = true,
+        |n| n.kicks = vec!["x".into()],
+        |n| n.kicks = vec!["x".into(), "x".into()],
+        |n| n.limit = Some("x".into()),
+        |n| n.limit = Some(String::new()),
+        |n| n.idle = Some("x".into()),
+        |n| n.link = Some("x".into()),
+        |n| n.app = Some("x".into()),
+        |n| n.since = Some("x".into()),
+        |n| n.engine = Some("x".into()),
+        |n| n.model = Some("x".into()),
+        |n| n.effort = Some("x".into()),
+        |n| n.role = Some("x".into()),
+        |n| n.layer = Some(burrow_settings::pipeline::Layer::Jobs),
+    ];
+    let mut seen = std::collections::HashSet::from([base.fingerprint("p")]);
+    assert!(seen.insert(base.fingerprint("q")), "its project");
+    for set in made {
+        let mut new = New::default();
+        set(&mut new);
+        assert!(seen.insert(new.fingerprint("p")), "{new:?}");
+    }
+    let keyed = New {
+        key: Some("k".into()),
+        join: true,
+        ..New::default()
+    };
+    assert_eq!(keyed.fingerprint("p"), base.fingerprint("p"));
+}
+
+// A key a proj that kept no start took is no start's: joined by none
+// while its job is at work.
+#[test]
+fn a_key_taken_with_no_start_kept_is_joined_by_none() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = keyed_active(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("projects/p")).unwrap();
+    held_untold(tmp.path(), "k", "p-1", true);
+    let joining = New {
+        key: Some("k".into()),
+        join: true,
+        ..New::default()
+    };
+    let fail = start_job(&cfg, &joining, "p", "task").unwrap_err();
+    assert!(
+        fail.say
+            .as_deref()
+            .is_some_and(|s| s.contains("started otherwise")),
+        "{:?}",
+        fail.say
+    );
+    let held = std::fs::read_link(tmp.path().join("jobs/.keys/k")).unwrap();
+    assert_eq!(held.to_str(), Some("p-1"));
 }

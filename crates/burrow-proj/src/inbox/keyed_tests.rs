@@ -3,9 +3,10 @@
 //! never starts a second on the same issue; one the inbox stopped (parked)
 //! lets the key go, so relabelling still starts a fresh job, and so does
 //! forgetting its repo, even while the old worker is at work. A key binds
-//! what its job was handed (`job_keys`): a start retried on the issue as it
-//! was joins its job, and one on the issue changed stops it and starts
-//! afresh, for a worker and a sorting job alike.
+//! its job's whole start (`job_keys`): a start retried on the issue as it
+//! was joins its job, and one on the issue changed, in its text or in
+//! labels that route it otherwise, stops it and starts afresh, for a worker
+//! and a sorting job alike.
 use super::parking_tests::{fixture, on_github};
 use super::sorting_tests::{Box, issue};
 use crate::inbox::record::files;
@@ -223,116 +224,160 @@ fn launched(launches: &std::path::Path) -> usize {
         .count()
 }
 
+/// How an issue changes between a start and its retry.
+const CHANGES: [&str; 2] = ["edited", "relabelled"];
+
+/// `issue` changed `how`: its text edited, or `label` put on it, its text
+/// the same.
+fn change(how: &str, label: &str, issue: &mut Value) {
+    if how == "edited" {
+        issue["body"] = json!("do this instead");
+    } else {
+        issue["labels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": label}));
+    }
+}
+
 #[test]
-fn a_worker_handed_its_issue_as_it_was_is_stopped_for_one_handed_it_now() {
-    let b = fixture();
-    let launches = units(&b);
-    let asked = listed(&b, 9, &[]);
-    on_github(&b, &asked);
-    let record = b.cfg.inbox.as_ref().unwrap().state.join("sam_box-9");
-    fs::write(&record, "").unwrap();
-    assert!(
+fn a_worker_started_for_its_issue_as_it_was_is_stopped_for_one_started_for_it_now() {
+    for how in CHANGES {
+        let b = fixture();
+        let launches = units(&b);
+        let asked = listed(&b, 9, &[]);
+        on_github(&b, &asked);
+        let record = b.cfg.inbox.as_ref().unwrap().state.join("sam_box-9");
+        fs::write(&record, "").unwrap();
+        // Started, its record unwritten, then retried as it was: joined.
+        for _ in 0..2 {
+            let mut pass = b.pass();
+            assert!(
+                pass.new_issues("sam/box", std::slice::from_ref(&asked))
+                    .is_err()
+            );
+        }
+        let started = workers(&b);
+        let [first] = &started[..] else {
+            panic!("{how}: {started:?}")
+        };
+        assert_eq!(launched(&launches), 1, "{how}: a retry launched another");
+        // Changed before the next pass, which can record its worker: the
+        // one started for it as it was is no one's, and is stopped, not
+        // joined. The label is the steward's stuck issue's: another role,
+        // in no line.
+        let mut now = asked.clone();
+        change(how, "stuck", &mut now);
+        on_github(&b, &now);
+        fs::remove_file(&record).unwrap();
         b.pass()
-            .new_issues("sam/box", std::slice::from_ref(&asked))
-            .is_err()
-    );
-    let started = workers(&b);
-    let [first] = &started[..] else {
-        panic!("{started:?}")
-    };
-    // Edited before the next pass, which can record its worker: the one
-    // handed it as it was is no one's, and is stopped, not joined.
-    let mut edited = asked.clone();
-    edited["body"] = json!("do this instead");
-    on_github(&b, &edited);
-    fs::remove_file(&record).unwrap();
-    b.pass()
-        .new_issues("sam/box", std::slice::from_ref(&edited))
-        .unwrap();
-    let fresh = read(&record.join("job")).expect("a fresh worker recorded");
-    assert_ne!(
-        &fresh, first,
-        "the worker handed the issue as it was was joined"
-    );
-    let old = Job::new(&b.cfg, first);
-    assert!(!old.at_work().unwrap(), "two workers at work on one issue");
-    assert!(old.turn("1", "stopped").exists());
-    assert_eq!(launched(&launches), 2);
-    assert_eq!(
-        under(&b, "inbox+issue+sam+box+9+"),
-        std::slice::from_ref(&fresh)
-    );
-    let handed = b.pass().input("sam/box", &edited).unwrap();
-    assert_eq!(
-        files::input(&record).unwrap(),
-        handed,
-        "its record, as it was"
-    );
+            .new_issues("sam/box", std::slice::from_ref(&now))
+            .unwrap();
+        let fresh = read(&record.join("job")).expect(how);
+        assert_ne!(
+            &fresh, first,
+            "{how}: the worker started for it as it was was joined"
+        );
+        let old = Job::new(&b.cfg, first);
+        assert!(
+            !old.at_work().unwrap(),
+            "{how}: two workers at work on one issue"
+        );
+        assert!(old.turn("1", "stopped").exists(), "{how}");
+        assert_eq!(launched(&launches), 2, "{how}");
+        assert_eq!(
+            under(&b, "inbox+issue+sam+box+9+"),
+            std::slice::from_ref(&fresh),
+            "{how}"
+        );
+        let handed = b.pass().input("sam/box", &now).unwrap();
+        assert_eq!(
+            files::input(&record).unwrap(),
+            handed,
+            "{how}: its record, as it was"
+        );
+        if how == "relabelled" {
+            assert_eq!(
+                handed,
+                b.pass().input("sam/box", &asked).unwrap(),
+                "its text changed"
+            );
+            let role = crate::job::Request::load(&Job::new(&b.cfg, &fresh))
+                .unwrap()
+                .role;
+            assert_eq!(role.as_deref(), Some("stuck"), "routed by its labels");
+        }
+    }
 }
 
 #[test]
 fn a_sorting_start_retried_joins_its_job_unless_the_issue_changed() {
-    let b = fixture();
-    let launches = units(&b);
-    let mut asked = issue(9, "sam", &[]);
-    asked["repository_url"] = json!("https://api.github.com/repos/sam/box");
-    on_github(&b, &asked);
-    let sorting = b.cfg.inbox.as_ref().unwrap().state.join(".triage");
-    fs::create_dir_all(&sorting).unwrap();
-    let record = sorting.join("sam_box-9");
-    // Where the pass records its sorting job can't be made, though nothing
-    // is there to say it's being sorted: the error comes after the start.
-    std::os::unix::fs::symlink(b.path("nowhere"), &record).unwrap();
-    assert!(
+    for how in CHANGES {
+        let b = fixture();
+        let launches = units(&b);
+        let mut asked = issue(9, "sam", &[]);
+        asked["repository_url"] = json!("https://api.github.com/repos/sam/box");
+        on_github(&b, &asked);
+        let sorting = b.cfg.inbox.as_ref().unwrap().state.join(".triage");
+        fs::create_dir_all(&sorting).unwrap();
+        let record = sorting.join("sam_box-9");
+        // Where the pass records its sorting job can't be made, though
+        // nothing is there to say it's being sorted: the error comes after
+        // the start.
+        std::os::unix::fs::symlink(b.path("nowhere"), &record).unwrap();
+        assert!(
+            b.pass()
+                .triage("sam/box", std::slice::from_ref(&asked))
+                .is_err()
+        );
+        let started = workers(&b);
+        let [first] = &started[..] else {
+            panic!("{how}: {started:?}")
+        };
+        // Retried on the issue as it was: the job at work is joined.
+        assert!(
+            b.pass()
+                .triage("sam/box", std::slice::from_ref(&asked))
+                .is_err()
+        );
+        assert_eq!(
+            workers(&b),
+            started,
+            "{how}: a second sorting job on one issue"
+        );
+        assert_eq!(launched(&launches), 1, "{how}");
+        // Retried once the issue changed: its verdict would be on the issue
+        // as it was, so it's stopped, and the issue sorted as it stands. The
+        // label is one it isn't sorted by, which its task lists all the same.
+        let mut now = asked.clone();
+        change(how, "bug", &mut now);
+        on_github(&b, &now);
+        fs::remove_file(&record).unwrap();
         b.pass()
-            .triage("sam/box", std::slice::from_ref(&asked))
-            .is_err()
-    );
-    let started = workers(&b);
-    let [first] = &started[..] else {
-        panic!("{started:?}")
-    };
-    // Retried on the issue as it was: the job at work is joined.
-    assert!(
-        b.pass()
-            .triage("sam/box", std::slice::from_ref(&asked))
-            .is_err()
-    );
-    assert_eq!(
-        workers(&b),
-        started,
-        "a second sorting job on the same issue"
-    );
-    assert_eq!(launched(&launches), 1);
-    // Retried once the issue changed: its verdict would be on the issue as
-    // it was, so it's stopped, and the issue sorted as it stands.
-    let mut edited = asked.clone();
-    edited["body"] = json!("do this instead");
-    on_github(&b, &edited);
-    fs::remove_file(&record).unwrap();
-    b.pass()
-        .triage("sam/box", std::slice::from_ref(&edited))
-        .unwrap();
-    let fresh = read(&record.join("job")).expect("a fresh sorting job recorded");
-    assert_ne!(
-        &fresh, first,
-        "the job handed the issue as it was was joined"
-    );
-    let old = Job::new(&b.cfg, first);
-    assert!(
-        !old.at_work().unwrap(),
-        "the stale sorting job is still at work"
-    );
-    assert!(old.turn("1", "stopped").exists());
-    assert_eq!(launched(&launches), 2);
-    assert_eq!(
-        under(&b, "inbox+triage+sam+box+9+"),
-        std::slice::from_ref(&fresh)
-    );
-    let handed = b.pass().input("sam/box", &edited).unwrap();
-    assert_eq!(
-        files::input(&record).unwrap(),
-        handed,
-        "its record, as it was"
-    );
+            .triage("sam/box", std::slice::from_ref(&now))
+            .unwrap();
+        let fresh = read(&record.join("job")).expect(how);
+        assert_ne!(
+            &fresh, first,
+            "{how}: the job started for it as it was was joined"
+        );
+        let old = Job::new(&b.cfg, first);
+        assert!(
+            !old.at_work().unwrap(),
+            "{how}: the stale sorting job is still at work"
+        );
+        assert!(old.turn("1", "stopped").exists(), "{how}");
+        assert_eq!(launched(&launches), 2, "{how}");
+        assert_eq!(
+            under(&b, "inbox+triage+sam+box+9+"),
+            std::slice::from_ref(&fresh),
+            "{how}"
+        );
+        let handed = b.pass().input("sam/box", &now).unwrap();
+        assert_eq!(
+            files::input(&record).unwrap(),
+            handed,
+            "{how}: its record, as it was"
+        );
+    }
 }

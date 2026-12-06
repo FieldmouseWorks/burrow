@@ -1,0 +1,217 @@
+//! Keys (`proj run --key KEY`): what a starter knows its job by before it
+//! has the id, held in the jobs dir's `.keys`, each under its own lock,
+//! with the start that took it.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::job::Job;
+use crate::record::JobFile;
+use crate::systemd;
+use crate::{Fail, io_fail};
+
+/// Where a key is held: a link, in the jobs dir's `.keys`, to the job
+/// holding it, made at once or not at all, so two starters can't both
+/// take it. Its name is the key's, `/` as `+`, which no key has.
+fn key_path(cfg: &Config, key: &str) -> PathBuf {
+    cfg.jobs.join(".keys").join(key.replace('/', "+"))
+}
+
+/// A key's own lock, in `.keys/.locks` (no key's link starts with a dot),
+/// held while its link is read and judged, let go or taken: so a link a
+/// starter has just taken over is never let go on a judgment of the job it
+/// pointed at before.
+pub(super) fn key_lock(cfg: &Config, key: &str) -> Result<crate::held::Held, Fail> {
+    let dir = cfg.jobs.join(".keys").join(".locks");
+    fs::create_dir_all(&dir).map_err(|e| io_fail(&dir, e))?;
+    let path = dir.join(key.replace('/', "+"));
+    let f = File::options()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(|e| io_fail(&path, e))?;
+    crate::held::Held::lock(f).map_err(|e| io_fail(&path, e))
+}
+
+/// The job holding the key, once it has started a turn. One that never
+/// did (its first turn or its sandbox failed to start) lets the key go,
+/// so it can be asked for again. That's judged under the key's lock and
+/// the job's, which its starter holds until it has started, or failed to:
+/// a start under way is waited for, never taken for one that failed. What
+/// can't be read fails: absence is only ever what was read.
+pub fn find(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
+    let path = key_path(cfg, key);
+    // No link, nothing to judge: a key no job has.
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_fail(&path, e)),
+    }
+    let _key = key_lock(cfg, key)?;
+    find_held(cfg, key)
+}
+
+/// Every key held, by name.
+pub(crate) fn keys(cfg: &Config) -> Result<Vec<String>, Fail> {
+    let dir = cfg.jobs.join(".keys");
+    let names = match fs::read_dir(&dir) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_fail(&dir, e)),
+    };
+    let mut keys = Vec::new();
+    for entry in names {
+        let name = entry.map_err(|e| io_fail(&dir, e))?.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') {
+            keys.push(name.replace('+', "/"));
+        }
+    }
+    Ok(keys)
+}
+
+/// Let go of `key`, under its lock, whatever holds it, once `first` has
+/// seen the job holding it (none when it never started) and has not
+/// failed: for a starter that has decided its key's job isn't the one it
+/// would join any more (the inbox, forgetting a repo, or handing an issue
+/// on as it now stands), so its next start under it is a fresh job.
+pub(crate) fn let_go(
+    cfg: &Config,
+    key: &str,
+    first: impl FnOnce(&Job) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let _key = key_lock(cfg, key)?;
+    if let Some(id) = find_held(cfg, key)? {
+        first(&Job::new(cfg, &id))?;
+    }
+    remove(&key_path(cfg, key))?;
+    remove(&start_path(cfg, key))
+}
+
+/// `find`, with the key's lock held.
+fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
+    let path = key_path(cfg, key);
+    let id = match fs::read_link(&path) {
+        Ok(id) => id.to_string_lossy().into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_fail(&path, e)),
+    };
+    let job = Job::new(cfg, &id);
+    // A pruned job is the ended job it was: its key stays its own.
+    if crate::prune::gone(cfg, &id).is_some() {
+        return Ok(Some(id));
+    }
+    // Pruned while this waited for its lock: still the ended job it was.
+    // One whose dir went otherwise (removed by hand) has no turns left to
+    // hold its key by: it holds it only while its unit is loaded.
+    let _held = match job.lock() {
+        Ok(held) => Some(held),
+        Err(_) if crate::prune::gone(cfg, &id).is_some() => return Ok(Some(id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !job.dir.exists() => None,
+        Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
+    };
+    if job.turns().is_some() {
+        return Ok(Some(id));
+    }
+    // A turn whose start read as failed may have started all the same.
+    match systemd::show(cfg, &job.unit(), "LoadState").as_str() {
+        "not-found" => {}
+        "loaded" => return Ok(Some(id)),
+        other => {
+            return Err(Fail::new(
+                1,
+                format!(
+                    "proj find: can't tell whether {id} started (its unit's LoadState: {other:?})"
+                ),
+            ));
+        }
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_fail(&path, e)),
+    }
+}
+
+/// The key taken for the new job `id`, started as `start` (its
+/// [`super::New::fingerprint`]), or the job that has it: refused, or, with
+/// `join`, joined while it's still at work (`Some`, its id), and let go
+/// once it has ended. Joined only by a start made as the one that took it
+/// was: one that differs in any setting or its project is refused while
+/// that job is at work, never handed a job routed or scheduled otherwise.
+/// What it's told is its key's to name. All of it under the key's lock, so
+/// two starters joining at once get one job.
+pub(super) fn take_key(
+    cfg: &Config,
+    key: &str,
+    id: &str,
+    join: bool,
+    start: &str,
+) -> Result<Option<String>, Fail> {
+    let path = key_path(cfg, key);
+    let _key = key_lock(cfg, key)?;
+    // One that never started lets it go, and, under the key's lock, it's
+    // this job's before anything else can judge or take it.
+    if let Some(had) = find_held(cfg, key)? {
+        if !join {
+            return Err(Fail::new(1, format!("proj run: {had} has the key {key}")));
+        }
+        let at_work = Job::new(cfg, &had).at_work().map_err(|e| {
+            Fail::new(
+                1,
+                format!("proj run: can't tell whether {had}, which has the key {key}, is still at work: {e}"),
+            )
+        })?;
+        if at_work {
+            // A key taken before proj kept its start is no start's.
+            if started(cfg, key)?.as_deref() != Some(start) {
+                return Err(Fail::new(
+                    1,
+                    format!(
+                        "proj run: {had} has the key {key} and is still at work, started otherwise: a start joins only the job a start the same as it made"
+                    ),
+                ));
+            }
+            return Ok(Some(had));
+        }
+        remove(&path)?;
+    }
+    // The start before the link, so no link is ever without its start.
+    let kept = start_path(cfg, key);
+    if let Some(dir) = kept.parent() {
+        fs::create_dir_all(dir).map_err(|e| io_fail(dir, e))?;
+    }
+    crate::swap(&kept, &format!("{start}\n")).map_err(|e| io_fail(&kept, e))?;
+    std::os::unix::fs::symlink(id, &path).map_err(|e| io_fail(&path, e))?;
+    Ok(None)
+}
+
+/// Where the start that took a key is kept ([`take_key`]): `.keys/.starts`,
+/// beside its locks, by its name.
+fn start_path(cfg: &Config, key: &str) -> PathBuf {
+    cfg.jobs
+        .join(".keys")
+        .join(".starts")
+        .join(key.replace('/', "+"))
+}
+
+/// The start that took `key`, if proj kept one.
+fn started(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
+    let path = start_path(cfg, key);
+    match fs::read_to_string(&path) {
+        Ok(s) => Ok(Some(s.trim_end().to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_fail(&path, e)),
+    }
+}
+
+/// Gone, whether or not it was there.
+fn remove(path: &Path) -> Result<(), Fail> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_fail(path, e)),
+    }
+}

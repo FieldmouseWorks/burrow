@@ -354,12 +354,9 @@ impl Pass<'_> {
         if let Some(why) = enrollment::parked(self.inbox, issue).map_err(|e| Fail::new(1, e))? {
             return Err(Fail::new(1, format!("proj-inbox: no worker: {why}")));
         }
-        // What its record keeps it was handed, and its key binds.
-        let handed = self.issue_text(repo, issue, comments);
         let (_enrollment, enrolled) = self.enroll(repo, issue)?;
         let issue = &enrolled;
         let n = raw(&issue["number"]);
-        let key = job_keys::job_key("issue", repo, &n, &handed);
         let pipeline = self
             .cfg
             .pipeline_repos
@@ -373,9 +370,9 @@ impl Pass<'_> {
             .filter(|_| issue["user"]["type"] == "Bot");
         // Handed on by the drain, nobody's waiting on it: it takes its place
         // in line.
-        let drained = self.drained(repo, &raw(&issue["number"]));
+        let drained = self.drained(repo, &n);
         let (role, engine) = self.routing(issue);
-        let new = New {
+        let mut new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             inbox_issue: true,
             usage_kind: Some(usage::kind(self.cfg.steward_account.as_ref(), issue)),
@@ -388,17 +385,16 @@ impl Pass<'_> {
             kicks: vec![format!("proj-inbox/{repo}")],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
-            key: Some(key.clone()),
             join: true,
             ..New::default()
         };
+        // Its key binds the whole start: what it's handed (what its record
+        // keeps), and how its labels route and schedule it.
+        let (project, task) = (&self.project[repo], self.task(repo, issue, comments));
+        let key = job_keys::job_key("issue", repo, &n, &new, project, &task);
+        new.key = Some(key.clone());
         job_keys::supersede(self.cfg, "issue", repo, &n, &key)?;
-        let id = start_job(
-            self.cfg,
-            &new,
-            &self.project[repo],
-            &self.task(repo, issue, comments),
-        )?;
+        let id = start_job(self.cfg, &new, project, &task)?;
         if !drained && !self.lane(issue) && issue["user"]["type"] != "Bot" {
             let job = crate::job::Job::new(self.cfg, &id);
             let path = crate::ask::host_path(&job, "question-reader");

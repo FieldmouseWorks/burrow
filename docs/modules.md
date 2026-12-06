@@ -213,8 +213,11 @@ see [README.md](../README.md).
   (`--key KEY --join`, the canon's [jobs and admission](CANON.md#33-jobs-and-admission)):
   proj refuses one without, so a start retried after an error past it joins
   the job it started. A key names what its job is handed (an issue's text,
-  a PR's head and task), so a start on changed input is another job, and the
-  inbox stops the one handed its issue as it was. A job is admitted at the pipeline's
+  a PR's head and task) and, for the inbox, how the issue's labels route and
+  schedule it, so a start on changed input or labels is another job, and the
+  inbox stops the one started for its issue as it was. A join takes only the
+  job at work started with the same settings and project; one started
+  otherwise is refused until that job ends. A job is admitted at the pipeline's
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing

@@ -381,10 +381,7 @@ impl Pass<'_> {
         } else {
             "triage"
         };
-        // What its record keeps it was handed, and [`Pass::verdicts`] judges
-        // its answer by: a changed issue is another key, never this job.
-        let key = super::job_keys::job_key(role, repo, &n, &input);
-        let new = New {
+        let mut new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             unstick: self.lane(issue),
             task_source: (self.inbox.planning && input.len() > crate::planning::MAX_INPUT)
@@ -396,12 +393,17 @@ impl Pass<'_> {
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
             role: Some(role.into()),
-            key: Some(key.clone()),
             join: true,
             ..New::default()
         };
+        // Its key binds the whole start: what it's handed (what its record
+        // keeps, and [`Pass::verdicts`] judges its answer by), its labels,
+        // and how it's routed and scheduled.
+        let project = &self.project[repo];
+        let key = super::job_keys::job_key(role, repo, &n, &new, project, &task);
+        new.key = Some(key.clone());
         super::job_keys::supersede(self.cfg, role, repo, &n, &key)?;
-        start_job(self.cfg, &new, &self.project[repo], &task).map(|id| (id, input, seen))
+        start_job(self.cfg, &new, project, &task).map(|id| (id, input, seen))
     }
 
     /// Each of the repo's sorting jobs that has ended, carried out: its
