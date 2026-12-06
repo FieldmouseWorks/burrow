@@ -10,11 +10,20 @@ use std::time::UNIX_EPOCH;
 
 use burrow_settings::landing::{Owner, Record};
 use conary_core::op::Repo;
-use conary_github::flow::Data;
+use conary_github::flow::{Data, Record as FlowRecord, jobs::Work};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::watch::{OwnerNoticesFile, ProjectedNotice, WatchConfig};
+
+/// Live (active, non-retired) flow jobs on an open PR record. Shared by
+/// [`crate::watch`] (`wait_targets`) and O(live) input fingerprinting so
+/// completed or retired jobs are neither hashed nor emitted as active targets.
+pub(crate) fn live_jobs(rec: &FlowRecord) -> impl Iterator<Item = &Work> {
+    rec.jobs
+        .iter()
+        .filter(|w| !rec.memory.retired_jobs.contains(&w.job.id) && w.job.state.live())
+}
 
 /// Minimal view of `flow/<owner>/<repo>/open` for O(live) fingerprinting.
 #[derive(Deserialize)]
@@ -106,15 +115,15 @@ fn hash_repo_inputs(hasher: &mut Sha256, cfg: &WatchConfig, repo: &Repo) {
             &dir.join(format!("{pr}.json")),
         );
         if let Ok(rec) = Data::read(&cfg.data, repo, pr) {
-            for (idx, work) in rec.jobs.iter().enumerate() {
+            for work in live_jobs(&rec) {
                 hash_file(
                     hasher,
-                    &format!("repo:{canon}:pr:{pr}:job:{idx}"),
+                    &format!("repo:{canon}:pr:{pr}:job:{}", work.job.id),
                     &work.path,
                 );
                 hash_file(
                     hasher,
-                    &format!("repo:{canon}:pr:{pr}:wait:{idx}"),
+                    &format!("repo:{canon}:pr:{pr}:wait:{}", work.job.id),
                     &work.path.with_extension("wait"),
                 );
             }

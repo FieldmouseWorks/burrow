@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 pub(crate) use crate::watch_io::input_fingerprint;
 #[cfg(not(test))]
 use crate::watch_io::input_fingerprint;
-use crate::watch_io::{PriorNotices, read_optional, read_prior_notices, write_public_json};
+use crate::watch_io::{
+    PriorNotices, live_jobs, read_optional, read_prior_notices, write_public_json,
+};
 
 fn default_kick_handler() -> String {
     "conary-flow".to_owned()
@@ -794,14 +796,8 @@ fn wait_targets(
         (Stage::Fix, _) => {
             let live: Vec<String> = rec
                 .into_iter()
-                .flat_map(|r| {
-                    r.jobs
-                        .iter()
-                        .filter(|w| {
-                            !r.memory.retired_jobs.contains(&w.job.id) && w.job.state.live()
-                        })
-                        .map(|w| format!("flow-job:{repo}#{pr}:{}", w.job.id))
-                })
+                .flat_map(live_jobs)
+                .map(|w| format!("flow-job:{repo}#{pr}:{}", w.job.id))
                 .collect();
             if live.is_empty() {
                 vec![format!("fix:{repo}#{pr}")]

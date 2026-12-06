@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -10,8 +10,9 @@ use burrow_settings::landing::{Holding, Owner, Record};
 use burrow_settings::pipeline::{Level, seed};
 use conary_core::op::Repo;
 use conary_github::flow::{
-    Door, Level as PriorityLevel, Memory, Next, OwnerNotice, Pause, Record as FlowRecord, Request,
-    Scope, Stage, Step, Subject, Wait, WaitOn,
+    Door, Job, JobState, Level as PriorityLevel, Memory, Next, OwnerNotice, Pause,
+    Record as FlowRecord, Request, Revision, Scope, Stage, Step, Subject, Wait, WaitOn,
+    jobs::{Purpose, Sent, Work},
 };
 
 use crate::kick::{KickConfig, Outcome};
@@ -901,4 +902,103 @@ fn unreadable_flow_record_preserves_prior_owner_notices_and_fails_closed_if_unre
     let third = run_at(&fx.watch_cfg, NOW + 180).unwrap();
     assert!(!third.watch.items.contains_key("sam/app#12"));
     assert!(third.notices.notices.is_empty());
+}
+
+fn sample_work(id: &str, state: JobState, path: PathBuf) -> Work {
+    Work {
+        purpose: Purpose::Judge,
+        job: Job {
+            id: id.into(),
+            revision: Revision {
+                head: "head11".into(),
+                base: "main".into(),
+                description: String::new(),
+            },
+            state,
+            started: NOW - 1_000,
+            repeated: false,
+        },
+        path,
+        deadline: NOW + 1_000,
+        posted: false,
+        recipes: BTreeMap::new(),
+        tree: None,
+        slotless: false,
+        sized: None,
+        wait_cap: None,
+        handed: Vec::new(),
+        sent: Sent::default(),
+    }
+}
+
+#[test]
+fn completed_and_retired_flow_jobs_do_not_churn_watch_fingerprint() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let repo_dir = fx.repo_dir("sam/app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let done_job = repo_dir.join("11-1.job");
+    let retired_job = repo_dir.join("11-2.job");
+    let live_job = repo_dir.join("11-3.job");
+    fs::write(&done_job, r#"{"done":1}"#).unwrap();
+    fs::write(done_job.with_extension("wait"), r#"{"waited":1}"#).unwrap();
+    fs::write(&retired_job, r#"{"retired":1}"#).unwrap();
+    fs::write(retired_job.with_extension("wait"), r#"{"waited":1}"#).unwrap();
+    fs::write(&live_job, r#"{"live":1}"#).unwrap();
+
+    let mut rec = waiting_record(
+        "head11",
+        Stage::Fix,
+        Some(WaitOn::Steward),
+        "Waiting on fix",
+        NOW - 3_600,
+        NOW - 60,
+        false,
+    );
+    rec.jobs = vec![
+        sample_work("job-done", JobState::Done, done_job.clone()),
+        sample_work("job-retired", JobState::Running, retired_job.clone()),
+        sample_work("job-live", JobState::Running, live_job.clone()),
+    ];
+    rec.memory.retired_jobs.insert("job-retired".into());
+
+    fx.write_open("sam/app", NOW - 30, &[11]);
+    fx.write_pr("sam/app", 11, &rec);
+
+    // Mutating completed or retired job/wait files must not change the
+    // fingerprint or trigger a watch re-read.
+    let fp_before = crate::watch::input_fingerprint(&fx.watch_cfg);
+    let mut passes = 0usize;
+    let out = crate::watch::run_at_with_hook(&fx.watch_cfg, NOW, |pass| {
+        passes += 1;
+        if pass == 0 {
+            fs::write(&done_job, r#"{"done":2}"#).unwrap();
+            fs::write(done_job.with_extension("wait"), r#"{"waited":2}"#).unwrap();
+            fs::write(&retired_job, r#"{"retired":2}"#).unwrap();
+            fs::write(retired_job.with_extension("wait"), r#"{"waited":2}"#).unwrap();
+        }
+    })
+    .unwrap();
+    let fp_after_history = crate::watch::input_fingerprint(&fx.watch_cfg);
+    assert_eq!(fp_before, fp_after_history);
+    assert_eq!(passes, 1);
+    assert_eq!(
+        out.watch.items["sam/app#11"].wait_on,
+        vec!["flow-job:sam/app#11:job-live".to_owned()]
+    );
+
+    // Mutating the active live job file DOES change the fingerprint and re-reads.
+    let mut live_passes = 0usize;
+    crate::watch::run_at_with_hook(&fx.watch_cfg, NOW + 60, |pass| {
+        live_passes += 1;
+        if pass == 0 {
+            fs::write(&live_job, r#"{"live":2}"#).unwrap();
+        }
+    })
+    .unwrap();
+    assert_ne!(
+        fp_before,
+        crate::watch::input_fingerprint(&fx.watch_cfg),
+        "live job mutation must change input fingerprint"
+    );
+    assert_eq!(live_passes, 2);
 }
