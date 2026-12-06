@@ -611,6 +611,9 @@ let
       rust-clippy = craneLib.cargoClippy (common // {
         inherit cargoArtifacts;
         cargoClippyExtraArgs = "--all-targets -- -D warnings";
+        # A check's output says only that it passed: nothing builds on its
+        # target (checks/house-check-outputs.nix).
+        doInstallCargoArtifacts = false;
         passthru.testFiles = [ ];
       });
       # The packages leave out the tests cargoTests finds by reading the
@@ -654,6 +657,11 @@ let
     } // lib.optionalAttrs rustCfg.test {
       rust-test = craneLib.cargoTest (common // {
         inherit cargoArtifacts;
+        # Nor on this one's. Its target, every test program the workspace
+        # has, packs to GiBs, more than the build store takes in one
+        # upload: the base's pass never got there, and each negative run
+        # built and ran it again to tell that the base passes (#1730).
+        doInstallCargoArtifacts = false;
         nativeBuildInputs = rustCfg.nativeBuildInputs pkgs ++ rustCfg.testInputs pkgs;
         # It reads the whole directory, but runs only its packages' tests
         # and the fixtures beside them (lib/rust-test-files.nix).

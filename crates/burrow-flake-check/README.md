@@ -18,7 +18,10 @@ side for the rest of the run. The negative compares every check's
 derivation in its two trees from one evaluation of each tree, one tree after
 the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
 every check where that evaluation fails as a whole, is evaluated apart as
-above. A negative evaluation
+above. A batch of that evaluation that runs short of memory is split in
+two, and the negative tree is evaluated in the batches the base's ended in,
+rather than running short again where the base did (#1730).
+A negative evaluation
 failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
 That store gets each input that can be fetched, one by one, so an unrelated
 host's outage can't decide the PR (#1212); a second try that reaches for an
@@ -107,7 +110,10 @@ its run from being run again.
 The negative builds each check it judges on its own, once what the check is
 built from has built under that hour, with Nix's shorter `timeout`
 (`CHECK_SECONDS` in `src/negative.rs`, which says why that figure), and keeps its
-log to say why it failed: no check is built a second time. A check that
+log to say why it failed: no check is built a second time. While a failure
+is checked on the base, the other builds start no next step, and once the
+base is caught the builds still running are stopped, with all they
+started: nothing they find could change what the run says (#1730). A check that
 timed out there, where every build its log started was its own, is the new
 tests catching the base when the same check passes on the base and on the
 PR's head: a test that a wait ends waits forever on the code with that

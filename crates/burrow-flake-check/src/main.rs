@@ -126,9 +126,22 @@ struct Ended {
 /// long build is watched as it goes and its log kept whole. One that can't
 /// be written doesn't stop the other, or the command, which is always read
 /// to its end and waited for; then that's the error.
-fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
+fn tee(c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
+    tee_with(c, log, out, &|_| {}, &|_| {})
+}
+/// [`tee`], telling `started` the command's process once it runs, and
+/// `ended` once it has said all it will and before it's reaped, so its pid
+/// can't be another process's in between.
+fn tee_with(
+    mut c: Command,
+    log: &mut dyn Write,
+    out: &mut dyn Write,
+    started: &dyn Fn(u32),
+    ended: &dyn Fn(u32),
+) -> Result<Ended> {
     use std::io::BufRead;
     let mut child = c.stdout(Stdio::piped()).spawn()?;
+    started(child.id());
     let mut pipe = io::BufReader::new(child.stdout.take().ok_or_else(|| err("no pipe"))?);
     let (mut line, mut last) = (Vec::new(), Vec::new());
     let (mut unlogged, mut unshown) = (None, None);
@@ -148,6 +161,7 @@ fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended
         last.clone_from(&line);
     };
     drop(pipe);
+    ended(child.id());
     let status = child.wait()?;
     read?;
     if let Some(e) = unlogged {

@@ -147,6 +147,9 @@ impl Gate {
       case $a in /nix/store/*) {real_bin}/nix-store --check-validity "${{a%^*}}" || exit 1 ;; esac
     done
     [ -z "$BUILD_FAIL" ] || case "$*" in *"$BUILD_FAIL"*) exit 1 ;; esac
+    # One naming BUILD_HANG goes on as a VM test can, for half an hour on
+    # a runner, here four minutes, until it's stopped.
+    [ -z "$BUILD_HANG" ] || case "$*" in *"$BUILD_HANG"*) sleep 240; exit 1 ;; esac
     # Or, for each derivation it's given, when one in its closure holds, as
     # nix's compact JSON, one of BUILD_FAIL_TEXT, or BUILD_SIGNAL_TEXT (its
     # builder killed), or BUILD_TIMEOUT_TEXT (its builder never ending), or

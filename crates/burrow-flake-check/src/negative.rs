@@ -6,9 +6,12 @@ pub(crate) mod classify;
 mod removal;
 #[path = "schedule.rs"]
 mod schedule;
+#[path = "siblings.rs"]
+mod siblings;
 #[path = "whole.rs"]
 mod whole;
 use removal::{Change, Names};
+use siblings::Siblings;
 // Go's and Rust's sibling files (`foo_test.go`, `foo_tests.rs`) use the
 // suffix pattern globally; other suffix-named tests count when they live
 // under one of the test-directory patterns.
@@ -260,32 +263,65 @@ enum Alone {
     Failed(Vec<u8>),
     /// What it's built from didn't build, or can't be told.
     Unsure,
+    /// A catch was confirmed elsewhere before it finished: it says nothing.
+    Stopped,
 }
 impl Negative {
+    /// A check built on its own, by the run itself (to verify a catch, or
+    /// a tree a removal makes): nothing else stops it.
+    fn alone(&self, drv: &str, roots: &Path) -> Result<Alone> {
+        self.alone_among(drv, roots, &Siblings::default(), &|| true)
+    }
     /// A check built on its own: what it's built from first, under the
     /// gate's limits (a cold dependency can be slow), once more if that
-    /// fails, as a flaky one can; then the check alone, in a child given
-    /// [`CHECK_SECONDS`], its log kept to say why it failed.
-    fn alone(&self, drv: &str, roots: &Path) -> Result<Alone> {
+    /// fails, as a flaky one can; then the check alone, given
+    /// [`CHECK_SECONDS`], its log kept to say why it failed. Each is the
+    /// exact shared builder, heavy's wrapper included, in a child among
+    /// `siblings`, so a catch confirmed elsewhere stops it; and none starts
+    /// until `go_on` says it may: not while a caught failure is verified,
+    /// nor once one is confirmed.
+    fn alone_among(
+        &self,
+        drv: &str,
+        roots: &Path,
+        siblings: &Siblings,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Alone> {
         let Ok(deps) = classify::inputs(drv) else {
             println!("can't tell what {drv} is built from");
             return Ok(Alone::Unsure);
         };
-        if !build::checks(None, &deps, roots)? && !build::checks(None, &deps, roots)? {
+        let build = |targets: &[String], limit: &str, log: &mut dyn Write| -> Result<bool> {
+            let mut args = vec!["--build", s(roots)];
+            args.extend(targets.iter().map(String::as_str));
+            let mut c = merged(s(&env::current_exe()?), &args);
+            c.env("NIX_CONFIG", format!("{}{limit}", builds::nix_config()));
+            Ok(siblings.tee(c, log, &mut io::stdout())?.code == 0)
+        };
+        let mut built = deps.is_empty();
+        for _ in 0..2 {
+            if built {
+                break;
+            }
+            if !go_on() {
+                return Ok(Alone::Stopped);
+            }
+            built = build(&deps, "", &mut io::sink())?;
+        }
+        if !built {
+            // A build stopped by a catch confirmed elsewhere says nothing.
+            if !go_on() {
+                return Ok(Alone::Stopped);
+            }
             println!("what {drv} is built from didn't build, so it can't tell");
             return Ok(Alone::Unsure);
         }
-        // The exact shared builder, heavy's wrapper included, in a child.
-        let mut c = merged(
-            s(&env::current_exe()?),
-            &["--build", s(roots), &format!("{drv}^*")],
-        );
-        c.env(
-            "NIX_CONFIG",
-            format!("{}\ntimeout = {CHECK_SECONDS}", builds::nix_config()),
-        );
+        if !go_on() {
+            return Ok(Alone::Stopped);
+        }
         let mut log = Vec::new();
-        Ok(if tee(c, &mut log, &mut io::stdout())?.code == 0 {
+        let limit = format!("\ntimeout = {CHECK_SECONDS}");
+        Ok(if build(&[format!("{drv}^*")], &limit, &mut log)? {
             Alone::Passed
         } else {
             Alone::Failed(log)
@@ -464,17 +500,19 @@ impl Negative {
         // Check builds run after eval; start with a fresh memory limit instead
         // of inheriting any concurrency throttling from eval-apart.
         let build_side = memory::side();
+        let siblings = Siblings::default();
         schedule::run(
             targets,
             &build_side,
-            |t| {
-                let res = self.alone(&t.drv, roots)?;
+            |t, go_on| {
+                let res = self.alone_among(&t.drv, roots, &siblings, go_on)?;
                 if matches!(res, Alone::Passed) {
                     println!("{} built: it passes", t.drv);
                 }
                 Ok(res)
             },
             |t, log, slot| self.caught(t, log, slot),
+            || siblings.stop(),
         )
     }
 }

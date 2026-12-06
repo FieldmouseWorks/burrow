@@ -199,3 +199,99 @@ fn negative_stops_building_remaining_checks_after_first_confirmed_catch() {
         "{builds:?}"
     );
 }
+
+/// A build still going when the new tests are caught failing on the old
+/// code is stopped: nothing it finds changes what the run says, and a VM
+/// test can hold the runner half an hour (#1730). The check's own build or
+/// what it's built from, each a child of the run's.
+#[test]
+fn a_build_still_going_when_the_base_is_caught_is_stopped() {
+    for hangs in [
+        r#"drv "hangs" [ (copy ./lib.txt) (copy ./tests) ]"#,
+        r#"drv "a" [ (copy ./lib.txt) (copy ./tests) (drv "hangs" [ ]) ]"#,
+    ] {
+        stopped_after_a_catch(hangs);
+    }
+}
+
+fn stopped_after_a_catch(hangs: &str) {
+    let r = Repo::new();
+    let system = &r.g.system;
+    crate::harness::write(
+        &r.origin.join("flake.nix"),
+        &format!(
+            r#"{{
+  outputs = {{ self }}:
+    let
+      system = "{system}";
+      drv = name: deps: derivation {{ inherit name system; builder = "/bin/sh"; args = [ "-c" "echo ${{toString deps}} > $out" ]; }};
+      copy = path: builtins.path {{ inherit path; name = baseNameOf path; }};
+      want = if builtins.pathExists ./tests/want.txt then builtins.readFile ./tests/want.txt else "nothing";
+    in
+    {{
+      checks.${{system}} = {{
+        a_hangs = {hangs};
+        b_fast = derivation {{
+          name = "b-fast";
+          inherit system want;
+          builder = "/bin/sh";
+          args = [ "-c" "echo ${{toString [ (copy ./lib.txt) (copy ./tests) ]}} > $out" ];
+        }};
+      }};
+    }};
+}}"#
+        ),
+    );
+    r.g.s.git(&r.origin, &["commit", "-qam", "one that hangs"]);
+    let head = r.pr(
+        "real",
+        &[("lib.txt", Some("2\n")), ("tests/want.txt", Some("2\n"))],
+    );
+    // Room for both side by side, whatever this machine's evaluations
+    // have learned to hold: a peak learned, as an unseen one runs one at a
+    // time to learn it.
+    let state = r.g.s.mkdtemp();
+    let peak: i128 = 4 << 30;
+    crate::harness::write(
+        &state.join("peaks.json"),
+        &serde_json::json!({ "peaks": { "a-build-still-going:apart":
+            { "recent": [peak], "max": peak, "updated_ms": 1 } } })
+        .to_string(),
+    );
+    let meminfo = r.g.s.mkdtemp().join("meminfo");
+    crate::harness::write(
+        &meminfo,
+        "MemTotal:       67108864 kB\nMemAvailable:   67108864 kB\n",
+    );
+    let started = std::time::Instant::now();
+    let ran = r.run_with(
+        &head,
+        "",
+        &[
+            ("BUILD_FAIL_TEXT", WANTS_2),
+            ("BUILD_HANG", "-hangs.drv"),
+            ("BURROW_EVAL_STATE_DIR", state.to_str().unwrap()),
+            ("BURROW_EVAL_KEY", "a-build-still-going"),
+            ("MEMINFO", meminfo.to_str().unwrap()),
+        ],
+    );
+    let took = started.elapsed();
+    assert_eq!(ran.code, 0, "{hangs}\n{}", ran.out);
+    assert_eq!(ran.result(), "fail", "{hangs}\n{}", ran.out);
+    assert_eq!(
+        ran.list("tests"),
+        ["tests/want.txt"],
+        "{hangs}\n{}",
+        ran.out
+    );
+    assert!(
+        ran.list("checks").contains(&"b_fast"),
+        "{hangs}\n{}",
+        ran.out
+    );
+    assert!(
+        took < std::time::Duration::from_secs(120),
+        "{hangs}: the run waited {took:?} on a build that can't change it:\n{}",
+        ran.out
+    );
+}
