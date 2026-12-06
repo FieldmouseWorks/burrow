@@ -6,9 +6,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::rust::{enclosing_fn_has_role, find_fn_params, slice_contains_engine_fallback_value};
+use super::rust::{
+    enclosing_fn_has_role, enclosing_fn_name, find_fn_params, slice_contains_engine_fallback_value,
+};
 use super::rust_expr::{
-    call_helper_matches, eval_structured, rhs_calls_role_helper, strip_expr_wrappers,
+    call_helper_matches, eval_structured, rhs_has_role_or_str_dispatch, strip_expr_wrappers,
     unwrap_from_call, unwrap_named_call,
 };
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
@@ -247,7 +249,7 @@ pub(crate) fn check_effort_and_model_pins(path: &str, tokens: &[Tok], out: &mut 
             } else if is_engine_name
                 && !is_direct_role_conditional(rhs)
                 && (enclosing_fn_has_role(tokens, i)
-                    || rhs_calls_role_helper(tokens, rhs_start, rhs, &mut Vec::new(), 0))
+                    || rhs_has_role_or_str_dispatch(tokens, rhs_start, rhs, &mut Vec::new(), 0))
                 && rhs_pins_engine(tokens, rhs_start, rhs, &mut visited, 0)
             {
                 out.push(Finding {
@@ -260,6 +262,9 @@ pub(crate) fn check_effort_and_model_pins(path: &str, tokens: &[Tok], out: &mut 
         }
 
         if let Some((unwrap_line, args_start, args)) = trailing_unwrap_or(tokens, i + 1) {
+            if is_display_dash_in_format_macro(tokens, i, args) {
+                continue;
+            }
             let mut visited = Vec::new();
             if is_effort_name && rhs_pins_effort(tokens, args_start, args, &mut visited, 0) {
                 out.push(Finding {
@@ -557,7 +562,7 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
         .expect("effort flag regex compiles")
     });
     static MODEL_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"--model=([A-Za-z0-9._:@/-]+)").expect("model flag regex compiles")
+        Regex::new(r"--model(?:=|\s+)([A-Za-z0-9._:@/-]+)").expect("model flag regex compiles")
     });
 
     for (i, tok) in tokens.iter().enumerate() {
@@ -565,7 +570,11 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
             continue;
         };
         for cap in EFFORT_FLAG_RE.captures_iter(s) {
-            if !is_value_placeholder(&cap[1]) && !is_cli_usage_metavar(&cap[1]) {
+            let matched = cap.get(0).map_or("", |m| m.as_str());
+            let usage_metavar = !matched.contains('=')
+                && is_cli_usage_metavar(&cap[1])
+                && is_usage_text_context(tokens, i, s);
+            if !is_value_placeholder(&cap[1]) && !usage_metavar {
                 out.push(Finding {
                     path: path.to_owned(),
                     line: tok.line,
@@ -574,16 +583,19 @@ pub(crate) fn check_cli_and_env_pins(path: &str, tokens: &[Tok], out: &mut Vec<F
                 });
             }
         }
-        if let Some(cap) = MODEL_FLAG_RE.captures(s)
-            && !is_value_placeholder(&cap[1])
-            && !is_cli_usage_metavar(&cap[1])
-        {
-            out.push(Finding {
-                path: path.to_owned(),
-                line: tok.line,
-                kind: Kind::HardcodedModelPin,
-                detail: "hardcoded --model flag value in Rust code".into(),
-            });
+        for cap in MODEL_FLAG_RE.captures_iter(s) {
+            let matched = cap.get(0).map_or("", |m| m.as_str());
+            let usage_metavar = !matched.contains('=')
+                && is_cli_usage_metavar(&cap[1])
+                && is_usage_text_context(tokens, i, s);
+            if !is_value_placeholder(&cap[1]) && !usage_metavar {
+                out.push(Finding {
+                    path: path.to_owned(),
+                    line: tok.line,
+                    kind: Kind::HardcodedModelPin,
+                    detail: "hardcoded `--model` flag value in Rust code".into(),
+                });
+            }
         }
         if s == "--effort" && next_arg_pins_value(tokens, i) {
             out.push(Finding {
@@ -638,4 +650,129 @@ fn next_arg_pins_value(tokens: &[Tok], flag_idx: usize) -> bool {
     let arg_slice = rhs_preview(&tokens[val_start..]);
     let mut visited = Vec::new();
     rhs_pins_model(tokens, val_start, arg_slice, &mut visited, 0)
+}
+
+fn is_display_dash_in_format_macro(tokens: &[Tok], pos: usize, args: &[Tok]) -> bool {
+    if args.len() != 1 || args[0].as_str() != Some("-") {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut j = pos;
+    while j > 0 {
+        j -= 1;
+        match tokens[j].kind {
+            TokKind::Punct(')' | ']' | '}') => depth += 1,
+            TokKind::Punct('(' | '[' | '{') => {
+                if depth == 0 {
+                    if j >= 2
+                        && tokens[j - 1].is_punct('!')
+                        && tokens[j - 2].as_ident().is_some_and(|m| {
+                            matches!(
+                                m,
+                                "format"
+                                    | "write"
+                                    | "writeln"
+                                    | "print"
+                                    | "println"
+                                    | "eprint"
+                                    | "eprintln"
+                            )
+                        })
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                depth -= 1;
+            }
+            TokKind::Punct(';') if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_usage_text_context(tokens: &[Tok], str_idx: usize, text: &str) -> bool {
+    if is_inside_command_arg_call(tokens, str_idx) {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("Usage:") || trimmed.starts_with("usage:") {
+        return true;
+    }
+    if enclosing_fn_name(tokens, str_idx).is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("help") || lower.contains("usage")
+    }) {
+        return true;
+    }
+    // Check if this string is the value of a `const`/`static` named `*USAGE*`/`*HELP*`.
+    let mut j = str_idx;
+    while j > 0 {
+        j -= 1;
+        if tokens[j].is_punct(';') || tokens[j].is_punct('{') || tokens[j].is_punct('}') {
+            break;
+        }
+        if (tokens[j].is_ident("const") || tokens[j].is_ident("static"))
+            && tokens.get(j + 1).and_then(Tok::as_ident).is_some_and(|n| {
+                let upper = n.to_ascii_uppercase();
+                upper.contains("USAGE") || upper.contains("HELP")
+            })
+        {
+            return true;
+        }
+    }
+    // Check if this string is a direct argument to an error/help constructor
+    // (`Fail::new(...)`, `Err(...)`, `eprintln!(...)`, `println!(...)`).
+    let mut depth = 0usize;
+    let mut k = str_idx;
+    while k > 0 {
+        k -= 1;
+        match tokens[k].kind {
+            TokKind::Punct(')' | ']' | '}') => depth += 1,
+            TokKind::Punct('(' | '[' | '{') => {
+                if depth == 0 {
+                    let is_err_or_help = (k >= 1 && tokens[k - 1].is_ident("Err"))
+                        || (k >= 2
+                            && tokens[k - 1].is_punct('!')
+                            && tokens[k - 2]
+                                .as_ident()
+                                .is_some_and(|m| matches!(m, "eprintln" | "println")))
+                        || (k >= 3
+                            && tokens[k - 1].is_ident("new")
+                            && tokens[k - 2].kind == TokKind::ColonColon
+                            && tokens[k - 3].is_ident("Fail"));
+                    return is_err_or_help;
+                }
+                depth -= 1;
+            }
+            TokKind::Punct(';') if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_inside_command_arg_call(tokens: &[Tok], str_idx: usize) -> bool {
+    let mut depth = 0usize;
+    let mut k = str_idx;
+    while k > 0 {
+        k -= 1;
+        match tokens[k].kind {
+            TokKind::Punct(')' | ']' | '}') => depth += 1,
+            TokKind::Punct('(' | '[' | '{') => {
+                if depth == 0 {
+                    return k >= 2
+                        && tokens[k - 2].is_punct('.')
+                        && tokens[k - 1]
+                            .as_ident()
+                            .is_some_and(|m| matches!(m, "arg" | "args" | "env"));
+                }
+                depth -= 1;
+            }
+            TokKind::Punct(';') if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
 }

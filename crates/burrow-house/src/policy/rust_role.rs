@@ -2,6 +2,7 @@
 //! `burrow-house role-policy` analysis, independent of local variable naming.
 
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
+use crate::policy::is_valid_engine_name;
 
 pub(crate) fn is_role_ident(name: &str) -> bool {
     matches!(name, "role" | "role_name" | "role_key")
@@ -423,6 +424,139 @@ pub(crate) fn match_arms_map_nonmatching_engine_enum(body: &[Tok]) -> bool {
         }
     }
     saw_str_pat && has_nonmatching_enum
+}
+
+pub(crate) fn extract_returned_engine_str(mut slice: &[Tok]) -> Option<&str> {
+    while slice.len() >= 2
+        && slice.first().is_some_and(|t| t.is_punct('{'))
+        && slice.last().is_some_and(|t| t.is_punct('}'))
+        && find_matching(slice, 0, '{', '}') == Some(slice.len() - 1)
+    {
+        slice = &slice[1..slice.len() - 1];
+    }
+    while slice.last().is_some_and(|t| t.is_punct(';')) {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.first().is_some_and(|t| t.is_ident("return")) {
+        slice = &slice[1..];
+    }
+    let val = slice
+        .first()
+        .and_then(Tok::as_str)
+        .or_else(|| {
+            (slice.len() >= 3
+                && slice[0]
+                    .as_ident()
+                    .is_some_and(|id| matches!(id, "Some" | "Ok"))
+                && slice[1].is_punct('('))
+            .then(|| slice[2].as_str())
+            .flatten()
+        })
+        .or_else(|| {
+            (slice.len() >= 5
+                && slice[0].as_ident().is_some()
+                && slice[1].kind == TokKind::ColonColon
+                && slice[2]
+                    .as_ident()
+                    .is_some_and(|id| matches!(id, "from" | "Borrowed" | "Owned"))
+                && slice[3].is_punct('('))
+            .then(|| slice[4].as_str())
+            .flatten()
+        })?;
+    is_valid_engine_name(val).then_some(val)
+}
+
+pub(crate) fn slice_assigns_nonmatching_engine_str(slice: &[Tok], excluded: &[&str]) -> bool {
+    for (i, tok) in slice.iter().enumerate() {
+        if !tok.is_ident("engine") {
+            continue;
+        }
+        if slice
+            .get(i + 1)
+            .is_some_and(|op| op.is_punct('=') || op.is_punct(':'))
+        {
+            let rhs = &slice[i + 2..];
+            if let Some(val) = extract_returned_engine_str(rhs)
+                && !excluded.contains(&val)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn match_arms_map_str_to_engine_str(body: &[Tok], strong_engine_ctx: bool) -> bool {
+    let mut depth = 0usize;
+    let mut pat_start = 0usize;
+    let mut saw_str_pat = false;
+    let mut has_engine_str = false;
+    let mut i = 0;
+    while i < body.len() {
+        match body[i].kind {
+            TokKind::Punct('(' | '{' | '[') => {
+                depth += 1;
+                i += 1;
+            }
+            TokKind::Punct(')' | '}' | ']') => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            TokKind::FatArrow if depth == 0 => {
+                let pat = &body[pat_start..i];
+                let pat_strs: Vec<&str> = pat.iter().filter_map(Tok::as_str).collect();
+                if !pat_strs.is_empty() {
+                    saw_str_pat = true;
+                }
+                let rhs_start = i + 1;
+                let rhs_end = arm_rhs_end(body, rhs_start);
+                let rhs = &body[rhs_start..rhs_end];
+                if (strong_engine_ctx
+                    && extract_returned_engine_str(rhs).is_some_and(|v| !pat_strs.contains(&v)))
+                    || slice_assigns_nonmatching_engine_str(rhs, &pat_strs)
+                {
+                    has_engine_str = true;
+                }
+                i = if body.get(rhs_end).is_some_and(|t| t.is_punct(',')) {
+                    rhs_end + 1
+                } else {
+                    rhs_end
+                };
+                pat_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    saw_str_pat && has_engine_str
+}
+
+pub(crate) fn slice_has_str_dispatch(slice: &[Tok]) -> bool {
+    for (i, tok) in slice.iter().enumerate() {
+        if tok.is_ident("if")
+            && let Some(open) = find_top_level_punct(slice, i + 1, '{', &[(';')])
+        {
+            let cond = &slice[i + 1..open];
+            if condition_matches_role_literal(cond)
+                || cond_compares_non_policy_to_known_role(cond)
+                || cond_compares_non_policy_to_any_str(cond).is_some()
+            {
+                return true;
+            }
+        } else if tok.is_ident("match")
+            && let Some(open) = find_top_level_punct(slice, i + 1, '{', &[(';')])
+            && let Some(close) = find_matching(slice, open, '{', '}')
+        {
+            let scrutinee = &slice[i + 1..open];
+            let mbody = &slice[open + 1..close];
+            if !scrutinee_is_policy_value(scrutinee)
+                && (match_arms_have_string_pattern(mbody)
+                    || match_arms_have_known_role_pattern(mbody))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn body_branches_on_role(body: &[Tok]) -> bool {

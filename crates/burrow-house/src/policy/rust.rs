@@ -10,10 +10,12 @@ use super::rust_pins::{
 };
 use super::rust_role::{
     body_branches_on_role, cond_compares_non_policy_to_any_str,
-    cond_compares_non_policy_to_known_role, condition_matches_role_literal, is_parser_fn,
-    is_role_ident, is_role_scrutinee, match_arms_have_known_role_pattern,
-    match_arms_have_string_pattern, match_arms_map_nonmatching_engine_enum,
-    scrutinee_is_policy_value, slice_has_nonmatching_engine_enum,
+    cond_compares_non_policy_to_known_role, condition_matches_role_literal,
+    extract_returned_engine_str, is_parser_fn, is_role_ident, is_role_scrutinee,
+    match_arms_have_known_role_pattern, match_arms_have_string_pattern,
+    match_arms_map_nonmatching_engine_enum, match_arms_map_str_to_engine_str,
+    scrutinee_is_policy_value, slice_assigns_nonmatching_engine_str,
+    slice_has_nonmatching_engine_enum,
 };
 use crate::policy::{
     Finding, Kind, contains_model_id, is_engine_placeholder, is_settings_schema,
@@ -84,10 +86,20 @@ fn check_if_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Finding
     let role_cond =
         condition_matches_role_literal(cond) || cond_compares_non_policy_to_known_role(cond);
     if !role_cond {
+        let strong_engine_ctx = is_strong_engine_ctx(tokens, start, fn_name);
         if let Some(compared_lit) = cond_compares_non_policy_to_any_str(cond)
             && (slice_has_nonmatching_engine_enum(body, compared_lit)
                 || else_body
-                    .is_some_and(|(_, eb)| slice_has_nonmatching_engine_enum(eb, compared_lit)))
+                    .is_some_and(|(_, eb)| slice_has_nonmatching_engine_enum(eb, compared_lit))
+                || slice_assigns_nonmatching_engine_str(body, &[compared_lit])
+                || else_body.is_some_and(|(_, eb)| {
+                    slice_assigns_nonmatching_engine_str(eb, &[compared_lit])
+                })
+                || (strong_engine_ctx
+                    && (extract_returned_engine_str(body).is_some_and(|v| v != compared_lit)
+                        || else_body.is_some_and(|(_, eb)| {
+                            extract_returned_engine_str(eb).is_some_and(|v| v != compared_lit)
+                        }))))
         {
             out.push(Finding {
                 path: path.to_owned(),
@@ -153,7 +165,9 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
         && (match_arms_have_string_pattern(body) || match_arms_have_known_role_pattern(body)))
         || match_arms_have_known_role_pattern(body);
     let maps_engine_enum = match_arms_map_nonmatching_engine_enum(body);
-    if !is_role_match && !maps_engine_enum {
+    let maps_engine_str =
+        match_arms_map_str_to_engine_str(body, is_strong_engine_ctx(tokens, start, fn_name));
+    if !is_role_match && !maps_engine_enum && !maps_engine_str {
         return;
     }
     let line = tokens[start].line;
@@ -176,6 +190,7 @@ fn check_match_role(path: &str, tokens: &[Tok], start: usize, out: &mut Vec<Find
                     .into(),
         });
     } else if maps_engine_enum
+        || maps_engine_str
         || block_selects_engine(tokens, open_brace + 1, body, engine_ctx, &mut visited, 0)
     {
         out.push(Finding {
@@ -311,7 +326,7 @@ fn assigned_to_ident_containing(tokens: &[Tok], expr_start: usize, needle: &str)
         })
 }
 
-fn enclosing_fn_name(tokens: &[Tok], pos: usize) -> Option<&str> {
+pub(crate) fn enclosing_fn_name(tokens: &[Tok], pos: usize) -> Option<&str> {
     let mut found = None;
     let mut i = 0;
     while i < pos {
@@ -443,6 +458,14 @@ pub(crate) fn find_fn_params(tokens: &[Tok], start: usize) -> Option<(usize, usi
     }
     let close = find_matching(tokens, i, '(', ')')?;
     Some((i, close))
+}
+
+fn is_strong_engine_ctx(tokens: &[Tok], pos: usize, fn_name: Option<&str>) -> bool {
+    assigned_to_ident_containing(tokens, pos, "engine")
+        || fn_name.is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("engine") || lower.contains("route")
+        })
 }
 
 pub(crate) fn enclosing_fn_has_role(tokens: &[Tok], pos: usize) -> bool {

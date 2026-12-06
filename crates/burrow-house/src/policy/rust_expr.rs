@@ -4,7 +4,7 @@
 use super::rust::{find_fn_params, params_have_role};
 use super::rust_lex::{Tok, TokKind, find_matching, find_top_level_punct};
 use super::rust_pins::{resolve_binding, single_ident_or_converted};
-use super::rust_role::body_branches_on_role;
+use super::rust_role::slice_has_str_dispatch;
 
 pub(crate) type RhsPred = for<'a> fn(&'a [Tok], usize, &'a [Tok], &mut Vec<&'a str>, usize) -> bool;
 
@@ -537,10 +537,10 @@ pub(crate) fn call_helper_matches<'a>(
     matched
 }
 
-/// Whether `rhs` (directly, via a local binding, or through a control-flow
-/// wrapper) invokes a local helper function whose signature accepts a role
-/// parameter (`role` / `role_name` / `role_key`).
-pub(crate) fn rhs_calls_role_helper<'a>(
+/// Whether `rhs` (directly, via a local binding, or through a local helper call)
+/// dispatches on a role parameter or compares/matches a non-policy value against
+/// string literals (including custom role keys).
+pub(crate) fn rhs_has_role_or_str_dispatch<'a>(
     tokens: &'a [Tok],
     rhs_start: usize,
     rhs: &'a [Tok],
@@ -551,25 +551,28 @@ pub(crate) fn rhs_calls_role_helper<'a>(
         return false;
     }
     let (rhs_start, rhs) = strip_expr_wrappers(rhs_start, rhs);
+    if slice_has_str_dispatch(rhs) {
+        return true;
+    }
     if let Some(res) = eval_structured(
         tokens,
         rhs_start,
         rhs,
         visited,
         depth,
-        rhs_calls_role_helper,
+        rhs_has_role_or_str_dispatch,
     ) {
         return res;
     }
     if let Some((inner_start, inner)) = unwrap_named_call(rhs_start, rhs, &["Some"]) {
-        return rhs_calls_role_helper(tokens, inner_start, inner, visited, depth + 1);
+        return rhs_has_role_or_str_dispatch(tokens, inner_start, inner, visited, depth + 1);
     }
     if let Some(id) = single_ident_or_converted(rhs)
         && !visited.contains(&id)
         && let Some((b_start, bound)) = resolve_binding(tokens, rhs_start, id)
     {
         visited.push(id);
-        let found = rhs_calls_role_helper(tokens, b_start, bound, visited, depth + 1);
+        let found = rhs_has_role_or_str_dispatch(tokens, b_start, bound, visited, depth + 1);
         visited.pop();
         return found;
     }
@@ -577,12 +580,19 @@ pub(crate) fn rhs_calls_role_helper<'a>(
         && !visited.contains(&name)
     {
         let bodies = resolve_local_fn_bodies(tokens, name);
-        if bodies.iter().any(|(_, _, has_role)| *has_role) {
+        if bodies.iter().any(|(_, _, has_dispatch)| *has_dispatch) {
             return true;
         }
         visited.push(name);
         let found = bodies.into_iter().any(|(bs, b, _)| {
-            block_expr_matches(tokens, bs, b, visited, depth + 1, rhs_calls_role_helper)
+            block_expr_matches(
+                tokens,
+                bs,
+                b,
+                visited,
+                depth + 1,
+                rhs_has_role_or_str_dispatch,
+            )
         });
         visited.pop();
         return found;
@@ -684,8 +694,9 @@ pub(crate) fn resolve_local_fn_bodies<'a>(
             && let Some(bc) = find_matching(tokens, bo, '{', '}')
         {
             let body = &tokens[bo + 1..bc];
-            let has_role = params_have_role(&tokens[po + 1..pc]) || body_branches_on_role(body);
-            out.push((bo + 1, body, has_role));
+            let has_dispatch =
+                params_have_role(&tokens[po + 1..pc]) || slice_has_str_dispatch(body);
+            out.push((bo + 1, body, has_dispatch));
         }
         i += 1;
     }

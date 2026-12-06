@@ -20,8 +20,7 @@ use super::nix_lex::{
     InterpPart, Tok, TokKind, find_matching, find_matching_let_in, find_top_level_semi, tokenize,
 };
 use crate::policy::{
-    Finding, Kind, contains_model_id, is_cli_usage_metavar, is_engine_placeholder,
-    is_value_placeholder,
+    Finding, Kind, contains_model_id, is_engine_placeholder, is_value_placeholder,
 };
 
 #[derive(Clone, Debug)]
@@ -690,7 +689,7 @@ fn check_string_flags<'a>(
 
     let check = |line: usize, s: &str, out: &mut Vec<Finding>| {
         for cap in EFFORT_STR_RE.captures_iter(s) {
-            if !is_value_placeholder(&cap[1]) && !is_cli_usage_metavar(&cap[1]) {
+            if !is_value_placeholder(&cap[1]) {
                 let offset = cap.get(0).map_or(0, |m| m.start());
                 let cap_line = line + s[..offset].bytes().filter(|b| *b == b'\n').count();
                 out.push(Finding {
@@ -702,14 +701,14 @@ fn check_string_flags<'a>(
             }
         }
         for cap in MODEL_STR_RE.captures_iter(s) {
-            if !is_value_placeholder(&cap[1]) && !is_cli_usage_metavar(&cap[1]) {
+            if !is_value_placeholder(&cap[1]) {
                 let offset = cap.get(0).map_or(0, |m| m.start());
                 let cap_line = line + s[..offset].bytes().filter(|b| *b == b'\n').count();
                 out.push(Finding {
                     path: path.to_owned(),
                     line: cap_line,
                     kind: Kind::HardcodedModelPin,
-                    detail: "hardcoded --model value inside Nix string".into(),
+                    detail: "hardcoded `--model` value inside Nix string".into(),
                 });
             }
         }
@@ -757,7 +756,7 @@ fn check_interp_flag_expr<'a>(
     } else if model_re.is_match(prefix_seg) {
         (
             Kind::HardcodedModelPin,
-            "hardcoded --model value inside Nix string",
+            "hardcoded `--model` value inside Nix string",
         )
     } else {
         return;

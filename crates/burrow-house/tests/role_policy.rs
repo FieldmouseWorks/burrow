@@ -1763,3 +1763,200 @@ fn help() -> &'static str {
 "#;
     assert_eq!(policy::check_rust("src/help.rs", usage_src), vec![]);
 }
+
+/// Regression: custom-role `match`/`if` routing to arbitrary engine-name strings
+/// (standalone or via neutrally-named helpers) must be rejected.
+#[test]
+fn rejects_custom_role_engine_string_routes_and_helpers() {
+    let standalone_route = r#"
+pub fn route(task: &str) -> &'static str {
+    match task {
+        "release-manager" => "local-provider",
+        _ => "other",
+    }
+}
+"#;
+    let f1 = policy::check_rust("src/route.rs", standalone_route);
+    assert!(
+        f1.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected standalone custom-role route match to fail, got: {f1:?}"
+    );
+
+    let standalone_if = r#"
+pub fn route_if(task: &str) -> String {
+    if task == "release-manager" {
+        String::from("local-provider")
+    } else {
+        String::from("other")
+    }
+}
+"#;
+    let f2 = policy::check_rust("src/route_if.rs", standalone_if);
+    assert!(
+        f2.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected standalone custom-role route if to fail, got: {f2:?}"
+    );
+
+    let neutral_helper = r#"
+fn pick_label(task: &str) -> &'static str {
+    match task {
+        "release-manager" => "local-provider",
+        _ => "other",
+    }
+}
+fn assign(task: &str, choice: &mut Choice) {
+    choice.engine = pick_label(task).into();
+}
+fn build(task: &str) -> Choice {
+    Choice { engine: pick_label(task).into() }
+}
+"#;
+    let f3 = policy::check_rust("src/helper.rs", neutral_helper);
+    assert_eq!(
+        f3.iter()
+            .filter(|x| x.kind == Kind::RoleEngineOverride)
+            .count(),
+        2,
+        "expected both neutral-helper engine assignments to fail, got: {f3:?}"
+    );
+
+    let inline_arm_assign = r#"
+fn assign(task: &str, choice: &mut Choice) {
+    match task {
+        "release-manager" => choice.engine = "local-provider".into(),
+        _ => {}
+    }
+}
+"#;
+    let f4 = policy::check_rust("src/inline.rs", inline_arm_assign);
+    assert!(
+        f4.iter().any(|x| x.kind == Kind::RoleEngineOverride),
+        "expected inline arm engine assignment to fail, got: {f4:?}"
+    );
+
+    let parser_ok = r#"
+fn parse_label(raw: &str) -> &'static str {
+    match raw {
+        "local-provider" => "local-provider",
+        _ => "other",
+    }
+}
+"#;
+    assert_eq!(policy::check_rust("src/parser.rs", parser_ok), vec![]);
+}
+
+/// Regression: dash-prefixed labels accepted by `burrow_settings::roles::plain`
+/// (such as `"--budget"`, `"--fast"`, and `"-"`) must never be exempted as placeholders.
+#[test]
+fn rejects_dash_prefixed_plain_policy_labels_in_nix_and_rust() {
+    let nix_src = r#"
+{ ... }: {
+  burrow.claude.effort = "--budget";
+  burrow.engines.antigravity.defaultEffort = "-";
+  burrow.engines.antigravity.defaultModel = "--fast";
+}
+"#;
+    let nf = policy::check_nix("modules/dash_labels.nix", nix_src);
+    assert_eq!(
+        nf.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected both dash-prefixed Nix effort pins to fail, got: {nf:?}"
+    );
+    assert!(
+        nf.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected dash-prefixed Nix model pin to fail, got: {nf:?}"
+    );
+
+    let rust_src = r#"
+fn apply(choice: &mut Choice) {
+    choice.effort = Some("--budget".into());
+    choice.effort = Some("-".into());
+    choice.model = Some("--fast".into());
+}
+"#;
+    let rf = policy::check_rust("src/dash_labels.rs", rust_src);
+    assert_eq!(
+        rf.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected both dash-prefixed Rust effort pins to fail, got: {rf:?}"
+    );
+    assert!(
+        rf.iter().any(|x| x.kind == Kind::HardcodedModelPin),
+        "expected dash-prefixed Rust model pin to fail, got: {rf:?}"
+    );
+
+    // Display formatting fallback `unwrap_or("-")` inside `format!` stays clean.
+    let display_ok = r#"
+fn summary(model: Option<String>, effort: Option<String>) -> String {
+    format!("model={} effort={}", model.as_deref().unwrap_or("-"), effort.as_deref().unwrap_or("-"))
+}
+"#;
+    assert_eq!(policy::check_rust("src/display.rs", display_ok), vec![]);
+}
+
+/// Regression: `EFFORT`/`MODEL` metavariable exemption applies only to space-separated
+/// flags inside explicit Rust usage/help text, never `--flag=VAL`, command `.arg(...)`,
+/// or Nix script strings.
+#[test]
+fn restricts_cli_metavar_exemption_to_rust_usage_text() {
+    let rust_bad = r#"
+fn run(cmd: &mut std::process::Command) {
+    cmd.arg("--effort=EFFORT");
+    cmd.arg("--model=MODEL");
+    cmd.arg("--effort").arg("EFFORT");
+    cmd.arg("tool --effort EFFORT");
+    cmd.arg("tool --model MODEL");
+}
+"#;
+    let rf = policy::check_rust("src/cmd.rs", rust_bad);
+    assert_eq!(
+        rf.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        3,
+        "expected all three Rust effort command pins to fail, got: {rf:?}"
+    );
+    assert_eq!(
+        rf.iter()
+            .filter(|x| x.kind == Kind::HardcodedModelPin)
+            .count(),
+        2,
+        "expected both Rust model command pins to fail, got: {rf:?}"
+    );
+
+    let nix_bad = r#"
+{ ... }: {
+  scriptA = "tool --effort=EFFORT --model=MODEL";
+  scriptB = "tool --effort EFFORT --model MODEL";
+}
+"#;
+    let nf = policy::check_nix("modules/metavar.nix", nix_bad);
+    assert_eq!(
+        nf.iter()
+            .filter(|x| x.kind == Kind::HardcodedEffortPin)
+            .count(),
+        2,
+        "expected both Nix effort metavar pins to fail, got: {nf:?}"
+    );
+    assert_eq!(
+        nf.iter()
+            .filter(|x| x.kind == Kind::HardcodedModelPin)
+            .count(),
+        2,
+        "expected both Nix model metavar pins to fail, got: {nf:?}"
+    );
+
+    let rust_usage_ok = r#"
+const USAGE: &str = "Usage: proj run --effort EFFORT --model MODEL";
+fn check() -> Result<(), Fail> {
+    let _ = Fail::new(2, "proj run --effort EFFORT");
+    let _ = Fail::new(2, "proj run --model MODEL");
+    Ok(())
+}
+"#;
+    assert_eq!(policy::check_rust("src/usage.rs", rust_usage_ok), vec![]);
+}

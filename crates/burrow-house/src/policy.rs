@@ -331,18 +331,24 @@ pub(crate) fn is_valid_engine_name(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `value` is accepted by `burrow_settings::roles::plain`
+/// (`!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:[]-".contains(&b))`).
+pub(crate) fn is_plain_policy_label(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:[]-".contains(&b))
+}
+
 /// Whether a string is an empty/syntactic placeholder rather than an engine
-/// plugin name. Never exempts any string accepted by `valid_engine_name` (such
-/// as `"auto"` or `"default"`) or plain uppercase identifiers (such as
-/// `"LOCAL_PROVIDER"`).
+/// plugin name. Never exempts any string accepted by `valid_engine_name` or
+/// `burrow_settings::roles::plain`.
 pub(crate) fn is_engine_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
-    if is_valid_engine_name(trimmed) {
+    if is_valid_engine_name(trimmed) || is_plain_policy_label(trimmed) {
         return false;
     }
     trimmed.is_empty()
-        || trimmed == "-"
-        || trimmed.starts_with("--")
         || trimmed.starts_with('$')
         || trimmed.starts_with('{')
         || trimmed.starts_with('<')
@@ -353,15 +359,16 @@ pub(crate) fn is_engine_placeholder(value: &str) -> bool {
 }
 
 /// Whether a string looks like an empty/syntactic placeholder or UI display
-/// prose rather than a pinned model or effort value (e.g. `""`, `"-"`, `"..."`,
-/// `"<model>"`, `"$effort"`, `"engine's own model"`). Never exempts plain
-/// lowercase or uppercase plugin-defined labels accepted by
-/// `burrow_settings::roles::plain` (such as `"budget"`, `"BUDGET"`, or `"FAST"`).
+/// prose rather than a pinned model or effort value (e.g. `""`, `"<model>"`,
+/// `"$effort"`, `"engine's own model"`). Never exempts any string accepted by
+/// `burrow_settings::roles::plain` (including `"budget"`, `"BUDGET"`, `"FAST"`,
+/// `"--budget"`, `"-"`, `"EFFORT"`, or `"MODEL"`).
 pub(crate) fn is_value_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
+    if is_plain_policy_label(trimmed) {
+        return false;
+    }
     trimmed.is_empty()
-        || trimmed == "-"
-        || trimmed.starts_with("--")
         || trimmed.starts_with('$')
         || trimmed.starts_with('{')
         || trimmed.starts_with('<')
@@ -371,8 +378,8 @@ pub(crate) fn is_value_placeholder(value: &str) -> bool {
             .any(|b| !(b.is_ascii_alphanumeric() || b"._:[]-@/".contains(&b)))
 }
 
-/// Exact usage-string metavariables allowed ONLY directly after `--effort ` or
-/// `--model ` in CLI usage/error help text (e.g. `"proj run --effort EFFORT"`).
+/// Exact usage-string metavariables allowed ONLY after space-separated flags in
+/// explicit Rust usage/help text (e.g. `Usage: ... --effort EFFORT`).
 pub(crate) fn is_cli_usage_metavar(value: &str) -> bool {
     matches!(value, "EFFORT" | "MODEL" | "LEVEL" | "VALUE")
 }
