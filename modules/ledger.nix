@@ -733,7 +733,7 @@ in
       events = [ ];
       repos = landingRepos;
       perRepo = true;
-      unit = "conary-flow-watch";
+      unit = "conary-flow-kick";
       layer = "train";
     };
     burrow.watchdog.sources.conary-flow = lib.mkIf hasFlow {
@@ -887,6 +887,9 @@ in
         after = cfg.flow.needs ++ autoland.flow.render;
         wants = autoland.flow.render;
         requires = cfg.flow.needs;
+        # A switch leaves a running projection pass be; PathChanged picks up
+        # the next run on the new config.
+        restartIfChanged = false;
         # PathChanged can fire in bursts as conaryd updates events.json and
         # open; it writes nothing it watches, so it cannot loop.
         startLimitIntervalSec = 0;
@@ -905,23 +908,6 @@ in
           RestartSec = "2s";
           RestartSteps = 5;
           RestartMaxDelaySec = "60s";
-        };
-      };
-      "conary-flow-watch@" = lib.mkIf hasFlow {
-        burrow.pipeline.layer = "train";
-        description = "ledger: kick conary-flow for %I and refresh watchdog projections";
-        after = [ "network-online.target" ] ++ autoland.flow.needs ++ autoland.flow.render;
-        wants = [ "network-online.target" ] ++ autoland.flow.render;
-        requires = autoland.flow.needs;
-        environment = cfg.env // cfg.flow.env // {
-          CONARY_TOKEN_COMMAND = autoland.flow.token;
-        };
-        serviceConfig = {
-          Type = "oneshot";
-          User = flowUser;
-          LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
-          ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig} %I";
-          TimeoutStartSec = "15min";
         };
       };
       conaryd = lib.mkIf cfg.daemon {
@@ -959,6 +945,24 @@ in
           RestartSec = 1;
         };
       };
-    };
+    } // lib.genAttrs [ "conary-flow-kick" "conary-flow-kick@" ] (name: lib.mkIf hasFlow {
+      burrow.pipeline.layer = "train";
+      description = if name == "conary-flow-kick"
+        then "ledger: kick conary-flow for every held repo and refresh watchdog projections"
+        else "ledger: kick conary-flow for %I and refresh watchdog projections";
+      after = [ "network-online.target" ] ++ autoland.flow.needs ++ autoland.flow.render;
+      wants = [ "network-online.target" ] ++ autoland.flow.render;
+      requires = autoland.flow.needs;
+      environment = cfg.env // cfg.flow.env // {
+        CONARY_TOKEN_COMMAND = autoland.flow.token;
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = flowUser;
+        LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
+        ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig}" + lib.optionalString (name == "conary-flow-kick@") " %I";
+        TimeoutStartSec = "15min";
+      };
+    });
   };
 }

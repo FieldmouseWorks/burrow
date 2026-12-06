@@ -1002,3 +1002,75 @@ fn completed_and_retired_flow_jobs_do_not_churn_watch_fingerprint() {
     );
     assert_eq!(live_passes, 2);
 }
+
+#[test]
+fn kick_all_exercises_cn_flow_kick_and_never_refreshes_watch_on_failure() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app", "sam/paused"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    fs::write(flow_configs.join("sam/paused.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    // Seed a stale watch.json with an old timestamp.
+    let stale_at = 1_000_000_000.0;
+    fs::create_dir_all(watch_cfg.watch.parent().unwrap()).unwrap();
+    fs::write(
+        &watch_cfg.watch,
+        serde_json::to_vec(&WatchFile {
+            at: stale_at,
+            items: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let kick_cfg = KickConfig {
+        watch: watch_cfg.clone(),
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    // Failing flow kick must NOT advance `watch.at` (preserves stale-source escalation).
+    let mut called = Vec::new();
+    let err = crate::kick::run_all_with(&kick_cfg, |_program, args| {
+        called.push(
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        Err("conary flow wedged".into())
+    })
+    .expect_err("failed cn flow kick must return Err");
+    assert!(err.contains("sam/app: conary flow wedged"), "{err}");
+    assert_eq!(
+        called.len(),
+        1,
+        "only active unpaused repo is kicked: {called:?}"
+    );
+    assert!(called[0].contains("flow kick sam/app --data"), "{called:?}");
+    let after_fail: WatchFile =
+        serde_json::from_slice(&fs::read(&watch_cfg.watch).unwrap()).unwrap();
+    assert_eq!(
+        after_fail.at, stale_at,
+        "failed stale-source kick must not fake-refresh watch.at"
+    );
+
+    // Succeeding flow kick advances `watch.at`.
+    let outcome = crate::kick::run_all_with(&kick_cfg, |_program, _args| Ok(())).unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    let after_ok: WatchFile = serde_json::from_slice(&fs::read(&watch_cfg.watch).unwrap()).unwrap();
+    assert!(
+        after_ok.at > stale_at,
+        "successful flow kick should refresh watch.at: {} > {stale_at}",
+        after_ok.at
+    );
+}

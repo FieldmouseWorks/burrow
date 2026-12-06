@@ -17,7 +17,8 @@ fn main() -> ExitCode {
         ["watch", "--check", config] => check_watch(config),
         ["watch", config] => run_watch(config),
         ["kick", "--check", config] => check_kick(config),
-        ["kick", config, repo] => run_kick(config, repo),
+        ["kick", config] => run_kick(config, None),
+        ["kick", config, repo] => run_kick(config, Some(repo)),
         [config] if !config.starts_with('-') => run_handover(config),
         _ => {
             eprintln!(
@@ -70,20 +71,23 @@ fn check_kick(config: &str) -> ExitCode {
     }
 }
 
-fn run_kick(config: &str, repo: &str) -> ExitCode {
-    match read_cfg::<burrow_landing::kick::KickConfig>(config)
-        .and_then(|c| burrow_landing::kick::run(&c, repo))
-    {
+fn run_kick(config: &str, repo: Option<&str>) -> ExitCode {
+    let target = repo.unwrap_or("all held repos");
+    let res = read_cfg::<burrow_landing::kick::KickConfig>(config).and_then(|c| match repo {
+        Some(r) => burrow_landing::kick::run(&c, r),
+        None => burrow_landing::kick::run_all(&c),
+    });
+    match res {
         Ok(burrow_landing::kick::Outcome::Kicked) => {
-            println!("{repo}: kicked conary-flow");
+            println!("{target}: kicked conary-flow");
             ExitCode::SUCCESS
         }
         Ok(burrow_landing::kick::Outcome::BelowLayer) => {
-            println!("{repo}: skipped kick (pipeline below train)");
+            println!("{target}: skipped kick (pipeline below train)");
             ExitCode::SUCCESS
         }
         Ok(burrow_landing::kick::Outcome::Skipped(why)) => {
-            println!("{repo}: skipped kick ({why})");
+            println!("{target}: skipped kick ({why})");
             ExitCode::SUCCESS
         }
         Err(e) => {

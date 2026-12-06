@@ -55,26 +55,35 @@ pub enum Outcome {
     Kicked,
 }
 
-/// Kick `repo` via `cn flow kick`, then refresh watch projections.
+/// Kick `repo` via `cn flow kick`, then refresh watch projections on success.
 pub fn run(cfg: &KickConfig, repo_str: &str) -> Result<Outcome, String> {
-    run_with(cfg, repo_str, |program, args| {
-        let status = Command::new(program)
-            .args(args)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "cn flow kick exited with {}",
-                status
-                    .code()
-                    .map_or_else(|| "signal".to_owned(), |c| c.to_string())
-            ))
-        }
-    })
+    run_with(cfg, repo_str, run_cn)
+}
+
+/// Kick every active, unpaused `conaryd`-held repository via `cn flow kick`
+/// (used for stale-source recovery), refreshing watch projections only when
+/// every invoked flow pass succeeds.
+pub fn run_all(cfg: &KickConfig) -> Result<Outcome, String> {
+    run_all_with(cfg, run_cn)
+}
+
+fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+    let status = Command::new(program)
+        .args(args)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cn flow kick exited with {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        ))
+    }
 }
 
 /// [`run`] with an injected command runner for deterministic tests.
@@ -100,14 +109,12 @@ pub fn run_with(
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let record = Record::read(&record_path)?;
     if !record.holding(&repo_canon).lands(Owner::Conaryd) {
-        let _ = watch::run(&cfg.watch);
         return Ok(Outcome::Skipped(format!(
             "{repo_canon} is not held by conaryd"
         )));
     }
     let admission = settings.snapshot()?;
     if !admission.repo_allowed(&repo_canon) {
-        let _ = watch::run(&cfg.watch);
         return Ok(Outcome::Skipped(format!(
             "{repo_canon} is paused in settings"
         )));
@@ -115,14 +122,87 @@ pub fn run_with(
     if let Some(pause) = conary_github::flow::pause::read(&cfg.watch.data, &repo)
         .map_err(|e| format!("{repo_canon}: pause: {e}"))?
     {
-        let _ = watch::run(&cfg.watch);
         return Ok(Outcome::Skipped(format!(
             "{repo_canon} is paused in conary-flow ({})",
             pause.reason
         )));
     }
 
-    let flow_config = resolve_flow_config(cfg, &repo)?;
+    let args = build_kick_args(cfg, &repo)?;
+    invoke(&cfg.cn, &args)?;
+    // Refresh watch projections only after `cn flow kick` succeeds so a failed
+    // flow pass never advances `watch.at` and masks a stale source.
+    watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+    Ok(Outcome::Kicked)
+}
+
+/// [`run_all`] with an injected command runner for deterministic tests.
+pub fn run_all_with(
+    cfg: &KickConfig,
+    mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    cfg.validate()?;
+    if pipeline::admit(&cfg.pipeline, Layer::Train).is_err() {
+        return Ok(Outcome::BelowLayer);
+    }
+
+    let settings: burrow_settings::Config = crate::read_json(&cfg.watch.settings)?;
+    let record_path = settings
+        .landing_record
+        .clone()
+        .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
+    let record = Record::read(&record_path)?;
+    let admission = settings.snapshot()?;
+    if let Some(pause) = conary_github::flow::pause::read_machine(&cfg.watch.data)
+        .map_err(|e| format!("machine pause: {e}"))?
+    {
+        watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+        return Ok(Outcome::Skipped(format!(
+            "conary-flow machine is paused ({})",
+            pause.reason
+        )));
+    }
+
+    let mut kicked = 0usize;
+    let mut errors = Vec::new();
+    for (repo_key, holding) in &record.repos {
+        if !holding.lands(Owner::Conaryd) {
+            continue;
+        }
+        let repo: Repo = repo_key
+            .parse()
+            .map_err(|e| format!("{repo_key}: not a repository: {e}"))?;
+        let repo_canon = repo.canonical();
+        if !admission.repo_allowed(&repo_canon) {
+            continue;
+        }
+        if conary_github::flow::pause::read(&cfg.watch.data, &repo)
+            .map_err(|e| format!("{repo_canon}: pause: {e}"))?
+            .is_some()
+        {
+            continue;
+        }
+        match build_kick_args(cfg, &repo).and_then(|args| invoke(&cfg.cn, &args)) {
+            Ok(()) => kicked += 1,
+            Err(e) => errors.push(format!("{repo_canon}: {e}")),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+    if kicked == 0 {
+        Ok(Outcome::Skipped(
+            "no active unpaused conaryd-held repos to kick".into(),
+        ))
+    } else {
+        Ok(Outcome::Kicked)
+    }
+}
+
+fn build_kick_args(cfg: &KickConfig, repo: &Repo) -> Result<Vec<std::ffi::OsString>, String> {
+    let flow_config = resolve_flow_config(cfg, repo)?;
     let mut args: Vec<std::ffi::OsString> = vec![
         "flow".into(),
         "kick".into(),
@@ -138,13 +218,7 @@ pub fn run_with(
         args.push("--anchor-repo".into());
         args.push(anchor.into());
     }
-    let kicked = invoke(&cfg.cn, &args);
-    // Refresh watch projections whether the kick succeeded or failed so any
-    // updated records on disk reach `burrow-watchdog` promptly.
-    let refresh = watch::run(&cfg.watch);
-    kicked?;
-    refresh.map_err(|e| e.to_string())?;
-    Ok(Outcome::Kicked)
+    Ok(args)
 }
 
 fn resolve_flow_config(cfg: &KickConfig, repo: &Repo) -> Result<PathBuf, String> {

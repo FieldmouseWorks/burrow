@@ -21,7 +21,8 @@ let
   noticesFile = "${watchDir}/owner-notices.json";
   flowData = on.burrow.ledger.flow.data;
   watchExec = on.systemd.services.conary-flow-watch.serviceConfig.ExecStart;
-  kickExec = on.systemd.services."conary-flow-watch@".serviceConfig.ExecStart;
+  kickAllExec = on.systemd.services.conary-flow-kick.serviceConfig.ExecStart;
+  kickExec = on.systemd.services."conary-flow-kick@".serviceConfig.ExecStart;
   watchCfgPath = lib.last (lib.splitString " " watchExec);
   kickCfgPath = lib.elemAt (lib.splitString " " kickExec) 2;
   landingBin = "${self.packages.${system}.burrow-landing}/bin/burrow-landing";
@@ -35,9 +36,12 @@ let
     (if (on.burrow.watchdog.sources.conary-flow.kick or null) != "conary-flow" then "watchdog source kick mismatch" else null)
     (if (on.burrow.watchdog.ownerNotices.conary-flow or null) != noticesFile then "watchdog ownerNotices path mismatch" else null)
     (let h = on.burrow.events.handlers.conary-flow or null; in
-      if h == null || !h.perRepo || h.events != [ ] || h.repos != [ "sam/homelab" ] || h.unit != "conary-flow-watch" || h.layer != "train" || h.landing
-      then "burrow-events conary-flow handler misconfigured" else null)
-    (if on.systemd."timers" ? conary-flow-watch then "conary-flow-watch must be event-driven with no polling timer" else null)
+      if h == null || !h.perRepo || h.events != [ ] || h.repos != [ "sam/homelab" ] || h.unit != "conary-flow-kick" || h.layer != "train" || h.landing
+      then "burrow-events conary-flow handler must dispatch to conary-flow-kick" else null)
+    (if !(lib.hasInfix "burrow-landing kick " kickAllExec) || lib.hasInfix "burrow-landing watch " kickAllExec
+      then "conary-flow-kick.service must run burrow-landing kick (not watch) for stale-source recovery" else null)
+    (if on.systemd."timers" ? conary-flow-watch || on.systemd."timers" ? conary-flow-kick
+      then "conary-flow-watch and conary-flow-kick must be event-driven with no polling timer" else null)
     (let p = on.systemd.paths.conary-flow-watch.pathConfig.PathChanged or [ ]; in
       if !(lib.elem "${flowData}/events.json" p)
         || !(lib.elem "${flowData}/flow/machine.pause" p)
@@ -50,16 +54,19 @@ let
     (if controlled.systemd.services.conary-flow-watch.serviceConfig.User != "conary-flow"
         || controlled.systemd.services.conary-flow-watch.environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
       then "conary-flow-watch does not run as controller on flowData" else null)
-    (if controlled.systemd.services."conary-flow-watch@".serviceConfig.User != "conary-flow"
-        || controlled.systemd.services."conary-flow-watch@".environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
-      then "conary-flow-watch@ does not run as controller on flowData" else null)
+    (if controlled.systemd.services.conary-flow-kick.serviceConfig.User != "conary-flow"
+        || controlled.systemd.services.conary-flow-kick.environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
+        || controlled.systemd.services."conary-flow-kick@".serviceConfig.User != "conary-flow"
+        || controlled.systemd.services."conary-flow-kick@".environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"
+      then "conary-flow-kick units do not run as controller on flowData" else null)
     (if controlled.systemd.tmpfiles.settings.burrow."${controlled.burrow.stateDir}/ledger-flow-watch".d.mode != "0755"
         || controlled.systemd.tmpfiles.settings.burrow."${controlled.burrow.stateDir}/ledger-flow-watch".d.user != "conary-flow"
       then "ledger-flow-watch tmpfiles dir does not expose 0755 owned by flow user" else null)
     (if on.systemd.services.conary-flow-watch.burrow.pipeline.layer != "train"
-        || on.systemd.services."conary-flow-watch@".burrow.pipeline.layer != "train"
+        || on.systemd.services.conary-flow-kick.burrow.pipeline.layer != "train"
+        || on.systemd.services."conary-flow-kick@".burrow.pipeline.layer != "train"
         || on.systemd.paths.conary-flow-watch.burrow.pipeline.layer != "train"
-      then "conary-flow-watch units are not in train pipeline layer" else null)
+      then "conary-flow-watch and conary-flow-kick units are not in train pipeline layer" else null)
     (let sc = on.systemd.services.conary-flow-watch.serviceConfig; in
       if (sc.Restart or null) != "no"
         || (sc.RestartForceExitStatus or null) != [ 75 ]
