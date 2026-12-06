@@ -294,7 +294,8 @@ see [README.md](../README.md).
   and destroys any sandbox dataset or `@agent-` snapshot that no sandbox has
   claimed for an hour and no VM runs on, which is what a make or a delete
   that died halfway leaves. A sandbox's `project` is written last of its
-  record, so one without the rest is no claim. Opt-in per task.
+  record, whole or not at all, so one without the rest, or empty, is no
+  claim. Opt-in per task.
 - **`probe`** (`burrow.probe`): `burrow-probe`: read-only questions about the
   box, asked as an issue labelled `probe` in a private repo
   (`burrow.probe.repo`) and answered there in seconds, with no agent:

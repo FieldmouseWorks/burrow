@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use crate::path::{project_name, resolve, slug};
 use crate::sandbox::{self, Sandbox};
-use crate::{Agent, Config, durable_write, hostname, ssh, touch, write_line};
+use crate::{Agent, Config, durable_write, hostname, ssh, touch, write_line, write_line_owned};
 
 /// The new sandbox's project, the paths it also gets, whether it skips the
 /// allowlist, and the engine it's for.
@@ -228,9 +228,7 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
         dir: d.clone(),
     }
     .write_args(agent)?;
-    let claim = at(sandbox::PROJECT).to_string_lossy().into_owned();
-    write_line(Path::new(&claim), &ask.project)?;
-    agent.run("chown", &[&owned, &claim])?;
+    write_line_owned(agent, &owned, &at(sandbox::PROJECT), &ask.project)?;
     let sb = Sandbox::find(cfg, &id)?;
     let _vm_lease = crate::admission::acquire(agent, Some(&sb.unit()))?;
     created.mark_units_started();

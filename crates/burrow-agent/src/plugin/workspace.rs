@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use super::render::Workspace;
 use crate::sandbox::{self, Sandbox};
-use crate::{Agent, as_account, confine, new, stderr, touch, write_line};
+use crate::{Agent, as_account, confine, new, stderr, touch, write_line, write_line_owned};
 
 /// A file of the call's, naming the sandbox it made.
 const MADE: &str = "sandbox";
@@ -41,9 +41,7 @@ pub(crate) fn make(
     agent.run("chown", &chown)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o770))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let claim = at(sandbox::PROJECT).to_string_lossy().into_owned();
-    write_line(Path::new(&claim), &workspace.project)?;
-    agent.run("chown", &[&owned, &claim])?;
+    write_line_owned(agent, &owned, &at(sandbox::PROJECT), &workspace.project)?;
 
     let sandbox = Sandbox::find(cfg, &id)?;
     let clone = sandbox.clone_path(cfg)?;

@@ -33,18 +33,21 @@ pub fn unit(id: &str) -> String {
 }
 
 impl Sandbox {
-    /// The sandbox called `id`: one whose directory has its project, and
-    /// the days to live and last use gc keeps it by. `agent new` writes its
-    /// project last; a project without them is what a make killed before
-    /// that order left, and no sandbox: what it holds in ZFS is the sweep's
-    /// ([`crate::zfs`]).
+    /// The sandbox called `id`: one whose directory names its project, and
+    /// has the days to live and last use gc keeps it by. `agent new` writes
+    /// its project last, whole or not at all ([`crate::write_line`]); a
+    /// project without them, or empty, is what a make killed before that
+    /// order left, and no sandbox: what it holds in ZFS is the sweep's
+    /// ([`crate::zfs`]). A days to live that's there counts, read or not:
+    /// gc says when it can't read it, and destroys nothing.
     pub fn find(cfg: &Config, id: &str) -> Result<Sandbox, String> {
         let plain = !id.is_empty() && id != "." && id != ".." && !id.contains('/');
         let dir = cfg.root.join(id);
-        let whole = [PROJECT, TTL_DAYS, LAST_USED]
-            .iter()
-            .all(|f| dir.join(f).is_file());
-        if !plain || !whole {
+        let whole = || {
+            read(&dir.join(PROJECT)).is_ok_and(|p| !p.is_empty())
+                && [TTL_DAYS, LAST_USED].iter().all(|f| dir.join(f).is_file())
+        };
+        if !plain || !whole() {
             return Err(format!("no such sandbox: {id}"));
         }
         Ok(Sandbox {
@@ -262,6 +265,11 @@ mod tests {
                 fs::remove_file(d.join(f)).unwrap();
             }
         }
+        // A project a kill cut short before it was written: empty, or a
+        // newline alone.
+        for (id, said) in [("empty-9", ""), ("blank-11", "\n")] {
+            fs::write(made(&cfg, id).join(PROJECT), said).unwrap();
+        }
         made(&cfg, ".hidden");
         fs::write(cfg.root.join(".counter"), "10\n").unwrap();
         let ids: Vec<String> = Sandbox::all(&cfg).into_iter().map(|s| s.id).collect();
@@ -294,6 +302,8 @@ mod tests {
             "bare-5",
             "dayless-6",
             "unused-8",
+            "empty-9",
+            "blank-11",
         ] {
             assert_eq!(
                 Sandbox::find(&cfg, id).err(),

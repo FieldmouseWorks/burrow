@@ -527,16 +527,12 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
         }
     }
 
-    /// That the sandbox's directory was claimed, its project beside all of
-    /// `record` each time, and seen before that with `before` and no
+    /// That each time the sandbox's directory had its project, all of
+    /// `record` was beside it, and that it was seen with `before` and no
     /// project: what a make killed anywhere leaves is a sandbox whole, or
     /// no claim.
     fn claimed_last(held: &[BTreeSet<String>], record: &[&str], before: &[&str]) {
         let has = |h: &BTreeSet<String>, f: &str| h.contains(f);
-        assert!(
-            held.iter().any(|h| has(h, PROJECT)),
-            "never claimed: {held:?}"
-        );
         for h in held.iter().filter(|h| has(h, PROJECT)) {
             for f in record {
                 assert!(has(h, f), "claimed without its {f}: {h:?}");
@@ -791,8 +787,8 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
         let zfs = Fake::new(dir.path(), &mut cfg);
-        // A plugin's workspace fails after its project: no clone of the
-        // project is where it looks.
+        // A plugin's workspace fails after its project, which it found the
+        // sandbox by: no clone of the project is where it looks.
         zfs.noting("chown", "");
         zfs.failing(&["destroy -r rpool/agents/web-1"]);
         let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
@@ -850,7 +846,9 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
         let before = [CID, NET, ENGINE, TTL_DAYS, LAST_USED, SHARES, MOUNTS];
         let mut record = before.to_vec();
         record.extend(["current", QEMU_ARGS]);
-        claimed_last(&zfs.held("web-1"), &record, &before);
+        let held = zfs.held("web-1");
+        claimed_last(&held, &record, &before);
+        assert!(held.iter().any(|h| h.contains(PROJECT)), "{held:?}");
         assert_eq!(zfs.names(), names(&["rpool/agents"]));
     }
 
@@ -862,17 +860,20 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
         let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
         assert_eq!(sandbox(&agent, "web"), "web-1");
         // What a make that wrote its project first left, killed before it
-        // wrote the days to live and last use gc keeps a sandbox by.
-        for (id, wrote) in [
-            ("web-2", &[][..]),
-            ("web-3", &[sandbox::TTL_DAYS][..]),
-            ("web-4", &[][..]),
+        // wrote the days to live and last use gc keeps a sandbox by; and
+        // one killed as it wrote its project, without that write whole.
+        let (ttl, used) = (sandbox::TTL_DAYS, sandbox::LAST_USED);
+        for (id, wrote, project) in [
+            ("web-2", &[][..], "web\n"),
+            ("web-3", &[ttl][..], "web\n"),
+            ("web-4", &[][..], "web\n"),
+            ("web-5", &[ttl, used][..], ""),
         ] {
             let made = clone_guarded(&agent, "web").unwrap();
             for f in wrote {
                 crate::write_line(&made.dir.join(f), "7").unwrap();
             }
-            crate::write_line(&made.dir.join(PROJECT), "web").unwrap();
+            fs::write(made.dir.join(PROJECT), project).unwrap();
             assert_eq!(made.disarm().1, id);
         }
         // And web-4's VM is up, though nothing could have started it.
@@ -890,7 +891,7 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
         let later = now + GRACE + 5;
         zfs.systemd(false);
         let err = sweep(&agent, later).unwrap_err();
-        assert!(err.contains("3 left in ZFS"), "{err}");
+        assert!(err.contains("4 left in ZFS"), "{err}");
         assert_eq!(zfs.destroyed(), Vec::<String>::new());
         assert_eq!(zfs.names(), all);
 
@@ -903,6 +904,8 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
                 "destroy rpool/safe/data@agent-web-2",
                 "destroy -r rpool/agents/web-3",
                 "destroy rpool/safe/data@agent-web-3",
+                "destroy -r rpool/agents/web-5",
+                "destroy rpool/safe/data@agent-web-5",
             ]
         );
         assert_eq!(
@@ -918,7 +921,9 @@ if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
             ])
         );
         assert!(Sandbox::find(&cfg, "web-1").is_ok());
-        assert!(!cfg.root.join("web-2").exists() && !cfg.root.join("web-3").exists());
+        for gone in ["web-2", "web-3", "web-5"] {
+            assert!(!cfg.root.join(gone).exists(), "{gone}");
+        }
     }
 
     #[test]
