@@ -27,12 +27,24 @@ pub struct Sandbox {
     pub dir: PathBuf,
 }
 
+/// Its VM's unit, microvm.nix's, one per VM.
+pub fn unit(id: &str) -> String {
+    format!("microvm@{id}.service")
+}
+
 impl Sandbox {
-    /// The sandbox called `id`: one whose directory has its project.
+    /// The sandbox called `id`: one whose directory has its project, and
+    /// the days to live and last use gc keeps it by. `agent new` writes its
+    /// project last; a project without them is what a make killed before
+    /// that order left, and no sandbox: what it holds in ZFS is the sweep's
+    /// ([`crate::zfs`]).
     pub fn find(cfg: &Config, id: &str) -> Result<Sandbox, String> {
         let plain = !id.is_empty() && id != "." && id != ".." && !id.contains('/');
         let dir = cfg.root.join(id);
-        if !plain || !dir.join(PROJECT).is_file() {
+        let whole = [PROJECT, TTL_DAYS, LAST_USED]
+            .iter()
+            .all(|f| dir.join(f).is_file());
+        if !plain || !whole {
             return Err(format!("no such sandbox: {id}"));
         }
         Ok(Sandbox {
@@ -101,7 +113,7 @@ impl Sandbox {
 
     /// Its unit: microvm.nix's, one per VM.
     pub fn unit(&self) -> String {
-        format!("microvm@{}.service", self.id)
+        unit(&self.id)
     }
 
     /// Its copy of the project, as the host sees it.
@@ -218,6 +230,8 @@ mod tests {
     fn made(cfg: &Config, id: &str) -> PathBuf {
         let d = cfg.root.join(id);
         fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(TTL_DAYS), "7\n").unwrap();
+        fs::write(d.join(LAST_USED), "").unwrap();
         fs::write(d.join(PROJECT), "web\n").unwrap();
         d
     }
@@ -236,6 +250,18 @@ mod tests {
             made(&cfg, id);
         }
         fs::create_dir_all(cfg.root.join("half")).unwrap();
+        // A project without what gc keeps a sandbox by: a make killed
+        // halfway when it wrote its project first.
+        for (id, missing) in [
+            ("bare-5", &[TTL_DAYS, LAST_USED][..]),
+            ("dayless-6", &[TTL_DAYS]),
+            ("unused-8", &[LAST_USED]),
+        ] {
+            let d = made(&cfg, id);
+            for f in missing {
+                fs::remove_file(d.join(f)).unwrap();
+            }
+        }
         made(&cfg, ".hidden");
         fs::write(cfg.root.join(".counter"), "10\n").unwrap();
         let ids: Vec<String> = Sandbox::all(&cfg).into_iter().map(|s| s.id).collect();
@@ -256,7 +282,19 @@ mod tests {
         made(&cfg, "../outside");
         made(&cfg, "..");
         made(&cfg, ".");
-        for id in ["", ".", "..", "half", "gone", "web-2/", "../outside", "a/b"] {
+        for id in [
+            "",
+            ".",
+            "..",
+            "half",
+            "gone",
+            "web-2/",
+            "../outside",
+            "a/b",
+            "bare-5",
+            "dayless-6",
+            "unused-8",
+        ] {
             assert_eq!(
                 Sandbox::find(&cfg, id).err(),
                 Some(format!("no such sandbox: {id}")),

@@ -2,13 +2,13 @@
 //! burrow.agents.dataset (its clone of the data dataset inside it) and the
 //! snapshot of the data dataset that clone came from, `@agent-ID`.
 //!
-//! A sandbox exists once its `project` is written ([`crate::sandbox`]), but
-//! `agent new` makes its snapshot, dataset and clone before that, and a
-//! delete destroys them one after the other: a make or a delete that dies
-//! halfway leaves something in ZFS that no sandbox's directory names. So
-//! `agent gc` lists ZFS ([`sweep`]) and destroys what no sandbox claims,
-//! and a delete un-claims first ([`teardown`]), so whatever it leaves is
-//! the sweep's.
+//! A sandbox exists once its `project` is written, last of its record
+//! ([`crate::sandbox`]), but `agent new` makes its snapshot, dataset and
+//! clone before that, and a delete destroys them one after the other: a
+//! make or a delete that dies halfway leaves something in ZFS that no
+//! sandbox claims. So `agent gc` lists ZFS ([`sweep`]) and destroys what no
+//! sandbox claims and no VM runs on, and a delete un-claims first
+//! ([`teardown`]), so whatever it leaves is the sweep's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,7 +16,8 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::sandbox::{PROJECT, Sandbox};
+use crate::admission::{UnitState, unit_state};
+use crate::sandbox::{self, PROJECT, Sandbox};
 use crate::{Agent, Config, shown};
 
 /// Seconds after it was made that something of a sandbox's in ZFS may go
@@ -285,7 +286,8 @@ pub fn orphans(
 
 /// What a make or a delete that died halfway left in ZFS, destroyed
 /// ([`orphans`] of [`list`] at `now`). Each is looked at again just before
-/// it goes, so one a make has claimed since the listing is kept.
+/// it goes, so one a make has claimed since the listing is kept, and so is
+/// one whose VM's unit isn't stopped, or can't be seen to be.
 pub fn sweep(agent: &Agent, now: i64) -> Result<(), String> {
     let cfg = agent.cfg;
     let (datasets, snapshots) = list(agent)?;
@@ -298,6 +300,21 @@ pub fn sweep(agent: &Agent, now: i64) -> Result<(), String> {
     for o in gone {
         if claimed(&o.id) {
             continue;
+        }
+        match unit_state(agent, &sandbox::unit(&o.id)) {
+            Ok(UnitState::Inactive) => {}
+            Ok(_) => {
+                eprintln!(
+                    "agent: {}: no sandbox claims it, but its VM's unit isn't stopped; left as it is",
+                    o.id
+                );
+                continue;
+            }
+            Err(e) => {
+                eprintln!("agent: {}: {e}; left as it is", o.id);
+                failed += 1;
+                continue;
+            }
         }
         let what = match (o.dataset, o.snapshot) {
             (true, true) => "dataset and snapshot",
@@ -314,7 +331,7 @@ pub fn sweep(agent: &Agent, now: i64) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{failed} left in ZFS that no sandbox claims couldn't be destroyed"
+            "{failed} left in ZFS that no sandbox claims couldn't be destroyed, or seen to be safe to"
         ))
     }
 }
@@ -374,10 +391,36 @@ list)
 esac
 "#;
 
+    /// What each sandbox's directory holds, a line each (`ID:FILE...`),
+    /// noted by a fake command each time it runs.
+    const NOTE: &str = r#"for d in '@ROOT@'/*/; do [ -d "$d" ] || continue
+  printf '%s:%s\n' "$(basename "$d")" "$(ls -1 "$d" | tr '\n' ' ')"; done >> '@SEEN@'
+"#;
+
+    /// systemd, which says a unit is up when its up file lists it, and
+    /// can't be reached while its down file is there. It starts nothing.
+    const SYSTEMCTL: &str = r#"[ -f '@DOWN@' ] && { echo "systemctl: no bus" >&2; exit 1; }
+case "$1" in
+show) if [ -f '@UP@' ] && grep -qxF -- "$6" '@UP@'; then echo active; else echo inactive; fi ;;
+start) exit 1 ;;
+esac
+"#;
+
+    /// `install`, as far as `agent new` uses it: directories, or a file.
+    const INSTALL: &str = r#"d=
+while [ $# -gt 0 ]; do case "$1" in -d) d=1; shift ;; -m|-o|-g) shift 2 ;; *) break ;; esac; done
+if [ -n "$d" ]; then mkdir -p "$@"; else : > "$2"; fi
+"#;
+
     pub(crate) struct Fake {
         db: PathBuf,
         log: PathBuf,
         fail: PathBuf,
+        bin: PathBuf,
+        root: PathBuf,
+        seen: PathBuf,
+        up: PathBuf,
+        down: PathBuf,
     }
 
     impl Fake {
@@ -390,6 +433,11 @@ esac
                 db: dir.join("zfs.tsv"),
                 log: dir.join("zfs.log"),
                 fail: dir.join("zfs.fail"),
+                bin: bin.clone(),
+                root: cfg.root.clone(),
+                seen: dir.join("seen"),
+                up: dir.join("units.up"),
+                down: dir.join("systemd.down"),
             };
             let script = ZFS
                 .replace("@DB@", &fake.db.display().to_string())
@@ -397,6 +445,10 @@ esac
                 .replace("@FAIL@", &fake.fail.display().to_string())
                 .replace("@ROOT@", &cfg.root.display().to_string());
             burrow_test::executable(bin.join("zfs"), script);
+            let systemctl = SYSTEMCTL
+                .replace("@UP@", &fake.up.display().to_string())
+                .replace("@DOWN@", &fake.down.display().to_string());
+            fake.noting("systemctl", &systemctl);
             cfg.path = bin.display().to_string();
             fake.plant(
                 "fs",
@@ -438,15 +490,89 @@ esac
         pub(crate) fn failing(&self, lines: &[&str]) {
             fs::write(&self.fail, lines.join("\n") + "\n").unwrap();
         }
+
+        /// `prog` on its path, which notes what each sandbox's directory
+        /// holds, then runs `then`.
+        pub(crate) fn noting(&self, prog: &str, then: &str) {
+            let note = NOTE
+                .replace("@ROOT@", &self.root.display().to_string())
+                .replace("@SEEN@", &self.seen.display().to_string());
+            burrow_test::executable(self.bin.join(prog), format!("#!/bin/sh\n{note}{then}"));
+        }
+
+        /// What sandbox `id`'s directory held each time a noting command
+        /// ran.
+        pub(crate) fn held(&self, id: &str) -> Vec<BTreeSet<String>> {
+            fs::read_to_string(&self.seen)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .filter(|(at, _)| *at == id)
+                .map(|(_, files)| files.split_whitespace().map(str::to_owned).collect())
+                .collect()
+        }
+
+        /// The units systemd says are up.
+        pub(crate) fn up(&self, units: &[&str]) {
+            fs::write(&self.up, units.join("\n") + "\n").unwrap();
+        }
+
+        /// Whether systemd can be reached.
+        pub(crate) fn systemd(&self, reachable: bool) {
+            if reachable {
+                let _ = fs::remove_file(&self.down);
+            } else {
+                fs::write(&self.down, "").unwrap();
+            }
+        }
+    }
+
+    /// That the sandbox's directory was claimed, its project beside all of
+    /// `record` each time, and seen before that with `before` and no
+    /// project: what a make killed anywhere leaves is a sandbox whole, or
+    /// no claim.
+    fn claimed_last(held: &[BTreeSet<String>], record: &[&str], before: &[&str]) {
+        let has = |h: &BTreeSet<String>, f: &str| h.contains(f);
+        assert!(
+            held.iter().any(|h| has(h, PROJECT)),
+            "never claimed: {held:?}"
+        );
+        for h in held.iter().filter(|h| has(h, PROJECT)) {
+            for f in record {
+                assert!(has(h, f), "claimed without its {f}: {h:?}");
+            }
+        }
+        assert!(
+            held.iter()
+                .any(|h| !has(h, PROJECT) && before.iter().all(|f| has(h, f))),
+            "its project wasn't written after {before:?}: {held:?}"
+        );
+    }
+
+    /// Room for a VM, and a home to make one from.
+    fn admitted(dir: &Path, cfg: &mut Config) -> PathBuf {
+        cfg.max_memory = Some(16_384);
+        cfg.home = dir.join("home");
+        fs::create_dir_all(&cfg.home).unwrap();
+        let meminfo = dir.join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 58720256 kB\n",
+        )
+        .unwrap();
+        meminfo
     }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// A sandbox as `agent new` leaves one: its clone, then its project.
+    /// A sandbox as `agent new` leaves one: its clone, then what gc keeps
+    /// it by, then its project.
     fn sandbox(agent: &Agent, project: &str) -> String {
         let made = clone_guarded(agent, project).unwrap();
+        crate::write_line(&made.dir.join(sandbox::TTL_DAYS), "7").unwrap();
+        crate::touch(&made.dir.join(sandbox::LAST_USED)).unwrap();
         crate::write_line(&made.dir.join(PROJECT), project).unwrap();
         made.disarm().1
     }
@@ -580,15 +706,7 @@ esac
             "destroy -r rpool/agents/web-1",
             "destroy rpool/safe/data@agent-web-1",
         ]);
-        cfg.max_memory = Some(16_384);
-        cfg.home = dir.path().join("home");
-        fs::create_dir_all(&cfg.home).unwrap();
-        let meminfo = dir.path().join("meminfo");
-        fs::write(
-            &meminfo,
-            "MemTotal: 67108864 kB\nMemAvailable: 58720256 kB\n",
-        )
-        .unwrap();
+        let meminfo = admitted(dir.path(), &mut cfg);
         let mut agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
         agent.meminfo_override = Some(meminfo);
         let ask = Ask {
@@ -673,8 +791,9 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
         let zfs = Fake::new(dir.path(), &mut cfg);
-        // A plugin's workspace writes its project straight after the clone.
-        burrow_test::executable(dir.path().join("bin/chown"), "#!/bin/sh\nexit 1\n");
+        // A plugin's workspace fails after its project: no clone of the
+        // project is where it looks.
+        zfs.noting("chown", "");
         zfs.failing(&["destroy -r rpool/agents/web-1"]);
         let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
         let call = dir.path().join("call");
@@ -684,7 +803,12 @@ esac
             mount: "/src/web".into(),
             workdir: "/src/web".into(),
         };
-        assert!(crate::plugin::workspace::make(&agent, &call, "other", &ws, false).is_err());
+        let Err(err) = crate::plugin::workspace::make(&agent, &call, "other", &ws, false) else {
+            panic!("made");
+        };
+        assert!(err.contains("data/dev/src/web"), "{err}");
+        let record = [sandbox::PLUGIN, sandbox::TTL_DAYS, sandbox::LAST_USED];
+        claimed_last(&zfs.held("web-1"), &record, &record);
         fs::remove_file(&zfs.fail).unwrap();
         assert!(cfg.root.join("web-1").is_dir());
         assert!(Sandbox::find(&cfg, "web-1").is_err(), "still claimed");
@@ -698,6 +822,103 @@ esac
             ]
         );
         assert_eq!(zfs.names(), names(&["rpool/agents"]));
+    }
+
+    #[test]
+    fn a_make_claims_its_sandbox_last_of_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        let zfs = Fake::new(dir.path(), &mut cfg);
+        zfs.noting("chown", "");
+        zfs.noting("install", INSTALL);
+        let meminfo = admitted(dir.path(), &mut cfg);
+        let mut agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        agent.meminfo_override = Some(meminfo);
+        let ask = Ask {
+            project: "web".into(),
+            withs: Vec::new(),
+            open: false,
+            engine: "other".into(),
+        };
+        // It gets as far as its VM's start, which this systemd refuses.
+        let err = make(&agent, &ask).unwrap_err();
+        assert!(
+            err.contains("systemctl start microvm@web-1.service"),
+            "{err}"
+        );
+        use sandbox::{CID, ENGINE, LAST_USED, MOUNTS, NET, QEMU_ARGS, SHARES, TTL_DAYS};
+        let before = [CID, NET, ENGINE, TTL_DAYS, LAST_USED, SHARES, MOUNTS];
+        let mut record = before.to_vec();
+        record.extend(["current", QEMU_ARGS]);
+        claimed_last(&zfs.held("web-1"), &record, &before);
+        assert_eq!(zfs.names(), names(&["rpool/agents"]));
+    }
+
+    #[test]
+    fn a_project_without_what_gc_keeps_it_by_is_the_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        let zfs = Fake::new(dir.path(), &mut cfg);
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        assert_eq!(sandbox(&agent, "web"), "web-1");
+        // What a make that wrote its project first left, killed before it
+        // wrote the days to live and last use gc keeps a sandbox by.
+        for (id, wrote) in [
+            ("web-2", &[][..]),
+            ("web-3", &[sandbox::TTL_DAYS][..]),
+            ("web-4", &[][..]),
+        ] {
+            let made = clone_guarded(&agent, "web").unwrap();
+            for f in wrote {
+                crate::write_line(&made.dir.join(f), "7").unwrap();
+            }
+            crate::write_line(&made.dir.join(PROJECT), "web").unwrap();
+            assert_eq!(made.disarm().1, id);
+        }
+        // And web-4's VM is up, though nothing could have started it.
+        zfs.up(&["microvm@web-4.service"]);
+        // gc sees to each sandbox (main.rs): none of these is one.
+        let ids: Vec<String> = Sandbox::all(&cfg).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["web-1"]);
+        let all = zfs.names();
+
+        let now = crate::now() as i64;
+        sweep(&agent, now).unwrap();
+        assert_eq!(zfs.destroyed(), Vec::<String>::new());
+
+        // Past their grace, but systemd can't say what runs: nothing goes.
+        let later = now + GRACE + 5;
+        zfs.systemd(false);
+        let err = sweep(&agent, later).unwrap_err();
+        assert!(err.contains("3 left in ZFS"), "{err}");
+        assert_eq!(zfs.destroyed(), Vec::<String>::new());
+        assert_eq!(zfs.names(), all);
+
+        zfs.systemd(true);
+        sweep(&agent, later).unwrap();
+        assert_eq!(
+            zfs.destroyed(),
+            [
+                "destroy -r rpool/agents/web-2",
+                "destroy rpool/safe/data@agent-web-2",
+                "destroy -r rpool/agents/web-3",
+                "destroy rpool/safe/data@agent-web-3",
+            ]
+        );
+        assert_eq!(
+            zfs.names(),
+            names(&[
+                "rpool/agents",
+                "rpool/agents/web-1",
+                "rpool/agents/web-1/data",
+                "rpool/safe/data@agent-web-1",
+                "rpool/agents/web-4",
+                "rpool/agents/web-4/data",
+                "rpool/safe/data@agent-web-4",
+            ])
+        );
+        assert!(Sandbox::find(&cfg, "web-1").is_ok());
+        assert!(!cfg.root.join("web-2").exists() && !cfg.root.join("web-3").exists());
     }
 
     #[test]

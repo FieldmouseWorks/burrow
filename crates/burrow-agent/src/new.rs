@@ -194,8 +194,9 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", settings_path.display()))?;
     agent.run("chown", &[owner.as_str(), &settings_path.to_string_lossy()])?;
 
+    // Its record, and its project last: what a make killed before then
+    // leaves is no sandbox, and its ZFS the sweep's (zfs.rs).
     let at = |name: &str| d.join(name);
-    write_line(&at(sandbox::PROJECT), &ask.project)?;
     write_line(&at(sandbox::CID), &(1000 + n).to_string())?;
     write_line(
         &at(sandbox::NET),
@@ -207,9 +208,8 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
     let (shares, mounts) = shares(cfg, &d, &ask.project, &ask.withs)?;
     fs::write(at(sandbox::SHARES), shares).map_err(|e| format!("{dir}/shares: {e}"))?;
     fs::write(at(sandbox::MOUNTS), mounts).map_err(|e| format!("{dir}/mounts: {e}"))?;
-    let mut chown = vec![owned];
+    let mut chown = vec![owned.clone()];
     for f in [
-        sandbox::PROJECT,
         sandbox::CID,
         sandbox::NET,
         sandbox::ENGINE,
@@ -223,8 +223,15 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
     agent.run("chown", &chown)?;
     symlink(&cfg.engine(&ask.engine)?.runner, at("current"))
         .map_err(|e| format!("{dir}/current: {e}"))?;
+    Sandbox {
+        id: id.clone(),
+        dir: d.clone(),
+    }
+    .write_args(agent)?;
+    let claim = at(sandbox::PROJECT).to_string_lossy().into_owned();
+    write_line(Path::new(&claim), &ask.project)?;
+    agent.run("chown", &[&owned, &claim])?;
     let sb = Sandbox::find(cfg, &id)?;
-    sb.write_args(agent)?;
     let _vm_lease = crate::admission::acquire(agent, Some(&sb.unit()))?;
     created.mark_units_started();
     agent.run("systemctl", &["start", &sb.unit()])?;
@@ -270,7 +277,7 @@ impl Drop for CreatedClone<'_> {
                 "systemctl",
                 &[
                     "stop",
-                    &format!("microvm@{}.service", self.id),
+                    &sandbox::unit(&self.id),
                     &format!("microvm-virtiofsd@{}.service", self.id),
                     &format!("agent-shares@{}.service", self.id),
                 ],

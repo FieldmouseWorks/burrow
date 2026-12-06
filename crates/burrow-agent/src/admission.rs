@@ -263,7 +263,7 @@ fn remove_lease(dir: &Path, id: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnitState {
+pub(crate) enum UnitState {
     /// Running (`active`, `reloading`, `refreshing`).
     Active,
     /// Starting, stopping, or in maintenance (`activating`, `deactivating`,
@@ -281,7 +281,7 @@ impl UnitState {
 
 /// Queries systemd for `unit`'s `ActiveState`, failing closed on exec errors,
 /// non-zero exit status (such as an unreachable systemd bus), or unexpected output.
-fn unit_state(agent: &Agent, unit: &str) -> Result<UnitState, String> {
+pub(crate) fn unit_state(agent: &Agent, unit: &str) -> Result<UnitState, String> {
     let out = agent
         .command("systemctl")
         .args(["show", "-p", "ActiveState", "--value", "--", unit])

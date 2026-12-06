@@ -291,9 +291,10 @@ see [README.md](../README.md).
   git confined to the sandbox's clone and the project's repository, so a
   link planted in a clone reaches nothing else. Idle ones stop after a day
   and are saved and deleted after a week; `agent gc` also lists ZFS itself
-  and destroys any sandbox dataset or `@agent-` snapshot no sandbox has
-  claimed for an hour, which is what a make or a delete that died halfway
-  leaves. Opt-in per task.
+  and destroys any sandbox dataset or `@agent-` snapshot that no sandbox has
+  claimed for an hour and no VM runs on, which is what a make or a delete
+  that died halfway leaves. A sandbox's `project` is written last of its
+  record, so one without the rest is no claim. Opt-in per task.
 - **`probe`** (`burrow.probe`): `burrow-probe`: read-only questions about the
   box, asked as an issue labelled `probe` in a private repo
   (`burrow.probe.repo`) and answered there in seconds, with no agent:

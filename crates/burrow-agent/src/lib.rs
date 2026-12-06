@@ -34,7 +34,8 @@
 //! A sandbox nobody has used for 7 days is saved (agent fetch) and deleted by
 //! `agent gc`; one left running unused for a day is stopped first. gc also
 //! lists ZFS itself, and destroys what a make or a delete that died halfway
-//! left there, once nothing has claimed it for an hour (zfs.rs).
+//! left there, once nothing has claimed it for an hour and no VM runs on it
+//! (zfs.rs).
 
 pub mod admission;
 pub mod confine;
