@@ -363,14 +363,26 @@ fn publish(
         return Ok(());
     }
     let next = count + 1;
-    // Update conaryd-given before conaryd-events.json so the marker is already
-    // absent when the last repo is cleared and already present when a repo is
-    // granted, then bump serial last to trigger conary-flow-given.
-    mark(&c.given, given.then_some(next))?;
-    on_publish(&c.given);
-    if events_differ {
-        replace(events, &body)?;
-        on_publish(events);
+    // Order conaryd-given asymmetrically around conary-flow's ConditionPathExists:
+    // - On grant (given == true): publish conaryd-events.json before exposing
+    //   conaryd-given so conary-flow never starts on stale events.
+    // - On take-away (given == false): remove conaryd-given before clearing
+    //   conaryd-events.json so conary-flow cannot start on an empty events file.
+    // Always write conaryd-events.serial last to trigger conary-flow-given.
+    if given {
+        if events_differ {
+            replace(events, &body)?;
+            on_publish(events);
+        }
+        mark(&c.given, Some(next))?;
+        on_publish(&c.given);
+    } else {
+        mark(&c.given, None)?;
+        on_publish(&c.given);
+        if events_differ {
+            replace(events, &body)?;
+            on_publish(events);
+        }
     }
     replace(&c.serial, format!("{next} {hash}\n").as_bytes())?;
     on_publish(&c.serial);
