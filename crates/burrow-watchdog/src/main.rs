@@ -2,13 +2,14 @@
 //! arguments, or `status`, or `wait SOURCE KEY MINUTES CONDITION... WHY`
 //! (crate::hold). WATCHDOG_CONFIG names its config.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use burrow_watchdog::config::Config;
 use burrow_watchdog::hold::{Condition, Hold, SAID, wait};
 use burrow_watchdog::ladder::{run, status};
-use burrow_watchdog::now;
 use burrow_watchdog::world::Real;
+use burrow_watchdog::{now, put_line};
 
 fn usage() -> String {
     format!(
@@ -20,7 +21,7 @@ fn main() -> ExitCode {
     match command(&std::env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr().lock(), "{e}");
             ExitCode::FAILURE
         }
     }
@@ -31,8 +32,7 @@ fn command(args: &[String]) -> Result<(), String> {
     let now = now();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args == ["status"] {
-        println!("{}", status(&cfg, now));
-        return Ok(());
+        return put_line(&status(&cfg, now));
     }
     let holding = match args[..] {
         [] => None,
@@ -52,10 +52,7 @@ fn command(args: &[String]) -> Result<(), String> {
     let _held = burrow_watchdog::state::lock(&cfg.state_dir)?;
     let world = Real::new(&cfg);
     match holding {
-        Some((source, key, hold)) => {
-            println!("{}", wait(&cfg, &world, source, key, &hold)?);
-            Ok(())
-        }
+        Some((source, key, hold)) => put_line(&wait(&cfg, &world, source, key, &hold)?),
         None => run(&cfg, &world, now),
     }
 }

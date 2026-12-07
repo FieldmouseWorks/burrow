@@ -2,8 +2,9 @@
 //! burrow-events' kick port for real processes and sockets.
 
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, pipe};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use burrow_events::http::listen;
@@ -235,5 +236,173 @@ fn bad_config() {
         !out.status.success() && text(&out.stderr).contains("config.json"),
         "{}",
         text(&out.stderr)
+    );
+}
+
+fn broken_pipe_config(d: &Path) -> PathBuf {
+    let state = d.join("state");
+    fs::create_dir(&state).unwrap();
+    script(
+        &d.join("proj"),
+        "case $1 in run) echo job-1 ;; state) echo running ;; esac\n",
+    );
+    let level = burrow_settings::pipeline::Level::Jobs;
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
+
+    let source = |name: &str| {
+        json!({
+            "file": d.join(format!("{name}.json")),
+            "about": name,
+            "look": format!("journalctl -u {name}."),
+            "kick": null,
+            "stale": null
+        })
+    };
+    let config = d.join("config.json");
+    fs::write(
+        &config,
+        json!({
+            "settings": {
+                "overlay": d.join("overlay.json"),
+                "allowed": ["sam/r"],
+                "pipelineRepos": [],
+                "pipeline": d.join("pipeline.json")
+            },
+            "stateDir": state,
+            "proj": d.join("proj"),
+            "project": "homelab",
+            "jobTimeout": 60,
+            "jobIdle": 20,
+            "sources": {
+                "autoland": source("autoland"),
+                "conary-flow": source("conary-flow"),
+                "degradations": source("degradations"),
+                "proj": source("proj"),
+                "units": source("units"),
+            },
+            "kick": "http://127.0.0.1:0/kick",
+            "escalateAfter": 7200,
+            "releasedGrace": 300,
+            "stewardKick": null,
+            "labels": null,
+            "notify": "",
+            "owner": "Sam",
+            "host": "box",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    config
+}
+
+fn run_with_closed_stdout(bin: &str, config: &Path, args: &[&str]) -> Output {
+    let (reader, writer) = pipe().unwrap();
+    drop(reader);
+    Command::new(bin)
+        .args(args)
+        .env("WATCHDOG_CONFIG", config)
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn status_and_pass_exit_cleanly_on_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = broken_pipe_config(d);
+    let bin = burrow_test::program!("burrow-watchdog");
+
+    // Sub-case A: pre-closed stdout pipe on `status`.
+    let out = run_with_closed_stdout(bin, &config, &["status"]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "pre-closed status failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+
+    // Sub-case B: mid-stream close (> pipe buffer) on `status`, modeling `status | grep -q` / `| head -n 1`.
+    let now = burrow_watchdog::now();
+    let mut items = serde_json::Map::new();
+    for i in 0..2500 {
+        items.insert(
+            format!("sam/r#{i}"),
+            json!({
+                "what": format!("PR #{i}"),
+                "link": null,
+                "phase": "waiting for CI to complete on this pull request",
+                "since": now - 3600.0,
+                "due": now - 60.0,
+                "kick": null
+            }),
+        );
+    }
+    fs::write(
+        d.join("conary-flow.json"),
+        json!({"at": now, "items": items}).to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(bin)
+        .arg("status")
+        .env("WATCHDOG_CONFIG", &config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::with_capacity(64, stdout);
+    let mut line = String::new();
+    let mut saw_conary = false;
+    for _ in 0..5 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.contains("conary-flow: written") {
+            saw_conary = true;
+            break;
+        }
+    }
+    assert!(saw_conary, "expected conary-flow header in status output");
+    drop(reader);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "mid-stream close status failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+
+    // Sub-case C: pre-closed stdout pipe on a pass with no args still completes and saves state.
+    fs::write(
+        d.join("conary-flow.json"),
+        json!({
+            "at": now,
+            "items": {
+                "sam/r#1": {
+                    "what": "PR #1",
+                    "link": null,
+                    "phase": "waiting for CI",
+                    "since": now - 10800.0,
+                    "due": now - 60.0,
+                    "kick": null
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_with_closed_stdout(bin, &config, &[]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "pre-closed pass failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+    assert!(
+        d.join("state").join("state.json").exists(),
+        "pass with closed stdout did not save state.json"
     );
 }
