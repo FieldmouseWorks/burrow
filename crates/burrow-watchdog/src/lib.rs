@@ -122,3 +122,100 @@ pub fn now() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+/// Write `args` and a trailing newline to `out`. A closed pipe
+/// (`BrokenPipe`) is treated as success so piping into `head` or `grep -q`
+/// neither panics nor fails a `pipefail` pipeline.
+fn write_line_to(
+    mut out: impl std::io::Write,
+    args: std::fmt::Arguments<'_>,
+) -> std::io::Result<()> {
+    match writeln!(out, "{args}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+/// Write `text` and a trailing newline to stdout, treating a closed pipe as
+/// success and returning any other I/O error.
+pub fn put_line(text: &str) -> Result<(), String> {
+    write_line_to(std::io::stdout().lock(), format_args!("{text}"))
+        .map_err(|e| format!("stdout: {e}"))
+}
+
+/// Write a progress line to stdout without panicking or failing a pass when
+/// stdout is closed or unavailable.
+pub(crate) fn say_args(args: std::fmt::Arguments<'_>) {
+    let _ = write_line_to(std::io::stdout().lock(), args);
+}
+
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::say_args(format_args!($($arg)*))
+    };
+}
+pub(crate) use say;
+
+#[cfg(test)]
+mod tests {
+    use super::write_line_to;
+    use std::io::{self, Write};
+
+    struct FailWriter {
+        fail_on_flush: bool,
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_on_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::from(self.kind))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_on_flush {
+                Err(io::Error::from(self.kind))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn write_line_to_handles_writes_broken_pipe_and_other_errors() {
+        let mut buf = Vec::new();
+        write_line_to(&mut buf, format_args!("hello")).unwrap();
+        assert_eq!(buf, b"hello\n");
+
+        write_line_to(
+            FailWriter {
+                fail_on_flush: false,
+                kind: io::ErrorKind::BrokenPipe,
+            },
+            format_args!("hello"),
+        )
+        .unwrap();
+
+        write_line_to(
+            FailWriter {
+                fail_on_flush: true,
+                kind: io::ErrorKind::BrokenPipe,
+            },
+            format_args!("hello"),
+        )
+        .unwrap();
+
+        let err = write_line_to(
+            FailWriter {
+                fail_on_flush: false,
+                kind: io::ErrorKind::PermissionDenied,
+            },
+            format_args!("hello"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}

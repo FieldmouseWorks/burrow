@@ -67,7 +67,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     let found = watch.found;
     for s in gone {
         let st = stalls.remove(&s).expect("a stall it has");
-        println!("moving again: {}", line(&st.item));
+        crate::say!("moving again: {}", line(&st.item));
         withdraw.extend(st.job.clone());
         // A failed unit a switch resets clears for a while with nothing
         // fixed, and fails again from a new `since`; a deploy wait is a run's
@@ -89,7 +89,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         .collect();
     for s in back {
         let st = closing.remove(&s).expect("a stall it has");
-        println!("stalled again, its notice still open: {}", line(&st.item));
+        crate::say!("stalled again, its notice still open: {}", line(&st.item));
         stalls.insert(s, st);
     }
     // Only a hold whose deadline is still to come is matched: a rest whose
@@ -113,7 +113,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         .collect();
     for (was, s) in back {
         let st = resting.remove(&was).expect("a stall it has");
-        println!(
+        crate::say!(
             "stalled again, its job's hold still standing: {}",
             line(&st.item)
         );
@@ -212,7 +212,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
                 }
                 Standing::Expired => {
                     st.hold = None;
-                    println!(
+                    crate::say!(
                         "its hold on {} reached its deadline: {}",
                         hold.on.says(),
                         line(&st.item)
@@ -223,7 +223,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
                 }
                 Standing::Changed => {
                     st.hold = None;
-                    println!(
+                    crate::say!(
                         "{} no longer holds, so its job's hold is over: {}",
                         hold.on.says(),
                         line(&st.item)
@@ -277,7 +277,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
             // it. The stuck issue's one job looks at the line as a whole.
             escalate(cfg, world, &s, st, now, out);
         } else if let (Some(kick), None) = (&kick, st.kicked) {
-            println!("stalled, kicked {kick}: {}", line(&st.item));
+            crate::say!("stalled, kicked {kick}: {}", line(&st.item));
             if kicked.insert(kick.clone()) {
                 world.kick(kick);
             }
@@ -289,7 +289,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
             // Its source hasn't looked since the kick, and its deadline may be
             // stale: no stall until it has. It kicks this pass when it writes
             // again, and being stuck itself is the source's own stall.
-            println!("waiting for a refresh: {}", line(&st.item));
+            crate::say!("waiting for a refresh: {}", line(&st.item));
         } else if (st.tried.is_some() || out.is_some()) && now >= st.first + cfg.escalate_after {
             // No job could take it all that time.
             escalate(cfg, world, &s, st, now, out);
@@ -305,7 +305,7 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
     }
 
     if let Some((_, said)) = spent.filter(|_| waiting > 0) {
-        println!("{waiting} held, not stalls: {said}");
+        crate::say!("{waiting} held, not stalls: {said}");
     }
 
     if !ready.is_empty() {
@@ -318,13 +318,13 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
             let st = stalls.get_mut(s).expect("a stall it has");
             match &jid {
                 Some(jid) => {
-                    println!("stalled, handed to proj job {jid}: {}", line(&st.item));
+                    crate::say!("stalled, handed to proj job {jid}: {}", line(&st.item));
                     st.job = Some(jid.clone());
                     st.handed = Some(now);
                     st.tried = None;
                 }
                 None => {
-                    println!("stalled, and no job could start: {}", line(&st.item));
+                    crate::say!("stalled, and no job could start: {}", line(&st.item));
                     st.tried = Some(now);
                 }
             }
@@ -468,7 +468,7 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
         burrow_settings::Config::level,
     );
     if !level.admits(burrow_settings::pipeline::Level::Jobs) {
-        println!("no job: the pipeline is at {level}, below the jobs layer");
+        crate::say!("no job: the pipeline is at {level}, below the jobs layer");
         return None;
     }
     let start = start(cfg, stalls);
@@ -489,9 +489,9 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
 fn withdrawn(world: &dyn World, job: &str) -> bool {
     let (ok, out) = world.proj(&["withdraw", job]);
     if !ok {
-        println!("couldn't withdraw proj job {job}, none of whose stalls need it now");
+        crate::say!("couldn't withdraw proj job {job}, none of whose stalls need it now");
     } else if out == "withdrawn" {
-        println!("withdrew proj job {job}: none of its stalls need it now");
+        crate::say!("withdrew proj job {job}: none of its stalls need it now");
     }
     ok
 }
@@ -505,10 +505,10 @@ fn withdrawn(world: &dyn World, job: &str) -> bool {
 fn escalate(cfg: &Config, world: &dyn World, s: &str, st: &mut Stall, now: f64, out: Option<f64>) {
     st.escalated = Some(now);
     if issue_takes(cfg, st) && out.is_none() {
-        println!("still stalled, on the stuck issue: {}", line(&st.item));
+        crate::say!("still stalled, on the stuck issue: {}", line(&st.item));
         st.entry = Some(entry(st));
     } else {
-        println!("still stalled, telling {}: {}", cfg.owner, line(&st.item));
+        crate::say!("still stalled, telling {}: {}", cfg.owner, line(&st.item));
         tell(cfg, world, s, st, now, out);
     }
 }
@@ -525,7 +525,7 @@ fn issue_takes(cfg: &Config, st: &Stall) -> bool {
 fn tell(cfg: &Config, world: &dyn World, s: &str, st: &mut Stall, now: f64, out: Option<f64>) {
     st.told = Some(now);
     if cfg.notify.is_empty() {
-        println!("no notify to tell {} with: {}", cfg.owner, line(&st.item));
+        crate::say!("no notify to tell {} with: {}", cfg.owner, line(&st.item));
         return;
     }
     let (title, body) = notice_words(cfg, st, out);

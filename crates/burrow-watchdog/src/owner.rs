@@ -233,7 +233,7 @@ fn collect_active(cfg: &Config) -> (BTreeMap<String, (String, NoticeItem)>, BTre
                 preserve.insert(source.clone());
             }
             ReadFile::Unreadable(e) => {
-                println!("owner notices unread, keeping existing state: {e}");
+                crate::say!("owner notices unread, keeping existing state: {e}");
                 preserve.insert(source.clone());
             }
             ReadFile::Ok(items) => {
@@ -245,7 +245,7 @@ fn collect_active(cfg: &Config) -> (BTreeMap<String, (String, NoticeItem)>, BTre
                         }
                         RepoAdmission::Paused => {}
                         RepoAdmission::Unreadable(e) => {
-                            println!(
+                            crate::say!(
                                 "owner notices: settings unread for {}, keeping existing state: {e}",
                                 item.repo
                             );
@@ -275,7 +275,7 @@ fn reconcile_cleared(
         .collect();
     for id in gone {
         let tr = state.owner_notices.remove(&id).expect("tracked notice");
-        println!("owner notice cleared: {} ({})", tr.item.what, tr.item.kind);
+        crate::say!("owner notice cleared: {} ({})", tr.item.what, tr.item.kind);
         if tr.told.is_some() {
             state.closing_owner_notices.insert(id, tr);
         }
@@ -353,7 +353,7 @@ fn publish_one(
         // notifier in a later deployment delivers the active notice once.
         confirmed = false;
     } else if retry_due {
-        println!("owner notice ({}): {}", item.kind, item.what);
+        crate::say!("owner notice ({}): {}", item.kind, item.what);
         let sent = world.notify(&["ensure", &nkey, &title, &body]);
         told = Some(now);
         confirmed = sent == Some(0) && world.notify(&["pending", &nkey]) == Some(0);

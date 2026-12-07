@@ -96,7 +96,7 @@ impl World for Real<'_> {
                 String::from_utf8_lossy(&out.stdout).trim().to_owned(),
             ),
             Err(e) => {
-                println!("couldn't run {}: {e}", self.cfg.proj.display());
+                crate::say!("couldn't run {}: {e}", self.cfg.proj.display());
                 (false, String::new())
             }
         }
@@ -105,7 +105,7 @@ impl World for Real<'_> {
     fn kick(&self, path: &str) {
         let url = format!("{}/{path}", self.cfg.kick);
         if let Err(e) = burrow_events::kick::kick(&url, Duration::from_secs(5)) {
-            println!("couldn't kick {path}: {e}");
+            crate::say!("couldn't kick {path}: {e}");
         }
     }
 
@@ -113,7 +113,7 @@ impl World for Real<'_> {
         match Command::new(&self.cfg.notify).args(args).status() {
             Ok(s) => s.code(),
             Err(e) => {
-                println!("couldn't run {}: {e}", self.cfg.notify);
+                crate::say!("couldn't run {}: {e}", self.cfg.notify);
                 None
             }
         }
@@ -121,7 +121,7 @@ impl World for Real<'_> {
 
     fn reading(&self, on: &Condition) -> Option<String> {
         let Some(until) = self.until() else {
-            println!("no time left to read whether {}", on.says());
+            crate::say!("no time left to read whether {}", on.says());
             return None;
         };
         // What GitHub has of a PR or an issue: None when it couldn't be
@@ -147,12 +147,12 @@ impl World for Real<'_> {
                 Ok(r) => match r.json() {
                     Ok(v) => Some(Some(v)),
                     Err(e) => {
-                        println!("couldn't read {at}: {e}");
+                        crate::say!("couldn't read {at}: {e}");
                         None
                     }
                 },
                 Err(e) => {
-                    println!("couldn't read {at}: {e}");
+                    crate::say!("couldn't read {at}: {e}");
                     None
                 }
             }
@@ -164,7 +164,7 @@ impl World for Real<'_> {
                 .success()
                 .then(|| String::from_utf8_lossy(&o.stdout).trim().to_owned()),
             Err(e) => {
-                println!("couldn't read whether {}: {e}", on.says());
+                crate::say!("couldn't read whether {}: {e}", on.says());
                 None
             }
         };
