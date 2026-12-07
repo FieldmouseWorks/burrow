@@ -63,8 +63,14 @@ pkgs.testers.runNixOSTest {
     def serial():
         return machine.succeed("cut -d' ' -f1 ${landing}/conaryd-events.serial").strip()
 
-    def started_on_serial():
-        machine.wait_until_succeeds("[ \"$(cat ${landing}/conaryd-started)\" = \"$(cut -d' ' -f1 ${landing}/conaryd-events.serial)\" ]", timeout=60)
+    def started_on_serial(after=None):
+        min_serial = "" if after is None else f' && [ "$s" -gt {int(after)} ]'
+        machine.wait_until_succeeds(
+            f's=$(cut -d" " -f1 ${landing}/conaryd-events.serial 2>/dev/null) '
+            f'&& t=$(cat ${landing}/conaryd-started 2>/dev/null) '
+            f'&& [ -n "$s" ]{min_serial} && [ "$t" = "$s" ]',
+            timeout=60,
+        )
 
     machine.wait_for_unit("multi-user.target")
     # The ledger set up, as its first sync leaves it: conaryd's other
@@ -88,11 +94,12 @@ pkgs.testers.runNixOSTest {
 
     with subtest("given the repo, conaryd starts on the publication that gives it"):
         machine.succeed("install -D -m 0400 /dev/null /run/keys/steward.pem && echo stand-in > /run/keys/steward.pem")
+        before = serial()
         machine.succeed("settings landing ${repo} conaryd")
         machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=90)
+        started_on_serial(after=before)
         machine.succeed("test -e ${landing}/conaryd-given")
         machine.wait_for_unit("conary-flow.service")
-        started_on_serial()
         assert record()["owner"] == "conaryd", record()
         assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "dev users 700"
         machine.wait_until_succeeds("test -f /var/cache/conary/flow/cache.db", timeout=60)
@@ -109,7 +116,7 @@ pkgs.testers.runNixOSTest {
         landing()
         machine.wait_for_unit("conary-flow.service")
         assert int(serial()) == int(before) + 1, (before, serial())
-        started_on_serial()
+        started_on_serial(after=before)
 
     with subtest("handing the repo back to the steward is refused"):
         said = machine.fail("settings landing ${repo} steward 2>&1")
@@ -117,10 +124,11 @@ pkgs.testers.runNixOSTest {
         assert record()["owner"] == "conaryd" and record().get("to") is None, record()
 
     with subtest("paused, its last repo taken off, conaryd stops and fails on nothing"):
+        before = serial()
         machine.succeed("settings pause ${repo}")
         machine.wait_until_succeeds("jq -e '.repos == []' ${landing}/conaryd-events.json", timeout=120)
         machine.fail("test -e ${landing}/conaryd-given")
-        started_on_serial()
+        started_on_serial(after=before)
         machine.fail("systemctl -q is-active conary-flow.service")
         machine.fail("systemctl -q is-failed conary-flow.service")
         machine.fail("systemctl -q is-failed conary-flow-given.service")
@@ -137,15 +145,20 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a scoped pipeline hold drops conaryd and wakes through burrow-events when the deadline passes"):
         machine.wait_for_unit("burrow-events.service")
+        before = serial()
         machine.succeed("settings allow ${repo}")
         machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=120)
+        started_on_serial(after=before)
+        machine.succeed("test -e ${landing}/conaryd-given")
         machine.wait_for_unit("conary-flow.service")
         deadline = int(machine.succeed("date +%s").strip()) + 15
+        before = serial()
         machine.succeed(f"settings pipeline {deadline}")
         machine.wait_until_succeeds("jq -e '.repos == []' ${landing}/conaryd-events.json", timeout=120)
         machine.fail("test -e ${landing}/conaryd-given")
-        started_on_serial()
+        started_on_serial(after=before)
         machine.fail("systemctl -q is-active conary-flow.service")
+        hold_serial = serial()
         machine.wait_until_succeeds(
             f"jq -e '.\"\" == {deadline}' ${landing}/wake.json",
             timeout=60,
@@ -153,8 +166,9 @@ pkgs.testers.runNixOSTest {
         # Do not invoke landing() by hand: burrow-events must wake burrow-landing
         # at the hold's deadline and clear wake.json once the repo is restored.
         machine.wait_until_succeeds("jq -e '.repos == [\"${repo}\"]' ${landing}/conaryd-events.json", timeout=120)
+        started_on_serial(after=hold_serial)
+        machine.succeed("test -e ${landing}/conaryd-given")
         machine.wait_for_unit("conary-flow.service")
-        started_on_serial()
-        machine.succeed("jq -e '. == {}' ${landing}/wake.json")
+        machine.wait_until_succeeds("jq -e '. == {}' ${landing}/wake.json", timeout=60)
   '';
 }

@@ -110,6 +110,14 @@ pub struct Moved {
 /// Fails, changing nothing, when the settings, the record, or the template
 /// can't be read.
 pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
+    run_with_publish_hook(cfg, patience, &mut |_| {})
+}
+
+fn run_with_publish_hook(
+    cfg: &Config,
+    patience: &Patience,
+    on_publish: &mut dyn FnMut(&Path),
+) -> Result<Moved, String> {
     let settings: burrow_settings::Config = read_json(&cfg.settings)?;
     let path = settings
         .landing_record
@@ -164,7 +172,7 @@ pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
     // Published before anything waits on it: from here Renovate merges
     // nothing in a repo entering or leaving conaryd, and conaryd is no
     // longer given a repo it is letting go of.
-    publish(&record, &path, cfg, template.as_ref(), &allowed)?;
+    publish(&record, &path, cfg, template.as_ref(), &allowed, on_publish)?;
 
     // Step 2: each handover whose letting-go side is quiet completes.
     for (repo, h) in record.repos.clone() {
@@ -189,7 +197,7 @@ pub fn run(cfg: &Config, patience: &Patience) -> Result<Moved, String> {
         moved.moved.insert(repo, to);
     }
     if !moved.moved.is_empty() {
-        publish(&record, &path, cfg, template.as_ref(), &allowed)?;
+        publish(&record, &path, cfg, template.as_ref(), &allowed, on_publish)?;
     }
 
     // Step 3: book a wake at the earliest scoped pipeline hold deadline
@@ -286,13 +294,17 @@ fn read_serial(path: &Path) -> Result<Option<Serial>, String> {
     }
 }
 
-fn hash_of(path: &Path) -> Result<String, String> {
+fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(sha2::Sha256::digest(&bytes)
+    sha2::Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect())
+        .collect()
+}
+
+fn hash_of(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(sha256_hex(&bytes))
 }
 
 /// The record, then conaryd's events file from it: the repos the record
@@ -304,6 +316,7 @@ fn publish(
     cfg: &Config,
     template: Option<&Runtime>,
     allowed: &dyn Fn(&str) -> bool,
+    on_publish: &mut dyn FnMut(&Path),
 ) -> Result<(), String> {
     if Record::read(path).ok().as_ref() != Some(record) {
         record.write(path)?;
@@ -341,19 +354,39 @@ fn publish(
     let given = !runtime.repos.is_empty();
     let mut body = serde_json::to_vec_pretty(&runtime).map_err(|e| e.to_string())?;
     body.push(b'\n');
-    if std::fs::read(events).ok().as_deref() != Some(&body[..]) {
-        replace(events, &body)?;
-    }
-    let hash = hash_of(events)?;
+    let hash = sha256_hex(&body);
+    let events_differ = std::fs::read(events).ok().as_deref() != Some(&body[..]);
     let last = read_serial(&c.serial)?;
     let count = last.as_ref().map_or(0, |l| l.count);
-    let counted = last.is_some_and(|l| l.hash.as_deref() == Some(&hash));
+    let counted = !events_differ && last.is_some_and(|l| l.hash.as_deref() == Some(&hash));
     if counted && read_marker(&c.given)? == given.then_some(Some(count)) {
         return Ok(());
     }
     let next = count + 1;
-    mark(&c.given, given.then_some(next))?;
-    replace(&c.serial, format!("{next} {hash}\n").as_bytes())
+    // Order conaryd-given asymmetrically around conary-flow's ConditionPathExists:
+    // - On grant (given == true): publish conaryd-events.json before exposing
+    //   conaryd-given so conary-flow never starts on stale events.
+    // - On take-away (given == false): remove conaryd-given before clearing
+    //   conaryd-events.json so conary-flow cannot start on an empty events file.
+    // Always write conaryd-events.serial last to trigger conary-flow-given.
+    if given {
+        if events_differ {
+            replace(events, &body)?;
+            on_publish(events);
+        }
+        mark(&c.given, Some(next))?;
+        on_publish(&c.given);
+    } else {
+        mark(&c.given, None)?;
+        on_publish(&c.given);
+        if events_differ {
+            replace(events, &body)?;
+            on_publish(events);
+        }
+    }
+    replace(&c.serial, format!("{next} {hash}\n").as_bytes())?;
+    on_publish(&c.serial);
+    Ok(())
 }
 
 /// Whether conaryd's marker is there, and the count it holds if it holds
@@ -371,10 +404,16 @@ fn mark(path: &Path, count: Option<u64>) -> Result<(), String> {
     match count {
         Some(n) => replace(path, format!("{n}\n").as_bytes()),
         None => match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", path.display()))
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::File::open(parent)
+                        .and_then(|d| d.sync_all())
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Ok(())
             }
-            _ => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
         },
     }
 }

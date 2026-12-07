@@ -677,3 +677,91 @@ fn a_pipeline_hold_books_a_wake_at_its_deadline_and_clears_it_once_expired() {
     assert_eq!(fs::read_to_string(wake).unwrap(), "{}\n");
     assert_eq!(kicks.lock().unwrap().len(), 1);
 }
+
+fn assert_publish_order(m: &Machine, expect_given: bool) {
+    let before = m.serial();
+    let expected: Vec<String> = if expect_given {
+        vec![REPO.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let mut steps = Vec::new();
+    run_with_publish_hook(&m.cfg, &PATIENT, &mut |path| {
+        if path == m.c().events {
+            assert_eq!(m.given(), expected);
+            assert!(
+                !m.c().given.exists(),
+                "conaryd-given must not be exposed while publishing conaryd-events.json"
+            );
+            assert_eq!(
+                m.serial(),
+                before,
+                "conaryd-events.serial must not advance before conaryd-events.json"
+            );
+        } else if path == m.c().given {
+            assert_eq!(m.c().given.exists(), expect_given);
+            assert_eq!(
+                m.given(),
+                [REPO],
+                "conaryd-events.json must list {REPO} when conaryd-given is updated"
+            );
+            assert_eq!(
+                m.serial(),
+                before,
+                "conaryd-events.serial must not advance before conaryd-given"
+            );
+        } else if path == m.c().serial {
+            assert_eq!(m.c().given.exists(), expect_given);
+            assert_eq!(m.given(), expected);
+            assert_eq!(
+                read_serial(&m.c().serial).unwrap().unwrap().hash.as_deref(),
+                Some(hash_of(&m.c().events).unwrap().as_str())
+            );
+        }
+        steps.push(path.to_path_buf());
+    })
+    .unwrap();
+    let expected_steps = if expect_given {
+        vec![
+            m.c().events.clone(),
+            m.c().given.clone(),
+            m.c().serial.clone(),
+        ]
+    } else {
+        vec![
+            m.c().given.clone(),
+            m.c().events.clone(),
+            m.c().serial.clone(),
+        ]
+    };
+    assert_eq!(steps, expected_steps);
+    assert_eq!(m.serial(), before + 1);
+    m.exclusive();
+}
+
+#[test]
+fn publish_order_gates_marker_around_events_and_writes_serial_last() {
+    let m = Machine::new();
+    m.run();
+    assert!(m.given().is_empty() && !m.c().given.exists());
+
+    // 1. Grant: conaryd-events.json is published before conaryd-given is exposed.
+    m.set("conaryd");
+    assert_publish_order(&m, true);
+
+    // 2. Pause last repo: conaryd-given is removed before conaryd-events.json clears repos.
+    m.settings
+        .command(&["pause".into(), REPO.into()], "test")
+        .unwrap();
+    assert_publish_order(&m, false);
+
+    // 3. Re-allow after pause: conaryd-events.json is published before conaryd-given is exposed.
+    m.settings
+        .command(&["allow".into(), REPO.into()], "test")
+        .unwrap();
+    assert_publish_order(&m, true);
+
+    // 4. Unlist last repo: conaryd-given is removed before conaryd-events.json clears repos.
+    m.unlist();
+    assert_publish_order(&m, false);
+}
