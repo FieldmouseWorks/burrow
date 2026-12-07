@@ -76,10 +76,15 @@ in pkgs.testers.runNixOSTest {
         machine.succeed("mkdir -p /tmp/gh && printf %s " + shlex.quote(json.dumps(value)) + " >" + path + "; chmod -R a+rwX /tmp/gh")
 
     def issue(repo, n):
+        # Keep the stand-in job on `proj ask` rather than `inbox-done`: once the
+        # pipeline turns back on, burrow-events runs its own catch-up proj-inbox
+        # pass concurrently, and an `inbox-done` job finishing before a later
+        # pass would close the issue and remove its inbox `job` record before
+        # `taken()` checks it.
         found = {"number": n, "user": {"login": "sam", "id": 1, "type": "User"},
                  "html_url": f"https://github.com/{repo}/issues/{n}",
                  "repository_url": f"https://api.github.com/repos/{repo}",
-                 "title": "fixture", "body": "inbox-done", "state": "open",
+                 "title": "fixture", "body": "fixture", "state": "open",
                  "labels": [{"name": "claude"}], "created_at": "2026-01-01T00:00:00Z"}
         data(f"repos/{repo}/issues", [found])
         data(f"repos/{repo}/issues/{n}", found)
@@ -111,6 +116,12 @@ in pkgs.testers.runNixOSTest {
 
     with subtest("a pause filed through the door is kept with the pipeline off"):
         machine.succeed("touch /var/lib/settings-fixture/pause")
+        # Wait for any timer-triggered pass started before the fixture file
+        # existed so `systemctl start` cannot join an older pass that missed it.
+        machine.wait_until_succeeds(
+            'test "$(systemctl show -P ActiveState burrow-settings-door.service)" = inactive',
+            timeout=30,
+        )
         machine.succeed("systemctl start burrow-settings-door.service")
         machine.succeed("test $(systemctl show -P Result burrow-settings-door.service) = success")
         shown = dev("settings show")
@@ -129,5 +140,16 @@ in pkgs.testers.runNixOSTest {
         assert not taken("o/web", 30)
         dev("proj-inbox o/r")
         assert taken("o/r", 31)
+        # Even after the job's turn finishes and another pass runs (the exact
+        # interleaving burrow-events' catch-up pass can produce), the inbox
+        # keeps o/r#31's record and leaves the paused o/web#30 untouched.
+        job = machine.succeed("cat /var/lib/burrow/proj-inbox/o_r-31/job").strip()
+        machine.wait_until_succeeds(
+            f"runuser -u dev -- bash -lc 'proj state {shlex.quote(job)}' | grep -x done",
+            timeout=120,
+        )
+        dev("proj-inbox o/r")
+        assert taken("o/r", 31)
+        assert not taken("o/web", 30)
   '';
 }
