@@ -106,11 +106,16 @@ pkgs.testers.runNixOSTest {
     a = proj('run web "sleep 600"')
     machine.wait_until_succeeds(f"su - dev -c 'proj state {a}' | grep -x running", timeout=120)
     q = proj('run ib "sleep 600"')
+    machine.wait_until_succeeds(f"ls /data/dev/jobs/.queue | grep -q -- '-{q}$'", timeout=60)
     r = proj('run bt "sleep 600"')
     machine.wait_until_succeeds(f"ls /data/dev/jobs/.queue | grep -q -- '-{r}$'", timeout=60)
     assert state(q) == "queued" and state(r) == "queued"
     in_line = {j: place(j) for j in (q, r)}
-    assert runs(in_line[r][1]) == first, runs(in_line[r][1])
+    assert in_line[q][0] < in_line[r][0], in_line
+    assert runs(in_line[q][1]) == first and runs(in_line[r][1]) == first, (
+        runs(in_line[q][1]),
+        runs(in_line[r][1]),
+    )
     queued = time.monotonic()
 
     with subtest("a proj that can't take the hand-over gets none: the turns stay on theirs, in place"):
@@ -163,9 +168,13 @@ pkgs.testers.runNixOSTest {
     with subtest("a turn already running tells the watchdog by the deployed proj"):
         # Its command waiting in line: watch_run republishes, due by the
         # stallAfterMinutes of what's deployed, not of what the turn runs.
-        machine.execute(f"su - dev -c 'cd /data/dev/jobs/{a}/1.waits && echo a lock >held && flock held sleep 20' >/dev/null 2>&1 &")
-        machine.wait_until_succeeds(f"jq -e '.items[\"{a}\"].phase | test(\"waiting in line\")' /data/dev/jobs/.waits.json", timeout=30)
-        item = json.loads(machine.succeed(f"jq -c '.items[\"{a}\"]' /data/dev/jobs/.waits.json"))
+        machine.execute(f"su - dev -c 'cd /data/dev/jobs/{a}/1.waits && echo a lock >held && flock held sleep 60' >/dev/null 2>&1 &")
+        item = json.loads(
+            machine.wait_until_succeeds(
+                f"jq -ce '.items[\"{a}\"] | select((.phase // \"\") | test(\"waiting in line\"))' /data/dev/jobs/.waits.json",
+                timeout=30,
+            )
+        )
         assert item["due"] - item["since"] == 240 * 60, item
 
     with subtest("and it takes the next slot on the new proj"):
