@@ -35,7 +35,7 @@ runs:
         # the checkout.
         CARGO_TARGET_DIR: ${{ runner.temp }}/flaky-build
         CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/flaky-build
-      run: cargo build --release --locked --quiet -p flaky
+      run: cargo build --release --locked --quiet -p burrow-flake-check --bin flaky
     - name: Run flaky's step
       shell: bash
       env:

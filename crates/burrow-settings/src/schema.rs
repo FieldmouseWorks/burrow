@@ -692,7 +692,7 @@ pub static SETTINGS: &[Setting] = &[
         &REPOS,
         Is("[]"),
         "autoland",
-        "Repos where the flow asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-review-ask): its review_ask.",
+        "Repos where the flow asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-fix/src/review_ask.rs): its review_ask.",
     ),
     flake(
         "autoland.askAsOwner.perDay",

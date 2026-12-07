@@ -3,11 +3,11 @@
 //! flow's plugins table names (`burrow-fix job CONFIG`, the module's
 //! one-line wrapper), which forwards to the broker, here against a
 //! scripted job runner and a scripted GitHub.
-use burrow_brief::Stuck;
 use burrow_fix::Config;
 use burrow_fix::broker::{Broker, GitHub, stuck_key};
 use burrow_github::fake::{Fake as FakeGitHub, actor, author, ok};
 use burrow_github::{Api, Failed, Response as GhResponse};
+use burrow_producer::brief::Stuck;
 use burrow_producer::jobs::{Jobs, Record, Turn};
 use burrow_producer::serve::{Controller, Server, Work};
 use conary_core::plugin::{Answer, Choice, Context, Limits, Next, Plugin, Request, Task};
@@ -464,8 +464,11 @@ fn each_reason_starts_one_job_on_the_stuck_role_with_its_brief() {
             "{key}"
         );
         assert!(task.contains(why.told()), "{why:?}: {task}");
-        assert!(task.contains(burrow_brief::STUCK), "{task}");
-        assert!(task.contains(burrow_brief::FINDINGS.trim_end()), "{task}");
+        assert!(task.contains(burrow_producer::brief::STUCK), "{task}");
+        assert!(
+            task.contains(burrow_producer::brief::FINDINGS.trim_end()),
+            "{task}"
+        );
         assert!(task.contains(&burrow_fix::stuck::marker(REPO, 7)), "{task}");
         // It's handed the follow-up the jobs opened, never told to look.
         assert!(task.contains("follow-up issue, sam/box#40."), "{task}");

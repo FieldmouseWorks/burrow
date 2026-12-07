@@ -1,6 +1,6 @@
 [package]
 name = "burrow-producer"
-description = "The kit every Conary flow plugin and its producer service share: the plugin's thin client, the producer's socket, its records, its signer and its check runs"
+description = "The kit every Conary flow plugin and its producer service share: the plugin's thin client, the producer's socket, its records, its signer, its check runs, and the briefs' policy text"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

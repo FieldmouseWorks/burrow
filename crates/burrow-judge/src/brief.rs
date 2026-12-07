@@ -80,7 +80,7 @@ pub fn task(j: &Judge) -> String {
                 "\n\nNothing here vouches for its CI: check it yourself. What GitHub reports on its head now \
                  (quoted, each a check and how it stands):\n{}\nA check that failed, or never finished, counts as \
                  failing unless the discussion shows it isn't the PR's.",
-                burrow_brief::quote(&checks.join("\n"))
+                burrow_producer::brief::quote(&checks.join("\n"))
             ),
         ),
         Ci::Built(built) => (
@@ -101,11 +101,11 @@ pub fn task(j: &Judge) -> String {
     let (tree, rules, diff) = (at(HEAD), at(BASE), at(DIFF));
     let reasons = j.why.iter().map(|w| reason(*w)).collect::<Vec<_>>();
     let seen = if j.why.contains(&Trigger::MajorDependency) {
-        burrow_brief::DEP_SEEN
+        burrow_producer::brief::DEP_SEEN
     } else if j.why.contains(&Trigger::RoundLimit) {
-        burrow_brief::PAST_LIMIT
+        burrow_producer::brief::PAST_LIMIT
     } else {
-        burrow_brief::REVIEWED
+        burrow_producer::brief::REVIEWED
     };
     format!(
         "You judge {repo}#{pr} (\"{title}\") at its head {head}, on {base}. Conary's flow won't land it on its \
@@ -131,12 +131,12 @@ pub fn task(j: &Judge) -> String {
          Its description (quoted, the same):\n{body}",
         title = j.title,
         reasons = reasons.join(", and "),
-        must_fix = burrow_brief::MUST_FIX,
-        reasons_rule = burrow_brief::REASONS,
-        failing = burrow_brief::FAILING,
-        land_or_owner = burrow_brief::land_or_owner(j.owner),
+        must_fix = burrow_producer::brief::MUST_FIX,
+        reasons_rule = burrow_producer::brief::REASONS,
+        failing = burrow_producer::brief::FAILING,
+        land_or_owner = burrow_producer::brief::land_or_owner(j.owner),
         owner = j.owner,
         discussion = j.discussion.quoted(),
-        body = burrow_brief::quote(j.body),
+        body = burrow_producer::brief::quote(j.body),
     )
 }

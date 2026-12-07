@@ -21,7 +21,7 @@
 //! act as, or the flow's own, opened
 //! ([`crate::discussion::Accounts::followup`]). The job is handed its
 //! number, or told to open one, and the issue it names is held to the same.
-use burrow_brief::Stuck;
+use burrow_producer::brief::Stuck;
 use serde::Deserialize;
 
 /// The marker a PR's one follow-up issue carries in its body, by which the

@@ -23,7 +23,7 @@ in
       rclone
       # gates: quarantining flaky tests (docs/CANON.md#flaky-tests), asking
       # through the gh above
-      inputs.self.packages.${stdenv.hostPlatform.system}.flaky
+      inputs.self.packages.${stdenv.hostPlatform.system}.burrow-flake-check
       # gates: a repo's CI gate, run here (flake-gate)
       (callPackage ../tools/flake-gate/package.nix { })
       # secrets tooling for sops-nix

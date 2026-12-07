@@ -4,7 +4,6 @@ mod attest;
 mod build;
 mod builds;
 mod drvs;
-mod flaky;
 mod gate;
 mod join;
 mod join_cli;
@@ -17,6 +16,7 @@ mod reserve;
 mod result;
 #[cfg(test)]
 mod result_tests;
+mod retry;
 mod reuse;
 mod shared;
 mod single;
@@ -269,7 +269,7 @@ const SILENT_SECONDS: u32 = 60 * 60;
 /// this is the longest with room for a slower runner, and for a wait for a
 /// heavy slot, which counts against it as the job's own did. flake-check.yml's
 /// jobs each give their run this and what their other steps take
-/// (burrow-workflows' timeouts test holds them to it).
+/// (burrow-flake-check's workflows `timeouts` test holds them to it).
 const RUN_SECONDS: u32 = 180 * 60;
 fn lines(v: &str) -> Vec<String> {
     v.lines().map(str::to_owned).collect()

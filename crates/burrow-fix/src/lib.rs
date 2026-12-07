@@ -23,6 +23,7 @@
 //!   role, one live a PR, through its own plugin ([`job_plugin`]).
 //! - [`discussion`]: what of a PR's discussion a stuck-role job is shown,
 //!   its configured authors' alone.
+//! - [`review_ask`]: the owner's door for connector review asks (`burrow-review-ask`).
 use conary_core::plugin::{
     Answer, Capabilities, FindingAnswer, FixResult, Identity, Kind, Next, Problem, Sandbox, Task,
 };
@@ -33,6 +34,7 @@ pub mod answers;
 pub mod brief;
 pub mod broker;
 pub mod discussion;
+pub mod review_ask;
 pub mod stuck;
 pub mod verdict;
 

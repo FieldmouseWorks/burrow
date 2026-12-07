@@ -2,8 +2,8 @@
 //! text), with where this reviewer lays the head, its base and the change
 //! out, and its own earlier findings on the PR with their replies.
 
-pub use burrow_brief::Pass;
-use burrow_brief::{Review, quote};
+pub use burrow_producer::brief::Pass;
+use burrow_producer::brief::{Review, quote};
 
 /// Where the PR's head is checked out in the look's folder.
 pub const HEAD: &str = "head";
@@ -62,7 +62,7 @@ pub fn brief_pass(l: &Look, pass: Pass) -> String {
             l.base
         ),
     };
-    burrow_brief::review_pass(
+    burrow_producer::brief::review_pass(
         &Review {
             owner: l.owner,
             repo: l.repo,

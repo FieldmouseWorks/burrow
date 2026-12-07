@@ -468,7 +468,7 @@ pub fn quoted(built: &[Built]) -> String {
                 b.check,
                 command(argv),
                 outcome.said(),
-                burrow_brief::quote(tail),
+                burrow_producer::brief::quote(tail),
             ),
             Came::NotRun(why) => format!("- {}: not run here: {why}.", b.check),
         })

@@ -1,13 +1,12 @@
 [package]
 name = "burrow-fix"
-description = "Conary's fix plugin and its broker: the flow's fix requests run as proj jobs, on the fixing role, one live fix a PR, stopped when the request is"
+description = "Conary's fix plugin and its broker, connector verdict reader, and the review-ask door"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-burrow-brief = { path = "../burrow-brief" }
 burrow-github = { path = "../burrow-github" }
 burrow-process = { path = "../burrow-process" }
 burrow-producer = { path = "../burrow-producer" }
@@ -17,14 +16,14 @@ conary-core.workspace = true
 conary-github.workspace = true
 jiff.workspace = true
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
+rustix = { version = "1.1.6", features = ["net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 burrow-github = { path = "../burrow-github", features = ["fake"] }
 burrow-test = { path = "../burrow-test" }
-rustix = { version = "1.1.6", features = ["process"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

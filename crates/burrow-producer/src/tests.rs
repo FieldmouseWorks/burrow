@@ -725,27 +725,40 @@ fn a_key_comes_only_from_its_credential() {
 
 /// Each source file's public functions, each signature as one line.
 fn public_signatures() -> Vec<(String, String)> {
-    let src = burrow_test::manifest_dir!().join("src");
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_owned();
-        if file == "tests.rs" {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut lines = BufReader::new(text.as_bytes()).lines().map(Result::unwrap);
-        while let Some(line) = lines.next() {
-            if !line.trim_start().starts_with("pub fn") {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
                 continue;
             }
-            let mut signature = line.clone();
-            while !signature.contains('{') {
-                signature.push_str(&lines.next().unwrap());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
             }
-            out.push((file.clone(), signature));
+            let file = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut lines = BufReader::new(text.as_bytes()).lines().map(Result::unwrap);
+            while let Some(line) = lines.next() {
+                if !line.trim_start().starts_with("pub fn") {
+                    continue;
+                }
+                let mut signature = line.clone();
+                while !signature.contains('{') {
+                    signature.push_str(&lines.next().unwrap());
+                }
+                out.push((file.clone(), signature));
+            }
         }
     }
+    let src = burrow_test::manifest_dir!().join("src");
+    let mut out = Vec::new();
+    walk(&src, &src, &mut out);
     out
 }
 

@@ -70,7 +70,7 @@ impl Discussion {
                 c.author
                     .as_ref()
                     .map_or("(someone deleted)", |u| u.login.as_str()),
-                burrow_brief::quote(&c.body)
+                burrow_producer::brief::quote(&c.body)
             )
         };
         let mut out = String::new();

@@ -158,7 +158,7 @@ pub fn renovate_claims(head: &str, body: &str) -> bool {
 }
 
 /// The mention that calls Codex's GitHub connector, the start of the
-/// steward's own ask (burrow-review-ask's `ASK`, which a test holds this to).
+/// steward's own ask (burrow-fix's `review_ask::ASK`, which a test holds this to).
 pub const MENTION: &str = "@codex";
 
 /// Whether a PR's title or body writes the connector's mention, as GitHub

@@ -398,7 +398,7 @@ fn a_fix_runs_as_one_job_and_answers_what_github_shows_it_pushed() {
     assert_eq!(repo, REPO);
     assert!(k.starts_with(&format!("{}/", key(REPO, 7))), "{k}");
     assert!(task.contains("0. A review finding") && task.contains("1. The check tests is red"));
-    assert!(task.contains(burrow_brief::FINDINGS.trim_end()));
+    assert!(task.contains(burrow_producer::brief::FINDINGS.trim_end()));
     assert!(runner.stopped.is_empty(), "a done job needs no stopping");
     // Its key is let go: nothing is kept for a restart to stop.
     assert_eq!(fs_count(&r.cfg.state.join("live")), 0);

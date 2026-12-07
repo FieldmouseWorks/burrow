@@ -106,12 +106,12 @@
       in pkgs.writeText "burrow-standalone-${name}" "${builtins.unsafeDiscardStringContext (runnable name machine).config.system.build.toplevel.drvPath}\n";
       # burrow's own programs, one Cargo workspace (crates/): their package
       # and their gate, built for every platform lib/project.nix knows. Its
-      # tests include the shared workflows' (crates/burrow-workflows), which
+      # tests include the shared workflows' (crates/burrow-flake-check/tests/workflows), which
       # read these files and run git, jq and nix, and the gate's run its VM
       # tests in a slot of the real heavy (burrow-heavy); proj's clone repos
       # to read their origins, gh-token's make keys with openssl, lock-age's
       # check its wait against what Renovate's lock-file wait reads
-      # (lock_wait.py), burrow-brief's that no other code holds its text, and
+      # (lock_wait.py), burrow-producer's brief tests that no other code holds its text, and
       # burrow-house's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
       # token server of their own with curl, burrow-house's the canon's crate
@@ -212,6 +212,14 @@
           # program by its old crate's package.
           // nixpkgs.lib.genAttrs [ "burrow-engines-door" "burrow-example-plugin" ] (alias "burrow-settings")
           // nixpkgs.lib.genAttrs [ "burrow-guard" "burrow-usage-reset" ] (alias "burrow-engine-anthropic")
+          # And for one that runs an S2/S3/S5 folded program by its old
+          # crate's package.
+          // {
+            burrow-brief = alias "burrow-producer" "burrow-brief";
+            burrow-review-ask = alias "burrow-fix" "burrow-review-ask";
+            burrow-scratch = alias "burrow-proj" "burrow-scratch";
+            flaky = alias "burrow-flake-check" "flaky";
+          }
         ) crates.packages)
         { ${system}.flake-gate = pkgs.callPackage ./tools/flake-gate/package.nix { }; }
         # Conary at that pin: burrow.ledger.package's default, for every

@@ -55,7 +55,7 @@ reuses the machine's own store. Both gate and paths-only negative runs require
 Nix: the negative job installs it before its path filter, configured with the
 build store when set.
 
-The behavioral tests live in `burrow-workflows/tests/workflows/gate`: they run the workflow's
+The behavioral tests live in `tests/workflows/gate`: they run the workflow's
 own steps with real git and Nix evaluation, including store substitution, the private-store retry,
 base failures, fetches, signals, VM slots, memory limits and test coverage.
 
@@ -103,7 +103,7 @@ tell, saying so: a gate signs `error` with why, and a
 negative leaves no result to attest. Each job of flake-check.yml has a
 `timeout-minutes` of its own: one that runs the gate or the negative gets
 its run's limit, the limits of its other steps and half an hour more, which
-burrow-workflows' `timeouts` test holds it to (#1488). A job with none
+`tests/workflows/timeouts.rs` holds it to (#1488). A job with none
 took GitHub's six hours, and one still going holds every failed job of
 its run from being run again.
 
@@ -123,7 +123,7 @@ bug. Anything else about a timeout can't tell (#1212).
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
 keeps the contract in [docs/CANON.md](../../docs/CANON.md#what-a-gate-does)
-for its checks (`src/flaky.rs`); unset, it builds as it always did. After
+for its checks (`src/retry.rs`); unset, it builds as it always did. After
 the build fails, a check whose own derivation is the one left to build (its
 `nix-store --realise --dry-run` names it alone) is built once more on its
 own, in the slot it took, linked apart from its first try, and without the
