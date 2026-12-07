@@ -10,130 +10,12 @@
 use super::*;
 #[cfg(test)]
 use crate::reserve::FLOOR;
-use crate::reserve::{Admit, LeaseGuard, Pool, RESERVE, watch_floor};
+use crate::reserve::{
+    Admit, LeaseGuard, Pool, RESERVE, read_rss_bytes, room_and_capacity_from, watch_floor,
+};
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-fn read(p: &Path) -> Result<String> {
-    Ok(fs::read_to_string(p)?)
-}
-fn number(p: &Path) -> Result<i128> {
-    Ok(i128::from(read(p)?.trim().parse::<u64>()?))
-}
-fn field(text: &str, key: &str) -> Result<i128> {
-    text.lines()
-        .find_map(|l| {
-            let mut w = l.split_whitespace();
-            if w.next() == Some(key) {
-                w.next()?.parse::<u64>().ok().map(i128::from)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| err(format!("missing {key}")))
-}
-fn unescape(s: &str) -> String {
-    s.replace("\\040", " ").replace("\\011", "\t")
-}
-
-fn select_cgroup(cg: &str) -> Result<Option<(bool, &str)>> {
-    let mut selected = None;
-    for l in cg.lines() {
-        let p: Vec<_> = l.splitn(3, ':').collect();
-        if p.len() != 3 {
-            return Err(err("bad cgroup"));
-        }
-        if p[1].split(',').any(|x| x == "memory") {
-            selected = Some((false, p[2]));
-            break;
-        } else if p[1].is_empty() {
-            selected = Some((true, p[2]));
-        }
-    }
-    Ok(selected)
-}
-
-fn cgroup_mount(mounts: &str, v2: bool, job: &str) -> Result<(String, PathBuf)> {
-    let mut best: Option<(String, PathBuf)> = None;
-    for l in mounts.lines() {
-        let p: Vec<_> = l.split_whitespace().collect();
-        let Some(dash) = p.iter().position(|x| *x == "-") else {
-            continue;
-        };
-        if p.len() <= dash + 3 || p.len() < 6 {
-            continue;
-        }
-        if v2 {
-            if p[dash + 1] != "cgroup2" {
-                continue;
-            }
-        } else if p[dash + 1] != "cgroup" || !p[dash + 3].split(',').any(|x| x == "memory") {
-            continue;
-        }
-        let r = unescape(p[3]);
-        let r = if r == "/" { String::new() } else { r };
-        if job != r && !job.starts_with(&format!("{r}/")) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(b, _)| r.len() < b.len()) {
-            best = Some((r, PathBuf::from(unescape(p[4]))));
-        }
-    }
-    best.ok_or_else(|| err("memory cgroup isn't mounted here"))
-}
-
-fn walk_cgroup(
-    mut at: PathBuf,
-    top: &Path,
-    v2: bool,
-    free: &mut i128,
-    cap: &mut Option<i128>,
-) -> Result<()> {
-    let (max, held, cache) = if v2 {
-        ("memory.max", "memory.current", "inactive_file")
-    } else {
-        (
-            "memory.limit_in_bytes",
-            "memory.usage_in_bytes",
-            "total_inactive_file",
-        )
-    };
-    loop {
-        let file = at.join(max);
-        if file.try_exists()? {
-            let limit = read(&file).map_err(|_| err(format!("{} can't be read", s(&file))))?;
-            if limit.trim() != "max" {
-                let limit: i128 = limit
-                    .trim()
-                    .parse::<u64>()
-                    .map(i128::from)
-                    .map_err(|_| err(format!("{} can't be read", s(&file))))?;
-                if limit < 1i128 << 62 {
-                    let remaining = (|| -> Result<i128> {
-                        Ok(limit - number(&at.join(held))?
-                            + field(&read(&at.join("memory.stat"))?, cache)?)
-                    })()
-                    .map_err(|_| {
-                        err(format!(
-                            "{} has a limit but doesn't say what it holds",
-                            s(&at)
-                        ))
-                    })?;
-                    *free = (*free).min(remaining);
-                    *cap = Some(cap.map_or(limit, |c| c.min(limit)));
-                }
-            }
-        }
-        if at == top {
-            break;
-        }
-        if !at.pop() {
-            return Err(err("cgroup ancestor escaped mount"));
-        }
-    }
-    Ok(())
-}
 
 /// Available memory and effective memory ceiling (min of `MemTotal` and any
 /// finite cgroup limit) for this job.
@@ -147,9 +29,6 @@ fn room_and_capacity() -> Result<(i128, Option<i128>)> {
     } else {
         PathBuf::from("/proc/meminfo")
     };
-    let meminfo_text = read(&meminfo)?;
-    let mut free = field(&meminfo_text, "MemAvailable:")? * 1024;
-    let mut cap = field(&meminfo_text, "MemTotal:").ok().map(|kb| kb * 1024);
     let proc = if cfg!(debug_assertions) {
         env::var_os("CGROUP_PROC")
             .map(PathBuf::from)
@@ -157,21 +36,7 @@ fn room_and_capacity() -> Result<(i128, Option<i128>)> {
     } else {
         PathBuf::from("/proc/self")
     };
-    if !proc.join("cgroup").try_exists()? {
-        return Ok((free, cap));
-    }
-    let cg = read(&proc.join("cgroup")).map_err(|_| err("its cgroups couldn't be read"))?;
-    let mounts = read(&proc.join("mountinfo")).map_err(|_| err("its cgroups couldn't be read"))?;
-    let Some((v2, job)) = select_cgroup(&cg)? else {
-        return Ok((free, cap));
-    };
-    let (r, top) = cgroup_mount(&mounts, v2, job)?;
-    let at = top.join(job[r.len()..].trim_start_matches('/'));
-    if !at.is_dir() {
-        return Err(err(format!("memory cgroup isn't at {}", s(&at))));
-    }
-    walk_cgroup(at, &top, v2, &mut free, &mut cap)?;
-    Ok((free, cap))
+    room_and_capacity_from(&meminfo, &proc).map_err(err)
 }
 
 fn room() -> Result<i128> {
@@ -310,12 +175,7 @@ impl Gauge {
         let floor = watch_floor(cap, current_shared().is_some());
         Gauge {
             room: Box::new(room),
-            held: Box::new(|pid| {
-                read(Path::new(&format!("/proc/{pid}/status")))
-                    .ok()
-                    .and_then(|t| field(&t, "VmRSS:").ok())
-                    .map_or(0, |kb| kb * 1024)
-            }),
+            held: Box::new(read_rss_bytes),
             floor,
         }
     }

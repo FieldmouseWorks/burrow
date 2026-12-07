@@ -9,10 +9,12 @@
 //! and start-time checks, and every wait is bounded so an unreadable or
 //! locked state directory fails closed.
 
+mod cgroup;
 mod daemon;
 mod dir;
 mod peaks;
 
+pub use cgroup::room_and_capacity_from;
 pub use daemon::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use dir::durable_write;
 
