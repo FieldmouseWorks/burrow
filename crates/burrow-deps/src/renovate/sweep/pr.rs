@@ -25,7 +25,7 @@ static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A job's v2 verdict on a major, as seal.rs writes it and Conary's flow
-/// reads it (conary-github's flow/markers.rs): alone on its line.
+/// reads it (conary-flow's flow/markers.rs): alone on its line.
 static ISSUANCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^<!-- major-verdict:v2 ([^\n]*) -->$").expect("a regex"));
 

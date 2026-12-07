@@ -178,6 +178,29 @@ impl Machine {
         let held = conary_github::flow::Data::open(&data, &repo).unwrap();
         held.path(0).parent().unwrap().to_path_buf()
     }
+
+    /// Record a pending worker invocation and hold its `.running` lock so
+    /// Conary's `Data::open` imports it into `flow.db` and `jobs::watch`
+    /// waits until the returned file is unlocked.
+    fn running_worker(&self, id: &str) -> fs::File {
+        let dir = self.flow_dir();
+        let inv = conary_github::flow::jobs::Invocation {
+            executable: PathBuf::from("/bin/true"),
+            task: conary_core::plugin::Task::Describe,
+            choice: None,
+            deadline: 0,
+            response_bytes: 65_536,
+            wait_cap: None,
+        };
+        fs::write(
+            dir.join(format!("{id}.job")),
+            serde_json::to_vec(&inv).unwrap(),
+        )
+        .unwrap();
+        let running = fs::File::create(dir.join(format!("{id}.running"))).unwrap();
+        running.lock().unwrap();
+        running
+    }
 }
 
 #[test]
@@ -213,10 +236,7 @@ fn conaryd_lets_go_only_once_its_pass_and_workers_have_ended() {
     assert!(m.holding().lands(Owner::Conaryd));
 
     // A worker conaryd launched is still at work: its `.running` lock held.
-    let dir = m.flow_dir();
-    fs::write(dir.join("7-1.job"), b"{}").unwrap();
-    let running = fs::File::create(dir.join("7-1.running")).unwrap();
-    running.lock().unwrap();
+    let running = m.running_worker("7-1");
 
     m.unlist();
     // Taken off conaryd's events file at once, and kept in a non-landing
@@ -435,10 +455,7 @@ fn with_conaryd_gone_its_repo_comes_back_once_its_workers_have_exited() {
     assert!(m.holding().lands(Owner::Conaryd));
     // A deploy takes the last repo off burrow.landing.conaryd: conaryd no
     // longer runs, and burrow-landing waits for its active workers to exit.
-    let dir = m.flow_dir();
-    fs::write(dir.join("3-1.job"), b"{}").unwrap();
-    let running = fs::File::create(dir.join("3-1.running")).unwrap();
-    running.lock().unwrap();
+    let running = m.running_worker("3-1");
     let narrower = burrow_settings::Config {
         conaryd: vec![],
         ..m.settings.clone()

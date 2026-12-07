@@ -420,7 +420,7 @@ pkgs.testers.runNixOSTest {
     BASE = meta["base"]
     HEAD = meta["head"]
     TREE = meta["tree"]
-    EMPTY_CTX = hashlib.sha256(b'{"threads":[],"reviews":[]}').hexdigest()
+    EMPTY_CTX = hashlib.sha256(b'{"version":2,"threads":[],"reviews":[]}').hexdigest()
 
     machine.succeed(f"printf %s {shlex.quote(json.dumps(meta))} >/run/mock-meta.json")
     machine.succeed("systemd-run --unit=mock-github ${mockGitHub} /run/mock-meta.json")

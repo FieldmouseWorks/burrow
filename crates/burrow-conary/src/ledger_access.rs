@@ -43,7 +43,7 @@ use std::path::Path;
 pub const WRITABLE: [&str; 4] = ["lock", "ops.jsonl", "anchor", "merge-bases"];
 
 /// The directories in the ledger both writers make files in and open them
-/// in place: conary-github's train/held.rs takes each repository's train
+/// in place: conary-flow's train/held.rs takes each repository's train
 /// lock in train (`lock_path`, `holding_repo`: `create_dir_all`, then an
 /// open that creates). Shared as the ledger's directory is, and their
 /// regular files as [`WRITABLE`]'s are, unless the directory is private

@@ -126,7 +126,7 @@ let
     (if !(lib.elem on.burrow.updates.renovate.runLock on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear a run of Renovate end" else null)
     (if on.systemd.tmpfiles.settings.burrow.${on.burrow.updates.renovate.runLock}.f.mode != "0644" then "Renovate's run lock may be unreadable to burrow-landing, which runs as the flow's user" else null)
     (if on.burrow.events.landing.forward != on.burrow.landing.port then "deliveries don't go where conaryd listens" else null)
-    # Every event Conary's own table kicks a pass on (conary-github's
+    # Every event Conary's own table kicks a pass on (conary-flow's
     # events::EVENTS, named in its docs/conaryd.md), workflow jobs' start
     # among them: one missing is a kick conaryd never gets.
     (let takes = [ "pull_request" "pull_request_review" "pull_request_review_comment" "pull_request_review_thread"
