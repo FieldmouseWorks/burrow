@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LOCK_TIMEOUT, LeaseFile, LeaseRecord,
-    NEXT_SEQ, RESERVE, admit_decision,
+    NEXT_SEQ, RESERVE, admit_decision, cgroup,
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
     durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms, other_unspent,
     peaks::{DynamicPeakLimiter, DynamicPeakPlan, PeakFile},
@@ -134,6 +134,7 @@ pub(super) struct PeerCred {
 pub(super) struct DaemonConfig {
     pub(super) trust_client_room: bool,
     pub(super) meminfo_path: Option<PathBuf>,
+    pub(super) proc_root: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -141,6 +142,7 @@ impl DaemonConfig {
         Self {
             trust_client_room: false,
             meminfo_path: None,
+            proc_root: Some(PathBuf::from("/proc")),
         }
     }
 }
@@ -268,6 +270,7 @@ impl DaemonState {
 
     fn resolve_room_and_headroom(
         &self,
+        peer: PeerCred,
         client_room: Option<i128>,
         client_headroom: i128,
     ) -> (Result<i128, String>, i128, i128) {
@@ -293,11 +296,29 @@ impl DaemonState {
                     );
                 };
                 let client_floor = client_headroom.max(FLOOR.min(min_host_floor));
-                if cr.saturating_sub(client_floor) < free.saturating_sub(host_headroom) {
-                    (Ok(cr), client_floor, min_reserve)
-                } else {
-                    (Ok(free), host_headroom, min_reserve)
+                let (mut best_room, mut best_floor) =
+                    if cr.saturating_sub(client_floor) < free.saturating_sub(host_headroom) {
+                        (cr, client_floor)
+                    } else {
+                        (free, host_headroom)
+                    };
+                if let Some(proc_root) = self.config.proc_root.as_deref() {
+                    match cgroup::peer_cgroup_room(proc_root, peer.pid, free, cap) {
+                        Ok(Some((peer_free, peer_cap))) => {
+                            let peer_floor = client_headroom
+                                .max(watch_floor(peer_cap, true).min(min_host_floor));
+                            if peer_free.saturating_sub(peer_floor)
+                                < best_room.saturating_sub(best_floor)
+                            {
+                                best_room = peer_free;
+                                best_floor = peer_floor;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => return (Err(e), host_headroom, min_reserve),
+                    }
                 }
+                (Ok(best_room), best_floor, min_reserve)
             }
             Err(e) => (Err(e), client_headroom.max(FLOOR), RESERVE),
         }
@@ -390,7 +411,7 @@ impl DaemonState {
             return Response::Wait;
         }
         let (room, eff_headroom, min_reserve) =
-            self.resolve_room_and_headroom(client_room, headroom);
+            self.resolve_room_and_headroom(peer, client_room, headroom);
         match admit_decision(
             &self.leases,
             &self.peaks,
@@ -424,7 +445,7 @@ impl DaemonState {
             return resp;
         }
         let (room, eff_headroom, min_reserve) =
-            self.resolve_room_and_headroom(client_room, headroom);
+            self.resolve_room_and_headroom(peer, client_room, headroom);
         match retry_admit_decision(
             &self.leases,
             &self.peaks,
@@ -455,7 +476,7 @@ impl DaemonState {
             return resp;
         }
         let (room, eff_headroom, min_reserve) =
-            self.resolve_room_and_headroom(client_room, headroom);
+            self.resolve_room_and_headroom(peer, client_room, headroom);
         match guarded_admit_decision(
             &self.leases,
             &self.peaks,
@@ -1041,7 +1062,7 @@ mod tests {
         let state = tmp.path().join("state");
         let cfg = DaemonConfig {
             trust_client_room: true,
-            meminfo_path: None,
+            ..DaemonConfig::default()
         };
         let daemon = start_daemon(sock.clone(), state.clone(), cfg.clone());
 
@@ -1049,7 +1070,7 @@ mod tests {
         let pool_b = Pool::at_socket(sock.clone(), "repo:b:apart".into());
 
         // Learn 6G peak via active lease on pool_b.
-        let room = Ok(10 * G);
+        let room = || Ok(10 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,
@@ -1073,7 +1094,7 @@ mod tests {
         assert!(pool_a.try_acquire(&req).unwrap().is_none());
 
         let guard_err = pool_a
-            .try_acquire_guarded(Ok(10 * G), 2 * G, "bulk eval")
+            .try_acquire_guarded(|| Ok(10 * G), 2 * G, "bulk eval")
             .unwrap_err();
         assert!(guard_err.contains("under 4G reserve"), "{guard_err}");
 
@@ -1098,6 +1119,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo.clone()),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1182,6 +1204,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo.clone()),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1280,6 +1303,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo.clone()),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1377,6 +1401,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1454,6 +1479,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1498,6 +1524,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo.clone()),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1591,7 +1618,7 @@ mod tests {
             state,
             DaemonConfig {
                 trust_client_room: true,
-                meminfo_path: None,
+                ..DaemonConfig::default()
             },
         );
         assert_eq!(
@@ -1603,7 +1630,7 @@ mod tests {
         );
 
         let pool = Pool::at_socket(sock.clone(), "repo:commitments:apart".into());
-        let room = Ok(16 * G);
+        let room = || Ok(16 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,
@@ -1646,6 +1673,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo.clone()),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1731,6 +1759,7 @@ mod tests {
             DaemonConfig {
                 trust_client_room: false,
                 meminfo_path: Some(meminfo),
+                proc_root: None,
             },
         )
         .unwrap();
@@ -1876,5 +1905,120 @@ mod tests {
             Response::Ok
         ));
         assert_eq!(daemon.peaks.expected("dyn:0:apart", RESERVE), Some(6 * G));
+    }
+
+    #[test]
+    fn socket_daemon_resamples_peer_cgroup_room_during_serialized_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("run/reserve.sock");
+        let state = tmp.path().join("state");
+        let meminfo = tmp.path().join("meminfo");
+        // Plenty of host RAM (64 GiB total, 50 GiB available) so the caller's
+        // tighter 12 GiB cgroup is the binding constraint.
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 52428800 kB\n",
+        )
+        .unwrap();
+
+        let cgroup_root = tmp.path().join("sys-cgroup");
+        let job_cg = cgroup_root.join("job");
+        fs::create_dir_all(&job_cg).unwrap();
+        fs::write(job_cg.join("memory.max"), format!("{}\n", 12 * G)).unwrap();
+        fs::write(job_cg.join("memory.current"), format!("{}\n", 3 * G)).unwrap();
+        fs::write(job_cg.join("memory.stat"), "inactive_file 0\n").unwrap();
+
+        let proc_root = tmp.path().join("proc");
+        let self_proc = proc_root.join("self");
+        let peer_proc = proc_root.join(std::process::id().to_string());
+        fs::create_dir_all(&self_proc).unwrap();
+        fs::create_dir_all(&peer_proc).unwrap();
+        fs::write(self_proc.join("cgroup"), "0::/\n").unwrap();
+        fs::write(
+            self_proc.join("mountinfo"),
+            format!(
+                "28 1 0:25 / {} rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw\n",
+                cgroup_root.display()
+            ),
+        )
+        .unwrap();
+        fs::write(peer_proc.join("cgroup"), "0::/job\n").unwrap();
+
+        let _daemon = start_daemon(
+            sock.clone(),
+            state,
+            DaemonConfig {
+                trust_client_room: false,
+                meminfo_path: Some(meminfo),
+                proc_root: Some(proc_root),
+            },
+        );
+
+        let pool = Pool::at_socket(sock, "cg:socket:apart".into());
+        let stale_room = || Ok(9 * G);
+        let req = Admit {
+            room: &stale_room,
+            headroom: 2 * G,
+            busy_local: 0,
+            side_cap: 4,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+        };
+
+        // Initially 9 GiB is free in the 12 GiB cgroup: admission succeeds.
+        let initial = pool.try_acquire(&req).unwrap().unwrap();
+        initial.record_peak(4 * G);
+        drop(initial);
+
+        // Now cgroup memory usage grows to 7 GiB (leaving only 5 GiB free, so
+        // 5G - 4G = 1G < 2G headroom), while the client still passes its stale
+        // pre-queue 9 GiB reading across initial, retry, and guarded socket paths.
+        fs::write(job_cg.join("memory.current"), format!("{}\n", 7 * G)).unwrap();
+
+        assert!(
+            pool.try_acquire(&req).unwrap().is_none(),
+            "socket try_acquire over-admitted on stale pre-queue cgroup room"
+        );
+        assert!(
+            pool.try_acquire_retry(&req).unwrap().is_none(),
+            "socket try_acquire_retry over-admitted on stale pre-queue cgroup room"
+        );
+        assert!(
+            pool.try_acquire_guarded(stale_room, 2 * G, "bulk eval")
+                .is_err(),
+            "socket try_acquire_guarded over-admitted on stale pre-queue cgroup room"
+        );
+
+        // Once usage drops back to 3 GiB (9 GiB free), all three paths admit.
+        fs::write(job_cg.join("memory.current"), format!("{}\n", 3 * G)).unwrap();
+        drop(pool.try_acquire(&req).unwrap().expect("initial fits"));
+        drop(pool.try_acquire_retry(&req).unwrap().expect("retry fits"));
+        drop(
+            pool.try_acquire_guarded(stale_room, 2 * G, "bulk eval")
+                .expect("guarded fits"),
+        );
+
+        // Missing or unreadable peer cgroup while cgroups exist must fail closed.
+        fs::remove_file(peer_proc.join("cgroup")).unwrap();
+        let timed_req = Admit {
+            room: &stale_room,
+            headroom: 2 * G,
+            busy_local: 0,
+            side_cap: 4,
+            wait_elapsed: Duration::from_secs(5),
+            max_wait: Duration::from_secs(5),
+        };
+        assert_eq!(
+            pool.try_acquire(&timed_req).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            pool.try_acquire_retry(&timed_req).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert!(
+            pool.try_acquire_guarded(stale_room, 2 * G, "bulk eval")
+                .is_err()
+        );
     }
 }

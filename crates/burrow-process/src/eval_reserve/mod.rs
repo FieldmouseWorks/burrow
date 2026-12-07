@@ -9,10 +9,12 @@
 //! and start-time checks, and every wait is bounded so an unreadable or
 //! locked state directory fails closed.
 
+mod cgroup;
 mod daemon;
 mod dir;
 mod peaks;
 
+pub use cgroup::room_and_capacity_from;
 pub use daemon::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use dir::durable_write;
 
@@ -480,8 +482,10 @@ impl Drop for LeaseGuard {
 }
 
 /// Context passed into admission to decide whether a new evaluation fits now.
+/// `room` is sampled inside the reservation lock so available memory is paired
+/// with the exact lease snapshot that governs unspent reservations.
 pub struct Admit<'a> {
-    pub room: &'a Result<i128, String>,
+    pub room: &'a dyn Fn() -> Result<i128, String>,
     pub headroom: i128,
     pub busy_local: usize,
     pub side_cap: usize,
@@ -576,6 +580,7 @@ impl Pool {
             return Ok(None);
         }
         if let Backend::Socket(sock) = &*self.backend {
+            let room = (req.room)().ok();
             return self.acquire_via_socket(
                 sock,
                 &daemon::Request::TryAcquire {
@@ -585,7 +590,7 @@ impl Pool {
                     side_cap: req.side_cap,
                     wait_elapsed_ms: req.wait_elapsed.as_millis() as u64,
                     max_wait_ms: req.max_wait.as_millis() as u64,
-                    room: req.room.as_ref().copied().ok(),
+                    room,
                 },
             );
         }
@@ -599,11 +604,12 @@ impl Pool {
                 .max(Duration::from_millis(50)),
         );
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
+            let room = (req.room)();
             let Some(expected) = admit_decision(
                 leases,
                 peaks,
                 &self.key,
-                req.room,
+                &room,
                 req.headroom,
                 req.busy_local,
                 req.wait_elapsed,
@@ -640,6 +646,7 @@ impl Pool {
     /// [`io::ErrorKind::TimedOut`] at `req.max_wait`.
     pub fn try_acquire_retry(&self, req: &Admit<'_>) -> io::Result<Option<LeaseGuard>> {
         if let Backend::Socket(sock) = &*self.backend {
+            let room = (req.room)().ok();
             return self.acquire_via_socket(
                 sock,
                 &daemon::Request::TryAcquireRetry {
@@ -647,7 +654,7 @@ impl Pool {
                     headroom: req.headroom,
                     wait_elapsed_ms: req.wait_elapsed.as_millis() as u64,
                     max_wait_ms: req.max_wait.as_millis() as u64,
-                    room: req.room.as_ref().copied().ok(),
+                    room,
                 },
             );
         }
@@ -661,11 +668,12 @@ impl Pool {
                 .max(Duration::from_millis(50)),
         );
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
+            let room = (req.room)();
             let Some(expected) = retry_admit_decision(
                 leases,
                 peaks,
                 &self.key,
-                req.room,
+                &room,
                 req.headroom,
                 req.wait_elapsed,
                 req.max_wait,
@@ -708,9 +716,8 @@ impl Pool {
             if stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let room_now = room_fn();
             let req = Admit {
-                room: &room_now,
+                room: &room_fn,
                 headroom,
                 busy_local: 0,
                 side_cap: 1,
@@ -743,12 +750,13 @@ impl Pool {
     /// or if the shared reservation state cannot be verified.
     pub fn try_acquire_guarded(
         &self,
-        room: Result<i128, String>,
+        room_fn: impl Fn() -> Result<i128, String>,
         headroom: i128,
         what: &str,
     ) -> Result<LeaseGuard, String> {
         if let Backend::Socket(sock) = &*self.backend {
-            let client_room = room.map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
+            let client_room =
+                room_fn().map_err(|e| format!("{what}: memory limit is unknown ({e})"))?;
             return match daemon::send_request(
                 sock,
                 &daemon::Request::TryAcquireGuarded {
@@ -777,6 +785,7 @@ impl Pool {
         let owner_uid = current_creds().map(|c| c.euid);
         let now = now_ms();
         let res = self.with_state(true, |leases, peaks| {
+            let room = room_fn();
             let expected = match guarded_admit_decision(
                 leases,
                 peaks,
@@ -1028,10 +1037,9 @@ mod tests {
         durable_write(&leases_path, &serde_json::to_vec(&stale).unwrap()).unwrap();
         let pool = Pool::in_dir(dir.path().to_path_buf(), "k".into());
         pool.record_peak(6 * G);
-        let room = Ok(10 * G);
         let g = pool
             .try_acquire(&Admit {
-                room: &room,
+                room: &|| Ok(10 * G),
                 headroom: 2 * G,
                 busy_local: 0,
                 side_cap: 4,
@@ -1096,7 +1104,7 @@ Groups:\t100 997 998
     fn refuses_world_writable_and_symlink_state_dirs() {
         let root = tempfile::tempdir().unwrap();
         let stop = AtomicBool::new(false);
-        let room = Ok(16 * G);
+        let room = || Ok(16 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,
@@ -1132,7 +1140,7 @@ Groups:\t100 997 998
                 io::ErrorKind::PermissionDenied
             );
             let guarded_err = pool
-                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .try_acquire_guarded(|| Ok(16 * G), 2 * G, "bulk eval")
                 .unwrap_err();
             assert!(
                 guarded_err.contains("reserve") && guarded_err.contains("unavailable"),
@@ -1158,7 +1166,7 @@ Groups:\t100 997 998
         );
         assert!(
             sym_pool
-                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .try_acquire_guarded(|| Ok(16 * G), 2 * G, "bulk eval")
                 .is_err()
         );
     }
@@ -1180,7 +1188,7 @@ Groups:\t100 997 998
         let p1 = Pool::in_dir(dir.path().to_path_buf(), "k1".into());
         let p2 = Pool::in_dir(dir.path().to_path_buf(), "k2".into());
         let stop = AtomicBool::new(false);
-        let room = Ok(16 * G);
+        let room = || Ok(16 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,
@@ -1201,7 +1209,7 @@ Groups:\t100 997 998
                 io::ErrorKind::TimedOut
             );
             let msg = pool
-                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .try_acquire_guarded(|| Ok(16 * G), 2 * G, "bulk eval")
                 .unwrap_err();
             assert!(
                 msg.contains("timed out") || msg.contains("unavailable"),
@@ -1221,7 +1229,7 @@ Groups:\t100 997 998
         );
         assert!(
             broken_pool
-                .try_acquire_guarded(Ok(16 * G), 2 * G, "bulk eval")
+                .try_acquire_guarded(|| Ok(16 * G), 2 * G, "bulk eval")
                 .is_err()
         );
     }
@@ -1231,10 +1239,9 @@ Groups:\t100 997 998
         let dir = tempfile::tempdir().unwrap();
         let leases_path = dir.path().join("leases.json");
         let pool = Pool::in_dir(dir.path().to_path_buf(), "k".into());
-        let room = Ok(16 * G);
         let guard = pool
             .try_acquire(&Admit {
-                room: &room,
+                room: &|| Ok(16 * G),
                 headroom: 2 * G,
                 busy_local: 0,
                 side_cap: 2,
@@ -1269,7 +1276,7 @@ Groups:\t100 997 998
         let pool_b = Pool::in_dir(dir.path().to_path_buf(), "gate-b:apart".into());
         pool_b.record_peak(6 * G);
 
-        let room = Ok(10 * G);
+        let room = || Ok(10 * G);
         let holder_b = pool_b
             .try_acquire(&Admit {
                 room: &room,
@@ -1396,7 +1403,7 @@ Groups:\t100 997 998
         pool_warmed.record_peak(4 * G);
         blocker.record_peak(6 * G);
 
-        let room = Ok(10 * G);
+        let room = || Ok(10 * G);
         let _held = blocker
             .try_acquire(&Admit {
                 room: &room,
@@ -1409,9 +1416,12 @@ Groups:\t100 997 998
             .unwrap()
             .unwrap();
 
-        let unknown: Result<i128, String> = Err("unknown".into());
+        let unknown = || Err("unknown".to_owned());
         for pool in [&pool_warmed, &pool_unseen] {
-            for r in [&room, &unknown] {
+            for r in [
+                &room as &dyn Fn() -> Result<i128, String>,
+                &unknown as &dyn Fn() -> Result<i128, String>,
+            ] {
                 assert!(
                     pool.try_acquire(&Admit {
                         room: r,
@@ -1676,7 +1686,7 @@ Groups:\t100 997 998
         let unseen = Pool::in_dir(dir.path().to_path_buf(), "unseen:apart".into());
         warm.record_peak(4 * G);
 
-        fn admit(room: &Result<i128, String>, elapsed: Duration) -> Admit<'_> {
+        fn admit(room: &dyn Fn() -> Result<i128, String>, elapsed: Duration) -> Admit<'_> {
             Admit {
                 room,
                 headroom: 2 * G,
@@ -1686,13 +1696,16 @@ Groups:\t100 997 998
                 max_wait: Duration::from_secs(5),
             }
         }
-        let short = Ok(5 * G);
-        let unknown: Result<i128, String> = Err("unknown".into());
+        let short = || Ok(5 * G);
+        let unknown = || Err("unknown".to_owned());
         assert!(
-            warm.try_acquire_guarded(Ok(5 * G), 2 * G, "bulk eval")
+            warm.try_acquire_guarded(|| Ok(5 * G), 2 * G, "bulk eval")
                 .is_err()
         );
-        for r in [&short, &unknown] {
+        for r in [
+            &short as &dyn Fn() -> Result<i128, String>,
+            &unknown as &dyn Fn() -> Result<i128, String>,
+        ] {
             for pool in [&warm, &unseen] {
                 assert!(
                     pool.try_acquire(&admit(r, Duration::ZERO))
@@ -1720,16 +1733,20 @@ Groups:\t100 997 998
         }
 
         let dedicated = Pool::ephemeral("solo:apart".into());
-        for r in [Ok(3 * G), Err("unknown".into())] {
+        let tight = || Ok(3 * G);
+        for r in [
+            &tight as &dyn Fn() -> Result<i128, String>,
+            &unknown as &dyn Fn() -> Result<i128, String>,
+        ] {
             assert!(
                 dedicated
-                    .try_acquire(&admit(&r, Duration::ZERO))
+                    .try_acquire(&admit(r, Duration::ZERO))
                     .unwrap()
                     .is_some()
             );
             assert!(
                 dedicated
-                    .try_acquire_retry(&admit(&r, Duration::ZERO))
+                    .try_acquire_retry(&admit(r, Duration::ZERO))
                     .unwrap()
                     .is_some()
             );
@@ -1738,7 +1755,7 @@ Groups:\t100 997 998
 
     #[test]
     fn cold_key_probes_serialize_across_independent_pools_until_peak_learned() {
-        fn req(room: &Result<i128, String>, elapsed: Duration) -> Admit<'_> {
+        fn req(room: &dyn Fn() -> Result<i128, String>, elapsed: Duration) -> Admit<'_> {
             Admit {
                 room,
                 headroom: 2 * G,
@@ -1753,7 +1770,7 @@ Groups:\t100 997 998
         let gate2 = Pool::in_dir(dir.path().to_path_buf(), "repo:cold:apart".into());
         let other = Pool::in_dir(dir.path().to_path_buf(), "repo:other:apart".into());
 
-        let roomy = Ok(32 * G);
+        let roomy = || Ok(32 * G);
         let lease1 = gate1
             .try_acquire(&req(&roomy, Duration::ZERO))
             .unwrap()
@@ -1792,7 +1809,7 @@ Groups:\t100 997 998
         );
 
         lease1.record_peak(6 * G);
-        let tight = Ok(10 * G);
+        let tight = || Ok(10 * G);
         assert!(
             gate2
                 .try_acquire(&req(&tight, Duration::ZERO))
@@ -1870,10 +1887,9 @@ Groups:\t100 997 998
         )
         .unwrap();
         let p2 = Pool::in_dir(dir.path().to_path_buf(), "other".into());
-        let room = Ok(10 * G);
         assert!(
             p2.try_acquire(&Admit {
-                room: &room,
+                room: &|| Ok(10 * G),
                 headroom: 2 * G,
                 busy_local: 0,
                 side_cap: 2,
@@ -1927,5 +1943,109 @@ Groups:\t100 997 998
         assert_eq!(repo_common_root(&wt_sub).unwrap(), expected);
         assert_eq!(repo_common_root(&wt_rel).unwrap(), expected);
         assert_ne!(repo_common_root(&other).unwrap(), expected);
+    }
+
+    #[test]
+    fn try_acquire_variants_sample_room_after_acquiring_reservation_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(dir.path().to_path_buf(), "toctou:apart".into());
+        pool.record_peak(6 * G);
+        let mut active = Vec::new();
+        for busy in 0..4 {
+            active.push(
+                pool.try_acquire(&Admit {
+                    room: &|| Ok(30 * G),
+                    headroom: 3 * G,
+                    busy_local: busy,
+                    side_cap: 8,
+                    wait_elapsed: Duration::ZERO,
+                    max_wait: Duration::from_secs(5),
+                })
+                .unwrap()
+                .unwrap(),
+            );
+        }
+
+        let lock_path = dir.path().join(".lock");
+        let leases_path = dir.path().join("leases.json");
+        let run_case = |mode: &'static str| {
+            // Reset all leases to actual = 0 before holding the lock.
+            let mut leases: LeaseFile = read_json_file(&leases_path).unwrap();
+            for l in &mut leases.leases {
+                l.actual = 0;
+            }
+            durable_write(&leases_path, &serde_json::to_vec(&leases).unwrap()).unwrap();
+
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            lock.try_lock().unwrap();
+
+            let room = Arc::new(Mutex::new(30 * G));
+            let sampled_before_unlock = Arc::new(AtomicBool::new(false));
+            let room_r = room.clone();
+            let sampled_r = sampled_before_unlock.clone();
+            let pool_w = pool.clone();
+
+            let handle = std::thread::spawn(move || {
+                let read_room = || {
+                    sampled_r.store(true, Ordering::SeqCst);
+                    Ok(*room_r.lock().unwrap())
+                };
+                match mode {
+                    "try_acquire" => pool_w
+                        .try_acquire(&Admit {
+                            room: &read_room,
+                            headroom: 3 * G,
+                            busy_local: 0,
+                            side_cap: 8,
+                            wait_elapsed: Duration::ZERO,
+                            max_wait: Duration::from_secs(5),
+                        })
+                        .unwrap()
+                        .is_some(),
+                    "try_acquire_retry" => pool_w
+                        .try_acquire_retry(&Admit {
+                            room: &read_room,
+                            headroom: 3 * G,
+                            busy_local: 0,
+                            side_cap: 8,
+                            wait_elapsed: Duration::ZERO,
+                            max_wait: Duration::from_secs(5),
+                        })
+                        .unwrap()
+                        .is_some(),
+                    "try_acquire_guarded" => {
+                        pool_w.try_acquire_guarded(read_room, 3 * G, "bulk").is_ok()
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                !sampled_before_unlock.load(Ordering::SeqCst),
+                "{mode} sampled room before acquiring the reservation lock"
+            );
+
+            for l in &mut leases.leases {
+                l.actual = 6 * G;
+            }
+            durable_write(&leases_path, &serde_json::to_vec(&leases).unwrap()).unwrap();
+            *room.lock().unwrap() = 6 * G;
+            drop(lock);
+
+            assert!(
+                !handle.join().unwrap(),
+                "{mode} over-admitted a 5th 6G lease using stale pre-lock room"
+            );
+        };
+
+        for mode in ["try_acquire", "try_acquire_retry", "try_acquire_guarded"] {
+            run_case(mode);
+        }
+        drop(active);
     }
 }

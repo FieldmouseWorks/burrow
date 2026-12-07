@@ -10,130 +10,12 @@
 use super::*;
 #[cfg(test)]
 use crate::reserve::FLOOR;
-use crate::reserve::{Admit, LeaseGuard, Pool, RESERVE, watch_floor};
+use crate::reserve::{
+    Admit, LeaseGuard, Pool, RESERVE, read_rss_bytes, room_and_capacity_from, watch_floor,
+};
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-fn read(p: &Path) -> Result<String> {
-    Ok(fs::read_to_string(p)?)
-}
-fn number(p: &Path) -> Result<i128> {
-    Ok(i128::from(read(p)?.trim().parse::<u64>()?))
-}
-fn field(text: &str, key: &str) -> Result<i128> {
-    text.lines()
-        .find_map(|l| {
-            let mut w = l.split_whitespace();
-            if w.next() == Some(key) {
-                w.next()?.parse::<u64>().ok().map(i128::from)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| err(format!("missing {key}")))
-}
-fn unescape(s: &str) -> String {
-    s.replace("\\040", " ").replace("\\011", "\t")
-}
-
-fn select_cgroup(cg: &str) -> Result<Option<(bool, &str)>> {
-    let mut selected = None;
-    for l in cg.lines() {
-        let p: Vec<_> = l.splitn(3, ':').collect();
-        if p.len() != 3 {
-            return Err(err("bad cgroup"));
-        }
-        if p[1].split(',').any(|x| x == "memory") {
-            selected = Some((false, p[2]));
-            break;
-        } else if p[1].is_empty() {
-            selected = Some((true, p[2]));
-        }
-    }
-    Ok(selected)
-}
-
-fn cgroup_mount(mounts: &str, v2: bool, job: &str) -> Result<(String, PathBuf)> {
-    let mut best: Option<(String, PathBuf)> = None;
-    for l in mounts.lines() {
-        let p: Vec<_> = l.split_whitespace().collect();
-        let Some(dash) = p.iter().position(|x| *x == "-") else {
-            continue;
-        };
-        if p.len() <= dash + 3 || p.len() < 6 {
-            continue;
-        }
-        if v2 {
-            if p[dash + 1] != "cgroup2" {
-                continue;
-            }
-        } else if p[dash + 1] != "cgroup" || !p[dash + 3].split(',').any(|x| x == "memory") {
-            continue;
-        }
-        let r = unescape(p[3]);
-        let r = if r == "/" { String::new() } else { r };
-        if job != r && !job.starts_with(&format!("{r}/")) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(b, _)| r.len() < b.len()) {
-            best = Some((r, PathBuf::from(unescape(p[4]))));
-        }
-    }
-    best.ok_or_else(|| err("memory cgroup isn't mounted here"))
-}
-
-fn walk_cgroup(
-    mut at: PathBuf,
-    top: &Path,
-    v2: bool,
-    free: &mut i128,
-    cap: &mut Option<i128>,
-) -> Result<()> {
-    let (max, held, cache) = if v2 {
-        ("memory.max", "memory.current", "inactive_file")
-    } else {
-        (
-            "memory.limit_in_bytes",
-            "memory.usage_in_bytes",
-            "total_inactive_file",
-        )
-    };
-    loop {
-        let file = at.join(max);
-        if file.try_exists()? {
-            let limit = read(&file).map_err(|_| err(format!("{} can't be read", s(&file))))?;
-            if limit.trim() != "max" {
-                let limit: i128 = limit
-                    .trim()
-                    .parse::<u64>()
-                    .map(i128::from)
-                    .map_err(|_| err(format!("{} can't be read", s(&file))))?;
-                if limit < 1i128 << 62 {
-                    let remaining = (|| -> Result<i128> {
-                        Ok(limit - number(&at.join(held))?
-                            + field(&read(&at.join("memory.stat"))?, cache)?)
-                    })()
-                    .map_err(|_| {
-                        err(format!(
-                            "{} has a limit but doesn't say what it holds",
-                            s(&at)
-                        ))
-                    })?;
-                    *free = (*free).min(remaining);
-                    *cap = Some(cap.map_or(limit, |c| c.min(limit)));
-                }
-            }
-        }
-        if at == top {
-            break;
-        }
-        if !at.pop() {
-            return Err(err("cgroup ancestor escaped mount"));
-        }
-    }
-    Ok(())
-}
 
 /// Available memory and effective memory ceiling (min of `MemTotal` and any
 /// finite cgroup limit) for this job.
@@ -147,9 +29,6 @@ fn room_and_capacity() -> Result<(i128, Option<i128>)> {
     } else {
         PathBuf::from("/proc/meminfo")
     };
-    let meminfo_text = read(&meminfo)?;
-    let mut free = field(&meminfo_text, "MemAvailable:")? * 1024;
-    let mut cap = field(&meminfo_text, "MemTotal:").ok().map(|kb| kb * 1024);
     let proc = if cfg!(debug_assertions) {
         env::var_os("CGROUP_PROC")
             .map(PathBuf::from)
@@ -157,21 +36,7 @@ fn room_and_capacity() -> Result<(i128, Option<i128>)> {
     } else {
         PathBuf::from("/proc/self")
     };
-    if !proc.join("cgroup").try_exists()? {
-        return Ok((free, cap));
-    }
-    let cg = read(&proc.join("cgroup")).map_err(|_| err("its cgroups couldn't be read"))?;
-    let mounts = read(&proc.join("mountinfo")).map_err(|_| err("its cgroups couldn't be read"))?;
-    let Some((v2, job)) = select_cgroup(&cg)? else {
-        return Ok((free, cap));
-    };
-    let (r, top) = cgroup_mount(&mounts, v2, job)?;
-    let at = top.join(job[r.len()..].trim_start_matches('/'));
-    if !at.is_dir() {
-        return Err(err(format!("memory cgroup isn't at {}", s(&at))));
-    }
-    walk_cgroup(at, &top, v2, &mut free, &mut cap)?;
-    Ok((free, cap))
+    room_and_capacity_from(&meminfo, &proc).map_err(err)
 }
 
 fn room() -> Result<i128> {
@@ -310,12 +175,7 @@ impl Gauge {
         let floor = watch_floor(cap, current_shared().is_some());
         Gauge {
             room: Box::new(room),
-            held: Box::new(|pid| {
-                read(Path::new(&format!("/proc/{pid}/status")))
-                    .ok()
-                    .and_then(|t| field(&t, "VmRSS:").ok())
-                    .map_or(0, |kb| kb * 1024)
-            }),
+            held: Box::new(read_rss_bytes),
             floor,
         }
     }
@@ -672,9 +532,8 @@ pub(crate) fn parallel_until_test<T: Sync, R: Send>(
     let pool = Pool::ephemeral("test:until".into());
     // Seed a learned peak so the pool admits all `side` workers concurrently
     // instead of probing the unseen key alone on the first item.
-    let room_ok = Ok(100 * (1i128 << 30));
     if let Ok(Some(lease)) = pool.try_acquire(&Admit {
-        room: &room_ok,
+        room: &|| Ok(100 * (1i128 << 30)),
         headroom: FLOOR,
         busy_local: 0,
         side_cap: side.get(),
@@ -745,9 +604,9 @@ impl AdmitQueue<'_> {
             } else {
                 idle_wait_started.get_or_insert_with(Instant::now).elapsed()
             };
-            let room_now = (self.gauge.room)().map_err(|e| e.to_string());
+            let room_fn = || (self.gauge.room)().map_err(|e| e.to_string());
             let req = Admit {
-                room: &room_now,
+                room: &room_fn,
                 headroom: self.gauge.floor,
                 busy_local,
                 side_cap: self.side.get(),
@@ -972,10 +831,13 @@ fn guarded_within_pool(gauge: &Gauge, pool: &Pool, mut c: Command, what: &str) -
             self.0.1.notify_all();
         }
     }
-    let room_now = (gauge.room)().map_err(|e| e.to_string());
     let lease = Arc::new(
-        pool.try_acquire_guarded(room_now, gauge.floor, what)
-            .map_err(err)?,
+        pool.try_acquire_guarded(
+            || (gauge.room)().map_err(|e| e.to_string()),
+            gauge.floor,
+            what,
+        )
+        .map_err(err)?,
     );
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1256,10 +1118,9 @@ mod tests {
         assert_eq!(pool.expected(), Some(5 * G));
 
         let other = Pool::in_dir(state.path().to_path_buf(), "other:apart".into());
-        let room_16 = Ok(16 * G);
         let held = other
             .try_acquire(&Admit {
-                room: &room_16,
+                room: &|| Ok(16 * G),
                 headroom: FLOOR,
                 busy_local: 0,
                 side_cap: 1,
@@ -1392,7 +1253,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const ROOM: i128 = 30 * G;
         const PEAK: i128 = 6 * G;
-        const GROW_SECS: f64 = 0.35;
+        // Leave > POLL (200ms) at peak before exit so the cold probe always
+        // observes the full 6G plateau before subsequent items admit.
+        const GROW_SECS: f64 = 0.20;
         let state = tempfile::tempdir().unwrap();
         let pool = Pool::in_dir(state.path().to_path_buf(), "repo:burrow:apart".into());
         let starts: Arc<Mutex<HashMap<u32, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1439,7 +1302,7 @@ mod tests {
                     let marker = state
                         .path()
                         .join(format!("pid-{pass}-{:?}", std::thread::current().id()));
-                    let script = format!("echo $$ > '{}'; exec sleep 0.5", s(&marker));
+                    let script = format!("echo $$ > '{}'; exec sleep 0.55", s(&marker));
                     let starts_c = starts.clone();
                     let marker_c = marker.clone();
                     let reg = std::thread::spawn(move || {
@@ -1456,11 +1319,15 @@ mod tests {
                         None
                     });
                     let o = slot.output(cmd("sh", &["-c", &script]), "6G growing eval");
-                    if let Some(pid) = reg.join().unwrap() {
+                    let pid = reg.join().unwrap();
+                    // Decrement `now` before releasing simulated memory so a
+                    // successor admitted on the freed RAM cannot overlap with
+                    // this finished evaluation's count.
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(pid) = pid {
                         starts.lock().unwrap().remove(&pid);
                     }
                     let _ = fs::remove_file(&marker);
-                    now.fetch_sub(1, Ordering::SeqCst);
                     o.is_ok_and(|o| o.status.success())
                 },
             )
@@ -1698,7 +1565,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let pool_a = Pool::in_dir(state.path().to_path_buf(), "a:apart".into());
         let pool_b = Pool::in_dir(state.path().to_path_buf(), "b:apart".into());
-        let roomy = Ok(16 * G);
+        let roomy = || Ok(16 * G);
         let req = Admit {
             room: &roomy,
             headroom: FLOOR,
@@ -1785,11 +1652,10 @@ mod tests {
         pool_a.record_peak(4 * G);
         pool_b.record_peak(6 * G);
 
-        let room_init = Ok(14 * G);
         let held_b = Mutex::new(Some(
             pool_b
                 .try_acquire(&Admit {
-                    room: &room_init,
+                    room: &|| Ok(14 * G),
                     headroom: FLOOR,
                     busy_local: 0,
                     side_cap: 1,
@@ -1847,10 +1713,9 @@ mod tests {
         pool_a.record_peak(4 * G);
         pool_b.record_peak(6 * G);
 
-        let room = Ok(10 * G);
         let _held = pool_b
             .try_acquire(&Admit {
-                room: &room,
+                room: &|| Ok(10 * G),
                 headroom: FLOOR,
                 busy_local: 0,
                 side_cap: 1,
@@ -1912,10 +1777,9 @@ mod tests {
             |item, _| {
                 both_started.wait();
                 if *item == 0 {
-                    let current = Ok(*room.lock().unwrap());
                     let lease_b = pool_b
                         .try_acquire(&Admit {
-                            room: &current,
+                            room: &|| Ok(*room.lock().unwrap()),
                             headroom: FLOOR,
                             busy_local: 0,
                             side_cap: 1,
@@ -1934,5 +1798,90 @@ mod tests {
         .unwrap();
         assert_eq!(results, vec![0, 10]);
         assert!(held_b.lock().unwrap().is_some());
+    }
+
+    /// Admission must sample available memory after acquiring the reservation
+    /// lock so concurrent `update_actual` writes cannot pair fresh zero-unspent
+    /// leases with a stale pre-growth room reading (#1716).
+    #[test]
+    fn admission_samples_room_inside_reservation_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const ROOM: i128 = 30 * G;
+        const PEAK: i128 = 6 * G;
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "toctou:apart".into());
+        pool.record_peak(PEAK);
+        let floor = watch_floor(Some(ROOM), false);
+        let mut active = Vec::new();
+        for busy in 0..4 {
+            active.push(
+                pool.try_acquire(&Admit {
+                    room: &|| Ok(ROOM),
+                    headroom: floor,
+                    busy_local: busy,
+                    side_cap: 8,
+                    wait_elapsed: Duration::ZERO,
+                    max_wait: Duration::from_secs(5),
+                })
+                .unwrap()
+                .expect("first four 6G leases fit on 30G"),
+            );
+        }
+
+        let lock_path = state.path().join(".lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+
+        let room_now = Arc::new(Mutex::new(ROOM));
+        let room_r = room_now.clone();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_w = ran.clone();
+        let pool_w = pool.clone();
+
+        let waiter = std::thread::spawn(move || {
+            let gauge = Gauge {
+                room: Box::new(move || Ok(*room_r.lock().unwrap())),
+                held: Box::new(|_| 0),
+                floor,
+            };
+            within_with_pool(
+                &gauge,
+                &pool_w,
+                &[()],
+                &Side::new(1),
+                Duration::from_millis(300),
+                |(), _| {
+                    ran_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        });
+
+        // Wait until the admitting thread is blocked on the reservation lock.
+        std::thread::sleep(Duration::from_millis(60));
+
+        // While holding the lock, advance all four leases to their 6G actual
+        // RSS and drop available room accordingly, mirroring Watch::look.
+        let leases_path = state.path().join("leases.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&leases_path).unwrap()).unwrap();
+        for lease in json["leases"].as_array_mut().unwrap() {
+            lease["actual"] = serde_json::json!(PEAK);
+        }
+        fs::write(&leases_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        *room_now.lock().unwrap() = ROOM - 4 * PEAK;
+        drop(lock);
+
+        let res = waiter.join().unwrap();
+        drop(active);
+        assert!(
+            res.is_err(),
+            "5th 6G eval must not be admitted on 30G while 4 active leases hold 24G"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }

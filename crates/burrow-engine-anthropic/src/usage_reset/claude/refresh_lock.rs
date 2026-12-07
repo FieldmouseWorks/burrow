@@ -941,12 +941,12 @@ mod tests {
             .args([
                 "-c",
                 &format!(
-                    "mkdir -p '{}' && touch '{}' && while [ ! -e '{}' ]; do sleep 0.05; done && rmdir '{}' && touch '{}' && exec sleep 30",
+                    "mkdir -p '{}' && touch '{}' && while [ ! -e '{}' ]; do sleep 0.05; done && touch '{}' && rmdir '{}' && exec sleep 30",
                     lock.display(),
                     ready.display(),
                     release.display(),
-                    lock.display(),
                     refreshed.display(),
+                    lock.display(),
                 ),
             ])
             .stdin(std::process::Stdio::null())
