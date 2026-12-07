@@ -32,7 +32,7 @@ the edges below, and never keeps a copy of a fact another one owns.
 
 | # | Subsystem | Code (target) | Owns alone | Never owns |
 |---|---|---|---|---|
-| S1 | **Control plane**: Conary | `cn`, `conary-core`, `conary-github`, `conary-plugin`, `conaryd` | the signed ledger and every read of it; what attests what; the flow's state machine per PR (review rounds, strikes, deadlines, train, landing, undo); the flow's pause, per repo and global; gate reuse (`cn gate-reuse covers`) | running models, builds or VMs; machine names; host resources |
+| S1 | **Control plane**: Conary | `cn`, `conary-core`, `conary-flow`, `conary-github`, `conary-plugin`, `conaryd` | the signed ledger and every read of it; what attests what; the flow's state machine per PR (review rounds, strikes, deadlines, train, landing, undo); the flow's pause, per repo and global; gate reuse (`cn gate-reuse covers`) | running models, builds or VMs; machine names; host resources |
 | S2 | **Executors**: burrow's flow plugins | `burrow-producer`, `burrow-proof`, `burrow-judge`, `burrow-fix` | doing the work a flow request names and answering it; signing check runs with the producer's key; the systemd exit-status boundary around untrusted PR code | whether or when anything lands; counting rounds; a private copy of a PR's state; admitting their own concurrency |
 | S3 | **Admission**: proj and heavy | `burrow-proj`, `burrow-heavy`, `burrow-agent`, the engine crates | every model session (jobs, fixes, judge looks, reviews); every heavy slot (VM tests, gates, toplevel builds, evaluations); job records, keys and joins; sandboxes and scratch, and their retention | GitHub landing state; policy values (it reads them from S4) |
 | S4 | **Policy**: settings and the doors | `burrow-settings`, `burrow-conary`, `burrow-github`, `burrow-probe`, `burrow-events`, `burrow-dashboard`, `gh-token` | the pipeline level (§2); the allow list and per-repo pauses; roles, engines and grants; the doors that work with everything else off; who lands each repo (`landing/owners.json`) and conaryd's events file; webhook dispatch; App tokens | doing work: it stores, validates, renders and wakes |
@@ -131,8 +131,8 @@ Deleted, with what they hold moved first:
 | `burrow-codeql` | a cold build per PR for a fixed language list | the scan, as a step of the CI program |
 | `burrow-guidance` | a regex linter over Markdown | the settings reference, generated from the schema and checked as such |
 
-Conary keeps its five crates (`cn`, `conary-core`, `conary-github`,
-`conary-plugin`, `conaryd`).
+Conary keeps its six crates (`cn`, `conary-core`, `conary-flow`,
+`conary-github`, `conary-plugin`, `conaryd`).
 
 ### Forbidden to duplicate
 

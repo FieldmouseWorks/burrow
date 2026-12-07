@@ -25,7 +25,8 @@ let
     import socket
     import threading
 
-    # conary-github's reuse::Settings: these fields, no others, and the
+    # conary-flow's reuse::Settings (re-exported as
+    # conary_github::reuse::Settings): these fields, no others, and the
     # first four required.
     FIELDS = {"listen", "repos", "token_command", "signer", "fresh", "api",
               "server"}

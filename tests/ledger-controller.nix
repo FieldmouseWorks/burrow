@@ -13,8 +13,8 @@
 # keeps nothing. With the option off nothing changes.
 #
 # cn here is a stand-in that touches the ledger's files as Conary's writer
-# does (conary-core's log.rs, conary-github's bases.rs, etags.rs and
-# train/held.rs): it proves the permissions, not a real conaryd's train.
+# does (conary-core's log.rs, conary-flow's cache/ and train/held.rs):
+# it proves the permissions, not a real conaryd's train.
 #
 #   nix build .#checks.x86_64-linux.ledger-controller -L
 { self, pkgs, accessTests }:

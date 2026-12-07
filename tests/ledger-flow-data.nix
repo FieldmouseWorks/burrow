@@ -12,7 +12,7 @@
 # flow doesn't start on no state.
 #
 # cn here is a stand-in that keeps `flow pause` and reads `flow status`
-# where Conary does (conary-github's flow/persist.rs and pause.rs: the
+# where Conary does (conary-flow's flow/persist.rs and pause.rs: the
 # repo's directory under CONARY_DATA's flow/, its `open`, its records and
 # its `pause`). `conary` runs it on a real Conary's cn instead:
 #
@@ -72,7 +72,7 @@ let
     esac
   '';
   machinePause = pkgs.writeText "machine.pause" (builtins.toJSON { scope = "machine"; reason = "stop"; at = 1; });
-  # A PR's record as Conary saves one (conary-github's persist.rs Record),
+  # A PR's record as Conary saves one (conary-flow's flow/persist.rs Record),
   # its memory holding a review asked and a stall clock, and the PRs the
   # flow last read open.
   record = pkgs.writeText "5.json" (builtins.toJSON {
