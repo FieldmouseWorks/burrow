@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use super::render::Workspace;
 use crate::sandbox::{self, Sandbox};
-use crate::{Agent, as_account, confine, new, stderr, touch, write_line};
+use crate::{Agent, as_account, confine, new, stderr, touch, write_line, write_line_owned};
 
 /// A file of the call's, naming the sandbox it made.
 const MADE: &str = "sandbox";
@@ -28,26 +28,20 @@ pub(crate) fn make(
     let cfg = agent.cfg;
     let created = new::clone_guarded(agent, &workspace.project)?;
     let (id, dir) = (created.id.clone(), created.dir.clone());
+    // Its record, and its project last, as `agent new` writes them.
     let at = |name: &str| dir.join(name);
-    write_line(&at(sandbox::PROJECT), &workspace.project)?;
     write_line(&at(sandbox::PLUGIN), engine)?;
     write_line(&at(sandbox::TTL_DAYS), "7")?;
     touch(&at(sandbox::LAST_USED))?;
-    let mut chown = vec![
-        format!("{}:kvm", cfg.user),
-        dir.to_string_lossy().into_owned(),
-    ];
-    for name in [
-        sandbox::PROJECT,
-        sandbox::PLUGIN,
-        sandbox::TTL_DAYS,
-        sandbox::LAST_USED,
-    ] {
+    let owned = format!("{}:kvm", cfg.user);
+    let mut chown = vec![owned.clone(), dir.to_string_lossy().into_owned()];
+    for name in [sandbox::PLUGIN, sandbox::TTL_DAYS, sandbox::LAST_USED] {
         chown.push(at(name).to_string_lossy().into_owned());
     }
     agent.run("chown", &chown)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o770))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_line_owned(agent, &owned, &at(sandbox::PROJECT), &workspace.project)?;
 
     let sandbox = Sandbox::find(cfg, &id)?;
     let clone = sandbox.clone_path(cfg)?;
@@ -127,6 +121,8 @@ mod tests {
         let cfg = crate::new::tests::config(dir.path());
         let sandbox = cfg.root.join("web-1");
         fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join(sandbox::TTL_DAYS), "7\n").unwrap();
+        fs::write(sandbox.join(sandbox::LAST_USED), "").unwrap();
         fs::write(sandbox.join(sandbox::PROJECT), "web\n").unwrap();
         let call = dir.path().join("call");
         fs::create_dir(&call).unwrap();

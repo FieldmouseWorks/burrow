@@ -227,3 +227,181 @@ fn a_paths_signature_is_of_its_references_as_nix_prints_them() {
     sent.references = vec![B.into(), A.into(), B.into()];
     assert_eq!(key().sign(&sent), key().sign(&sorted));
 }
+
+/// Says nothing has written `path` for `secs`.
+fn age(path: &Path, secs: u64) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// The size of what the store holds of `path`: its NAR and narinfo.
+fn held(store: &Store, path: &str) -> u64 {
+    let hash = hash_part(path).unwrap();
+    fs::metadata(store.dir.join(format!("nar/{hash}.nar")))
+        .unwrap()
+        .len()
+        + fs::metadata(store.dir.join(format!("{hash}.narinfo")))
+            .unwrap()
+            .len()
+}
+
+#[test]
+fn what_no_upload_finished_is_counted_then_removed_once_its_old() {
+    let (_d, store) = store(u64::MAX);
+    up(&store, &[(A, &[b'a'; 1000])]).unwrap();
+    let one = held(&store, A);
+    // What uploads killed midway leave, as a kill does (an upload's error
+    // drops its temporary file, a kill never runs that): a NAR half
+    // written in tmp/, a narinfo half written beside the others, and a NAR
+    // whose narinfo was never written. A narinfo whose NAR is gone, and a
+    // fetch of a NAR the store doesn't hold.
+    let d = &store.dir.clone();
+    let leftovers = [
+        (d.join("tmp/.tmpAbC123"), vec![0; 1000]),
+        (d.join(".tmpXyZ789"), vec![0; 100]),
+        (
+            d.join("nar/dddddddddddddddddddddddddddddddd.nar"),
+            vec![b'd'; 1000],
+        ),
+        (
+            d.join("ffffffffffffffffffffffffffffffff.narinfo"),
+            b"StorePath: /nix/store/ffffffffffffffffffffffffffffffff-f\n".to_vec(),
+        ),
+        (
+            d.join("fetched/gggggggggggggggggggggggggggggggg.nar"),
+            b"-\n".to_vec(),
+        ),
+    ];
+    let mut left = 0;
+    for (f, bytes) in &leftovers {
+        fs::write(f, bytes).unwrap();
+        left += bytes.len() as u64;
+    }
+    // What isn't of the store's shapes is never the store's to remove.
+    let others = [
+        d.join("README"),
+        d.join("nar/notes.txt"),
+        d.join("tmp/keep"),
+        d.join("nar/hhhh.nar"),
+    ];
+    for f in &others {
+        fs::write(f, "x").unwrap();
+    }
+
+    // Too new to tell from an upload's: kept, but counted, so what's held
+    // with them is past the cap, and a whole path goes.
+    let store = Store {
+        max_size: one + left - 1,
+        ..store
+    };
+    assert_eq!(store.prune().unwrap(), [A]);
+    for (f, _) in &leftovers {
+        assert!(f.exists(), "{}", f.display());
+    }
+
+    // Once they're old, the next upload removes them before it writes,
+    // even one that then fails, and what one writes after fits.
+    for (f, _) in &leftovers {
+        age(f, LEFTOVER_AGE.as_secs() + 60);
+    }
+    let short = Manifest {
+        paths: vec![entry(C, b"ccc")],
+    };
+    let err = store
+        .upload(&short, &mut Cursor::new(b"cc".to_vec()), &key())
+        .unwrap_err();
+    assert!(matches!(err, Stopped::Short { .. }), "{err}");
+    for (f, _) in &leftovers {
+        assert!(!f.exists(), "{}", f.display());
+    }
+    let got = up(&store, &[(B, &[b'b'; 1000])]).unwrap();
+    assert_eq!((got.written, got.dropped), (vec![B.to_owned()], vec![]));
+    for f in others.iter().chain(&[
+        d.join("tmp/lock"),
+        d.join("nix-cache-info"),
+        d.join("public-key"),
+    ]) {
+        assert!(f.exists(), "{}", f.display());
+    }
+    assert!(store.has(B));
+}
+
+/// A body that stops after `first` until `go`, as a client slow to send
+/// the rest does.
+struct Gate(std::sync::mpsc::Receiver<()>);
+
+impl Read for Gate {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(0)
+    }
+}
+
+#[test]
+fn an_upload_under_way_is_never_swept() {
+    let (_d, store) = store(u64::MAX);
+    let a = [b'a'; 3000];
+    let manifest = Manifest {
+        paths: vec![entry(A, &a)],
+    };
+    let (go, wait) = std::sync::mpsc::channel();
+    let tmp = store.dir.join("tmp");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            let mut body = Cursor::new(a[..1000].to_vec())
+                .chain(Gate(wait))
+                .chain(Cursor::new(a[1000..].to_vec()));
+            store.upload(&manifest, &mut body, &key())
+        });
+        // Its NAR, half written, made to look as old as any leftover.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let half = loop {
+            let found = fs::read_dir(&tmp)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".tmp"));
+            if let Some(f) = found {
+                break f.path();
+            }
+            assert!(std::time::Instant::now() < until, "no upload began");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        age(&half, LEFTOVER_AGE.as_secs() + 60);
+        // Another upload waits on the store's lock, so it sweeps nothing
+        // while this one holds it.
+        let second = s.spawn(|| up(&store, &[(B, b"bbb")]));
+        std::thread::sleep(Duration::from_millis(300));
+        // Said after the first goes on, so a failure here never leaves it
+        // waiting.
+        let kept = half.exists();
+        go.send(()).unwrap();
+        let (first, second) = (first.join().unwrap(), second.join().unwrap());
+        assert!(kept, "an upload under way lost its NAR");
+        assert_eq!(first.unwrap().written, [A]);
+        assert_eq!(second.unwrap().written, [B]);
+    });
+    assert_eq!(
+        fs::read(store.dir.join("nar/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar")).unwrap(),
+        a
+    );
+}
+
+#[test]
+fn a_narinfo_that_doesnt_read_is_still_dropped_by_its_name() {
+    let (_d, store) = store(u64::MAX);
+    up(&store, &[(A, b"aaa"), (B, b"bbb")]).unwrap();
+    fetched(&store, B, 10);
+    fetched(&store, A, 100);
+    let info = store.dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo");
+    fs::write(&info, [0xff, 0xfe]).unwrap();
+    let store = Store {
+        max_size: held(&store, B),
+        ..store
+    };
+    assert_eq!(store.prune().unwrap(), ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+    assert!(!info.exists() && store.has(B));
+}

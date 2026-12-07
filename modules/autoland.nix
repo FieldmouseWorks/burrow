@@ -685,11 +685,16 @@ in
     systemd.paths = shadow.renderer.paths // shadow.keys.paths;
     users = shadow.renderer.users;
     # Retired autoland state and cache directories removed on tmpfiles pass.
+    # The steward's proof builds' folders (dry runs' under dry/) hold the
+    # out-N links that rooted each proof's outputs as indirect GC roots;
+    # their owner is gone, so this pass is what lets the store collect them.
     systemd.tmpfiles.settings.burrow = let
       dir = mode: group: { d = { inherit mode user group; }; };
     in {
       "${stateDir}/autoland" = dir "0755" account.group;
       "${stateDir}/autoland/review".R = { };
+      "${stateDir}/autoland/builds".R = { };
+      "${stateDir}/autoland/dry/builds".R = { };
       "/var/cache/autoland".R = { };
     } // shadow.renderer.tmpfiles;
 

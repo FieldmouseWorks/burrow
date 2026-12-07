@@ -87,6 +87,11 @@ let
     (if plain.burrow.events.landing.record != plain.burrow.landing.record then "burrow-events doesn't read the record by default" else null)
     (if (handlers plain) ? autoland || (handlers plain) ? autoland-continue then "the steward's handlers are still there" else null)
     (if lib.any (h: h.landing) (lib.attrValues (handlers plain)) then "a handler is held to the record, which only the steward's were" else null)
+    # The steward rooted each proof's outputs in its builds' folders, and
+    # nothing but the machine's tmpfiles pass removes them now (burrow#1610).
+    (let kept = lib.filter (d: !(plain.systemd.tmpfiles.settings.burrow.${d} or { } ? R))
+      [ "${plain.burrow.stateDir}/autoland/builds" "${plain.burrow.stateDir}/autoland/dry/builds" ];
+    in if kept != [ ] then "the steward's proof roots outlive it, in ${toString kept}" else null)
     (if plain.burrow.settings.effective.landingRecord != plain.burrow.landing.record then "the settings' decision doesn't read the record" else null)
     (if plain.burrow.settings.effective.conaryd != [ ] then "a repo conaryd may have by default" else null)
     (if failing (controlled [ ]) != [ ] then "a machine with a flow controller and no repo for conaryd fails: ${toString (failing (controlled [ ]))}" else null)
