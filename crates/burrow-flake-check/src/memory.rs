@@ -672,9 +672,8 @@ pub(crate) fn parallel_until_test<T: Sync, R: Send>(
     let pool = Pool::ephemeral("test:until".into());
     // Seed a learned peak so the pool admits all `side` workers concurrently
     // instead of probing the unseen key alone on the first item.
-    let room_ok = Ok(100 * (1i128 << 30));
     if let Ok(Some(lease)) = pool.try_acquire(&Admit {
-        room: &room_ok,
+        room: &|| Ok(100 * (1i128 << 30)),
         headroom: FLOOR,
         busy_local: 0,
         side_cap: side.get(),
@@ -745,9 +744,9 @@ impl AdmitQueue<'_> {
             } else {
                 idle_wait_started.get_or_insert_with(Instant::now).elapsed()
             };
-            let room_now = (self.gauge.room)().map_err(|e| e.to_string());
+            let room_fn = || (self.gauge.room)().map_err(|e| e.to_string());
             let req = Admit {
-                room: &room_now,
+                room: &room_fn,
                 headroom: self.gauge.floor,
                 busy_local,
                 side_cap: self.side.get(),
@@ -972,10 +971,13 @@ fn guarded_within_pool(gauge: &Gauge, pool: &Pool, mut c: Command, what: &str) -
             self.0.1.notify_all();
         }
     }
-    let room_now = (gauge.room)().map_err(|e| e.to_string());
     let lease = Arc::new(
-        pool.try_acquire_guarded(room_now, gauge.floor, what)
-            .map_err(err)?,
+        pool.try_acquire_guarded(
+            || (gauge.room)().map_err(|e| e.to_string()),
+            gauge.floor,
+            what,
+        )
+        .map_err(err)?,
     );
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1256,10 +1258,9 @@ mod tests {
         assert_eq!(pool.expected(), Some(5 * G));
 
         let other = Pool::in_dir(state.path().to_path_buf(), "other:apart".into());
-        let room_16 = Ok(16 * G);
         let held = other
             .try_acquire(&Admit {
-                room: &room_16,
+                room: &|| Ok(16 * G),
                 headroom: FLOOR,
                 busy_local: 0,
                 side_cap: 1,
@@ -1392,7 +1393,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const ROOM: i128 = 30 * G;
         const PEAK: i128 = 6 * G;
-        const GROW_SECS: f64 = 0.35;
+        // Leave > POLL (200ms) at peak before exit so the cold probe always
+        // observes the full 6G plateau before subsequent items admit.
+        const GROW_SECS: f64 = 0.20;
         let state = tempfile::tempdir().unwrap();
         let pool = Pool::in_dir(state.path().to_path_buf(), "repo:burrow:apart".into());
         let starts: Arc<Mutex<HashMap<u32, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1439,7 +1442,7 @@ mod tests {
                     let marker = state
                         .path()
                         .join(format!("pid-{pass}-{:?}", std::thread::current().id()));
-                    let script = format!("echo $$ > '{}'; exec sleep 0.5", s(&marker));
+                    let script = format!("echo $$ > '{}'; exec sleep 0.55", s(&marker));
                     let starts_c = starts.clone();
                     let marker_c = marker.clone();
                     let reg = std::thread::spawn(move || {
@@ -1456,11 +1459,15 @@ mod tests {
                         None
                     });
                     let o = slot.output(cmd("sh", &["-c", &script]), "6G growing eval");
-                    if let Some(pid) = reg.join().unwrap() {
+                    let pid = reg.join().unwrap();
+                    // Decrement `now` before releasing simulated memory so a
+                    // successor admitted on the freed RAM cannot overlap with
+                    // this finished evaluation's count.
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(pid) = pid {
                         starts.lock().unwrap().remove(&pid);
                     }
                     let _ = fs::remove_file(&marker);
-                    now.fetch_sub(1, Ordering::SeqCst);
                     o.is_ok_and(|o| o.status.success())
                 },
             )
@@ -1698,7 +1705,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let pool_a = Pool::in_dir(state.path().to_path_buf(), "a:apart".into());
         let pool_b = Pool::in_dir(state.path().to_path_buf(), "b:apart".into());
-        let roomy = Ok(16 * G);
+        let roomy = || Ok(16 * G);
         let req = Admit {
             room: &roomy,
             headroom: FLOOR,
@@ -1785,11 +1792,10 @@ mod tests {
         pool_a.record_peak(4 * G);
         pool_b.record_peak(6 * G);
 
-        let room_init = Ok(14 * G);
         let held_b = Mutex::new(Some(
             pool_b
                 .try_acquire(&Admit {
-                    room: &room_init,
+                    room: &|| Ok(14 * G),
                     headroom: FLOOR,
                     busy_local: 0,
                     side_cap: 1,
@@ -1847,10 +1853,9 @@ mod tests {
         pool_a.record_peak(4 * G);
         pool_b.record_peak(6 * G);
 
-        let room = Ok(10 * G);
         let _held = pool_b
             .try_acquire(&Admit {
-                room: &room,
+                room: &|| Ok(10 * G),
                 headroom: FLOOR,
                 busy_local: 0,
                 side_cap: 1,
@@ -1912,10 +1917,9 @@ mod tests {
             |item, _| {
                 both_started.wait();
                 if *item == 0 {
-                    let current = Ok(*room.lock().unwrap());
                     let lease_b = pool_b
                         .try_acquire(&Admit {
-                            room: &current,
+                            room: &|| Ok(*room.lock().unwrap()),
                             headroom: FLOOR,
                             busy_local: 0,
                             side_cap: 1,
@@ -1934,5 +1938,90 @@ mod tests {
         .unwrap();
         assert_eq!(results, vec![0, 10]);
         assert!(held_b.lock().unwrap().is_some());
+    }
+
+    /// Admission must sample available memory after acquiring the reservation
+    /// lock so concurrent `update_actual` writes cannot pair fresh zero-unspent
+    /// leases with a stale pre-growth room reading (#1716).
+    #[test]
+    fn admission_samples_room_inside_reservation_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const ROOM: i128 = 30 * G;
+        const PEAK: i128 = 6 * G;
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "toctou:apart".into());
+        pool.record_peak(PEAK);
+        let floor = watch_floor(Some(ROOM), false);
+        let mut active = Vec::new();
+        for busy in 0..4 {
+            active.push(
+                pool.try_acquire(&Admit {
+                    room: &|| Ok(ROOM),
+                    headroom: floor,
+                    busy_local: busy,
+                    side_cap: 8,
+                    wait_elapsed: Duration::ZERO,
+                    max_wait: Duration::from_secs(5),
+                })
+                .unwrap()
+                .expect("first four 6G leases fit on 30G"),
+            );
+        }
+
+        let lock_path = state.path().join(".lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+
+        let room_now = Arc::new(Mutex::new(ROOM));
+        let room_r = room_now.clone();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_w = ran.clone();
+        let pool_w = pool.clone();
+
+        let waiter = std::thread::spawn(move || {
+            let gauge = Gauge {
+                room: Box::new(move || Ok(*room_r.lock().unwrap())),
+                held: Box::new(|_| 0),
+                floor,
+            };
+            within_with_pool(
+                &gauge,
+                &pool_w,
+                &[()],
+                &Side::new(1),
+                Duration::from_millis(300),
+                |(), _| {
+                    ran_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        });
+
+        // Wait until the admitting thread is blocked on the reservation lock.
+        std::thread::sleep(Duration::from_millis(60));
+
+        // While holding the lock, advance all four leases to their 6G actual
+        // RSS and drop available room accordingly, mirroring Watch::look.
+        let leases_path = state.path().join("leases.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&leases_path).unwrap()).unwrap();
+        for lease in json["leases"].as_array_mut().unwrap() {
+            lease["actual"] = serde_json::json!(PEAK);
+        }
+        fs::write(&leases_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        *room_now.lock().unwrap() = ROOM - 4 * PEAK;
+        drop(lock);
+
+        let res = waiter.join().unwrap();
+        drop(active);
+        assert!(
+            res.is_err(),
+            "5th 6G eval must not be admitted on 30G while 4 active leases hold 24G"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }

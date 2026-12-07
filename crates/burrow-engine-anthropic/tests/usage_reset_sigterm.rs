@@ -43,13 +43,13 @@ fn setup(d: &Path) -> Fixture {
              mkdir -p '{}'\n\
              touch '{}'\n\
              while [ ! -e '{}' ]; do sleep 0.05; done\n\
-             rmdir '{}'\n\
-             touch '{}'\n",
+             touch '{}'\n\
+             rmdir '{}'\n",
             lock.display(),
             ready.display(),
             release.display(),
-            lock.display(),
             refreshed.display(),
+            lock.display(),
         ),
     );
     let tmux = d.join("tmux");

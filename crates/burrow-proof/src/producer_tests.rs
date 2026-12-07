@@ -1434,7 +1434,7 @@ fn work_derivation_holds_shared_eval_lease_during_nix_eval_and_fails_closed_when
     gate.record_peak(6i128 << 30);
     let _gate_lease = gate
         .try_acquire(&Admit {
-            room: &Ok(10i128 << 30),
+            room: &|| Ok(10i128 << 30),
             headroom: FLOOR,
             busy_local: 0,
             side_cap: 1,

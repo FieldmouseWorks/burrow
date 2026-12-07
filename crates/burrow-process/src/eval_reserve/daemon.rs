@@ -1049,7 +1049,7 @@ mod tests {
         let pool_b = Pool::at_socket(sock.clone(), "repo:b:apart".into());
 
         // Learn 6G peak via active lease on pool_b.
-        let room = Ok(10 * G);
+        let room = || Ok(10 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,
@@ -1073,7 +1073,7 @@ mod tests {
         assert!(pool_a.try_acquire(&req).unwrap().is_none());
 
         let guard_err = pool_a
-            .try_acquire_guarded(Ok(10 * G), 2 * G, "bulk eval")
+            .try_acquire_guarded(|| Ok(10 * G), 2 * G, "bulk eval")
             .unwrap_err();
         assert!(guard_err.contains("under 4G reserve"), "{guard_err}");
 
@@ -1603,7 +1603,7 @@ mod tests {
         );
 
         let pool = Pool::at_socket(sock.clone(), "repo:commitments:apart".into());
-        let room = Ok(16 * G);
+        let room = || Ok(16 * G);
         let req = Admit {
             room: &room,
             headroom: 2 * G,

@@ -324,10 +324,9 @@ fn vm_test_eval_leases_watches_and_fails_closed() {
     assert!(pool.expected().is_some());
 
     let other = Pool::in_dir(state, "other:apart".into());
-    let room_16 = Ok(16 * G);
     let held = other
         .try_acquire(&Admit {
-            room: &room_16,
+            room: &|| Ok(16 * G),
             headroom: FLOOR,
             busy_local: 0,
             side_cap: 1,
