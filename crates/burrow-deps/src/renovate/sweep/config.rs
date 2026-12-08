@@ -50,7 +50,6 @@ pub struct Config {
     /// taken back waits that long before a job may push.
     pub renovate_run: u64,
     /// Timing bounds of the sweep while refreshing a lock-file PR.
-    #[serde(default)]
     pub lock_wait: LockWait,
     /// The labels that keep the steward off a PR (burrow.autoland.labels'
     /// hold and owner): a PR with one is left alone, handed to no job and
@@ -60,9 +59,9 @@ pub struct Config {
 }
 
 /// Timing bounds of the sweep while refreshing a lock-file PR, matching
-/// Conary's `RenovateLockWait` and `lock_wait`.
+/// Conary's `RenovateLockWait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LockWait {
     pub event_gap: u64,
     pub pass: u64,
@@ -70,19 +69,6 @@ pub struct LockWait {
     pub standing: u64,
     pub releases: u64,
     pub release_gap: u64,
-}
-
-impl Default for LockWait {
-    fn default() -> Self {
-        Self {
-            event_gap: super::lock_wait::EVENT_GAP as u64,
-            pass: super::lock_wait::PASS as u64,
-            asks: super::lock_wait::ASKS as u64,
-            standing: super::lock_wait::STANDING as u64,
-            releases: super::lock_wait::RELEASES as u64,
-            release_gap: super::lock_wait::RELEASE_GAP as u64,
-        }
-    }
 }
 
 /// The App the jobs act on GitHub as.

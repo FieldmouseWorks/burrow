@@ -78,9 +78,6 @@ use steward::Steward;
 /// The labels a job puts on a major it read.
 pub(crate) const OK: &str = "major-ok";
 pub(crate) const HELD: &str = "major-held";
-/// How long a refresh request is given before it's asked again: Renovate
-/// runs within the hour.
-const RUN_COMES: i64 = 3600;
 /// How long a security fix may stay open before it's a notice.
 const SECURITY_DAY: i64 = 86400;
 
@@ -608,10 +605,12 @@ impl Sweep<'_> {
                 {
                     (tries, at) = (0, 0);
                 }
-                if now < ripe
-                    || now - at < RUN_COMES
-                    || (standing && now - at < cfg.lock_wait.standing as i64)
-                {
+                let wait = if standing {
+                    cfg.lock_wait.standing
+                } else {
+                    cfg.lock_wait.pass
+                } as i64;
+                if now < ripe || now - at < wait {
                     return Ok(None);
                 } else if !standing && tries < cfg.lock_wait.asks as i64 {
                     write(

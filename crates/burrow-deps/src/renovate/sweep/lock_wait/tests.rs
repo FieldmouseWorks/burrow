@@ -136,34 +136,30 @@ fn only_a_refusal_whose_every_failure_is_for_age_waits() {
 }
 
 #[test]
-fn the_limits_are_the_ones_the_landing_flows_grace_counts() {
-    // As `lock-wait --limits` said them: ASKS STANDING RELEASES RELEASE_GAP
-    // PASS.
+fn conarys_renovate_lock_wait_defaults_and_grace_bounds() {
+    let conary = conary_github::flow::RenovateLockWait::default();
     assert_eq!(
-        [ASKS, STANDING, RELEASES, RELEASE_GAP, PASS],
-        [3, 21600, 3, 600, 3600]
+        [
+            conary.event_gap,
+            conary.asks,
+            conary.standing,
+            conary.releases,
+            conary.release_gap,
+            conary.pass,
+        ],
+        [20, 3, 21600, 3, 600, 3600]
     );
-    // The sweep's wake bound with the event queue's gap and a Renovate run
-    // ahead of it, and the deadlines counted from it.
-    assert_eq!(interval(7200), PASS + 20 + 7200);
-    assert_eq!(recovery(7200), 3 * (21600 + interval(7200)) + drain(7200));
-    // As Conary's flow pins its copy of them.
+    assert_eq!(conary.interval(7200), conary.pass + conary.event_gap + 7200);
     assert_eq!(
-        (interval(7200), drain(7200), recovery(7200)),
+        conary.recovery(7200),
+        conary.asks * (conary.standing + conary.interval(7200)) + conary.drain(7200)
+    );
+    assert_eq!(
+        (
+            conary.interval(7200),
+            conary.drain(7200),
+            conary.recovery(7200)
+        ),
         (10_820, 50_480, 147_740)
     );
-}
-
-#[test]
-fn lock_wait_defaults_agree_with_conarys_renovate_lock_wait() {
-    let conary = conary_github::flow::RenovateLockWait::default();
-    assert_eq!(conary.event_gap, EVENT_GAP as u64);
-    assert_eq!(conary.pass, PASS as u64);
-    assert_eq!(conary.asks, ASKS as u64);
-    assert_eq!(conary.standing, STANDING as u64);
-    assert_eq!(conary.releases, RELEASES as u64);
-    assert_eq!(conary.release_gap, RELEASE_GAP as u64);
-    assert_eq!(conary.interval(7200), interval(7200) as u64);
-    assert_eq!(conary.drain(7200), drain(7200) as u64);
-    assert_eq!(conary.recovery(7200), recovery(7200) as u64);
 }

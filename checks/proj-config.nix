@@ -24,7 +24,6 @@ let
         burrow.proj.inbox.enable = true;
         burrow.probe.label = "my-probe";
         burrow.ledger.door.label = "my-undo";
-        burrow.autoland.flaky.label = "my-flaky";
         burrow.proj.engines.door = {
           enable = true;
           repo = "sam/homelab";
@@ -38,6 +37,13 @@ let
       }
     ];
   };
+  # burrow.autoland.flaky.label is read-only: "flaky" is the fixed cross-repo
+  # CI protocol label owned by burrow-flake-check and .github/actions/flaky.
+  overriddenFlaky = builtins.tryEval (
+    (self.nixosConfigurations.example.extendModules {
+      modules = [ { burrow.autoland.flaky.label = "my-flaky"; } ];
+    }).config.burrow.autoland.flaky.label
+  );
   excludesMachinery =
     authors:
     builtins.all (author: author.id != inbox.config.burrow.github.machineApp.accountId) authors;
@@ -101,11 +107,18 @@ assert inbox.config.burrow.events.handlers.engines.repos == [ "sam/homelab" ];
 assert builtins.elem "proj-config" inbox.config.burrow.updates.requiredHealth;
 assert builtins.elem "switch-engines" inbox.config.burrow.proj.inbox.triage.skip;
 assert builtins.elem "custom" inbox.config.burrow.proj.inbox.triage.skip;
+assert builtins.elem "flaky" inbox.config.burrow.proj.inbox.triage.skip;
+assert !overriddenFlaky.success;
 assert builtins.all (l: builtins.elem l customSkip.config.burrow.proj.inbox.triage.skip) [
-  "my-probe" "my-undo" "my-flaky" "my-engines" "my-settings"
+  "my-probe"
+  "my-undo"
+  "flaky"
+  "my-engines"
+  "my-settings"
 ];
 assert builtins.all (l: !(builtins.elem l customSkip.config.burrow.proj.inbox.triage.skip)) [
-  "probe" "undo" "flaky"
+  "probe"
+  "undo"
 ];
 assert inbox.config.burrow.proj.inbox.planning;
 assert excludesMachinery inbox.config.burrow.authors;
@@ -149,7 +162,7 @@ pkgs.runCommand "proj-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   # releases VM jobs with to a program it can run (#711).
   ${self.nixosConfigurations.example.config.burrow.tools.proj}/bin/proj check-config
   customConf=$(sed -n 's/.*export PROJ_CONFIG=\([^ ]*\) .*/\1/p' ${customSkip.config.burrow.tools.proj}/bin/proj | head -n 1)
-  jq -e '(.inbox.triage.skip | sort) == ["my-engines", "my-flaky", "my-probe", "my-settings", "my-undo"]' "$customConf" >/dev/null \
+  jq -e '(.inbox.triage.skip | sort) == ["flaky", "my-engines", "my-probe", "my-settings", "my-undo"]' "$customConf" >/dev/null \
     || { echo "custom triage skip labels did not flow into proj.json: $(jq -c .inbox.triage.skip "$customConf")"; exit 1; }
   touch $out
 ''

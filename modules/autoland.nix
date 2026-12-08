@@ -448,6 +448,7 @@ in
 
     flaky.label = mkOption {
       type = types.str;
+      readOnly = true;
       default = "flaky";
       description = "The label on quarantined flaky-test issues (docs/CANON.md#flaky-tests; matches burrow-flake-check's flaky::test::LABEL).";
     };

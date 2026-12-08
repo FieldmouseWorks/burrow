@@ -314,3 +314,102 @@ fn a_wait_books_its_date_and_keeps_other_repos_wakes() {
     assert!(booked.get(REPO).is_none());
     assert_eq!(booked["sam/other"], ripe + 30);
 }
+
+#[test]
+fn custom_lock_wait_standing_below_an_hour_is_taken_back_at_standing() {
+    let mut m = Machine::new();
+    m.renovate_run = 600;
+    m.lock_wait = json!({
+        "eventGap": 20,
+        "pass": 600,
+        "asks": 3,
+        "standing": 1800,
+        "releases": 3,
+        "releaseGap": 300,
+    });
+    let past = now() - 60;
+    m.prs(&[m.refresh(30, past, "me", LOCK)]);
+    assert_eq!(m.pass().asked(), rebase(30));
+    // Still standing below configured standing (1800s): wait.
+    m.asked_ago(30, 1700);
+    m.prs(&[requested(m.refresh(30, past, "me", LOCK))]);
+    let p = m.pass();
+    assert!(p.jobs.is_empty() && p.asked().is_empty());
+    // Past configured standing (1800s) even though < 3600s: take back now.
+    m.asked_ago(30, 1900);
+    let p = m.pass();
+    assert!(p.jobs.is_empty());
+    assert_eq!(p.asked(), unasked(30));
+}
+
+#[test]
+fn custom_lock_wait_pass_below_an_hour_retries_and_releases_at_pass() {
+    let mut m = Machine::new();
+    m.renovate_run = 600;
+    m.lock_wait = json!({
+        "eventGap": 20,
+        "pass": 1800,
+        "asks": 2,
+        "standing": 10800,
+        "releases": 2,
+        "releaseGap": 300,
+    });
+    let past = now() - 60;
+    m.prs(&[m.refresh(31, past, "me", LOCK)]);
+    assert_eq!(m.pass().asked(), rebase(31));
+    let wake = m.path("state/wake.json");
+    let booked: Value = serde_json::from_slice(&fs::read(&wake).unwrap()).unwrap();
+    let retry = booked[REPO].as_u64().unwrap();
+    assert!(retry >= now() + 1790 && retry <= now() + 1800, "{booked}");
+    // Label dropped (!standing), below pass (1800s): wait.
+    m.asked_ago(31, 1700);
+    let p = m.pass();
+    assert!(p.jobs.is_empty() && p.asked().is_empty());
+    // At pass (1900s >= 1800s, < 3600s): retries immediately (2nd ask).
+    m.asked_ago(31, 1900);
+    let p = m.pass();
+    assert!(p.jobs.is_empty());
+    assert_eq!(p.asked(), rebase(31));
+    // After the final ask (asks == 2) is dropped, waits pass then releases.
+    m.asked_ago(31, 1700);
+    let p = m.pass();
+    assert!(p.jobs.is_empty() && p.asked().is_empty());
+    assert!(!m.state("sam_r-31.released").exists());
+    m.asked_ago(31, 1900);
+    let p = m.pass();
+    assert!(p.jobs.is_empty() && p.asked().is_empty());
+    assert!(m.state("sam_r-31.released").exists());
+    // Once renovate_run (600s) has elapsed after release, hands off to a job.
+    m.released(31, 650);
+    let p = m.pass();
+    assert!(p.task().contains("#31 ") && p.asked().is_empty());
+}
+
+#[test]
+fn custom_lock_wait_pass_above_an_hour_does_not_retry_early() {
+    let mut m = Machine::new();
+    m.lock_wait = json!({
+        "eventGap": 20,
+        "pass": 7200,
+        "asks": 3,
+        "standing": 21600,
+        "releases": 3,
+        "releaseGap": 600,
+    });
+    let past = now() - 60;
+    m.prs(&[m.refresh(32, past, "me", LOCK)]);
+    assert_eq!(m.pass().asked(), rebase(32));
+    let wake = m.path("state/wake.json");
+    let booked: Value = serde_json::from_slice(&fs::read(&wake).unwrap()).unwrap();
+    let retry = booked[REPO].as_u64().unwrap();
+    assert!(retry >= now() + 7190 && retry <= now() + 7200, "{booked}");
+    // Label dropped (!standing), past 3600s (4000s) but below pass (7200s): must still wait.
+    m.asked_ago(32, 4000);
+    let p = m.pass();
+    assert!(p.jobs.is_empty() && p.asked().is_empty());
+    // Past pass (7300s >= 7200s): retries now.
+    m.asked_ago(32, 7300);
+    let p = m.pass();
+    assert!(p.jobs.is_empty());
+    assert_eq!(p.asked(), rebase(32));
+}

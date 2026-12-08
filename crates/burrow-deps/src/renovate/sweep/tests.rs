@@ -6,7 +6,9 @@ fn config() -> Value {
         "name": "renovate-sweep", "state": "/s/renovate-sweep", "projects": "/p", "owner": "Sam",
         "settled": "review-settled", "steward": "/s/autoland/repos.json",
         "landing": "/s/landing/owners.json", "flow": "/s/flow-configs", "pipeline": "/s/settings/pipeline.json",
-        "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200, "held": ["hold", "needs-owner"],
+        "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200,
+        "lockWait": {"eventGap": 20, "pass": 3600, "asks": 3, "standing": 21600, "releases": 3, "releaseGap": 600},
+        "held": ["hold", "needs-owner"],
         "tools": {"gh": "/b/gh", "git": "/b/git", "proj": "/b/proj", "notify": "/b/notify"},
     })
 }
@@ -48,7 +50,37 @@ fn its_config_is_every_setting_and_only_those() {
     let mut before = config.clone();
     before["tools"]["lockWait"] = "/b/lock-wait".into();
     assert!(serde_json::from_value::<Config>(before).is_err());
-    assert_eq!(cfg.lock_wait, LockWait::default());
+    let conary = conary_github::flow::RenovateLockWait::default();
+    assert_eq!(
+        cfg.lock_wait,
+        LockWait {
+            event_gap: conary.event_gap,
+            pass: conary.pass,
+            asks: conary.asks,
+            standing: conary.standing,
+            releases: conary.releases,
+            release_gap: conary.release_gap,
+        }
+    );
+    // Omitting lockWait or any of its fields fails deserialization (no silent fallback).
+    let mut no_lock_wait = config.clone();
+    no_lock_wait.as_object_mut().unwrap().remove("lockWait");
+    assert!(serde_json::from_value::<Config>(no_lock_wait).is_err());
+    for field in [
+        "eventGap",
+        "pass",
+        "asks",
+        "standing",
+        "releases",
+        "releaseGap",
+    ] {
+        let mut missing = config.clone();
+        missing["lockWait"].as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<Config>(missing).is_err(),
+            "missing lockWait.{field} unexpectedly deserialized"
+        );
+    }
     let mut custom = config;
     custom["lockWait"] = serde_json::json!({
         "eventGap": 15,
