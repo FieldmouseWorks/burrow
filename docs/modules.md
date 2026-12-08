@@ -681,8 +681,9 @@ see [README.md](../README.md).
   machine builds what that source was proved on, moves only with that one,
   and the bump says so: burrow's nix lock refresh is nightly, so a nixpkgs
   fix takes up to a day and the bump's own checks to arrive, and one that
-  can't wait is patched ahead by `advisory-watch`), builds, runs your VM
-  tests, switches with the dead man's switch,
+  can't wait is patched ahead by `advisory-watch`), builds, regenerates any
+  configured pin files (`burrow.updates.pins`) onto its bump commit before
+  running your VM tests, switches with the dead man's switch,
   compares health checks before and after (`HOST-health`), confirms and pushes
   to main (as a PR the merge train lands, when the flake's repo has its train
   on); anything that breaks reverts and goes to an agent job. A failed VM test

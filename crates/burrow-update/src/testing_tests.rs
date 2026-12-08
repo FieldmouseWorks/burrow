@@ -25,6 +25,18 @@ printf '%s\n' "$*" >>"$HOME/nix.log"
 breaks() {
   [ -s "$HOME/$1" ] && git -C "$2" show "$3:flake.lock" 2>/dev/null | grep -qF -f "$HOME/$1"
 }
+pin_content() {
+  d=$1 c=$2 a=$3
+  if [ -e "$HOME/pin-static-$a" ]; then
+    cat "$HOME/pin-static-$a"
+  elif [ -e "$HOME/pin-input-$a" ]; then
+    inp=$(cat "$HOME/pin-input-$a")
+    rev=$(git -C "$d" show "$c:flake.lock" 2>/dev/null | sed -n "s|^\"$inp\": {\"locked\": {\"rev\": \"\([0-9a-f]*\)\"}}.*|\1|p")
+    printf '%s:%s\n' "$a" "$rev"
+  else
+    printf '%s:%s\n' "$a" "$(printf '%s\n' "$(git -C "$d" ls-tree "$c" -- flake.lock system.nix)" | sha256sum | cut -c1-16)"
+  fi
+}
 case "$1 $2" in
   "flake metadata")
     printf '{"locks": '
@@ -43,7 +55,8 @@ case "$1 $2" in "eval --raw")
   [ -n "$ref" ] || exit 9
   set -- $ref
   git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null || { echo "error: no commit $2" >&2; exit 1; }
-  drv=${HOME%/home}/store/$(printf '%s\n' "$3" "$(git -C "$1" ls-tree -r "$2" -- flake.lock "checks/$3.nix")" | sha256sum | cut -c1-32)-vm-test-run-$3.drv
+  extra_pins=$(awk -v c="$3" '$1==c {print $2}' "$HOME/pin-check" 2>/dev/null)
+  drv=${HOME%/home}/store/$(printf '%s\n' "$3" "$(git -C "$1" ls-tree -r "$2" -- flake.lock "checks/$3.nix" $extra_pins)" | sha256sum | cut -c1-32)-vm-test-run-$3.drv
   mkdir -p "$HOME/drvs"
   echo "$1 $2 $3" >"$HOME/drvs/${drv##*/}"
   printf '%s' "$drv"
@@ -72,8 +85,62 @@ case "$*" in *'.drv^*')
   [ ! -e "$HOME/check-says" ] || cat "$HOME/check-says" >&2
   [ ! -e "$HOME/check-fails" ] || exit 1
   if [ -e "$HOME/check-flaky" ]; then rm "$HOME/check-flaky"; exit 1; fi
+  if [ -e "$HOME/pin-check" ]; then
+    while read -r chk pf attr; do
+      [ "$chk" = "$name" ] || continue
+      want=$(pin_content "$dir" "$commit" "$attr" | tr -d '\n')
+      got=$(git -C "$dir" show "$commit:$pf" 2>/dev/null | tr -d '\n' || printf '__MISSING__')
+      [ "$got" = "$want" ] || { echo "pin drift: $pf ($attr): got '$got', want '$want'" >&2; exit 1; }
+    done <"$HOME/pin-check"
+  fi
   ! breaks check-breaks "$dir" "$commit"
   exit
+esac
+case " $* " in *" --json "*)
+  link= targets=
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --out-link) link=$2; shift ;;
+      git+file://*) targets="$targets $1" ;;
+    esac
+    shift
+  done
+  if [ -f "$HOME/pins-disconnects" ]; then
+    rm -f "$HOME/pins-disconnects"
+    echo "error: read of 32768 bytes: Connection reset by peer" >&2
+    exit 1
+  fi
+  [ ! -e "$HOME/pins-fails" ] || { echo "error: pin derivation failed" >&2; exit 1; }
+  if [ -e "$HOME/pins-json" ]; then
+    cat "$HOME/pins-json"
+    exit 0
+  fi
+  printf '['
+  sep= idx=0
+  for t in $targets; do
+    d=$(printf '%s\n' "$t" | sed -n 's|^git+file://\([^?]*\)?rev=.*|\1|p')
+    c=$(printf '%s\n' "$t" | sed -n 's|^.*?rev=\([0-9a-f]*\)#.*|\1|p')
+    a=${t#*#}
+    git -C "$d" cat-file -e "$c^{commit}" 2>/dev/null || { echo "error: no commit $c" >&2; exit 1; }
+    out="${HOME%/home}/store/pin-$idx-$(printf '%s' "$a:$c" | sha256sum | cut -c1-16)"
+    if [ -e "$HOME/pin-dir-$a" ]; then
+      mkdir -p "$out"
+      echo "dir" >"$out/file"
+    elif [ -e "$HOME/pin-symlink-$a" ]; then
+      ln -sfn /etc/hosts "$out"
+    else
+      pin_content "$d" "$c" "$a" >"$out"
+    fi
+    if [ -n "$link" ]; then
+      if [ "$idx" = 0 ]; then ln -sfn "$out" "$link"; else ln -sfn "$out" "$link-$idx"; fi
+    fi
+    printf '%s{"drvPath":"/nix/store/pin-%s.drv","outputs":{"out":"%s"}}' "$sep" "$idx" "$out"
+    sep=,
+    idx=$((idx + 1))
+  done
+  echo ']'
+  exit 0
 esac
 expr= ref= link=
 while [ $# -gt 0 ]; do
@@ -385,7 +452,9 @@ if [ "$5" = -o ]; then cp "$file" "$6"; else cat "$file"; fi
                 r#"#!/bin/sh
 T=${0%/*}/..
 printf 'install %s\n' "$*" >>"$T/calls"
-if [ "$1" = -d ]; then mkdir -p "$6"; else cp "$7" "$8"; fi
+if [ "$1" = -d ]; then mkdir -p "$6"
+elif [ "$1" = -D ]; then mkdir -p "$(dirname "$9")" && cp "$8" "$9"
+else cp "$7" "$8"; fi
 "#,
             ),
             (
@@ -508,6 +577,7 @@ impl Machine {
             manifest: None,
             releases: "https://downloads.example/claude".into(),
             checks: Vec::new(),
+            pins: Default::default(),
             within: "15min".into(),
             switch_state: d.join("switch"),
             current_system: d.join("current-system"),
@@ -577,7 +647,11 @@ impl Machine {
     /// `file` holding `text`, committed in the clone with HOST-update's word
     /// on what it passed.
     pub fn commit(&self, file: &str, text: &str) {
-        fs::write(self.cfg.work.join(file), format!("{text}\n")).unwrap();
+        let path = self.cfg.work.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, format!("{text}\n")).unwrap();
         self.work(&["add", file]);
         self.work(&[
             "commit",
@@ -598,7 +672,11 @@ impl Machine {
             self.dir.path(),
             &["clone", "-q", "-b", branch, origin.to_str().unwrap(), by],
         );
-        fs::write(other.join(file), format!("{text}\n")).unwrap();
+        let path = other.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, format!("{text}\n")).unwrap();
         self.git(&other, &["add", file]);
         self.git(&other, &["commit", "-qm", &format!("{file}: {text}")]);
         self.git(

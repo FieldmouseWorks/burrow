@@ -5,14 +5,14 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::Config;
 use crate::follow::IN_SLOT;
 use crate::limit::Limit;
-use crate::{Config, last_line};
 
 /// The word `heavy` runs a toplevel build through when the run has a work
 /// limit: announces [`IN_SLOT`] on stdout, then execs `nix` with the rest.
@@ -326,7 +326,19 @@ pub fn was_main(cfg: &Config, run: &Running, main: &str) -> bool {
 /// When `limit` is given, waiting for the slot is handed back to the work
 /// limit via [`IN_SLOT_RUN`].
 fn run_nix_build(cfg: &Config, limit: Option<&Limit>, log: File, args: &[&str]) -> Option<String> {
-    match (&cfg.heavy, limit) {
+    let out = run_nix_stdout(cfg, limit, log, args)?;
+    out.lines().rev().find(|l| !l.is_empty()).map(String::from)
+}
+
+/// Runs `nix` with `args` as the user, its stderr to `log`, taking a `heavy`
+/// slot when configured, and returns all stdout on success.
+pub(crate) fn run_nix_stdout(
+    cfg: &Config,
+    limit: Option<&Limit>,
+    log: File,
+    args: &[&str],
+) -> Option<String> {
+    let bytes = match (&cfg.heavy, limit) {
         (Some(heavy), Some(limit)) => {
             let mut c = cfg.run_as_user(heavy);
             let mut child = c
@@ -339,16 +351,11 @@ fn run_nix_build(cfg: &Config, limit: Option<&Limit>, log: File, args: &[&str]) 
                 .stderr(log)
                 .spawn()
                 .ok()?;
-            let said = child.stdout.take().and_then(|s| limit.wait(s))?;
-            let mut last = None;
-            for line in said.lines() {
-                let Ok(line) = line else { break };
-                if !line.is_empty() {
-                    last = Some(line);
-                }
-            }
+            let mut said = child.stdout.take().and_then(|s| limit.wait(s))?;
+            let mut buf = Vec::new();
+            let read_ok = said.read_to_end(&mut buf).is_ok();
             let status = child.wait().ok()?;
-            status.success().then_some(last).flatten()
+            (read_ok && status.success()).then_some(buf)?
         }
         (Some(heavy), None) => {
             let mut c = cfg.run_as_user(heavy);
@@ -356,14 +363,17 @@ fn run_nix_build(cfg: &Config, limit: Option<&Limit>, log: File, args: &[&str]) 
                 .args(args)
                 .stdin(Stdio::null())
                 .stderr(log);
-            last_line(c.output())
+            let out = c.output().ok().filter(|o| o.status.success())?;
+            out.stdout
         }
         (None, _) => {
             let mut c = cfg.run_as_user("nix");
             c.args(args).stdin(Stdio::null()).stderr(log);
-            last_line(c.output())
+            let out = c.output().ok().filter(|o| o.status.success())?;
+            out.stdout
         }
-    }
+    };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

@@ -105,6 +105,8 @@ pub struct Run<'a> {
     /// it took away that let it.
     pub(crate) untested: Vec<String>,
     pub(crate) fixes: Vec<String>,
+    /// Repo-relative pin paths regenerated onto HEAD during this run.
+    pub(crate) regenerated_pins: Vec<String>,
     /// Its PR's URL, once it's up.
     pub(crate) url: Option<String>,
     /// What every fix job is told about working on the flake.
@@ -218,6 +220,7 @@ impl<'a> Run<'a> {
             live: false,
             untested: Vec::new(),
             fixes: Vec::new(),
+            regenerated_pins: Vec::new(),
             url: None,
         }
     }
@@ -249,6 +252,7 @@ impl Run<'_> {
         self.bump()?;
         self.activation_failed()?;
         self.build()?;
+        self.regenerate_pins()?;
         self.keep()?;
         self.activation_failed()?;
         self.replaces()?;
@@ -821,7 +825,7 @@ impl Run<'_> {
             &format!("deps: update {what}"),
             "-m",
             &format!(
-                "Pushed by {} without the VM test {}, which fails on main itself, because it fixes:\n{}\n{}",
+                "Pushed by {} without the VM test {}, which fails on main itself, because it fixes:\n{}\n{}{}",
                 self.cfg.update,
                 self.untested.join(" "),
                 self.fixes.join("\n"),
@@ -829,7 +833,9 @@ impl Run<'_> {
                     "It built; it goes live after it lands."
                 } else {
                     "It built and stayed healthy live."
-                }
+                },
+                crate::pins::regenerated_line(&self.regenerated_pins)
+                    .map_or_else(String::new, |line| format!("\n\n{line}"))
             ),
         ])?;
         Ok(())
