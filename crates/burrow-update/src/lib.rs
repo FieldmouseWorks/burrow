@@ -24,6 +24,7 @@
 //! - dispatch.rs: a problem, handed to a Claude job and told to the owner
 //! - train.rs: HOST-update's own PR, in a repo whose PRs land through its
 //!   merge train
+//! - pins.rs: pin files rebuilt onto bump commits before VM tests run
 //! - status.rs: what a run did, said and kept
 
 use std::ffi::{OsStr, OsString};
@@ -41,6 +42,7 @@ mod kept;
 pub mod limit;
 mod live;
 mod memo;
+pub mod pins;
 mod push;
 pub mod run;
 pub mod running;

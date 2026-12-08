@@ -1,6 +1,7 @@
 //! What HOST-update's steps are told: modules/updates.nix writes it for the
 //! machine.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -68,6 +69,10 @@ pub struct Config {
     pub releases: String,
     /// The VM tests an update passes before it goes live.
     pub checks: Vec<String>,
+    /// Pin files (`rel_path -> flake output attribute`) regenerated onto a
+    /// bump commit before VM tests run (pins.rs).
+    #[serde(default)]
+    pub pins: BTreeMap<String, String>,
     /// The dead man's switch window for an update.
     pub within: String,
     /// Where the switch keeps its state: a switch is pending while it has a
@@ -149,7 +154,10 @@ pub struct Covers {
 impl Config {
     pub fn read(path: &Path) -> Result<Config, String> {
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let cfg: Config =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::pins::validate_config(&cfg).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(cfg)
     }
 }
 
@@ -246,6 +254,7 @@ mod tests {
         config["checks"] = serde_json::json!([]);
         std::fs::write(&path, config.to_string()).unwrap();
         assert!(Config::read(&path).unwrap().checks.is_empty());
+        assert!(Config::read(&path).unwrap().pins.is_empty());
         config["tools"].as_object_mut().unwrap().remove("vulnix");
         std::fs::write(&path, config.to_string()).unwrap();
         assert!(
@@ -254,5 +263,57 @@ mod tests {
                 .contains("missing field `vulnix`")
         );
         assert!(Config::read(&dir.path().join("none.json")).is_err());
+    }
+
+    #[test]
+    fn reads_and_validates_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = serde_json::json!({
+            "update": "box-update", "host": "box", "state": "/s", "work": "/w",
+            "user": "sam", "home": "/home/sam", "uid": 1000, "runuser": "/b/runuser", "path": "/b",
+            "configuration": "box", "system": "x86_64-linux", "heavy": null,
+            "program": "/b/burrow-update", "project": "homelab", "app": null,
+            "train": null, "origin": "https://github.com/sam/homelab", "flake": "/home/sam/homelab",
+            "group": "users", "owner": "Sam", "manifest": "claude-code.json",
+            "releases": "https://downloads.example/claude", "checks": [],
+            "within": "15min", "switchState": "/run/box-switch", "currentSystem": "/run/current-system",
+            "lock": "/run/box-update.lock", "timers": ["burrow-events-catch-up.timer"],
+            "tools": {"sudo": "/b/sudo", "switch": "/b/box-switch", "confirm": "/b/box-confirm",
+                      "boot": null, "health": "/b/box-health", "notify": "/b/box-notify",
+                      "vulnix": "/b/vulnix", "curl": "/b/curl", "install": "/b/install",
+                      "logger": "/b/systemd-cat", "systemctl": "/b/systemctl"},
+        });
+        config["wake"] = "/s/update-wake.json".into();
+        config["pins"] =
+            serde_json::json!({"tests/secrets.json": "legacyPackages.x86_64-linux.pins.secrets"});
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert_eq!(
+            Config::read(&path)
+                .unwrap()
+                .pins
+                .get("tests/secrets.json")
+                .map(String::as_str),
+            Some("legacyPackages.x86_64-linux.pins.secrets")
+        );
+        for (bad_pins, err) in [
+            (serde_json::json!({"../bad": "pins.a"}), "invalid pin path"),
+            (
+                serde_json::json!({"claude-code.json": "pins.a"}),
+                "invalid pin path",
+            ),
+            (
+                serde_json::json!({"tests/a.json": "pins.a#b"}),
+                "invalid pin output",
+            ),
+            (
+                serde_json::json!({"tests/a.json": "-flag"}),
+                "invalid pin output",
+            ),
+        ] {
+            config["pins"] = bad_pins;
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(Config::read(&path).unwrap_err().contains(err));
+        }
     }
 }
