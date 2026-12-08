@@ -12,8 +12,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The review connector's login as REST gives it (GraphQL's with `[bot]` added).
-pub const CONNECTOR: &str = "chatgpt-codex-connector[bot]";
+/// Whether `actor` (as GraphQL gives it) matches any configured review
+/// author login (in REST `NAME[bot]` form). Empty when none are configured.
+pub fn is_review_author(actor: &Value, review_authors: &[String]) -> bool {
+    let who = login(actor);
+    !who.is_empty() && review_authors.iter().any(|a| a.eq_ignore_ascii_case(&who))
+}
 
 /// A GraphQL actor login normalized to REST format (`NAME[bot]` for bots).
 pub fn login(actor: &Value) -> String {
@@ -121,9 +125,9 @@ struct State {
     has_any_findings: Option<bool>,
 }
 
-/// What the connector last said of the PR as it is now. Fails on a malformed
-/// timestamp.
-pub fn said(asked: &Asked) -> Result<Said, String> {
+/// What the configured `review_authors` last said of the PR as it is now.
+/// Fails on a malformed timestamp.
+pub fn said(asked: &Asked, review_authors: &[String]) -> Result<Said, String> {
     let state = Regex::new(r"(?s)<!-- codex-review-state:v1 (\{.*?\}) -->").expect("pattern");
     let receipt = Regex::new(r"Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`").expect("pattern");
     let when = |t: &Option<String>| match t.as_deref() {
@@ -144,7 +148,7 @@ pub fn said(asked: &Asked) -> Result<Said, String> {
         }
     };
     for c in &asked.comments {
-        if login(&c.author) != CONNECTOR {
+        if !is_review_author(&c.author, review_authors) {
             continue;
         }
         let Some(m) = c.body.as_deref().and_then(|b| state.captures(b)) else {
@@ -171,7 +175,7 @@ pub fn said(asked: &Asked) -> Result<Said, String> {
         saw(verdict, when(&c.updated_at)?);
     }
     for r in &asked.reviews {
-        if login(&r.author) != CONNECTOR {
+        if !is_review_author(&r.author, review_authors) {
             continue;
         }
         let Some(read) = r.body.as_deref().and_then(|b| receipt.captures(b)) else {

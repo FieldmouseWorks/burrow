@@ -19,6 +19,9 @@ let
   badTools = value: lib.any (a: !a.assertion &&
     a.message == "burrow.autoland.repos: proofToolsRef must name a branch under refs/heads/.")
     (assertionsFor "sam/tools" { proofToolsRef = value; });
+  badDisputedP2 = value: lib.any (a: !a.assertion &&
+    a.message == ''burrow.autoland.repos: disputedP2 must be "block" or "judge".'')
+    (assertionsFor "sam/disputed" { disputedP2 = value; });
   # A proof runs on a PR's head, the train's checks on its candidates, so a
   # repo can have both: none of autoland.nix's assertions about a repo's
   # proofs refuses one with its train on.
@@ -30,7 +33,7 @@ let
       proofJobs.hil = "Run the bench.";
     });
   every = {
-    rounds = 3; handoffAfter = 30; sessionHandoffAfter = 30; settleDelay = 5;
+    rounds = 3; disputedP2 = "judge"; handoffAfter = 30; sessionHandoffAfter = 30; settleDelay = 5;
     stallAfter = 60; holdStallAfter = 60; renovateMergeAfter = 60; directPush = false; ruleset = true;
     requireCi = false; proofJobs.hil = "Run the bench."; proofBuilds.vm = "checks.x86_64-linux.vm";
     proofToolsRef = "refs/heads/main"; proofTimeoutMinutes = 720; proofRuns.gate = "make check"; proofSlots = 1; keepBranches = [ "keep/*" ]; review = "connector";
@@ -45,6 +48,8 @@ let
     ++ lib.optional (lib.any (value: !(badTools value)) [ "main" "refs/pull/5/head" "refs/heads/" 1 false ]) "invalid tools ref accepted"
     ++ lib.optional (badTools null || badTools "refs/heads/main") "valid tools ref refused"
     ++ lib.optional (badTimeout 720) "valid proof timeout refused"
+    ++ lib.optional (lib.any (value: !(badDisputedP2 value)) [ "ignore" 1 null false ]) "invalid disputedP2 accepted"
+    ++ lib.optional (badDisputedP2 "block" || badDisputedP2 "judge") "valid disputedP2 refused"
     ++ lib.optional (trainProofs != [ ]) "a repo with its train on and proofs, refused";
 in pkgs.runCommand "autoland-repos-check" { } ''
   ${lib.concatMapStrings (w: "echo 'wrong for ${w}'

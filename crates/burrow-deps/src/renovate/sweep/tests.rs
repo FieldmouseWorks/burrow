@@ -45,9 +45,34 @@ fn its_config_is_every_setting_and_only_those() {
     assert!(serde_json::from_value::<Config>(less).is_err());
     // The lock-file wait is the sweep's own (lock_wait.rs): a config that
     // still names a program for it is one from before.
-    let mut before = config;
+    let mut before = config.clone();
     before["tools"]["lockWait"] = "/b/lock-wait".into();
     assert!(serde_json::from_value::<Config>(before).is_err());
+    assert_eq!(cfg.lock_wait, LockWait::default());
+    let mut custom = config;
+    custom["lockWait"] = serde_json::json!({
+        "eventGap": 15,
+        "pass": 1800,
+        "asks": 2,
+        "standing": 10800,
+        "releases": 4,
+        "releaseGap": 300,
+    });
+    let cfg: Config = serde_json::from_value(custom.clone()).unwrap();
+    assert_eq!(
+        cfg.lock_wait,
+        LockWait {
+            event_gap: 15,
+            pass: 1800,
+            asks: 2,
+            standing: 10800,
+            releases: 4,
+            release_gap: 300,
+        }
+    );
+    let mut bad_lock_wait = custom;
+    bad_lock_wait["lockWait"]["extra"] = 1.into();
+    assert!(serde_json::from_value::<Config>(bad_lock_wait).is_err());
 }
 
 #[test]

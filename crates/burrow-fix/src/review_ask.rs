@@ -34,7 +34,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::verdict::{self, CONNECTOR, Verdict, login, ts};
+use crate::verdict::{self, Verdict, is_review_author, ts};
 use burrow_github::{Api, call, encode, query};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,6 +60,9 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// The labels that hold a PR: none is asked for while it has one.
     pub held: Vec<String>,
+    /// Logins (REST `NAME[bot]` form) whose review comments, receipts, and
+    /// reactions count as the reviewer's word (`burrow.ledger.reviewAuthors`).
+    pub review_authors: Vec<String>,
 }
 
 /// One ask, as the record keeps it.
@@ -259,7 +262,7 @@ fn look(cfg: &Config, p: &Value, head: &str) -> Result<u64, String> {
         .map(|c| (c, "updatedAt"))
         .chain(nodes(&p["reviews"]).iter().map(|r| (r, "submittedAt")))
     {
-        if login(&v["author"]) == CONNECTOR {
+        if is_review_author(&v["author"], &cfg.review_authors) {
             last = last.max(time(&v[at])?);
         }
     }
@@ -272,7 +275,8 @@ fn look(cfg: &Config, p: &Value, head: &str) -> Result<u64, String> {
             .filter(|g| g["content"] == "EYES")
         {
             for e in g["reactors"]["edges"].as_array().into_iter().flatten() {
-                in_hand |= login(&e["node"]) == CONNECTOR && time(&e["reactedAt"])? > last;
+                in_hand |= is_review_author(&e["node"], &cfg.review_authors)
+                    && time(&e["reactedAt"])? > last;
             }
         }
     }
@@ -295,7 +299,7 @@ fn look(cfg: &Config, p: &Value, head: &str) -> Result<u64, String> {
         retargeted: None,
         pushed: None,
     };
-    let said = verdict::said(&asked)?;
+    let said = verdict::said(&asked, &cfg.review_authors)?;
     match said.verdict {
         Verdict::None => {}
         Verdict::Running => return Err("Codex is reviewing this head".into()),

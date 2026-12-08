@@ -69,8 +69,8 @@ mod task;
 mod visits;
 mod wake;
 
-pub use config::{App, Config, Tools};
-use lock_wait::{ARTIFACTS, ASKS, PASS, RELEASE_GAP, RELEASES, STANDING};
+pub use config::{App, Config, LockWait, Tools};
+use lock_wait::ARTIFACTS;
 use pr::{Pr, State};
 use request::{REQUEST, TITLE};
 use steward::Steward;
@@ -543,7 +543,7 @@ impl Sweep<'_> {
         // the sweep does, and leaves the PR for a pass after, which waits out
         // a run that read it (handing over, below).
         if let Some(rest) = title.strip_prefix(TITLE) {
-            self.wake(now() + PASS);
+            self.wake(now() + cfg.lock_wait.pass as i64);
             self.retitle(&n, rest.trim_start());
             return Ok(None);
         }
@@ -584,7 +584,7 @@ impl Sweep<'_> {
         // Keep retrying requests and their release without another delivery.
         let artifacts = reds == [&Value::from(ARTIFACTS)];
         if standing || artifacts {
-            self.wake(now() + PASS);
+            self.wake(now() + cfg.lock_wait.pass as i64);
         }
         if artifacts && !who.renovate.is_empty() && seen != format!("{sha} red") && rel_sha != sha {
             let ripe = cfg
@@ -608,9 +608,12 @@ impl Sweep<'_> {
                 {
                     (tries, at) = (0, 0);
                 }
-                if now < ripe || now - at < RUN_COMES || (standing && now - at < STANDING) {
+                if now < ripe
+                    || now - at < RUN_COMES
+                    || (standing && now - at < cfg.lock_wait.standing as i64)
+                {
                     return Ok(None);
-                } else if !standing && tries < ASKS {
+                } else if !standing && tries < cfg.lock_wait.asks as i64 {
                     write(
                         &key,
                         &format!("{sha} refreshed {ripe} {} {now}\n", tries + 1),
@@ -651,8 +654,9 @@ impl Sweep<'_> {
         // answered, and the job is handed it to take off itself.
         let mut request = String::new();
         let now = now();
-        if standing && (rel_tries < RELEASES || now - rel_at < RELEASE_GAP) {
-            if now - rel_at >= RELEASE_GAP {
+        let release_gap = cfg.lock_wait.release_gap as i64;
+        if standing && (rel_tries < cfg.lock_wait.releases as i64 || now - rel_at < release_gap) {
+            if now - rel_at >= release_gap {
                 write(&released, &format!("{sha} {} {now}\n", rel_tries + 1))?;
                 self.request(&n, false);
             }
@@ -663,7 +667,7 @@ impl Sweep<'_> {
                 cfg.renovate_run / 60
             );
         } else if rel_sha == sha && now - rel_at < cfg.renovate_run as i64 {
-            self.wake(now + PASS);
+            self.wake(now + cfg.lock_wait.pass as i64);
             return Ok(None);
         }
         // Nor while a run that read a request that came off since (Renovate
@@ -674,7 +678,7 @@ impl Sweep<'_> {
                 .request_gone(&n)
                 .is_none_or(|at| at.is_some_and(|at| now - at < cfg.renovate_run as i64))
         {
-            self.wake(now + PASS);
+            self.wake(now + cfg.lock_wait.pass as i64);
             return Ok(None);
         }
         if major {

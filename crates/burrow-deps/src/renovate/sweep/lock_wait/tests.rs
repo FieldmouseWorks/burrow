@@ -153,3 +153,17 @@ fn the_limits_are_the_ones_the_landing_flows_grace_counts() {
         (10_820, 50_480, 147_740)
     );
 }
+
+#[test]
+fn lock_wait_defaults_agree_with_conarys_renovate_lock_wait() {
+    let conary = conary_github::flow::RenovateLockWait::default();
+    assert_eq!(conary.event_gap, EVENT_GAP as u64);
+    assert_eq!(conary.pass, PASS as u64);
+    assert_eq!(conary.asks, ASKS as u64);
+    assert_eq!(conary.standing, STANDING as u64);
+    assert_eq!(conary.releases, RELEASES as u64);
+    assert_eq!(conary.release_gap, RELEASE_GAP as u64);
+    assert_eq!(conary.interval(7200), interval(7200) as u64);
+    assert_eq!(conary.drain(7200), drain(7200) as u64);
+    assert_eq!(conary.recovery(7200), recovery(7200) as u64);
+}

@@ -175,7 +175,7 @@ let
     name = "burrow-ledger-cn";
     runtimeInputs = [ cfg.package cfg.gh ];
     text = writer + ''
-      exec cn "$@"
+      exec ${cfg.package}/bin/cn "$@"
     '';
   };
 
@@ -196,7 +196,7 @@ let
     name = "burrow-ledger-door-cn";
     runtimeInputs = [ cfg.package cfg.gh ];
     text = writerWith doorPausesDir + ''
-      exec cn "$@"
+      exec ${cfg.package}/bin/cn "$@"
     '';
   };
 
@@ -239,8 +239,10 @@ in
 
     package = mkOption {
       type = types.package;
-      default = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.conary;
-      defaultText = lib.literalExpression "burrow.packages.\${system}.conary";
+      default = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.conary.override {
+        git = config.programs.git.package;
+      };
+      defaultText = lib.literalExpression "burrow.packages.\${system}.conary.override { git = config.programs.git.package; }";
       description = ''
         Conary, whose `cn` keeps the ledger. By default it's built at the rev
         burrow's crates link (`burrow.lib.conary`, read from crates/Cargo.lock),
@@ -624,6 +626,14 @@ in
     assertions = [{
       assertion = (cfg.package.rev or null) == null || cfg.package.rev == conary.rev;
       message = "burrow.ledger.package is Conary at ${cfg.package.rev or ""}, but burrow's crates link Conary at ${conary.rev} (crates/Cargo.lock), so the judge would refuse what the flow sends it. Leave burrow.ledger.package at its default, which builds that rev, or build it from that rev.";
+    } {
+      assertion = (cfg.package.git or null) == null || cfg.package.git.outPath == config.programs.git.package.outPath;
+      message = "burrow.ledger.package wraps git ${toString (cfg.package.git or "")}, not programs.git.package (${toString config.programs.git.package}): leave burrow.ledger.package at its default or override { git = config.programs.git.package; }.";
+    } {
+      assertion = let
+        req = [ "cn" ] ++ lib.optional (cfg.daemon || cfg.gateReuse.enable || hasFlow) "conaryd" ++ lib.optional cfg.daemon "conary-mcp";
+      in lib.all (b: lib.elem b (cfg.package.binaries or req)) req;
+      message = "burrow.ledger.package does not declare all required Conary binaries in passthru.binaries.";
     } {
       assertion = controller != null -> controller != user && controller != "root";
       message = "burrow.ledger.controllerUser: a user of its own, never burrow.user or root, or a producer would trust every authoring session.";

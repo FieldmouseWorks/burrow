@@ -23,6 +23,7 @@ let
     inherit (cfg.askAsOwner) repos perDay;
     stateDir = dir;
     held = [ cfg.labels.hold cfg.labels.waiting.releaseAge.name ];
+    reviewAuthors = map (a: a.login) config.burrow.ledger.reviewAuthors;
   });
   # The door, as the broker runs it with REPO PR HEAD.
   door = pkgs.writeShellScript "burrow-review-ask" ''
@@ -86,6 +87,7 @@ in
         command = [ "${ask}" ];
         inherit socket askers;
         record = "${dir}/asked.json";
+        config = doorConfig;
         inherit (cfg.askAsOwner) repos;
       };
       description = "The door as its askers are given it (the steward's reviewers.py, the flow's review_ask): its command, the broker's client, its record and its repos (and, for the checks, where the broker listens and who may ask it); null when it asks in none.";

@@ -29,10 +29,15 @@
 //! Conary publishes it (`flow::schema::flow`, what `cn flow settings
 //! --schema` prints as its `flow`), so a check can hold what the machine
 //! renders to every setting the pin has, not to a list written by hand.
+//!
+//! `burrow-flow-files hook-events [--check FILE]` prints Conary's exported
+//! `conary_github::events::hook_events()` list as JSON, or checks that `FILE`
+//! contains that exact set with no missing, extra, or duplicate event names.
 use conary_core::Policy;
 use conary_github::attest::service::Producers;
-use conary_github::events::Runtime;
+use conary_github::events::{Runtime, hook_events as conary_hook_events};
 use conary_github::flow::{Config, SealKey};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -61,6 +66,7 @@ fn main() -> ExitCode {
         Some("render") => return render(&files),
         Some("key") => return key(&files),
         Some("schema") if files.is_empty() => return schema(),
+        Some("hook-events") => return hook_events(&files),
         _ => return usage(),
     };
     if files.is_empty() {
@@ -174,9 +180,52 @@ fn schema() -> ExitCode {
     }
 }
 
+fn hook_events(args: &[String]) -> ExitCode {
+    match args {
+        [] => {
+            let events: BTreeSet<&'static str> = conary_hook_events().collect();
+            println!(
+                "{}",
+                serde_json::to_string(&events).expect("hook events serialize to JSON")
+            );
+            ExitCode::SUCCESS
+        }
+        [flag, file] if flag == "--check" => match check_hook_events(Path::new(file)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{file}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => usage(),
+    }
+}
+
+fn check_hook_events(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let listed: Vec<String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    for event in listed {
+        if !seen.insert(event.clone()) {
+            duplicates.insert(event);
+        }
+    }
+    let expected: BTreeSet<String> = conary_hook_events().map(str::to_owned).collect();
+    let missing: Vec<&str> = expected.difference(&seen).map(String::as_str).collect();
+    let extra: Vec<&str> = seen.difference(&expected).map(String::as_str).collect();
+    if duplicates.is_empty() && missing.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    let dup_list: Vec<&str> = duplicates.iter().map(String::as_str).collect();
+    Err(format!(
+        "webhook events differ from Conary's hook_events(): missing={missing:?}, extra={extra:?}, duplicates={dup_list:?}"
+    ))
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: burrow-flow-files flow [--stand-in-keys]|policy|events|producers FILE... | burrow-flow-files render MANIFEST | burrow-flow-files key judge|major CONFIG SEAL | burrow-flow-files schema"
+        "usage: burrow-flow-files flow [--stand-in-keys]|policy|events|producers FILE... | burrow-flow-files render MANIFEST | burrow-flow-files key judge|major CONFIG SEAL | burrow-flow-files schema | burrow-flow-files hook-events [--check FILE]"
     );
     ExitCode::from(2)
 }
@@ -225,5 +274,39 @@ mod tests {
                 "{files}"
             );
         }
+    }
+
+    #[test]
+    fn hook_events_check_matches_conary_export_and_rejects_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, value: &serde_json::Value| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, value.to_string()).unwrap();
+            p
+        };
+        let expected: Vec<&'static str> = conary_hook_events().collect();
+        assert!(!expected.is_empty());
+        let exact = write("exact.json", &serde_json::json!(expected));
+        check_hook_events(&exact).unwrap();
+
+        let missing = write("missing.json", &serde_json::json!(&expected[1..]));
+        let err = check_hook_events(&missing).unwrap_err();
+        assert!(err.contains("missing=["), "{err}");
+
+        let mut with_extra = expected.clone();
+        with_extra.push("label");
+        let extra = write("extra.json", &serde_json::json!(with_extra));
+        let err = check_hook_events(&extra).unwrap_err();
+        assert!(err.contains("extra=[\"label\"]"), "{err}");
+
+        let mut with_dup = expected.clone();
+        with_dup.push(expected[0]);
+        let dup = write("dup.json", &serde_json::json!(with_dup));
+        let err = check_hook_events(&dup).unwrap_err();
+        assert!(err.contains("duplicates=["), "{err}");
+
+        let bad_type = dir.path().join("bad.json");
+        std::fs::write(&bad_type, r#"{"events": []}"#).unwrap();
+        assert!(check_hook_events(&bad_type).is_err());
     }
 }

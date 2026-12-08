@@ -396,6 +396,84 @@ fn a_controller_changed_or_turned_off_keeps_nothing() {
 }
 
 #[test]
+fn layout_lists_and_classifications_agree_with_conary_core() {
+    assert_eq!(WRITABLE, conary_core::layout::WRITABLE_FILES);
+    assert_eq!(WRITABLE_DIRS, conary_core::layout::WRITABLE_DIRS);
+    assert_eq!(
+        layout::classify(layout::KEY_FILE),
+        Some(EntryKind::SecretKey)
+    );
+    let key = wants(
+        Some(FLOW),
+        What::File(layout::KEY_FILE.as_bytes()),
+        0o100600,
+        None,
+    );
+    assert_eq!(
+        entries(&key.access.unwrap()),
+        [
+            (USER_OBJ, NO_ID, 6),
+            (USER, FLOW, 4),
+            (GROUP_OBJ, NO_ID, 0),
+            (MASK, NO_ID, 4),
+            (OTHER, NO_ID, 0)
+        ]
+    );
+    for w in layout::WRITABLE_FILES {
+        assert_eq!(layout::classify(w), Some(EntryKind::WritableFile), "{w}");
+        let a = wants(Some(FLOW), What::File(w.as_bytes()), 0o100644, None);
+        assert!(
+            entries(&a.access.unwrap()).contains(&(USER, FLOW, 6)),
+            "{w}"
+        );
+    }
+    let replaced_none = Want {
+        access: None,
+        default: None,
+        limit: 0o777,
+    };
+    let foreign = Base {
+        user: 6,
+        group: 4,
+        other: 4,
+    }
+    .with(&[(MOVED, 7)], 6);
+    for r in layout::REPLACED_FILES {
+        assert_eq!(layout::classify(r), Some(EntryKind::ReplacedFile), "{r}");
+        assert_eq!(
+            wants(Some(FLOW), What::File(r.as_bytes()), 0o100644, None),
+            replaced_none,
+            "{r}"
+        );
+        assert_eq!(
+            wants(
+                Some(FLOW),
+                What::File(r.as_bytes()),
+                0o100644,
+                Some(&foreign)
+            ),
+            replaced_none,
+            "{r}: foreign controller stripped"
+        );
+    }
+    for d in layout::WRITABLE_DIRS {
+        assert_eq!(layout::classify(d), Some(EntryKind::WritableDir), "{d}");
+    }
+    for d in layout::PRIVATE_DIRS {
+        assert_eq!(layout::classify(d), Some(EntryKind::PrivateDir), "{d}");
+        assert_eq!(
+            wants(Some(FLOW), What::Dir, 0o40755, Some(&foreign)),
+            Want {
+                access: None,
+                default: None,
+                limit: 0o700,
+            },
+            "{d}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
 fn on_disk_the_controller_gets_its_access_and_turned_off_keeps_none() {
     let (_root, dir, _) = ledger();

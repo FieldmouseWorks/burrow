@@ -91,7 +91,7 @@ let
     # The shell a proofRuns command runs in.
     bash = "${pkgs.bash}/bin/bash";
     defaults = {
-      inherit (cfg) rounds;
+      inherit (cfg) rounds disputedP2;
       handoffAfter = cfg.handoffAfterMinutes;
       sessionHandoffAfter = cfg.sessionHandoffAfterMinutes;
       settleDelay = cfg.settleDelayMinutes;
@@ -254,6 +254,17 @@ in
       type = types.ints.positive;
       default = 5;
       description = "Review rounds with findings (one reviewer's, whichever has had more) before its reviewers stop looking: a Claude job then fixes or answers what's left, and a judge decides whether it lands.";
+    };
+
+    disputedP2 = mkOption {
+      type = types.enum [ "block" "judge" ];
+      default = "block";
+      description = ''
+        What an answered P2 or P3 finding a reviewer raises again unchanged
+        does in Conary's landing flow (`settings.disputed_p2`): "block" treats
+        it like any other finding; "judge" sends it to the judge without
+        blocking.
+      '';
     };
 
     handoffAfterMinutes = mkOption {
@@ -435,6 +446,12 @@ in
       '';
     };
 
+    flaky.label = mkOption {
+      type = types.str;
+      default = "flaky";
+      description = "The label on quarantined flaky-test issues (docs/CANON.md#flaky-tests; matches burrow-flake-check's flaky::test::LABEL).";
+    };
+
     flaky.jobTimeoutMinutes = mkOption {
       type = types.ints.positive;
       default = 240;
@@ -526,7 +543,7 @@ in
         }
       '';
       description = ''
-        Per-repo overrides (OWNER/NAME): any of rounds,
+        Per-repo overrides (OWNER/NAME): any of rounds, disputedP2,
         handoffAfter, sessionHandoffAfter, settleDelay, stallAfter,
         holdStallAfter, renovateMergeAfter (minutes), directPush,
         ruleset (false: no baseline ruleset), requireCi (false: a PR with no
@@ -646,6 +663,9 @@ in
         (builtins.isInt rc.proofTimeoutMinutes && rc.proofTimeoutMinutes > 0)) (lib.attrValues cfg.repos);
       message = "burrow.autoland.repos: proofTimeoutMinutes must be a positive integer.";
     } {
+      assertion = lib.all (rc: !(rc ? disputedP2) || lib.elem rc.disputedP2 [ "block" "judge" ]) (lib.attrValues cfg.repos);
+      message = ''burrow.autoland.repos: disputedP2 must be "block" or "judge".'';
+    } {
       # It keeps every repo's hook, which GitHub's deliveries come in on.
       assertion = config.burrow.events.host != null;
       message = "burrow.autoland needs burrow.events.host and .secretFile: GitHub's events reach its passes through them.";
@@ -706,7 +726,7 @@ in
       ready for review, never as drafts (a draft is left alone until it's ready), then leave them be:
 
       - Codex reviews every push through its GitHub connector
-        (chatgpt-codex-connector[bot]): findings come as review threads, and a
+        (${lib.concatStringsSep ", " (map (a: a.login) ledger.reviewAuthors)}): findings come as review threads, and a
         summary comment says which commit it reviewed. Fix or answer every finding
         (reply on the thread, push the fix) and resolve the thread; a push gets a new
         review. With none, ${if cfg.askAsOwner.repos == [ ] then "the flow can't ask for one: the connector takes that ask from no App" else "in ${lib.concatStringsSep ", " cfg.askAsOwner.repos} the flow asks for one as ${config.burrow.owner} (the bare `@codex review`, once a head), since the connector takes that ask from no App. It posts it through burrow-review-ask, its one door that acts as ${config.burrow.owner}, and the only thing it ever does as them"}.

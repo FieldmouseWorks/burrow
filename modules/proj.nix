@@ -552,9 +552,21 @@ in
         };
         skip = lib.mkOption {
           type = lib.types.listOf lib.types.str;
-          default = [ "probe" "undo" "flaky" ];
-          apply = names: lib.unique (names ++ lib.optional cfg.engines.door.enable cfg.engines.door.label ++ lib.optional config.burrow.settings.door.enable config.burrow.settings.door.label);
-          description = "Labels whose issues other machinery owns: never sorted or handed on. The engines door's configured label always joins them while the door is on.";
+          default = lib.unique (
+            [ config.burrow.probe.label ]
+            ++ lib.optional (config.burrow ? ledger && config.burrow.ledger ? door) config.burrow.ledger.door.label
+            ++ lib.optional (config.burrow ? autoland && config.burrow.autoland ? flaky) config.burrow.autoland.flaky.label
+          );
+          defaultText = lib.literalMD "configured labels of `burrow.probe`, `burrow.ledger.door`, and `burrow.autoland.flaky`";
+          apply = names: lib.unique (
+            names
+            ++ lib.optional cfg.engines.door.enable cfg.engines.door.label
+            ++ lib.optional config.burrow.settings.door.enable config.burrow.settings.door.label
+            ++ lib.optional config.burrow.probe.enable config.burrow.probe.label
+            ++ lib.optional ((config.burrow.ledger.enable or false) && (config.burrow.ledger.door.enable or false)) config.burrow.ledger.door.label
+            ++ lib.optional ((config.burrow.autoland.enable or false) && (config.burrow.autoland.flaky.enable or false)) config.burrow.autoland.flaky.label
+          );
+          description = "Labels whose issues other machinery owns: never sorted or handed on. Configured labels of enabled doors (probe, undo, engines, settings) and flaky tests always join them.";
         };
         atOnce = lib.mkOption {
           type = lib.types.ints.positive;

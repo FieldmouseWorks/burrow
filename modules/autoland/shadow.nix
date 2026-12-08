@@ -175,6 +175,8 @@ let
     } // {
       settings = {
         inherit (rc) train rounds;
+        disputed_p2 = rc.disputedP2;
+        settled_context = cfg.context;
         # The most PRs a train candidate holds, as the steward's `cn train
         # step --size` says it.
         train_size = rc.trainSize;
@@ -231,7 +233,13 @@ let
         };
         hold_stall_after = minutes rc.holdStallAfter;
         train_stall_after = minutes rc.trainStallAfter;
+        renovate_run = config.burrow.updates.renovate.runTimeoutSeconds;
         renovate_sweep = settings.majorKey != null;
+        renovate_lock_wait = let lw = config.burrow.updates.renovate.lockWait; in {
+          event_gap = lib.attrByPath [ "burrow" "events" "handlers" "renovate-sweep" "gap" ] 20 config;
+          inherit (lw) pass asks standing releases;
+          release_gap = lw.releaseGap;
+        };
       } // lib.optionalAttrs (seals ? judge-seal) {
         # The judge's seal key, its sealFile, as the flow's controller alone
         # reads it.
