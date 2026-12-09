@@ -995,3 +995,55 @@ fn a_restart_still_stops_a_kept_job_before_the_prs_next_fix() {
     assert_eq!(r.runner.0.lock().unwrap().stopped, ["job-9"]);
     assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
 }
+
+#[test]
+fn an_adopted_job_that_ended_failed_is_stopped_on_reconcile() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    std::fs::write(
+        r.cfg.state.join("live").join(k.replace('/', "+")),
+        format!("{k}\n{HEAD}\nasks\n"),
+    )
+    .unwrap();
+    r.runner.0.lock().unwrap().held.push((k, "job-9".into()));
+    r.script(&[record("failed")], answered(None), &[HEAD]);
+    assert_eq!(r.broker.reconcile(), Ok(0));
+    assert_eq!(r.runner.0.lock().unwrap().stopped, ["job-9"]);
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}
+
+#[test]
+fn an_adopted_job_that_ended_failed_and_wont_stop_is_kept_on_reconcile() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    std::fs::write(
+        r.cfg.state.join("live").join(k.replace('/', "+")),
+        format!("{k}\n{HEAD}\nasks\n"),
+    )
+    .unwrap();
+    {
+        let mut runner = r.runner.0.lock().unwrap();
+        runner.held.push((k, "job-9".into()));
+        runner.stop_fails = true;
+    }
+    r.script(&[record("failed")], answered(None), &[HEAD]);
+    assert_eq!(r.broker.reconcile(), Ok(1));
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 1);
+    let t = r.serve(1);
+    let err = r.ask(&fix(HEAD)).unwrap_err();
+    t.join().unwrap();
+    assert!(err.contains("won't stop"), "{err}");
+}
+
+#[test]
+fn an_adopted_job_whose_proj_job_is_gone_is_dropped_on_reconcile() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    std::fs::write(
+        r.cfg.state.join("live").join(k.replace('/', "+")),
+        format!("{k}\n{HEAD}\nasks\n"),
+    )
+    .unwrap();
+    assert_eq!(r.broker.reconcile(), Ok(0));
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}

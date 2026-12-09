@@ -325,11 +325,12 @@ impl Broker {
     }
 
     /// At startup: hold each PR whose job was live when the broker stopped,
-    /// as it was held before. A job a request was waiting on is re-adopted,
-    /// never stopped: it's a proj job, still at work or ended, and the
-    /// flow's next request for the same work is answered from it
-    /// ([`Broker::hold`]). One whose request had ended and that wouldn't
-    /// stop is still stopped before the PR's next job. How many it holds.
+    /// as it was held before. A job a request was waiting on is re-adopted
+    /// while it's still at work or ended `done`, so the flow's next request
+    /// for the same work can answer from it ([`Broker::hold`]). One that is
+    /// already gone, or that ended without `done` (so it can never answer),
+    /// is stopped and let go of, or kept held if stopping fails. How many it
+    /// holds.
     pub fn reconcile(&self) -> Result<usize, String> {
         let dir = self.cfg.state.join("live");
         let mut live = self
@@ -362,14 +363,49 @@ impl Broker {
                 };
             }
             let pr = pr_of(&entry.job).to_owned();
-            live.insert(
-                pr,
-                if entry.kept {
-                    Live::Kept(entry.job)
-                } else {
-                    Live::Adopted(entry)
+            if entry.kept {
+                match self.let_go(&entry.job) {
+                    Ok(_) => {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "{}: kept job {} still won't stop: {e}",
+                            path.display(),
+                            entry.job
+                        );
+                        live.insert(pr, Live::Kept(entry.job));
+                    }
+                }
+                continue;
+            }
+            match self.jobs.find(&entry.job) {
+                Ok(None) => {
+                    let _ = fs::remove_file(&path);
+                }
+                Ok(Some(id)) => match self.jobs.why(&id) {
+                    Ok(record) if !record.live() && !record.done() => match self.jobs.stop(&id) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&path);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{}: ended {}, and its job {id} won't stop: {e}",
+                                path.display(),
+                                record.stage
+                            );
+                            self.keep(&entry.job);
+                            live.insert(pr, Live::Kept(entry.job));
+                        }
+                    },
+                    Ok(_) | Err(_) => {
+                        live.insert(pr, Live::Adopted(entry));
+                    }
                 },
-            );
+                Err(_) => {
+                    live.insert(pr, Live::Adopted(entry));
+                }
+            }
         }
         Ok(live.len())
     }
