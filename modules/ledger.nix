@@ -681,6 +681,9 @@ in
         inherit user; group = config.users.users.${user}.group;
       };
       ${passDir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
+      # Root-private lock directory for serializing burrow-ledger-access runs
+      # outside the world-readable/controller-writable ledger directory.
+      "/run/burrow-ledger-access".d = { mode = "0700"; user = "root"; group = "root"; };
     } // lib.optionalAttrs (controller != null) {
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
