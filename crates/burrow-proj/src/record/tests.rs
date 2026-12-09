@@ -80,6 +80,13 @@ fn states() -> Vec<State> {
             fs::write(j.turn("1", "stopped"), "").unwrap();
             fs::write(j.turn("1", "outcome"), "stopped").unwrap();
         }),
+        ("capped", false, |j| {
+            fs::write(
+                j.turn("1", "outcome"),
+                "budget cap exceeded: turn cost $3.50 >= ceiling $3.00\n",
+            )
+            .unwrap();
+        }),
         ("ended without declaring", false, |j| {
             fs::write(j.turn("1", "outcome"), "done").unwrap();
             fs::write(j.turn("1", "end"), "undeclared").unwrap();
@@ -160,6 +167,11 @@ fn each_state_reads_as_main_printed_it() {
         ("asking", "done", &["ask"]),
         ("for the owner", "done", &["owner"]),
         ("stopped", "stopped", &[]),
+        (
+            "capped",
+            "budget cap exceeded: turn cost $3.50 >= ceiling $3.00",
+            &[],
+        ),
         ("ended without declaring", "done", &[]),
         ("failed", "failed", &[]),
         ("parked", "parked", &[]),
@@ -254,6 +266,7 @@ fn why_names_each_wait_and_what_ends_it() {
         ),
         ("done", "It waits on nothing."),
         ("stopped", "Next: nothing: proj stop ended it."),
+        ("capped", "Next: nothing: budget cap stopped it."),
         (
             "ended without declaring",
             "ended without saying what comes next",
@@ -309,6 +322,7 @@ fn each_state_records_the_wait_that_ends_it() {
         ),
         ("parked", |w| w == [Wait::Policy(Rule::Allowed)]),
         ("stopped", <[Wait]>::is_empty),
+        ("capped", <[Wait]>::is_empty),
     ];
     for (name, up, make) in states() {
         let Some((_, ok)) = want.iter().find(|e| e.0 == name) else {

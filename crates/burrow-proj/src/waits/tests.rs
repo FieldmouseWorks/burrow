@@ -408,3 +408,49 @@ fn a_policy_hold_is_not_a_queue_stall() {
         .is_none()
     );
 }
+
+#[test]
+fn a_budget_capped_job_is_not_watched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ctl = tmp.path().join("systemctl");
+    burrow_test::executable(
+        &ctl,
+        "#!/bin/sh\ncase \"$*\" in *show*) echo inactive; exit 0;; esac\nexit 3\n",
+    );
+    let mut v = example();
+    v["jobs"] = tmp.path().join("jobs").to_str().unwrap().into();
+    v["tools"]["systemctl"] = ctl.to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    fs::create_dir_all(&cfg.jobs).unwrap();
+
+    let job = crate::job::Job::new(&cfg, "capped-1");
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    fs::write(job.prompt("1"), "go\n").unwrap();
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: session context 219128 tokens >= ceiling 200000 tokens\n",
+    )
+    .unwrap();
+    crate::budget::record_cap(
+        &job,
+        "1",
+        &crate::budget::snapshot_job(&job),
+        crate::budget::BudgetBreach {
+            dimensions: vec![crate::budget::BudgetDimension::SessionContext],
+            summary: "session context 219128 tokens >= ceiling 200000 tokens".into(),
+        },
+    )
+    .unwrap();
+
+    let f = job.facts().unwrap();
+    assert!(
+        job_wait(&cfg, &f).is_none(),
+        "a budget-capped job must not be watched as stalled: {:?}",
+        job_wait(&cfg, &f)
+    );
+    assert!(
+        !crate::record::left_open(&job).unwrap(),
+        "a budget-capped job must not be considered left_open"
+    );
+}
