@@ -353,7 +353,7 @@ fn removing_installed_plugin_routes_pinned_queued_and_later_turns_to_fallback() 
     );
 
     // Job 2: inbox-label pinned (`engine: Some("third")`) with queued turn 1
-    // already captured in `retry::Identity`.
+    // already captured in `turn::identity::Identity`.
     let job_queued = make_job(&cfg, &project, "job-pinned-queued");
     crate::job::Request {
         project: project.to_string_lossy().into_owned(),
@@ -362,7 +362,7 @@ fn removing_installed_plugin_routes_pinned_queued_and_later_turns_to_fallback() 
     }
     .save(&job_queued)
     .unwrap();
-    crate::retry::Identity::capture_choice(
+    crate::turn::identity::Identity::capture_choice(
         &job_queued,
         "1",
         &Choice {
@@ -432,7 +432,7 @@ fn assert_jobs_route_to_fallback(
         .expect("refreshed queued turn");
     assert_eq!(refreshed, expected_fallback);
     assert_eq!(
-        crate::retry::Identity::load(job_queued, "1")
+        crate::turn::identity::Identity::load(job_queued, "1")
             .unwrap()
             .unwrap()
             .choice,
@@ -613,7 +613,7 @@ fn setup_override_jobs<'a>(cfg: &'a Config, project: &Path) -> OverrideJobs<'a> 
     }
     .save(&queued)
     .unwrap();
-    crate::retry::Identity::capture_choice(&queued, "1", &expected_third).unwrap();
+    crate::turn::identity::Identity::capture_choice(&queued, "1", &expected_third).unwrap();
 
     // Job 4: sandboxed (`--vm`) job with per-job model/effort override.
     let vm = make_job(cfg, project, "job-update-vm");
