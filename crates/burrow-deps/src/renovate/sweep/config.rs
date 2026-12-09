@@ -19,6 +19,12 @@ pub struct Config {
     pub projects: PathBuf,
     /// Who decides a major that's held, as the task names them.
     pub owner: String,
+    /// The GitHub users and orgs the sweep covers (`burrow.updates.renovate.owners`),
+    /// when non-empty: clones in `projects` whose owner isn't in this list are
+    /// skipped (for example, upstream checkouts whose owner doesn't have the
+    /// machine's App installed).
+    #[serde(default)]
+    pub owners: Vec<String>,
     /// The autoland steward's own commit status, which isn't CI.
     pub settled: String,
     /// The autoland steward's list of its repos (its repos.json): who

@@ -810,3 +810,22 @@ fn a_handover_read_as_failed_keeps_its_pr_from_any_other_job_while_its_job_works
     assert!(p.task().contains("(branch renovate/foo1)"), "{}", p.task());
     assert_ne!(m.key(1, ".job"), handover);
 }
+
+// Clones in `projects` whose owner isn't in `owners` (for example, an
+// upstream checkout where the machine's App isn't installed) are skipped
+// without asking GitHub about their PRs.
+#[test]
+fn skips_clones_whose_owner_is_not_in_owners() {
+    let mut m = Machine::as_app();
+    m.owners = vec!["Sam"];
+    m.project("foreign", "https://github.com/other/repo.git");
+    m.set("list-fails-other_repo", "");
+    m.prs(&[]);
+    let p = m.pass();
+    assert_eq!(p.code, Some(0), "err: {}", p.err);
+    assert!(
+        !p.log.iter().any(|l| l.contains("other/repo")),
+        "{:#?}",
+        p.log
+    );
+}

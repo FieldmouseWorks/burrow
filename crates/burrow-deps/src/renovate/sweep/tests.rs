@@ -4,7 +4,7 @@ use super::*;
 fn config() -> Value {
     serde_json::json!({
         "name": "renovate-sweep", "state": "/s/renovate-sweep", "projects": "/p", "owner": "Sam",
-        "settled": "review-settled", "steward": "/s/autoland/repos.json",
+        "owners": ["Sam"], "settled": "review-settled", "steward": "/s/autoland/repos.json",
         "landing": "/s/landing/owners.json", "flow": "/s/flow-configs", "pipeline": "/s/settings/pipeline.json",
         "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200,
         "lockWait": {"eventGap": 20, "pass": 3600, "asks": 3, "standing": 21600, "releases": 3, "releaseGap": 600},
@@ -18,6 +18,7 @@ fn its_config_is_every_setting_and_only_those() {
     let config = config();
     let cfg: Config = serde_json::from_value(config.clone()).unwrap();
     assert_eq!(cfg.app.unwrap().bot, "sam-workers");
+    assert_eq!(cfg.owners, ["Sam"]);
     assert_eq!(cfg.renovate.as_deref(), Some("sam-renovate[bot]"));
     assert_eq!(cfg.renovate_run, 7200);
     assert_eq!(
