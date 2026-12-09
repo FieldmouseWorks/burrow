@@ -275,7 +275,7 @@ impl Producer {
             } => (Mode::Prepare, repo, head, tree, checks),
             _ => return Err("the proof producer proves and prepares alone".into()),
         };
-        if !named(repo) {
+        if !burrow_github::repo_name(repo) {
             return Err(format!("{repo:?} isn't OWNER/REPO"));
         }
         if !id(head) || !id(tree) {
@@ -819,18 +819,6 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
         line.chars().take(SAID - 1).chain(['…']).collect()
     } else {
         line
-    })
-}
-
-/// OWNER/REPO, as GitHub names them.
-pub(crate) fn named(repo: &str) -> bool {
-    let chars = |p: &str| {
-        !p.is_empty()
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    repo.split_once('/').is_some_and(|(owner, name)| {
-        chars(owner) && !owner.starts_with('.') && chars(name) && name != "." && name != ".."
     })
 }
 

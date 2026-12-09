@@ -953,21 +953,32 @@ fn an_abandoned_judgment_publishes_nothing_and_starts_no_run() {
 }
 
 #[test]
-fn named_accepts_dot_prefixed_repo_names_and_rejects_dot_traversal() {
-    assert!(crate::named("fieldmouseworks/.github"));
-    assert!(crate::named("acme/.dotfiles"));
-    assert!(!crate::named("acme/."));
-    assert!(!crate::named("acme/.."));
-    assert!(!crate::named("./repo"));
-    assert!(!crate::named("../repo"));
-    assert!(!crate::named(".acme/repo"));
-    assert!(!crate::named("acme/sub/repo"));
-    assert!(!crate::named("acme/"));
-    assert!(!crate::named("/repo"));
-
-    let mut req = judge_request(&world(), vec![Trigger::Asked]);
-    if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
-        *repo = "fieldmouseworks/.github".into();
+fn held_accepts_dot_prefixed_repo_names_and_rejects_invalid_repo_names() {
+    let base = judge_request(&world(), vec![Trigger::Asked]);
+    for good in ["fieldmouseworks/.github", "acme/.dotfiles"] {
+        let mut req = base.clone();
+        if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
+            *repo = good.into();
+        }
+        assert!(crate::held(&req).is_ok(), "{good}: {:?}", crate::held(&req));
     }
-    assert!(crate::held(&req).is_ok(), "{:?}", crate::held(&req));
+    for bad in [
+        "acme/.",
+        "acme/..",
+        "./repo",
+        "../repo",
+        ".acme/repo",
+        "-acme/repo",
+        "acme/-repo",
+        "sa_m/r",
+        "acme/sub/repo",
+        "acme/",
+        "/repo",
+    ] {
+        let mut req = base.clone();
+        if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
+            *repo = bad.into();
+        }
+        assert!(crate::held(&req).is_err(), "{bad} should be rejected");
+    }
 }

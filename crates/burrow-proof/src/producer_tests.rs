@@ -3455,15 +3455,39 @@ fn conflicting_replay_retains_adopted_run_when_withdraw_fails() {
 mod work_tests;
 
 #[test]
-fn named_accepts_dot_prefixed_repo_names_and_rejects_dot_traversal() {
-    assert!(crate::producer::named("fieldmouseworks/.github"));
-    assert!(crate::producer::named("acme/.dotfiles"));
-    assert!(!crate::producer::named("acme/."));
-    assert!(!crate::producer::named("acme/.."));
-    assert!(!crate::producer::named("./repo"));
-    assert!(!crate::producer::named("../repo"));
-    assert!(!crate::producer::named(".acme/repo"));
-    assert!(!crate::producer::named("acme/sub/repo"));
-    assert!(!crate::producer::named("acme/"));
-    assert!(!crate::producer::named("/repo"));
+fn handle_accepts_dot_prefixed_repo_names_and_rejects_invalid_repo_names() {
+    let r = rig();
+    let work = Work::with_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    for good in ["fieldmouseworks/.github", "acme/.dotfiles"] {
+        let mut req = request("proof", "short", &r.tree, &["gate"]);
+        req["repo"] = json!(good);
+        let req: conary_core::plugin::Request = serde_json::from_value(req).unwrap();
+        let err = r.producer.handle(req, &work).unwrap_err();
+        assert!(
+            err.contains("full ids"),
+            "{good} should pass repo validation and fail on short head, got: {err}"
+        );
+    }
+    for bad in [
+        "acme/.",
+        "acme/..",
+        "./repo",
+        "../repo",
+        ".acme/repo",
+        "-acme/repo",
+        "acme/-repo",
+        "sa_m/r",
+        "acme/sub/repo",
+        "acme/",
+        "/repo",
+    ] {
+        let mut req = request("proof", &r.head, &r.tree, &["gate"]);
+        req["repo"] = json!(bad);
+        let req: conary_core::plugin::Request = serde_json::from_value(req).unwrap();
+        let err = r.producer.handle(req, &work).unwrap_err();
+        assert!(
+            err.contains("isn't OWNER/REPO"),
+            "{bad} should be rejected as OWNER/REPO, got: {err}"
+        );
+    }
 }
