@@ -97,7 +97,6 @@ let
     usageTrickle = cfg.usageTrickle;
     budgets = {
       inherit (cfg.budgets)
-        sessionContextTokens
         turnCostUsd
         jobCostUsd
         unavailableTelemetry
@@ -210,6 +209,7 @@ in
     (import ./common.nix inputs)
     { key = "burrow/settings"; imports = [ (import ./settings.nix inputs) ]; }
     (lib.mkRemovedOptionModule [ "burrow" "proj" "paused" ] "Use burrow.settings.allowed and settings pause OWNER/REPO; runtime pauses need no deploy.")
+    (lib.mkRemovedOptionModule [ "burrow" "proj" "budgets" "sessionContextTokens" ] "No engine's context window is cut off: each model keeps its native window and compacts and continues on its own. Bound runaway work with burrow.proj.budgets.turnCostUsd and jobCostUsd.")
     { key = "burrow/anthropic"; imports = [ (import ./engines/anthropic.nix inputs) ]; }
     { key = "burrow/events"; imports = [ (import ./events.nix inputs) ]; }
     { key = "burrow/watchdog/sources"; imports = [ ./watchdog/sources.nix ]; }

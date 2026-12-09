@@ -7,12 +7,14 @@
 //! HTML markers before every write so crashes, lost HTTP responses, retries,
 //! and duplicate events never duplicate notifications or lose reports.
 
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
 
 use super::state::{
-    BudgetCap, BudgetWarning, load_cap, load_delivery, load_warning, save_delivery,
+    BudgetCap, BudgetWarning, CeilingsSnapshot, UsageSummary, load_cap, load_delivery,
+    load_warning, save_delivery,
 };
 use crate::config::Config;
 use crate::job::Job;
@@ -32,26 +34,46 @@ pub fn planning_bug_marker(job_id: &str) -> String {
     format!("<!-- proj-budget-planning-bug {job_id} -->")
 }
 
+/// Roles of the machinery's own short-lived jobs (on a PR, a stall, an
+/// issue's sorting or repair). One stopped at its cap is the machinery's to
+/// run again, not a task to split, so it files no planning-bug issue.
+pub const MACHINERY_ROLES: [&str; 6] = ["fix", "watchdog", "review", "planner", "judge", "stuck"];
+
+/// Whether `role` is one of [`MACHINERY_ROLES`].
+pub fn machinery_role(role: Option<&str>) -> bool {
+    role.is_some_and(|r| MACHINERY_ROLES.contains(&r))
+}
+
+/// Session context occupancy, which is telemetry: no engine's context window
+/// is cut off. A record written while a ceiling was enforced still names it.
+fn occupancy(usage: &UsageSummary, ceilings: &CeilingsSnapshot) -> String {
+    let ctx = usage
+        .current_session_context
+        .max(usage.peak_session_context);
+    let dropped = ceilings
+        .session_context_tokens
+        .map(|c| format!("; recorded under a since-dropped `{c}`-token ceiling"))
+        .unwrap_or_default();
+    format!(
+        "`{ctx}` tokens (accumulated input/cache traffic: `{}` tokens, output: `{}` tokens{dropped})",
+        usage.accumulated_input_traffic, usage.output_tokens
+    )
+}
+
 /// Format the half-budget warning comment body (without signature).
 pub fn render_warning_body(job_id: &str, warning: &BudgetWarning) -> String {
     let dims: Vec<&str> = warning.dimensions.iter().map(|d| d.label()).collect();
-    let ctx = warning
-        .usage
-        .current_session_context
-        .max(warning.usage.peak_session_context);
     let mut out = format!(
         "**Budget warning (`proj` job `{job_id}`, turn {})**\n\n\
          This job crossed half its configured budget ceiling ({}) on {}.\n\n\
-         - Session context occupancy: `{ctx}` tokens (ceiling `{}` tokens; accumulated input/cache traffic: `{}` tokens, output: `{}` tokens)\n\
+         - Session context occupancy: {}\n\
          - Current turn cost: `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Lifetime job cost: `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Unavailable-telemetry policy: `{}`\n",
         warning.turn,
         dims.join(", "),
         burrow_probe::answer::utc(warning.recorded_at),
-        warning.ceilings.session_context_tokens,
-        warning.usage.accumulated_input_traffic,
-        warning.usage.output_tokens,
+        occupancy(&warning.usage, &warning.ceilings),
         warning.usage.turn_cost.show_inline(),
         warning.usage.turn_cost.coverage_label(),
         warning.ceilings.turn_cost_usd,
@@ -71,24 +93,18 @@ pub fn render_cap_comment_body(
     cap: &BudgetCap,
     planning_bug_url: Option<&str>,
 ) -> String {
-    let ctx = cap
-        .usage
-        .current_session_context
-        .max(cap.usage.peak_session_context);
     let mut out = format!(
         "**Budget cap reached — job `{job_id}` stopped (turn {})**\n\n\
          Stopped because: {}.\n\n\
          This is a budget backstop stop, not a recoverable cutoff. Automatic cutoff recovery, usage retries, await wakeups, and ordinary replies will not continue this oversized session. The task needs a smaller split.\n\n\
          ### Measured usage vs configured ceilings\n\
-         - Session context occupancy: `{ctx}` tokens (ceiling `{}` tokens; accumulated input/cache traffic: `{}` tokens, output: `{}` tokens)\n\
+         - Session context occupancy: {}\n\
          - Turn {} cost: `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Lifetime job cost ({} turn(s), engines: {}): `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Unavailable-telemetry policy: `{}`\n",
         cap.turn,
         cap.breach.summary,
-        cap.ceilings.session_context_tokens,
-        cap.usage.accumulated_input_traffic,
-        cap.usage.output_tokens,
+        occupancy(&cap.usage, &cap.ceilings),
         cap.turn,
         cap.usage.turn_cost.show_inline(),
         cap.usage.turn_cost.coverage_label(),
@@ -116,19 +132,15 @@ pub fn render_cap_comment_body(
 pub fn render_planning_bug_issue(job_id: &str, cap: &BudgetCap) -> (String, String) {
     let subject = cap.preserved.source_issue.as_deref().unwrap_or(job_id);
     let title = format!("planning: split oversized task from {subject} (budget cap)");
-    let ctx = cap
-        .usage
-        .current_session_context
-        .max(cap.usage.peak_session_context);
     let mut body = format!(
         "Planning-bug report: `proj` job `{job_id}` crossed a budget ceiling at turn {} ({}) and was stopped. The task needs a smaller split before further work.\n\n\
          - Breach: {}\n\
          - Source task: {}\n\
-         - Session context occupancy: `{ctx}` tokens (ceiling `{}` tokens; accumulated input/cache traffic: `{}` tokens, output: `{}` tokens)\n\
+         - Session context occupancy: {}\n\
          - Turn {} cost: `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Lifetime job cost ({} turn(s), engines: {}): `{}` (coverage: `{}`; ceiling `${:.2}`)\n\
          - Unavailable-telemetry policy: `{}`\n\
-         - Policy note: this cap is a backstop, not permission to keep one lane alive via endless summaries. Reuse the existing planning lifecycle to split remaining work into bounded, single-PR children.\n",
+         - Policy note: this cap is a spend backstop. Reuse the existing planning lifecycle to split remaining work into bounded, single-PR children.\n",
         cap.turn,
         burrow_probe::answer::utc(cap.capped_at),
         cap.breach.summary,
@@ -137,9 +149,7 @@ pub fn render_planning_bug_issue(job_id: &str, cap: &BudgetCap) -> (String, Stri
             .as_deref()
             .or(cap.preserved.source_issue.as_deref())
             .unwrap_or("(standalone job — no source GitHub issue)"),
-        cap.ceilings.session_context_tokens,
-        cap.usage.accumulated_input_traffic,
-        cap.usage.output_tokens,
+        occupancy(&cap.usage, &cap.ceilings),
         cap.turn,
         cap.usage.turn_cost.show_inline(),
         cap.usage.turn_cost.coverage_label(),
@@ -158,6 +168,16 @@ pub fn render_planning_bug_issue(job_id: &str, cap: &BudgetCap) -> (String, Stri
     append_pricing_assumptions(&mut body, &cap.usage.lifetime_cost.pricing_used);
     append_preserved_summary(&mut body, &cap.preserved);
     (title, body)
+}
+
+/// Title and body of the owner's notice for a machinery job stopped at its
+/// cap ([`machinery_role`]), sent instead of a planning-bug issue.
+pub fn render_machinery_cap_notice(job_id: &str, cap: &BudgetCap) -> (String, String) {
+    let role = cap.preserved.role.as_deref().unwrap_or("unknown");
+    (
+        format!("proj job {job_id} ({role}) stopped at its budget cap"),
+        render_cap_comment_body(job_id, cap, None),
+    )
 }
 
 fn append_pricing_assumptions(
@@ -417,7 +437,10 @@ pub fn deliver_for_issue(
 /// Deliver pending warnings and cap reports for a standalone (non-inbox) job
 /// without resuming it. Uses the job's `--link` issue if present, else
 /// `budgets.reportRepo`, else the project's GitHub repo, else `cfg.notify`.
-/// Returns `Ok(true)` if all pending deliveries completed, `Ok(false)` to retry.
+/// A machinery job's cap ([`machinery_role`]) only ever goes to `cfg.notify`.
+/// Every notice is `--handled`: proj has it in hand, so the inbox never sorts
+/// it. Returns `Ok(true)` if all pending deliveries completed, `Ok(false)` to
+/// retry.
 pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     // Inbox jobs are delivered by `proj-inbox` (which coordinates answer ordering).
     if job.file(crate::record::JobFile::InboxIssue).exists() {
@@ -436,7 +459,10 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
         .filter(|l| l.contains("/issues/"))
         .and_then(|l| crate::github::target(&l));
 
-    if let Some((repo, n)) = linked_issue {
+    let machinery = cap
+        .as_ref()
+        .is_some_and(|c| machinery_role(c.preserved.role.as_deref()));
+    if !machinery && let Some((repo, n)) = linked_issue {
         return deliver_for_issue(cfg, job, &repo, &n);
     }
 
@@ -444,19 +470,15 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     let mut all_ok = true;
 
     if let Some(w) = warning
-        && !delivery.standalone_warning_delivered
+        && !delivery.warning_delivered
     {
         if let Some(notify) = &cfg.notify {
-            let body = render_warning_body(job.id, &w);
-            let ok = Command::new(notify)
-                .args([
-                    "open",
-                    &format!("proj-budget-warn-{}", job.id),
-                    &format!("proj job {} crossed half its budget ceiling", job.id),
-                    &body,
-                ])
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = notify_handled(
+                notify,
+                &format!("proj-budget-warn-{}", job.id),
+                &format!("proj job {} crossed half its budget ceiling", job.id),
+                &render_warning_body(job.id, &w),
+            );
             if ok {
                 delivery.standalone_warning_delivered = true;
                 delivery.warning_delivered = true;
@@ -474,7 +496,7 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     if let Some(c) = cap
         && !delivery.planning_bug_delivered
     {
-        if let Some(target_repo) = planning_bug_repo(cfg, job, None) {
+        if !machinery && let Some(target_repo) = planning_bug_repo(cfg, job, None) {
             if !delivery.planning_bug_attempted {
                 delivery.planning_bug_attempted = true;
                 delivery.planning_bug_repo = Some(target_repo.clone());
@@ -493,17 +515,17 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
                 all_ok = false;
             }
         } else if let Some(notify) = &cfg.notify {
-            let (title, body) = render_planning_bug_issue(job.id, &c);
-            let ok = Command::new(notify)
-                .args([
-                    "open",
-                    &format!("proj-budget-cap-{}", job.id),
-                    &title,
-                    &body,
-                ])
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
+            let (title, body) = if machinery {
+                render_machinery_cap_notice(job.id, &c)
+            } else {
+                render_planning_bug_issue(job.id, &c)
+            };
+            if notify_handled(
+                notify,
+                &format!("proj-budget-cap-{}", job.id),
+                &title,
+                &body,
+            ) {
                 delivery.planning_bug_delivered = true;
                 delivery.standalone_cap_delivered = true;
                 delivery.cap_comment_delivered = true;
@@ -520,6 +542,15 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     }
 
     Ok(all_ok)
+}
+
+/// Open a notice with the owner's notifier, `--handled`: proj has it in hand,
+/// so the inbox never sorts it into a job of its own.
+fn notify_handled(notify: &Path, key: &str, title: &str, body: &str) -> bool {
+    Command::new(notify)
+        .args(["open", "--handled", key, title, body])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// True while a job has a recorded warning or cap whose durable delivery is not
