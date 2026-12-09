@@ -58,13 +58,22 @@ let
   wanted = target: lib.filter (name:
     builtins.elem target machine.systemd.units.${name}.wantedBy) names;
   # Stand-in Claude CLI that edits $HOME/.claude.json in place like `claude mcp`
-  # and logs invocations to $MCP_CALL_LOG when set.
-  fakeClaude = pkgs.writeShellApplication {
+  # and logs invocations/pre-call state when requested, alongside pass-through
+  # sync/mv spies so tests can assert crash-safe write ordering and temp cleanup.
+  fakeClaudeBin = pkgs.writeShellApplication {
     name = "claude";
     runtimeInputs = [ pkgs.coreutils pkgs.jq ];
     text = ''
       if [ -n "''${MCP_CALL_LOG:-}" ]; then
         printf '%s\n' "$*" >>"$MCP_CALL_LOG"
+      fi
+      if [ -n "''${MCP_STATE_LOG:-}" ]; then
+        if [ -f "$HOME/.local/state/burrow/claude-mcp.json" ]; then
+          cat "$HOME/.local/state/burrow/claude-mcp.json" >>"$MCP_STATE_LOG"
+        else
+          printf '<missing>\n' >>"$MCP_STATE_LOG"
+        fi
+        printf -- '---\n' >>"$MCP_STATE_LOG"
       fi
       cfg="$HOME/.claude.json"
       case "$1 ''${2:-} ''${3:-} ''${4:-}" in
@@ -90,6 +99,29 @@ let
           ;;
       esac
     '';
+  };
+  spySync = pkgs.writeShellScriptBin "sync" ''
+    if [ -n "''${MCP_SYNC_LOG:-}" ]; then
+      printf 'sync %s\n' "$*" >>"$MCP_SYNC_LOG"
+    fi
+    if [ -n "''${FAIL_SYNC_TMP:-}" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          */.claude-mcp.*) exit 1 ;;
+        esac
+      done
+    fi
+    exec ${pkgs.coreutils}/bin/sync "$@"
+  '';
+  spyMv = pkgs.writeShellScriptBin "mv" ''
+    if [ -n "''${MCP_SYNC_LOG:-}" ]; then
+      printf 'mv %s\n' "$*" >>"$MCP_SYNC_LOG"
+    fi
+    exec ${pkgs.coreutils}/bin/mv "$@"
+  '';
+  fakeClaude = pkgs.symlinkJoin {
+    name = "fake-claude";
+    paths = [ fakeClaudeBin spySync spyMv ];
   };
   mcpConfig = mcpServers: (self.nixosConfigurations.example.extendModules {
     modules = [{
@@ -186,9 +218,18 @@ pkgs.runCommand "path-switch-races" { nativeBuildInputs = [ pkgs.jq pkgs.systemd
   assert_state() {
     local want=$1
     local got
-    got=$(jq -c '.' "$state")
+    got=$(jq -sc 'if length == 1 then .[0] else error("expected single JSON document") end' "$state")
     if [ "$got" != "$want" ]; then
       echo "expected state $want, got $got" >&2
+      exit 1
+    fi
+  }
+  assert_no_temp_files() {
+    local state_dir
+    state_dir=$(dirname "$state")
+    if find "$state_dir" -maxdepth 1 -name '.claude-mcp.*' -print -quit | grep -q .; then
+      echo "unexpected leftover state temp files in $state_dir:" >&2
+      ls -la "$state_dir" >&2
       exit 1
     fi
   }
@@ -257,6 +298,107 @@ pkgs.runCommand "path-switch-races" { nativeBuildInputs = [ pkgs.jq pkgs.systemd
   ${mcpEmpty.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart}
   assert_keys '["personal"]'
   [ ! -e "$state" ] || { echo "state file not removed after add-only empty reconciliation" >&2; exit 1; }
+
+  # 8. Malformed state files (empty, whitespace-only, non-array, multi-document,
+  # and corrupt) must normalize to [] for both add and remove: add must persist
+  # union_state as a single JSON array before mutating ~/.claude.json, and remove
+  # must still remove every server in $servers (plus valid recorded names).
+  mkdir -p "$(dirname "$state")"
+  state_log="$PWD/mcp-state.log"
+  check_malformed_state() {
+    local label=$1
+    local content=$2
+
+    printf '{"mcpServers":{"personal":{"type":"stdio","command":"/bin/personal","args":[]}}}\n' >"$HOME/.claude.json"
+    printf '%s' "$content" >"$state"
+    : >"$state_log"
+    MCP_STATE_LOG="$state_log" ${mcpBoth.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart}
+    local before_first_call
+    before_first_call=$(awk '/^---$/ { exit } { print }' "$state_log")
+    if [ "$before_first_call" != '["extra","notes"]' ]; then
+      echo "$label add did not persist union_state before mutating ~/.claude.json: got '$before_first_call'" >&2
+      exit 1
+    fi
+    assert_keys '["extra","notes","personal"]'
+    assert_state '["extra","notes"]'
+
+    printf '%s' "$content" >"$state"
+    ${mcpBoth.systemd.services.burrow-claude-mcp.serviceConfig.ExecStop}
+    assert_keys '["personal"]'
+    [ ! -e "$state" ] || { echo "$label remove left state file behind" >&2; exit 1; }
+  }
+  check_malformed_state "empty" ""
+  check_malformed_state "whitespace" $'  \n\t \n'
+  check_malformed_state "non-array" '{"not":"an array"}'
+  check_malformed_state "multi-document" $'["extra"]\n["notes"]\n'
+  check_malformed_state "corrupt" '{broken'
+
+  # Valid recorded names with duplicates/non-strings alongside $servers on remove.
+  ${mcpBoth.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart}
+  assert_keys '["extra","notes","personal"]'
+  printf '["extra", 123, "extra"]\n' >"$state"
+  ${mcpOne.systemd.services.burrow-claude-mcp.serviceConfig.ExecStop}
+  assert_keys '["personal"]'
+  [ ! -e "$state" ] || { echo "state file not removed after mixed-array remove" >&2; exit 1; }
+
+  # 9. Crash-safe state writes: sync staged temp before mv -f, sync parent dir
+  # after mv -f (and after unlink), and remove staged temp on sync/mv failure.
+  sync_log="$PWD/mcp-sync.log"
+  state_dir=$(dirname "$state")
+  : >"$sync_log"
+  MCP_SYNC_LOG="$sync_log" ${mcpOne.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart}
+  assert_keys '["notes","personal"]'
+  assert_state '["notes"]'
+  assert_no_temp_files
+  mapfile -t sync_lines <"$sync_log"
+  if [ "''${#sync_lines[@]}" -ne 3 ]; then
+    echo "expected 3 durable-write ops (sync tmp, mv tmp, sync dir), got ''${#sync_lines[@]}:" >&2
+    cat "$sync_log" >&2
+    exit 1
+  fi
+  staged_tmp=''${sync_lines[0]#sync }
+  case "''${sync_lines[0]}" in
+    "sync $state_dir/.claude-mcp."*) ;;
+    *) echo "expected first op to sync staged temp file, got: ''${sync_lines[0]}" >&2; exit 1 ;;
+  esac
+  if [ "''${sync_lines[1]}" != "mv -fT $staged_tmp $state" ]; then
+    echo "expected second op to rename synced temp over state, got: ''${sync_lines[1]}" >&2
+    exit 1
+  fi
+  if [ "''${sync_lines[2]}" != "sync $state_dir" ]; then
+    echo "expected third op to sync state directory, got: ''${sync_lines[2]}" >&2
+    exit 1
+  fi
+
+  : >"$sync_log"
+  MCP_SYNC_LOG="$sync_log" ${mcpOne.systemd.services.burrow-claude-mcp.serviceConfig.ExecStop}
+  assert_keys '["personal"]'
+  [ ! -e "$state" ] || { echo "state file not removed" >&2; exit 1; }
+  if ! grep -Fxq "sync $state_dir" "$sync_log"; then
+    echo "expected remove to sync state directory after unlinking state:" >&2
+    cat "$sync_log" >&2
+    exit 1
+  fi
+
+  # Failing sync on staged temp must abort before mutating ~/.claude.json and clean up temp.
+  printf '["extra"]\n' >"$state"
+  if FAIL_SYNC_TMP=1 ${mcpOne.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart} 2>/dev/null; then
+    echo "add unexpectedly succeeded when syncing staged temp failed" >&2
+    exit 1
+  fi
+  assert_no_temp_files
+  assert_state '["extra"]'
+  assert_keys '["personal"]'
+
+  # Failing mv -f (state path is a directory) must also clean up the staged temp.
+  rm -f "$state"
+  mkdir -p "$state"
+  if ${mcpOne.systemd.services.burrow-claude-mcp.serviceConfig.ExecStart} 2>/dev/null; then
+    echo "add unexpectedly succeeded when state path was a directory" >&2
+    exit 1
+  fi
+  assert_no_temp_files
+  rmdir "$state"
 
   touch $out
 ''

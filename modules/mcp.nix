@@ -16,22 +16,33 @@ let
       servers=${lib.escapeShellArg json}
       config_file="$HOME/.claude.json"
       state_file="$HOME/.local/state/burrow/claude-mcp.json"
+      state_dir=$(dirname "$state_file")
       mapfile -t names < <(jq -r 'keys[]' <<<"$servers")
       prev='[]'
       if [ -f "$state_file" ]; then
-        prev=$(jq -c 'if type == "array" then map(select(type == "string")) | unique else [] end' "$state_file" 2>/dev/null || printf '[]')
+        prev=$(jq -sc 'if length == 1 and (.[0] | type == "array") then .[0] | map(select(type == "string")) | unique else [] end' "$state_file" 2>/dev/null || printf '[]')
+        [ -n "$prev" ] || prev='[]'
       fi
+      remove_state() {
+        if [ -e "$state_file" ] || [ -L "$state_file" ]; then
+          rm -f "$state_file"
+          sync "$state_dir"
+        fi
+      }
       write_state() {
         local content=$1
         if [ "$content" = "[]" ]; then
-          rm -f "$state_file"
+          remove_state
           return 0
         fi
-        mkdir -p "$(dirname "$state_file")"
+        mkdir -p "$state_dir"
         local tmp
-        tmp=$(mktemp "$(dirname "$state_file")/.claude-mcp.XXXXXX")
-        printf '%s\n' "$content" >"$tmp"
-        mv -f "$tmp" "$state_file"
+        tmp=$(mktemp "$state_dir/.claude-mcp.XXXXXX")
+        if ! { printf '%s\n' "$content" >"$tmp" && sync "$tmp" && mv -fT "$tmp" "$state_file"; }; then
+          rm -f "$tmp"
+          return 1
+        fi
+        sync "$state_dir"
       }
       case ''${1:?add or remove} in
         add)
@@ -53,7 +64,7 @@ let
             claude mcp add-json -s user "$n" "$want"
           done
           if [ "$want_state" = "[]" ]; then
-            rm -f "$state_file"
+            remove_state
           elif [ ! -f "$state_file" ] || [ "$union_state" != "$want_state" ]; then
             write_state "$want_state"
           fi ;;
@@ -61,7 +72,7 @@ let
           # Shutting down isn't turning them off.
           [ "$(systemctl is-system-running || true)" = stopping ] && exit 0
           if [ ! -f "$config_file" ]; then
-            rm -f "$state_file"
+            remove_state
             exit 0
           fi
           mapfile -t to_remove < <(jq -r --argjson cur "$servers" '($cur | keys) + . | unique[]' <<<"$prev")
@@ -70,7 +81,7 @@ let
             jq -e --arg n "$n" '(.mcpServers // {}) | has($n)' "$config_file" >/dev/null || continue
             claude mcp remove -s user "$n"
           done
-          rm -f "$state_file" ;;
+          remove_state ;;
       esac
     '';
   };
