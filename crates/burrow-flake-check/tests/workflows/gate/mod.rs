@@ -38,9 +38,9 @@ mod store;
 
 /// What the stand-ins keep beside their log, `nix.log`, cleared before
 /// each run.
-const LOGS: [&str; 11] = [
+const LOGS: [&str; 12] = [
     "", ".links", ".slot", ".roots", ".overlap", ".valid", ".flaky", ".tried", ".shown", ".silent",
-    ".config",
+    ".config", ".heap",
 ];
 
 /// A case's runner: real nix for evaluation, in a store under its scratch
@@ -277,6 +277,17 @@ impl Gate {
       esac
     done
     [ -z "$what" ] || echo "eval $what" >> "$NIX_LOG"
+    # The heap each evaluation of entries is capped at, and, for EVAL_HEAP,
+    # one capped that evaluates more entries than that many out of it, as
+    # nix says.
+    if [ "${{what#entries }}" != "$what" ]; then
+      echo "${{GC_MAXIMUM_HEAP_SIZE:-none}} $what" >> "$NIX_LOG.heap"
+      if [ -n "$EVAL_HEAP" ] && [ -n "$GC_MAXIMUM_HEAP_SIZE" ] &&
+        [ "$(echo "${{what#entries }}" | wc -w)" -gt "$EVAL_HEAP" ]; then
+        echo "error: out of memory" >&2
+        exit 1
+      fi
+    fi
     # Killed, as a limit would, when it evaluates what this names, or
     # from the second time it does what EVAL_KILL_AGAIN names; out of
     # memory, as nix says it is, for EVAL_OOM; and for EVAL_DAEMON, with

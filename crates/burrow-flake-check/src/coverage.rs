@@ -62,8 +62,15 @@ impl Negative {
         }
         let qs: Vec<&str> = ks.iter().map(|&k| targets[k].q.as_str()).collect();
         let what = format!("{} checks' evaluation in {}", ks.len(), s(&tree));
-        let o = slot.output(self.eval_many(&tree, &qs), &what)?;
+        let mut c = self.eval_many(&tree, &qs);
+        planner::batch::capped(&mut c, qs.len());
+        let o = slot.output(c, &what)?;
         if !o.status.success() {
+            if planner::batch::out_of_heap(&String::from_utf8_lossy(&o.stderr)) {
+                return Err(Box::new(planner::batch::OutOfHeap(format!(
+                    "{what} ran out of its heap"
+                ))));
+            }
             return Err(err(format!("{what} failed")));
         }
         let drvs: Vec<String> = serde_json::from_slice(&o.stdout)?;

@@ -165,7 +165,8 @@ fn a_test_the_check_cant_evaluate_without_counts_as_read() {
 
 /// The checks with no testFiles are probed together: in the tree without
 /// each new test, one nix evaluates all of them rather than one nix each,
-/// and what each reads is what it was apart. Here t (its tests directory)
+/// its heap capped as the planner's batches are, and what each reads is
+/// what it was apart. Here t (its tests directory)
 /// and fromtests (tests/new.txt, through tests/check.nix) both read the new
 /// test.
 #[test]
@@ -187,7 +188,7 @@ fn checks_with_no_testfiles_are_probed_in_one_evaluation() {
     crate::harness::executable(
         &wrap.join("nix"),
         &format!(
-            "if [ \"$1\" = eval ]; then\n  case \"$*\" in */one/*) echo \"$*\" >> '{}' ;; esac\nfi\nexec '{}' \"$@\"\n",
+            "if [ \"$1\" = eval ]; then\n  case \"$*\" in */one/*) echo \"${{GC_MAXIMUM_HEAP_SIZE:-none}} $*\" >> '{}' ;; esac\nfi\nexec '{}' \"$@\"\n",
             log.display(),
             r.g.s.join("bin/nix").display()
         ),
@@ -200,6 +201,8 @@ fn checks_with_no_testfiles_are_probed_in_one_evaluation() {
     assert!(ran.list("unrun").is_empty(), "{}", ran.out);
     let probes = super::lines(&log);
     assert_eq!(probes.len(), 1, "{probes:?}");
+    let cap = (4_i64 << 30).to_string();
+    assert!(probes[0].starts_with(&format!("{cap} ")), "{probes:?}");
     assert!(
         probes[0].contains(r#""fromtests".drvPath)"#) && probes[0].contains(r#""t".drvPath)"#),
         "{probes:?}"

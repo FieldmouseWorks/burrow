@@ -77,8 +77,10 @@ fn plan_evaluates_once_and_emits_dynamic_matrix_with_max_legs_fallback() {
     );
     assert_eq!(r1.code, 0, "{}", r1.said());
     assert_eq!(calls1[0], "eval plan", "{calls1:?}");
-    // The seven outputs, in one evaluation.
-    assert_eq!(super::batches(&calls1), ["0 1 2 3 4 5 6"], "{calls1:?}");
+    // The seven outputs, in two evaluations, four at most each.
+    let mut batches1 = super::batches(&calls1);
+    batches1.sort_unstable();
+    assert_eq!(batches1, ["0 1 2 3", "4 5 6"], "{calls1:?}");
     assert_eq!(o1["status"], "pass");
     assert_eq!(o1["legs"], "[1,2]");
     assert_eq!(o1["leg-count"], "2");

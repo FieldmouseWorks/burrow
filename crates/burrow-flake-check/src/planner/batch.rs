@@ -7,18 +7,58 @@
 //! the watch stops it for memory, or its answer can't be read) is split in
 //! two, and each half evaluated again in the next round, until one that
 //! fails is alone: that one keeps its own error, as it had evaluated apart,
-//! and every other gets its answer from a batch that evaluated.
+//! and every other gets its answer from a batch that evaluated. One that
+//! runs out of its heap ([`HEAP`]) is evaluated apart at once instead.
 use super::*;
 use crate::builds::flags::parse_u32_pos;
+use crate::reserve::RESERVE;
+use std::fmt;
 use std::ops::Range;
 
 /// How many evaluations one nix takes at most, unless `BURROW_EVAL_BATCH`
-/// says otherwise (1 evaluates each apart). What a batch holds grows with
-/// what's in it, NixOS systems most: 16 of the negative's checks at once can
-/// run a 16 GiB runner short of memory (`whole.rs` splits those), and here
-/// batches run side by side too, each admitted for what earlier ones held
-/// (`memory.rs`).
-pub(crate) const BATCH: usize = 8;
+/// says otherwise (1 evaluates each apart). Four of burrow's NixOS checks
+/// took 2.4 times less in one nix than apart, eight of its packages 7 times
+/// less; but nix keeps every output a batch has evaluated until it's done,
+/// so what a batch holds grows with each, hence [`HEAP`], and the fewer in
+/// a batch that runs out of it, the less is lost.
+pub(crate) const BATCH: usize = 4;
+
+/// The most heap one nix evaluating several may take: what `memory.rs`
+/// admits one evaluation for ([`RESERVE`]), so a batch holds about what one
+/// output apart was assumed to (its heap, and some 600M besides). Without
+/// it a batch of NixOS tests grows past the job's memory, and alone (as the
+/// first of a flake is, to learn its peak) nothing stops it; a 16 GiB
+/// runner went down evaluating burrow's checks 8 at a time. One output
+/// alone has no cap, as before batches.
+pub(crate) const HEAP: i128 = RESERVE;
+
+/// Caps `c`'s heap at [`HEAP`] when it evaluates more than one thing
+/// (Boehm GC's `GC_MAXIMUM_HEAP_SIZE`, which nix's evaluator runs on).
+pub(crate) fn capped(c: &mut Command, n: usize) {
+    if n > 1 {
+        c.env("GC_MAXIMUM_HEAP_SIZE", HEAP.to_string());
+    }
+}
+
+/// A batch that ran out of [`HEAP`]. Its outputs are evaluated apart, not
+/// halved: some of burrow's NixOS tests hold more than [`HEAP`] alone, and
+/// each half could run out again, losing what it had evaluated each time.
+#[derive(Debug)]
+pub(crate) struct OutOfHeap(pub(crate) String);
+
+impl fmt::Display for OutOfHeap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutOfHeap {}
+
+/// Whether nix said it ran out of memory: what it says when it runs past
+/// [`HEAP`], in plain text or in `--log-format internal-json`.
+pub(crate) fn out_of_heap(stderr: &str) -> bool {
+    stderr.contains("out of memory")
+}
 
 /// The most evaluations one nix takes: `BURROW_EVAL_BATCH`, or [`BATCH`].
 pub(crate) fn size() -> Result<usize> {
@@ -47,7 +87,8 @@ pub(crate) type Round<R> = Result<Vec<Result<Vec<R>>>>;
 /// each) evaluated a round at a time: `round` evaluates each batch it's
 /// given, side by side if it likes, and gives each batch's results or its
 /// failure. A batch of more than one that failed, or that gave other than
-/// one result an item, is split in two halves for the next round; one alone
+/// one result an item, is split in two halves for the next round, or into
+/// each item alone if it ran out of its heap ([`OutOfHeap`]); one alone
 /// keeps its failure as its item's result. `round` failing as a whole fails
 /// it all.
 pub(crate) fn bisect<R>(
@@ -86,6 +127,7 @@ pub(crate) fn bisect<R>(
                     }
                 }
                 Err(e) if range.len() == 1 => results[range.start] = Some(Err(e)),
+                Err(e) if e.is::<OutOfHeap>() => next.extend(range.clone().map(|i| i..i + 1)),
                 Err(_) => {
                     let mid = range.start + range.len() / 2;
                     next.push(range.start..mid);
@@ -206,6 +248,40 @@ mod tests {
         }
     }
 
+    /// A batch that ran out of its heap is evaluated each alone, not
+    /// halved: a half of heavy ones would run out again.
+    #[test]
+    fn one_out_of_its_heap_is_evaluated_apart() {
+        let rounds = RefCell::new(Vec::new());
+        let got = bisect(6, chunks(0..6, 4), |batches| {
+            rounds.borrow_mut().push(batches.to_vec());
+            Ok(batches
+                .iter()
+                .map(|r| {
+                    if r.len() > 2 {
+                        Err(Box::new(OutOfHeap("out of memory".into())) as _)
+                    } else {
+                        Ok(r.clone().collect())
+                    }
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            rounds.into_inner(),
+            [vec![0..4, 4..6], vec![0..1, 1..2, 2..3, 3..4]]
+        );
+        assert!(out_of_heap("error: out of memory\n"));
+        assert!(out_of_heap(
+            r#"@nix {"action":"msg","level":0,"msg":"\u001b[31;1merror:\u001b[0m out of memory"}"#
+        ));
+        assert!(!out_of_heap("error: attribute 'x' missing"));
+    }
+
     /// A batch that gives too few answers is split like a failed one, and
     /// a round that fails as a whole fails it all.
     #[test]
@@ -231,6 +307,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(e, "no room");
+    }
+
+    /// A batch's heap is capped at what one evaluation is admitted for; one
+    /// output alone isn't capped.
+    #[test]
+    fn only_a_batch_is_capped() {
+        let heap = |n| {
+            let mut c = cmd("nix", &["eval"]);
+            capped(&mut c, n);
+            c.get_envs()
+                .find(|(k, _)| *k == "GC_MAXIMUM_HEAP_SIZE")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(heap(1), None);
+        assert_eq!(heap(2), Some((4_i128 << 30).to_string()));
+        assert_eq!(heap(8), Some(RESERVE.to_string()));
     }
 
     #[test]

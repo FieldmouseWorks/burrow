@@ -9,11 +9,14 @@ it. `plan.rs` owns the Nix expression used to plan and evaluate outputs.
 The runner uses `serde` and `serde_json` for JSON and `ureq` to read a build
 store's metadata over HTTP (one agent, whose connections every file shares),
 and invokes git, Nix and, where installed, heavy. The planner evaluates the
-outputs in batches, up to 8 to a Nix process (`BURROW_EVAL_BATCH`, 1 for
+outputs in batches, up to 4 to a Nix process (`BURROW_EVAL_BATCH`, 1 for
 each apart, `src/planner/batch.rs`), so a flake's source and inputs are
-evaluated once a batch rather than once an output; a batch that fails as a
-whole (an output that throws, a kill, a memory stop) is split in two until
-what fails is alone, and keeps its own error, as it had evaluated apart.
+evaluated once a batch rather than once an output. Nix keeps each output a
+batch evaluates until it's done, so a batch's heap is capped at what one
+evaluation is admitted for (4G, `GC_MAXIMUM_HEAP_SIZE`); a batch that fails
+as a whole (an output that throws, past its heap, a kill, a memory stop)
+is split in two until what fails is alone, and keeps its own error, as it
+had evaluated apart. Each batch says when it's done, and in how long.
 Evaluations finish and derivations are rooted before
 builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory.rs`

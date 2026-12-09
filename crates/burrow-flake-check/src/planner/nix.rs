@@ -1,11 +1,11 @@
 //! Nix evaluation and store probing for `burrow-flake-check plan`.
-//! Evaluates a flake's outputs once under `eval-apart` isolation and memory
-//! budgeting, then queries the local store, configured build store (including
+//! Evaluates a flake's outputs once, in batches under memory budgeting
+//! (`batch.rs`), then queries the local store, configured build store (including
 //! provenance metadata when present), and active substituters.
 use super::graph::{PlanInputs, StoreFacts, compute_plan, parse_derivations, parse_dry_run};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Temp directory for planning: prefers `RUNNER_TEMP` when set and non-empty,
 /// falling back to `std::env::temp_dir()` so `plan` runs cleanly with no
@@ -436,18 +436,31 @@ fn evaluate_batch(
         ),
     };
     let started = Instant::now();
-    let o = slot.output(
-        gate::evaluate(flake, system, Some(&at)),
-        &format!("evaluating {what}"),
-    )?;
-    let shares = batch::shares(elapsed_ms(started), at.len());
+    let mut c = gate::evaluate(flake, system, Some(&at));
+    batch::capped(&mut c, at.len());
+    let o = slot.output(c, &format!("evaluating {what}"))?;
+    let ms = elapsed_ms(started);
+    let shares = batch::shares(ms, at.len());
+    // Said as each finishes, so a long plan shows how far it's got.
+    let took = format!("{:.1}s", Duration::from_millis(ms).as_secs_f64());
     if !verdict::passed("nix eval", o.status)? {
         let stderr = String::from_utf8_lossy(&o.stderr);
+        if at.len() > 1 && batch::out_of_heap(&stderr) {
+            eprintln!("{what} ran out of their heap in {took}: evaluating them apart");
+            return Err(Box::new(batch::OutOfHeap(format!(
+                "{what} ran out of their heap"
+            ))));
+        }
+        if at.len() > 1 {
+            let why = stderr.trim().lines().last().unwrap_or("no reason given");
+            eprintln!("{what} didn't evaluate together in {took} ({why}): splitting them");
+        }
         return Err(failed(format!(
             "evaluation of {what} failed: {}",
             stderr.trim()
         )));
     }
+    eprintln!("evaluated {what} in {took}");
     let got: Vec<gate::EvalOut> = serde_json::from_slice(&o.stdout)?;
     if got.len() != at.len() {
         return Err(err(format!("evaluating {what} gave {} answers", got.len())));

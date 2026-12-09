@@ -17,10 +17,10 @@ fn side(out: &str) -> usize {
         .unwrap()
 }
 
-/// Every derivation in one nix, kept until built, then only the checks
-/// built.
+/// Every derivation in nix processes of four at most, kept until built,
+/// then only the checks built.
 #[test]
-fn every_derivation_in_one_evaluation() {
+fn every_derivation_four_to_an_evaluation() {
     let g = Gate::new();
     let r = g.run(
         &g.flake(EVERY),
@@ -30,15 +30,18 @@ fn every_derivation_in_one_evaluation() {
         },
     );
     assert_eq!(r.code, 0, "{}", r.out);
-    // One plan, then the six derivations in one evaluation, each said in
+    // One plan, then the six derivations in two evaluations, each said in
     // the plan's order.
     assert_eq!(r.calls[0], "eval plan", "{:?}", r.calls);
-    assert_eq!(r.batches(), ["0 1 2 3 4 5"], "{:?}", r.calls);
+    let mut batches = r.batches();
+    batches.sort_unstable();
+    assert_eq!(batches, ["0 1 2 3", "4 5"], "{:?}", r.calls);
     let want: Vec<String> = (0..6).map(|i| format!("eval entry {i}")).collect();
-    assert_eq!(r.entries(), want, "{:?}", r.calls);
+    assert_eq!(r.evaluated(), want, "{:?}", r.calls);
+    assert_eq!(r.entries().len(), 6, "{:?}", r.calls);
     assert!(
         r.out.contains("6 outputs to evaluate, ")
-            && r.out.contains("1 evaluations, of 8 outputs at most each"),
+            && r.out.contains("2 evaluations, of 4 outputs at most each"),
         "{}",
         r.out
     );
@@ -609,6 +612,58 @@ fn a_check_that_doesnt_evaluate_fails_it() {
     batches.sort_unstable();
     assert_eq!(batches, ["0", "0 1 2", "1", "1 2", "2"], "{:?}", r.calls);
     assert!(r.builds().is_empty(), "{:?}", r.calls);
+}
+
+/// A batch evaluates under a heap cap, what one evaluation is admitted for,
+/// so a batch of heavy outputs fails as nix runs out of it rather than
+/// running the job's memory out; its outputs are evaluated apart, with no
+/// cap, and the gate passes (one that fails otherwise is halved, as in
+/// `a_check_that_doesnt_evaluate_fails_it`). Here two fit, four don't.
+#[test]
+fn a_batch_past_its_heap_is_evaluated_apart() {
+    let g = Gate::new();
+    let r = g.run(
+        &g.flake(EVERY),
+        Run {
+            skip: "vm",
+            env: &[("EVAL_HEAP", "2")],
+            ..Run::default()
+        },
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    // Four past the heap, then each alone; the last two fit at once.
+    let mut batches = r.batches();
+    batches.sort_unstable();
+    assert_eq!(
+        batches,
+        ["0", "0 1 2 3", "1", "2", "3", "4 5"],
+        "{:?}",
+        r.calls
+    );
+    let cap = (4_i64 << 30).to_string();
+    let heap = super::lines(&g.s.join("nix.log.heap"));
+    assert_eq!(heap.len(), 6, "{heap:?}");
+    for line in &heap {
+        let (got, what) = line.split_once(" entries ").unwrap();
+        let want = if what.contains(' ') {
+            cap.as_str()
+        } else {
+            "none"
+        };
+        assert_eq!(got, want, "{heap:?}");
+    }
+    assert!(
+        r.out.contains("ran out of their heap in ") && r.out.contains("s: evaluating them apart"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .lines()
+            .any(|l| l.starts_with("evaluated 2 outputs, ") && l.contains(" in ")),
+        "{}",
+        r.out
+    );
 }
 
 /// An output nix flake check checks some other way is refused, before
