@@ -409,9 +409,7 @@ fn a_policy_hold_is_not_a_queue_stall() {
     );
 }
 
-#[test]
-fn a_budget_capped_job_is_not_watched() {
-    let tmp = tempfile::TempDir::new().unwrap();
+fn inactive_cfg(tmp: &tempfile::TempDir) -> Config {
     let ctl = tmp.path().join("systemctl");
     burrow_test::executable(
         &ctl,
@@ -422,16 +420,27 @@ fn a_budget_capped_job_is_not_watched() {
     v["tools"]["systemctl"] = ctl.to_str().unwrap().into();
     let cfg: Config = serde_json::from_value(v).unwrap();
     fs::create_dir_all(&cfg.jobs).unwrap();
+    cfg
+}
 
-    let job = crate::job::Job::new(&cfg, "capped-1");
+fn ended_job<'a>(cfg: &'a Config, id: &'a str, outcome: &str) -> crate::job::Job<'a> {
+    let job = crate::job::Job::new(cfg, id);
     fs::create_dir_all(&job.dir).unwrap();
     job.set_turns(1).unwrap();
     fs::write(job.prompt("1"), "go\n").unwrap();
-    fs::write(
-        job.turn("1", "outcome"),
+    fs::write(job.turn("1", "outcome"), outcome).unwrap();
+    job
+}
+
+#[test]
+fn a_budget_capped_job_is_not_watched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = inactive_cfg(&tmp);
+    let job = ended_job(
+        &cfg,
+        "capped-1",
         "budget cap exceeded: session context 219128 tokens >= ceiling 200000 tokens\n",
-    )
-    .unwrap();
+    );
     crate::budget::record_cap(
         &job,
         "1",
@@ -496,14 +505,16 @@ fn a_budget_capped_job_is_not_watched() {
         )
         .is_some()
     );
+}
+
+#[test]
+fn uncapped_or_unreadable_budget_cap_jobs_are_still_watched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = inactive_cfg(&tmp);
 
     // Unreadable budget-cap state on an uncapped job must propagate in
     // left_open and fail safe (capped = false) in facts().
-    let corrupt = crate::job::Job::new(&cfg, "corrupt-1");
-    fs::create_dir_all(&corrupt.dir).unwrap();
-    corrupt.set_turns(1).unwrap();
-    fs::write(corrupt.prompt("1"), "go\n").unwrap();
-    fs::write(corrupt.turn("1", "outcome"), "failed\n").unwrap();
+    let corrupt = ended_job(&cfg, "corrupt-1", "failed\n");
     crate::ask::ensure(&corrupt).unwrap();
     fs::write(crate::ask::host_path(&corrupt, "budget-cap"), "{not-json").unwrap();
     assert!(crate::record::left_open(&corrupt).is_err());
@@ -513,11 +524,7 @@ fn a_budget_capped_job_is_not_watched() {
 
     // An uncapped ended job whose transcript exceeds a lowered ceiling must
     // still be watched (never treated as capped without a persisted cap).
-    let lowered = crate::job::Job::new(&cfg, "lowered-1");
-    fs::create_dir_all(&lowered.dir).unwrap();
-    lowered.set_turns(1).unwrap();
-    fs::write(lowered.prompt("1"), "go\n").unwrap();
-    fs::write(lowered.turn("1", "outcome"), "failed\n").unwrap();
+    let lowered = ended_job(&cfg, "lowered-1", "failed\n");
     fs::write(
         lowered.turn("1", "jsonl"),
         "{\"type\":\"result\",\"usage\":{\"input_tokens\":500000,\"output_tokens\":10}}\n",
