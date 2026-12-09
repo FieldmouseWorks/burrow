@@ -1,9 +1,13 @@
 # house: every repo's copies of the house blocks (the files in house/, each
-# between its markers in AGENTS.md) kept the same as burrow's (crates/burrow-house).
-# A change to a block here reaches each repo as one PR, which the steward
-# lands: the machine's own App's (burrow.github.machinery), when it has one.
-# Nothing waits for a timer: a switch that brings new blocks starts a pass
-# over every repo, and a push to a repo's default branch one over that repo.
+# between its markers in AGENTS.md) kept the same as burrow's, and its
+# labels as burrow sets them (crates/burrow-house). A change to a block here
+# reaches each repo as one PR, which conaryd's landing flow lands: the
+# machine's own App's (burrow.github.machinery), when it has one. The labels
+# are written straight to the repo, as that App too: its PRs already take
+# Pull requests: write, which GitHub's label endpoints take as well (or
+# Issues: write). Nothing waits for a timer: a switch that brings new blocks
+# or labels starts a pass over every repo, and a push to a repo's default
+# branch one over that repo.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -26,7 +30,7 @@ let
     current = "/etc/${current}";
     lock = "${lockDir}/lock";
     inherit wake;
-    inherit (cfg) owners exclude dryRun;
+    inherit (cfg) owners exclude dryRun labels retiredLabels;
     notify = "${config.burrow.tools.notify}/bin/${config.burrow.prefix}-notify";
   });
   sync = pkgs.runCommand "house-sync" {
@@ -72,9 +76,45 @@ in
       default = false;
       description = "Only log what a pass would do (`house-sync status`), changing nothing on GitHub.";
     };
+
+    labels = mkOption {
+      type = types.listOf (import ../lib/github-label.nix { inherit lib; }).label;
+      default = lib.optionals (config.burrow.autoland.enable or false) config.burrow.autoland.labels.managed;
+      defaultText = lib.literalMD "`burrow.autoland.labels.managed` when autoland is on, else none";
+      description = ''
+        The labels every repo it keeps has as burrow sets them: one that's
+        missing is made, and one whose colour or description has drifted is
+        put back. Every other label is the repo's own and left as it is.
+      '';
+    };
+
+    retiredLabels = mkOption {
+      type = types.listOf (types.strMatching "[^,]+");
+      default = [ ];
+      example = [ "waiting: reviewer" ];
+      description = ''
+        Labels burrow no longer uses, deleted from each repo it keeps once no
+        open issue or PR there carries one; one still on something is left
+        for a later pass.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = let
+      names = map lib.toLower (map (l: l.name) cfg.labels);
+      twice = lib.unique (lib.filter (n: lib.count (m: m == n) names > 1) names);
+      both = lib.filter (n: lib.elem (lib.toLower n) names) cfg.retiredLabels;
+    in [
+      {
+        assertion = twice == [ ];
+        message = "burrow.house.labels names these more than once (GitHub's label names ignore case): ${lib.concatStringsSep ", " twice}";
+      }
+      {
+        assertion = both == [ ];
+        message = "burrow.house.retiredLabels names labels burrow.house.labels keeps: ${lib.concatStringsSep ", " both}";
+      }
+    ];
     burrow.notify.enable = true;
     environment.systemPackages = [ sync ];
     environment.etc.${current}.source = ../house;
@@ -87,8 +127,8 @@ in
     # by hand, a new repo's first commits) starts house-sync@OWNER-REPO, its
     # pass over that repo. burrow-events' catch-up, when it starts and hourly,
     # is the full pass, for what no push reports: a house PR closed unmerged.
-    # New blocks need nothing of their own: the units carry them (sync's
-    # HOUSE), so a switch that brings some changes the units, and
+    # New blocks or labels need nothing of their own: the units carry them
+    # (sync's config), so a switch that brings some changes the units, and
     # burrow-events' switch kick for a handler whose units changed starts the
     # full pass.
     burrow.events.handlers.house = {
@@ -119,7 +159,9 @@ in
       burrow's house/, and
       `house-sync` (on new blocks, and each repo's pushes to its default
       branch) opens a PR wherever a copy differs. To change one, change it in
-      burrow, never between a repo's markers.
+      burrow, never between a repo's markers. It keeps the pipeline's labels'
+      colours and descriptions the same way (burrow.house.labels), so change
+      those in the machine's flake, not in a repo's label list.
     '';
   };
 }

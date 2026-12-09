@@ -729,7 +729,11 @@ see [README.md](../README.md).
   requests section, [house/prs.md](../house/prs.md), and the shared review
   rules, [house/review.md](../house/review.md), each between its markers in
   AGENTS.md) kept the same as burrow's, as one PR per repo when a block
-  changes. Broken markers, and repos it couldn't get through, go to the owner
+  changes. The same pass keeps each repo's copies of the pipeline's labels
+  (`burrow.house.labels`, from `burrow.autoland.labels`): one that's missing
+  is made and a colour or description that drifted is put back, the repo's
+  own labels are left alone, and `retiredLabels` go once nothing open carries
+  them. Broken markers, and repos it couldn't get through, go to the owner
   through `notify`; a pass GitHub's rate limit holds off is booked again for
   when it lifts, not a failure. See [docs/house-style.md](house-style.md).
 - **`notify`** (`burrow.notify`): `HOST-notify`: what the owner must know, as
