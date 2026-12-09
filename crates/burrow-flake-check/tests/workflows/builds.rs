@@ -375,18 +375,19 @@ exit 90
 
     // Cargo fallback when `nix build` fails.
     write(&ran_log, "");
+    let cargo_bin = s.join("cargo-burrow-keep-upload");
+    crate::harness::executable(
+        &cargo_bin,
+        &format!("echo \"cargo-upload:$1\" >> {}\n", ran_log.display()),
+    );
     s.stub("nix", "exit 1\n");
     s.stub(
         "cargo",
         &format!(
             r#"mkdir -p "$CARGO_TARGET_DIR/release"
-cat > "$CARGO_TARGET_DIR/release/burrow-keep-upload" <<'EOF'
-#!/usr/bin/env bash
-echo "cargo-upload:$1" >> {}
-EOF
-chmod +x "$CARGO_TARGET_DIR/release/burrow-keep-upload"
+ln -sf {} "$CARGO_TARGET_DIR/release/burrow-keep-upload"
 "#,
-            ran_log.display()
+            cargo_bin.display()
         ),
     );
     let fb = s.bash(
