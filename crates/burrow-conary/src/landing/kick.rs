@@ -9,7 +9,7 @@
 //! - `conary-flow` pause files (machine and repository) must be absent and readable.
 
 use std::fs::{OpenOptions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -57,6 +57,15 @@ pub enum Outcome {
     Kicked,
 }
 
+/// Outcome of a single `cn flow kick` invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CnOutcome {
+    /// `cn flow kick` exited 0.
+    Kicked,
+    /// `cn flow kick` exited non-zero because another pass held the repo flow lock.
+    LockBusy,
+}
+
 /// Kick `repo` via `cn flow kick`, then refresh watch projections on success.
 pub fn run(cfg: &KickConfig, repo_str: &str) -> Result<Outcome, String> {
     run_with(cfg, repo_str, run_cn)
@@ -69,30 +78,39 @@ pub fn run_all(cfg: &KickConfig) -> Result<Outcome, String> {
     run_all_with(cfg, run_cn)
 }
 
-fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
-    let status = Command::new(program)
+pub(crate) fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<CnOutcome, String> {
+    let output = Command::new(program)
         .args(args)
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| format!("{}: {e}", program.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "cn flow kick exited with {}",
-            status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
-        ))
+    if !output.stderr.is_empty() {
+        let _ = std::io::stderr().write_all(&output.stderr);
     }
+    if output.status.success() {
+        return Ok(CnOutcome::Kicked);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code().is_some()
+        && stderr.contains("lock acquisition failed because the operation would block")
+    {
+        return Ok(CnOutcome::LockBusy);
+    }
+    Err(format!(
+        "cn flow kick exited with {}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+    ))
 }
 
 /// [`run`] with an injected command runner for deterministic tests.
 pub fn run_with(
     cfg: &KickConfig,
     repo_str: &str,
-    invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+    invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<CnOutcome, String>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
     if pipeline::admit(&cfg.pipeline, Layer::Train).is_err() {
@@ -145,13 +163,13 @@ pub fn run_with(
     }
 
     let args = build_kick_args(cfg, &repo)?;
-    if let Err(e) = invoke(&cfg.cn, &args) {
-        if flow_lock_busy(&cfg.watch.data, &repo)? {
+    match invoke(&cfg.cn, &args)? {
+        CnOutcome::Kicked => {}
+        CnOutcome::LockBusy => {
             return Ok(Outcome::Skipped(format!(
                 "{repo_canon} already has a flow pass running"
             )));
         }
-        return Err(e);
     }
     // Refresh watch projections only after `cn flow kick` succeeds so a failed
     // flow pass never advances `watch.at` and masks a stale source.
@@ -162,7 +180,7 @@ pub fn run_with(
 /// [`run_all`] with an injected command runner for deterministic tests.
 pub fn run_all_with(
     cfg: &KickConfig,
-    mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+    mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<CnOutcome, String>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
     if pipeline::admit(&cfg.pipeline, Layer::Train).is_err() {
@@ -210,22 +228,28 @@ pub fn run_all_with(
             running += 1;
             continue;
         }
-        match build_kick_args(cfg, &repo).and_then(|args| invoke(&cfg.cn, &args)) {
-            Ok(()) => kicked += 1,
+        let args = match build_kick_args(cfg, &repo) {
+            Ok(args) => args,
             Err(e) => {
-                if flow_lock_busy(&cfg.watch.data, &repo)? {
-                    running += 1;
-                } else {
-                    errors.push(format!("{repo_canon}: {e}"));
-                }
+                errors.push(format!("{repo_canon}: {e}"));
+                continue;
             }
+        };
+        match invoke(&cfg.cn, &args) {
+            Ok(CnOutcome::Kicked) => kicked += 1,
+            Ok(CnOutcome::LockBusy) => running += 1,
+            Err(e) => errors.push(format!("{repo_canon}: {e}")),
         }
     }
 
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+    // Never advance `watch.at` when any active repo was skipped due to a held
+    // flow lock: a wedged conaryd pass would otherwise mask stale-source checks.
+    if running == 0 {
+        watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+    }
     if kicked == 0 {
         if running > 0 {
             Ok(Outcome::Skipped(
