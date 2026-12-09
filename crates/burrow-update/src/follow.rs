@@ -17,6 +17,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::run::{End, Run, Step};
+use crate::{Broke, Config};
 
 /// What `vm-test` says on stdout first, as it starts: that it has its slot.
 pub(crate) const IN_SLOT: &str = "in a slot";
@@ -25,16 +26,23 @@ impl Run<'_> {
     /// That origin's main is still the one this run took: it fetches it,
     /// and ends the run to start over (`End::Moved`) when it moved.
     pub(crate) fn still_main(&self) -> Step {
-        if let Err(why) = self.cfg.git(&["fetch", "-q", "origin", "main"]) {
-            println!("{why}; going on with main as it was");
-            return Ok(());
-        }
-        let now = self.git(&["rev-parse", "refs/remotes/origin/main"])?;
-        if now == self.main {
-            Ok(())
-        } else {
-            Err(End::Moved(now))
-        }
+        still_main(self.cfg, &self.main)
+    }
+}
+
+/// [`Run::still_main`], for a run on `cfg` that took `main`.
+pub(crate) fn still_main(cfg: &Config, main: &str) -> Step {
+    if let Err(why) = cfg.git(&["fetch", "-q", "origin", "main"]) {
+        println!("{why}; going on with main as it was");
+        return Ok(());
+    }
+    let now = cfg
+        .git(&["rev-parse", "refs/remotes/origin/main"])
+        .map_err(Broke)?;
+    if now == main {
+        Ok(())
+    } else {
+        Err(End::Moved(now))
     }
 }
 

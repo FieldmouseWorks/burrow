@@ -24,13 +24,16 @@
 //!   order they're asked) and posts nothing. It always answers ready: one
 //!   that failed leaves the verdict to the proof, which runs the VM tests.
 //!
-//! Every request runs new work: nothing here is cached, so another commit
-//! with the same tree runs again, and is signed for itself.
+//! Every request runs new work, so another commit with the same tree runs
+//! again, and is signed for itself. Only a ready prepare's derivation is
+//! kept, for its own check's proof on the same commit to realise rather
+//! than evaluate again ([`crate::prepared`]).
 use crate::adopt::{
     Adopted, Classified, LiveMatch, LiveRuns, RECORD, RunKey, classify, read_spec_required,
     run_event_time, run_record_published, try_write_event_stamp, write_event_stamp,
 };
 use crate::plugin::{Bench, Config, ENGINE};
+use crate::prepared::{self, Prepared};
 use crate::strikes::Strikes;
 use crate::turns::{Turn, Turns};
 use crate::work::{FAILED, Mode, PASSED, SPEC, Spec};
@@ -68,6 +71,9 @@ pub struct Producer {
     prepares: Turns,
     /// Each head's builds that gave no verdict ([`crate::strikes`]).
     strikes: Strikes,
+    /// The derivations ready prepares evaluated, by strike key, for their
+    /// proofs ([`crate::prepared`]).
+    prepared: Prepared,
     /// In-flight and startup-re-adopted proof/prepare runs, keyed by canonical
     /// `(mode, repo, head, tree, check, recipe)` so a re-delivered request
     /// joins a surviving run instead of starting a duplicate.
@@ -100,6 +106,7 @@ impl Producer {
             signer,
             records,
             prepares: Turns::default(),
+            prepared: Prepared::default(),
             live: LiveRuns::default(),
         })
     }
@@ -370,12 +377,21 @@ impl Producer {
 
     /// Run `id`'s unit, to its end, and let go of it: how it ended, the
     /// digest of what it printed and its own last word ([`said`]), read
-    /// once nothing of it is left running. Its mirror copy is cleaned up here,
-    /// while `runs/<id>` (`spec.json` and `log`) stays until the caller
-    /// records any strike or finishes the run. During a producer drain
-    /// (`work.draining()`), the running unit and `runs/<id>` are left untouched
-    /// so the restarted producer re-adopts them.
-    fn run(&self, id: &str, spec: &Spec, rec_id: Option<&str>, work: &Work) -> Result<Ran, String> {
+    /// once nothing of it is left running. A proof is handed `drv`, the
+    /// derivation its check's prepare evaluated, when there is one. Its
+    /// mirror copy is cleaned up here, while `runs/<id>` (`spec.json` and
+    /// `log`) stays until the caller records any strike or finishes the
+    /// run. During a producer drain (`work.draining()`), the running unit
+    /// and `runs/<id>` are left untouched so the restarted producer
+    /// re-adopts them.
+    fn run(
+        &self,
+        id: &str,
+        spec: &Spec,
+        rec_id: Option<&str>,
+        drv: Option<&str>,
+        work: &Work,
+    ) -> Result<Ran, String> {
         let laid = lay(
             self.cfg.bench(),
             &self.cfg.mirror(&spec.repo),
@@ -384,6 +400,7 @@ impl Producer {
             &|| work.abandoned(),
         );
         let ran = laid
+            .and_then(|()| drv.map_or(Ok(()), |drv| prepared::hand(&self.cfg.run(id), drv)))
             .and_then(|()| match rec_id {
                 Some(rec) => self.keep_run_record(&self.cfg.run(id), rec),
                 None => Ok(()),
@@ -425,6 +442,14 @@ impl Producer {
             log: log?,
             said,
         })
+    }
+
+    /// The derivation ready prepare `id`'s log ends with, kept for its
+    /// check's proof.
+    fn keep_prepared(&self, key: &str, id: &str) {
+        if let Some(drv) = prepared::said(&self.cfg.log(id)) {
+            self.prepared.keep(key, drv);
+        }
     }
 
     fn remove_run(&self, id: &str) {
@@ -583,7 +608,8 @@ impl Producer {
                     })
                     .map_err(|e| e.to_string())?;
                 publish::start(api, &self.records, &mut record)?;
-                let ran = self.run(&new_id, &spec, Some(record.id()), work);
+                let drv = self.prepared.get(&key);
+                let ran = self.run(&new_id, &spec, Some(record.id()), drv.as_deref(), work);
                 (new_id, record, ran)
             }
         };
@@ -705,7 +731,7 @@ impl Producer {
                         self.stop_conflicting_adopted(None, stale)?;
                     }
                     let new_id = run_id();
-                    let ran = self.run(&new_id, &spec, None, work);
+                    let ran = self.run(&new_id, &spec, None, None, work);
                     (new_id, ran)
                 }
             };
@@ -715,6 +741,7 @@ impl Producer {
                     ended: Ended::Exited(PASSED),
                     ..
                 }) => {
+                    self.keep_prepared(&key, &id);
                     self.remove_run(&id);
                     why.push(format!("{name} is built already"));
                 }
@@ -722,6 +749,7 @@ impl Producer {
                     ended: Ended::Exited(FAILED),
                     ..
                 }) => {
+                    self.keep_prepared(&key, &id);
                     self.remove_run(&id);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));

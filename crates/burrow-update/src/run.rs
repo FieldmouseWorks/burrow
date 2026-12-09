@@ -63,6 +63,24 @@ impl From<Broke> for End {
 
 pub(crate) type Step = Result<(), End>;
 
+/// [`Run::interrupted`], for a run on `cfg` that's `behind` and `off_main`.
+pub(crate) fn interrupted(
+    cfg: &Config,
+    behind: Option<u64>,
+    off_main: Option<i64>,
+    message: &str,
+) -> End {
+    note(cfg, Outcome::Failed, message, behind, off_main);
+    End::Interrupted
+}
+
+/// [`Run::dispatch_of`], for a run on `cfg`.
+pub(crate) fn dispatched(cfg: &Config, key: &str, of: &[String], prompt: &str) {
+    if let Some(id) = dispatch(cfg, key, of, prompt) {
+        println!("handed to Claude: proj log {id}");
+    }
+}
+
 /// A run, as it goes: what it found, and what it's done so far.
 pub struct Run<'a> {
     pub(crate) cfg: &'a Config,
@@ -288,14 +306,7 @@ impl Run<'_> {
 
     /// Says the run was cut short (`End::Interrupted`), and ends it.
     pub(crate) fn interrupted(&self, message: &str) -> End {
-        note(
-            self.cfg,
-            Outcome::Failed,
-            message,
-            self.behind,
-            self.off_main,
-        );
-        End::Interrupted
+        interrupted(self.cfg, self.behind, self.off_main, message)
     }
 
     /// Says a VM test or activation failed the run's trees, which the memo
@@ -339,9 +350,7 @@ impl Run<'_> {
     /// [`dispatch`], for a problem about `of` (the inputs that don't build,
     /// or that a VM test fails with): one job each set while it's at work.
     pub(crate) fn dispatch_of(&self, key: &str, of: &[String], prompt: &str) {
-        if let Some(id) = dispatch(self.cfg, key, of, prompt) {
-            println!("handed to Claude: proj log {id}");
-        }
+        dispatched(self.cfg, key, of, prompt);
     }
 
     /// Never fighting a human (a pending switch is someone mid-change), a

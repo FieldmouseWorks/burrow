@@ -68,9 +68,10 @@ case "$*" in *'.drv^*')
   echo "$name $commit" >>"$HOME/vm-tests"
   echo "ran $*"
   echo "a VM test's log" >&2
+  [ ! -e "$HOME/during-check" ] || sh "$HOME/during-check" "$name"
   disconnect=
   if [ -f "$HOME/check-disconnects" ]; then rm -f "$HOME/check-disconnects"; disconnect=1; fi
-  if [ -e "$HOME/after-check" ]; then mv "$HOME/after-check" "$HOME/after-check.now"; sh "$HOME/after-check.now"; rm "$HOME/after-check.now"; fi
+  if mv "$HOME/after-check" "$HOME/after-check.$$" 2>/dev/null; then sh "$HOME/after-check.$$"; rm "$HOME/after-check.$$"; fi
   if [ -n "$disconnect" ]; then
     echo "error: read of 32768 bytes: Connection reset by peer" >&2
     exit 1
@@ -220,7 +221,8 @@ echo "$sys"
 ///   says HOME/check-says on stderr, when that's there, as a builder's
 ///   output; it
 ///   runs HOME/after-check once when that's there (main moving as it ends,
-///   say), which may leave another for the next VM test. Each build of
+///   say), which may leave another for the next VM test, and
+///   HOME/during-check, given NAME, in each one while it's there. Each build of
 ///   one goes to HOME/vm-tests as NAME COMMIT. Its flake's metadata is
 ///   WORK/flake.lock's (a lock as `lock` writes one), and `flake update
 ///   INPUT` locks INPUT to HOME/upstream-INPUT's commit, when there is one,
@@ -614,6 +616,23 @@ impl Machine {
     /// A file in the user's home, where the stand-ins keep what they did.
     pub fn home(&self, p: &str) -> PathBuf {
         Path::new(&self.cfg.home).join(p)
+    }
+
+    /// Each stand-in VM test, as it builds, waits (`secs` at most) until
+    /// another is building too, then says how many were in HOME/at-once.
+    pub fn waiting_for_company(&self, secs: u32) {
+        let running = self.home("running");
+        fs::create_dir_all(&running).unwrap();
+        fs::write(
+            self.home("during-check"),
+            format!(
+                "touch '{r}/'\"$1\"\ni=0\nwhile [ \"$(ls '{r}' | wc -l)\" -lt 2 ] && [ $i -lt {tries} ]; do sleep 0.1; i=$((i+1)); done\nls '{r}' | wc -l >>'{at}'\nrm '{r}/'\"$1\"\n",
+                r = running.display(),
+                tries = secs * 10,
+                at = self.home("at-once").display(),
+            ),
+        )
+        .unwrap();
     }
 
     /// git in `at`, as the test, with the machine's user's config.

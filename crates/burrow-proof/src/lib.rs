@@ -16,6 +16,7 @@ pub mod blame;
 pub mod fence;
 pub mod inputs;
 pub mod plugin;
+pub mod prepared;
 pub mod producer;
 pub mod strikes;
 pub mod turns;

@@ -176,7 +176,7 @@ fn iso(t: Timestamp) -> String {
 
 /// Now, in seconds since the epoch, as `date +%s` says it.
 pub fn epoch() -> i64 {
-    Timestamp::now().as_second()
+    i64::try_from(burrow_process::stamp().as_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

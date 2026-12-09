@@ -17,7 +17,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// The runs with no verdict a head's build is given.
 pub const LIMIT: u32 = 3;
@@ -59,10 +59,7 @@ struct State {
 
 impl State {
     fn next_event_ns(&mut self) -> u128 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let now = burrow_process::stamp().as_nanos();
         let next = now.max(self.last_event_ns.saturating_add(1));
         self.last_event_ns = next;
         next

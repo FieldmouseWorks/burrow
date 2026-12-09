@@ -76,6 +76,8 @@ struct Script {
     /// Optional barrier tracking concurrent active/peak unit runs.
     gate: Option<Arc<Gate>>,
     started: Vec<Spec>,
+    /// The derivation each started run was handed (prepared.rs), if any.
+    handed: Vec<Option<String>>,
     started_ids: Vec<String>,
     waited_ids: Vec<String>,
     stopped: Vec<String>,
@@ -92,6 +94,8 @@ impl Units for Scripted {
                 serde_json::from_slice(&std::fs::read(s.runs.join(id).join(SPEC)).unwrap())
                     .unwrap();
             s.started.push(spec);
+            let handed = crate::prepared::handed(&s.runs.join(id));
+            s.handed.push(handed);
             s.started_ids.push(id.to_owned());
             // The log the producer laid out, written as a worker would.
             let mut log = std::fs::OpenOptions::new()

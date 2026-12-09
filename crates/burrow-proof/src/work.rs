@@ -17,9 +17,10 @@
 //!
 //! A `Build` recipe is its flake attribute's derivation at the commit, as
 //! the steward works it out (no import from derivation, no flake config),
-//! evaluated and realised in a heavy slot. A `Run` recipe is its command line (a program and its
-//! arguments, as the flow's settings give it), in a fresh clone of the
-//! commit, in a fence of its own.
+//! evaluated (once for a prepare and its proof, [`crate::prepared`]) and
+//! realised in a heavy slot. A `Run` recipe is its command line (a program
+//! and its arguments, as the flow's settings give it), in a fresh clone of
+//! the commit, in a fence of its own.
 use crate::blame::{self, Blame};
 use crate::fence::Fence;
 use crate::inputs;
@@ -222,7 +223,12 @@ fn within(cfg: &Worker, id: &str, fence: &mut dyn Fence) -> u8 {
             note("this worker builds no flake: it has no Nix");
             BROKE
         }
-        (Recipe::Build(attr), mode) => match derivation(cfg, &spec, &mirror, attr, &log) {
+        // A proof whose prepare evaluated its derivation realises that one.
+        (Recipe::Build(attr), mode) => match crate::prepared::taken(&cfg.run(id), &log, |drv| {
+            invalid(cfg, &[drv.to_owned()], &log).is_ok_and(|gone| gone.is_empty())
+        })
+        .map_or_else(|| derivation(cfg, &spec, &mirror, attr, &log), Ok)
+        {
             Ok(drv) if mode == Mode::Proof => realise(cfg, &drv, &log),
             Ok(drv) => prepare(cfg, &drv, &log),
             // The PR's own flake doesn't evaluate: the proof's verdict.
@@ -656,8 +662,9 @@ fn invalid(cfg: &Worker, paths: &[String], log: &File) -> Result<Vec<String>, St
 /// Ready the derivation: [`PASSED`] when its outputs are all built
 /// already, so proving it needs no slot; else what prepare builds ahead of
 /// it ([`ahead`]: no VM test) built, and [`FAILED`], ready for a proof that
-/// needs one. Anything failing is [`BROKE`], which the producer answers
-/// as ready all the same: the proof decides.
+/// needs one; ready, its log ends with its derivation, for its proof
+/// ([`crate::prepared`]). Anything failing is [`BROKE`], which the producer
+/// answers as ready all the same: the proof decides.
 fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
     let ready = || -> Result<u8, String> {
         let outs = outputs(cfg, &[drv.to_owned()], log)?;
@@ -678,7 +685,8 @@ fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
             .map(|_| FAILED)
             .map_err(|f| format!("its inputs didn't build: {}", f.why))
     };
-    ready().unwrap_or_else(|why| {
+    let ready = ready().inspect(|_| crate::prepared::say(log, drv));
+    ready.unwrap_or_else(|why| {
         let _ = writeln!(&mut &*log, "burrow-proof: not ready: {why}");
         BROKE
     })

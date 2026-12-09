@@ -1,5 +1,6 @@
-//! What vulnix says a system has, through its stand-in (testing_tests.rs). The
-//! VM tests themselves are a run's, in run_tests.rs.
+//! What vulnix says a system has, through its stand-in (testing_tests.rs), and
+//! how many VM tests a run has going at once. The VM tests themselves are a
+//! run's, in run_tests.rs.
 
 use std::fs;
 
@@ -121,4 +122,28 @@ fn a_daemon_disconnect_on_vm_retry_or_main_baseline_does_not_record_failure() {
     // Head's genuine double failure was recorded, but main's disconnected check was not.
     let results = fs::read_to_string(m.cfg.state.join("check-results")).unwrap();
     assert_eq!(results.lines().count(), 1, "{results}");
+}
+
+#[test]
+fn vm_tests_run_two_at_once_and_never_more() {
+    let mut m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    m.upstream("nixpkgs", &sha('c'));
+    m.cfg.checks = vec!["vm".into(), "boot".into(), "agents".into()];
+    m.waiting_for_company(5);
+    assert_eq!(once(&m.cfg, &mut Fake::default(), false), 0);
+    assert_eq!(m.status()["result"], "ok", "{}", m.status());
+    let at_once: Vec<usize> = fs::read_to_string(m.home("at-once"))
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    assert_eq!(at_once.len(), 3, "{at_once:?}");
+    assert_eq!(at_once.iter().max(), Some(&AT_ONCE), "{at_once:?}");
+    let mut tested: Vec<String> = m
+        .kept("vm-tests")
+        .lines()
+        .map(|l| l.split(' ').next().unwrap().to_owned())
+        .collect();
+    tested.sort_unstable();
+    assert_eq!(tested, ["agents", "boot", "vm"]);
 }
