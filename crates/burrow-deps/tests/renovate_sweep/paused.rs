@@ -164,8 +164,64 @@ fn a_paused_repos_security_fix_still_goes_to_a_job_alone_and_once() {
 #[test]
 fn settings_it_cant_read_hand_nothing_over() {
     let mut m = Machine::new();
-    let s = settings(&mut m, &[REPO]);
+    let landing = m.path("landing-record.json");
+    let s = burrow_settings::Config {
+        overlay: m.path("overlay.json"),
+        pipeline: m.path("pipeline.json"),
+        allowed: vec![REPO.to_string()],
+        landing_record: Some(landing.clone()),
+        ..Default::default()
+    };
+    let settings_path = m.path("settings.json");
+    fs::write(&settings_path, serde_json::to_string(&s).unwrap()).unwrap();
+    m.settings = Some(settings_path.clone());
     m.prs(&[red(1), security(5)]);
+
+    // A config omitting settings or setting it to null is rejected at load
+    // without touching GitHub or proj.
+    let base: Value = serde_json::from_str(&fs::read_to_string(m.config()).unwrap()).unwrap();
+    let mut omitted = base.clone();
+    omitted.as_object_mut().unwrap().remove("settings");
+    let mut nulled = base;
+    nulled["settings"] = Value::Null;
+    for (name, cfg, expected) in [
+        ("omitted.json", omitted, "missing field `settings`"),
+        ("null.json", nulled, "invalid type: null"),
+    ] {
+        let path = m.path(name);
+        fs::write(&path, cfg.to_string()).unwrap();
+        let out = Command::new(sweep())
+            .arg(&path)
+            .env("FAKE", m.path("fake"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {err}");
+        assert!(err.contains(expected), "{name}: {err}");
+        assert!(!m.path("fake/log").exists(), "{name} ran stand-ins");
+        assert!(!m.path("fake/job-0").exists(), "{name} started a job");
+    }
+
+    // A malformed or unreadable landing record fails the pass closed.
+    fs::write(&landing, "{").unwrap();
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1), "{}", p.err);
+    assert!(p.jobs.is_empty(), "{:#?}", p.jobs);
+    assert!(
+        p.err.starts_with("renovate-sweep: sam/r: settings: ")
+            && p.err.contains("landing-record.json"),
+        "{}",
+        p.err
+    );
+    assert!(moved(&p).is_empty(), "{:#?}", p.log);
+    fs::remove_file(&landing).unwrap();
+    fs::create_dir(&landing).unwrap();
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1), "{}", p.err);
+    assert!(p.jobs.is_empty() && moved(&p).is_empty(), "{:#?}", p.log);
+    fs::remove_dir(&landing).unwrap();
+
+    // A malformed or unreadable overlay fails the pass closed.
     fs::write(&s.overlay, "{").unwrap();
     let p = m.sweep(&[]);
     assert_eq!(p.code, Some(1), "{}", p.err);
@@ -176,12 +232,35 @@ fn settings_it_cant_read_hand_nothing_over() {
         p.err
     );
     assert!(moved(&p).is_empty(), "{:#?}", p.log);
-    // Nor the file itself.
-    fs::write(m.path("settings.json"), "{").unwrap();
+    fs::remove_file(&s.overlay).unwrap();
+    fs::create_dir(&s.overlay).unwrap();
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1), "{}", p.err);
+    assert!(p.jobs.is_empty() && moved(&p).is_empty(), "{:#?}", p.log);
+    fs::remove_dir(&s.overlay).unwrap();
+
+    // Nor the settings file itself: malformed, missing, or unreadable.
+    fs::write(&settings_path, "{").unwrap();
     let p = m.sweep(&[]);
     assert_eq!(p.code, Some(1), "{}", p.err);
     assert!(
-        p.jobs.is_empty() && p.err.contains("settings.json"),
+        p.jobs.is_empty() && moved(&p).is_empty() && p.err.contains("settings.json"),
+        "{}",
+        p.err
+    );
+    fs::remove_file(&settings_path).unwrap();
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1), "{}", p.err);
+    assert!(
+        p.jobs.is_empty() && moved(&p).is_empty() && p.err.contains("settings.json"),
+        "{}",
+        p.err
+    );
+    fs::create_dir(&settings_path).unwrap();
+    let p = m.sweep(&[]);
+    assert_eq!(p.code, Some(1), "{}", p.err);
+    assert!(
+        p.jobs.is_empty() && moved(&p).is_empty() && p.err.contains("settings.json"),
         "{}",
         p.err
     );

@@ -13,12 +13,9 @@ use super::{Broke, Config};
 
 impl Config {
     /// Whether `repo`'s own setting lets its automated work move, as the
-    /// settings read now: always, with none given. Settings it can't read
-    /// are a stop, never an allow.
+    /// settings read now. Settings it can't read are a stop, never an allow.
     pub(super) fn allowed(&self, repo: &str) -> Result<bool, Broke> {
-        let Some(path) = &self.settings else {
-            return Ok(true);
-        };
+        let path = &self.settings;
         let broke = |why: String| Broke(format!("{repo}: settings: {why}"));
         let text = fs::read(path).map_err(|e| broke(format!("{}: {e}", path.display())))?;
         let settings: burrow_settings::Config =
