@@ -313,14 +313,94 @@ fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
                 && write["timeout-minutes"].as_u64().is_some_and(|m| m <= 60),
             "{name}: {write:?}"
         );
-        assert_eq!(
-            script(write),
-            "cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload\n\
-             \"$CARGO_TARGET_DIR/release/burrow-keep-upload\" \"$BUILDS\"\n",
-            "{name}"
+        let body = script(write);
+        assert!(
+            body.contains("$repo#burrow-builds")
+                && body.contains("cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload"),
+            "{name}: {body}"
         );
     }
     assert!(repo_file("crates/burrow-builds/src/bin/burrow-keep-upload.rs").is_file());
+}
+
+/// `soft/builds-write` prefers the Nix-built `burrow-builds` package (which
+/// substitutes from the build store without a cold Cargo build) and falls
+/// back to Cargo when Nix is unavailable or fails.
+#[test]
+fn builds_write_prefers_nix_package_with_cargo_fallback() {
+    let wf = wf();
+    let write_script = script(step(&wf["jobs"]["plan"], "builds-write"));
+    let s = Scratch::default();
+    let repo = s.join("wf-repo");
+    let crates_dir = repo.join("crates");
+    fs::create_dir_all(&crates_dir).unwrap();
+    write(&repo.join("flake.nix"), "{}\n");
+    let nix_pkg = s.join("nix-burrow-builds");
+    fs::create_dir_all(nix_pkg.join("bin")).unwrap();
+    let ran_log = s.join("ran.log");
+    crate::harness::executable(
+        &nix_pkg.join("bin/burrow-keep-upload"),
+        &format!("echo \"nix-upload:$1\" >> {}\n", ran_log.display()),
+    );
+    let temp = s.mkdtemp();
+    let target = temp.join("keep-build");
+    s.stub(
+        "nix",
+        &format!(
+            r#"while [ "$#" -gt 0 ]; do
+  if [ "$1" = --out-link ]; then
+    ln -s {} "$2"
+    exit 0
+  fi
+  shift
+done
+exit 90
+"#,
+            nix_pkg.display()
+        ),
+    );
+    s.stub("cargo", "echo 'cargo-should-not-run' >&2; exit 99\n");
+    let ok = s.bash(
+        write_script,
+        &crates_dir,
+        &[
+            ("RUNNER_TEMP", temp.to_str().unwrap()),
+            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ("CARGO_BUILD_BUILD_DIR", target.to_str().unwrap()),
+            ("BUILDS", URL),
+        ],
+    );
+    assert_eq!(ok.code, 0, "{}", ok.said());
+    assert_eq!(read(&ran_log), format!("nix-upload:{URL}\n"));
+
+    // Cargo fallback when `nix build` fails.
+    write(&ran_log, "");
+    s.stub("nix", "exit 1\n");
+    s.stub(
+        "cargo",
+        &format!(
+            r#"mkdir -p "$CARGO_TARGET_DIR/release"
+cat > "$CARGO_TARGET_DIR/release/burrow-keep-upload" <<'EOF'
+#!/usr/bin/env bash
+echo "cargo-upload:$1" >> {}
+EOF
+chmod +x "$CARGO_TARGET_DIR/release/burrow-keep-upload"
+"#,
+            ran_log.display()
+        ),
+    );
+    let fb = s.bash(
+        write_script,
+        &crates_dir,
+        &[
+            ("RUNNER_TEMP", temp.to_str().unwrap()),
+            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ("CARGO_BUILD_BUILD_DIR", target.to_str().unwrap()),
+            ("BUILDS", URL),
+        ],
+    );
+    assert_eq!(fb.code, 0, "{}", fb.said());
+    assert_eq!(read(&ran_log), format!("cargo-upload:{URL}\n"));
 }
 
 /// `plan`'s `shared` cold prebuild step runs only when `builds-write` can
@@ -389,6 +469,108 @@ fn shared_cold_prebuild_runs_only_when_build_store_is_writable() {
         assert!(
             shared_runs(event, git_ref, head, true, URL, KEY, "2", false),
             "shared did not run for writable {event} {git_ref} {head:?}"
+        );
+    }
+}
+
+fn setup_pr_repo(s: &Scratch) -> (std::path::PathBuf, String, String) {
+    let (origin, work, ws) = (s.join("origin.git"), s.join("work"), s.join("ws"));
+    let orig = origin.to_str().unwrap();
+    s.git(s.path(), &["init", "-q", "--bare", orig]);
+    s.git(s.path(), &["init", "-q", work.to_str().unwrap()]);
+    let main_sha = s.commit(&work, "a", "base\n");
+    s.git(&work, &["push", "-q", orig, "main"]);
+    s.git(&work, &["checkout", "-qb", "pr-branch"]);
+    let pr_sha = s.commit(&work, "b", "pr\n");
+    s.git(&work, &["push", "-q", orig, "pr-branch"]);
+    s.git(s.path(), &["clone", "-q", orig, ws.to_str().unwrap()]);
+    s.git(&ws, &["checkout", "-q", "--detach", &pr_sha]);
+    (ws, main_sha, pr_sha)
+}
+
+/// Guard local OIDC commit on PRs: a PR whose local workflow commit is not on
+/// the default branch passes `--no-shared-cold` so it skips the wasted serial
+/// `shared_cold` build, while a commit on the default branch or a workflow
+/// from another repo keeps `shared_cold` enabled.
+#[test]
+fn plan_skips_shared_cold_when_local_pr_workflow_commit_is_off_default_branch() {
+    let wf = wf();
+    let plan_script = script(step(&wf["jobs"]["plan"], "plan"));
+    let s = Scratch::default();
+    let (ws, main_sha, pr_sha) = setup_pr_repo(&s);
+    let tools = s.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let args_log = s.join("plan-args.log");
+    write(
+        &tools.join("run.sh"),
+        &format!(
+            r#"printf '%s\n' "$*" > {}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --digest-out) digest="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{{"legs":[],"summary":{{"leg_count":0,"shared_cold_drvs":0}}}}\n' > "$out"
+printf 'sha256:abc\n' > "$digest"
+"#,
+            args_log.display()
+        ),
+    );
+    let cases = [
+        (
+            "local-pr-off-main",
+            "pull_request",
+            "owner/repo",
+            pr_sha.as_str(),
+            true,
+        ),
+        (
+            "local-pr-case-variant",
+            "pull_request",
+            "Owner/Repo",
+            pr_sha.as_str(),
+            true,
+        ),
+        (
+            "local-pr-pinned-main",
+            "pull_request",
+            "owner/repo",
+            main_sha.as_str(),
+            false,
+        ),
+        (
+            "external-workflow-pr",
+            "pull_request",
+            "FieldmouseWorks/burrow",
+            pr_sha.as_str(),
+            false,
+        ),
+        ("push-main", "push", "owner/repo", pr_sha.as_str(), false),
+    ];
+    for (case, event, wf_repo, wf_sha, expect_no_shared) in cases {
+        let temp = s.mkdtemp();
+        let ran = s.bash(
+            plan_script,
+            &ws,
+            &[
+                ("RUNNER_TEMP", temp.to_str().unwrap()),
+                ("CAN_SHARE_COLD", "true"),
+                ("EVENT", event),
+                ("REPO", "owner/repo"),
+                ("DEFAULT_BRANCH", "main"),
+                ("WORKFLOW_REPOSITORY", wf_repo),
+                ("WORKFLOW_SHA", wf_sha),
+                ("TOOLS", tools.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(ran.code, 0, "{case}: {}", ran.said());
+        let args = read(&args_log);
+        assert_eq!(
+            args.contains("--no-shared-cold"),
+            expect_no_shared,
+            "{case}: args={args:?}"
         );
     }
 }

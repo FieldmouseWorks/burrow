@@ -1,13 +1,16 @@
 //! burrow's own caller and its merge train: a push to a `conary/train/`
-//! branch, the candidate the train would land, runs the whole gate, its four
-//! legs and all, in `train`, from main's copy of the shared workflow, the only
-//! copy whose result Conary counts (its docs/ci-attestation.md, "Checking
-//! one", rule 2); `check` stays off it, so a candidate takes one gate, not
-//! two. A PR to main gets its negative run from `train` alone, and its whole
-//! gate from `check`, which stays until the train lands burrow's PRs; a PR to
-//! any other base gets both from `check`. One negative run a head, never two:
-//! each takes about 25 minutes on a hosted runner (burrow#1209). The
-//! train asks for the check runs these name: `train / check` and
+//! branch (the candidate the train would land) and a push to `main` run the
+//! whole gate, its twelve legs and all, in `train`, from main's pinned copy
+//! of the shared workflow, the only copy whose result Conary counts (its
+//! docs/ci-attestation.md, "Checking one", rule 2) and matching workflow
+//! identity so `gate-reuse` hits on `main` (Conary#388); `check` stays off
+//! them, so a candidate or main push takes one gate, not two. A PR to main
+//! gets its negative run from `train` alone, and runs `check` (with pr-gate
+//! on) only when it edits `.github/workflows/flake-check.yml` or
+//! `.github/flake-check/**` (failing closed if changed files can't be read);
+//! a PR to any other base gets both from `check`. One negative run a head,
+//! never two: each takes about 25 minutes on a hosted runner (burrow#1209).
+//! The train asks for the check runs these name: `train / check` and
 //! `train / negative`.
 
 use yaml_serde::Value;
@@ -24,11 +27,13 @@ const NEGATIVE: &str = "train / negative";
 /// The shared workflow prefix that `train` pins to a commit SHA on main (I7).
 const TRAIN_WORKFLOW_PREFIX: &str = "FieldmouseWorks/burrow/.github/workflows/flake-check.yml@";
 
-/// A run of the caller: its event, the pushed ref or the PR's base.
+/// A run of the caller: its event, the pushed ref or the PR's base, and
+/// (for a PR) the files changed by the PR (`None` simulates a `gh api` error).
 struct Run {
     event: &'static str,
     git_ref: &'static str,
     base: &'static str,
+    pr_files: Option<&'static [&'static str]>,
 }
 
 impl Run {
@@ -37,9 +42,15 @@ impl Run {
         [
             ("github.event_name", V::from(self.event)),
             ("github.ref", V::from(self.git_ref)),
+            ("github.repository", V::from("FieldmouseWorks/burrow")),
+            ("github.token", V::from("t")),
             (
                 "github.event.pull_request.base.ref",
                 if pr { V::from(self.base) } else { V::Null },
+            ),
+            (
+                "github.event.pull_request.number",
+                if pr { V::from(9) } else { V::Null },
             ),
             ("github.event.repository.default_branch", V::from("main")),
         ]
@@ -70,7 +81,7 @@ fn routes(wf: &Value, run: &Run, from: Option<&str>) -> (bool, bool) {
 }
 
 /// Execute the caller's router with the workflow's own environment bindings,
-/// and give the run's context with its actual output, which the calls'
+/// and give the run's context with its actual outputs, which the calls'
 /// conditions and inputs read.
 fn routed(wf: &Value, run: &Run, from: Option<&str>) -> Ctx {
     let mut ctx = run.ctx();
@@ -82,15 +93,29 @@ fn routed(wf: &Value, run: &Run, from: Option<&str>) -> Ctx {
     );
     let router = &wf["jobs"]["train-route"];
     assert_eq!(router["runs-on"], "ubuntu-latest");
-    assert_eq!(router["permissions"], yaml("{}"));
+    assert_eq!(
+        router["permissions"],
+        yaml("{contents: read, pull-requests: read}")
+    );
     assert_eq!(
         router["outputs"]["train"],
         "${{ steps.route.outputs.train }}"
     );
+    assert_eq!(
+        router["outputs"]["pr-gate"],
+        "${{ steps.route.outputs.pr-gate }}"
+    );
     assert_eq!(wf["jobs"]["train"]["needs"], "train-route");
     assert_eq!(wf["jobs"]["check"]["needs"], "train-route");
-    let output = if runs(router, &ctx) {
+    let (train_out, pr_gate_out) = if runs(router, &ctx) {
         let s = Scratch::default();
+        match run.pr_files {
+            Some(files) => {
+                let body = files.join("\n");
+                s.stub("gh", &format!("printf '%s\\n' '{body}'\n"));
+            }
+            None => s.stub("gh", "exit 1\n"),
+        }
         let route = step(router, "route");
         let env: Vec<_> = route["env"]
             .as_mapping()
@@ -101,17 +126,29 @@ fn routed(wf: &Value, run: &Run, from: Option<&str>) -> Ctx {
         let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let ran = s.bash(script(route), s.path(), &env);
         assert_eq!(ran.code, 0, "{}", ran.said());
-        ran.outputs
-            .trim()
-            .strip_prefix("train=")
-            .unwrap()
-            .to_owned()
+        let mut train = None;
+        let mut pr_gate = None;
+        for line in ran.outputs.lines() {
+            if let Some(v) = line.strip_prefix("train=") {
+                train = Some(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("pr-gate=") {
+                pr_gate = Some(v.to_owned());
+            }
+        }
+        (
+            train.expect("train output"),
+            pr_gate.expect("pr-gate output"),
+        )
     } else {
-        String::new()
+        (String::new(), String::new())
     };
     ctx.insert(
         "needs.train-route.outputs.train".into(),
-        output.as_str().into(),
+        train_out.as_str().into(),
+    );
+    ctx.insert(
+        "needs.train-route.outputs.pr-gate".into(),
+        pr_gate_out.as_str().into(),
     );
     ctx
 }
@@ -131,6 +168,16 @@ fn negative_input(shared: &Value, call: &Value, ctx: &Ctx) -> V {
     }
 }
 
+/// The `pr-gate` input a call gives the shared workflow on a run.
+fn pr_gate_input(call: &Value, ctx: &Ctx) -> bool {
+    match call["with"].get("pr-gate") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(e)) => value(e, ctx).truthy(),
+        None => true,
+        Some(other) => panic!("a pr-gate that's neither text nor a boolean: {other:?}"),
+    }
+}
+
 /// Which of the caller's two calls each run takes.
 #[test]
 fn a_candidate_takes_the_train_gate_and_only_it() {
@@ -142,12 +189,25 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
         "{CALLER} doesn't run on the train's candidates"
     );
     for (run, takes_check, takes_train) in [
-        // main's own push: its gate keeps the builds later runs take.
+        // main's own push: routes through `train` so workflow identity matches
+        // the train candidate that just landed and gate-reuse hits (Conary#388).
         (
             Run {
                 event: "push",
                 git_ref: "refs/heads/main",
                 base: "",
+                pr_files: Some(&[]),
+            },
+            false,
+            true,
+        ),
+        // Case variant of main is a distinct git branch: not routed to train.
+        (
+            Run {
+                event: "push",
+                git_ref: "refs/heads/Main",
+                base: "",
+                pr_files: Some(&[]),
             },
             true,
             false,
@@ -159,6 +219,7 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "push",
                 git_ref: "refs/heads/conary/train/268tq1gyyzm3yg3pnkj745s281",
                 base: "",
+                pr_files: Some(&[]),
             },
             false,
             true,
@@ -168,16 +229,53 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "push",
                 git_ref: "refs/heads/conary/train/a/b",
                 base: "",
+                pr_files: Some(&[]),
             },
             false,
             true,
         ),
-        // A PR to main: its whole gate, and the train's negative.
+        // A PR to main not editing flake-check.yml / .github/flake-check/**:
+        // skips local PR gate (`pr-gate: false`) and runs only `train`.
         (
             Run {
                 event: "pull_request",
                 git_ref: "refs/pull/9/merge",
                 base: "main",
+                pr_files: Some(&["crates/burrow-flake-check/src/whole.rs", "README.md"]),
+            },
+            false,
+            true,
+        ),
+        // A PR to main editing flake-check.yml: runs local PR gate in `check`
+        // alongside `train`'s negative run.
+        (
+            Run {
+                event: "pull_request",
+                git_ref: "refs/pull/9/merge",
+                base: "main",
+                pr_files: Some(&[".github/workflows/flake-check.yml"]),
+            },
+            true,
+            true,
+        ),
+        // A PR to main editing .github/flake-check/**: runs local PR gate too.
+        (
+            Run {
+                event: "pull_request",
+                git_ref: "refs/pull/9/merge",
+                base: "main",
+                pr_files: Some(&[".github/flake-check/run.sh"]),
+            },
+            true,
+            true,
+        ),
+        // When changed files cannot be listed from GitHub, fail closed to pr-gate=true.
+        (
+            Run {
+                event: "pull_request",
+                git_ref: "refs/pull/9/merge",
+                base: "main",
+                pr_files: None,
             },
             true,
             true,
@@ -188,6 +286,7 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "pull_request",
                 git_ref: "refs/pull/9/merge",
                 base: "release",
+                pr_files: Some(&["README.md"]),
             },
             true,
             false,
@@ -198,6 +297,7 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "pull_request",
                 git_ref: "refs/pull/9/merge",
                 base: "Main",
+                pr_files: Some(&["README.md"]),
             },
             true,
             false,
@@ -207,6 +307,7 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "pull_request",
                 git_ref: "refs/pull/9/merge",
                 base: "MAIN",
+                pr_files: Some(&["README.md"]),
             },
             true,
             false,
@@ -217,12 +318,16 @@ fn a_candidate_takes_the_train_gate_and_only_it() {
                 event: "push",
                 git_ref: "refs/heads/conary/trains",
                 base: "",
+                pr_files: Some(&[]),
             },
             true,
             false,
         ),
     ] {
-        let at = format!("{} {} {}", run.event, run.git_ref, run.base);
+        let at = format!(
+            "{} {} {} {:?}",
+            run.event, run.git_ref, run.base, run.pr_files
+        );
         assert_eq!(routes(&wf, &run, None), (takes_check, takes_train), "{at}");
     }
 }
@@ -236,19 +341,32 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
     assert_eq!(router["if"], "github.event.changes.base");
     router.as_mapping_mut().unwrap().remove("if");
     assert_eq!(router, caller["jobs"]["train-route"]);
-    for base in ["main", "Main", "MAIN", "release", "main2"] {
+    let shared = workflow(".github/workflows/flake-check.yml");
+    let s = Scratch::default();
+    for (base, pr_files) in [
+        ("main", &["crates/burrow-flake-check/src/whole.rs"][..]),
+        ("main", &[".github/workflows/flake-check.yml"][..]),
+        ("Main", &["README.md"][..]),
+        ("MAIN", &["README.md"][..]),
+        ("release", &["README.md"][..]),
+        ("main2", &["README.md"][..]),
+    ] {
         let run = Run {
             event: "pull_request",
             git_ref: "refs/pull/9/merge",
             base,
+            pr_files: Some(pr_files),
         };
-        let expected = (true, base == "main");
-        assert_eq!(routes(&caller, &run, None), expected, "{base}");
+        let edits_workflow = pr_files.iter().any(|p| {
+            *p == ".github/workflows/flake-check.yml" || p.starts_with(".github/flake-check/")
+        });
+        let expected = (base != "main" || edits_workflow, base == "main");
+        assert_eq!(routes(&caller, &run, None), expected, "{base} {pr_files:?}");
         for from in ["main", "Main", "MAIN", "release"] {
             assert_eq!(
                 routes(&retarget, &run, Some(from)),
                 expected,
-                "{from} -> {base}"
+                "{from} -> {base} {pr_files:?}"
             );
         }
         assert_eq!(
@@ -258,22 +376,20 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
         );
 
         // With the train selected, the shared workflow must give an exact
-        // default PR only negative/commit work. The check call keeps its
-        // existing gate, including on case variants and other bases. One
-        // call runs the negative on a head, never both (burrow#1209): the
-        // train's on a PR to main, the one it counts, and check's otherwise.
-        let shared = workflow(".github/workflows/flake-check.yml");
-        let s = Scratch::default();
+        // default PR only negative/commit work (and skip local `check` unless
+        // the PR edits flake-check.yml / .github/flake-check/**). One call
+        // runs the negative on a head, never both (burrow#1209): the train's
+        // on a PR to main, the one it counts, and check's otherwise.
         for (wf, from) in [(&caller, None), (&retarget, Some("release"))] {
             let ctx = routed(wf, &run, from);
             let mut negatives = vec![];
-            for name in ["check", "train"] {
-                if name == "train" && !expected.1 {
+            for (name, active) in [("check", expected.0), ("train", expected.1)] {
+                if !active {
                     continue;
                 }
                 let call = &wf["jobs"][name];
                 let negative = negative_input(&shared, call, &ctx);
-                let pr_gate = call["with"]["pr-gate"].as_bool().unwrap_or(true);
+                let pr_gate = pr_gate_input(call, &ctx);
                 let ran = s.bash(
                     script(step(&shared["jobs"]["lane"], "base")),
                     s.path(),
@@ -285,7 +401,7 @@ fn retargets_and_case_variants_keep_only_their_intended_work() {
                 );
                 assert_eq!(ran.code, 0, "{}", ran.said());
                 let lands = ran.outputs.trim() == "lands=true";
-                assert_eq!(lands, name == "train", "{name}, {base}");
+                assert_eq!(lands, name == "train", "{name}, {base}, {pr_files:?}");
                 let mut ctx = run.ctx();
                 ctx.extend([
                     ("cancelled()".into(), false.into()),
@@ -343,6 +459,10 @@ fn the_train_gate_is_the_whole_gate_from_mains_copy() {
     assert_eq!(
         check["with"]["negative"],
         "${{ needs.train-route.outputs.train != 'true' }}"
+    );
+    assert_eq!(
+        check["with"]["pr-gate"],
+        "${{ needs.train-route.outputs.pr-gate == 'true' }}"
     );
     assert!(train["with"].get("negative").is_none());
     assert_eq!(check["with"]["flaky"], true);
