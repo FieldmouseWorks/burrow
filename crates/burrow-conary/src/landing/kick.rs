@@ -8,8 +8,10 @@
 //! - settings must allow the repository (not paused);
 //! - `conary-flow` pause files (machine and repository) must be absent and readable.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use burrow_settings::landing::{Owner, Record};
 use burrow_settings::pipeline::{self, Layer};
@@ -18,6 +20,9 @@ use conary_github::events::Runtime;
 use serde::Deserialize;
 
 use crate::landing::watch::{self, WatchConfig};
+
+const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(300);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Configuration for `burrow-landing kick`.
 #[derive(Clone, Debug, Deserialize)]
@@ -57,32 +62,121 @@ pub enum Outcome {
 
 /// Kick `repo` via `cn flow kick`, then refresh watch projections on success.
 pub fn run(cfg: &KickConfig, repo_str: &str) -> Result<Outcome, String> {
-    run_with(cfg, repo_str, run_cn)
+    let deadline = Instant::now() + DEFAULT_LOCK_WAIT;
+    run_with_wait(cfg, repo_str, DEFAULT_LOCK_WAIT, |program, args| {
+        run_cn_retrying(cfg, repo_str, program, args, deadline)
+    })
 }
 
 /// Kick every active, unpaused `conaryd`-held repository via `cn flow kick`
 /// (used for stale-source recovery), refreshing watch projections only when
 /// every invoked flow pass succeeds.
 pub fn run_all(cfg: &KickConfig) -> Result<Outcome, String> {
-    run_all_with(cfg, run_cn)
+    let deadline = Instant::now() + DEFAULT_LOCK_WAIT;
+    run_all_with_wait(cfg, DEFAULT_LOCK_WAIT, |program, args| {
+        let repo_str = args.get(2).and_then(|s| s.to_str()).unwrap_or_default();
+        run_cn_retrying(cfg, repo_str, program, args, deadline)
+    })
 }
 
-fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
-    let status = Command::new(program)
+enum CnError {
+    LockBusy,
+    Other(String),
+}
+
+fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CnError> {
+    let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CnError::Other(format!("{}: {e}", program.display())))?;
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
+    if !stderr_buf.is_empty() {
+        eprint!("{stderr_buf}");
+    }
+    let status = child
+        .wait()
+        .map_err(|e| CnError::Other(format!("{}: {e}", program.display())))?;
     if status.success() {
         Ok(())
+    } else if stderr_buf.contains("lock acquisition failed")
+        || stderr_buf.contains("operation would block")
+    {
+        Err(CnError::LockBusy)
     } else {
-        Err(format!(
+        Err(CnError::Other(format!(
             "cn flow kick exited with {}",
             status
                 .code()
                 .map_or_else(|| "signal".to_owned(), |c| c.to_string())
-        ))
+        )))
+    }
+}
+
+fn run_cn_retrying(
+    cfg: &KickConfig,
+    repo_str: &str,
+    program: &Path,
+    args: &[std::ffi::OsString],
+    deadline: Instant,
+) -> Result<(), String> {
+    let repo: Repo = repo_str
+        .parse()
+        .map_err(|e| format!("{repo_str}: not a repository: {e}"))?;
+    loop {
+        match run_cn(program, args) {
+            Ok(()) => return Ok(()),
+            Err(CnError::LockBusy) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "{}: cn flow kick blocked on flow lock",
+                        repo.canonical()
+                    ));
+                }
+                std::thread::sleep(LOCK_POLL_INTERVAL.min(deadline - now));
+                wait_for_repo_lock(&cfg.watch.data, &repo, deadline)?;
+            }
+            Err(CnError::Other(e)) => return Err(e),
+        }
+    }
+}
+
+fn wait_for_repo_lock(data: &Path, repo: &Repo, deadline: Instant) -> Result<(), String> {
+    let lock_path = data.join("flow").join(repo.canonical()).join("lock");
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(format!(
+                            "{}: flow lock {} is still held",
+                            repo.canonical(),
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(LOCK_POLL_INTERVAL.min(deadline - now));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("{}: {e}", lock_path.display()));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+        }
     }
 }
 
@@ -90,6 +184,16 @@ fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
 pub fn run_with(
     cfg: &KickConfig,
     repo_str: &str,
+    invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    run_with_wait(cfg, repo_str, DEFAULT_LOCK_WAIT, invoke)
+}
+
+/// [`run_with`] with an explicit bound on waiting for a held repository lock.
+pub fn run_with_wait(
+    cfg: &KickConfig,
+    repo_str: &str,
+    lock_wait: Duration,
     invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
@@ -136,6 +240,8 @@ pub fn run_with(
         )));
     }
 
+    let deadline = Instant::now() + lock_wait;
+    wait_for_repo_lock(&cfg.watch.data, &repo, deadline)?;
     let args = build_kick_args(cfg, &repo)?;
     invoke(&cfg.cn, &args)?;
     // Refresh watch projections only after `cn flow kick` succeeds so a failed
@@ -147,6 +253,15 @@ pub fn run_with(
 /// [`run_all`] with an injected command runner for deterministic tests.
 pub fn run_all_with(
     cfg: &KickConfig,
+    invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    run_all_with_wait(cfg, DEFAULT_LOCK_WAIT, invoke)
+}
+
+/// [`run_all_with`] with an explicit bound on waiting for held repository locks.
+pub fn run_all_with_wait(
+    cfg: &KickConfig,
+    lock_wait: Duration,
     mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
@@ -171,6 +286,7 @@ pub fn run_all_with(
         )));
     }
 
+    let deadline = Instant::now() + lock_wait;
     let mut kicked = 0usize;
     let mut errors = Vec::new();
     for (repo_key, holding) in &record.repos {
@@ -190,7 +306,10 @@ pub fn run_all_with(
         {
             continue;
         }
-        match build_kick_args(cfg, &repo).and_then(|args| invoke(&cfg.cn, &args)) {
+        match wait_for_repo_lock(&cfg.watch.data, &repo, deadline)
+            .and_then(|()| build_kick_args(cfg, &repo))
+            .and_then(|args| invoke(&cfg.cn, &args))
+        {
             Ok(()) => kicked += 1,
             Err(e) => errors.push(format!("{repo_canon}: {e}")),
         }

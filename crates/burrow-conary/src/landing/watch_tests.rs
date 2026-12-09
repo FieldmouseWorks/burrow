@@ -1195,3 +1195,89 @@ fn per_repo_kick_honors_machine_pause_and_fails_closed_when_corrupt() {
     assert_eq!(outcome, Outcome::Kicked);
     assert_eq!(called, 1);
 }
+
+#[test]
+fn kick_waits_for_held_repo_flow_lock_before_invoking_cn() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    let repo_dir = fx.repo_dir("sam/app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let lock_path = repo_dir.join("lock");
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = held.unlock();
+        drop(held);
+    });
+
+    let mut called = 0usize;
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_program, _args| {
+        called += 1;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                Ok(())
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                Err("cn: lock acquisition failed because the operation would block".into())
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    })
+    .unwrap();
+    releaser.join().unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, 1);
+
+    // If the lock stays held past the bound, fail without invoking `cn`.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+    let mut called_when_held = 0usize;
+    let err = crate::landing::kick::run_with_wait(
+        &kick_cfg,
+        "sam/app",
+        std::time::Duration::from_millis(50),
+        |_, _| {
+            called_when_held += 1;
+            Ok(())
+        },
+    )
+    .expect_err("held lock past deadline must fail");
+    let _ = held.unlock();
+    assert!(err.contains("flow lock"), "{err}");
+    assert_eq!(called_when_held, 0);
+}
