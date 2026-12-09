@@ -13,12 +13,13 @@
 //! or answer otherwise.
 //!
 //! handing.rs is which PRs go to a job and which verdicts count, refreshes.rs
-//! the lock file refreshes, and passes.rs what a pass tells the owner and
-//! how it fails.
+//! the lock file refreshes, passes.rs what a pass tells the owner and how
+//! it fails, and paused.rs a repo the settings don't let move.
 
 mod conary;
 mod handing;
 mod passes;
+mod paused;
 mod refreshes;
 mod wakes;
 
@@ -177,6 +178,8 @@ struct Machine {
     landing: Option<PathBuf>,
     /// The flow's configurations directory, once there's one.
     flow: Option<PathBuf>,
+    /// burrow-settings' tracked file, once there's one.
+    settings: Option<PathBuf>,
     /// Longest Renovate run in seconds (`renovateRun`).
     renovate_run: u64,
     /// Configured lock-file refresh timing bounds (`lockWait`).
@@ -278,6 +281,7 @@ impl Machine {
             steward: None,
             landing: None,
             flow: None,
+            settings: None,
             renovate_run: 7200,
             lock_wait: json!({
                 "eventGap": 20,
@@ -399,6 +403,9 @@ impl Machine {
         }
         if let Some(flow) = &self.flow {
             config["flow"] = json!(flow);
+        }
+        if let Some(settings) = &self.settings {
+            config["settings"] = json!(settings);
         }
         // The pipeline at `jobs`, unless a test set it first.
         if !self.path("pipeline.json").exists() {
