@@ -1,8 +1,8 @@
 //! The shared CI's Stage 2 gate steps (`plan` -> build-only `leg` -> `gate`
 //! join, and single-job `check` for machine runners): nix evaluates test
 //! flakes for real, in a store of its own, with stand-ins for `nix build`.
-//! Each derivation gets a nix process of its own and stays a GC root until
-//! it's built, only the checks are built, every output is checked as nix
+//! The derivations are evaluated a batch to a nix process, each stays a GC
+//! root until it's built, only the checks are built, every output is checked as nix
 //! flake check checks it, a failed evaluation or build fails the gate, every
 //! evaluation reads one snapshot of the checkout, and a flake with an output
 //! the planner doesn't check, or with a nixConfig, is refused rather than
@@ -62,12 +62,54 @@ struct Ran {
 }
 
 impl Ran {
-    fn entries(&self) -> Vec<&str> {
-        self.calls
+    /// The entries each nix that evaluated outputs took, as `0 1 2`.
+    fn batches(&self) -> Vec<&str> {
+        batches(&self.calls)
+    }
+
+    /// Every evaluation of an output, as `eval entry N`: one for each entry
+    /// of each batch, however many a nix took.
+    fn entries(&self) -> Vec<String> {
+        self.batches()
             .iter()
-            .map(String::as_str)
-            .filter(|c| c.starts_with("eval entry "))
+            .flat_map(|b| b.split(' ').map(|n| format!("eval entry {n}")))
             .collect()
+    }
+
+    /// Each output evaluated, once, as `eval entry N`, in order.
+    fn evaluated(&self) -> Vec<String> {
+        let mut each = self.entries();
+        each.sort();
+        each.dedup();
+        each
+    }
+
+    /// Whether the `n` outputs were evaluated as the planner splits a batch
+    /// that fails: all of them in one nix first, then only the halves of
+    /// one that failed (`src/planner/batch.rs`), none twice.
+    fn split_from_one(&self, n: usize) -> bool {
+        fn halves(r: std::ops::Range<usize>, tree: &mut Vec<String>) {
+            tree.push(
+                r.clone()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            if r.len() > 1 {
+                let mid = r.start + r.len() / 2;
+                halves(r.start..mid, tree);
+                halves(mid..r.end, tree);
+            }
+        }
+        let mut tree = Vec::new();
+        halves(0..n, &mut tree);
+        let ran = self.batches();
+        let mut once = ran.clone();
+        once.sort_unstable();
+        once.dedup();
+        ran.first() == Some(&tree[0].as_str())
+            && once.len() == ran.len()
+            && ran.iter().all(|b| tree.iter().any(|t| t == b))
     }
 
     fn builds(&self) -> Vec<&str> {
@@ -225,12 +267,12 @@ impl Gate {
         if .structuredAttrs then .env.__json = (.structuredAttrs | tojson) | del(.structuredAttrs) else . end))'
       exit
     fi ;;
-  # Each evaluation apart, logged as the plan or the entry it evaluates.
+  # Each evaluation, logged as the plan or the entries it evaluates.
   eval)
     what=
     for a in "$@"; do
       case $a in
-        *"; entry = "*) n=${{a##*entry = }}; what="entry ${{n%%;*}}" ;;
+        *"; indices = [ "*) n=${{a##*'indices = [ '}}; what="entries ${{n%%' ];'*}}" ;;
         *'{{ system = "'*) what=plan ;;
       esac
     done
@@ -252,10 +294,10 @@ impl Gate {
       echo '@nix {{"action":"msg","column":null,"file":null,"level":0,"line":null,"msg":"\u001b[31;1merror:\u001b[0m\n       … while calling the '"'"'derivationStrict'"'"' builtin\n         at «nix-internal»/derivation-internal.nix:37:12:\n\n       \u001b[31;1merror:\u001b[0m cannot connect to socket at '"'"'/nix/var/nix/daemon-socket/socket'"'"': Connection refused"}}' >&2
       exit 1 ;; esac
     # The checkout edited once the plan is made, if asked.
-    [ -z "$EDIT" ] || [ "$what" != "entry 0" ] || cp -- "$EDIT" "$EDIT_TO"
-    # How many entries are being evaluated at once, each held a second, if
+    [ -z "$EDIT" ] || case $what in "entries 0" | "entries 0 "*) cp -- "$EDIT" "$EDIT_TO" ;; esac
+    # How many evaluations of entries run at once, each held a second, if
     # asked: one line each, as it starts.
-    if [ -n "$EVAL_OVERLAP" ] && [ "${{what#entry }}" != "$what" ]; then
+    if [ -n "$EVAL_OVERLAP" ] && [ "${{what#entries }}" != "$what" ]; then
       mkdir -p "$NIX_LOG.running"
       : > "$NIX_LOG.running/$$"
       ls "$NIX_LOG.running" | wc -l >> "$NIX_LOG.overlap"
@@ -493,6 +535,15 @@ exec {real_bin}/nix-store "$@"
     fn apart(&self, dir: &Path) -> Ran {
         self.run(dir, Run::default())
     }
+}
+
+/// The entries each nix that evaluated outputs took, as `0 1 2`, from
+/// nix's calls.
+fn batches(calls: &[String]) -> Vec<&str> {
+    calls
+        .iter()
+        .filter_map(|c| c.strip_prefix("eval entries "))
+        .collect()
 }
 
 /// A log's lines, none if it isn't there.

@@ -163,6 +163,49 @@ fn a_test_the_check_cant_evaluate_without_counts_as_read() {
     );
 }
 
+/// The checks with no testFiles are probed together: in the tree without
+/// each new test, one nix evaluates all of them rather than one nix each,
+/// and what each reads is what it was apart. Here t (its tests directory)
+/// and fromtests (tests/new.txt, through tests/check.nix) both read the new
+/// test.
+#[test]
+fn checks_with_no_testfiles_are_probed_in_one_evaluation() {
+    let r = Repo::holding(
+        "{ }",
+        &[(
+            "tests/check.nix",
+            "{ drv }: drv \"fromtests\" (if builtins.pathExists ./new.txt then [ ./new.txt ] else [ ])\n",
+        )],
+    );
+    let head = r.pr(
+        "both",
+        &[("lib.txt", Some("2\n")), ("tests/new.txt", Some("x\n"))],
+    );
+    // nix, logging each evaluation in a tree without one of the new tests.
+    let (wrap, log) = (r.g.s.join("probes"), r.g.s.join("probes.log"));
+    std::fs::create_dir_all(&wrap).unwrap();
+    crate::harness::executable(
+        &wrap.join("nix"),
+        &format!(
+            "if [ \"$1\" = eval ]; then\n  case \"$*\" in */one/*) echo \"$*\" >> '{}' ;; esac\nfi\nexec '{}' \"$@\"\n",
+            log.display(),
+            r.g.s.join("bin/nix").display()
+        ),
+    );
+    let path = format!("{}:{}", wrap.display(), r.g.s.path_var());
+    let ran = r.run_with(&head, "", &[("PATH", &path)]);
+    assert_eq!(ran.code, 1, "{}", ran.out);
+    assert_eq!(ran.result(), "pass", "{}", ran.out);
+    assert_eq!(ran.list("checks"), ["fromtests", "t"], "{}", ran.out);
+    assert!(ran.list("unrun").is_empty(), "{}", ran.out);
+    let probes = super::lines(&log);
+    assert_eq!(probes.len(), 1, "{probes:?}");
+    assert!(
+        probes[0].contains(r#""fromtests".drvPath)"#) && probes[0].contains(r#""t".drvPath)"#),
+        "{probes:?}"
+    );
+}
+
 /// A probe that fails for anything but its own expression (killed, here)
 /// says nothing of what the check reads: it can't tell, rather than count
 /// the unread test as read.

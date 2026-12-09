@@ -6,16 +6,17 @@ pub const PLAN: &str = r#"# The gate's plan, which gate.rs splices into each eva
 # check, a checkout with uncommitted changes included). With no
 # entry, the plan: the outputs it can't check or doesn't know, and
 # each derivation it evaluates, whether it's a check and whether
-# it's a NixOS system. With an entry's index, that one: for a NixOS
-# system nothing, once its toplevel is a derivation; for the rest
-# its derivation's path, once it's a derivation as nix flake check
-# reads one (a name that's a string without context) with a drvPath
-# that's a store derivation's path. With builds, every check to
+# it's a NixOS system. With entries' indices, a list of those, in
+# order, from one evaluation: for a NixOS system nothing, once its
+# toplevel is a derivation; for the rest its derivation's path, once
+# it's a derivation as nix flake check reads one (a name that's a
+# string without context) with a drvPath that's a store derivation's
+# path. With builds, every check to
 # build but those in skip, as a list: in an attrset nix-instantiate
 # passes over any name that isn't an identifier, a.b or "sp ace",
 # without a word.
 
-{ system, entry ? null, builds ? false, skip ? "" }: outputs:
+{ system, indices ? null, builds ? false, skip ? "" }: outputs:
 let
   known = [ "checks" "packages" "devShells" "formatter" "nixosConfigurations" "legacyPackages" "nixosModules" "templates" ];
   # What nix flake check checks that this doesn't.
@@ -94,7 +95,7 @@ let
 in
 if builds then
   map (e: builtins.foldl' (v: n: v.${n}) outputs e.path) (builtins.filter build entries)
-else if entry == null then
+else if indices == null then
   # legacyPackages has only its system names checked.
   builtins.deepSeq [ (here "legacyPackages" (_: [ ])) forced modules templates ] {
     other = builtins.filter (n: builtins.elem n refused) names;
@@ -102,11 +103,14 @@ else if entry == null then
     entries = map (e: { inherit (e) what; check = e.check or false; name = e.n or null; nixos = e.nixos or false; }) entries;
   }
 else
-  let
-    e = builtins.elemAt entries entry;
-    v = builtins.foldl' (v: n: v.${n}) outputs e.path;
-  in
-  if e.nixos or false then
-    (if isDerivation v then { } else throw "'config.system.build.toplevel' of ${e.what} is not a derivation")
-  else { drv = drvPath e v; }
+  map
+    (i:
+      let
+        e = builtins.elemAt entries i;
+        v = builtins.foldl' (v: n: v.${n}) outputs e.path;
+      in
+      if e.nixos or false then
+        (if isDerivation v then { } else throw "'config.system.build.toplevel' of ${e.what} is not a derivation")
+      else { drv = drvPath e v; })
+    indices
 "#;

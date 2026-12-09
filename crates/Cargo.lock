@@ -582,6 +582,7 @@ dependencies = [
  "sha2",
  "syn 3.0.10",
  "tempfile",
+ "ureq",
  "yaml_serde",
 ]
 

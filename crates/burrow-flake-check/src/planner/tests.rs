@@ -3,11 +3,15 @@ use super::graph::{
     parse_dry_run,
 };
 use super::nix::{
-    is_missing_path_error, local_query_candidates, parse_narinfo_provenance,
+    Provenance, is_missing_path_error, local_query_candidates, parse_narinfo_provenance,
     parse_path_info_present, parse_provenance_json, query_path_info_with, store_path_hash,
 };
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, BufReader};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn drv(name: &str) -> String {
     format!("/nix/store/{:0>32}-{name}.drv", name.len())
@@ -792,4 +796,127 @@ fn no_shared_cold_assigns_every_build_check_to_a_leg() {
     assert!(!opts.share_cold);
     let default_opts = parse_args(&[], |_| None).unwrap().unwrap();
     assert!(default_opts.share_cold);
+}
+
+/// A build store over HTTP that keeps each connection open for the next
+/// request, as an HTTP/1.1 server does: its URL, and how many connections
+/// it took and requests it answered.
+struct KeepAliveStore {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+}
+
+fn serve(conn: TcpStream, files: &BTreeMap<String, String>, requests: &AtomicUsize) {
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    let mut conn = conn;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) <= 2 {
+                break;
+            }
+        }
+        requests.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = match path.strip_prefix("/store/").and_then(|f| files.get(f)) {
+            Some(body) => ("200 OK", body.as_str()),
+            None => ("404 Not Found", "no such file"),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        if conn.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+fn keep_alive_store(files: BTreeMap<String, String>) -> KeepAliveStore {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/store", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (took, answered) = (connections.clone(), requests.clone());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { return };
+            took.fetch_add(1, Ordering::SeqCst);
+            let (files, answered) = (files.clone(), answered.clone());
+            std::thread::spawn(move || serve(conn, &files, &answered));
+        }
+    });
+    KeepAliveStore {
+        url,
+        connections,
+        requests,
+    }
+}
+
+/// Provenance asks an HTTP build store about every path through one agent:
+/// one connection for every file it asks for, kept open between them, where
+/// a curl for each file opened one each. A path with no provenance file
+/// falls back to its narinfo, and one with neither, or a 404, has none.
+#[test]
+fn provenance_asks_every_path_over_one_connection() {
+    let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    let files = BTreeMap::from([
+        (
+            format!("{a}.provenance.json"),
+            r#"{"run": "https://github.com/o/r/actions/runs/1"}"#.to_owned(),
+        ),
+        (
+            format!("{b}.narinfo"),
+            format!("StorePath: /nix/store/{b}-b\nBuiltBy: run-b\n"),
+        ),
+    ]);
+    let store = keep_alive_store(files);
+    // The URL as a caller gives it: its query and trailing slash aren't the
+    // files' path.
+    let p = Provenance::new(&format!("{}/?priority=40", store.url));
+    assert_eq!(
+        p.query(&format!("/nix/store/{a}-a")).as_deref(),
+        Some("https://github.com/o/r/actions/runs/1")
+    );
+    assert_eq!(
+        p.query(&format!("/nix/store/{b}-b")).as_deref(),
+        Some("run-b")
+    );
+    assert_eq!(p.query(&format!("/nix/store/{c}-c")), None);
+    assert_eq!(p.query("/nix/store/not-a-store-path"), None);
+    // a's provenance file; b's and its narinfo; c's two 404s.
+    assert_eq!(store.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(store.connections.load(Ordering::SeqCst), 1);
+}
+
+/// A `file://` store's metadata is read from its directory, and an
+/// unreachable store has none.
+#[test]
+fn provenance_reads_a_file_store_and_tolerates_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = "d".repeat(32);
+    fs::write(
+        dir.path().join(format!("{h}.narinfo")),
+        "StorePath: /nix/store/x\nBurrow-Run: run-d\n",
+    )
+    .unwrap();
+    let p = Provenance::new(&format!("file://{}/", dir.path().display()));
+    assert_eq!(
+        p.query(&format!("/nix/store/{h}-d")).as_deref(),
+        Some("run-d")
+    );
+    assert_eq!(p.query(&format!("/nix/store/{}-e", "e".repeat(32))), None);
+    // Nothing listens on a port just freed.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let gone = Provenance::new(&format!("http://127.0.0.1:{port}"));
+    assert_eq!(gone.query(&format!("/nix/store/{h}-d")), None);
 }

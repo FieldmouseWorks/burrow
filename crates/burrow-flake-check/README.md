@@ -6,9 +6,15 @@ build scheduling, checkout snapshots, result assembly, and negative
 classification. The workflow's `.github/flake-check/*.sh` files only bootstrap
 it. `plan.rs` owns the Nix expression used to plan and evaluate outputs.
 
-The runner uses `serde` and `serde_json` for JSON, and invokes git, Nix and,
-where installed, heavy. Each evaluation
-has its own Nix process; evaluations finish and derivations are rooted before
+The runner uses `serde` and `serde_json` for JSON and `ureq` to read a build
+store's metadata over HTTP (one agent, whose connections every file shares),
+and invokes git, Nix and, where installed, heavy. The planner evaluates the
+outputs in batches, up to 8 to a Nix process (`BURROW_EVAL_BATCH`, 1 for
+each apart, `src/planner/batch.rs`), so a flake's source and inputs are
+evaluated once a batch rather than once an output; a batch that fails as a
+whole (an output that throws, a kill, a memory stop) is split in two until
+what fails is alone, and keeps its own error, as it had evaluated apart.
+Evaluations finish and derivations are rooted before
 builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory.rs`
 says what burrow's take), so it watches the room left, starts none while
@@ -20,7 +26,10 @@ the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
 every check where that evaluation fails as a whole, is evaluated apart as
 above. A batch of that evaluation that runs short of memory is split in
 two, and the negative tree is evaluated in the batches the base's ended in,
-rather than running short again where the base did (#1730).
+rather than running short again where the base did (#1730). To tell which
+new tests a check with no `testFiles` reads, it's evaluated in the tree
+without each one, the checks of each such tree in batches as the planner's
+outputs are (`src/coverage.rs`).
 A negative evaluation
 failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
 That store gets each input that can be fetched, one by one, so an unrelated
@@ -315,11 +324,12 @@ it on with the workflow's two inputs.
 and the store (the local store and an optional configured build store), usable
 without GitHub or workflow YAML:
 
-- Evaluates every flake output once under `eval-apart` isolation and
-  `memory.rs` memory budgeting, recording per-output (`outputs[].eval_ms`,
-  `checks[].eval_ms`) and total `plan` evaluation time (`timing.eval_ms`,
-  `timing.discovery_ms`, `timing.store_query_ms`) separately from build time
-  and runner queue wait.
+- Evaluates every flake output once, in batches, under `memory.rs` memory
+  budgeting, recording per-output (`outputs[].eval_ms`, `checks[].eval_ms`:
+  each output's even share of its batch's time) and total `plan` evaluation
+  time (`timing.eval_ms`, `timing.discovery_ms`, `timing.store_query_ms`)
+  separately from build time and runner queue wait. Each batch's derivations
+  are rooted and checked in the store together.
 - Queries the local store, the configured build store (`--build-store` /
   `BUILDS_SUBSTITUTER` / `BUILDS`), and active substituters to classify every
   check as `cached` (with `cache_source` and optional `built_by` run metadata

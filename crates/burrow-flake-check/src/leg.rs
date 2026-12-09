@@ -4,6 +4,7 @@
 //! slots, `flaky` retries/reporting, `max-silent-time`, and deadlines), and
 //! writes a leg result record (`burrow-flake-leg/v1`) and leg log.
 use super::*;
+use crate::builds::flags::{CommonBuildFlags, parse_u32_pos};
 use crate::planner::{CheckStatus, GatePlan, PlannedCheck, PlannedLeg};
 use crate::result::{
     DiskSpace, GateVerdict, LEG_CONTRACT, LegCheckOutcome, LegCheckResult, LegResult, parse_u64,
@@ -697,17 +698,6 @@ fn settle_leg_status(
     }
 }
 
-fn parse_u32_pos(raw: &str, name: &str) -> Result<u32> {
-    let v = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| err(format!("{name}: {raw:?} is not a positive integer")))?;
-    if v == 0 {
-        return Err(err(format!("{name} must be at least 1")));
-    }
-    Ok(v)
-}
-
 #[derive(Default)]
 struct LegCliFlags {
     plan: Option<PathBuf>,
@@ -717,12 +707,8 @@ struct LegCliFlags {
     out: Option<PathBuf>,
     log: Option<PathBuf>,
     tree: Option<String>,
-    build_store: Option<String>,
-    build_store_key: Option<String>,
     queue_wait_ms: Option<u64>,
-    max_silent_time: Option<u32>,
-    build_timeout: Option<u32>,
-    run_timeout: Option<u32>,
+    build: CommonBuildFlags,
     flaky_expired: Option<PathBuf>,
     flaky_report: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
@@ -741,6 +727,10 @@ fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
                 .cloned()
                 .ok_or_else(|| err(format!("{flag} requires a value")))
         };
+        if f.build.take(flag, || next(&mut i))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(None),
             "--plan" => f.plan = Some(PathBuf::from(next(&mut i)?)),
@@ -752,25 +742,8 @@ fn parse_leg_flags(args: &[String]) -> Result<Option<LegCliFlags>> {
             "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
             "--log" => f.log = Some(PathBuf::from(next(&mut i)?)),
             "--tree" => f.tree = Some(next(&mut i)?),
-            "--build-store" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
-            }
-            "--build-store-key" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
-            }
             "--queue-wait-ms" => {
                 f.queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--queue-wait-ms")?)
-            }
-            "--max-silent-time" => {
-                f.max_silent_time = Some(parse_u32_pos(&next(&mut i)?, "--max-silent-time")?)
-            }
-            "--build-timeout" => {
-                f.build_timeout = Some(parse_u32_pos(&next(&mut i)?, "--build-timeout")?)
-            }
-            "--run-timeout" => {
-                f.run_timeout = Some(parse_u32_pos(&next(&mut i)?, "--run-timeout")?)
             }
             "--flaky-expired" => f.flaky_expired = Some(PathBuf::from(next(&mut i)?)),
             "--flaky-report" => f.flaky_report = Some(PathBuf::from(next(&mut i)?)),
@@ -816,13 +789,7 @@ where
             None => None,
         },
     };
-    let build_timeout = match f.build_timeout {
-        Some(v) => Some(v),
-        None => match non_empty(env_var("BURROW_BUILD_TIMEOUT")) {
-            Some(raw) => Some(parse_u32_pos(&raw, "BURROW_BUILD_TIMEOUT")?),
-            None => None,
-        },
-    };
+    let build_timeout = f.build.build_seconds(&mut env_var)?;
     Ok(Some(LegOptions {
         plan,
         plan_digest,
@@ -831,12 +798,12 @@ where
         out: f.out,
         log: f.log,
         tree: f.tree,
-        build_store: f.build_store,
-        build_store_key: f.build_store_key,
+        max_silent_time: f.build.silent_seconds(),
+        run_timeout: f.build.run_seconds(),
+        build_store: f.build.build_store,
+        build_store_key: f.build.build_store_key,
         queue_wait_ms,
-        max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
         build_timeout,
-        run_timeout: f.run_timeout.unwrap_or(RUN_SECONDS),
         run_timeout_duration: None,
         flaky_expired: f.flaky_expired,
         flaky_report: f.flaky_report,
