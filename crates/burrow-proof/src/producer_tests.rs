@@ -3453,3 +3453,17 @@ fn conflicting_replay_retains_adopted_run_when_withdraw_fails() {
 
 #[path = "work_tests.rs"]
 mod work_tests;
+
+#[test]
+fn named_accepts_dot_prefixed_repo_names_and_rejects_dot_traversal() {
+    assert!(crate::producer::named("fieldmouseworks/.github"));
+    assert!(crate::producer::named("acme/.dotfiles"));
+    assert!(!crate::producer::named("acme/."));
+    assert!(!crate::producer::named("acme/.."));
+    assert!(!crate::producer::named("./repo"));
+    assert!(!crate::producer::named("../repo"));
+    assert!(!crate::producer::named(".acme/repo"));
+    assert!(!crate::producer::named("acme/sub/repo"));
+    assert!(!crate::producer::named("acme/"));
+    assert!(!crate::producer::named("/repo"));
+}

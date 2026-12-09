@@ -951,3 +951,23 @@ fn an_abandoned_judgment_publishes_nothing_and_starts_no_run() {
     assert!(w.posted().is_empty());
     assert!(w.with(|p| p.runs.is_empty()));
 }
+
+#[test]
+fn named_accepts_dot_prefixed_repo_names_and_rejects_dot_traversal() {
+    assert!(crate::named("fieldmouseworks/.github"));
+    assert!(crate::named("acme/.dotfiles"));
+    assert!(!crate::named("acme/."));
+    assert!(!crate::named("acme/.."));
+    assert!(!crate::named("./repo"));
+    assert!(!crate::named("../repo"));
+    assert!(!crate::named(".acme/repo"));
+    assert!(!crate::named("acme/sub/repo"));
+    assert!(!crate::named("acme/"));
+    assert!(!crate::named("/repo"));
+
+    let mut req = judge_request(&world(), vec![Trigger::Asked]);
+    if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
+        *repo = "fieldmouseworks/.github".into();
+    }
+    assert!(crate::held(&req).is_ok(), "{:?}", crate::held(&req));
+}

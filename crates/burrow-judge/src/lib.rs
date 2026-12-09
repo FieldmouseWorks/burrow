@@ -241,14 +241,14 @@ pub(crate) fn id(s: &str) -> bool {
 
 /// Whether `repo` is OWNER/NAME.
 pub(crate) fn named(repo: &str) -> bool {
-    let plain = |s: &str| {
+    let chars = |s: &str| {
         !s.is_empty()
-            && !s.starts_with('.')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    repo.split_once('/')
-        .is_some_and(|(owner, name)| plain(owner) && plain(name))
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        chars(owner) && !owner.starts_with('.') && chars(name) && name != "." && name != ".."
+    })
 }
 
 /// What a judge request names, held to its form: a repo, a PR, a full

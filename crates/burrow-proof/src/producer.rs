@@ -823,15 +823,15 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
 }
 
 /// OWNER/REPO, as GitHub names them.
-fn named(repo: &str) -> bool {
-    let mut parts = repo.split('/');
-    let plain = |p: &str| {
+pub(crate) fn named(repo: &str) -> bool {
+    let chars = |p: &str| {
         !p.is_empty()
-            && !p.starts_with('.')
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(r), None) if plain(o) && plain(r))
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        chars(owner) && !owner.starts_with('.') && chars(name) && name != "." && name != ".."
+    })
 }
 
 /// A commit's or tree's full id, as git writes it.
