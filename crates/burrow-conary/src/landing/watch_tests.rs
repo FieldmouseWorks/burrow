@@ -1378,25 +1378,25 @@ fn run_all_keeps_watch_at_unchanged_when_any_repo_is_lock_busy() {
 #[test]
 fn run_cn_classifies_would_block_separately_from_other_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let fake_cn = dir.path().join("fake-cn.sh");
-    fs::write(
-        &fake_cn,
+    let lock_cn = dir.path().join("fake-cn-lock.sh");
+    burrow_test::executable(
+        &lock_cn,
         "#!/bin/sh\necho 'cn: lock acquisition failed because the operation would block' >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_cn, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     assert_eq!(
-        crate::landing::kick::run_cn(&fake_cn, &[]).unwrap(),
+        crate::landing::kick::run_cn(&lock_cn, &[]).unwrap(),
         CnOutcome::LockBusy
     );
 
-    fs::write(&fake_cn, "#!/bin/sh\necho 'cn: bad config' >&2\nexit 1\n").unwrap();
-    let cn_err = crate::landing::kick::run_cn(&fake_cn, &[]).expect_err("non-lock error must fail");
+    let err_cn = dir.path().join("fake-cn-err.sh");
+    burrow_test::executable(&err_cn, "#!/bin/sh\necho 'cn: bad config' >&2\nexit 1\n");
+    let cn_err = crate::landing::kick::run_cn(&err_cn, &[]).expect_err("non-lock error must fail");
     assert!(cn_err.contains("exited with 1"), "{cn_err}");
 
-    fs::write(&fake_cn, "#!/bin/sh\nexit 0\n").unwrap();
+    let ok_cn = dir.path().join("fake-cn-ok.sh");
+    burrow_test::executable(&ok_cn, "#!/bin/sh\nexit 0\n");
     assert_eq!(
-        crate::landing::kick::run_cn(&fake_cn, &[]).unwrap(),
+        crate::landing::kick::run_cn(&ok_cn, &[]).unwrap(),
         CnOutcome::Kicked
     );
 }
