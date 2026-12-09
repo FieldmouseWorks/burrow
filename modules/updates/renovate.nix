@@ -102,6 +102,7 @@ let
     state = "${stateDir}/renovate-sweep";
     projects = config.burrow.projectsDir;
     owner = config.burrow.owner;
+    inherit (rcfg) owners;
     inherit settled;
     # Nothing writes the steward's repos.json now it's gone (burrow#1310):
     # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.

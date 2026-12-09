@@ -107,7 +107,7 @@ const STAND_INS: [(&str, &str); 4] = [
 fi
 echo "gh $*" >>"$FAKE/log"
 case "$1 $2" in
-  "pr list") [ ! -e "$FAKE/list-fails" ] || { echo []; exit 1; }; cat "$FAKE/prs-$(echo "$4" | tr / _)" 2>/dev/null || cat "$FAKE/prs" 2>/dev/null || echo [] ;;
+  "pr list") [ ! -e "$FAKE/list-fails" ] && [ ! -e "$FAKE/list-fails-$(echo "$4" | tr / _)" ] || { echo []; exit 1; }; cat "$FAKE/prs-$(echo "$4" | tr / _)" 2>/dev/null || cat "$FAKE/prs" 2>/dev/null || echo [] ;;
   "pr view")
     if [ "$(cat "$FAKE/gh-blocks" 2>/dev/null)" = "$3" ] && mv "$FAKE/gh-blocks" "$FAKE/gh-blocked" 2>/dev/null; then
       while [ ! -e "$FAKE/gh-go" ]; do sleep 0.05; done
@@ -167,6 +167,8 @@ struct Machine {
     root: PathBuf,
     /// The machine's own App, as its name and its bot's login.
     app: Option<(&'static str, &'static str)>,
+    /// Owners the sweep covers (`owners`), empty for any.
+    owners: Vec<&'static str>,
     /// Renovate's own bot, as REST spells it, when it acts as an App.
     renovate: Option<&'static str>,
     /// The steward's repos.json, once there's one.
@@ -271,6 +273,7 @@ impl Machine {
             _dir: dir,
             root,
             app: None,
+            owners: Vec::new(),
             renovate: None,
             steward: None,
             landing: None,
@@ -381,7 +384,7 @@ impl Machine {
             .map(|(name, bot)| json!({"name": name, "bot": bot}));
         let mut config = json!({
             "name": "renovate-sweep", "state": self.path("state"), "projects": self.path("projects"),
-            "owner": "Sam", "settled": "review-settled", "steward": self.steward, "app": app,
+            "owner": "Sam", "owners": self.owners, "settled": "review-settled", "steward": self.steward, "app": app,
             "renovate": self.renovate,
             "renovateRun": self.renovate_run, "lockWait": self.lock_wait,
             "held": ["hold", "needs-owner"],

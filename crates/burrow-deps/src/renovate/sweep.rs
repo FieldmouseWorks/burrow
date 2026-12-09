@@ -163,7 +163,7 @@ impl Config {
                 Some((project, repo))
             })
             .collect();
-        for (project, repo) in visits::visits(clones, only) {
+        for (project, repo) in visits::visits(clones, &self.owners, only) {
             self.repo(&project, &repo, &who, &steward, &mut pass);
         }
         // The notices list every repo's: one repo's pass leaves them be.
