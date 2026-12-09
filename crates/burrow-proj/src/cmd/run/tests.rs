@@ -1187,16 +1187,23 @@ fn a_key_taken_with_no_start_kept_is_joined_by_none() {
 
 #[test]
 fn join_existing_checks_held_key_before_creating_temp_job_dir() {
-    use std::os::unix::fs::PermissionsExt;
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use std::mem::MaybeUninit;
+
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg = keyed_active(tmp.path());
     std::fs::create_dir_all(tmp.path().join("projects/p")).unwrap();
     hold(tmp.path(), "k", "p-1", true);
-    // Pre-create .keys/.locks so key_lock can open its lock file while jobs/
-    // itself is read-only: any attempt to create a temp job dir in jobs/ fails
-    // with PermissionDenied.
-    std::fs::create_dir_all(cfg.jobs.join(".keys/.locks")).unwrap();
-    std::fs::set_permissions(&cfg.jobs, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Watch jobs/ for any created or removed entries: --join must resolve
+    // via the held key before creating or deleting a temporary job dir.
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
+    inotify::add_watch(
+        &fd,
+        &cfg.jobs,
+        WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_TO | WatchFlags::MOVED_FROM,
+    )
+    .unwrap();
 
     let joining = New {
         key: Some("k".into()),
@@ -1214,9 +1221,6 @@ fn join_existing_checks_held_key_before_creating_temp_job_dir() {
         "task",
     );
 
-    // Restore permissions before asserting so TempDir always cleans up.
-    std::fs::set_permissions(&cfg.jobs, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     assert_eq!(joined.unwrap(), "p-1");
     let err = mismatched.unwrap_err();
     assert!(
@@ -1225,6 +1229,23 @@ fn join_existing_checks_held_key_before_creating_temp_job_dir() {
             .is_some_and(|s| s.contains("started otherwise")),
         "{:?}",
         err.say
+    );
+
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut events = inotify::Reader::new(&fd, &mut buf);
+    assert_eq!(
+        events.next().unwrap_err(),
+        rustix::io::Errno::AGAIN,
+        "join_existing must not create or delete any temporary job dir in jobs/"
+    );
+
+    // Sanity check that the watch catches directory creation/removal in jobs/.
+    let probe = cfg.jobs.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::remove_dir(&probe).unwrap();
+    assert!(
+        events.next().is_ok(),
+        "inotify watch should observe entries created in jobs/"
     );
 }
 
