@@ -9,10 +9,10 @@
 # identity identical to the candidate that just landed so gate-reuse hits
 # (Conary#388). A PR to main gets its negative run (`train / negative`) from
 # `train`, and runs `check` (with pr-gate on) only when it edits
-# `.github/workflows/flake-check.yml` or `.github/flake-check/**` (or when
-# changed files can't be read, failing closed); other PRs to main skip the
-# redundant local gate (`pr-gate: false`). The train asks for `train / check`,
-# and `train / negative`.
+# `.github/workflows/flake-check.yml`, `.github/flake-check/**`, or
+# `.github/actions/flaky/**` (or when changed files can't be read, failing
+# closed); other PRs to main skip the redundant local gate (`pr-gate: false`).
+# The train asks for `train / check`, and `train / negative`.
 # No call skips a check (build-skip): the train counts no result that skipped
 # one. The agents test, which boots microVMs no hosted runner can, isn't a
 # check but a proof (flake.nix, legacyPackages.SYSTEM.proofs.agents), which
@@ -34,7 +34,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   # Non-train pushes, PRs to non-default branches, and PRs to main that edit
-  # flake-check.yml or .github/flake-check/** (testing this checkout's copy).
+  # flake-check.yml, .github/flake-check/**, or .github/actions/flaky/**
+  # (testing this checkout's copy).
   check:
     if: needs.train-route.outputs.train != 'true' || needs.train-route.outputs.pr-gate == 'true'
     # One negative run a head: on a PR to main, `train`'s from main's copy,
@@ -117,7 +118,7 @@ jobs:
             else
               while IFS= read -r path; do
                 case "$path" in
-                  .github/workflows/flake-check.yml | .github/flake-check/*)
+                  .github/workflows/flake-check.yml | .github/flake-check/* | .github/actions/flaky/*)
                     pr_gate=true
                     break
                     ;;

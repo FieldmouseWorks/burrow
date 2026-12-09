@@ -85,7 +85,7 @@ jobs:
             else
               while IFS= read -r path; do
                 case "$path" in
-                  .github/workflows/flake-check.yml | .github/flake-check/*)
+                  .github/workflows/flake-check.yml | .github/flake-check/* | .github/actions/flaky/*)
                     pr_gate=true
                     break
                     ;;
