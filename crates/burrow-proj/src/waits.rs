@@ -82,6 +82,7 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
     let (since, due, phase) = match f.state.as_str() {
         _ if !matches!(f.state.as_str(), "queued" | "running")
             && !f.stopped
+            && !crate::budget::is_capped_outcome(&f.state)
             && let Some((since, reset)) = f.quota_reset =>
         {
             kick = Some(crate::watch::kick_for(crate::github_quota::LIMIT));
@@ -147,7 +148,7 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
             None => return None,
         },
         state => {
-            if f.stopped || f.owned {
+            if f.stopped || f.owned || crate::budget::is_capped_outcome(state) {
                 return None;
             }
             if state != "done" {

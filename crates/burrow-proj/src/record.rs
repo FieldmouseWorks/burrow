@@ -389,6 +389,9 @@ fn next(stage: &Stage, wait: &[Wait], facts: Option<&Facts>) -> String {
         (_, Some(f)) if f.stopped => "nothing: proj stop ended it".into(),
         (_, Some(f)) if f.owned => "its starter acts on how its turn ended".into(),
         (Stage::Ended(how), _) if how == "done" => "nothing: it's done".into(),
+        (Stage::Ended(how), _) if crate::budget::is_capped_outcome(how) => {
+            "nothing: budget cap stopped it".into()
+        }
         (_, None) => "nothing until its first turn is started".into(),
         _ => "nothing, until something resumes it".into(),
     }

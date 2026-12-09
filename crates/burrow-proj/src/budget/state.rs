@@ -278,13 +278,18 @@ pub fn cap_checked(job: &Job) -> Result<Option<BudgetCap>, String> {
     }
 }
 
+/// True if `outcome` text records a budget-cap stop.
+pub fn is_capped_outcome(outcome: &str) -> bool {
+    outcome.starts_with("budget cap exceeded")
+}
+
 pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     let Some(n) = job.turns() else {
         return false;
     };
     matches!(
         crate::record::outcome_checked(job, &n),
-        Ok(Some(bytes)) if bytes.starts_with(b"budget cap exceeded")
+        Ok(Some(bytes)) if is_capped_outcome(&String::from_utf8_lossy(&bytes))
     )
 }
 

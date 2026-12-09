@@ -15,9 +15,9 @@ pub use config::{
 };
 pub use state::{
     BudgetBreach, BudgetCap, BudgetDimension, BudgetWarning, DeliveryState, PreservedContext,
-    cap_checked, clear_prior_awaits, evaluate_breach, half_crossed_dimensions, is_capped, load_cap,
-    load_delivery, load_warning, record_cap, record_warning_if_needed, save_delivery,
-    snapshot_prior_awaits,
+    cap_checked, clear_prior_awaits, evaluate_breach, half_crossed_dimensions, is_capped,
+    is_capped_outcome, load_cap, load_delivery, load_warning, record_cap, record_warning_if_needed,
+    save_delivery, snapshot_prior_awaits,
 };
 
 use std::fs::File;

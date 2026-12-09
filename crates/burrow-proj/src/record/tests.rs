@@ -535,3 +535,19 @@ fn a_queued_api_turn_waits_on_no_plan_hold() {
     assert!(usage_wait(&plan));
     assert!(!usage_wait(&api));
 }
+
+#[test]
+fn budget_capped_turn_is_not_left_open_or_watched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = rig(tmp.path(), false);
+    let j = job(&cfg, "capped");
+    fs::write(
+        j.turn("1", "outcome"),
+        "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+    )
+    .unwrap();
+    let r = derive(&j);
+    assert_eq!(r.overdue_at, None);
+    assert_eq!(r.next, "nothing: budget cap stopped it");
+    assert!(!left_open(&j).unwrap());
+}
