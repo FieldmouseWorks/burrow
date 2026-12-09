@@ -43,6 +43,12 @@ fn room() -> Result<i128> {
     room_and_capacity().map(|(free, _)| free)
 }
 
+/// Effective memory ceiling (min of `MemTotal` and any finite cgroup limit)
+/// for this job, or `None` when unknown.
+pub(crate) fn capacity() -> Option<i128> {
+    room_and_capacity().ok().and_then(|(_, cap)| cap)
+}
+
 /// How often the watch reads the room left. An evaluation grows by tens of
 /// megabytes a second, well inside the watch floor between two reads.
 const POLL: Duration = Duration::from_millis(200);
@@ -808,10 +814,11 @@ fn solo_with_pool<R>(
 }
 /// Run a single memory-heavy command under reservation admission and a runtime
 /// watch (`room() < floor` stops it), so a bulk evaluation never starves the
-/// machine before falling back.
-pub fn guarded(c: Command, what: &str) -> Result<Output> {
+/// machine before falling back. `key` isolates learned peaks per batch size
+/// (e.g. `whole-16`, `whole-8`, `whole-4`, `whole-2`).
+pub fn guarded_with_key(c: Command, what: &str, key: &str) -> Result<Output> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine("whole");
+    let pool = Pool::machine(key);
     guarded_within_pool(&gauge, &pool, c, what)
 }
 #[cfg(test)]
@@ -898,12 +905,16 @@ fn guarded_within_pool(gauge: &Gauge, pool: &Pool, mut c: Command, what: &str) -
         };
         Ok((stdout, stderr, status))
     })?;
+    let observed_peak = *peak.lock().unwrap();
     if stopped.load(Ordering::SeqCst) {
+        if observed_peak > RESERVE {
+            lease.record_peak(observed_peak);
+        }
         return Err(err(format!(
             "{what} was stopped: the job ran short of memory"
         )));
     }
-    lease.record_peak(*peak.lock().unwrap());
+    lease.record_peak(observed_peak);
     Ok(Output {
         status,
         stdout: stdout?,
@@ -1883,5 +1894,52 @@ mod tests {
             "5th 6G eval must not be admitted on 30G while 4 active leases hold 24G"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn guarded_with_distinct_batch_keys_isolates_learned_peaks() {
+        let state = tempfile::tempdir().unwrap();
+        let pool_16 = Pool::in_dir(state.path().to_path_buf(), "repo:whole-16".into());
+        let pool_8 = Pool::in_dir(state.path().to_path_buf(), "repo:whole-8".into());
+        pool_16.record_peak(12 * G);
+
+        // 10G free is below whole-16's 12G learned peak, so whole-16 refuses
+        // admission, while whole-8 has its own key (4G default reserve) and runs.
+        let gauge = Gauge {
+            room: Box::new(|| Ok(10 * G)),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let err = guarded_within_pool(&gauge, &pool_16, cmd("true", &[]), "batch 16").unwrap_err();
+        assert!(err.to_string().contains("reserve"), "{err}");
+
+        let ok =
+            guarded_within_pool(&gauge, &pool_8, cmd("sh", &["-c", "echo ok"]), "batch 8").unwrap();
+        assert_eq!(ok.stdout, b"ok\n");
+        assert_eq!(pool_8.expected(), Some(5 * G));
+        assert_eq!(pool_16.expected(), Some(12 * G));
+    }
+
+    #[test]
+    fn guarded_records_peak_when_stopped_below_floor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "repo:whole-16".into());
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(14 * G)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 11 * G),
+            floor: FLOOR,
+        };
+        let err =
+            guarded_within_pool(&gauge, &pool, cmd("sleep", &["10"]), "batch 16").unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
+        assert_eq!(pool.expected(), Some(11 * G));
     }
 }
