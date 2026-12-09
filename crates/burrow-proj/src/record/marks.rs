@@ -390,8 +390,15 @@ pub(crate) fn left_open(job: &Job) -> io::Result<bool> {
     };
     let outcome = text(outcome_checked(job, &n))?;
     let end = text(end_checked(job, &n))?;
+    if outcome
+        .as_deref()
+        .is_some_and(|o| o.starts_with("budget cap exceeded"))
+    {
+        return Ok(false);
+    }
+    let capped = crate::budget::cap_checked(job)
+        .map_err(io::Error::other)?
+        .is_some();
     let open = outcome.as_deref() != Some("done") || end.as_deref() == Some("undeclared");
-    Ok(open
-        && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?
-        && !crate::budget::is_capped(job))
+    Ok(open && !capped && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?)
 }

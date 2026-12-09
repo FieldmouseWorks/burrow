@@ -362,7 +362,7 @@ fn live(cfg: &Config, id: &str, up: Option<&std::collections::HashSet<String>>) 
     maybe
         && job
             .facts()
-            .is_some_and(|f| !f.stopped && !f.capped && job_wait(cfg, &f).is_some())
+            .is_some_and(|f| !f.stopped && job_wait(cfg, &f).is_some())
 }
 
 /// Whether a job may have a wait with no unit up: it awaits something, or

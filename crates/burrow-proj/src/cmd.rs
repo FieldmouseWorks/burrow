@@ -914,6 +914,7 @@ fn finish_turn(cfg: &Config, id: &str) -> Result<(), Fail> {
     };
     if let Some(n) = job.turns()
         && !crate::record::stopped(&job, &n)
+        && !crate::budget::stopped_by_cap(&job)
         && !crate::record::has_await(&job)
     {
         crate::github_quota::finish(&job, &n).map_err(|e| Fail::new(1, e))?;

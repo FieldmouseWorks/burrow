@@ -453,4 +453,78 @@ fn a_budget_capped_job_is_not_watched() {
         !crate::record::left_open(&job).unwrap(),
         "a budget-capped job must not be considered left_open"
     );
+    assert!(
+        super::project(&cfg, &job, None).is_none(),
+        "a budget-capped job must not project a watchdog entry"
+    );
+
+    // Residual quota refusals, GithubLimit, and an earlier reversible
+    // question on an ended capped job must neither overwrite its outcome nor
+    // project a released stall.
+    let refusals_dir = job.turn("1", "github-refusals");
+    fs::create_dir_all(&refusals_dir).unwrap();
+    fs::write(refusals_dir.join("rest.json"), r#"{"retry_at": 1000}"#).unwrap();
+    fs::write(job.turn("1", "github-limit"), "100\t1000\n").unwrap();
+    fs::write(
+        crate::ask::host_path(&job, "question"),
+        r#"{"id":"q1","text":"proceed?","due":1000,"one_way":false}"#,
+    )
+    .unwrap();
+    fs::write(crate::ask::host_path(&job, "question-id"), "q1\n").unwrap();
+    assert!(!crate::github_quota::finish(&job, "1").unwrap());
+    assert_eq!(crate::github_quota::reset(&job, "1"), None);
+    let rec = crate::record::derive(&job);
+    assert!(rec.wait.is_empty(), "capped job waits: {:?}", rec.wait);
+    assert!(!rec.at_work().unwrap());
+    assert!(rec.next.contains("budget cap stopped it"), "{}", rec.next);
+    assert!(!super::may_wait(&job));
+    assert!(super::project(&cfg, &job, None).is_none());
+
+    // An active running capped unit is still watched until it exits.
+    assert!(
+        job_wait(
+            &cfg,
+            &Facts {
+                id: "capped-running".into(),
+                turn: "1".into(),
+                state: "running".into(),
+                capped: true,
+                slot: 2000,
+                deadline: 5600,
+                ..Facts::default()
+            }
+        )
+        .is_some()
+    );
+
+    // Unreadable budget-cap state on an uncapped job must propagate in
+    // left_open and fail safe (capped = false) in facts().
+    let corrupt = crate::job::Job::new(&cfg, "corrupt-1");
+    fs::create_dir_all(&corrupt.dir).unwrap();
+    corrupt.set_turns(1).unwrap();
+    fs::write(corrupt.prompt("1"), "go\n").unwrap();
+    fs::write(corrupt.turn("1", "outcome"), "failed\n").unwrap();
+    crate::ask::ensure(&corrupt).unwrap();
+    fs::write(crate::ask::host_path(&corrupt, "budget-cap"), "{not-json").unwrap();
+    assert!(crate::record::left_open(&corrupt).is_err());
+    let cf = corrupt.facts().unwrap();
+    assert!(!cf.capped);
+    assert!(job_wait(&cfg, &cf).is_some());
+
+    // An uncapped ended job whose transcript exceeds a lowered ceiling must
+    // still be watched (never treated as capped without a persisted cap).
+    let lowered = crate::job::Job::new(&cfg, "lowered-1");
+    fs::create_dir_all(&lowered.dir).unwrap();
+    lowered.set_turns(1).unwrap();
+    fs::write(lowered.prompt("1"), "go\n").unwrap();
+    fs::write(lowered.turn("1", "outcome"), "failed\n").unwrap();
+    fs::write(
+        lowered.turn("1", "jsonl"),
+        "{\"type\":\"result\",\"usage\":{\"input_tokens\":500000,\"output_tokens\":10}}\n",
+    )
+    .unwrap();
+    let lf = lowered.facts().unwrap();
+    assert!(!lf.capped);
+    assert!(crate::record::left_open(&lowered).unwrap());
+    assert!(job_wait(&cfg, &lf).is_some());
 }

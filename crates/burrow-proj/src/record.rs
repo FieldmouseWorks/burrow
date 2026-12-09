@@ -505,6 +505,9 @@ pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
             .map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut held = Vec::new();
+    if crate::budget::stopped_by_cap(job) {
+        return Ok(held);
+    }
     if job.turns().is_some_and(|n| job.retry_pending(&n)) {
         held.push(Wait::Slot(Kind::Transfer));
     }
@@ -548,7 +551,9 @@ fn engine_of(job: &Job, n: &str) -> String {
 /// ([`Wait::Login`]) or a usage limit ([`Wait::Usage`]).
 fn limits(job: &Job, state: &str, facts: Option<&Facts>) -> Vec<Wait> {
     let mut held = Vec::new();
-    if let Some(facts) = facts {
+    if let Some(facts) = facts
+        && !facts.capped
+    {
         if let Some((_, reset)) = facts.quota_reset {
             held.push(Wait::Quota(reset));
         }
@@ -597,7 +602,7 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
         owned: Request::peek(job).is_ok_and(|r| r.owned),
         unstick: unstuck(job),
         stopped: job.turn_marker(&n, TurnMarker::Stopped).exists(),
-        capped: crate::budget::is_capped(job),
+        capped: crate::budget::stopped_by_cap(job),
         end: opt(job.turn_marker(&n, TurnMarker::End)),
         link: Schedule::peek(job)
             .ok()

@@ -17,7 +17,7 @@ pub use state::{
     BudgetBreach, BudgetCap, BudgetDimension, BudgetWarning, DeliveryState, PreservedContext,
     cap_checked, clear_prior_awaits, evaluate_breach, half_crossed_dimensions, is_capped, load_cap,
     load_delivery, load_warning, record_cap, record_warning_if_needed, save_delivery,
-    snapshot_prior_awaits,
+    snapshot_prior_awaits, stopped_by_cap, stopped_by_cap_checked,
 };
 
 use std::fs::File;
@@ -73,6 +73,11 @@ pub fn clear_active_waits_after_cap(job: &Job) {
     let _ = crate::record::mark(job, Marker::AwaitNews).remove();
     for f in [JobFile::AwaitNext, JobFile::EndNext, JobFile::GithubPending] {
         let _ = crate::state_reads::remove(job.file(f));
+    }
+    crate::ask::clear(job);
+    let _ = crate::ask::clear_declaration(job);
+    if let Some(n) = job.turns() {
+        let _ = crate::state_reads::remove(job.turn_file(&n, TurnFile::GithubLimit));
     }
     clear_prior_awaits(job);
 }

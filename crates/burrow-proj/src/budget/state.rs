@@ -288,6 +288,24 @@ pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     )
 }
 
+/// True if `job` has a persisted budget-cap stop record (`budget-cap` file
+/// or a `"budget cap exceeded..."` latest turn outcome), without re-evaluating
+/// transcripts against current ceilings or treating unreadable cap files as
+/// capped.
+pub fn stopped_by_cap_checked(job: &Job) -> Result<bool, String> {
+    if outcome_says_budget_capped(job) {
+        return Ok(true);
+    }
+    Ok(cap_checked(job)?.is_some())
+}
+
+/// Non-failing form of [`stopped_by_cap_checked`] for monitoring and lifecycle
+/// readers: unreadable `budget-cap` state fails safe (`false`) rather than
+/// hiding a job from the stall watchdog.
+pub fn stopped_by_cap(job: &Job) -> bool {
+    stopped_by_cap_checked(job).unwrap_or(false)
+}
+
 /// True if `job` is capped, its cap file cannot be read, or its recorded
 /// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
 /// could not be persisted).
