@@ -320,3 +320,109 @@ fn unshared_directories_are_closed_so_nothing_below_stays_reachable() {
     assert_eq!(mode(&dir.join("etags")), 0o700);
     assert_eq!(acl(&dir.join("etags"), ACCESS), None);
 }
+
+#[test]
+fn all_conary_writable_and_private_dirs_follow_declared_layout() {
+    let (_root, dir, _) = ledger();
+    for d in conary_core::layout::WRITABLE_DIRS {
+        let p = dir.join(d);
+        if !p.exists() {
+            std::fs::create_dir(&p).unwrap();
+        }
+        burrow_test::permissions(&p, 0o755);
+        let child = p.join("item");
+        std::fs::write(&child, "data").unwrap();
+        burrow_test::permissions(&child, 0o644);
+    }
+    for d in conary_core::layout::PRIVATE_DIRS {
+        let p = dir.join(d);
+        if !p.exists() {
+            std::fs::create_dir(&p).unwrap();
+        }
+        burrow_test::permissions(&p, 0o755);
+        let child = p.join("entry");
+        std::fs::write(&child, "private").unwrap();
+        burrow_test::permissions(&child, 0o644);
+    }
+    run(&dir, None);
+    for d in conary_core::layout::WRITABLE_DIRS {
+        assert_eq!(mode(&dir.join(d)), 0o755, "writable dir {d} stays shared");
+    }
+    for d in conary_core::layout::PRIVATE_DIRS {
+        assert_eq!(mode(&dir.join(d)), 0o700, "private dir {d} closed to 0700");
+        assert_eq!(
+            mode(&dir.join(d).join("entry")),
+            0o600,
+            "entry inside private dir {d} closed to 0600"
+        );
+    }
+}
+
+#[test]
+#[ignore = "sets ACLs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
+fn writable_and_private_dirs_enforce_acls_across_conary_layout() {
+    let (_root, dir, _) = ledger();
+    for f in conary_core::layout::WRITABLE_FILES {
+        let p = dir.join(f);
+        std::fs::write(&p, f).unwrap();
+        burrow_test::permissions(&p, 0o644);
+    }
+    for f in conary_core::layout::REPLACED_FILES {
+        let p = dir.join(f);
+        std::fs::write(&p, f).unwrap();
+        burrow_test::permissions(&p, 0o644);
+    }
+    for d in conary_core::layout::WRITABLE_DIRS {
+        let p = dir.join(d);
+        std::fs::create_dir_all(&p).unwrap();
+        burrow_test::permissions(&p, 0o755);
+        let item = p.join("entry.json");
+        std::fs::write(&item, "{}").unwrap();
+        burrow_test::permissions(&item, 0o644);
+    }
+    for d in conary_core::layout::PRIVATE_DIRS {
+        let p = dir.join(d);
+        std::fs::create_dir_all(&p).unwrap();
+        burrow_test::permissions(&p, 0o755);
+        let item = p.join("secret.db");
+        std::fs::write(&item, "db").unwrap();
+        burrow_test::permissions(&item, 0o644);
+    }
+    run(&dir, Some(ME()));
+    assert!(
+        entries(&acl(&dir.join(conary_core::layout::KEY_FILE), ACCESS).unwrap()).contains(&(
+            USER,
+            ME(),
+            4
+        ))
+    );
+    for f in conary_core::layout::WRITABLE_FILES {
+        assert!(
+            entries(&acl(&dir.join(f), ACCESS).unwrap()).contains(&(USER, ME(), 6)),
+            "{f}"
+        );
+    }
+    for d in conary_core::layout::WRITABLE_DIRS {
+        let p = dir.join(d);
+        assert!(
+            entries(&acl(&p, ACCESS).unwrap()).contains(&(USER, ME(), 7)),
+            "{d}"
+        );
+        assert!(
+            entries(&acl(&p, DEFAULT).unwrap()).contains(&(USER, ME(), 7)),
+            "{d}"
+        );
+        assert!(
+            entries(&acl(&p.join("entry.json"), ACCESS).unwrap()).contains(&(USER, ME(), 6)),
+            "{d}/entry.json"
+        );
+    }
+    for d in conary_core::layout::PRIVATE_DIRS {
+        let p = dir.join(d);
+        assert_eq!(acl(&p, ACCESS), None, "{d}");
+        assert_eq!(acl(&p, DEFAULT), None, "{d}");
+        assert_eq!(mode(&p), 0o700, "{d}");
+        assert_eq!(acl(&p.join("secret.db"), ACCESS), None, "{d}/secret.db");
+        assert_eq!(mode(&p.join("secret.db")), 0o600, "{d}/secret.db");
+    }
+}

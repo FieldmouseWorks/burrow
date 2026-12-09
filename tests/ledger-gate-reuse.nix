@@ -85,7 +85,7 @@ let
         sock.accept()[0].close()
   '';
   cn = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
-  package = if conary != null then conary else pkgs.symlinkJoin { name = "conary-stand-in"; paths = [ cn conaryd ]; };
+  standIn = pkgs.symlinkJoin { name = "conary-stand-in"; paths = [ cn conaryd ]; };
 
   # The vhost's certificate, for example.org.
   tls = pkgs.runCommand "example.org-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -95,12 +95,19 @@ let
       -keyout $out/key.pem -out $out/cert.pem
   '';
 
-  machine = gateReuse: { lib, ... }: {
+  machine = gateReuse: { config, lib, ... }: {
     imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = {
       enable = true;
       daemon = true;
-      inherit package gh;
+      package =
+        if conary == null then
+          standIn
+        else if conary ? override then
+          conary.override { git = config.programs.git.package; }
+        else
+          conary;
+      inherit gh;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
       reviewers = [ { login = "steward[bot]"; id = 2; } ];

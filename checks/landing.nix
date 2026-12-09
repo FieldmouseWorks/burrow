@@ -54,6 +54,12 @@ let
   }];
   askedFlow = asked false;
   controlledDoor = (asked true).burrow.autoland.askAsOwner.door;
+  customReviewAuthor = machine [{
+    burrow.ledger.reviewAuthors = lib.mkForce [ { login = "custom-reviewer[bot]"; id = 999; } ];
+    burrow.autoland.shadow = [ "sam/homelab" ];
+    burrow.autoland.askAsOwner.repos = [ "Sam/HomeLab" ];
+  }];
+  customDoor = customReviewAuthor.burrow.autoland.askAsOwner.door;
   # remi and Conary as remi runs them: each with its train, remi's gate on
   # the machine's fresh runners, Conary's on GitHub's. And a private repo
   # dispatch discovers (burrow.dispatch.privateOwners), not in the fresh
@@ -126,13 +132,6 @@ let
     (if !(lib.elem on.burrow.updates.renovate.runLock on.systemd.paths.burrow-landing.pathConfig.PathChanged) then "burrow-landing doesn't hear a run of Renovate end" else null)
     (if on.systemd.tmpfiles.settings.burrow.${on.burrow.updates.renovate.runLock}.f.mode != "0644" then "Renovate's run lock may be unreadable to burrow-landing, which runs as the flow's user" else null)
     (if on.burrow.events.landing.forward != on.burrow.landing.port then "deliveries don't go where conaryd listens" else null)
-    # Every event Conary's own table kicks a pass on (conary-flow's
-    # events::EVENTS, named in its docs/conaryd.md), workflow jobs' start
-    # among them: one missing is a kick conaryd never gets.
-    (let takes = [ "pull_request" "pull_request_review" "pull_request_review_comment" "pull_request_review_thread"
-      "issue_comment" "check_suite" "check_run" "workflow_run" "status" "workflow_job" "push" ];
-      missing = lib.filter (e: !(lib.elem e on.burrow.events.landing.events && lib.elem e on.burrow.events.hookEvents)) takes;
-    in if missing != [ ] then "the hooks don't send what conaryd takes: ${toString missing}" else null)
     (if !(lib.hasPrefix "${on.burrow.stateDir}/" on.burrow.events.landing.outbox)
         || on.systemd.tmpfiles.settings.burrow.${on.burrow.events.landing.outbox}.d.user != "burrow-events"
         || !(lib.elem on.burrow.events.landing.outbox on.systemd.services.burrow-events.serviceConfig.ReadWritePaths)
@@ -208,6 +207,10 @@ in pkgs.runCommand "landing-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   ${flowFiles} flow --stand-in-keys ${askedConfig} || fail "Conary's flow::Config refuses the owner's door"
   jq -e 'has("review_ask") | not' ${on.burrow.autoland.flow.base}/sam/homelab.json >/dev/null \
     || fail "a flow config asks through a door the machine doesn't have"
+  jq -e '.reviewAuthors == ["chatgpt-codex-connector[bot]"]' ${door.config} >/dev/null \
+    || fail "review-ask door config did not carry default reviewAuthors: $(cat ${door.config})"
+  jq -e '.reviewAuthors == ["custom-reviewer[bot]"]' ${customDoor.config} >/dev/null \
+    || fail "review-ask door config did not carry custom reviewAuthors: $(cat ${customDoor.config})"
   grep -q "${template}" ${lib.last (lib.splitString " " driver.serviceConfig.ExecStart)} || fail "burrow-landing doesn't write the rendered events file"
   jq -e '.renovateLock == "${on.burrow.updates.renovate.runLock}"' ${lib.last (lib.splitString " " driver.serviceConfig.ExecStart)} >/dev/null \
     || fail "burrow-landing hands a repo over while a run of Renovate that may merge there is under way"
@@ -221,6 +224,20 @@ in pkgs.runCommand "landing-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   jq '.repos = "sam/homelab"' ${template} > type.json
   ! ${flowFiles} events key.json || fail "an events file with a key Conary doesn't know was taken"
   ! ${flowFiles} events type.json || fail "an events file with a value of the wrong type was taken"
+  # Every event Conary's own table takes (conary_github::events::hook_events):
+  # burrow.events.landing.events matches it exactly, hookEvents carries all of
+  # them, and missing/extra/duplicate events are refused.
+  ${flowFiles} hook-events > hook-events.json
+  printf '%s' '${builtins.toJSON on.burrow.events.landing.events}' > landing-events.json
+  ${flowFiles} hook-events --check landing-events.json || fail "burrow.events.landing.events differs from Conary's hook_events()"
+  jq -e --argjson h '${builtins.toJSON on.burrow.events.hookEvents}' '(. - $h) == []' hook-events.json >/dev/null \
+    || fail "burrow.events.hookEvents misses Conary hook events: $(jq -c --argjson h '${builtins.toJSON on.burrow.events.hookEvents}' '. - $h' hook-events.json)"
+  jq '.[1:]' hook-events.json > missing-event.json
+  jq '. + ["label"]' hook-events.json > extra-event.json
+  jq '. + [.[0]]' hook-events.json > dup-event.json
+  ! ${flowFiles} hook-events --check missing-event.json || fail "hook-events check accepted a missing event"
+  ! ${flowFiles} hook-events --check extra-event.json || fail "hook-events check accepted an extra event"
+  ! ${flowFiles} hook-events --check dup-event.json || fail "hook-events check accepted a duplicate event"
   sweepConfig=$(grep -aoE "/nix/store/[a-z0-9]{32}-renovate-sweep\.json" ${sweep} | head -1)
   [ -n "$sweepConfig" ] || fail "no config found in renovate-sweep's wrapper"
   jq -e --arg landing "${on.burrow.landing.record}" --arg flow "${on.burrow.autoland.flowConfigs}" \

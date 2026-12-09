@@ -49,11 +49,26 @@ pub struct Config {
     /// The longest a Renovate run goes on, in seconds: a refresh request
     /// taken back waits that long before a job may push.
     pub renovate_run: u64,
+    /// Timing bounds of the sweep while refreshing a lock-file PR.
+    pub lock_wait: LockWait,
     /// The labels that keep the steward off a PR (burrow.autoland.labels'
     /// hold and owner): a PR with one is left alone, handed to no job and
     /// asked of no Renovate run, until it comes off.
     pub held: Vec<String>,
     pub tools: Tools,
+}
+
+/// Timing bounds of the sweep while refreshing a lock-file PR, matching
+/// Conary's `RenovateLockWait`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LockWait {
+    pub event_gap: u64,
+    pub pass: u64,
+    pub asks: u64,
+    pub standing: u64,
+    pub releases: u64,
+    pub release_gap: u64,
 }
 
 /// The App the jobs act on GitHub as.

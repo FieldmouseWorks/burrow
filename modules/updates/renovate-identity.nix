@@ -65,6 +65,42 @@ in
         Renovate or recognises its work reads. null: the user's own login.
       '';
     };
+    runTimeoutSeconds = mkOption {
+      type = types.ints.positive;
+      default = 2 * 3600;
+      description = ''
+        Longest seconds a Renovate run may run before timing out, used for
+        Renovate's systemd unit timeout, renovate-sweep's wait after taking back
+        a refresh request, and Conary's flow `renovate_run`.
+      '';
+    };
+    lockWait = {
+      pass = mkOption {
+        type = types.ints.positive;
+        default = 3600;
+        description = "Maximum seconds between renovate-sweep passes over a lock-file PR (`renovate_lock_wait.pass`).";
+      };
+      asks = mkOption {
+        type = types.ints.positive;
+        default = 3;
+        description = "Maximum refresh asks renovate-sweep makes on one head (`renovate_lock_wait.asks`).";
+      };
+      standing = mkOption {
+        type = types.ints.positive;
+        default = 6 * 3600;
+        description = "Seconds each refresh ask may stand before being retried (`renovate_lock_wait.standing`).";
+      };
+      releases = mkOption {
+        type = types.ints.positive;
+        default = 3;
+        description = "Maximum attempts to take a refresh ask back (`renovate_lock_wait.releases`).";
+      };
+      releaseGap = mkOption {
+        type = types.ints.positive;
+        default = 600;
+        description = "Minimum seconds between attempts to take a refresh ask back (`renovate_lock_wait.release_gap`).";
+      };
+    };
   };
 
   config.assertions = [

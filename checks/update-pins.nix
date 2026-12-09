@@ -16,13 +16,17 @@ let
     };
   };
 
-  policyMachine = machine {
-    burrow.ledger.package = lib.mkForce self.packages.${system}.conary;
+  policyMachine = machine ({ config, ... }: {
+    burrow.ledger.package = lib.mkForce (
+      self.packages.${system}.conary.override {
+        git = config.programs.git.package;
+      }
+    );
     burrow.ledger.policy.repos."sam/homelab" = {
       r2 = [ "^tests/secrets\\.json$" ];
       live = true;
     };
-  };
+  });
   policy = policyMachine.burrow.ledger.env.CONARY_POLICY;
 
   pinAssertions = extra: let

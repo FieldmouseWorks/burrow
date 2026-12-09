@@ -62,9 +62,11 @@ let
       anchor_repo = ledger.anchorRepo;
       worker = "${ledger.package}/bin/cn";
     };
-    passAsFile = [ "events" ];
+    hookEvents = builtins.toJSON config.burrow.events.landing.events;
+    passAsFile = [ "events" "hookEvents" ];
   } ''
     HOME=$TMPDIR ${ledger.package}/bin/cn flow settings --events-config "$eventsPath" >/dev/null
+    ${lib.optionalString on ''${package}/bin/burrow-flow-files hook-events --check "$hookEventsPath"''}
     cp "$eventsPath" "$out"
   '';
   # renovate-run's run lock, where Renovate runs: a repo conaryd doesn't
@@ -214,10 +216,11 @@ in
 
       burrow.events.landing = {
         forward = cfg.port;
-        # What Conary's docs/conaryd.md has a repo's hook send it: its
-        # events::EVENTS. A workflow job's start (`in_progress`) is the one
-        # event GitHub sends as a check's run leaves the queue, which starts
-        # the CI wait's stall clock; a workflow run finishing steps the train.
+        # Held at build time to Conary's exported `conary_github::events::hook_events()`
+        # via `burrow-flow-files hook-events --check` in `template` above.
+        # A workflow job's start (`in_progress`) is the one event GitHub sends
+        # as a check's run leaves the queue, which starts the CI wait's stall
+        # clock; a workflow run finishing steps the train.
         events = [ "pull_request" "pull_request_review" "pull_request_review_comment"
           "pull_request_review_thread" "issue_comment" "check_suite" "check_run" "workflow_run" "status"
           "workflow_job" "push" ];

@@ -10,6 +10,10 @@ const OLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const T0: &str = "2026-10-24T00:00:00Z";
 const T1: &str = "2026-10-24T01:00:00Z";
 
+fn authors() -> Vec<String> {
+    vec!["chatgpt-codex-connector[bot]".into()]
+}
+
 /// The connector, as GraphQL gives its posts' author (no "[bot]").
 fn connector() -> Value {
     json!({"login": "chatgpt-codex-connector", "__typename": "Bot"})
@@ -47,17 +51,28 @@ fn receipt(author: Value, on: &str, named: &str, at: &str) -> Review {
     }
 }
 
-fn of(reviews: Vec<Review>, comments: Vec<Comment>) -> (Verdict, f64, u64) {
-    let s = said(&Asked {
-        head: HEAD.into(),
-        reviews,
-        comments,
-        edited: None,
-        retargeted: None,
-        pushed: None,
-    })
+fn of_with(
+    reviews: Vec<Review>,
+    comments: Vec<Comment>,
+    review_authors: &[String],
+) -> (Verdict, f64, u64) {
+    let s = said(
+        &Asked {
+            head: HEAD.into(),
+            reviews,
+            comments,
+            edited: None,
+            retargeted: None,
+            pushed: None,
+        },
+        review_authors,
+    )
     .unwrap();
     (s.verdict, s.at, s.rounds)
+}
+
+fn of(reviews: Vec<Review>, comments: Vec<Comment>) -> (Verdict, f64, u64) {
+    of_with(reviews, comments, &authors())
 }
 
 #[test]
@@ -190,14 +205,17 @@ fn after(
     pushed: Option<&str>,
     comments: Vec<Comment>,
 ) -> Said {
-    said(&Asked {
-        head: HEAD.into(),
-        reviews: vec![],
-        comments,
-        edited: changed.0.map(Into::into),
-        retargeted: changed.1.map(Into::into),
-        pushed: pushed.map(|p| ts(p).unwrap()),
-    })
+    said(
+        &Asked {
+            head: HEAD.into(),
+            reviews: vec![],
+            comments,
+            edited: changed.0.map(Into::into),
+            retargeted: changed.1.map(Into::into),
+            pushed: pushed.map(|p| ts(p).unwrap()),
+        },
+        &authors(),
+    )
     .unwrap()
 }
 
@@ -234,4 +252,49 @@ fn a_pr_retargeted_or_edited_after_its_push_is_more_than_codex_can_settle() {
             "{changed:?} {pushed:?}"
         );
     }
+}
+
+#[test]
+fn configured_review_authors_govern_whose_posts_count() {
+    let custom_bot = json!({"login": "custom-reviewer", "__typename": "Bot"});
+    let custom = vec!["custom-reviewer[bot]".to_string()];
+    assert_eq!(
+        of_with(
+            vec![],
+            vec![summary(
+                custom_bot.clone(),
+                HEAD,
+                "completed",
+                Some(false),
+                T1
+            )],
+            &custom,
+        ),
+        (Verdict::Clean, ts(T1).unwrap(), 0)
+    );
+    assert_eq!(
+        of_with(
+            vec![receipt(custom_bot, HEAD, &HEAD[..10], T0)],
+            vec![],
+            &custom,
+        ),
+        (Verdict::Findings, ts(T0).unwrap(), 1)
+    );
+    // Unconfigured connector posts and empty review_authors are ignored.
+    assert_eq!(
+        of_with(
+            vec![receipt(connector(), HEAD, &HEAD[..10], T0)],
+            vec![summary(connector(), HEAD, "completed", Some(false), T1)],
+            &custom,
+        ),
+        (Verdict::None, 0.0, 0)
+    );
+    assert_eq!(
+        of_with(
+            vec![],
+            vec![summary(connector(), HEAD, "completed", Some(false), T1)],
+            &[],
+        ),
+        (Verdict::None, 0.0, 0)
+    );
 }

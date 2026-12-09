@@ -6,14 +6,15 @@
 //! nothing however the key was made; it reads and writes the files Conary's
 //! writer opens in place ([`WRITABLE`]); the directory's default entries let
 //! both writers append to and replace whatever the other made first. A
-//! directory both writers make files in ([`WRITABLE_DIRS`]: train) is shared
+//! directory both writers make files in ([`WRITABLE_DIRS`]: train, segments,
+//! checkpoints) is shared
 //! as the ledger's directory is, and its files as [`WRITABLE`]'s are, but
 //! only while its own mode lets someone besides its owner in: a directory
 //! its maker kept private is never opened to anyone, whatever its name.
-//! Conary makes train with no mode of its own, so under the directory's
-//! default entries both writers reach it, and any private cache or index
-//! directory (`cache`, `index`, or legacy `etags`) 0700, so no one else
-//! does. Any other directory in it (or in a
+//! Conary makes shared directories with no mode of their own, so under the
+//! directory's default entries both writers reach them, and any private
+//! cache or index directory (`cache`, `index`, `etags`, `flow-etags`) 0700,
+//! so no one else does. Any other directory in it (or in a
 //! shared directory) is closed to everyone but its owner (no access or
 //! default ACL, no permission bit for group or other), so nothing below it
 //! stays reachable however deep it goes without walking deeper; its regular
@@ -30,6 +31,7 @@
 //! its ACLs read and set through `/proc/self/fd`, which leads to that inode
 //! and no other. A link the controller puts there, or swaps in between, is
 //! made burrow.user's and nothing more: what it leads to is never touched.
+use conary_core::layout::{self, EntryKind};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 use rustix::process::Uid;
@@ -37,18 +39,17 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
-/// The files Conary's writer opens in place (conary-core's log.rs, and
-/// legacy merge-bases retired into `cache.db`), which the controller reads
-/// and writes. The anchor and key.pub are renamed in; the key is read only.
-pub const WRITABLE: [&str; 4] = ["lock", "ops.jsonl", "anchor", "merge-bases"];
+/// The files Conary's writer opens in place (conary-core's `layout::WRITABLE_FILES`),
+/// which the controller reads and writes. `REPLACED_FILES` (`key.pub`, `verified`,
+/// `manifest.json`) are renamed in; `KEY_FILE` (`key`) is read only.
+pub const WRITABLE: &[&str] = layout::WRITABLE_FILES;
 
 /// The directories in the ledger both writers make files in and open them
-/// in place: conary-flow's train/held.rs takes each repository's train
-/// lock in train (`lock_path`, `holding_repo`: `create_dir_all`, then an
-/// open that creates). Shared as the ledger's directory is, and their
-/// regular files as [`WRITABLE`]'s are, unless the directory is private
-/// to its owner ([`private`]).
-pub const WRITABLE_DIRS: [&str; 1] = ["train"];
+/// in place (conary-core's `layout::WRITABLE_DIRS`: `train`, `segments`,
+/// `checkpoints`). Shared as the ledger's directory is, and their regular
+/// files as [`WRITABLE`]'s are, unless the directory is private to its
+/// owner ([`private`]).
+pub const WRITABLE_DIRS: &[&str] = layout::WRITABLE_DIRS;
 
 const ACCESS: &str = "system.posix_acl_access";
 const DEFAULT: &str = "system.posix_acl_default";
@@ -217,23 +218,29 @@ fn one(
         (In::Shared, _, true) => What::Dir,
         (In::Shared, _, false) => What::SharedFile,
         (In::Ledger, None, _) => What::Ledger,
-        (In::Ledger, Some(n), true)
-            if WRITABLE_DIRS.iter().any(|w| w.as_bytes() == n.to_bytes()) =>
-        {
-            // Its own mode, read after the chown on the inode pinned, so
-            // nothing renamed in or out since changes what decides it.
-            if !private(st.st_mode) {
-                What::SharedDir
-            } else {
-                if access.controller.is_some() {
-                    say(format!(
-                        "{name}: private to its owner, so the controller can't take train locks there"
-                    ));
+        (In::Ledger, Some(n), true) => match n.to_str().ok().and_then(layout::classify) {
+            Some(EntryKind::WritableDir) => {
+                // Its own mode, read after the chown on the inode pinned, so
+                // nothing renamed in or out since changes what decides it.
+                if !private(st.st_mode) {
+                    What::SharedDir
+                } else {
+                    if access.controller.is_some() {
+                        say(format!(
+                            "{name}: private to its owner, so the controller can't share it"
+                        ));
+                    }
+                    What::Dir
                 }
-                What::Dir
             }
-        }
-        (In::Ledger, Some(_), true) => What::Dir,
+            Some(
+                EntryKind::PrivateDir
+                | EntryKind::SecretKey
+                | EntryKind::WritableFile
+                | EntryKind::ReplacedFile,
+            )
+            | None => What::Dir,
+        },
         (In::Ledger, Some(n), false) => What::File(n.to_bytes()),
     };
     let want = want(access, what, st.st_mode, now.as_ref(), default_now.as_ref());
@@ -393,37 +400,39 @@ fn want(
             }
         }
         What::Dir => none,
-        // Set whole: the owner reads and writes it, the controller reads
-        // it, and no one else, its owning group included.
-        What::File(b"key") => {
-            let key = Base {
-                user: 6,
-                group: 0,
-                other: 0,
-            };
-            only(key.with(&[(cuid, 4)], 4))
-        }
         What::SharedFile => only(base.with(&[(cuid, 6)], base.group | 6)),
-        What::File(name) if WRITABLE.iter().any(|w| w.as_bytes() == name) => {
-            only(base.with(&[(cuid, 6)], base.group | 6))
-        }
-        // Anything else keeps the controller's entry its default gave it,
-        // and no one else's, through the mask it has.
-        What::File(_) => {
-            let Some(now) = now else { return none };
-            let named = |e: &Entry| matches!(e.tag, USER | GROUP);
-            let kept: Vec<Entry> = now
-                .0
-                .iter()
-                .copied()
-                .filter(|e| !named(e) || e.tag == USER && e.id == cuid)
-                .collect();
-            if kept.iter().any(named) {
-                only(Acl(kept))
-            } else {
-                none
+        What::File(name) => match std::str::from_utf8(name).ok().and_then(layout::classify) {
+            // Set whole: the owner reads and writes it, the controller reads
+            // it, and no one else, its owning group included.
+            Some(EntryKind::SecretKey) => {
+                let key = Base {
+                    user: 6,
+                    group: 0,
+                    other: 0,
+                };
+                only(key.with(&[(cuid, 4)], 4))
             }
-        }
+            Some(EntryKind::WritableFile) => only(base.with(&[(cuid, 6)], base.group | 6)),
+            // Replaced files (`key.pub`, `verified`, `manifest.json`) and
+            // anything else keep the controller's entry its default gave it,
+            // and no one else's, through the mask it has.
+            Some(EntryKind::ReplacedFile | EntryKind::WritableDir | EntryKind::PrivateDir)
+            | None => {
+                let Some(now) = now else { return none };
+                let named = |e: &Entry| matches!(e.tag, USER | GROUP);
+                let kept: Vec<Entry> = now
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|e| !named(e) || e.tag == USER && e.id == cuid)
+                    .collect();
+                if kept.iter().any(named) {
+                    only(Acl(kept))
+                } else {
+                    none
+                }
+            }
+        },
     }
 }
 

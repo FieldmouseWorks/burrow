@@ -11,13 +11,61 @@
 #   the fresh runners on too: every git on a unit's path, or in the
 #   system's packages, is the package. That covers what that machine
 #   enables.
-{ self, pkgs, ... }:
+{ self, pkgs, nixpkgs, system, ... }:
 let
   inherit (pkgs) lib;
   machine = (self.nixosConfigurations.example.extendModules {
     modules = [{ burrow.dispatch.fresh = { enable = true; owner = "sam"; repos = [ "sam/homelab" ]; }; }];
   }).config;
   package = machine.programs.git.package;
+  ledgerMachine = (nixpkgs.lib.nixosSystem {
+    modules = [
+      self.nixosModules.ledger
+      ../examples/machine.nix
+      {
+        burrow.ledger = {
+          enable = true;
+          anchorRepo = "sam/homelab";
+          reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ];
+        };
+      }
+    ];
+  }).config;
+  badLedgerMachine = (nixpkgs.lib.nixosSystem {
+    modules = [
+      self.nixosModules.ledger
+      ../examples/machine.nix
+      {
+        burrow.ledger = {
+          enable = true;
+          package = self.packages.${system}.conary;
+          anchorRepo = "sam/homelab";
+          reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ];
+        };
+      }
+    ];
+  }).config;
+  ledgerPkg = ledgerMachine.burrow.ledger.package;
+  ledgerGit = ledgerMachine.programs.git.package;
+  evalChecks = [
+    {
+      ok = ledgerPkg.git.outPath == ledgerGit.outPath;
+      why = "burrow.ledger.package.git must match programs.git.package";
+    }
+    {
+      ok = ledgerPkg.git.outPath != pkgs.git.outPath;
+      why = "burrow.ledger.package.git must not fall back to unpatched pkgs.git";
+    }
+    {
+      ok = lib.all (a: a.assertion) ledgerMachine.assertions;
+      why = "ledgerMachine assertions failed: ${lib.concatStringsSep "; " (map (a: a.message) (lib.filter (a: !a.assertion) ledgerMachine.assertions))}";
+    }
+    {
+      ok = lib.any (a: !a.assertion && lib.hasInfix "not programs.git.package" a.message) badLedgerMachine.assertions;
+      why = "overriding burrow.ledger.package to un-overridden conary (wrapping pkgs.git) was not refused";
+    }
+  ];
+  evalFailed = map (c: c.why) (lib.filter (c: !c.ok) evalChecks);
   isGit = p: lib.isDerivation p && (p.meta.mainProgram or null) == "git";
   # Each unit, and the system's packages, with the gits that aren't the package.
   units = kind: lib.mapAttrsToList (n: s: { name = "${kind} ${n}"; path = s.path or [ ]; });
@@ -54,6 +102,7 @@ pkgs.runCommand "one-git-check" {
   [ "$(count ${clean})" = 0 ] || { echo "the scan takes what isn't pkgs.git for it: $(cat $TMPDIR/parsed)"; exit 1; }
 
   bad=0
+  ${lib.concatMapStrings (f: "echo ${lib.escapeShellArg f}; bad=1\n") evalFailed}
   cd ${sources}
   for f in $(find modules lib -name '*.nix' | sort); do
     n=$(count "$f")
@@ -62,6 +111,42 @@ pkgs.runCommand "one-git-check" {
     [ "$n" = "$want" ] || { echo "$f names pkgs.git $n times, not $want: take config.programs.git.package"; bad=1; }
   done
   ${lib.concatMapStrings (s: "echo ${lib.escapeShellArg "a git that isn't programs.git.package: ${s}"}; bad=1\n") strays}
+
+  check_ledger_wrappers() {
+    local pkg=$1 want_git=$2 found=0
+    for prog in ${lib.escapeShellArgs (ledgerPkg.binaries or [ "cn" "conaryd" "conary-mcp" ])}; do
+      if [ ! -x "$pkg/bin/$prog" ]; then
+        echo "$pkg/bin/$prog missing or not executable" >&2
+        return 1
+      fi
+    done
+    for bin in "$pkg/bin/"*; do
+      [ -e "$bin" ] || continue
+      found=1
+      if ! grep -qaF "$want_git/bin" "$bin"; then
+        echo "$bin does not wrap $want_git/bin" >&2
+        return 1
+      fi
+      local gits
+      gits=$(tr '\0' '\n' < "$bin" | grep -oE "/nix/store/[a-z0-9]{32}-git(-minimal)?-[0-9][^/:\"'[:space:]]*" | sort -u || true)
+      if [ -z "$gits" ]; then
+        echo "$bin has no git store path" >&2
+        return 1
+      fi
+      for g in $gits; do
+        if [ "$g" != "$want_git" ]; then
+          echo "$bin wraps git $g instead of $want_git" >&2
+          return 1
+        fi
+      done
+    done
+    [ "$found" = 1 ] || { echo "$pkg/bin is empty" >&2; return 1; }
+  }
+  check_ledger_wrappers "${ledgerPkg}" "${ledgerGit}" || bad=1
+  if check_ledger_wrappers "${self.packages.${system}.conary}" "${ledgerGit}" 2>/dev/null; then
+    echo "one-git check failed to reject un-overridden conary wrapping pkgs.git" >&2
+    bad=1
+  fi
   [ "$bad" = 0 ] || exit 1
   touch $out
 ''

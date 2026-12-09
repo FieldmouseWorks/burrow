@@ -11,6 +11,7 @@ fn cfg(dir: &Path) -> Config {
         per_day: 3,
         state_dir: dir.to_owned(),
         held: vec!["hold".into(), "waiting: release age".into()],
+        review_authors: vec!["chatgpt-codex-connector[bot]".into()],
     }
 }
 
@@ -444,4 +445,108 @@ fn only_an_ask_exits_zero() {
         Outcome::Declined { why: String::new() }.code(),
         Outcome::Failed { why: String::new() }.code()
     );
+}
+
+#[test]
+fn custom_review_authors_govern_verdict_and_eyes_reactions() {
+    let custom_bot = json!({"login": "custom-reviewer", "__typename": "Bot"});
+    let custom_cfg = |dir: &Path| {
+        let mut c = cfg(dir);
+        c.review_authors = vec!["custom-reviewer[bot]".into()];
+        c
+    };
+
+    // Unconfigured connector 👀 and summary are ignored.
+    let dir = tempfile::tempdir().unwrap();
+    let mut p_conn_eyes = pr();
+    p_conn_eyes["reactionGroups"] = eyes(connector(), "2026-01-01T00:00:00Z");
+    assert_eq!(
+        ask(
+            &mut github(p_conn_eyes, 201),
+            &custom_cfg(dir.path()),
+            T,
+            "sam/r",
+            5,
+            HEAD
+        ),
+        Outcome::Posted { at: T }
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut p_conn_clean = pr();
+    p_conn_clean["comments"]["nodes"] =
+        json!([summary("completed", false, "2026-01-01T00:00:00Z")]);
+    assert_eq!(
+        ask(
+            &mut github(p_conn_clean.clone(), 201),
+            &custom_cfg(dir.path()),
+            T,
+            "sam/r",
+            5,
+            HEAD
+        ),
+        Outcome::Posted { at: T }
+    );
+
+    // Configured custom reviewer 👀 and summary are honored.
+    let dir = tempfile::tempdir().unwrap();
+    let mut p_custom_eyes = pr();
+    p_custom_eyes["reactionGroups"] = eyes(custom_bot.clone(), "2026-01-01T00:00:00Z");
+    let out = ask(
+        &mut github(p_custom_eyes, 201),
+        &custom_cfg(dir.path()),
+        T,
+        "sam/r",
+        5,
+        HEAD,
+    );
+    assert!(
+        matches!(out, Outcome::Declined { ref why } if why.contains("👀")),
+        "{out:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = json!({"code_review": {"commit_sha": HEAD, "status": "completed", "has_any_findings": false}});
+    let mut p_custom_clean = pr();
+    p_custom_clean["comments"]["nodes"] = json!([{
+        "author": custom_bot,
+        "body": format!("<!-- codex-review-state:v1 {state} -->"),
+        "updatedAt": "2026-01-01T00:00:00Z",
+        "reactionGroups": []
+    }]);
+    let out = ask(
+        &mut github(p_custom_clean, 201),
+        &custom_cfg(dir.path()),
+        T,
+        "sam/r",
+        5,
+        HEAD,
+    );
+    assert!(
+        matches!(out, Outcome::Declined { ref why } if why.contains("found nothing")),
+        "{out:?}"
+    );
+
+    // Empty review_authors ignores everyone, and missing reviewAuthors in JSON fails.
+    let dir = tempfile::tempdir().unwrap();
+    let mut empty_cfg = cfg(dir.path());
+    empty_cfg.review_authors.clear();
+    assert_eq!(
+        ask(
+            &mut github(p_conn_clean, 201),
+            &empty_cfg,
+            T,
+            "sam/r",
+            5,
+            HEAD
+        ),
+        Outcome::Posted { at: T }
+    );
+    let missing_authors = serde_json::json!({
+        "repos": ["sam/r"],
+        "perDay": 3,
+        "stateDir": dir.path(),
+        "held": ["hold"],
+    });
+    assert!(serde_json::from_value::<Config>(missing_authors).is_err());
 }

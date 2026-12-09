@@ -175,6 +175,10 @@ struct Machine {
     landing: Option<PathBuf>,
     /// The flow's configurations directory, once there's one.
     flow: Option<PathBuf>,
+    /// Longest Renovate run in seconds (`renovateRun`).
+    renovate_run: u64,
+    /// Configured lock-file refresh timing bounds (`lockWait`).
+    lock_wait: Value,
 }
 
 /// One sweep: what it exited with and said, the jobs it started and the
@@ -271,6 +275,15 @@ impl Machine {
             steward: None,
             landing: None,
             flow: None,
+            renovate_run: 7200,
+            lock_wait: json!({
+                "eventGap": 20,
+                "pass": 3600,
+                "asks": 3,
+                "standing": 21600,
+                "releases": 3,
+                "releaseGap": 600,
+            }),
         };
         m.project("r", "https://github.com/sam/r.git");
         fs::create_dir(m.path("state")).unwrap();
@@ -370,7 +383,8 @@ impl Machine {
             "name": "renovate-sweep", "state": self.path("state"), "projects": self.path("projects"),
             "owner": "Sam", "settled": "review-settled", "steward": self.steward, "app": app,
             "renovate": self.renovate,
-            "renovateRun": 7200, "held": ["hold", "needs-owner"],
+            "renovateRun": self.renovate_run, "lockWait": self.lock_wait,
+            "held": ["hold", "needs-owner"],
             "pipeline": self.path("pipeline.json"),
             "tools": {"gh": b.join("gh"), "git": b.join("git"), "proj": b.join("proj"),
                       "notify": b.join("notify")},

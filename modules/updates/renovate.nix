@@ -19,9 +19,6 @@ let
   trainRepos = lib.optionals (autoland.enable or false)
     (lib.attrNames (lib.filterAttrs (_: r: r.train or false) (autoland.repos or { })));
 
-  # The longest a Renovate run goes on (seconds): renovate-sweep waits that
-  # long after taking a refresh request back before a job may push.
-  renovateRunFor = 2 * 3600;
   # The autoland steward's commit status, which renovate-sweep doesn't count as CI.
   settled = config.burrow.autoland.context or "review-settled";
 
@@ -118,7 +115,11 @@ let
     # Who Renovate comments as, as REST spells it: its own App's bot; null
     # when it runs as the user.
     renovate = if renovateApp == null then null else renovateApp.login;
-    renovateRun = renovateRunFor;
+    renovateRun = rcfg.runTimeoutSeconds;
+    lockWait = {
+      eventGap = config.burrow.events.handlers.renovate-sweep.gap;
+      inherit (rcfg.lockWait) pass asks standing releases releaseGap;
+    };
     # The labels that keep the steward off a PR, which keep the sweep off
     # it too: none without the steward's module.
     held = let a = config.burrow.autoland or { }; in
@@ -361,7 +362,7 @@ in
         Type = "oneshot";
         User = user;
         ExecStart = "${lib.getExe renovateRun}${lib.optionalString (name == "renovate@") " %I"}";
-        TimeoutStartSec = renovateRunFor;
+        TimeoutStartSec = rcfg.runTimeoutSeconds;
         Nice = 10;
       };
     }) // lib.genAttrs [ "renovate-sweep" "renovate-sweep@" ] (name: {

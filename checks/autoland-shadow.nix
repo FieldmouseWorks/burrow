@@ -74,6 +74,34 @@ let
     }];
   }).config;
   customPlain = "${customLabels.burrow.autoland.flow.base}/sam/plain.json";
+  # Non-default flow settings: settled_context, disputed_p2 (both machine
+  # default and per-repo override), renovate_run, and renovate_lock_wait
+  # (matched to renovate-sweep's own config).
+  customFlow = (self.nixosConfigurations.example.extendModules {
+    modules = [{
+      burrow.autoland = {
+        shadow = [ "sam/homelab" "sam/plain" ];
+        context = "custom/settled";
+        disputedP2 = "judge";
+        repos."sam/homelab".trainNegative = "negative";
+        repos."sam/plain".disputedP2 = "block";
+      };
+      burrow.updates.renovate = {
+        runTimeoutSeconds = 5400;
+        lockWait = {
+          pass = 1800;
+          asks = 2;
+          standing = 10800;
+          releases = 2;
+          releaseGap = 300;
+        };
+      };
+      burrow.events.handlers.renovate-sweep.gap = 15;
+    }];
+  }).config;
+  customFlowHomelab = "${customFlow.burrow.autoland.flow.base}/sam/homelab.json";
+  customFlowPlain = "${customFlow.burrow.autoland.flow.base}/sam/plain.json";
+  customSweep = lib.head (lib.splitString " " customFlow.systemd.services.renovate-sweep.serviceConfig.ExecStart);
   # The flow's label for each of its stages (Conary's StageLabels, by its
   # keys) is burrow's own for that stage (autoland/labels.nix), so the flow
   # puts on the labels the steward and proj read.
@@ -113,12 +141,10 @@ let
       default = { attempts = 3; checks = { }; run_timeout = 21600; start_timeout = 900; };
       why = "the steward defers no check until review is ready, and Conary's default defers none";
     };
-    disputed_p2 = { default = "block"; why = "undecided, for FieldmouseWorks/burrow#1612: the steward has no rule for a re-raised P2 or P3"; };
     fix_growth = { default = null; why = "the steward hands no PR over for what its fix rounds add, nor does Conary's default"; };
     judge_key = { default = null; why = "a seal key is named by its file, never written in the config"; };
     major_key = { default = null; why = "a seal key is named by its file, never written in the config"; };
     judge_key_file = { default = null; why = "only a machine with the judge's seal has one, and the example has none"; };
-    renovate_run = { default = 7200; why = "undecided, for FieldmouseWorks/burrow#1612: the steward waits Renovate's own timeout (renovateRun)"; };
     review_blocks = { default = "p2"; why = "two-pass reviews block at Conary's P2 default (P3 goes to the follow-up issue); rounds ignores it"; };
   };
   wiring = {
@@ -184,13 +210,19 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
     '.properties.settings.default as $p | [$d | to_entries[] | .key as $k | select(($p | has($k) | not) or $p[$k] != .value)] == []' schema.json >/dev/null \
     || fail "the pin's default changed for a setting left to it: $(jq -c --argjson d '${builtins.toJSON (lib.mapAttrs (_: e: e.default) defaulted)}' '.properties.settings.default as $p | [$d | to_entries[] | select($p[.key] != .value) | {key, held: .value, pin: $p[.key]}]' schema.json)"
   jq -c --argjson d '${builtins.toJSON (lib.attrNames defaulted)}' \
-    '{settings: ((."$defs".Settings.properties | keys) - $d), stages: (."$defs".StageLabels.properties | keys)}' schema.json > pinned.json
-  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain}; do
+    '{settings: ((."$defs".Settings.properties | keys) - $d), stages: (."$defs".StageLabels.properties | keys), lock_wait: (."$defs".RenovateLockWait.properties | keys)}' schema.json > pinned.json
+  check_rendered_keys() {
     jq -e --argjson k '${builtins.toJSON keys}' --slurpfile p pinned.json '
       (keys == $k.top) and (.settings | keys == $p[0].settings)
       and (.settings.stage_labels | keys == $p[0].stages)
-      and (.evidence == null or (.evidence | keys == $k.evidence))' $f >/dev/null \
-      || fail "$f's keys aren't the pinned Conary's, but for those left to its defaults: $(jq -c --slurpfile p pinned.json '{top: keys, missing: ($p[0].settings - (.settings | keys)), extra: ((.settings | keys) - $p[0].settings), stages: (.settings.stage_labels | keys)}' $f)"
+      and (.settings.renovate_lock_wait | keys == $p[0].lock_wait)
+      and (.evidence == null or (.evidence | keys == $k.evidence))' "$1" >/dev/null
+  }
+  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain} ${customFlowHomelab} ${customFlowPlain}; do
+    check_rendered_keys "$f" \
+      || fail "$f's keys aren't the pinned Conary's, but for those left to its defaults: $(jq -c --slurpfile p pinned.json '{top: keys, missing: ($p[0].settings - (.settings | keys)), extra: ((.settings | keys) - $p[0].settings), stages: (.settings.stage_labels | keys), lock_wait: (.settings.renovate_lock_wait | keys)}' $f)"
+  done
+  for f in ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain}; do
     # The settings the pin's defaults changed, at what the old code did:
     # the connector's protocol, and the steward's red-fix branch.
     jq -e '.settings.review_adapter == "codex" and .settings.review_shape == "rounds" and .settings.red_fix_branch == "autoland/red-"' $f >/dev/null \
@@ -215,8 +247,23 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
     and .settings.judge_engines == []
     and .settings.priority_labels == {first: "high"}
     and .settings.stall_after == {high: 1800, medium: 7200, low: 7200}
-    and .settings.bot_emails == ["49699333+dependabot[bot]@users.noreply.github.com"]' \
+    and .settings.bot_emails == ["49699333+dependabot[bot]@users.noreply.github.com"]
+    and .settings.settled_context == "review-settled"
+    and .settings.disputed_p2 == "block"
+    and .settings.renovate_run == 7200
+    and .settings.renovate_lock_wait == {event_gap: 20, pass: 3600, asks: 3, standing: 21600, releases: 3, release_gap: 600}' \
     ${withApp.plain} >/dev/null || fail "plain's settings aren't the steward's: $(jq -c .settings ${withApp.plain})"
+  jq -e '.settings.settled_context == "custom/settled"
+    and .settings.disputed_p2 == "judge"
+    and .settings.renovate_run == 5400
+    and .settings.renovate_lock_wait == {event_gap: 15, pass: 1800, asks: 2, standing: 10800, releases: 2, release_gap: 300}' \
+    ${customFlowHomelab} >/dev/null || fail "custom flow settings did not propagate: $(jq -c .settings ${customFlowHomelab})"
+  jq -e '.settings.disputed_p2 == "block"' ${customFlowPlain} >/dev/null \
+    || fail "per-repo disputedP2 override did not propagate: $(jq -c .settings.disputed_p2 ${customFlowPlain})"
+  sweepConfig=$(grep -aoE "/nix/store/[a-z0-9]{32}-renovate-sweep\.json" ${customSweep} | head -1)
+  [ -n "$sweepConfig" ] || fail "no config found in custom renovate-sweep wrapper"
+  jq -e '.renovateRun == 5400 and .lockWait == {eventGap: 15, pass: 1800, asks: 2, standing: 10800, releases: 2, releaseGap: 300}' \
+    "$sweepConfig" >/dev/null || fail "custom renovate-sweep config does not match flow settings: $(cat "$sweepConfig")"
   jq -e '.trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}]
     and .settings.verdict_authors == [{"login": "sams-steward[bot]", "id": 123457}, {"login": "sam-workers[bot]", "id": 3}] and .settings.job_login == {"login": "sam-workers[bot]", "id": 3}' ${withApp.plain} >/dev/null \
     || fail "with a machinery App, not the steward's authors, bots and verdict authors: $(jq -c '{trusted_authors, verdict_authors: .settings.verdict_authors}' ${withApp.plain})"
@@ -230,20 +277,39 @@ in pkgs.runCommand "autoland-shadow-check" { nativeBuildInputs = [ pkgs.jq ]; } 
     jq -e '.settings.major_key_file == "/run/autoland-flow-keys/major-seal"' $f >/dev/null \
       || fail "$f doesn't name renovate-sweep's key by its file"
   done
-  ${flowFiles} flow --stand-in-keys ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain} || fail "Conary's flow::Config refuses a rendered config"
+  ${flowFiles} flow --stand-in-keys ${withApp.homelab} ${withApp.plain} ${noApp.plain} ${customPlain} ${customFlowHomelab} ${customFlowPlain} || fail "Conary's flow::Config refuses a rendered config"
   ${flowFiles} policy ${policy} || fail "Conary's Policy refuses the machine's class policy"
+  # Negative check: leaving any rendered settings key or renovate_lock_wait
+  # key to Conary's default (missing from the rendered config) fails the
+  # rendered-keys check.
+  for key in $(jq -r '.settings[]' pinned.json); do
+    jq --arg k "$key" 'del(.settings[$k])' ${withApp.homelab} > missing.json
+    if check_rendered_keys missing.json; then
+      fail "leaving settings.$key to Conary's default passed autoland-shadow check"
+    fi
+  done
+  for key in $(jq -r '.lock_wait[]' pinned.json); do
+    jq --arg k "$key" 'del(.settings.renovate_lock_wait[$k])' ${withApp.homelab} > missing.json
+    if check_rendered_keys missing.json; then
+      fail "leaving settings.renovate_lock_wait.$key to Conary's default passed autoland-shadow check"
+    fi
+  done
   # And they refuse what the machine's cn would: a key Conary doesn't know,
-  # a value of the wrong type, an unknown or colliding stage label, a policy
-  # with a key it doesn't take.
+  # a value of the wrong type, an unknown or colliding stage label, an
+  # invalid settled_context, or a policy with a key it doesn't take.
   jq '.settings.bogus = 1' ${withApp.homelab} > key.json
   jq '.settings.rounds = "two"' ${withApp.homelab} > type.json
   jq '.settings.stage_labels.bogus = "waiting: bogus"' ${withApp.homelab} > stage-key.json
   jq '.settings.stage_labels.owner = .settings.hold_label' ${withApp.homelab} > stage-collide.json
+  jq '.settings.settled_context = "conary/settled"' ${withApp.homelab} > settled-reserved.json
+  jq '.settings.settled_context = ""' ${withApp.homelab} > settled-empty.json
   jq '. + {bogus: []}' ${policy} > policy.json
   ! ${flowFiles} flow --stand-in-keys key.json || fail "a flow config with a key Conary doesn't know was taken"
   ! ${flowFiles} flow --stand-in-keys type.json || fail "a flow config with a value of the wrong type was taken"
   ! ${flowFiles} flow --stand-in-keys stage-key.json || fail "a flow config with a stage_labels key Conary doesn't know was taken"
   ! ${flowFiles} flow --stand-in-keys stage-collide.json || fail "a flow config with colliding stage_labels was taken"
+  ! ${flowFiles} flow --stand-in-keys settled-reserved.json || fail "a flow config with reserved conary/ settled_context was taken"
+  ! ${flowFiles} flow --stand-in-keys settled-empty.json || fail "a flow config with empty settled_context was taken"
   ! ${flowFiles} policy policy.json || fail "a policy with a key Conary doesn't know was taken"
   touch $out
 ''
