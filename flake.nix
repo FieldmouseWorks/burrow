@@ -105,6 +105,11 @@
             "house"
           ] ++ builtins.fromJSON (builtins.readFile ./modules/autoland/baseline-docs.json);
           testInputs = pkgs: [ pkgs.rustc pkgs.git pkgs.gh pkgs.jq pkgs.nixVersions.latest pkgs.util-linux pkgs.openssl pkgs.curl pkgs.python3 ];
+          # Their tests are lints over every crate's: the workflows' that
+          # tests install executables one way and that the negative run
+          # finds every test file, and burrow-test's that tests find the
+          # repo and run programs through it.
+          readsTests = [ "burrow-flake-check" "burrow-test" ];
         };
       };
       # A workspace below its repo's root whose test reads a file outside

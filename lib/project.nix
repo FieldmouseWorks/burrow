@@ -38,7 +38,10 @@
   # rebuilds for a change to code that reaches it, or to a manifest or the
   # lockfile, which the shared dependency build (deps) is made from.
   # packages.default then joins them. Each package's tests are a check of
-  # its own, rust-test-PACKAGE.
+  # its own, rust-test-PACKAGE, built without the other packages' tests, so
+  # a change to one package's tests reruns only its own; `readsTests =
+  # [ "lints" ]` names the packages whose tests read every package's tests
+  # (a lint over them), whose checks build with them all.
   rust ? null,
   # Python: ruff's error rules (syntax errors, undefined names) over DIRS.
   # `format = true` also holds them to `ruff format`.
@@ -71,6 +74,7 @@ let
     runtimeInputs = _: [ ];
     include = [ ];
     members = false;
+    readsTests = [ ];
     nativeBuildInputs = _: [ ];
     buildInputs = _: [ ];
   } // (if rust == null then { } else rust);
@@ -640,13 +644,14 @@ let
       tests = d:
         let
           name = nameOf d;
-          # untestedSrc with its own files over it.
+          whole = builtins.elem name rustCfg.readsTests;
+          # untestedSrc with its own files over it, or all of it.
           view = common // {
-            src = untestedSrc;
+            src = if whole then rustSrc.src else untestedSrc;
             pname = name;
             cargoArtifacts = dev;
             cargoExtraArgs = "--locked -p ${lib.escapeShellArg name}";
-            postUnpack = ''
+            postUnpack = lib.optionalString (!whole) ''
               cp -rT --no-preserve=ownership ${ownSource d} "$sourceRoot"/${lib.escapeShellArg (srcPrefix + fromRust d)}
               chmod -R u+w "$sourceRoot"
             '' + (rustSrc.postUnpack or "");
@@ -689,7 +694,12 @@ let
             '';
           });
         });
+      # A name that isn't a tested package's would leave the lint it means
+      # without the tests it reads.
+      unknown = lib.subtractLists (map nameOf testedDirs) rustCfg.readsTests;
     in
+    assert lib.assertMsg (unknown == [ ])
+      "rust.readsTests names no package whose tests the checks run: ${toString unknown}";
     {
       # They read the tests, and clippy compiles them, but neither runs one.
       rust-fmt = craneLib.cargoFmt (rustSrc // { cargoExtraArgs = "--all"; passthru.testFiles = [ ]; });
