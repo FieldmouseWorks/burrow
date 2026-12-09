@@ -243,34 +243,37 @@ fn run_all_inner(
     let mut remaining_wait = lock_wait;
     let mut kicked = 0usize;
     let mut errors = Vec::new();
+    let mut global_stop = None;
     for (repo_key, holding) in &record.repos {
         if !holding.lands(Owner::Conaryd) {
             continue;
         }
-        let repo: Repo = repo_key
-            .parse()
-            .map_err(|e| format!("{repo_key}: not a repository: {e}"))?;
-        let repo_canon = repo.canonical();
-        match check_repo_gates(cfg, &repo)? {
-            Gate::Open => {}
-            Gate::BelowLayer => return Ok(Outcome::BelowLayer),
-            Gate::MachinePaused(reason) => {
-                watch::run(&cfg.watch).map_err(|e| e.to_string())?;
-                return Ok(Outcome::Skipped(format!(
-                    "conary-flow machine is paused ({reason})"
-                )));
+        let repo: Repo = match repo_key.parse() {
+            Ok(repo) => repo,
+            Err(e) => {
+                errors.push(format!("{repo_key}: not a repository: {e}"));
+                return Err(errors.join("; "));
             }
-            Gate::RepoSkipped(_) => continue,
+        };
+        let repo_canon = repo.canonical();
+        match check_repo_gates(cfg, &repo) {
+            Ok(Gate::Open) => {}
+            Ok(gate @ (Gate::BelowLayer | Gate::MachinePaused(_))) => {
+                global_stop = Some(gate);
+                break;
+            }
+            Ok(Gate::RepoSkipped(_)) => continue,
+            Err(e) => {
+                errors.push(e);
+                return Err(errors.join("; "));
+            }
         }
 
         match kick_repo_with_retry(cfg, &repo, &mut remaining_wait, &mut runner) {
             Ok(Gate::Open) => kicked += 1,
-            Ok(Gate::BelowLayer) => return Ok(Outcome::BelowLayer),
-            Ok(Gate::MachinePaused(reason)) => {
-                watch::run(&cfg.watch).map_err(|e| e.to_string())?;
-                return Ok(Outcome::Skipped(format!(
-                    "conary-flow machine is paused ({reason})"
-                )));
+            Ok(gate @ (Gate::BelowLayer | Gate::MachinePaused(_))) => {
+                global_stop = Some(gate);
+                break;
             }
             Ok(Gate::RepoSkipped(_)) => continue,
             Err(e) => errors.push(format!("{repo_canon}: {e}")),
@@ -279,6 +282,16 @@ fn run_all_inner(
 
     if !errors.is_empty() {
         return Err(errors.join("; "));
+    }
+    match global_stop {
+        Some(Gate::BelowLayer) => return Ok(Outcome::BelowLayer),
+        Some(Gate::MachinePaused(reason)) => {
+            watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+            return Ok(Outcome::Skipped(format!(
+                "conary-flow machine is paused ({reason})"
+            )));
+        }
+        Some(Gate::Open | Gate::RepoSkipped(_)) | None => {}
     }
     watch::run(&cfg.watch).map_err(|e| e.to_string())?;
     if kicked == 0 {
