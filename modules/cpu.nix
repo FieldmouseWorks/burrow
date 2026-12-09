@@ -6,7 +6,8 @@
 # threads for cargo and test runners to size themselves by. A repo's own
 # queue (the steward's proof slots, a repo's gate lock) decides which of its
 # jobs goes next; heavy decides whether the machine has room for it now,
-# and serves who waits for room in the order they came, HOST-update first.
+# and serves who waits for room in the order they came, HOST-update first,
+# then CI. A run holds its slot for at most `heavy.timeout` seconds.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -16,12 +17,14 @@ let
   # The binary with its config; it reads every field, and refuses one it
   # doesn't know. argv0 stays `heavy`, as callers and `ps` name it.
   heavyConfig = pkgs.writeText "heavy.json" (builtins.toJSON {
-    inherit (cfg.heavy) slots grace dir;
+    inherit (cfg.heavy) slots grace dir timeout;
     setsid = "${pkgs.util-linux}/bin/setsid";
   });
   heavy = pkgs.runCommand "heavy" {
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "heavy";
+    # The config it's wrapped with, for the check to read.
+    passthru.config = heavyConfig;
   } ''
     makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-heavy}/bin/burrow-heavy \
       $out/bin/heavy --inherit-argv0 --add-flags ${heavyConfig}
@@ -90,6 +93,17 @@ in
         internal = true;
         description = "Seconds a cancelled heavy run gets to stop before its processes are killed (the check's is shorter).";
       };
+      timeout = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = 3600;
+        description = ''
+          The most seconds a heavy run holds its slot (every slot, with
+          `--all`). Past it the run is stopped as a cancelled one is, TERM
+          then KILL, and exits 124, so a hung test can't hold a slot for
+          hours while gates wait. A run may set its own with `heavy
+          --timeout SECONDS` (0: no limit). Null is no limit.
+        '';
+      };
       dir = lib.mkOption {
         type = lib.types.str;
         default = dir;
@@ -130,17 +144,22 @@ in
 
               heavy -- COMMAND...               run it in one of ${toString cfg.heavy.slots} machine-wide slots
               heavy --wait 600 -- COMMAND...    give up (exit 75) after 10 minutes
+              heavy --timeout 7200 -- CMD...    hold the slot up to 2 hours (0: no limit)
+              heavy --gate -- COMMAND...        CI: in line ahead of ordinary runs
               heavy --all -- COMMAND...         take every slot: the machine to itself
-              heavy status                      which slots are busy
+              heavy status                      which slots are busy, who holds them
 
           It waits in line for a slot (first come, first served, after the
-          machine's update), then runs the command with HEAVY_JOBS (its
+          machine's update, then CI: `--gate`, or HEAVY_DEFAULT_CLASS=gate as
+          CI runners set), then runs the command with HEAVY_JOBS (its
           share of the threads), CARGO_BUILD_JOBS and RUST_TEST_THREADS set.
           NIX_CONFIG defaults to max-jobs = 1 and cores = that share
           (`--nix-jobs N`: N derivations at once, the share divided among them),
           before any caller settings so those win (per-client build limits, not a CPU quota):
           size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
-          Calls inside a slot don't take another. `--all` is for a run that
+          Calls inside a slot don't take another. A run still going after ${
+            if cfg.heavy.timeout == null then "its `--timeout`" else "${toString cfg.heavy.timeout}s (or its `--timeout`)"
+          } is stopped and exits 124. `--all` is for a run that
           has a deadline and must not share the machine (a nightly gate), and
           holds every other heavy run off until it ends, so keep it to those.
 

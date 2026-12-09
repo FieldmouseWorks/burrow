@@ -170,6 +170,10 @@ in
       environment = {
         RUNNER_ROOT = root;
         HOME = root;
+        # Its jobs are CI someone waits on to merge: their heavy runs wait
+        # in line ahead of ordinary ones (crates/burrow-heavy's line.rs),
+        # and still behind --first and --all.
+        HEAVY_DEFAULT_CLASS = "gate";
       };
       serviceConfig = {
         # Started once its runner is: its credential is loaded by then.
