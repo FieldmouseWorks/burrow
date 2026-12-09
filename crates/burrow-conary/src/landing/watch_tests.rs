@@ -1432,15 +1432,13 @@ fn kick_run_retries_on_specific_lock_busy_and_handles_non_utf8_stderr() {
 
     let count_file = fx.dir.path().join("count");
     let fake_cn = fx.dir.path().join("cn");
-    fs::write(
+    burrow_test::executable(
         &fake_cn,
         format!(
             "#!/bin/sh\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n + 1))\necho \"$n\" > \"{c}\"\nif [ \"$n\" -eq 1 ]; then\n  printf '\\377\\376cn: lock acquisition failed because the operation would block\\n' >&2\n  exit 1\nfi\nexit 0\n",
             c = count_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_cn, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut watch_cfg = fx.watch_cfg.clone();
     watch_cfg.flow_configs = Some(flow_configs);
@@ -1462,14 +1460,13 @@ fn kick_run_retries_on_specific_lock_busy_and_handles_non_utf8_stderr() {
 
     // Unrelated stderr containing "operation would block" must not trigger retries.
     let count_file2 = fx.dir.path().join("count2");
-    fs::write(
+    burrow_test::executable(
         &fake_cn,
         format!(
             "#!/bin/sh\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n + 1))\necho \"$n\" > \"{c}\"\necho 'socket: operation would block' >&2\nexit 1\n",
             c = count_file2.display()
         ),
-    )
-    .unwrap();
+    );
     let err = crate::landing::kick::run(&kick_cfg, "sam/app")
         .expect_err("unrelated would-block stderr must fail immediately");
     assert!(err.contains("exited with 1"), "{err}");
