@@ -46,6 +46,8 @@ pub struct Facts {
     pub unstick: bool,
     /// proj stop ended it.
     pub stopped: bool,
+    /// Budget cap stopped it; nothing resumes it.
+    pub capped: bool,
     /// How it said it ends: await, ask, done, or undeclared when it wouldn't.
     pub end: Option<String>,
     /// What the job is about.
@@ -82,6 +84,7 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
     let (since, due, phase) = match f.state.as_str() {
         _ if !matches!(f.state.as_str(), "queued" | "running")
             && !f.stopped
+            && !f.capped
             && let Some((since, reset)) = f.quota_reset =>
         {
             kick = Some(crate::watch::kick_for(crate::github_quota::LIMIT));
@@ -147,7 +150,7 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
             None => return None,
         },
         state => {
-            if f.stopped || f.owned {
+            if f.stopped || f.owned || f.capped {
                 return None;
             }
             if state != "done" {

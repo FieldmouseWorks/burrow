@@ -408,3 +408,18 @@ fn a_policy_hold_is_not_a_queue_stall() {
         .is_none()
     );
 }
+
+#[test]
+fn a_budget_capped_turn_is_not_watched_even_with_quota_reset() {
+    let cfg: Config = serde_json::from_value(example()).unwrap();
+    let f = Facts {
+        id: "cap".into(),
+        turn: "1".into(),
+        state: "budget cap exceeded: session context 203144 tokens >= ceiling 200000 tokens".into(),
+        capped: true,
+        ended: 1000,
+        quota_reset: Some((1000, 2000)),
+        ..Facts::default()
+    };
+    assert!(job_wait(&cfg, &f).is_none());
+}

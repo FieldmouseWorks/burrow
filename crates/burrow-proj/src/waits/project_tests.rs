@@ -323,3 +323,21 @@ fn a_first_publication_that_failed_leaves_none_written_yet() {
     assert!(file.exists());
     assert!(entry_of(&r.cfg, "orphan").is_none());
 }
+
+#[test]
+fn a_budget_capped_job_is_not_watched_by_the_watchdog() {
+    let r = watched();
+    let job = r.job("capped", None);
+    let outcome = "budget cap exceeded: session context 203144 tokens >= ceiling 200000 tokens\n";
+    fs::write(job.turn("1", "outcome"), outcome).unwrap();
+    assert!(
+        project(&r.cfg, &job, None).is_none(),
+        "a budget-capped job cannot resume and must not be watched as stalled"
+    );
+    let rec = crate::record::derive(&job);
+    assert!(
+        rec.next.contains("budget cap"),
+        "expected budget cap in next, got: {}",
+        rec.next
+    );
+}

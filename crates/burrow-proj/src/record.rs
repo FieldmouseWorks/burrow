@@ -387,6 +387,7 @@ fn next(stage: &Stage, wait: &[Wait], facts: Option<&Facts>) -> String {
         (Stage::Queued, _) => "its turn takes a slot once one is free and it's picked".into(),
         (Stage::Running, _) => "its turn runs to its end".into(),
         (_, Some(f)) if f.stopped => "nothing: proj stop ended it".into(),
+        (_, Some(f)) if f.capped => "nothing: budget cap exceeded".into(),
         (_, Some(f)) if f.owned => "its starter acts on how its turn ended".into(),
         (Stage::Ended(how), _) if how == "done" => "nothing: it's done".into(),
         (_, None) => "nothing until its first turn is started".into(),
@@ -596,6 +597,7 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
         owned: Request::peek(job).is_ok_and(|r| r.owned),
         unstick: unstuck(job),
         stopped: job.turn_marker(&n, TurnMarker::Stopped).exists(),
+        capped: crate::budget::is_capped(job),
         end: opt(job.turn_marker(&n, TurnMarker::End)),
         link: Schedule::peek(job)
             .ok()
