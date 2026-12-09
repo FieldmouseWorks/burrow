@@ -1,10 +1,11 @@
 # What burrow-reviewer posts, read back by Conary at the rev burrow's crates
 # pin, as its `conary` reviewer adapter (`cn ingest`): the word the ledger
 # records for a head is the one the poster meant. The tests are #[ignore]d
-# where no `cn` is given (crates' rust-test); here they get the pinned one.
+# where no `cn` is given (crates' rust-test-burrow-judge); here they get the
+# pinned one.
 { self, pkgs, crates, system, ... }:
 let
-  tests = crates.checks.${system}.rust-test.testBinaries "burrow-judge";
+  tests = crates.checks.${system}.rust-test-burrow-judge.testBinaries;
 in
 pkgs.runCommand "reviewer-readback" {
   BURROW_REVIEWER_CN = "${self.packages.${system}.conary}/bin/cn";

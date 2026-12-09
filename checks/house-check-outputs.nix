@@ -4,16 +4,14 @@
 # in one upload. burrow's own never got there, so every negative run built
 # the base's again to tell that it passes (#1730). Here on the smallest
 # project that has them, and the one with a native library.
-{ self, pkgs, system, ... }:
+{ self, pkgs, system, nixpkgs, ... }:
 let
   checks = self.checks.${system};
-  outputs = [
-    checks.house-rust-test
-    checks.house-rust-clippy
-    checks.house-native-rust-test
-    checks.house-native-rust-clippy
-  ];
+  # Every package's tests and clippy, on both.
+  outputs = nixpkgs.lib.attrValues (nixpkgs.lib.filterAttrs
+    (n: _: builtins.match "house-(native-)?rust-(test-.*|clippy)" n != null) checks);
 in
+assert nixpkgs.lib.assertMsg (builtins.length outputs > 3) "house-check-outputs reads ${toString (builtins.length outputs)} checks, not the tests of each package";
 pkgs.runCommand "house-check-outputs-check" { } ''
   for check in ${toString outputs}; do
     if [ -n "$(ls -A "$check")" ]; then

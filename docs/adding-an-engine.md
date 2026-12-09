@@ -97,8 +97,9 @@ Copy the structure of [modules/engines/antigravity.nix](../modules/engines/antig
   - `capabilities`, `meters`, `deadlineSeconds`, and read-only `pluginPackage`
 - Wrap the crate binary with `makeBinaryWrapper` pointing at its generated
   config file and assign `burrow.agents.engines.<name>` when enabled.
-- Register the module in [flake.nix](../flake.nix) (`moduleFiles`, `names`, and
-  its standalone evaluation check in `standalone-<name>`).
+- Register the module in [flake.nix](../flake.nix) (`moduleFiles` and `names`),
+  and give its standalone evaluation check, `standalone-<name>`, what it needs
+  to evaluate in [tests/standalone-checks.nix](../tests/standalone-checks.nix).
 
 ## 3. Add the conformance check (`proofs/agents.nix`)
 
