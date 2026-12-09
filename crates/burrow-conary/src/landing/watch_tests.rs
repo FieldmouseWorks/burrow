@@ -1195,3 +1195,111 @@ fn per_repo_kick_honors_machine_pause_and_fails_closed_when_corrupt() {
     assert_eq!(outcome, Outcome::Kicked);
     assert_eq!(called, 1);
 }
+
+#[test]
+fn kick_skips_when_repo_flow_lock_is_held_by_active_pass() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let stale_at = 1_000_000_000.0;
+    fs::create_dir_all(watch_cfg.watch.parent().unwrap()).unwrap();
+    fs::write(
+        &watch_cfg.watch,
+        serde_json::to_vec(&WatchFile {
+            at: stale_at,
+            items: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let kick_cfg = KickConfig {
+        watch: watch_cfg.clone(),
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    // Hold the repo's flow lock as `conaryd` does while running a pass.
+    let repo_dir = fx.repo_dir("sam/app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let lock_path = repo_dir.join("lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let mut called = 0usize;
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Err("cn: lock acquisition failed because the operation would block".into())
+    })
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Skipped("sam/app already has a flow pass running".into())
+    );
+    assert_eq!(called, 0, "cn must not run while flow lock is held");
+
+    let all_outcome = crate::landing::kick::run_all_with(&kick_cfg, |_, _| {
+        called += 1;
+        Err("cn: lock acquisition failed because the operation would block".into())
+    })
+    .unwrap();
+    assert!(matches!(all_outcome, Outcome::Skipped(_)));
+    assert_eq!(called, 0);
+    let after_all: WatchFile =
+        serde_json::from_slice(&fs::read(&watch_cfg.watch).unwrap()).unwrap();
+    assert!(
+        after_all.at > stale_at,
+        "run_all with only active-pass skips should still refresh watch.at"
+    );
+
+    drop(lock);
+
+    // If `conaryd` acquires the lock between pre-check and `cn flow kick`,
+    // a failed `cn` invocation while the lock is held still resolves to Skipped.
+    let mut raced_lock = None;
+    let raced = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        f.try_lock().unwrap();
+        raced_lock = Some(f);
+        Err("cn: lock acquisition failed because the operation would block".into())
+    })
+    .unwrap();
+    assert_eq!(
+        raced,
+        Outcome::Skipped("sam/app already has a flow pass running".into())
+    );
+    assert_eq!(called, 1);
+    drop(raced_lock);
+
+    // Once the lock is free, `run_with` kicks normally.
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, 2);
+}

@@ -8,6 +8,8 @@
 //! - settings must allow the repository (not paused);
 //! - `conary-flow` pause files (machine and repository) must be absent and readable.
 
+use std::fs::{OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -136,8 +138,21 @@ pub fn run_with(
         )));
     }
 
+    if flow_lock_busy(&cfg.watch.data, &repo)? {
+        return Ok(Outcome::Skipped(format!(
+            "{repo_canon} already has a flow pass running"
+        )));
+    }
+
     let args = build_kick_args(cfg, &repo)?;
-    invoke(&cfg.cn, &args)?;
+    if let Err(e) = invoke(&cfg.cn, &args) {
+        if flow_lock_busy(&cfg.watch.data, &repo)? {
+            return Ok(Outcome::Skipped(format!(
+                "{repo_canon} already has a flow pass running"
+            )));
+        }
+        return Err(e);
+    }
     // Refresh watch projections only after `cn flow kick` succeeds so a failed
     // flow pass never advances `watch.at` and masks a stale source.
     watch::run(&cfg.watch).map_err(|e| e.to_string())?;
@@ -172,6 +187,7 @@ pub fn run_all_with(
     }
 
     let mut kicked = 0usize;
+    let mut running = 0usize;
     let mut errors = Vec::new();
     for (repo_key, holding) in &record.repos {
         if !holding.lands(Owner::Conaryd) {
@@ -190,9 +206,19 @@ pub fn run_all_with(
         {
             continue;
         }
+        if flow_lock_busy(&cfg.watch.data, &repo)? {
+            running += 1;
+            continue;
+        }
         match build_kick_args(cfg, &repo).and_then(|args| invoke(&cfg.cn, &args)) {
             Ok(()) => kicked += 1,
-            Err(e) => errors.push(format!("{repo_canon}: {e}")),
+            Err(e) => {
+                if flow_lock_busy(&cfg.watch.data, &repo)? {
+                    running += 1;
+                } else {
+                    errors.push(format!("{repo_canon}: {e}"));
+                }
+            }
         }
     }
 
@@ -201,11 +227,43 @@ pub fn run_all_with(
     }
     watch::run(&cfg.watch).map_err(|e| e.to_string())?;
     if kicked == 0 {
-        Ok(Outcome::Skipped(
-            "no active unpaused conaryd-held repos to kick".into(),
-        ))
+        if running > 0 {
+            Ok(Outcome::Skipped(
+                "every active conaryd-held repo already has a flow pass running".into(),
+            ))
+        } else {
+            Ok(Outcome::Skipped(
+                "no active unpaused conaryd-held repos to kick".into(),
+            ))
+        }
     } else {
         Ok(Outcome::Kicked)
+    }
+}
+
+/// Returns `true` when `conaryd` (or another `cn flow` pass) currently holds
+/// `repo`'s per-repo flow lock, so `cn flow kick` would only fail with `WouldBlock`.
+fn flow_lock_busy(data: &Path, repo: &Repo) -> Result<bool, String> {
+    let lock_path = data.join("flow").join(repo.canonical()).join("lock");
+    let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "{}: lock {}: {e}",
+                repo.canonical(),
+                lock_path.display()
+            ));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(format!(
+            "{}: lock {}: {e}",
+            repo.canonical(),
+            lock_path.display()
+        )),
     }
 }
 
