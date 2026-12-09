@@ -1085,3 +1085,178 @@ fn a_turn_denied_as_it_takes_its_slot_parks_on_that_rule() {
         Some(crate::wait::Wait::Policy(crate::wait::Rule::Paused))
     );
 }
+
+#[test]
+fn status_line_skips_empty_queue_and_retry_admission_checks_retry_pending_first() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let git_log = tmp.path().join("git.calls");
+    let fake_git = tmp.path().join("fake-git");
+    burrow_test::executable(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            git_log.display()
+        ),
+    );
+    cfg.tools.git = fake_git;
+    // Historical finished jobs with no policy-admission bound: a status scan
+    // must never spawn git or write policy-admission for any of them.
+    for i in 0..30 {
+        let id = format!("old-{i:02}");
+        let job = Job::new(&cfg, &id);
+        fs::create_dir_all(&job.dir).unwrap();
+        fs::write(
+            job.path("project"),
+            tmp.path().join("missing").display().to_string(),
+        )
+        .unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.turn("1", "outcome"), "done\n").unwrap();
+    }
+    // Corrupt retry checkpoint on a job while .queue is empty: slot::line
+    // skips retry::admission completely when .queue has no entries.
+    let corrupt = Job::new(&cfg, "corrupt");
+    fs::create_dir_all(&corrupt.dir).unwrap();
+    corrupt.set_turns(1).unwrap();
+    fs::write(corrupt.turn("1", "retry-migration"), "{not json").unwrap();
+    assert!(crate::slot::line(&cfg).is_empty());
+    assert!(!git_log.exists(), "empty queue line spawned git");
+    for i in 0..30 {
+        assert!(
+            !crate::policy::path(&Job::new(&cfg, &format!("old-{i:02}")), "admission").exists(),
+            "empty queue line wrote policy-admission"
+        );
+    }
+
+    // Remove the corrupt job and verify retry::admission checks retry_pending
+    // first without touching unbound non-retrying jobs or spawning git.
+    fs::remove_dir_all(&corrupt.dir).unwrap();
+    let policy = crate::policy::View::load(&cfg);
+    assert!(
+        crate::retry::admission_read(&cfg, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(crate::retry::admission(&cfg).unwrap().is_empty());
+    assert!(
+        !git_log.exists(),
+        "retry::admission spawned git for non-retrying jobs"
+    );
+    for i in 0..30 {
+        assert!(
+            !crate::policy::path(&Job::new(&cfg, &format!("old-{i:02}")), "admission").exists(),
+            "retry::admission wrote policy-admission for non-retrying job"
+        );
+    }
+}
+
+#[test]
+fn status_line_and_retry_admission_use_live_index_and_stay_readonly() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let git_log = tmp.path().join("git.calls");
+    let fake_git = tmp.path().join("fake-git");
+    burrow_test::executable(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            git_log.display()
+        ),
+    );
+    cfg.tools.git = fake_git;
+    let checkpoint = |name: &str, waited: i64| {
+        serde_json::json!({
+            "waited": waited,
+            "said": null,
+            "deadline": null,
+            "name": name,
+            "first": false,
+            "retained": true,
+        })
+        .to_string()
+    };
+
+    // Seed the live index and verify retry::admission restricts its scan to
+    // live jobs when valid (ignoring an unindexed job with corrupt checkpoint).
+    crate::live::candidates(&cfg, &Default::default()).unwrap();
+    let unindexed = Job::new(&cfg, "unindexed");
+    fs::create_dir_all(&unindexed.dir).unwrap();
+    unindexed.set_turns(1).unwrap();
+    fs::write(unindexed.turn("1", "retry-migration"), "{not json").unwrap();
+
+    let live_retry = Job::new(&cfg, "live-retry");
+    fs::create_dir_all(&live_retry.dir).unwrap();
+    live_retry.set_turns(1).unwrap();
+    crate::policy::bind(
+        &live_retry,
+        crate::policy::Identity::Repository("sam/web".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    fs::write(
+        live_retry.turn("1", "retry-migration"),
+        checkpoint("2-1000-live-retry", 1000),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "live-retry");
+
+    let policy = crate::policy::View::load(&cfg);
+    let pending = crate::retry::admission_read(&cfg, &policy).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, "live-retry");
+
+    // Non-empty .queue with an unbound pending retry and a paused bound retry:
+    // slot::line hides the paused one and never binds or spawns git for the unbound one.
+    let unbound = Job::new(&cfg, "unbound");
+    fs::create_dir_all(&unbound.dir).unwrap();
+    fs::write(
+        unbound.path("project"),
+        tmp.path().join("missing").display().to_string(),
+    )
+    .unwrap();
+    unbound.set_turns(1).unwrap();
+    fs::write(
+        unbound.turn("1", "retry-migration"),
+        checkpoint("2-1001-unbound", 1001),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "unbound");
+    fs::write(jobs.join(".queue/2-1001-unbound"), "999999\n").unwrap();
+
+    let paused = Job::new(&cfg, "paused-retry");
+    fs::create_dir_all(&paused.dir).unwrap();
+    paused.set_turns(1).unwrap();
+    crate::policy::bind(
+        &paused,
+        crate::policy::Identity::Repository("sam/box".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    cfg.settings
+        .as_ref()
+        .unwrap()
+        .command(&["pause".into(), "sam/box".into()], "test")
+        .unwrap();
+    fs::write(
+        paused.turn("1", "retry-migration"),
+        checkpoint("2-1002-paused-retry", 1002),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "paused-retry");
+    fs::write(jobs.join(".queue/2-1002-paused-retry"), "999999\n").unwrap();
+
+    let line = crate::slot::line(&cfg);
+    let shown: Vec<&str> = line.iter().map(|w| w.job.as_str()).collect();
+    assert_eq!(shown, ["unbound"]);
+    assert!(
+        !crate::policy::path(&unbound, "admission").exists(),
+        "slot::line wrote policy-admission during read-only status"
+    );
+    assert!(
+        !git_log.exists(),
+        "slot::line spawned git during read-only status"
+    );
+}

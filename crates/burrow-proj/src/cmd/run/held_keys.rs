@@ -135,6 +135,52 @@ fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
     }
 }
 
+/// Judge whether `had` (currently holding `key`) is still at work and matches
+/// `start`: `Ok(Some(had))` to join, `Ok(None)` if it has ended, or `Err` if
+/// its state can't be read or it was started otherwise.
+fn check_join(cfg: &Config, key: &str, had: &str, start: &str) -> Result<Option<String>, Fail> {
+    let at_work = Job::new(cfg, had).at_work().map_err(|e| {
+        Fail::new(
+            1,
+            format!(
+                "proj run: can't tell whether {had}, which has the key {key}, is still at work: {e}"
+            ),
+        )
+    })?;
+    if !at_work {
+        return Ok(None);
+    }
+    // A key taken before proj kept its start is no start's.
+    if started(cfg, key)?.as_deref() != Some(start) {
+        return Err(Fail::new(
+            1,
+            format!(
+                "proj run: {had} has the key {key} and is still at work, started otherwise: a start joins only the job a start the same as it made"
+            ),
+        ));
+    }
+    Ok(Some(had.to_owned()))
+}
+
+/// Fast path for `proj run --key KEY --join`: check whether an existing job
+/// holding `key` is still at work before creating a new job directory.
+/// Returns `Ok(Some(id))` to join, `Ok(None)` when no job holds the key or
+/// the holder has ended (leaving `take_key` to claim it atomically), or `Err`
+/// if the existing job was started otherwise or can't be judged.
+pub(super) fn join_existing(cfg: &Config, key: &str, start: &str) -> Result<Option<String>, Fail> {
+    let path = key_path(cfg, key);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_fail(&path, e)),
+    }
+    let _key = key_lock(cfg, key)?;
+    let Some(had) = find_held(cfg, key)? else {
+        return Ok(None);
+    };
+    check_join(cfg, key, &had, start)
+}
+
 /// The key taken for the new job `id`, started as `start` (its
 /// [`super::New::fingerprint`]), or the job that has it: refused, or, with
 /// `join`, joined while it's still at work (`Some`, its id), and let go
@@ -158,23 +204,8 @@ pub(super) fn take_key(
         if !join {
             return Err(Fail::new(1, format!("proj run: {had} has the key {key}")));
         }
-        let at_work = Job::new(cfg, &had).at_work().map_err(|e| {
-            Fail::new(
-                1,
-                format!("proj run: can't tell whether {had}, which has the key {key}, is still at work: {e}"),
-            )
-        })?;
-        if at_work {
-            // A key taken before proj kept its start is no start's.
-            if started(cfg, key)?.as_deref() != Some(start) {
-                return Err(Fail::new(
-                    1,
-                    format!(
-                        "proj run: {had} has the key {key} and is still at work, started otherwise: a start joins only the job a start the same as it made"
-                    ),
-                ));
-            }
-            return Ok(Some(had));
+        if let Some(joined) = check_join(cfg, key, &had, start)? {
+            return Ok(Some(joined));
         }
         remove(&path)?;
     }

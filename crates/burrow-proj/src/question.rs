@@ -582,7 +582,7 @@ impl NoticeBody {
 /// Caller holds the job lock, including during resume rollback.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, String> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     recover(job)?;
     let Some(notifier) = &cfg.notify else {
         return Ok(false);
@@ -729,23 +729,22 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
             if read(&hidden).as_deref() == Some("closed") {
                 continue;
             }
-            retry = true;
             let note = format!(
                 "The same question is asked in job {leader}'s notice, which one reply answers for all."
             );
             let sent = Command::new(notifier).args(["close", &key, &note]).status();
             if !sent.as_ref().is_ok_and(|s| s.success()) {
+                retry = true;
                 errors.push(format!("question notification: {sent:?}"));
                 continue;
             }
-            if Command::new(notifier)
-                .args(["pending", &key])
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.code() == Some(1))
-                && let Err(e) = crate::state_reads::write(&hidden, "closed\n")
-            {
-                errors.push(e.to_string());
+            if pending_confirmed_clear(notifier, &key) {
+                if let Err(e) = crate::state_reads::write(&hidden, "closed\n") {
+                    retry = true;
+                    errors.push(e.to_string());
+                }
+            } else {
+                retry = true;
             }
             continue;
         }
@@ -770,7 +769,6 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
                 continue;
             }
         }
-        retry = true;
         let result = if closing.exists() {
             let said = match read_state(&closing) {
                 Ok(Some(s)) if s.starts_with("Closed: ") => s.trim_end().to_owned(),
@@ -831,19 +829,20 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
         match result {
             Ok(s) if s.success() => (),
             other => {
+                retry = true;
                 errors.push(format!("question notification: {other:?}"));
                 continue;
             }
         }
-        if closing.exists()
-            && Command::new(notifier)
-                .args(["pending", &key])
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.code() == Some(1))
-            && let Err(e) = crate::state_reads::write(&closed, "closed\n")
-        {
-            errors.push(e.to_string());
+        if pending_confirmed_clear(notifier, &key) {
+            if closing.exists()
+                && let Err(e) = crate::state_reads::write(&closed, "closed\n")
+            {
+                retry = true;
+                errors.push(e.to_string());
+            }
+        } else {
+            retry = true;
         }
     }
     if errors.is_empty() {
@@ -851,6 +850,15 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// Whether `notifier pending KEY` confirmed no delivery is pending (exit 1).
+fn pending_confirmed_clear(notifier: &Path, key: &str) -> bool {
+    std::process::Command::new(notifier)
+        .args(["pending", key])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(1))
 }
 
 #[cfg(test)]
