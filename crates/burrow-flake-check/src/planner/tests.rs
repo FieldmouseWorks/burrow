@@ -911,12 +911,9 @@ fn provenance_reads_a_file_store_and_tolerates_no_answer() {
         Some("run-d")
     );
     assert_eq!(p.query(&format!("/nix/store/{}-e", "e".repeat(32))), None);
-    // Nothing listens on a port just freed.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let gone = Provenance::new(&format!("http://127.0.0.1:{port}"));
+    // Nothing listens on a port held closed for the test.
+    let closed = burrow_test::ClosedPort::new();
+    let gone = Provenance::new(&format!("http://{}", closed.addr()));
     assert_eq!(gone.query(&format!("/nix/store/{h}-d")), None);
+    drop(closed);
 }
