@@ -32,7 +32,7 @@
 //! and no other. A link the controller puts there, or swaps in between, is
 //! made burrow.user's and nothing more: what it leads to is never touched.
 use conary_core::layout::{self, EntryKind};
-use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
+use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 use rustix::process::Uid;
 use std::ffi::{CStr, CString};
@@ -139,6 +139,8 @@ fn for_each_entry(
 
 /// Set the ledger's access in `dir`, saying what failed through `say`.
 /// Whether anything did: an entry that fails doesn't stop the rest.
+/// Serialized with an exclusive `flock` on `dir`'s own descriptor so
+/// concurrent runs never race on ACL updates without adding files to `dir`.
 pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match fs::open(dir, flags, Mode::empty()) {
@@ -149,6 +151,10 @@ pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
             return true;
         }
     };
+    if let Err(e) = lock_dir(&fd) {
+        say(format!("{}: {e}", dir.display()));
+        return true;
+    }
     let root = Pinned { name: None, fd };
     let mut failed = settle(access, &root, In::Ledger, ".", say);
     if let Err(e) = for_each_pinned(&root.fd, |entry| {
@@ -163,6 +169,18 @@ pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
         failed = true;
     }
     failed
+}
+
+/// Acquire an exclusive `flock` on an open directory descriptor, retrying on
+/// `EINTR`.
+fn lock_dir(fd: &OwnedFd) -> rustix::io::Result<()> {
+    loop {
+        match fs::flock(fd, FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Where an entry is: in the ledger's directory (or that directory itself),
@@ -255,7 +273,7 @@ fn one(
         (Some(want), now) if now.as_ref() != Some(want) => {
             fs::setxattr(&path, DEFAULT, &want.encode(), XattrFlags::empty())?;
         }
-        (None, Some(_)) => fs::removexattr(&path, DEFAULT)?,
+        (None, Some(_)) => remove_xattr(&path, DEFAULT)?,
         _ => {}
     }
     match what {
@@ -292,7 +310,7 @@ fn one(
 fn unacl(p: &Pinned, read: Option<&Acl>, limit: u32) -> rustix::io::Result<()> {
     let path = p.proc();
     if read.is_some() {
-        fs::removexattr(&path, ACCESS)?;
+        remove_xattr(&path, ACCESS)?;
     }
     let mode = p.stat()?.st_mode;
     let narrowed = read.map_or(mode & 0o7777, |acl| stripped(mode, acl)) & (0o7000 | limit);
@@ -300,6 +318,19 @@ fn unacl(p: &Pinned, read: Option<&Acl>, limit: u32) -> rustix::io::Result<()> {
         fs::chmod(&path, Mode::from_raw_mode(narrowed))?;
     }
     Ok(())
+}
+
+/// Remove xattr `name` from `path`, tolerating `ENODATA` and `ENOENT` in case
+/// the attribute or entry was already cleared since it was read.
+fn remove_xattr(path: &str, name: &str) -> rustix::io::Result<()> {
+    ignore_missing_xattr(fs::removexattr(path, name))
+}
+
+fn ignore_missing_xattr(res: rustix::io::Result<()>) -> rustix::io::Result<()> {
+    match res {
+        Ok(()) | Err(Errno::NODATA | Errno::NOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The permission bits a file in a directory with `mode` may have: none

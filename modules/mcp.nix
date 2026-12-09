@@ -99,6 +99,9 @@ in
       burrow.pipeline.layer = "essential";
       description = "Give Claude Code burrow's MCP servers";
       wantedBy = [ "multi-user.target" ];
+      # Restart atomically after daemon-reload rather than stopping before
+      # reload while its path unit's PathExists= would immediately re-start it.
+      stopIfChanged = false;
       unitConfig.ConditionPathExists = "${home}/.claude.json";
       serviceConfig = {
         Type = "oneshot";

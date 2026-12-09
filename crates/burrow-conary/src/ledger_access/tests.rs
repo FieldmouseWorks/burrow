@@ -765,4 +765,90 @@ fn large_directories_with_controller_stay_under_nofile_limit() {
     }
 }
 
+#[test]
+fn set_serializes_with_directory_flock_and_adds_no_entries() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let (_root, dir, _) = ledger();
+    let list_names = |d: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = list_names(&dir);
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held = fs::open(&dir, flags, Mode::empty()).unwrap();
+    fs::flock(&held, FlockOperation::LockExclusive).unwrap();
+
+    let ready = Arc::new(Barrier::new(2));
+    let ready_bg = Arc::clone(&ready);
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&finished);
+    let dir_bg = dir.clone();
+    let handle = std::thread::spawn(move || {
+        ready_bg.wait();
+        let res = said(&dir_bg, None);
+        done.store(true, Ordering::SeqCst);
+        res
+    });
+
+    ready.wait();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "set() must wait on the directory flock instead of racing"
+    );
+
+    drop(held);
+    let (failed, lines) = handle.join().unwrap();
+    assert!(!failed, "{lines:?}");
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(
+        list_names(&dir),
+        before,
+        "locking must not leave extra files inside the ledger directory"
+    );
+}
+
+#[test]
+fn ignore_missing_xattr_tolerates_enodata_and_enoent_only() {
+    assert_eq!(ignore_missing_xattr(Ok(())), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::NODATA)), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::NOENT)), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::PERM)), Err(Errno::PERM));
+    assert_eq!(ignore_missing_xattr(Err(Errno::ACCESS)), Err(Errno::ACCESS));
+}
+
+#[test]
+#[ignore = "touches xattrs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
+fn remove_xattr_and_unacl_tolerate_missing_attr_and_path() {
+    let (root, dir, _) = ledger();
+    let file = dir.join("etags/h1");
+    std::fs::write(&file, "etag").unwrap();
+    burrow_test::permissions(&file, 0o644);
+    // Missing xattr (ENODATA) and missing path (ENOENT) are both tolerated.
+    remove_xattr(file.to_str().unwrap(), "user.burrow_missing_xattr").unwrap();
+    remove_xattr(root.path().join("does-not-exist").to_str().unwrap(), ACCESS).unwrap();
+    // Simulate a stale ACL snapshot when the xattr has already been cleared.
+    let (_, pins) = pin(&dir.join("etags")).unwrap().unwrap();
+    let [h1] = &pins[..] else { panic!("{pins:?}") };
+    let stale = Base {
+        user: 6,
+        group: 4,
+        other: 4,
+    }
+    .with(&[(ME(), 6)], 6);
+    unacl(h1, Some(&stale), 0o700).unwrap();
+    assert_eq!(acl(&file, ACCESS), None);
+    assert_eq!(mode(&file), 0o600);
+}
+
 mod dirs;
