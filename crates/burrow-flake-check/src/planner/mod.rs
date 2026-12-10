@@ -4,6 +4,7 @@
 //! check's derivation closure and provenance, extracts shared cold derivations
 //! for the plan job, shares out remaining checks across at most `max_legs` legs
 //! weighted by cold work, and emits canonical JSON with its SHA-256 digest.
+pub(crate) mod batch;
 pub(crate) mod graph;
 pub(crate) mod nix;
 
@@ -273,8 +274,7 @@ struct CliOverrides {
     no_shared_cold: bool,
     skip: Vec<String>,
     skip_seen: bool,
-    build_store: Option<String>,
-    build_store_key: Option<String>,
+    build: crate::builds::flags::CommonBuildFlags,
     out: Option<PathBuf>,
     digest_out: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
@@ -300,6 +300,10 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
                 .cloned()
                 .ok_or_else(|| err(format!("{flag} requires a value")))
         };
+        if cli.build.take_store(arg, || next(&mut i, arg))? {
+            i += 1;
+            continue;
+        }
         match arg {
             "-h" | "--help" => return Ok(None),
             "--flake" => cli.flake = PathBuf::from(next(&mut i, "--flake")?),
@@ -312,14 +316,6 @@ fn parse_cli_flags(args: &[String]) -> Result<Option<CliOverrides>> {
             "--skip" => {
                 cli.skip_seen = true;
                 cli.skip.push(next(&mut i, "--skip")?);
-            }
-            "--build-store" => {
-                let trimmed = next(&mut i, "--build-store")?.trim().to_owned();
-                cli.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
-            }
-            "--build-store-key" => {
-                let trimmed = next(&mut i, "--build-store-key")?.trim().to_owned();
-                cli.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
             }
             "--out" => cli.out = Some(PathBuf::from(next(&mut i, "--out")?)),
             "--digest-out" => cli.digest_out = Some(PathBuf::from(next(&mut i, "--digest-out")?)),
@@ -386,16 +382,7 @@ where
         skip.extend(v.split_whitespace().map(str::to_owned));
     }
 
-    let build_store = cli.build_store.or_else(|| {
-        non_empty(env_var("BUILDS_SUBSTITUTER"))
-            .or_else(|| non_empty(env_var("BUILDS")))
-            .filter(|u| !builds::normalize_url(u).is_empty())
-    });
-
-    let build_store_key = cli.build_store_key.or_else(|| {
-        non_empty(env_var("BURROW_BUILDS_PUBLIC_KEY"))
-            .or_else(|| non_empty(env_var("BUILDS_PUBLIC_KEY")))
-    });
+    let build = cli.build.store_from_env(&mut env_var);
 
     let queue_wait_ms = match cli.queue_wait_ms {
         Some(ms) => Some(ms),
@@ -410,8 +397,8 @@ where
         max_legs,
         share_cold: !cli.no_shared_cold,
         skip,
-        build_store,
-        build_store_key,
+        build_store: build.build_store,
+        build_store_key: build.build_store_key,
         out: cli.out,
         digest_out: cli.digest_out,
         roots_dir: cli.roots_dir,

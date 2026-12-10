@@ -1621,3 +1621,63 @@ fn join_legs_dir_handles_crashed_earlier_attempt_and_fails_closed_on_ambiguous_o
         "{err}"
     );
 }
+
+#[test]
+fn join_legs_dir_handles_single_leg_flat_download() {
+    let (mut plan, _, _) = sample_plan();
+    plan.legs.truncate(1);
+    plan.checks.retain(|c| c.name != "c");
+    plan.summary.total_checks -= 1;
+    let bytes = canonical_json(&plan).unwrap();
+    let digest = plan_digest(&bytes);
+    let dir = tempfile::tempdir().unwrap();
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, &bytes).unwrap();
+    let legs_dir = dir.path().join("legs");
+    std::fs::create_dir_all(&legs_dir).unwrap();
+
+    // When actions/download-artifact matches a single leg artifact with `pattern`,
+    // it extracts `leg-result.json` and `leg.log` directly into `legs_dir`
+    // without a `flake-leg-*` subdirectory.
+    let mut l1 = leg_result(
+        &plan,
+        &digest,
+        1,
+        "b",
+        &plan.checks[2].drv,
+        LegCheckOutcome::Built,
+        1,
+    );
+    l1.run_attempt = Some(2);
+    let log_path = legs_dir.join("leg.log");
+    std::fs::write(&log_path, "single leg ok\n").unwrap();
+    l1.log_sha256 = Some(sha256_file(&log_path).unwrap());
+    std::fs::write(
+        legs_dir.join("leg-result.json"),
+        serde_json::to_vec_pretty(&l1).unwrap(),
+    )
+    .unwrap();
+
+    let out_path = dir.path().join("result.json");
+    let log_out = dir.path().join("flake.log");
+    let args = [
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--plan-digest",
+        &digest,
+        "--legs-dir",
+        legs_dir.to_str().unwrap(),
+        "--out",
+        out_path.to_str().unwrap(),
+        "--log-out",
+        log_out.to_str().unwrap(),
+    ]
+    .map(String::from);
+    assert!(crate::join_cli::cli(&args).unwrap());
+
+    let res = crate::result::read_gate_result(&out_path).unwrap();
+    assert_eq!(res.result, GateVerdict::Pass);
+    assert_eq!(res.error, None);
+    let combined = std::fs::read_to_string(&log_out).unwrap();
+    assert!(combined.contains("single leg ok"), "{combined}");
+}

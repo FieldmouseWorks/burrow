@@ -182,7 +182,7 @@ fn a_queued_turn_moves_off_a_held_engine_when_its_role_reroutes() {
         model: None,
         effort: None,
     };
-    crate::retry::Identity::capture_choice(&job, "1", &initial).unwrap();
+    crate::turn::identity::Identity::capture_choice(&job, "1", &initial).unwrap();
     job.record_choice("1", &initial).unwrap();
 
     let wait_cfg = cfg.clone();
@@ -217,7 +217,7 @@ fn a_queued_turn_moves_off_a_held_engine_when_its_role_reroutes() {
     );
     let slot = waiter.join().unwrap();
     assert!(jobs.join("w0/1.slot").exists());
-    let updated = crate::retry::Identity::load(&job, "1")
+    let updated = crate::turn::identity::Identity::load(&job, "1")
         .unwrap()
         .unwrap()
         .choice;

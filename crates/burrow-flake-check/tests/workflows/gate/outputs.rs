@@ -17,9 +17,10 @@ fn side(out: &str) -> usize {
         .unwrap()
 }
 
-/// Each derivation on its own, kept until built, then only the checks built.
+/// Every derivation in nix processes of four at most, kept until built,
+/// then only the checks built.
 #[test]
-fn each_derivation_apart() {
+fn every_derivation_four_to_an_evaluation() {
     let g = Gate::new();
     let r = g.run(
         &g.flake(EVERY),
@@ -29,13 +30,21 @@ fn each_derivation_apart() {
         },
     );
     assert_eq!(r.code, 0, "{}", r.out);
-    // One plan, then one evaluation per derivation, each said in the plan's
-    // order, however they ran.
+    // One plan, then the six derivations in two evaluations, each said in
+    // the plan's order.
     assert_eq!(r.calls[0], "eval plan", "{:?}", r.calls);
-    let mut entries = r.entries();
-    entries.sort();
+    let mut batches = r.batches();
+    batches.sort_unstable();
+    assert_eq!(batches, ["0 1 2 3", "4 5"], "{:?}", r.calls);
     let want: Vec<String> = (0..6).map(|i| format!("eval entry {i}")).collect();
-    assert_eq!(entries, want, "{:?}", r.calls);
+    assert_eq!(r.evaluated(), want, "{:?}", r.calls);
+    assert_eq!(r.entries().len(), 6, "{:?}", r.calls);
+    assert!(
+        r.out.contains("6 outputs to evaluate, ")
+            && r.out.contains("2 evaluations, of 4 outputs at most each"),
+        "{}",
+        r.out
+    );
     let system = &g.system;
     let said: Vec<&str> = r
         .out
@@ -72,6 +81,8 @@ fn each_derivation_apart() {
 /// The outputs are evaluated side by side, as many at once as the step says
 /// it takes, and no more: an unseen flake probes its first output alone to
 /// learn its peak (#1681), and once learned runs all outputs side by side.
+/// Each output is a nix of its own here (`BURROW_EVAL_BATCH=1`), so there
+/// are six to admit, not one batch.
 #[test]
 fn outputs_are_evaluated_side_by_side() {
     let g = Gate::new();
@@ -88,6 +99,7 @@ fn outputs_are_evaluated_side_by_side() {
     fs::create_dir_all(&proc).unwrap();
     let env = [
         ("EVAL_OVERLAP", "1"),
+        ("BURROW_EVAL_BATCH", "1"),
         ("BURROW_EVAL_STATE_DIR", state.to_str().unwrap()),
         ("BURROW_EVAL_KEY", "outputs-side-by-side"),
         ("MEMINFO", meminfo.to_str().unwrap()),
@@ -131,7 +143,7 @@ fn outputs_are_evaluated_side_by_side() {
 /// (#1681). On GitHub's own runners, or with neither, as many as memory and
 /// cores give. Each run's machine has [`FREE_KB`] free and no cgroup limit,
 /// so the runs compare one figure, not what the machine or the job has free
-/// at each moment.
+/// at each moment. Each output is a nix of its own (`BURROW_EVAL_BATCH=1`).
 #[test]
 fn a_gate_sharing_its_machine_runs_two_at_most() {
     let run = |env: &[(&str, &str)]| {
@@ -150,6 +162,7 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
             env,
             &[
                 ("EVAL_OVERLAP", "1"),
+                ("BURROW_EVAL_BATCH", "1"),
                 ("MEMINFO", meminfo.to_str().unwrap()),
                 ("CGROUP_PROC", proc.to_str().unwrap()),
             ],
@@ -197,7 +210,7 @@ fn track_overlap_nix(
         &wrap.join("nix"),
         &format!(
             r#"if [ "$1" = eval ]; then
-  case "$*" in *"; entry = "*)
+  case "$*" in *"; indices = [ "*)
     t="{active}/$$.$RANDOM"
     : > "$t"
     n=$(ls -1 "{active}" | wc -l | tr -d ' ')
@@ -218,7 +231,8 @@ exec "{real}" "$@"
 }
 
 /// Two concurrent gate processes sharing one `BURROW_EVAL_STATE_DIR` draw from
-/// one machine reservation count and together never exceed what fits (#1681).
+/// one machine reservation count and together never exceed what fits (#1681),
+/// each output a nix of its own (`BURROW_EVAL_BATCH=1`).
 #[test]
 fn two_concurrent_gates_share_one_reservation_dir() {
     let shared = tempfile::tempdir().unwrap();
@@ -266,6 +280,7 @@ fn two_concurrent_gates_share_one_reservation_dir() {
                 ("PATH", p.as_str()),
                 ("BURROW_EVAL_STATE_DIR", state_s),
                 ("BURROW_EVAL_KEY", "shared-gate"),
+                ("BURROW_EVAL_BATCH", "1"),
                 ("MEMINFO", mem_s),
                 ("CGROUP_PROC", proc_s),
             ];
@@ -523,7 +538,7 @@ fn a_failing_list_of_the_legs_outputs_fails_it() {
     crate::harness::executable(
         &wrapped.join("nix"),
         &format!(
-            "if [ \"$1\" = eval ]; then\n  case \"$*\" in *'entry = '*) ;; *'{{ system = \"'*) echo 'not json'; exit 0 ;; esac\nfi\nexec {} \"$@\"\n",
+            "if [ \"$1\" = eval ]; then\n  case \"$*\" in *'indices = '*) ;; *'{{ system = \"'*) echo 'not json'; exit 0 ;; esac\nfi\nexec {} \"$@\"\n",
             g.s.join("bin/nix").display()
         ),
     );
@@ -575,7 +590,8 @@ fn a_failing_check_fails_it() {
 }
 
 /// A check that doesn't evaluate fails planning once the rest are evaluated,
-/// and builds nothing.
+/// and builds nothing. Its batch fails as a whole, and is halved until the
+/// check that fails is alone and the rest evaluated without it.
 #[test]
 fn a_check_that_doesnt_evaluate_fails_it() {
     let g = Gate::new();
@@ -586,8 +602,68 @@ fn a_check_that_doesnt_evaluate_fails_it() {
     }"#,
     ));
     assert!(r.fails_with("broken check"), "{}", r.out);
-    assert_eq!(r.entries().len(), 3, "{:?}", r.calls);
+    assert!(
+        r.out
+            .contains(&format!("evaluation of checks.{}.broken failed", g.system)),
+        "{}",
+        r.out
+    );
+    let mut batches = r.batches();
+    batches.sort_unstable();
+    assert_eq!(batches, ["0", "0 1 2", "1", "1 2", "2"], "{:?}", r.calls);
     assert!(r.builds().is_empty(), "{:?}", r.calls);
+}
+
+/// A batch evaluates under a heap cap, what one evaluation is admitted for,
+/// so a batch of heavy outputs fails as nix runs out of it rather than
+/// running the job's memory out; its outputs are evaluated apart, with no
+/// cap, and the gate passes (one that fails otherwise is halved, as in
+/// `a_check_that_doesnt_evaluate_fails_it`). Here two fit, four don't.
+#[test]
+fn a_batch_past_its_heap_is_evaluated_apart() {
+    let g = Gate::new();
+    let r = g.run(
+        &g.flake(EVERY),
+        Run {
+            skip: "vm",
+            env: &[("EVAL_HEAP", "2")],
+            ..Run::default()
+        },
+    );
+    assert_eq!(r.code, 0, "{}", r.out);
+    // Four past the heap, then each alone; the last two fit at once.
+    let mut batches = r.batches();
+    batches.sort_unstable();
+    assert_eq!(
+        batches,
+        ["0", "0 1 2 3", "1", "2", "3", "4 5"],
+        "{:?}",
+        r.calls
+    );
+    let cap = (4_i64 << 30).to_string();
+    let heap = super::lines(&g.s.join("nix.log.heap"));
+    assert_eq!(heap.len(), 6, "{heap:?}");
+    for line in &heap {
+        let (got, what) = line.split_once(" entries ").unwrap();
+        let want = if what.contains(' ') {
+            cap.as_str()
+        } else {
+            "none"
+        };
+        assert_eq!(got, want, "{heap:?}");
+    }
+    assert!(
+        r.out.contains("ran out of their heap in ") && r.out.contains("s: evaluating them apart"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .lines()
+            .any(|l| l.starts_with("evaluated 2 outputs, ") && l.contains(" in ")),
+        "{}",
+        r.out
+    );
 }
 
 /// An output nix flake check checks some other way is refused, before

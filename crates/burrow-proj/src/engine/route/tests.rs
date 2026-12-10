@@ -550,7 +550,7 @@ fn job_at<'a>(r: &'a Rig, agent: Option<&str>) -> crate::job::Job<'a> {
     .unwrap();
     job.set_turns(1).unwrap();
     let started = super::super::choice(&r.cfg, &job).unwrap();
-    crate::retry::Identity::capture_choice(&job, "1", &started).unwrap();
+    crate::turn::identity::Identity::capture_choice(&job, "1", &started).unwrap();
     job
 }
 
@@ -579,7 +579,7 @@ fn a_refused_run_moves_its_turn_and_the_move_is_its_identity() {
         ),
         ("claude-api", Some("api-model"), Some("high"))
     );
-    crate::retry::Identity::reroute(&job, "1", &next).unwrap();
+    crate::turn::identity::Identity::reroute(&job, "1", &next).unwrap();
     assert_eq!(choice(&r.cfg, &job).unwrap(), next);
     assert_eq!(reroute(&r.cfg, &job, &next).unwrap(), None, "already there");
     // The credit spent while the subscription is back: the turn goes back.
@@ -614,7 +614,7 @@ fn a_turn_that_has_been_on_the_credit_stays_in_its_ledger() {
     // Out of usage: on to the credit, which runs and spends $3 of $20.
     r.refused();
     let next = reroute(&r.cfg, &job, &started).unwrap().unwrap();
-    crate::retry::Identity::reroute(&job, "1", &next).unwrap();
+    crate::turn::identity::Identity::reroute(&job, "1", &next).unwrap();
     job.record_choice("1", &next).unwrap();
     assert_eq!(engine().as_deref(), Some("claude-api"));
     let now = crate::now();
@@ -639,11 +639,11 @@ fn a_turn_that_has_been_on_the_credit_stays_in_its_ledger() {
     };
     assert!(charged(), "$3 of $20 is past 10%");
     // Back on the subscription, in the same conversation.
-    crate::retry::Identity::reroute(&job, "1", &started).unwrap();
+    crate::turn::identity::Identity::reroute(&job, "1", &started).unwrap();
     job.record_choice("1", &started).unwrap();
     assert_eq!(engine().as_deref(), Some("claude-api"), "the move back");
     // A retained retry restores the turn's identity, the subscription's.
-    crate::retry::Identity::restore(&job, "1").unwrap();
+    crate::turn::identity::Identity::restore(&job, "1").unwrap();
     assert_eq!(engine().as_deref(), Some("claude-api"), "the restore");
     // The handover's turn starts again on its identity and records it.
     let resumed = choice(&r.cfg, &job).unwrap();

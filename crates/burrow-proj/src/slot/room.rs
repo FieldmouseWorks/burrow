@@ -42,8 +42,9 @@ pub(crate) fn seen_room_engine(cfg: &Config, engine: &str, sandboxed: bool) -> b
     };
     let held = |run: &Run| usage::out_metered_for(cfg, run).is_some();
     let this = Run::new(engine, sandboxed);
+    let policy = crate::policy::View::load(cfg);
     !held(&this)
-        && crate::retry::admission(cfg).is_ok_and(|p| {
+        && crate::retry::admission_read(cfg, &policy).is_ok_and(|p| {
             p.iter()
                 .all(|(id, _, _)| held(&usage::login::run_of(cfg, id)))
         })

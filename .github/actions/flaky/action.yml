@@ -22,9 +22,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # From this action's own commit, on the runner's cargo, in the crates'
-    # directory: rustup reads the toolchain from where cargo runs, so this
-    # builds with the one crates/rust-toolchain.toml pins, not the caller's.
+    # Prefer Nix-built burrow-flake-check (substituting from the build store
+    # when configured), falling back to cargo on non-Nix callers (where
+    # rustup reads crates/rust-toolchain.toml from the working directory).
     # Once a job, by start, for file to run too.
     - name: Build flaky
       if: inputs.step == 'start'
@@ -35,7 +35,18 @@ runs:
         # the checkout.
         CARGO_TARGET_DIR: ${{ runner.temp }}/flaky-build
         CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/flaky-build
-      run: cargo build --release --locked --quiet -p burrow-flake-check --bin flaky
+      run: |
+        repo=$(cd .. && pwd)
+        rm -rf -- "$RUNNER_TEMP/flaky-nix" "$RUNNER_TEMP/flaky-build/release/flaky"
+        if command -v nix >/dev/null 2>&1 \
+            && [ -f "$repo/flake.nix" ] \
+            && nix build --extra-experimental-features 'nix-command flakes' --no-update-lock-file --out-link "$RUNNER_TEMP/flaky-nix" "$repo#burrow-flake-check" \
+            && [ -x "$RUNNER_TEMP/flaky-nix/bin/flaky" ]; then
+          mkdir -p "$RUNNER_TEMP/flaky-build/release"
+          ln -sf "$RUNNER_TEMP/flaky-nix/bin/flaky" "$RUNNER_TEMP/flaky-build/release/flaky"
+        else
+          cargo build --release --locked --quiet -p burrow-flake-check --bin flaky
+        fi
     - name: Run flaky's step
       shell: bash
       env:

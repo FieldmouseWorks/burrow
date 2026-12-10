@@ -102,7 +102,9 @@ impl World for Fake {
     }
 
     fn notify(&self, args: &[&str]) -> Option<i32> {
-        let key = args[1].to_owned();
+        // Notify's key follows `open`/`ensure`'s optional `--handled`.
+        let flagged = matches!(args, ["open" | "ensure", "--handled", ..]);
+        let key = args[if flagged { 2 } else { 1 }].to_owned();
         if args[0] == "pending" {
             return Some(if self.kept.borrow().contains(&key) {
                 0
