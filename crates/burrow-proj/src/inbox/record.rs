@@ -986,3 +986,44 @@ pub(crate) fn drain_waiting(cfg: &Config) -> bool {
 pub(crate) fn drain_waiting_mark(cfg: &Config) -> PathBuf {
     files::drain_waiting(&cfg.inbox.as_ref().expect("an inbox").state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::job_wait;
+    use crate::config::{Config, tests::example};
+    use crate::job::Job;
+    use std::fs;
+
+    #[test]
+    fn ended_budget_capped_job_with_question_has_no_inbox_job_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = example();
+        v["jobs"] = tmp.path().join("jobs").to_str().unwrap().into();
+        v["hostState"] = tmp.path().join("host-state").to_str().unwrap().into();
+        let ctl = tmp.path().join("systemctl");
+        burrow_test::executable(
+            &ctl,
+            "#!/bin/sh\ncase \"$*\" in *show*) echo inactive; exit 0;; esac\nexit 3\n",
+        );
+        v["tools"]["systemctl"] = ctl.to_str().unwrap().into();
+        let cfg: Config = serde_json::from_value(v).unwrap();
+        let job = Job::new(&cfg, "capped-inbox");
+        fs::create_dir_all(&job.dir).unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.prompt("1"), "go").unwrap();
+        fs::write(
+            job.turn("1", "outcome"),
+            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+        )
+        .unwrap();
+        fs::write(job.turn("1", "end"), "ask\n").unwrap();
+        crate::ask::ensure(&job).unwrap();
+        fs::write(
+            crate::ask::host_path(&job, "question-needs-owner"),
+            "owner\n",
+        )
+        .unwrap();
+        let jr = crate::record::derive(&job);
+        assert_eq!(job_wait("capped-inbox", &jr), None);
+    }
+}

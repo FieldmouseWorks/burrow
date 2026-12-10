@@ -35,6 +35,7 @@ fn facts(lines: &[&str]) -> Facts {
             "owned" => f.owned = true,
             "unstick" => f.unstick = true,
             "stopped" => f.stopped = true,
+            "capped" => f.capped = true,
             "end" => f.end = Some(v.into()),
             "link" => f.link = Some(v.into()),
             "queued" => f.queued = v.parse().unwrap(),
@@ -414,16 +415,25 @@ fn a_budget_capped_turn_is_not_watched_as_unresumed() {
     none_more(&[
         "state budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens",
     ]);
+    none_more(&["state failed", "capped 1"]);
+    none_more(&["state done", "end undeclared", "capped 1"]);
     let cfg: Config = serde_json::from_value(example()).unwrap();
-    let with_quota = Facts {
-        quota_reset: Some((1000, 5000)),
-        ..facts(
-            &BASE
-                .iter()
-                .chain(&["state budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens"])
-                .copied()
-                .collect::<Vec<_>>(),
-        )
-    };
-    assert_eq!(job_wait(&cfg, &with_quota), None);
+    for state in [
+        "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens",
+        "failed",
+    ] {
+        let state_line = format!("state {state}");
+        let with_quota = Facts {
+            capped: state == "failed",
+            quota_reset: Some((1000, 5000)),
+            ..facts(
+                &BASE
+                    .iter()
+                    .chain(&[state_line.as_str()])
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(job_wait(&cfg, &with_quota), None, "{state}");
+    }
 }

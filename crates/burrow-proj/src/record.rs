@@ -387,6 +387,7 @@ fn next(stage: &Stage, wait: &[Wait], facts: Option<&Facts>) -> String {
         (Stage::Queued, _) => "its turn takes a slot once one is free and it's picked".into(),
         (Stage::Running, _) => "its turn runs to its end".into(),
         (_, Some(f)) if f.stopped => "nothing: proj stop ended it".into(),
+        (_, Some(f)) if f.capped => "nothing: budget cap stopped it".into(),
         (_, Some(f)) if f.owned => "its starter acts on how its turn ended".into(),
         (Stage::Ended(how), _) if how == "done" => "nothing: it's done".into(),
         (Stage::Ended(how), _) if crate::budget::is_capped_outcome(how) => {
@@ -493,6 +494,9 @@ pub(crate) fn stage(job: &Job) -> Stage {
 /// An error when a record that would say can't be read: only one that
 /// isn't there holds nothing.
 pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
+    if crate::budget::is_capped_record(job) {
+        return Ok(Vec::new());
+    }
     let text = |path: &Path| match crate::state_reads::bytes(path) {
         Ok(b) => Ok(Some(
             String::from_utf8_lossy(&b)
@@ -551,7 +555,10 @@ fn engine_of(job: &Job, n: &str) -> String {
 fn limits(job: &Job, state: &str, facts: Option<&Facts>) -> Vec<Wait> {
     let mut held = Vec::new();
     if let Some(facts) = facts {
-        if let Some((_, reset)) = facts.quota_reset {
+        let ended = !matches!(state, "queued" | "running");
+        if !(ended && (facts.stopped || facts.capped || crate::budget::is_capped_outcome(state)))
+            && let Some((_, reset)) = facts.quota_reset
+        {
             held.push(Wait::Quota(reset));
         }
         if state == "queued"
@@ -594,11 +601,13 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
     let n = job.turns()?;
     let prompt = job.prompt(&n);
     let opt = |p: PathBuf| filled(&p).then(|| read(&p).unwrap_or_default());
+    let capped = crate::budget::is_capped_record(job);
     Some(Facts {
         id: job.id.to_owned(),
         owned: Request::peek(job).is_ok_and(|r| r.owned),
         unstick: unstuck(job),
         stopped: job.turn_marker(&n, TurnMarker::Stopped).exists(),
+        capped,
         end: opt(job.turn_marker(&n, TurnMarker::End)),
         link: Schedule::peek(job)
             .ok()
@@ -633,13 +642,13 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
             .iter()
             .map(|a| (a.target.clone(), a.since.clone()))
             .collect(),
-        quota_reset: if state == "queued" {
+        quota_reset: if capped || state == "running" {
+            None
+        } else if state == "queued" {
             let since = mtime(&prompt).unwrap_or(0);
             crate::github_quota::admission_reset(job.cfg, job)
                 .filter(|reset| *reset > since)
                 .map(|reset| (since, reset))
-        } else if state == "running" {
-            None
         } else {
             crate::github_quota::reset(job, &n)
         },

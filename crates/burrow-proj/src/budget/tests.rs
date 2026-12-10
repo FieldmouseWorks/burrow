@@ -991,3 +991,57 @@ fn transient_cap_persist_error_in_live_monitor_recovers_on_finalize_retry() {
     );
     assert!(load_cap(&job).is_some());
 }
+
+#[test]
+fn is_capped_record_checks_host_cap_and_outcome_without_jsonl_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.budgets.session_context_tokens = 10_000;
+    let job = Job::new(&cfg, "o1-cap-check");
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    fs::write(job.prompt("1"), "Check O(1) cap predicate.\n").unwrap();
+
+    // JSONL breach alone without persisted `budget-cap` or capped outcome is NOT
+    // reported by `is_capped_record` (unlike `is_capped`, it does not replay JSONL).
+    let now = crate::now();
+    fs::write(
+        job.turn("1", "jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"burrow.run","at":now,"engine":"claude"}),
+            json!({"type":"assistant","session_id":"s-1","message":{"id":"m1","usage":{"input_tokens":12000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}})
+        ),
+    )
+    .unwrap();
+    assert!(!is_capped_record(&job));
+    assert!(is_capped(&job));
+
+    // Outcome prefix sets `is_capped_record`.
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: session context 12000 tokens >= ceiling 10000 tokens\n",
+    )
+    .unwrap();
+    assert!(is_capped_record(&job));
+
+    // Absent outcome + persisted `budget-cap` sets `is_capped_record`.
+    fs::remove_file(job.turn("1", "outcome")).unwrap();
+    assert!(!is_capped_record(&job));
+    let snap = JobSnapshot::default();
+    let cap = state::build_cap(
+        &job,
+        "1",
+        &snap,
+        BudgetBreach {
+            dimensions: vec![BudgetDimension::SessionContext],
+            summary: "session context 12000 tokens >= ceiling 10000 tokens".into(),
+        },
+    );
+    state::save_cap(&job, &cap).unwrap();
+    assert!(is_capped_record(&job));
+
+    // Corrupt `budget-cap` fails closed.
+    fs::write(crate::ask::host_path(&job, state::CAP_FILE), "{corrupt").unwrap();
+    assert!(is_capped_record(&job));
+}

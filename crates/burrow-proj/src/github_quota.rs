@@ -106,7 +106,7 @@ fn refused_for(job: &Job, n: &str) -> Option<i64> {
 }
 
 pub(crate) fn finish(job: &Job, n: &str) -> Result<bool, String> {
-    if crate::record::stopped(job, n) {
+    if crate::record::stopped(job, n) || crate::budget::is_capped_record(job) {
         return Ok(false);
     }
     if crate::record::await_text(job).is_some_and(|text| registered(&text)) && !owner_question(job)?
@@ -236,7 +236,7 @@ pub(crate) fn reset(job: &Job, n: &str) -> Option<(i64, i64)> {
     if owner_question(job).unwrap_or(true) {
         return None;
     }
-    if crate::record::stopped(job, n) {
+    if crate::record::stopped(job, n) || crate::budget::is_capped_record(job) {
         return None;
     }
     let text = match marker_state(crate::record::await_checked(job)) {
@@ -280,7 +280,10 @@ pub(crate) fn reconcile(job: &Job) -> Result<Option<i64>, crate::Fail> {
     let Some(n) = job.turns() else {
         return Ok(None);
     };
-    if crate::record::stopped(job, &n) || matches!(job.state().as_str(), "queued" | "running") {
+    if crate::record::stopped(job, &n)
+        || crate::budget::is_capped_record(job)
+        || matches!(job.state().as_str(), "queued" | "running")
+    {
         return Ok(None);
     }
     if owner_question(job).map_err(|e| crate::Fail::new(1, e))? {
@@ -396,6 +399,7 @@ pub(crate) fn replay(cfg: &Config, job: &Job) -> Result<Option<i64>, RecoveryErr
         .map_err(|e| RecoveryError::Request(crate::Fail::new(1, e.to_string())))?;
     if job.turns().as_deref() != Some(pending.turn.as_str())
         || crate::record::stopped(job, &pending.turn)
+        || crate::budget::is_capped_record(job)
     {
         return Ok(None);
     }

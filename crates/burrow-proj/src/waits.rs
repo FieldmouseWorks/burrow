@@ -46,6 +46,8 @@ pub struct Facts {
     pub unstick: bool,
     /// proj stop ended it.
     pub stopped: bool,
+    /// A budget cap stopped it (`budget-cap` persisted/unreadable or capped outcome).
+    pub capped: bool,
     /// How it said it ends: await, ask, done, or undeclared when it wouldn't.
     pub end: Option<String>,
     /// What the job is about.
@@ -78,11 +80,12 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
     }
     let stall = cfg.stall_queued();
     let turn = &f.turn;
+    let capped = f.capped || crate::budget::is_capped_outcome(&f.state);
     let mut kick = None;
     let (since, due, phase) = match f.state.as_str() {
         _ if !matches!(f.state.as_str(), "queued" | "running")
             && !f.stopped
-            && !crate::budget::is_capped_outcome(&f.state)
+            && !capped
             && let Some((since, reset)) = f.quota_reset =>
         {
             kick = Some(crate::watch::kick_for(crate::github_quota::LIMIT));
@@ -148,7 +151,7 @@ pub fn job_wait(cfg: &Config, f: &Facts) -> Option<Item> {
             None => return None,
         },
         state => {
-            if f.stopped || f.owned || crate::budget::is_capped_outcome(state) {
+            if f.stopped || f.owned || capped {
                 return None;
             }
             if state != "done" {
@@ -367,10 +370,11 @@ fn live(cfg: &Config, id: &str, up: Option<&std::collections::HashSet<String>>) 
 /// its turn waits on a retry or a GitHub quota reset. The live jobs' index
 /// keeps every such job (crate::live), and [`rewatch_all`] looks for it there.
 pub(crate) fn may_wait(job: &Job) -> bool {
-    crate::record::awaiting(job)
-        || job
-            .turns()
-            .is_some_and(|n| job.retry_pending(&n) || crate::github_quota::reset(job, &n).is_some())
+    !crate::budget::is_capped_record(job)
+        && (crate::record::awaiting(job)
+            || job.turns().is_some_and(|n| {
+                job.retry_pending(&n) || crate::github_quota::reset(job, &n).is_some()
+            }))
 }
 
 /// [`rewatch`] in the background, never waited for: the watchdog's lock, or
@@ -754,6 +758,14 @@ fn released(
         Stage::Parked => (record.wait.get(..1)?, None),
         // A running turn is moving: its deadline is the stall.
         Stage::Running => return None,
+        _ if record.wait.is_empty()
+            || record
+                .facts
+                .as_ref()
+                .is_some_and(|f| f.capped || crate::budget::is_capped_outcome(&f.state)) =>
+        {
+            return None;
+        }
         _ => (&record.wait[..], f.news.map(|at| at as f64)),
     };
     match (all_ended(cfg, record, waits, f, was), news) {

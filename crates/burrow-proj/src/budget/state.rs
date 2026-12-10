@@ -293,17 +293,19 @@ pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     )
 }
 
+/// O(1) check whether `job` is stopped by a budget cap: true when host-owned
+/// `budget-cap` is present or cannot be read (fail-closed), or when the latest
+/// turn's outcome records a budget-cap stop. Unlike [`is_capped`], does not
+/// replay JSONL transcripts via [`snapshot_job`].
+pub fn is_capped_record(job: &Job) -> bool {
+    !matches!(cap_checked(job), Ok(None)) || outcome_says_budget_capped(job)
+}
+
 /// True if `job` is capped, its cap file cannot be read, or its recorded
 /// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
 /// could not be persisted).
 pub fn is_capped(job: &Job) -> bool {
-    match cap_checked(job) {
-        Ok(Some(_)) | Err(_) => true,
-        Ok(None) => {
-            outcome_says_budget_capped(job)
-                || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
-        }
-    }
+    is_capped_record(job) || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
 }
 
 pub fn load_cap(job: &Job) -> Option<BudgetCap> {

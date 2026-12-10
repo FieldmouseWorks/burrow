@@ -476,7 +476,7 @@ fn book(cfg: &Config, only: &str, retry: &[(String, i64)]) -> Result<(), Fail> {
             continue;
         }
         let turn = job.turns().unwrap_or_default();
-        if crate::record::stopped(&job, &turn) {
+        if crate::record::stopped(&job, &turn) || crate::budget::is_capped_record(&job) {
             continue;
         }
         let text = crate::record::await_text(&job).unwrap_or_default();
@@ -527,7 +527,7 @@ fn book(cfg: &Config, only: &str, retry: &[(String, i64)]) -> Result<(), Fail> {
 
 #[cfg(test)]
 mod tests {
-    use super::{USAGE_LIMIT, kick_for};
+    use super::*;
 
     // A wait on a PR or issue kicks its repo's look, however it's written; one
     // that's no repo's (an earlier proj's usage limit) kicks every repo's,
@@ -546,6 +546,38 @@ mod tests {
         ] {
             assert_eq!(kick_for(t), kick, "{t}");
         }
+    }
+
+    #[test]
+    fn book_skips_budget_capped_jobs_with_github_quota_state() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();
+        cfg.jobs = d.path().join("jobs");
+        cfg.host_state = Some(d.path().join("host-state"));
+        cfg.wake = d.path().join("wake.json");
+        cfg.waits = None;
+        cfg.kick.clear();
+        let job = Job::new(&cfg, "capped-book");
+        fs::create_dir_all(&job.dir).unwrap();
+        crate::policy::bind(
+            &job,
+            crate::policy::Identity::Local,
+            crate::policy::Kind::Manual,
+        )
+        .unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(
+            job.turn("1", "outcome"),
+            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+        )
+        .unwrap();
+        let due = now() + 3600;
+        fs::write(job.turn("1", "github-limit"), format!("{}\t{due}", now())).unwrap();
+        fs::write(job.path("await"), format!("sam/r#7\t{}\t{{}}\n", now())).unwrap();
+        book(&cfg, "", &[]).unwrap();
+        let wake: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg.wake).unwrap()).unwrap();
+        assert_eq!(wake, serde_json::json!({}));
     }
 }
 

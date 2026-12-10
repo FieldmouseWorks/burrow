@@ -151,9 +151,12 @@ impl Job<'_> {
             && !self.turn_marker(n, TurnMarker::RetryStartupFailed).exists()
     }
 
-    /// Whether a transfer holds turn N, not stopped and not yet run.
+    /// Whether a transfer holds turn N, not stopped, not budget-capped, and not yet run.
     pub(crate) fn retry_pending(&self, n: &str) -> bool {
-        transferring(self, n) && !stopped(self, n) && !self.retry_completed(n)
+        transferring(self, n)
+            && !stopped(self, n)
+            && !crate::budget::is_capped_record(self)
+            && !self.retry_completed(n)
     }
 
     /// Whether turn N, the latest, was cut off: its whole unit killed (by oomd,
@@ -390,10 +393,8 @@ pub(crate) fn left_open(job: &Job) -> io::Result<bool> {
     };
     let outcome = text(outcome_checked(job, &n))?;
     let end = text(end_checked(job, &n))?;
-    let open = (outcome.as_deref() != Some("done")
-        && !outcome
-            .as_deref()
-            .is_some_and(crate::budget::is_capped_outcome))
-        || end.as_deref() == Some("undeclared");
-    Ok(open && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?)
+    let open = outcome.as_deref() != Some("done") || end.as_deref() == Some("undeclared");
+    Ok(open
+        && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?
+        && !crate::budget::is_capped_record(job))
 }

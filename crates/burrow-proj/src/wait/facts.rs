@@ -29,7 +29,11 @@ impl Facts {
         // quota's or a usage hold's reset), when the next turn couldn't
         // start with it: nothing for a job that awaits nothing, or once
         // another turn has started.
-        f.news = crate::record::await_news(job);
+        f.news = if crate::budget::is_capped_record(job) {
+            None
+        } else {
+            crate::record::await_news(job)
+        };
         let run = |engine: &str| Run::new(engine, crate::usage::login::sandboxed(cfg, job.id));
         for wait in waits {
             match wait {

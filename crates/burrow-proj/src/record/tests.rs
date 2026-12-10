@@ -551,3 +551,370 @@ fn budget_capped_turn_is_not_left_open_or_watched() {
     assert_eq!(r.next, "nothing: budget cap stopped it");
     assert!(!left_open(&j).unwrap());
 }
+
+fn write_budget_cap(j: &Job) {
+    let snap = crate::budget::JobSnapshot::default();
+    let cap = crate::budget::state::build_cap(
+        j,
+        "1",
+        &snap,
+        crate::budget::BudgetBreach {
+            dimensions: vec![crate::budget::BudgetDimension::SessionContext],
+            summary: "session context 200438 tokens >= ceiling 200000 tokens".into(),
+        },
+    );
+    crate::budget::state::save_cap(j, &cap).unwrap();
+}
+
+#[test]
+fn budget_cap_record_and_corrupt_cap_suppress_watching_and_open_classification() {
+    for mode in [
+        "persisted-absent",
+        "persisted-noncap-error",
+        "persisted-done-undeclared",
+        "corrupt-absent",
+        "corrupt-undeclared",
+        "outcome-only-undeclared",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = rig(tmp.path(), false);
+        cfg.host_state = Some(tmp.path().join("host-state"));
+        let j = job(&cfg, "capped");
+        match mode {
+            "persisted-absent" => {
+                write_budget_cap(&j);
+            }
+            "persisted-noncap-error" => {
+                write_budget_cap(&j);
+                fs::write(j.turn("1", "outcome"), "error\n").unwrap();
+            }
+            "persisted-done-undeclared" => {
+                write_budget_cap(&j);
+                fs::write(j.turn("1", "outcome"), "done\n").unwrap();
+                fs::write(j.turn("1", "end"), "undeclared\n").unwrap();
+            }
+            "corrupt-absent" => {
+                crate::ask::ensure(&j).unwrap();
+                fs::write(crate::ask::host_path(&j, "budget-cap"), "{corrupt").unwrap();
+            }
+            "corrupt-undeclared" => {
+                crate::ask::ensure(&j).unwrap();
+                fs::write(crate::ask::host_path(&j, "budget-cap"), "{corrupt").unwrap();
+                fs::write(j.turn("1", "outcome"), "done\n").unwrap();
+                fs::write(j.turn("1", "end"), "undeclared\n").unwrap();
+            }
+            "outcome-only-undeclared" => {
+                fs::write(
+                    j.turn("1", "outcome"),
+                    "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+                )
+                .unwrap();
+                fs::write(j.turn("1", "end"), "undeclared\n").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(!left_open(&j).unwrap(), "{mode}: left_open must be false");
+        let r = derive(&j);
+        assert_eq!(r.overdue_at, None, "{mode}: overdue_at must be None");
+        assert_eq!(
+            r.next, "nothing: budget cap stopped it",
+            "{mode}: unexpected next"
+        );
+        assert_eq!(r.at_work(), Ok(false), "{mode}: at_work must be false");
+        assert_eq!(
+            crate::waits::project(&cfg, &j, None),
+            None,
+            "{mode}: waits::project must be None"
+        );
+    }
+}
+
+fn seed_capped_quota_mode(cfg: &Config, j: &Job, mode: &str, reset_at: i64) {
+    match mode {
+        "refusals-cmd-finish" => {
+            write_budget_cap(j);
+            let ds = crate::budget::DeliveryState {
+                planning_bug_delivered: true,
+                cap_comment_delivered: true,
+                standalone_cap_delivered: true,
+                ..Default::default()
+            };
+            crate::budget::save_delivery(j, &ds).unwrap();
+            fs::write(
+                j.turn("1", "outcome"),
+                "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+            )
+            .unwrap();
+            let dir = j.turn_file("1", TurnFile::GithubRefusals);
+            fs::create_dir_all(&dir).unwrap();
+            let mut m = burrow_github::quota::Meter::new("workers", "sam", now() as u64);
+            m.retry_at = Some(reset_at as u64);
+            fs::write(dir.join("refusal.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+            crate::cmd::finish(cfg, "capped-gh").unwrap();
+            assert!(
+                read(&j.turn("1", "outcome"))
+                    .unwrap_or_default()
+                    .starts_with("budget cap exceeded"),
+                "{mode}: cmd::_ended overwrote capped outcome"
+            );
+            assert!(!j.path("await").exists(), "{mode}: await written");
+            assert!(
+                !j.turn("1", "github-limit").exists(),
+                "{mode}: limit written"
+            );
+        }
+        "limit-and-pending" => {
+            fs::write(
+                j.turn("1", "outcome"),
+                "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+            )
+            .unwrap();
+            fs::write(
+                j.turn("1", "github-limit"),
+                format!("{}\t{reset_at}", now() - 10),
+            )
+            .unwrap();
+            fs::write(
+                j.file(JobFile::GithubPending),
+                serde_json::json!({
+                    "targets": ["sam/r#1"],
+                    "retry_at": reset_at as u64,
+                    "turn": "1",
+                    "baselines": ""
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(!crate::github_quota::finish(j, "1").unwrap());
+        }
+        "corrupt-cap-with-limit" => {
+            crate::ask::ensure(j).unwrap();
+            fs::write(crate::ask::host_path(j, "budget-cap"), "{corrupt").unwrap();
+            fs::write(
+                j.turn("1", "github-limit"),
+                format!("{}\t{reset_at}", now() - 10),
+            )
+            .unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn budget_capped_job_with_github_quota_state_never_becomes_quota_wait() {
+    for mode in [
+        "refusals-cmd-finish",
+        "limit-and-pending",
+        "corrupt-cap-with-limit",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = rig(tmp.path(), false);
+        cfg.host_state = Some(tmp.path().join("host-state"));
+        cfg.scratch = tmp.path().join("scratch");
+        cfg.inbox = None;
+        cfg.notify = None;
+        cfg.kick.clear();
+        cfg.tools.gh = tmp.path().join("gh-false");
+        burrow_test::executable(&cfg.tools.gh, "#!/bin/sh\nexit 1\n");
+        let j = job(&cfg, "capped-gh");
+        seed_capped_quota_mode(&cfg, &j, mode, now() + 3600);
+        assert_eq!(crate::github_quota::reset(&j, "1"), None, "{mode}");
+        let r = derive(&j);
+        assert!(
+            !r.wait.iter().any(|w| matches!(w, Wait::Quota(_))),
+            "{mode}: Wait::Quota emitted: {:?}",
+            r.wait
+        );
+        assert_eq!(r.facts.as_ref().and_then(|f| f.quota_reset), None, "{mode}");
+        assert_eq!(r.at_work(), Ok(false), "{mode}");
+        assert_eq!(r.next, "nothing: budget cap stopped it", "{mode}");
+        assert_eq!(crate::waits::project(&cfg, &j, None), None, "{mode}");
+        assert!(!crate::waits::may_wait(&j), "{mode}");
+
+        crate::live::track(&cfg, "capped-gh");
+        crate::live::settle(&cfg, "capped-gh", &std::collections::HashSet::new());
+        assert!(
+            !cfg.jobs.join(".live/capped-gh").exists(),
+            "{mode}: job remained in .live"
+        );
+    }
+}
+
+fn seed_capped_hold(j: &Job, hold: &str) {
+    match hold {
+        "question" => {
+            crate::ask::ensure(j).unwrap();
+            let q = crate::ask::Question {
+                id: Some("q1".into()),
+                due: now() - 60,
+                recommendation: crate::ask::Recommendation {
+                    default: "ship".into(),
+                    one_way: false,
+                    about: None,
+                },
+                pauses: Default::default(),
+            };
+            fs::write(
+                crate::ask::host_path(j, "question"),
+                serde_json::to_string(&q).unwrap(),
+            )
+            .unwrap();
+            fs::write(crate::ask::host_path(j, "question-id"), "q1\n").unwrap();
+        }
+        "question-needs-owner" => {
+            crate::ask::ensure(j).unwrap();
+            fs::write(crate::ask::host_path(j, "question-needs-owner"), "x").unwrap();
+            fs::write(crate::ask::host_path(j, "question-id"), "q2\n").unwrap();
+        }
+        "end-ask" => {
+            fs::write(j.turn("1", "end"), "ask\n").unwrap();
+        }
+        "await-and-news" => {
+            fs::write(j.turn("1", "end"), "await\n").unwrap();
+            fs::write(
+                j.path("await"),
+                format!("sam/web#1\t{}\t{{}}\n", now() - 3600),
+            )
+            .unwrap();
+            fs::write(j.path("await-news"), format!("1\n{}\n", now() - 60)).unwrap();
+        }
+        "pending-transfer" => {
+            fs::remove_file(j.turn("1", "outcome")).unwrap();
+            fs::write(
+                j.turn_marker("1", TurnMarker::RetryMigration),
+                serde_json::json!({
+                    "waited": crate::now_nanos() - 10_000_000_000,
+                    "said": null,
+                    "deadline": null,
+                    "name": "2-1-cap1",
+                    "first": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn capped_hold_rig(root: &Path) -> Config {
+    let mut cfg = rig(root, false);
+    let ctl = root.join("systemctl-list");
+    burrow_test::executable(
+        &ctl,
+        "#!/bin/sh\ncase \"$*\" in *show*) echo inactive; exit 0;; *list-units*) exit 0;; esac\nexit 3\n",
+    );
+    cfg.tools.systemctl = ctl;
+    cfg.host_state = Some(root.join("host-state"));
+    cfg.scratch = root.join("scratch");
+    cfg.tools.gh = root.join("gh-false");
+    burrow_test::executable(&cfg.tools.gh, "#!/bin/sh\nexit 1\n");
+    cfg.notify = None;
+    cfg.kick.clear();
+    cfg.inbox = Some(
+        serde_json::from_value(serde_json::json!({
+            "state": root.join("inbox"),
+            "labels": {"claude": "claude"},
+            "unstickLabel": "stuck",
+            "authors": [burrow_github::fake::author("sam")],
+            "vm": false,
+            "host": "box",
+            "wake": root.join("inbox-wake.json"),
+            "drainWake": root.join("drain-wake.json")
+        }))
+        .unwrap(),
+    );
+    crate::config::tests::set(&mut cfg, root, &[]);
+    fs::create_dir_all(root.join("inbox")).unwrap();
+    cfg
+}
+
+#[test]
+fn budget_capped_job_with_resumption_holds_reports_no_holds_and_not_at_work() {
+    for hold in [
+        "question",
+        "question-needs-owner",
+        "end-ask",
+        "await-and-news",
+        "pending-transfer",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = capped_hold_rig(tmp.path());
+        let id = "cap-20200101-000000-cap1";
+        let j = job(&cfg, id);
+        crate::policy::bind(
+            &j,
+            crate::policy::Identity::Repository("sam/web".into()),
+            crate::policy::Kind::Automated,
+        )
+        .unwrap();
+        write_budget_cap(&j);
+        fs::write(
+            j.turn("1", "outcome"),
+            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+        )
+        .unwrap();
+        // Also deliver report so prune doesn't keep it for pending reports.
+        let ds = crate::budget::DeliveryState {
+            planning_bug_delivered: true,
+            cap_comment_delivered: true,
+            planning_bug_url: Some("https://github.com/sam/web/issues/99".into()),
+            ..Default::default()
+        };
+        crate::budget::save_delivery(&j, &ds).unwrap();
+        seed_capped_hold(&j, hold);
+
+        assert!(
+            holds(&j).unwrap().is_empty(),
+            "{hold}: record::holds must be empty, got {:?}",
+            holds(&j)
+        );
+        assert!(
+            j.holds().unwrap().is_empty(),
+            "{hold}: Job::holds must be empty"
+        );
+        let r = derive(&j);
+        assert_eq!(r.at_work(), Ok(false), "{hold}: at_work must be false");
+        assert_eq!(r.next, "nothing: budget cap stopped it", "{hold}");
+        assert_eq!(
+            crate::waits::project(&cfg, &j, None),
+            None,
+            "{hold}: waits::project must be None"
+        );
+
+        // live::settle removes it from .live/
+        crate::live::track(&cfg, id);
+        crate::live::settle(&cfg, id, &std::collections::HashSet::new());
+        assert!(
+            !cfg.jobs.join(".live").join(id).exists(),
+            "{hold}: remained in .live"
+        );
+
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(u64::try_from(now() - 40 * 86_400).unwrap());
+        let age = |p: &Path| {
+            if let Ok(f) = fs::File::options().write(true).open(p) {
+                let _ = f.set_modified(old);
+            }
+        };
+        fs::write(j.turn("1", "ended"), "").unwrap();
+        age(&j.turn("1", "ended"));
+        age(&j.turn("1", "outcome"));
+
+        // policy::reconcile does not park when repo is paused
+        crate::config::tests::set(&mut cfg, tmp.path(), &["pause sam/web"]);
+        crate::policy::reconcile(&cfg).unwrap();
+        assert!(
+            !crate::policy::parked(&Job::new(&cfg, id)),
+            "{hold}: policy::reconcile parked ended capped job"
+        );
+        crate::config::tests::set(&mut cfg, tmp.path(), &["allow sam/web"]);
+
+        // prune is not blocked by at_work
+        let prune_report = crate::prune::pass(&cfg, false).unwrap();
+        assert_eq!(
+            prune_report.pruned, 1,
+            "{hold}: expected job to be prunable, report={prune_report:?}"
+        );
+    }
+}

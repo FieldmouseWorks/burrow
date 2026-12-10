@@ -568,6 +568,7 @@ pub(crate) fn job_slot(
     let (state, since) = match facts.state.as_str() {
         "running" => (SlotState::Running, Some(facts.slot)),
         "queued" => (SlotState::Queued, Some(facts.queued)),
+        _ if facts.stopped || facts.capped => (SlotState::Ended, Some(facts.ended)),
         _ if asked => (SlotState::Asking, Some(facts.ended)),
         _ if !facts.awaits.is_empty() => (SlotState::Parked, since_await.or(Some(facts.ended))),
         _ => (SlotState::Ended, Some(facts.ended)),
