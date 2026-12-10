@@ -8,8 +8,8 @@
 //! as [`Config::host_roles`]. A known role is one of the two; `proj run`
 //! starts no other ([`Config::check_role`]), and the read commands call any
 //! other name a role setting keys unregistered, a notice and never an error.
-//! `names.json` beside this file lists the registered names for the modules'
-//! assertions, held to [`REGISTRY`] by its tests.
+//! `names.json` beside this file lists the registered names and which ones
+//! are [`Class::Manual`] for the modules' assertions, held to [`REGISTRY`] by its tests.
 //!
 //! Where each is started, for whoever adds the next one:
 //!

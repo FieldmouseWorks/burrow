@@ -14,7 +14,10 @@ let
   # whose tests hold this list to it), and the ones this machine's flake
   # starts on its own: its inbox labels' roles and the inbox's ownerRole,
   # when the inbox runs, and any it names in extraRoles.
-  registeredRoles = builtins.fromJSON (builtins.readFile ../crates/burrow-settings/src/registry/names.json);
+  registryData = builtins.fromJSON (builtins.readFile ../crates/burrow-settings/src/registry/names.json);
+  registeredRoles = registryData.registered;
+  manualRoles = registryData.manual;
+  registeredUnitRoles = lib.subtractLists manualRoles registeredRoles;
   inbox = lib.attrByPath [ "burrow" "proj" "inbox" ] { } config;
   inboxRuns = (config.burrow.proj.enable or false) && (inbox.enable or false);
   hostRoles = lib.subtractLists registeredRoles (lib.unique (
@@ -22,9 +25,9 @@ let
     ++ cfg.extraRoles
   ));
   # What a module's own work, its units' `proj run --role`, may start as:
-  # any known role but manual, which is a start by hand's alone (proj's
-  # starter check refuses it from a unit).
-  unitRoles = lib.remove "manual" registeredRoles ++ hostRoles;
+  # any registered role outside Class::Manual (held to the registry in
+  # names.json), plus this machine's flake-declared roles.
+  unitRoles = registeredUnitRoles ++ hostRoles;
   # Each role a module's own work starts as, by the option naming it, while
   # that work is on.
   moduleRoles = lib.filterAttrs (_: role: role != null) (lib.mapAttrs (_: path:
@@ -89,7 +92,7 @@ in {
       description = "Repositories whose automated work may move. Unlisted and new repositories are off. Unlisted repositories can still be triaged; explicit runtime pauses vacate every role. Runtime changes use settings allow/pause.";
     };
     extraRoles = lib.mkOption {
-      type = lib.types.listOf (lib.types.strMatching "[a-z0-9][a-z0-9-]*");
+      type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9-]+");
       default = [ ];
       example = [ "career-drift" ];
       description = "Roles this machine's flake starts jobs as on its own (its own units' `proj run --role NAME`), beside the ones burrow registers and the inbox's own (`burrow.proj.inbox.roles`' and `ownerRole`, collected without naming them here). `proj run` starts no role that isn't known, and `proj settings roles` lists these as the machine's own.";
@@ -144,12 +147,12 @@ in {
     };
   };
   config = lib.mkMerge [ {
-    # A module's role that's neither registered nor declared, or is manual,
-    # would start no job: proj run refuses an unknown role, and a unit
-    # manual work.
+    # A module's role that's neither registered nor declared, or is in
+    # Class::Manual, would start no job: proj run refuses an unknown role,
+    # and a unit cannot start a manual role.
     assertions = lib.mapAttrsToList (option: role: {
       assertion = builtins.elem role unitRoles;
-      message = "${option} = \"${role}\" isn't a role a unit can start: burrow registers ${lib.concatStringsSep ", " (lib.remove "manual" registeredRoles)} (manual is a start by hand's alone), and this machine's flake declares ${if hostRoles == [ ] then "none" else lib.concatStringsSep ", " hostRoles} (burrow.settings.extraRoles, burrow.proj.inbox.roles, burrow.proj.inbox.ownerRole).";
+      message = "${option} = \"${role}\" isn't a role a unit can start: burrow registers ${lib.concatStringsSep ", " registeredUnitRoles} (${lib.concatStringsSep ", " manualRoles} ${if builtins.length manualRoles == 1 then "is" else "are"} a start by hand's alone), and this machine's flake declares ${if hostRoles == [ ] then "none" else lib.concatStringsSep ", " hostRoles} (burrow.settings.extraRoles, burrow.proj.inbox.roles, burrow.proj.inbox.ownerRole).";
     }) moduleRoles;
     burrow.settings = { effective = settings; file = tracked; command = "${package}/bin/burrow-settings"; };
     environment.systemPackages = [ command ];

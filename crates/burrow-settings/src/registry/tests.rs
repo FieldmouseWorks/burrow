@@ -166,13 +166,34 @@ fn one_role_is_manual_and_it_is_what_a_bare_run_starts_as() {
 
 #[test]
 fn the_modules_list_of_names_is_the_registry() {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        registered: Vec<String>,
+        manual: Vec<String>,
+    }
     // modules/settings.nix asserts each module's role option against this
-    // file: it lists the registry's names, in its order, and no other.
+    // file: it lists the registry's names and Class::Manual names, in order.
     let path = burrow_test::manifest_dir!().join("src/registry/names.json");
     let text = std::fs::read_to_string(&path).unwrap();
-    let listed: Vec<String> = serde_json::from_str(&text).unwrap();
+    let listed: Listed = serde_json::from_str(&text).unwrap();
     let names: Vec<_> = REGISTRY.iter().map(|e| e.name).collect();
-    assert_eq!(listed, names, "{} is the registry's names", path.display());
+    let manual_names: Vec<_> = REGISTRY
+        .iter()
+        .filter(|e| e.class == Class::Manual)
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        listed.registered,
+        names,
+        "{} is the registry's names",
+        path.display()
+    );
+    assert_eq!(
+        listed.manual,
+        manual_names,
+        "{} is the registry's manual-class names",
+        path.display()
+    );
 }
 
 fn host(names: &[&str]) -> Config {

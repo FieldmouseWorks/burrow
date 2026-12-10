@@ -53,6 +53,9 @@ let
   roleRefusal = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "fxi"; }; } ];
   manualRefusal = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "manual"; }; } ];
   hostFix = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "front-fix"; }; burrow.settings.extraRoles = [ "front-fix" ]; } ];
+  mixedFixMod = { burrow.autoland.plugins.fix = { enable = true; role = "Fix-Custom"; }; burrow.settings.extraRoles = [ "Fix-Custom" ]; };
+  mixedHostFix = refused [ mixedFixMod ];
+  mixedDeclaring = (roled [ mixedFixMod ]).config;
   offFix = refused [ { burrow.autoland.plugins.fix = { enable = false; role = "fxi"; }; } ];
   mentionsRole = builtins.any (m: nixpkgs.lib.hasInfix "isn't a role a unit can start" m);
 in
@@ -88,6 +91,8 @@ assert fixture.config.burrow.settings.effective.hostRoles == [ ];
 assert builtins.any (m: nixpkgs.lib.hasPrefix ''burrow.autoland.plugins.fix.role = "fxi" isn't a role a unit can start: burrow registers advisory, '' m && nixpkgs.lib.hasInfix "machine-inbox, planner" m) roleRefusal;
 assert builtins.any (m: nixpkgs.lib.hasPrefix ''burrow.autoland.plugins.fix.role = "manual" isn't a role a unit can start'' m) manualRefusal;
 assert !(mentionsRole hostFix);
+assert !(mentionsRole mixedHostFix);
+assert builtins.elem "Fix-Custom" mixedDeclaring.burrow.settings.effective.hostRoles;
 assert !(mentionsRole offFix);
 assert fixture.config.systemd.services.proj-settings-migrate.serviceConfig.Type == "notify";
 assert !fixture.config.systemd.services.proj-settings-migrate.restartIfChanged;
