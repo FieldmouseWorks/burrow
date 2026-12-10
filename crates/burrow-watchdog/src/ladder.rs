@@ -529,7 +529,9 @@ fn tell(cfg: &Config, world: &dyn World, s: &str, st: &mut Stall, now: f64, out:
         return;
     }
     let (title, body) = notice_words(cfg, st, out);
-    world.notify(&["open", &notice_key(s), &title, &body]);
+    // --handled: the watchdog closes it once the stall clears, so the inbox
+    // never sorts it into a job of its own.
+    world.notify(&["open", "--handled", &notice_key(s), &title, &body]);
 }
 
 /// The notice's key in notify: the same for a stall from pass to pass.
