@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use house_sync::blocks::House;
+use burrow_house::sync::blocks::House;
 
 use crate::{Finding, Fix};
 

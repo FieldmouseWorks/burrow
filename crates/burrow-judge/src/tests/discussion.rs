@@ -25,8 +25,8 @@ fn snapshot() -> Value {
         "labels":{"pageInfo":{"hasNextPage":false}},
         "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
             {"id":"PRRT_1","isResolved":true,"path":"src/lib.rs","line":12,"originalLine":12,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[
-                {"author":{"__typename":"Bot","login":CONNECTOR},"body":"P2: the loop never ends","pullRequestReview":{"databaseId":7}},
-                {"author":{"__typename":"User","login":"sam"},"body":"It ends on the empty line.","pullRequestReview":null}]}}]},
+                {"author":{"__typename":"Bot","login":CONNECTOR,"databaseId":burrow_github::fake::author(&format!("{CONNECTOR}[bot]")).id},"body":"P2: the loop never ends","pullRequestReview":{"databaseId":7}},
+                {"author":burrow_github::fake::actor("sam"),"body":"It ends on the empty line.","pullRequestReview":null}]}}]},
         "reviews":{"totalCount":1},"comments":{"totalCount":0},
         "commits":{"nodes":[{"commit":{"oid":"h","checkSuites":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}]}
     }}}});
@@ -38,7 +38,7 @@ fn snapshot() -> Value {
 /// The PR's reviews as REST answers them: REST names an App `NAME[bot]`.
 fn reviews() -> Value {
     json!([{"id": 7, "state": "COMMENTED", "body": "One finding.",
-            "user": {"login": format!("{CONNECTOR}[bot]"), "type": "Bot"},
+            "user": burrow_github::fake::actor(&format!("{CONNECTOR}[bot]")),
             "commit_id": "h", "html_url": null, "submitted_at": null}])
 }
 
@@ -90,7 +90,7 @@ fn an_apps_thread_comment_is_read_by_its_rest_login_and_digested_as_the_flow_doe
     let authors: Vec<_> = read.threads["PRRT_1"]
         .comments
         .iter()
-        .map(|c| c.author.as_deref())
+        .map(|c| c.author.as_ref().map(|u| u.login.as_str()))
         .collect();
     assert_eq!(
         authors,
@@ -100,7 +100,7 @@ fn an_apps_thread_comment_is_read_by_its_rest_login_and_digested_as_the_flow_doe
     // The flow keeps every author by REST's login: the same thread and
     // review, as it holds them, digest to what the judge read.
     let comment = |author: &str, body: &str| ThreadComment {
-        author: Some(author.into()),
+        author: Some(super::user(author)),
         body: body.into(),
     };
     let flows = BTreeMap::from([(
@@ -109,6 +109,7 @@ fn an_apps_thread_comment_is_read_by_its_rest_login_and_digested_as_the_flow_doe
             resolved: true,
             path: "src/lib.rs".into(),
             line: Some(12),
+            review: None,
             comments: vec![
                 comment("chatgpt-codex-connector[bot]", "P2: the loop never ends"),
                 comment("sam", "It ends on the empty line."),

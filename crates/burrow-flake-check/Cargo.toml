@@ -1,5 +1,6 @@
 [package]
 name = "burrow-flake-check"
+description = "The shared CI gate, negative runner, gate-reuse lookup, flaky test quarantine CLI, and shared workflow tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,9 +10,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+burrow-github = { path = "../burrow-github" }
+burrow-process = { path = "../burrow-process" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
+burrow-github = { path = "../burrow-github", features = ["fake"] }
 burrow-test = { path = "../burrow-test" }
+proc-macro2 = "1"
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
+syn = { version = "3", features = ["full", "visit"] }
 tempfile.workspace = true
+yaml_serde = "0.10.7"

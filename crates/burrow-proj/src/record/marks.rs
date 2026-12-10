@@ -39,15 +39,9 @@ impl Mark {
         crate::state_reads::write(&self.0, text)
     }
 
-    /// Swapped in through its `.new`, for state only the host writes
-    /// ([`crate::swap`]).
+    /// Swapped in through the confined atomic writer ([`crate::swap`]).
     pub(crate) fn swap(&self, text: &str) -> io::Result<()> {
         crate::swap(&self.0, text)
-    }
-
-    /// Written in place, as a new job's files are (`fs::write`).
-    pub(crate) fn put(&self, text: &str) -> io::Result<()> {
-        fs::write(&self.0, text)
     }
 
     /// Removed through the confined remover (`state_reads::remove`).
@@ -55,9 +49,9 @@ impl Mark {
         crate::state_reads::remove(&self.0)
     }
 
-    /// Removed in place (`fs::remove_file`).
+    /// Removed through the confined remover (`state_reads::remove`).
     pub(crate) fn remove_file(&self) -> io::Result<()> {
-        fs::remove_file(&self.0)
+        crate::state_reads::remove(&self.0)
     }
 
     /// A failed write, naming the file, as [`crate::io_fail`] says it.
@@ -138,9 +132,14 @@ impl Job<'_> {
             }
             let numbered = kept.numbered(self, &n);
             if !numbered.exists() && !newer {
-                let _ = fs::rename(&old, &numbered);
+                if let (Some(from), Some(to)) = (
+                    old.file_name().and_then(|s| s.to_str()),
+                    numbered.file_name().and_then(|s| s.to_str()),
+                ) {
+                    let _ = crate::state_reads::rename_in_dir(&self.dir, from, to);
+                }
             } else {
-                let _ = fs::remove_file(&old);
+                let _ = crate::state_reads::remove(&old);
             }
         }
     }
@@ -166,6 +165,7 @@ impl Job<'_> {
             && self.state() == "failed"
             && !filled(&self.turn_marker(n, TurnMarker::Outcome))
             && !stopped(self, n)
+            && !crate::budget::is_capped(self)
             && Request::load(self).is_ok_and(|r| r.agent.is_none())
             && crate::engine::stream_names_session(&self.turn_file(n, TurnFile::Jsonl), 0)
             && last_result(&self.turn_file(n, TurnFile::Jsonl), 0).is_none()
@@ -291,9 +291,37 @@ pub(crate) fn checkpoint(job: &Job, n: &str) -> io::Result<Vec<u8>> {
     crate::state_reads::bytes(&job.turn_marker(n, TurnMarker::RetryMigration))
 }
 
-/// Whether it was made to run --unstick.
+/// Whether it was made to run --unstick (from the host-protected schedule),
+/// returning an error when the protected schedule cannot be read.
+pub(crate) fn unstuck_checked(job: &Job) -> Result<bool, String> {
+    crate::job::Schedule::peek(job).map(|s| s.unstick)
+}
+
+/// Whether it was made to run --unstick (from the host-protected schedule).
 pub(crate) fn unstuck(job: &Job) -> bool {
-    job.marker(Marker::Unstick).exists()
+    unstuck_checked(job).unwrap_or(false)
+}
+
+/// Whether the published `unstick` marker in `job.dir` is present as a regular
+/// file (used only when adopting a legacy job without a schedule record).
+pub(crate) fn published_unstick(job: &Job) -> bool {
+    crate::state_reads::open(&job.marker(Marker::Unstick)).is_ok()
+}
+
+/// Put the published `unstick` copy in `job.dir` back to match the schedule.
+pub(crate) fn sync_unstick(job: &Job, set: bool) -> io::Result<()> {
+    let path = job.marker(Marker::Unstick);
+    if set {
+        if crate::state_reads::open(&path).is_err() {
+            crate::state_reads::write_public_replacing_dir(&path, "")?;
+        }
+    } else if path.symlink_metadata().is_ok() {
+        match crate::state_reads::remove_any(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether its await is there, empty or not.
@@ -309,6 +337,28 @@ pub(crate) fn awaiting(job: &Job) -> bool {
 /// Its await's text, as written.
 pub(crate) fn await_text(job: &Job) -> Option<String> {
     read(&job.marker(Marker::Await))
+}
+
+/// When proj-watch first found news on its await (a PR or issue changed, a
+/// plan step landed, a job it awaits over) and couldn't start its next turn
+/// with it: what releases it, which the machine alone can't say. None while
+/// it awaits nothing, and once another turn has started (it names the turn
+/// whose await it was).
+pub(crate) fn await_news(job: &Job) -> Option<i64> {
+    let text = read(&job.marker(Marker::AwaitNews))?;
+    let (turn, at) = text.split_once('\n')?;
+    (awaiting(job) && job.turns().as_deref() == Some(turn))
+        .then(|| at.trim().parse().ok())
+        .flatten()
+}
+
+/// That proj-watch found news on turn N's await at `at`, and its next turn
+/// couldn't start: kept as first found while it's that turn's await.
+pub(crate) fn note_await_news(job: &Job, n: &str, at: i64) -> io::Result<()> {
+    if job.turns().as_deref() == Some(n) && await_news(job).is_some() {
+        return Ok(());
+    }
+    mark(job, Marker::AwaitNews).swap(&format!("{n}\n{at}\n"))
 }
 
 /// [`await_text`]'s bytes, strictly: an error when it's there and can't be

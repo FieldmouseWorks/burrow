@@ -333,6 +333,36 @@ pub fn spawn(
     app_env: &str,
     choice: &Choice,
 ) -> Result<Running, SpawnError> {
+    spawn_with_budget(
+        cfg,
+        job,
+        n,
+        prompt_path,
+        waitdir,
+        agent,
+        must,
+        app_env,
+        choice,
+        None,
+    )
+}
+
+/// Like [`spawn`], also passing an optional native USD budget ceiling in
+/// micro-dollars (`PROJ_MAX_BUDGET_USD`) for plugins whose CLI supports one.
+#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+pub fn spawn_with_budget(
+    cfg: &Config,
+    job: &Job,
+    n: &str,
+    prompt_path: &Path,
+    waitdir: &Path,
+    agent: Option<&str>,
+    must: bool,
+    app_env: &str,
+    choice: &Choice,
+    max_budget_micros: Option<i64>,
+) -> Result<Running, SpawnError> {
     let (plugin_path, sandbox_approved_owned) = cfg.resolve_plugin(&choice.engine, agent)?;
     let sandbox_approved = sandbox_approved_owned.as_deref();
 
@@ -438,12 +468,20 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PROJ_STREAM_EVENTS", "1");
+    let positive_budget = max_budget_micros
+        .filter(|&m| m > 0)
+        .and_then(|m| u64::try_from(m).ok());
+    if let Some(micros) = positive_budget {
+        cmd.env("PROJ_MAX_BUDGET_USD", micros.to_string());
+    }
 
     // Re-verify live-installed plugin artifact SHA-256 right before starting
     // the job process.
     cfg.verify_live_plugin(&choice.engine, agent)?;
     match agent {
-        Some(agent) => launch::sandboxed(&mut cmd, job, n, agent, must, &plugin_path),
+        Some(agent) => {
+            launch::sandboxed(&mut cmd, job, n, agent, must, &plugin_path, positive_budget)
+        }
         None => {
             launch::host(&mut cmd, cfg, job, n, waitdir, must, app_env, &plugin_path);
             if uses_credit {
@@ -628,6 +666,7 @@ impl Running {
     /// Complete the run after `watch` observes process exit, validate the
     /// `conary-plugin v5` response on stdout, persist session/result/refusal
     /// records to `N.jsonl`, and return the structured outcome.
+    #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
     pub fn finish(
         mut self,
         status: ExitStatus,
@@ -886,7 +925,7 @@ fn apply_protocol_next(cfg: &Config, job: &Job, next: &Next) {
                 about: None,
             };
             if crate::ask::record_asking(job, &rec, Some(question)).is_ok() {
-                let _ = fs::remove_file(job.file(JobFile::AwaitNext));
+                let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
                 let _ = crate::ask::declare(job, "ask");
             }
         }

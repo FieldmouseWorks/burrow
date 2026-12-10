@@ -100,7 +100,8 @@ let
   '';
 
   browserMachine = extra: { lib, ... }: {
-    imports = [ self.nixosModules.browser extra ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.browser self.nixosModules.anthropic extra ];
+    burrow.claude.enable = true;
     burrow.browser = {
       enable = true;
       viewer.interfaces = [ "eth1" ];

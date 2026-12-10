@@ -14,7 +14,7 @@
 let
   cn = pkgs.writeShellScriptBin "cn" "exit 0";
   repo = "acme/widget";
-  flowFiles = "${self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-flow-files";
 in
 pkgs.testers.runNixOSTest {
   name = "autoland-major-key";
@@ -24,7 +24,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github self.nixosModules.updates
+      (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github self.nixosModules.updates
       ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; })
     ];
     config = {
@@ -34,7 +34,7 @@ pkgs.testers.runNixOSTest {
         package = cn;
         owners = [ "acme" ];
         anchorRepo = repo;
-        reviewers = [ "acme-steward[bot]" ];
+        reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
         controllerUser = "conary-flow";
       };
       burrow.events = {
@@ -54,7 +54,7 @@ pkgs.testers.runNixOSTest {
       burrow.autoland = {
         enable = true;
         owners = [ "acme" ];
-        authors = [ "acme" ];
+        authors = [ { login = "acme"; id = 1; } ];
         app = { id = 1; accountId = 2; slug = "acme-steward"; keyFile = "/run/keys/steward.pem"; };
         shadow = [ repo ];
       };

@@ -126,13 +126,17 @@ impl Negative {
     /// the checks' names) by itself: on the fork's tree with them gone, and
     /// their old content where the PR replaced them. Not being seen to pass
     /// there is breaking it.
-    pub(super) fn removal_breaks(&self, t: Option<&Target>) -> Result<bool> {
+    pub(super) fn removal_breaks(
+        &self,
+        t: Option<&Target>,
+        slot: Option<&memory::Slot>,
+    ) -> Result<bool> {
         if !self.changes.iter().any(Change::deletes) {
             return Ok(false);
         }
         match t {
-            Some(t) if t.base.is_empty() => self.reads_deleted(t),
-            _ => Ok(!self.stands(t, Away::Deleted)?),
+            Some(t) if t.base.is_empty() => self.reads_deleted(t, slot),
+            _ => Ok(!self.stands(t, Away::Deleted, slot)?),
         }
     }
     /// Whether a check the base hasn't reads a deleted test file. No control
@@ -141,7 +145,7 @@ impl Negative {
     /// where it was, an added file or directory no tree holds beside one
     /// gone to make room: then it reads neither, and its build can't tell
     /// them apart.
-    fn reads_deleted(&self, t: &Target) -> Result<bool> {
+    fn reads_deleted(&self, t: &Target, slot: Option<&memory::Slot>) -> Result<bool> {
         let made_room = |c: &Change| {
             self.changes
                 .iter()
@@ -154,7 +158,7 @@ impl Negative {
             .cloned()
             .collect();
         let tree = self.judging_tree("put-back", "every deleted put back", &applied)?;
-        let o = self.evaluate(&tree, &t.q, &format!("{}.put-back", t.i))?;
+        let o = self.evaluate_maybe(slot, &tree, &t.q, &format!("{}.put-back", t.i))?;
         let reads = t.drv.is_empty() || value(&o) != t.drv;
         println!(
             "check {} is new, so the base has no control for it: {}",
@@ -187,7 +191,7 @@ impl Negative {
     /// them and nothing new in them: its control. Only where it does is a
     /// failure with the new tests there more than a file's absence, or two
     /// copies' clash.
-    fn stands(&self, t: Option<&Target>, away: Away) -> Result<bool> {
+    fn stands(&self, t: Option<&Target>, away: Away, slot: Option<&memory::Slot>) -> Result<bool> {
         let mut changes = self.away(away);
         for gone in self.changes.iter().filter(|c| c.deletes()) {
             let placed = self.changes.iter().filter(|a| a.replaces(&gone.path));
@@ -202,7 +206,7 @@ impl Negative {
         let Some(t) = t else {
             return Ok(output(self.eval(&tree, None, false))?.status.success());
         };
-        let o = self.evaluate(&tree, &t.q, &format!("{}.{name}", t.i))?;
+        let o = self.evaluate_maybe(slot, &tree, &t.q, &format!("{}.{name}", t.i))?;
         let drv = value(&o);
         if drv.is_empty() || drv == t.drv {
             return Ok(false);
@@ -243,7 +247,7 @@ impl Negative {
     /// the deleted files put back. A replaced one stays away where the old
     /// code finds its replacement, and else goes back where the two can
     /// stand together. None where neither does: it can't tell.
-    fn restored(&self, t: Option<&Target>) -> Result<Option<PathBuf>> {
+    fn restored(&self, t: Option<&Target>, slot: Option<&memory::Slot>) -> Result<Option<PathBuf>> {
         let what = what(t);
         println!(
             "taking away the test files the PR deletes breaks {what} by itself: trying it with them put back"
@@ -252,7 +256,7 @@ impl Negative {
         for away in [Away::Replaced, Away::Directories] {
             let left = self.away(away);
             // All of them away is the removal, which breaks it.
-            if left.len() == deleted || !self.stands(t, away)? {
+            if left.len() == deleted || !self.stands(t, away, slot)? {
                 continue;
             }
             let gone = |c: &Change| left.iter().any(|l| l.path == c.path);
@@ -272,10 +276,10 @@ impl Negative {
     }
     /// What the checks' names not evaluating on the negative tree says.
     pub(super) fn names_failed(&self) -> Result<Names> {
-        if !self.removal_breaks(None)? {
+        if !self.removal_breaks(None, None)? {
             return Ok(Names::Caught);
         }
-        let Some(tree) = self.restored(None)? else {
+        let Some(tree) = self.restored(None, None)? else {
             return Ok(Names::Unsure);
         };
         let o = output(self.eval(&tree, None, false))?;
@@ -291,12 +295,17 @@ impl Negative {
     /// Whether a check the removal breaks fails on the tree to judge it by:
     /// only that failure is the tests'. `log` is the negative tree's
     /// build's, which is this one's where it's the same derivation.
-    pub(super) fn fails_restored(&self, t: &Target, log: &[u8]) -> Result<bool> {
-        let Some(tree) = self.restored(Some(t))? else {
+    pub(super) fn fails_restored(
+        &self,
+        t: &Target,
+        log: &[u8],
+        slot: Option<&memory::Slot>,
+    ) -> Result<bool> {
+        let Some(tree) = self.restored(Some(t), slot)? else {
             return Ok(false);
         };
         let what = what(Some(t));
-        let o = self.evaluate(&tree, &t.q, &format!("{}.restored", t.i))?;
+        let o = self.evaluate_maybe(slot, &tree, &t.q, &format!("{}.restored", t.i))?;
         if !o.status.success() {
             classify::errors(&o.stderr);
             self.failed_there(&o, &tree, &self.work.0.join("base"), Some(&t.q))?;
@@ -316,14 +325,14 @@ impl Negative {
             }
             match self.alone(&drv, &self.work.0.join("roots"))? {
                 Alone::Passed => return Ok(tree_made(&what)),
-                Alone::Unsure => return Ok(false),
+                Alone::Unsure | Alone::Stopped => return Ok(false),
                 Alone::Failed(log) => log,
             }
         };
         let Some(timed_out) = failed_itself(&drv, &log) else {
             return Ok(false);
         };
-        self.tests_own(&Target { drv, ..t.clone() }, timed_out)
+        self.tests_own(&Target { drv, ..t.clone() }, timed_out, slot)
     }
     /// A tree to judge a failure by, checked out once. It's never the one
     /// that's signed.

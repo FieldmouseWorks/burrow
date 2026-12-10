@@ -1,5 +1,5 @@
 # The checks of Renovate's setup, each as Renovate's own code reads it: what its
-# runs cover, what its config decides, and the sweep's waits.
+# runs cover and what its config decides.
 { self, pkgs }:
 {
   # Which repos a run of Renovate on one repo covers: the ones its
@@ -20,13 +20,6 @@
   renovate-errors = pkgs.runCommand "renovate-errors-check" { } ''
     export HOME=$TMPDIR
     ${pkgs.lib.getExe pkgs.nodejs_24} ${./renovate-errors.mjs} ${pkgs.renovate}
-    touch $out
-  '';
-  # What renovate-sweep leaves to Python: when lock-wait says a refresh can
-  # go again (the sweep itself, its seals on a job's verdicts included, is
-  # crates/burrow-renovate's, tested there).
-  renovate-sweep = pkgs.runCommand "renovate-sweep-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    python3 -I ${./renovate-sweep.py} ${../modules/autoland/lock_wait.py}
     touch $out
   '';
   # What decides a lock file refresh's release age in a Renovate config,
@@ -124,6 +117,8 @@
     pinned at noon 40 min: renovate/sam-homelab new: not-scheduled, open: update-not-scheduled: deps: update sam/homelab to 2222222 [upstream batch]: $sam, $nix
     someone else's, pinned at noon: nix homelab exact, $channels
     someone else's, pinned at noon 4400 min: renovate/dependencies new: not-scheduled, open: stability green: deps: update dependencies to 2222222 []: $kim, $nix
+    vuln sam/project: renovate/npm-lodash-vulnerability [security]
+    vuln sam/kept: none
     kept 40 min: renovate/sam-homelab: deps: update sam/homelab to 2222222: $sam, $nix"
     [ "$got" = "$(sed 's/^ *//' <<<"$want")" ] || { echo "got: $got"; exit 1; }
     touch $out

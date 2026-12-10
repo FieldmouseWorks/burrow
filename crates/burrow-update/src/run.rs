@@ -18,7 +18,8 @@
 //! Its steps, in order: this file's, to the build; vm_checks.rs, the VM
 //! tests; live.rs, live and confirmed; and this file's again, put up. Before
 //! each VM test and the switch it looks at main again, and starts over from
-//! it when it moved (follow.rs).
+//! it when it moved (follow.rs), bringing in the bump it was testing rather
+//! than a fresh one (kept.rs).
 
 use std::fs::{self, File};
 use std::path::Path;
@@ -29,11 +30,12 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::bump::{self, CLAUDE};
 use crate::dispatch::{dispatch, open, settled};
+use crate::kept;
 use crate::limit::Limit;
 use crate::memo::Memo;
 use crate::running::{self, Already, Running};
-use crate::status::{Outcome, epoch, note};
-use crate::train::{self, Pr};
+use crate::status::{Outcome, epoch, note, when};
+use crate::train::{self, Pr, Unlooked, Unput};
 use crate::{Broke, Config, VERDICT, is_name, push};
 
 /// How long a run holds off for a system that isn't main's before the
@@ -48,6 +50,9 @@ pub(crate) enum End {
     Exit(u8),
     Broke(Broke),
     Moved(String),
+    /// It lost `nix-daemon`, or a VM test was killed: said, exits 1, and
+    /// says nothing of the trees.
+    Interrupted,
 }
 
 impl From<Broke> for End {
@@ -86,6 +91,9 @@ pub struct Run<'a> {
     pub(crate) bumping: bool,
     /// HEAD is a commit of this run's: a bump.
     pub(crate) changed: bool,
+    /// When the bump's inputs were fetched: a kept bump's (kept.rs) are
+    /// older than the run.
+    pub(crate) fetched: Option<i64>,
     /// What it couldn't fetch, and what didn't build.
     pub(crate) unfetched: Vec<String>,
     pub(crate) failed: Vec<String>,
@@ -97,6 +105,8 @@ pub struct Run<'a> {
     /// it took away that let it.
     pub(crate) untested: Vec<String>,
     pub(crate) fixes: Vec<String>,
+    /// Repo-relative pin paths regenerated onto HEAD during this run.
+    pub(crate) regenerated_pins: Vec<String>,
     /// Its PR's URL, once it's up.
     pub(crate) url: Option<String>,
     /// What every fix job is told about working on the flake.
@@ -155,9 +165,16 @@ pub(crate) fn once(cfg: &Config, api: &mut dyn Api, force: bool) -> u8 {
     // time it has left.
     loop {
         let mut r = Run::new(cfg, &limit, &mut *api, force, &checks);
-        match r.steps() {
+        let ended = r.steps();
+        // A bump is kept only for a pass that starts over, or one after a
+        // run that was cut short: any other end is done with it.
+        if r.changed && !matches!(ended, Err(End::Moved(_) | End::Interrupted)) {
+            kept::forget(cfg);
+        }
+        match ended {
             Ok(()) => return 0,
             Err(End::Exit(code)) => return code,
+            Err(End::Interrupted) => return 1,
             Err(End::Moved(to)) => {
                 println!("main moved on to {to} under it; starting over from there");
             }
@@ -196,12 +213,14 @@ impl<'a> Run<'a> {
             off_main: None,
             bumping: false,
             changed: false,
+            fetched: None,
             unfetched: Vec::new(),
             failed: Vec::new(),
             new: String::new(),
             live: false,
             untested: Vec::new(),
             fixes: Vec::new(),
+            regenerated_pins: Vec::new(),
             url: None,
         }
     }
@@ -233,6 +252,8 @@ impl Run<'_> {
         self.bump()?;
         self.activation_failed()?;
         self.build()?;
+        self.regenerate_pins()?;
+        self.keep()?;
         self.activation_failed()?;
         self.replaces()?;
         self.already()?;
@@ -263,6 +284,18 @@ impl Run<'_> {
     pub(crate) fn end(&self, outcome: Outcome, message: &str) -> End {
         note(self.cfg, outcome, message, self.behind, self.off_main);
         End::Exit(if outcome == Outcome::Failed { 1 } else { 0 })
+    }
+
+    /// Says the run was cut short (`End::Interrupted`), and ends it.
+    pub(crate) fn interrupted(&self, message: &str) -> End {
+        note(
+            self.cfg,
+            Outcome::Failed,
+            message,
+            self.behind,
+            self.off_main,
+        );
+        End::Interrupted
     }
 
     /// Says a VM test or activation failed the run's trees, which the memo
@@ -378,7 +411,7 @@ impl Run<'_> {
                     .is_ok()
         }) || run.current == cfg.recorded("deployed")
             || running::was_main(cfg, run, &self.main)
-            || running::same_as_running(cfg, run);
+            || running::same_as_running_in(cfg, Some(self.limit), run);
         if !in_sync {
             let since = cfg.state.join("held-since");
             if !since.exists() {
@@ -415,30 +448,34 @@ impl Run<'_> {
             &format!("{} is back on main.", cfg.host),
         );
 
+        self.check_train_pr()
+    }
+
+    fn check_train_pr(&mut self) -> Step {
+        let cfg = self.cfg;
         let Some(t) = &cfg.train else { return Ok(()) };
-        let pr = match train::open(t, self.api) {
-            Ok(pr) => pr,
-            Err(e) => {
-                eprintln!("{e}");
-                return Err(self.end(
-                    Outcome::Held,
-                    "GitHub didn't say whether its PR is open; trying again next run",
-                ));
-            }
-        };
-        let Some(pr) = pr else { return Ok(()) };
         // Open, and refreshed in place when it's stuck: first, either way.
-        train::first(t, self.api, &pr);
-        match train::stuck(cfg, t, self.api, &pr) {
-            Err(why) => Err(self.end(Outcome::Held, &format!("{why}; trying again next run"))),
-            Ok(Some(why)) => {
+        match train::look(cfg, t, self.api) {
+            Ok(None) => Ok(()),
+            Ok(Some((pr, Some(why)))) => {
                 self.replacing = Some((pr, why));
                 Ok(())
             }
-            Ok(None) => {
+            Ok(Some((pr, None))) => {
                 self.behind = Some(pr.number);
                 Ok(())
             }
+            Err(Unlooked::Unsaid(why)) => {
+                Err(self.end(Outcome::Held, &format!("{why}; trying again next run")))
+            }
+            Err(Unlooked::Limited(at)) => Err(self.end(
+                Outcome::Held,
+                &format!(
+                    "GitHub's rate limit holds its PR's lookups until {}; trying again then",
+                    when(at)
+                ),
+            )),
+            Err(Unlooked::Unbooked(why)) => Err(Broke(why).into()),
         }
     }
 
@@ -452,19 +489,48 @@ impl Run<'_> {
         fs::write(cfg.state.join("logs/update.log"), "")
             .map_err(|e| Broke(format!("logs/update.log: {e}")))?;
         let train = cfg.train.is_some();
-        let main_first =
-            train && self.behind.is_none() && !running::main_runs(cfg, &self.running, &self.main);
+        let main_first = train
+            && self.behind.is_none()
+            && !running::main_runs_in(cfg, Some(self.limit), &self.running, &self.main);
         self.bumping = self.behind.is_none() && !main_first;
         if self.bumping {
-            for i in self.inputs.iter().map(String::as_str).chain([CLAUDE]) {
-                if !bump::update_one(cfg, i) {
-                    self.unfetched.push(i.to_string());
+            let kept = if self.memo.force {
+                None
+            } else {
+                kept::usable(cfg, &self.main)
+            };
+            let kept = kept.filter(|k| {
+                let brought = kept::bring(cfg, k);
+                if !brought {
+                    kept::forget(cfg);
+                }
+                brought
+            });
+            match &kept {
+                Some(k) => println!(
+                    "bringing in the bump it was testing ({}) rather than what's newest",
+                    &k.commit[..7]
+                ),
+                None => {
+                    for i in self.inputs.iter().map(String::as_str).chain([CLAUDE]) {
+                        if !bump::update_one(cfg, i) {
+                            self.unfetched.push(i.to_string());
+                        }
+                    }
                 }
             }
             self.changed = bump::commit(cfg, &self.inputs);
             self.committed(self.changed)?;
+            self.fetched = Some(kept.as_ref().map_or_else(epoch, |k| k.since));
+            if kept.is_some() && !self.changed {
+                // main has it all already.
+                kept::forget(cfg);
+            }
         }
-        if !self.changed && !self.memo.force && running::main_runs(cfg, &self.running, &self.main) {
+        if !self.changed
+            && !self.memo.force
+            && running::main_runs_in(cfg, Some(self.limit), &self.running, &self.main)
+        {
             running::live_at(cfg, &self.main, &self.running.current).map_err(Broke)?;
             return Err(self.end(
                 Outcome::Current,
@@ -501,7 +567,7 @@ impl Run<'_> {
         match self.built() {
             running::Build::Ok(new) => self.new = new,
             running::Build::DaemonLost => {
-                return Err(self.end(Outcome::Failed, "nix-daemon disconnected"));
+                return Err(self.interrupted("nix-daemon disconnected"));
             }
             running::Build::Failed if self.bumping => self.input_by_input()?,
             // Main alone: nothing to fall back to.
@@ -532,13 +598,16 @@ impl Run<'_> {
         if self.memo.failed_before("build") {
             return running::Build::Failed;
         }
-        running::build_checked(self.cfg)
+        running::build_checked_in(self.cfg, Some(self.limit))
     }
 
     /// Everything at once didn't build: each input on its own, on main,
-    /// kept when it builds. Main itself not building is main's to fix.
+    /// kept when it builds, each fetched afresh (no kept bump: that one
+    /// didn't build). Main itself not building is main's to fix.
     fn input_by_input(&mut self) -> Step {
         let cfg = self.cfg;
+        kept::forget(cfg);
+        self.fetched = Some(epoch());
         let logs = cfg.state.join("logs");
         let all_tree = self.memo.tree("HEAD");
         let all_failed_before = self.memo.failed_before("build");
@@ -573,7 +642,7 @@ impl Run<'_> {
                     println!("{i}: builds");
                 }
                 running::Build::DaemonLost => {
-                    return Err(self.end(Outcome::Failed, "nix-daemon disconnected"));
+                    return Err(self.interrupted("nix-daemon disconnected"));
                 }
                 running::Build::Failed => {
                     if !self.memo.failed_before("build") {
@@ -594,12 +663,12 @@ impl Run<'_> {
         // What's left is whatever of the bump built; none of it is main
         // itself, with nothing new on it.
         self.changed = self.git(&["rev-parse", "HEAD"])? != self.main;
-        match running::build_checked(cfg) {
+        match running::build_checked_in(cfg, Some(self.limit)) {
             running::Build::Ok(new) => {
                 self.new = new;
                 Ok(())
             }
-            running::Build::DaemonLost => Err(self.end(Outcome::Failed, "nix-daemon disconnected")),
+            running::Build::DaemonLost => Err(self.interrupted("nix-daemon disconnected")),
             running::Build::Failed => Err(self.main_broke()),
         }
     }
@@ -635,6 +704,18 @@ impl Run<'_> {
             ),
         );
         e
+    }
+
+    /// The bump, once it builds whole, kept for a pass after this one
+    /// (kept.rs). One short of an input that wouldn't fetch or build isn't:
+    /// brought in again, it would say nothing of what it's short of.
+    fn keep(&self) -> Step {
+        let whole = self.unfetched.is_empty() && self.failed.is_empty();
+        if let (true, true, Some(fetched)) = (self.changed, whole, self.fetched) {
+            let head = self.git(&["rev-parse", "HEAD"])?;
+            kept::keep(self.cfg, &head, &self.main, fetched)?;
+        }
+        Ok(())
     }
 
     /// Its stuck PR's head stays, unless a whole fresh bump other than it
@@ -678,7 +759,13 @@ impl Run<'_> {
         if cfg.train.is_some() && self.changed {
             return Ok(());
         }
-        let already = running::runs_already(cfg, &self.running, &self.new, self.changed);
+        let already = running::runs_already_in(
+            cfg,
+            Some(self.limit),
+            &self.running,
+            &self.new,
+            self.changed,
+        );
         match already {
             None => Ok(()),
             Some(Already::Up) => {
@@ -738,7 +825,7 @@ impl Run<'_> {
             &format!("deps: update {what}"),
             "-m",
             &format!(
-                "Pushed by {} without the VM test {}, which fails on main itself, because it fixes:\n{}\n{}",
+                "Pushed by {} without the VM test {}, which fails on main itself, because it fixes:\n{}\n{}{}",
                 self.cfg.update,
                 self.untested.join(" "),
                 self.fixes.join("\n"),
@@ -746,7 +833,9 @@ impl Run<'_> {
                     "It built; it goes live after it lands."
                 } else {
                     "It built and stayed healthy live."
-                }
+                },
+                crate::pins::regenerated_line(&self.regenerated_pins)
+                    .map_or_else(String::new, |line| format!("\n\n{line}"))
             ),
         ])?;
         Ok(())
@@ -769,7 +858,7 @@ impl Run<'_> {
             let head = self.git(&["rev-parse", "HEAD"])?;
             fs::write(cfg.state.join("deployed-main"), format!("{head}\n"))
                 .map_err(|e| Broke(format!("deployed-main: {e}")))?;
-        } else if let Err(why) = push::push_main(cfg) {
+        } else if let Err(why) = push::push_main_in(cfg, Some(self.limit)) {
             println!("{why}");
         }
         self.bring_operator_along();
@@ -811,11 +900,13 @@ impl Run<'_> {
         let went = self.what()?;
         let put = match &self.replacing {
             Some((pr, _)) => train::replace(cfg, t, self.api, pr),
-            None => train::propose(cfg, t, self.api),
+            None => train::propose(cfg, t, self.api).map_err(Unput::Held),
         };
         match put {
             Ok(url) => self.url = Some(url),
-            Err(why) => {
+            // No run is booked for when GitHub's rate limit lifts: broken.
+            Err(Unput::Unbooked(why)) => return Err(Broke(why).into()),
+            Err(Unput::Held(why)) => {
                 eprintln!("{why}");
                 return Err(self.end(
                     Outcome::Held,

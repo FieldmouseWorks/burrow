@@ -1,13 +1,25 @@
 //! The shared gate and negative runner, and gate-reuse's lookup. Delivered
 //! from the Nix store at the workflow's pinned commit.
+mod attest;
 mod build;
 mod builds;
-mod flaky;
+mod drvs;
 mod gate;
+mod join;
+mod join_cli;
+mod leg;
 mod memory;
 mod negative;
 mod plan;
+mod planner;
+mod reserve;
+mod result;
+#[cfg(test)]
+mod result_tests;
+mod retry;
 mod reuse;
+mod shared;
+mod single;
 mod snapshot;
 mod source;
 mod verdict;
@@ -87,8 +99,7 @@ fn text_output(bytes: Vec<u8>) -> Result<String> {
 fn string(c: Command) -> Result<String> {
     text_output(checked(c)?)
 }
-/// Whether it passed. One stopped before it could say didn't, and is how
-/// the gate broke (verdict.rs), with whatever else there is to run still run.
+#[cfg(test)]
 fn run(mut c: Command) -> Result<bool> {
     let status = c.status()?;
     Ok(verdict::passed(&program(&c), status).unwrap_or_else(|e| {
@@ -115,9 +126,22 @@ struct Ended {
 /// long build is watched as it goes and its log kept whole. One that can't
 /// be written doesn't stop the other, or the command, which is always read
 /// to its end and waited for; then that's the error.
-fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
+fn tee(c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
+    tee_with(c, log, out, &|_| {}, &|_| {})
+}
+/// [`tee`], telling `started` the command's process once it runs, and
+/// `ended` once it has said all it will and before it's reaped, so its pid
+/// can't be another process's in between.
+fn tee_with(
+    mut c: Command,
+    log: &mut dyn Write,
+    out: &mut dyn Write,
+    started: &dyn Fn(u32),
+    ended: &dyn Fn(u32),
+) -> Result<Ended> {
     use std::io::BufRead;
     let mut child = c.stdout(Stdio::piped()).spawn()?;
+    started(child.id());
     let mut pipe = io::BufReader::new(child.stdout.take().ok_or_else(|| err("no pipe"))?);
     let (mut line, mut last) = (Vec::new(), Vec::new());
     let (mut unlogged, mut unshown) = (None, None);
@@ -137,6 +161,7 @@ fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended
         last.clone_from(&line);
     };
     drop(pipe);
+    ended(child.id());
     let status = child.wait()?;
     read?;
     if let Some(e) = unlogged {
@@ -155,7 +180,34 @@ fn tee(mut c: Command, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended
 /// group, and kills it a minute later if it's still there), and that's the
 /// error, so a run that ran out never reads as one that said how it ended.
 fn watch(c: Command, limit: u32, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
-    let mut bounded = cmd("timeout", &["--kill-after=60", &limit.to_string()]);
+    watch_duration(
+        c,
+        std::time::Duration::from_secs(u64::from(limit)),
+        log,
+        out,
+    )
+}
+
+/// [`watch`] with a [`std::time::Duration`] budget so multi-stage runs can
+/// enforce a single shared deadline without rounding sub-second remainders up
+/// or passing `0` (which disables GNU `timeout`).
+fn watch_duration(
+    c: Command,
+    limit: std::time::Duration,
+    log: &mut dyn Write,
+    out: &mut dyn Write,
+) -> Result<Ended> {
+    if limit < std::time::Duration::from_millis(1) {
+        return Err(err(
+            "it ran past its deadline before it could start: it can't tell",
+        ));
+    }
+    let limit_arg = if limit.subsec_millis() == 0 {
+        limit.as_secs().to_string()
+    } else {
+        format!("{:.3}", limit.as_secs_f64())
+    };
+    let mut bounded = cmd("timeout", &["--kill-after=60", &limit_arg]);
     bounded.arg(c.get_program()).args(c.get_args());
     for (k, v) in c.get_envs() {
         match v {
@@ -167,20 +219,14 @@ fn watch(c: Command, limit: u32, log: &mut dyn Write, out: &mut dyn Write) -> Re
     let ended = tee(bounded, log, out)?;
     // 124 is `timeout`'s own; a kill after it is a signal's, once the
     // limit has passed.
-    let ran_out =
-        ended.code == 124 || (ended.code >= 128 && started.elapsed().as_secs() >= u64::from(limit));
+    let ran_out = ended.code == 124 || (ended.code >= 128 && started.elapsed() >= limit);
     if ran_out {
         return Err(err(format!(
             "it ran past its {} minutes, so it was stopped before it could say: it can't tell",
-            limit / 60
+            limit.as_secs() / 60
         )));
     }
     Ok(ended)
-}
-fn show(o: &Output) -> Result<()> {
-    io::stdout().write_all(&o.stdout)?;
-    io::stderr().write_all(&o.stderr)?;
-    Ok(())
 }
 fn s(p: &Path) -> &str {
     p.to_str().expect("UTF-8 path")
@@ -223,7 +269,7 @@ const SILENT_SECONDS: u32 = 60 * 60;
 /// this is the longest with room for a slower runner, and for a wait for a
 /// heavy slot, which counts against it as the job's own did. flake-check.yml's
 /// jobs each give their run this and what their other steps take
-/// (burrow-workflows' timeouts test holds them to it).
+/// (burrow-flake-check's workflows `timeouts` test holds them to it).
 const RUN_SECONDS: u32 = 180 * 60;
 fn lines(v: &str) -> Vec<String> {
     v.lines().map(str::to_owned).collect()
@@ -252,9 +298,12 @@ fn root(drv: &str, to: &Path) -> Result<()> {
 struct Work(PathBuf);
 impl Work {
     fn new(prefix: &str) -> Result<Self> {
+        Self::new_in(&temp(), prefix)
+    }
+    fn new_in(base: &Path, prefix: &str) -> Result<Self> {
         Ok(Self(PathBuf::from(string(cmd(
             "mktemp",
-            &["-d", s(&temp().join(format!("{prefix}.XXXXXX")))],
+            &["-d", s(&base.join(format!("{prefix}.XXXXXX")))],
         ))?)))
     }
 }
@@ -288,6 +337,57 @@ fn worker_config(caller: &str, writes: bool) -> String {
     }
     c
 }
+fn run_subcommand(mode: &str, args: &[String]) -> Option<i32> {
+    let status_bool = |label: &str, res: Result<bool>| match res {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            eprintln!("{label}: {e}");
+            1
+        }
+    };
+    let status_unit = |label: &str, res: Result<()>| match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{label}: {e}");
+            1
+        }
+    };
+    match mode {
+        "plan" => Some(planner::cli_exit(args)),
+        "shared" => Some(status_bool("shared", shared::shared_cli(args))),
+        "leg" => Some(status_bool("leg", leg::cli(args))),
+        "join" => Some(status_bool("join", join_cli::cli(args))),
+        "run" => Some(status_bool("run", single::cli(args))),
+        "summary" => Some(status_unit("summary", result::summary_cli(args))),
+        "predicate" => Some(status_unit("predicate", attest::predicate_cli(args))),
+        _ => None,
+    }
+}
+
+fn run_worker(args: &[String]) -> i32 {
+    let kind = args.first().map(String::as_str);
+    if kind == Some("leg") {
+        return leg::worker_cli(&args[1..]);
+    }
+    if kind == Some("shared") {
+        return leg::shared_worker_cli(&args[1..]);
+    }
+    builds::announce_bootstrap_drop();
+    let result = match kind {
+        Some("negative") => negative::negative(),
+        _ => Err(err("expected negative, leg, or shared")),
+    };
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let mode = env::args().nth(1).unwrap_or_default();
     // A child performs the work so its stdout and stderr share one pipe, as
@@ -316,36 +416,22 @@ fn main() {
             }
         }
     }
-    if mode == "--worker" {
-        builds::announce_bootstrap_drop();
-        let result = match env::args().nth(2).as_deref() {
-            Some("gate") => std::process::exit(verdict::worker(gate::gate())),
-            Some("negative") => negative::negative(),
-            _ => Err(err("expected gate or negative")),
-        };
-        match result {
-            Ok(true) => (),
-            Ok(false) => std::process::exit(1),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+    let rest: Vec<String> = env::args().skip(2).collect();
+    if let Some(code) = run_subcommand(&mode, &rest) {
+        std::process::exit(code);
     }
-    if mode != "gate" && mode != "negative" {
-        eprintln!("expected gate or negative");
+    if mode == "--worker" {
+        std::process::exit(run_worker(&rest));
+    }
+    if mode != "negative" {
+        eprintln!("expected negative, reuse, plan, shared, leg, join, run, summary, or predicate");
         std::process::exit(1);
     }
-    let gate = mode == "gate";
-    if gate {
-        verdict::clear();
-    }
     let watched = (|| -> Result<Ended> {
-        let path = temp().join(if gate { "flake.log" } else { "negative.log" });
+        let path = temp().join("negative.log");
         let mut log = fs::File::create(&path)
             .map_err(|e| err(format!("couldn't create {}: {e}", path.display())))?;
-        let mut c = merged(s(&env::current_exe()?), &["--worker", &mode]);
+        let mut c = merged(s(&env::current_exe()?), &["--worker", "negative"]);
         // Every build the worker starts, its own and the nix and heavy
         // processes it runs, reads this; a caller's settings come first.
         c.env(
@@ -354,9 +440,6 @@ fn main() {
         );
         watch(c, RUN_SECONDS, &mut log, &mut io::stdout())
     })();
-    if gate {
-        std::process::exit(verdict::settle(watched));
-    }
     match watched {
         Ok(ended) => std::process::exit(ended.code),
         Err(e) => {

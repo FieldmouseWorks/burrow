@@ -89,7 +89,7 @@ fn states() -> Vec<State> {
             fs::create_dir_all(crate::policy::path(j, "")).unwrap();
             fs::write(
                 crate::policy::path(j, "park"),
-                r#"{"state":"queued","turn":"1","first":false,"at":1,"wait":"its repo to be allowed"}"#,
+                r#"{"state":"queued","turn":"1","first":false,"at":1,"wait":"its repository to be allowed"}"#,
             )
             .unwrap();
         }),
@@ -172,7 +172,10 @@ fn each_state_reads_as_main_printed_it() {
         let (state, held) = j.lifecycle().unwrap();
         if name == "held for usage" {
             assert_eq!(state, "failed");
-            assert!(held.contains(&"await usage-limit".to_owned()), "{held:?}");
+            assert!(
+                held.iter().any(|h| h.starts_with("usage claude ")),
+                "{held:?}"
+            );
             continue;
         }
         let (_, s, h) = want.iter().find(|w| w.0 == name).unwrap();
@@ -244,10 +247,10 @@ fn why_names_each_wait_and_what_ends_it() {
             "for the owner",
             "It waits on owner, which ends with the owner's reply",
         ),
-        ("held for usage", "It waits on await usage-limit"),
+        ("held for usage", "It waits on usage claude "),
         (
             "parked",
-            "It waits on policy, which ends with the settings letting it run (it waits for its repo to be allowed)",
+            "It waits on policy, which ends with the settings letting it run (it waits for its repository to be allowed)",
         ),
         ("done", "It waits on nothing."),
         ("stopped", "Next: nothing: proj stop ended it."),
@@ -274,6 +277,104 @@ fn why_names_each_wait_and_what_ends_it() {
         let json = derive(&j).json("j");
         assert_eq!(json["stage"], j.state(), "{name}");
     }
+}
+
+/// Each path that holds a job records the wait that ends it, typed: the
+/// slot its turn queued for, the line its command waits in, what it
+/// awaits, its question, the limit it waits out, its park. One with
+/// nothing to wait on holds none.
+#[test]
+fn each_state_records_the_wait_that_ends_it() {
+    use crate::wait::{Kind, Rule};
+    /// A state's name, and whether its waits are the ones it should hold.
+    type Want = (&'static str, fn(&[Wait]) -> bool);
+    let want: &[Want] = &[
+        ("queued", |w| w == [Wait::Slot(Kind::Turn)]),
+        ("running", <[Wait]>::is_empty),
+        ("running in line", |w| {
+            w == [Wait::Slot(Kind::Heavy("the nix store lock".into()))]
+        }),
+        ("done", <[Wait]>::is_empty),
+        ("awaiting", |w| {
+            w == [Wait::Changed("sam/r#5".into(), "abc".into())]
+        }),
+        ("asking", |w| matches!(w, [Wait::Answer(q)] if !q.owner)),
+        (
+            "for the owner",
+            |w| matches!(w, [Wait::Answer(q)] if q.owner),
+        ),
+        (
+            "held for usage",
+            |w| matches!(w, [Wait::Usage(e, _)] if e == "claude"),
+        ),
+        ("parked", |w| w == [Wait::Policy(Rule::Allowed)]),
+        ("stopped", <[Wait]>::is_empty),
+    ];
+    for (name, up, make) in states() {
+        let Some((_, ok)) = want.iter().find(|e| e.0 == name) else {
+            continue;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = rig(tmp.path(), up);
+        let j = job(&cfg, "j");
+        make(&j);
+        let wait = derive(&j).wait;
+        assert!(ok(&wait), "{name}: {wait:?}");
+    }
+
+    // An --unstick turn queues for its own slot; a transfer's checkpoint
+    // holds its turn for the transfer's.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = rig(tmp.path(), true);
+    let j = job(&cfg, "j");
+    crate::job::Schedule {
+        unstick: true,
+        pipeline: false,
+        timeout: None,
+        idle: None,
+        kick: vec![],
+        link: None,
+    }
+    .save(&j)
+    .unwrap();
+    assert_eq!(derive(&j).wait, [Wait::Slot(Kind::Unstick)]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = rig(tmp.path(), true);
+    let j = job(&cfg, "j");
+    crate::ask::ensure(&j).unwrap();
+    fs::write(j.turn("1", "retry-migration"), "{}").unwrap();
+    assert_eq!(derive(&j).wait, [Wait::Slot(Kind::Transfer)]);
+
+    // The limits a queued turn waits out: the engine's usage, or its login.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = rig(tmp.path(), true);
+    let j = job(&cfg, "j");
+    let until = now() + 3600;
+    crate::usage::hold_for(&cfg, "claude", until, "out").unwrap();
+    assert_eq!(
+        derive(&j).wait,
+        [Wait::Slot(Kind::Turn), Wait::Usage("claude".into(), until)]
+    );
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = rig(tmp.path(), true);
+    let j = job(&cfg, "j");
+    crate::usage::record_login(&cfg, "claude", "j", "Please run /login", now()).unwrap();
+    assert_eq!(
+        derive(&j).wait,
+        [Wait::Slot(Kind::Turn), Wait::Login("claude".into())]
+    );
+    // GitHub's quota, as a turn that ran out of it parks.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = rig(tmp.path(), false);
+    let j = job(&cfg, "j");
+    fs::write(j.turn("1", "outcome"), "done").unwrap();
+    fs::write(j.turn("1", "end"), "await").unwrap();
+    crate::github_quota::park(&j, until).unwrap();
+    assert!(
+        derive(&j).wait.contains(&Wait::Quota(until)),
+        "{:?}",
+        derive(&j).wait
+    );
 }
 
 #[test]
@@ -425,7 +526,7 @@ fn a_queued_api_turn_waits_on_no_plan_hold() {
         engine: "claude-api".into(),
         ..crate::engine::Choice::default()
     };
-    crate::retry::Identity::capture_choice(&api, "1", &choice).unwrap();
+    crate::turn::identity::Identity::capture_choice(&api, "1", &choice).unwrap();
     let usage_wait = |job: &Job| {
         let r = derive(job);
         assert_eq!(r.stage.to_string(), "queued");

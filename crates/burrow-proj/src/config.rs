@@ -12,6 +12,10 @@ pub struct Config {
     pub settings: Option<burrow_settings::Config>,
     #[serde(default)]
     pub policy_unit: Option<String>,
+    /// System service units allowed to assign an admission layer via
+    /// `proj run --layer`, mapped to each unit's own pipeline layer.
+    #[serde(default)]
+    pub layer_units: BTreeMap<String, burrow_settings::pipeline::Layer>,
     #[serde(default)]
     pub agent_tool: Option<PathBuf>,
     #[serde(default)]
@@ -33,6 +37,9 @@ pub struct Config {
     /// Claude concurrency while turns queued before a usage reset drain.
     #[serde(default = "usage_trickle")]
     pub usage_trickle: usize,
+    /// How many days after a job ends its folders are kept (proj.pruneAfterDays).
+    #[serde(default = "prune_after_days")]
+    pub prune_after_days: u32,
     pub pipeline_slots: usize,
     pub max_jobs_per_project: usize,
     /// MiB to spare before another turn starts while one runs.
@@ -151,6 +158,9 @@ pub struct Config {
     pub tools: Tools,
     /// proj-inbox's settings; None when it's off.
     pub inbox: Option<Inbox>,
+    /// Per-session context, per-turn cost, and lifetime job cost ceilings.
+    #[serde(default)]
+    pub budgets: crate::budget::Budgets,
     /// The file it was read from, which each turn's unit is given too.
     #[serde(skip)]
     pub path: PathBuf,
@@ -455,6 +465,7 @@ impl Config {
     /// when agents are on, must be a program proj can run: pause and release
     /// call it.
     pub fn check_config(&self) -> Result<(), String> {
+        self.budgets.validate()?;
         if let Some(tool) = &self.agent_tool {
             burrow_process::executable(tool)
                 .map_err(|e| format!("agentTool {}: {e}", tool.display()))?;
@@ -500,7 +511,11 @@ impl Config {
                 plugged(format!("inbox.labels.{label}"), engine)?;
             }
             if let Some(drain) = inbox.triage.as_ref().and_then(|t| t.drain.as_deref()) {
-                plugged("inbox.triage.drain".into(), drain)?;
+                if let Some(engine) = inbox.labels.get(drain) {
+                    plugged(format!("inbox.triage.drain ({drain})"), engine)?;
+                } else {
+                    plugged("inbox.triage.drain".into(), drain)?;
+                }
             }
         }
         Ok(())
@@ -520,6 +535,10 @@ fn usage_trickle() -> usize {
     2
 }
 
+fn prune_after_days() -> u32 {
+    14
+}
+
 fn waiting_owner_label() -> String {
     "waiting: owner".into()
 }
@@ -537,7 +556,7 @@ pub(crate) mod tests {
     /// Tests that exercise publication must supply their own file and receiver.
     pub(crate) fn example() -> Value {
         json!({
-            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[]},
+            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": burrow_test::pipeline_jobs()},
             "projects": "/data/dev/src",
             "jobs": "/data/dev/jobs",
             "scratch": "/data/dev/scratch",
@@ -696,6 +715,39 @@ pub(crate) mod tests {
         inbox.triage = Some(triage("claude"));
         cfg.check_config().unwrap();
         cfg.inbox.as_mut().unwrap().triage = Some(triage("unplugged"));
+        let err = cfg.check_config().unwrap_err();
+        assert!(
+            err.contains("inbox.triage.drain: no engine plugin"),
+            "{err}"
+        );
+
+        inbox_triage_label_key_check();
+    }
+
+    #[test]
+    fn check_config_accepts_inbox_label_key_for_drain() {
+        inbox_triage_label_key_check();
+    }
+
+    fn inbox_triage_label_key_check() {
+        let mut cfg: Config = serde_json::from_value(example()).unwrap();
+        cfg.plugins.clear();
+        cfg.plugins.insert("antigravity".into(), "/bin/sh".into());
+        cfg.settings.as_mut().unwrap().engines = vec!["antigravity".into()];
+        let inbox = cfg.inbox.as_mut().unwrap();
+        inbox.labels.clear();
+        inbox.labels.insert("agent".into(), "antigravity".into());
+        let triage = |drain: &str| {
+            serde_json::from_value(json!({
+                "ownerLabel": "needs-owner", "owner": null, "skip": [],
+                "atOnce": 1, "drain": drain, "drainJobs": 1,
+            }))
+            .unwrap()
+        };
+        inbox.triage = Some(triage("agent"));
+        cfg.check_config().unwrap();
+
+        cfg.inbox.as_mut().unwrap().triage = Some(triage("missing"));
         let err = cfg.check_config().unwrap_err();
         assert!(
             err.contains("inbox.triage.drain: no engine plugin"),

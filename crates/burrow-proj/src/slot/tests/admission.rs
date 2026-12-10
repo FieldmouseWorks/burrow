@@ -1,4 +1,5 @@
 use super::*;
+use crate::waits::{entry_of, is_paused, is_watched};
 
 #[test]
 fn queued_automation_reloads_scope_and_explicitly_vacates_sorting() {
@@ -9,6 +10,7 @@ fn queued_automation_reloads_scope_and_explicitly_vacates_sorting() {
     cfg.projects = tmp.path().to_path_buf();
     let settings = burrow_settings::Config {
         overlay: tmp.path().join("overlay.json"),
+        pipeline: burrow_test::pipeline_jobs(),
         allowed: vec!["sam/box".into(), "sam/web".into()],
         pipeline_repos: vec!["sam/box".into()],
         ..Default::default()
@@ -103,8 +105,7 @@ pub(super) fn bind_fixture(jobs: &Path, max_jobs: usize) {
         let job = Job::new(&cfg, &id);
         if !crate::policy::path(&job, "admission").exists() {
             let identity =
-                crate::policy::identify(&cfg, &crate::pick::project(&job.dir), false, true)
-                    .unwrap();
+                crate::policy::identify(&cfg, &crate::pick::project(&job), false, true).unwrap();
             crate::policy::bind(&job, identity, crate::policy::Kind::Automated).unwrap();
         }
     }
@@ -213,7 +214,7 @@ fn a_paused_waiter_holds_no_place_in_the_line() {
         .collect();
     assert!(!ids.contains(&"job1"), "{got}");
     assert!(ids.contains(&"job2"), "{got}");
-    let seen = look(&cfg, "none", &jobs.join("job0"), Class::Normal).unwrap();
+    let seen = look(&cfg, "none", &Job::new(&cfg, "job0"), Class::Normal).unwrap();
     assert!(seen.line.iter().all(|w| !w.name.ends_with("job1")));
     assert!(seen.line.iter().any(|w| w.name.ends_with("job2")));
     assert_eq!(in_queue(&jobs), 4, "its place is kept");
@@ -383,7 +384,13 @@ fn an_unpause_mid_scan_restarts_order_before_resuming_later_work() {
             crate::policy::Kind::Automated,
         )
         .unwrap();
-        crate::policy::mark(&job, "queued", first, None).unwrap();
+        crate::policy::mark(
+            &job,
+            "queued",
+            first,
+            crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+        )
+        .unwrap();
         fs::write(crate::policy::path(&job, "order"), order).unwrap();
     }
     // The first job was observed paused. Release while checking its unit,
@@ -441,12 +448,11 @@ fn a_policy_pass_rewatches_what_the_watchdog_watches_not_every_job() {
         .unwrap();
     }
     crate::waits::rewatch(&cfg, &["watched"]);
-    let waits = jobs.join(".waits");
-    assert!(waits.join("watched").exists());
+    assert!(is_watched(&cfg, "watched"));
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(waits.join("watched").exists());
+    assert!(is_watched(&cfg, "watched"));
     assert!(
-        !waits.join("settled").exists(),
+        entry_of(&cfg, "settled").is_none(),
         "a policy pass put a settled job back in the watch"
     );
     let published: serde_json::Value =
@@ -491,31 +497,32 @@ fn a_watch_a_pause_keeps_from_the_watchdog_comes_back_when_its_repo_does() {
         .unwrap();
     }
     crate::waits::rewatch(&cfg, &["failed"]);
-    let watched = |id: &str| jobs.join(".waits").join(id).exists();
+    let watched = |id: &str| is_watched(&cfg, id);
     assert!(watched("failed"));
     // A pass while nothing is denied: the jobs denied before there were
     // holds are adopted once, and there are none, so a later pause doesn't
     // take the settled job for one of them.
     crate::policy::reconcile(&cfg).unwrap();
     assert!(jobs.join(".waits-held/.adopted").exists());
-    // Paused: the watchdog doesn't hear of it, but it isn't forgotten.
+    // Paused: shown to the watchdog as paused, never a stall, and not
+    // forgotten.
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(!watched("failed"));
-    assert!(jobs.join(".waits-held/failed").exists());
+    assert!(is_paused(&cfg, "failed"));
     // Allowed again: watched again, and the settled job still isn't.
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(watched("failed"));
-    assert!(!jobs.join(".waits-held/failed").exists());
-    assert!(!watched("settled") && !jobs.join(".waits-held/settled").exists());
+    assert!(!is_paused(&cfg, "failed"));
+    assert!(entry_of(&cfg, "settled").is_none());
     // Stopped, it has no wait to keep or give back.
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     fs::write(Job::new(&cfg, "failed").turn("1", "stopped"), "").unwrap();
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(!watched("failed") && !jobs.join(".waits-held/failed").exists());
+    assert!(entry_of(&cfg, "failed").is_none());
 }
 
 #[test]
@@ -547,14 +554,14 @@ fn a_job_denied_before_there_were_holds_is_watched_when_its_repo_is_allowed() {
         .unwrap();
     }
     say(&["allow", "sam/api"]);
-    let watched = |id: &str| jobs.join(".waits").join(id).exists();
+    let watched = |id: &str| is_watched(&cfg, id);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(!watched("denied"));
     assert!(
-        jobs.join(".waits-held/denied").exists(),
-        "a job denied before holds existed wasn't held"
+        is_paused(&cfg, "denied"),
+        "a job denied before holds existed wasn't shown paused"
     );
-    assert!(!watched("settled") && !jobs.join(".waits-held/settled").exists());
+    assert!(entry_of(&cfg, "settled").is_none());
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
     assert!(watched("denied"), "allowed again, it wasn't watched");
@@ -569,7 +576,18 @@ fn watch_config(tmp: &TempDir, jobs: &std::path::Path) -> Config {
         &cfg.tools.systemctl,
         "#!/bin/sh\n# As systemd answers for a unit that isn't running.\ncase \"$*\" in\n*is-active*) exit 3 ;;\n*ActiveState*) echo inactive ;;\n*LoadState*) echo not-found ;;\nesac\n",
     );
+    books_policy_wakes(tmp, &mut cfg);
     cfg
+}
+
+/// The user's manager books the policy's own one-shots, which a pass that
+/// leaves work needs (crate::policy_wake::retry), and starts nothing else.
+fn books_policy_wakes(tmp: &TempDir, cfg: &mut Config) {
+    cfg.tools.systemd_run = tmp.path().join("systemd-run");
+    burrow_test::executable(
+        &cfg.tools.systemd_run,
+        "#!/bin/sh\ncase \"$*\" in\n*' _policy_wake') exit 0 ;;\nesac\nexit 1\n",
+    );
 }
 
 fn awaiting<'a>(cfg: &'a Config, id: &'a str, repo: &str) -> Job<'a> {
@@ -605,16 +623,19 @@ fn a_held_watch_survives_a_failed_restore_until_it_is_committed() {
     crate::waits::rewatch(&cfg, &["held"]);
     say(&["pause", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    let mark = jobs.join(".waits-held/held");
-    assert!(mark.exists() && !jobs.join(".waits/held").exists());
-    // The restored watch can't be written: the hold stays.
-    fs::create_dir(jobs.join(".waits/held.new")).unwrap();
+    assert!(is_paused(&cfg, "held"));
+    // The restored watch can't be written: it stays paused.
+    let blocker = tmp.path().join("waits.json.new");
+    fs::create_dir(&blocker).unwrap();
     say(&["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(mark.exists(), "the hold went before the watch was written");
-    fs::remove_dir(jobs.join(".waits/held.new")).unwrap();
+    assert!(
+        is_paused(&cfg, "held"),
+        "the pause went before the watch was written"
+    );
+    fs::remove_dir(&blocker).unwrap();
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/held").exists() && !mark.exists());
+    assert!(is_watched(&cfg, "held"));
 }
 
 #[test]
@@ -625,13 +646,31 @@ fn a_parked_await_stays_held_until_its_release_is_committed() {
     let job = awaiting(&cfg, "parked", "sam/web");
     fs::write(
         crate::policy::path(&job, "park"),
+        r#"{"state":"done","turn":"1","first":false,"at":1,"wait":"its repository to be allowed"}"#,
+    )
+    .unwrap();
+    // Its repo is allowed: what ends the park came about, and its release
+    // is the policy pass's to commit. Watched as released meanwhile, so a
+    // release that fails is a stall, never lost.
+    crate::waits::rewatch(&cfg, &["parked"]);
+    let e = entry_of(&cfg, "parked").unwrap();
+    assert!(
+        e.waiting.released.is_some() && e.waiting.paused.is_none(),
+        "a park whose wait ended wasn't watched as released, so a failed release would lose it: {e:?}"
+    );
+    // A park from before waits were typed that names none is an orphan:
+    // watched, overdue at once, never held quietly (burrow#972).
+    fs::write(
+        crate::policy::path(&job, "park"),
         r#"{"state":"done","turn":"1","first":false,"at":1}"#,
     )
     .unwrap();
     crate::waits::rewatch(&cfg, &["parked"]);
+    let e = entry_of(&cfg, "parked").unwrap();
+    assert_eq!((e.item.since, e.item.due), (1.0, 1.0));
     assert!(
-        jobs.join(".waits-held/parked").exists(),
-        "a parked job had no hold, so a failed release would lose it"
+        e.waiting.never.is_some() && e.waiting.paused.is_none(),
+        "{e:?}"
     );
 }
 
@@ -675,11 +714,11 @@ fn enabling_the_watchdog_registers_live_work_not_settled_jobs() {
     )
     .unwrap();
     // Nothing was ever published for any (no watchdog then).
-    assert!(!jobs.join(".waits").exists());
+    assert!(!cfg.waits.as_ref().unwrap().exists());
     crate::waits::rewatch_all(&cfg);
-    assert!(jobs.join(".waits/live").exists());
-    assert!(jobs.join(".waits/running").exists());
-    assert!(!jobs.join(".waits/settled").exists());
+    assert!(is_watched(&cfg, "live"));
+    assert!(is_watched(&cfg, "running"));
+    assert!(entry_of(&cfg, "settled").is_none());
     // The units that are up are asked once; a settled job's own never is.
     let asked = fs::read_to_string(&asked).unwrap();
     assert_eq!(asked.matches("list-units").count(), 1, "{asked}");
@@ -687,6 +726,7 @@ fn enabling_the_watchdog_registers_live_work_not_settled_jobs() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn enabling_the_watchdog_preserves_watch_eligibility_for_owned_and_refused_work() {
     let tmp = TempDir::new().unwrap();
     let jobs = jobs_dir(&tmp);
@@ -778,30 +818,34 @@ fn enabling_the_watchdog_preserves_watch_eligibility_for_owned_and_refused_work(
     }
     // No registry exists on enable, or after disabling and re-enabling.
     for _ in 0..2 {
-        assert!(!jobs.join(".waits").exists());
+        let file = cfg.waits.as_ref().unwrap();
+        assert!(!file.exists());
         let before = now() as f64;
         crate::waits::rewatch_all(&cfg);
         for (id, watched) in cases {
-            let path = jobs.join(".waits").join(id);
-            assert_eq!(path.exists(), watched, "{id}");
-            if watched {
+            let published = entry_of(&cfg, id);
+            assert_eq!(published.is_some(), watched, "{id}");
+            if let Some(published) = published {
+                let published = published.item;
                 let job = Job::new(&cfg, id);
                 let facts = job.facts().unwrap();
                 let expected = crate::waits::job_wait(&cfg, &facts).unwrap();
-                let published: serde_json::Value =
-                    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
                 if matches!(id, "quota-pending" | "quota-refusal-only") {
                     // No durable start marker: reset facts use observation time.
-                    let since = published["since"].as_f64().unwrap();
+                    let since = published.since;
                     assert!(since >= before && since <= now() as f64, "{id}");
                 } else {
-                    assert_eq!(published["since"], expected.since, "{id}");
+                    assert_eq!(published.since, expected.since, "{id}");
                 }
-                assert_eq!(published["due"], expected.due, "{id}");
-                assert_eq!(published["phase"], expected.phase, "{id}");
+                assert_eq!(published.due, expected.due, "{id}");
+                assert_eq!(published.phase, expected.phase, "{id}");
             }
         }
-        fs::remove_dir_all(jobs.join(".waits")).unwrap();
+        // Turned off (a pass then has no watch file), its file gone, and on.
+        let mut off = cfg.clone();
+        off.waits = None;
+        assert!(crate::waits::rewatch(&off, &[]));
+        fs::remove_file(file).unwrap();
     }
     let asked = fs::read_to_string(asked).unwrap();
     assert_eq!(asked.matches("list-units").count(), 2, "{asked}");
@@ -834,6 +878,7 @@ fn adoption_cfg(tmp: &TempDir) -> (Config, std::path::PathBuf) {
         &cfg.tools.systemctl,
         "#!/bin/sh\ncase \"$*\" in\n*is-active*) exit 3 ;;\n*ActiveState*) echo inactive ;;\n*LoadState*) echo not-found ;;\nesac\n",
     );
+    books_policy_wakes(tmp, &mut cfg);
     (cfg, jobs)
 }
 
@@ -866,10 +911,10 @@ fn a_denied_failure_in_a_stretch_without_the_watchdog_is_found_when_it_returns()
     );
     cfg.waits = waits;
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits-held/late").exists());
+    assert!(is_paused(&cfg, "late"));
     say(&cfg, &["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/late").exists());
+    assert!(is_watched(&cfg, "late"));
 }
 
 #[cfg(unix)]
@@ -894,7 +939,7 @@ fn adoption_waits_for_an_unreadable_job_to_be_readable() {
     );
     burrow_test::permissions(&outcome, 0o644);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits-held/legacy").exists());
+    assert!(is_paused(&cfg, "legacy"));
     assert!(jobs.join(".waits-held/.adopted").exists());
 }
 
@@ -943,7 +988,7 @@ fn jobs_an_adoption_found_stay_its_when_the_policy_moves_before_it_ends() {
     .unwrap();
     say(&cfg, &["allow", "sam/web"]);
     crate::policy::reconcile(&cfg).unwrap();
-    assert!(jobs.join(".waits/legacy").exists());
+    assert!(is_watched(&cfg, "legacy"));
     assert!(jobs.join(".waits-held/.adopted").exists());
     assert!(!jobs.join(".waits-held/.adopting").exists());
 }
@@ -968,4 +1013,250 @@ fn a_proj_with_a_successor_leaves_adoption_to_it_without_waiting_on_its_lock() {
     lock.lock().unwrap();
     crate::waits::rewatch_all(&cfg);
     assert!(!jobs.join(".waits-held/.adopted").exists());
+}
+
+// Below a job's layer it's denied, whatever it is but manual (docs/CANON.md,
+// The pipeline switch): a local or sorting one below `jobs`, a fix the
+// broker started (`proofs`) below `proofs`; a level that can't be read is
+// `off`. A manual one never is, and the level's raise lets each back.
+#[test]
+fn the_level_denies_automated_work_below_its_layer() {
+    use crate::policy::{Identity, Kind, bind_in, denied};
+    use burrow_settings::pipeline::{Layer, Level, seed};
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let pipeline = tmp.path().join("pipeline.json");
+    cfg.settings = Some(burrow_settings::Config {
+        overlay: tmp.path().join("overlay.json"),
+        pipeline: pipeline.clone(),
+        allowed: vec!["sam/box".into()],
+        ..Default::default()
+    });
+    let box_ = || Identity::Repository("sam/box".into());
+    let made = [
+        ("local", Identity::Local, Kind::Automated, Layer::Jobs),
+        ("sorting", box_(), Kind::Sorting, Layer::Jobs),
+        ("fix", box_(), Kind::Automated, Layer::Proofs),
+        ("manual", box_(), Kind::Manual, Layer::Jobs),
+    ]
+    .map(|(id, identity, kind, layer)| {
+        let job = Job::new(&cfg, id);
+        fs::create_dir_all(&job.dir).unwrap();
+        bind_in(&job, identity, kind, layer).unwrap();
+        job
+    });
+    let denials = || made.each_ref().map(denied);
+    assert_eq!(denials(), [true, true, true, false], "never set");
+    seed(&pipeline, Level::Review).unwrap();
+    assert_eq!(denials(), [true, true, false, false], "review");
+    fs::write(&pipeline, "{").unwrap();
+    assert_eq!(denials(), [true, true, true, false], "unreadable");
+    seed(&pipeline, Level::Jobs).unwrap();
+    assert_eq!(denials(), [false, false, false, false], "jobs");
+}
+
+// A turn the settings came to deny between being picked and saying it has
+// its slot parks there, on the rule that denies it, and takes no slot.
+#[test]
+fn a_turn_denied_as_it_takes_its_slot_parks_on_that_rule() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = Job::new(&cfg, "u");
+    fs::create_dir_all(&job.dir).unwrap();
+    crate::policy::bind(
+        &job,
+        crate::policy::Identity::Repository("sam/web".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    job.set_turns(1).unwrap();
+    cfg.settings
+        .as_ref()
+        .unwrap()
+        .command(&["pause".into(), "sam/web".into()], "test")
+        .unwrap();
+    let refused = super::super::took_slot(&job, "1", "1", "turn").unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!job.turn("1", "slot").exists());
+    assert_eq!(
+        crate::policy::waits_for(&job),
+        Some(crate::wait::Wait::Policy(crate::wait::Rule::Paused))
+    );
+}
+
+#[test]
+fn status_line_skips_empty_queue_and_retry_admission_checks_retry_pending_first() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let git_log = tmp.path().join("git.calls");
+    let fake_git = tmp.path().join("fake-git");
+    burrow_test::executable(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            git_log.display()
+        ),
+    );
+    cfg.tools.git = fake_git;
+    // Historical finished jobs with no policy-admission bound: a status scan
+    // must never spawn git or write policy-admission for any of them.
+    for i in 0..30 {
+        let id = format!("old-{i:02}");
+        let job = Job::new(&cfg, &id);
+        fs::create_dir_all(&job.dir).unwrap();
+        fs::write(
+            job.path("project"),
+            tmp.path().join("missing").display().to_string(),
+        )
+        .unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.turn("1", "outcome"), "done\n").unwrap();
+    }
+    // Corrupt retry checkpoint on a job while .queue is empty: slot::line
+    // skips retry::admission completely when .queue has no entries.
+    let corrupt = Job::new(&cfg, "corrupt");
+    fs::create_dir_all(&corrupt.dir).unwrap();
+    corrupt.set_turns(1).unwrap();
+    fs::write(corrupt.turn("1", "retry-migration"), "{not json").unwrap();
+    assert!(crate::slot::line(&cfg).is_empty());
+    assert!(!git_log.exists(), "empty queue line spawned git");
+    for i in 0..30 {
+        assert!(
+            !crate::policy::path(&Job::new(&cfg, &format!("old-{i:02}")), "admission").exists(),
+            "empty queue line wrote policy-admission"
+        );
+    }
+
+    // Remove the corrupt job and verify retry::admission checks retry_pending
+    // first without touching unbound non-retrying jobs or spawning git.
+    fs::remove_dir_all(&corrupt.dir).unwrap();
+    let policy = crate::policy::View::load(&cfg);
+    assert!(
+        crate::retry::admission_read(&cfg, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(crate::retry::admission(&cfg).unwrap().is_empty());
+    assert!(
+        !git_log.exists(),
+        "retry::admission spawned git for non-retrying jobs"
+    );
+    for i in 0..30 {
+        assert!(
+            !crate::policy::path(&Job::new(&cfg, &format!("old-{i:02}")), "admission").exists(),
+            "retry::admission wrote policy-admission for non-retrying job"
+        );
+    }
+}
+
+#[test]
+fn status_line_and_retry_admission_use_live_index_and_stay_readonly() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 4);
+    let git_log = tmp.path().join("git.calls");
+    let fake_git = tmp.path().join("fake-git");
+    burrow_test::executable(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            git_log.display()
+        ),
+    );
+    cfg.tools.git = fake_git;
+    let checkpoint = |name: &str, waited: i64| {
+        serde_json::json!({
+            "waited": waited,
+            "said": null,
+            "deadline": null,
+            "name": name,
+            "first": false,
+            "retained": true,
+        })
+        .to_string()
+    };
+
+    // Seed the live index and verify retry::admission restricts its scan to
+    // live jobs when valid (ignoring an unindexed job with corrupt checkpoint).
+    crate::live::candidates(&cfg, &Default::default()).unwrap();
+    let unindexed = Job::new(&cfg, "unindexed");
+    fs::create_dir_all(&unindexed.dir).unwrap();
+    unindexed.set_turns(1).unwrap();
+    fs::write(unindexed.turn("1", "retry-migration"), "{not json").unwrap();
+
+    let live_retry = Job::new(&cfg, "live-retry");
+    fs::create_dir_all(&live_retry.dir).unwrap();
+    live_retry.set_turns(1).unwrap();
+    crate::policy::bind(
+        &live_retry,
+        crate::policy::Identity::Repository("sam/web".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    fs::write(
+        live_retry.turn("1", "retry-migration"),
+        checkpoint("2-1000-live-retry", 1000),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "live-retry");
+
+    let policy = crate::policy::View::load(&cfg);
+    let pending = crate::retry::admission_read(&cfg, &policy).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, "live-retry");
+
+    // Non-empty .queue with an unbound pending retry and a paused bound retry:
+    // slot::line hides the paused one and never binds or spawns git for the unbound one.
+    let unbound = Job::new(&cfg, "unbound");
+    fs::create_dir_all(&unbound.dir).unwrap();
+    fs::write(
+        unbound.path("project"),
+        tmp.path().join("missing").display().to_string(),
+    )
+    .unwrap();
+    unbound.set_turns(1).unwrap();
+    fs::write(
+        unbound.turn("1", "retry-migration"),
+        checkpoint("2-1001-unbound", 1001),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "unbound");
+    fs::write(jobs.join(".queue/2-1001-unbound"), "999999\n").unwrap();
+
+    let paused = Job::new(&cfg, "paused-retry");
+    fs::create_dir_all(&paused.dir).unwrap();
+    paused.set_turns(1).unwrap();
+    crate::policy::bind(
+        &paused,
+        crate::policy::Identity::Repository("sam/box".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    cfg.settings
+        .as_ref()
+        .unwrap()
+        .command(&["pause".into(), "sam/box".into()], "test")
+        .unwrap();
+    fs::write(
+        paused.turn("1", "retry-migration"),
+        checkpoint("2-1002-paused-retry", 1002),
+    )
+    .unwrap();
+    crate::live::track(&cfg, "paused-retry");
+    fs::write(jobs.join(".queue/2-1002-paused-retry"), "999999\n").unwrap();
+
+    let line = crate::slot::line(&cfg);
+    let shown: Vec<&str> = line.iter().map(|w| w.job.as_str()).collect();
+    assert_eq!(shown, ["unbound"]);
+    assert!(
+        !crate::policy::path(&unbound, "admission").exists(),
+        "slot::line wrote policy-admission during read-only status"
+    );
+    assert!(
+        !git_log.exists(),
+        "slot::line spawned git during read-only status"
+    );
 }

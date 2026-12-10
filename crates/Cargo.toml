@@ -4,67 +4,38 @@
 # checks.crates-*.
 [workspace]
 members = [
-    "advisory-watch",
     "burrow-agent",
     "burrow-backup",
-    "burrow-boot",
-    "burrow-browser-close",
     "burrow-codeql",
+    "burrow-conary",
     "burrow-dashboard",
+    "burrow-deps",
     "burrow-dispatch",
-    "burrow-door",
     "burrow-engine-anthropic",
     "burrow-engine-antigravity",
     "burrow-events",
-    "burrow-engines-door",
-    "burrow-example-plugin",
-    "burrow-firmware",
     "burrow-flake-check",
     "burrow-github",
-    "burrow-grants",
     "burrow-guidance",
-    "burrow-guard",
     "burrow-health",
-    "burrow-heartbeat",
     "burrow-heavy",
-    "burrow-landing",
     "burrow-house",
     "burrow-judge",
-    "burrow-keep",
-    "burrow-ledger-access",
-    "burrow-ledger-door",
-    "burrow-ledger-sync",
-    "burrow-notify",
+    "burrow-ops",
     "burrow-probe",
     "burrow-proj",
     "burrow-settings",
     "burrow-process",
-    "burrow-scratch",
-    "burrow-brief",
     "burrow-builds",
     "burrow-producer",
     "burrow-fix",
-    "burrow-flow-files",
     "burrow-proof",
-    "burrow-renovate",
-    "burrow-review-ask",
-    "burrow-reviewer",
-    "burrow-robot",
     "burrow-rustc-wrapper",
     "burrow-switch",
-    "burrow-systemd",
     "burrow-test",
-    "burrow-units",
     "burrow-update",
-    "burrow-upkeep",
-    "burrow-usage-reset",
     "burrow-watchdog",
-    "burrow-workflows",
-    "cargo-follow",
-    "flaky",
     "gh-token",
-    "house-sync",
-    "lock-age",
 ]
 resolver = "3"
 
@@ -79,8 +50,8 @@ publish = false
 base64 = "0.23.1"
 # Conary's own types: one rev for every crate, so a bump moves them all, a
 # crate a branch adds meanwhile too.
-conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
-conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "7591c649bfcfe7c85c22abe90a1e89443c44cf30" }
+conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3" }
+conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3" }
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -107,3 +78,4 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+too_many_lines = "warn"

@@ -5,9 +5,11 @@
 use super::*;
 use world::{Pr, World, github, read, world};
 
+mod admission;
 mod build;
 mod discussion;
 mod look;
+mod mirror;
 mod ran;
 mod world;
 
@@ -24,7 +26,7 @@ use conary_github::attest::service::Producers;
 use conary_github::attest::{Subject, Trust, attested};
 use conary_github::flow::{self, Basis, Revision, SealKey, ThreadComment};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -43,11 +45,19 @@ const SEAL: &str = "abababababababababababababababababababababababababababababab
 /// copy, which the producer never reads.
 const FLOW_KEY: &str = "/run/autoland-flow-keys/judge-seal";
 const AUTHOR: &str = "author-session";
+
+/// The toy account `login` names, as GitHub's REST gives it.
+fn user(login: &str) -> conary_github::api::User {
+    serde_json::from_value(burrow_github::fake::actor(login)).unwrap()
+}
 const REVIEWER: &str = "reviewer-session";
 
-/// Settings where the judging role runs Claude's one model at one effort.
+/// Settings where the judging role runs Claude's one model at one effort,
+/// with `REPO` allowed and the pipeline seeded at `review`.
 fn settings(dir: &Path) -> burrow_settings::Config {
     let overlay = dir.join("overlay.json");
+    let pipeline = dir.join("pipeline.json");
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Review).unwrap();
     std::fs::write(
         overlay.with_extension("roles.json"),
         json!({"routing": {"models": {"judge claude": {"model": "a-model", "effort": "high"}}},
@@ -55,14 +65,19 @@ fn settings(dir: &Path) -> burrow_settings::Config {
         .to_string(),
     )
     .unwrap();
-    serde_json::from_value(json!({"overlay": overlay})).unwrap()
+    serde_json::from_value(json!({
+        "overlay": overlay,
+        "pipeline": pipeline,
+        "allowed": [REPO],
+    }))
+    .unwrap()
 }
 
 /// The config, with the flow in `REPO` reading verdicts from `FLOW` under
 /// the seal key `key` gives (`judge_key`, `judge_key_file` or both).
 fn config_with(dir: &Path, key: serde_json::Value) -> Config {
     let mut flow = key;
-    flow["verdict_authors"] = json!([FLOW]);
+    flow["verdict_authors"] = json!([burrow_github::fake::author(FLOW)]);
     let flows = dir.join("flow");
     std::fs::create_dir_all(&flows).unwrap();
     std::fs::write(flows.join("acme/widget.json".replace('/', "_")), "unused").unwrap();
@@ -75,6 +90,7 @@ fn config_with(dir: &Path, key: serde_json::Value) -> Config {
     Config {
         socket: dir.join("judge.sock"),
         controller: "flow".into(),
+        pipeline: std::path::PathBuf::new(),
         producer: PRODUCER.into(),
         credential: "judge-key".into(),
         seal: "judge-seal".into(),
@@ -103,6 +119,11 @@ fn config_with(dir: &Path, key: serde_json::Value) -> Config {
         )]),
         build: "autoland-judge-build".into(),
         trees: dir.join("trees"),
+        heavy: None,
+        meters: None,
+        usage_holds: None,
+        parallel: 2,
+        max_jobs: None,
     }
 }
 
@@ -215,7 +236,12 @@ fn producer(dir: &Path, w: &World, judges: Scripted) -> Producer {
 /// socket, through the plugin, as the flow asks.
 fn through_socket(dir: &Path, p: Producer, request: &Request) -> Result<Value, String> {
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&dir.join("judge.sock"), me).unwrap();
+    let server = Server::bind(
+        &dir.join("judge.sock"),
+        me,
+        burrow_producer::serve::Gate::open(),
+    )
+    .unwrap();
     let serving = thread::spawn(move || {
         server
             .once(&move |request, work: &Work| p.handle(request, work))
@@ -284,7 +310,7 @@ fn ask_with(
 ) -> Result<Value, String> {
     let socket = dir.join("ask.sock");
     let me = Controller(rustix::process::getuid().as_raw());
-    let server = Server::bind(&socket, me).unwrap();
+    let server = Server::bind(&socket, me, burrow_producer::serve::Gate::open()).unwrap();
     let mut line = serde_json::to_vec(request).unwrap();
     line.push(b'\n');
     let client = thread::spawn(move || {
@@ -313,7 +339,10 @@ fn ask(dir: &Path, p: &Producer, request: &Request) -> Result<Value, String> {
 fn generations(w: &World) -> u64 {
     let comments: Vec<Comment> =
         serde_json::from_value(json!(w.with(|p| p.comments.clone()))).unwrap();
-    highest_generation(&comments, &BTreeSet::from([FLOW.to_owned()]))
+    highest_generation(
+        &comments,
+        &serde_json::from_value(json!([burrow_github::fake::author(FLOW)])).unwrap(),
+    )
 }
 
 #[test]
@@ -540,7 +569,7 @@ fn a_judgment_overtaken_while_it_was_judged_publishes_nothing() {
     judges.0.lock().unwrap().during = Some(Box::new(move || {
         during.with(|p| {
             p.comments
-                .push(json!({"user": {"login": FLOW, "type": "Bot"},
+                .push(json!({"user": burrow_github::fake::actor(FLOW),
                 "body": "<!-- autoland-judgment:v3 {\"issued\":{\"generation\":2}} -->"}))
         })
     }));
@@ -611,7 +640,7 @@ fn a_stale_head_base_description_or_discussion_is_refused() {
         |p: &mut Pr| {
             p.reviews
                 .push(json!({"id": 10, "state": "COMMENTED", "body": "Another.",
-                "user": {"login": "reviewer", "type": "Bot"}}))
+                "user": burrow_github::fake::actor("reviewer")}))
         },
     ] {
         let w = world();
@@ -635,7 +664,7 @@ fn a_stale_head_base_description_or_discussion_is_refused() {
                 .unwrap()
                 .comments
                 .push(ThreadComment {
-                    author: Some(FLOW.into()),
+                    author: Some(user(FLOW)),
                     body: "Another answer.".into(),
                 })
         },
@@ -726,7 +755,7 @@ fn generations_never_repeat_across_refusals_restarts_and_others_issuances() {
     // A verdict account already posted generation 6 here.
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": FLOW, "type": "Bot"},
+            .push(json!({"user": burrow_github::fake::actor(FLOW),
             "body": "old\n\n<!-- autoland-judgment:v2 {\"issued\":{\"generation\":6}} -->"}))
     });
     let request = |w: &World| judge_request(w, vec![Trigger::Asked]);
@@ -748,7 +777,7 @@ fn generations_never_repeat_across_refusals_restarts_and_others_issuances() {
     // An account that isn't the flow's can't move them.
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": "someone", "type": "User"},
+            .push(json!({"user": burrow_github::fake::actor("someone"),
             "body": "<!-- autoland-judgment:v3 {\"issued\":{\"generation\":99}} -->"}))
     });
     assert_eq!(generations(&w), 9);
@@ -791,7 +820,7 @@ fn a_restart_between_the_comment_and_the_check_run_publishes_the_run_once() {
     records.commit(&mut out).unwrap();
     w.with(|p| {
         p.comments
-            .push(json!({"user": {"login": FLOW, "type": "Bot"}, "body": body}))
+            .push(json!({"user": burrow_github::fake::actor(FLOW), "body": body}))
     });
     let second = Kept {
         generation: 4,
@@ -865,17 +894,17 @@ fn a_brief_shows_every_thread_and_answer_whatever_the_flow_asked_for() {
         ] {
             assert!(text.contains(said), "{why:?} leaves out {said:?}");
         }
-        assert!(text.contains(burrow_brief::FAILING));
-        assert!(text.contains(burrow_brief::MUST_FIX));
-        assert!(text.contains(&burrow_brief::land_or_owner("Sam")));
+        assert!(text.contains(burrow_producer::brief::FAILING));
+        assert!(text.contains(burrow_producer::brief::MUST_FIX));
+        assert!(text.contains(&burrow_producer::brief::land_or_owner("Sam")));
         // Where the producer laid out the head, its base and the diff.
         for laid in ["/looks/1/head", "/looks/1/base", "/looks/1/changes.diff"] {
             assert!(text.contains(laid), "{why:?} leaves out {laid}");
         }
     }
-    assert!(brief(&[Trigger::RoundLimit]).contains(burrow_brief::PAST_LIMIT));
-    assert!(brief(&[Trigger::MajorDependency]).contains(burrow_brief::DEP_SEEN));
-    assert!(brief(&[Trigger::Asked]).contains(burrow_brief::REVIEWED));
+    assert!(brief(&[Trigger::RoundLimit]).contains(burrow_producer::brief::PAST_LIMIT));
+    assert!(brief(&[Trigger::MajorDependency]).contains(burrow_producer::brief::DEP_SEEN));
+    assert!(brief(&[Trigger::Asked]).contains(burrow_producer::brief::REVIEWED));
     assert!(brief(&[Trigger::Asked]).contains("CI is green"));
     // Green on the flow's word alone: what the producer read or built
     // otherwise.
@@ -921,4 +950,35 @@ fn an_abandoned_judgment_publishes_nothing_and_starts_no_run() {
     );
     assert!(w.posted().is_empty());
     assert!(w.with(|p| p.runs.is_empty()));
+}
+
+#[test]
+fn held_accepts_dot_prefixed_repo_names_and_rejects_invalid_repo_names() {
+    let base = judge_request(&world(), vec![Trigger::Asked]);
+    for good in ["fieldmouseworks/.github", "acme/.dotfiles"] {
+        let mut req = base.clone();
+        if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
+            *repo = good.into();
+        }
+        assert!(crate::held(&req).is_ok(), "{good}: {:?}", crate::held(&req));
+    }
+    for bad in [
+        "acme/.",
+        "acme/..",
+        "./repo",
+        "../repo",
+        ".acme/repo",
+        "-acme/repo",
+        "acme/-repo",
+        "sa_m/r",
+        "acme/sub/repo",
+        "acme/",
+        "/repo",
+    ] {
+        let mut req = base.clone();
+        if let conary_core::plugin::Task::Judge { repo, .. } = &mut req.task {
+            *repo = bad.into();
+        }
+        assert!(crate::held(&req).is_err(), "{bad} should be rejected");
+    }
 }

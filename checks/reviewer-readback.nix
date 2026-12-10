@@ -4,12 +4,12 @@
 # where no `cn` is given (crates' rust-test); here they get the pinned one.
 { self, pkgs, crates, system, ... }:
 let
-  tests = crates.checks.${system}.rust-test.testBinaries "burrow-reviewer";
+  tests = crates.checks.${system}.rust-test.testBinaries "burrow-judge";
 in
 pkgs.runCommand "reviewer-readback" {
   BURROW_REVIEWER_CN = "${self.packages.${system}.conary}/bin/cn";
   # The tests it runs, for the negative run (lib/project.nix's checks).
-  passthru.testFiles = [ "checks/reviewer-readback.nix" "crates/burrow-reviewer/**" ];
+  passthru.testFiles = [ "checks/reviewer-readback.nix" "crates/burrow-judge/**" ];
 } ''
   ran=
   for t in ${tests}/bin/readback-*; do

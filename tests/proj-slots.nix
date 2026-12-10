@@ -17,6 +17,13 @@
 #   nix build .#checks.x86_64-linux.proj-slots -L
 { self, pkgs }:
 import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
+  def wait_queued(*jobs, prefix=""):
+      for j in jobs:
+          machine.wait_until_succeeds(
+              f"ls /data/dev/jobs/.queue | grep -q -e '^{prefix}.*-{j}$'",
+              timeout=120,
+          )
+
   with subtest("past maxJobs, jobs wait in line, and --first goes ahead"):
       a = proj('run web "sleep 600"')
       b = proj('run web "sleep 600"')
@@ -24,6 +31,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
       c = proj('run web "sleep 1"')
       d = proj('run --first web "sleep 1"')
+      wait_queued(c, d)
       time.sleep(5)
       states = [state(j) for j in (a, b, c, d)]
       assert states == ["running", "running", "queued", "queued"], states
@@ -46,6 +54,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
       c = proj('run web "sleep 1"')
       d = proj('run web "sleep 1"')
+      wait_queued(c, d)
       time.sleep(5)
       assert [state(j) for j in (c, d)] == ["queued", "queued"], [state(j) for j in (c, d)]
       assert proj(f"withdraw {a}") == "running" and state(a) == "running", state(a)
@@ -83,9 +92,9 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
       c = proj('run web "sleep 1"')
-      time.sleep(50)
+      wait_queued(c, prefix="1-")
       d = proj('run --first web "sleep 1"')
-      time.sleep(5)
+      wait_queued(d, prefix="1-")
       proj(f"stop {a}")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
       proj(f"stop {b}")
@@ -106,11 +115,12 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       # A run returns before its turn has its place: wait for both.
       machine.wait_until_succeeds(f"ls /data/dev/jobs/.queue | grep -c -e '-{c}$' -e '-{q}$' | grep -x 2", timeout=120)
       status = proj("status --line").splitlines()
-      assert status[0].startswith("Automated work: allow list"), status
-      line = status[1:]
+      assert status[0].startswith("Pipeline: jobs "), status
+      assert status[1].startswith("Automated work: allow list"), status
+      line = status[2:]
       assert [(l.split()[0], l.split()[1]) for l in line] == [(c, "first"), (q, "normal")], line
       proj(f"stop {q}")
-      p = proj('run --pipeline web "sleep 1"')
+      p = proj('run --pipeline --key slots/1 --join web "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
       proj(f'reply {p} "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
@@ -152,12 +162,12 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       b = proj('run web "sleep 600"')
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
-      q = proj('run --pipeline web "sleep 600"')
+      q = proj('run --pipeline --key slots/2 --join web "sleep 600"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
-      p = proj('run --pipeline web "sleep 1"')
-      time.sleep(3)
-      lead = proj('run --pipeline lead "sleep 1"')
-      time.sleep(3)
+      p = proj('run --pipeline --key slots/3 --join web "sleep 1"')
+      wait_queued(p, prefix="0-")
+      lead = proj('run --pipeline --key slots/4 --join lead "sleep 1"')
+      wait_queued(lead, prefix="0-")
       proj(f"stop {a}")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
       assert started(lead) < started(p), (started(lead), started(p))
@@ -170,18 +180,18 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       b = proj('run web "sleep 600"')
       for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
-      q = proj('run --pipeline web "sleep 600"')
+      q = proj('run --pipeline --key slots/5 --join web "sleep 600"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
-      lead = proj('run --pipeline lead "sleep 600"')
-      time.sleep(3)
-      p = proj('run --pipeline web "sleep 1"')
-      time.sleep(3)
+      lead = proj('run --pipeline --key slots/6 --join lead "sleep 600"')
+      wait_queued(lead, prefix="0-")
+      p = proj('run --pipeline --key slots/7 --join web "sleep 1"')
+      wait_queued(p, prefix="0-")
       proj(f"stop {q}")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {p}' | grep -x done", timeout=120)
       machine.wait_until_succeeds(f"su - dev -c 'proj state {lead}' | grep -x running", timeout=120)
       assert started(p) < started(lead), (started(p), started(lead))
       proj(f"stop {lead}")
-      lead = proj('run --pipeline lead "sleep 1"')
+      lead = proj('run --pipeline --key slots/8 --join lead "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {lead}' | grep -x done", timeout=120)
       proj(f"stop {a}")
       proj(f"stop {b}")
@@ -191,10 +201,16 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       machine.wait_until_succeeds(f"su - dev -c 'proj state {x}' | grep -x done", timeout=120)
       a = proj('run web "sleep 600"')
       b = proj('run web "sleep 600"')
-      q = proj('run --pipeline web "sleep 600"')
-      for j in (a, b, q):
+      # Ordinary turns must hold the general slots before the pipeline turn
+      # starts: a pipeline turn takes the lowest free slot when nobody else in
+      # line needs it, which would leave only the pipeline-only slot free for
+      # a slower ordinary turn.
+      for j in (a, b):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
+      q = proj('run --pipeline --key slots/9 --join web "sleep 600"')
+      machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x running", timeout=120)
       c = proj('run --first web "sleep 1"')
+      wait_queued(c, prefix="1-")
       u = proj('run --unstick web "sleep 1"')
       machine.wait_until_succeeds(f"su - dev -c 'proj state {u}' | grep -x done", timeout=120)
       proj(f'reply {u} "sleep 600"')
@@ -207,9 +223,10 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       # Made one later (proj unstick): a turn waiting in line leaves it, and
       # a job that has run takes that slot from its next turn.
       p = proj('run web "sleep 1"')
-      time.sleep(3)
+      wait_queued(p)
       assert state(p) == "queued", state(p)
       proj(f"unstick {p}")
+      machine.wait_until_fails(f"ls /data/dev/jobs/.queue | grep -q -e '-{p}$'", timeout=30)
       proj(f"unstick {x}")
       proj(f'reply {x} "sleep 1"')
       waits(lambda w: all(w.get(j, {}).get("unstick") is True for j in (p, x)))
@@ -224,15 +241,16 @@ import ./proj/test.nix { inherit self pkgs; } "proj-slots" ''
       machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
 
   with subtest("a pipeline job anywhere else goes as a steward job, and says so in proj status and its turn's journal"):
-      q = proj('run --pipeline ib "sleep 1"')
+      q = proj('run --pipeline --key slots/10 --join ib "sleep 1"')
       demoted = "asked as --pipeline, but its project has no origin: it goes as a steward job"
       listed = proj("status")
       assert f"[{demoted}]" in listed, listed
       # A line a job, whatever columns it has: each starts with its id.
       jobs = machine.succeed("ls -1 /data/dev/jobs").splitlines()
       rows = listed.splitlines()
-      assert rows[0].startswith("Automated work: allow list"), listed
-      assert all(any(line.startswith(j + " ") for j in jobs) for line in rows[1:]), listed
+      assert rows[0].startswith("Pipeline: jobs "), listed
+      assert rows[1].startswith("Automated work: allow list"), listed
+      assert all(any(line.startswith(j + " ") for j in jobs) for line in rows[2:]), listed
       machine.wait_until_succeeds(f"su - dev -c 'proj state {q}' | grep -x done", timeout=120)
       machine.wait_until_succeeds(f"journalctl -q '_SYSTEMD_USER_UNIT={unit(q)}' | grep -qF \"proj: {demoted}\"", timeout=30)
 ''

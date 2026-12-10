@@ -1,18 +1,43 @@
 # Shared flake runner
 
-`burrow-flake-check gate` and `burrow-flake-check negative` own the shared
-workflow's evaluation, build scheduling, checkout snapshots and negative
+`burrow-flake-check` (`plan`, `shared`, `leg`, `join`, `run`, `summary`,
+`predicate`, `reuse`, and `negative`) owns the shared workflow's evaluation,
+build scheduling, checkout snapshots, result assembly, and negative
 classification. The workflow's `.github/flake-check/*.sh` files only bootstrap
 it. `plan.rs` owns the Nix expression used to plan and evaluate outputs.
 
-The runner uses `serde` and `serde_json` for JSON, and invokes git, Nix and,
-where installed, heavy. Each evaluation
-has its own Nix process; evaluations finish and derivations are rooted before
-builds start. They run side by side, a core and 2G each, as long as the
+The runner uses `serde` and `serde_json` for JSON and `ureq` to read a build
+store's metadata over HTTP (one agent, whose connections every file shares),
+and invokes git, Nix and, where installed, heavy. The planner evaluates the
+outputs in batches, up to 4 to a Nix process (`BURROW_EVAL_BATCH`, 1 for
+each apart, `src/planner/batch.rs`), so a flake's source and inputs are
+evaluated once a batch rather than once an output. Nix keeps each output a
+batch evaluates until it's done, so a batch's heap is capped at what one
+evaluation is admitted for (4G, `GC_MAXIMUM_HEAP_SIZE`); a batch that fails
+as a whole (an output that throws, a kill, a memory stop) is split in two
+until what fails is alone, and one that runs past its heap is evaluated
+apart at once. Either way, what fails keeps its own error, as it had
+evaluated apart. Each batch says when it's done, and in how long.
+Evaluations finish and derivations are rooted before
+builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory.rs`
 says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
-evaluate again alone once the rest have (#1484). A negative evaluation
+evaluate again alone once the rest have (#1484), or to split if it's a
+batch, and runs one fewer side by side for the rest of the run. On a shared
+machine, a batch there's no room for, with nothing else reserved to finish
+and make room, is split at once rather than waited for. The negative
+compares every check's
+derivation in its two trees from one evaluation of each tree, one tree after
+the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
+every check where that evaluation fails as a whole, is evaluated apart as
+above. A batch of that evaluation that runs short of memory is split in
+two, and the negative tree is evaluated in the batches the base's ended in,
+rather than running short again where the base did (#1730). To tell which
+new tests a check with no `testFiles` reads, it's evaluated in the tree
+without each one, the checks of each such tree in batches as the planner's
+outputs are (`src/coverage.rs`).
+A negative evaluation
 failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
 That store gets each input that can be fetched, one by one, so an unrelated
 host's outage can't decide the PR (#1212); a second try that reaches for an
@@ -38,15 +63,15 @@ fetches the same workflow commit and runs the same `run.sh`.
 
 When the build store (`BURROW_BUILDS_URL`, `BURROW_BUILDS_PUBLIC_KEY`) is
 configured, `install-nix-action` adds it as a substituter before `run.sh`
-runs in `reuse`, `check`, and `negative`, so Nix substitutes
+runs in `reuse`, `plan`, `leg`, `gate`, and `negative`, so Nix substitutes
 `burrow-flake-check` directly from the store whenever that derivation is
-cached (and `check`'s `builds-write` step uploads it after a cold build). On
-self-hosted NixOS runners (`install-nix: false`), Nix reuses the machine's
-own store. Both gate and paths-only negative runs require Nix: the negative
-job installs it before its path filter, configured with the build store when
-set.
+cached (and `plan`'s and `leg`'s `builds-write` steps upload what they built
+after a cold build). On self-hosted NixOS runners (`install-nix: false`), Nix
+reuses the machine's own store. Both gate and paths-only negative runs require
+Nix: the negative job installs it before its path filter, configured with the
+build store when set.
 
-The behavioral tests live in `burrow-workflows/tests/workflows/gate`: they run the workflow's
+The behavioral tests live in `tests/workflows/gate`: they run the workflow's
 own steps with real git and Nix evaluation, including store substitution, the private-store retry,
 base failures, fetches, signals, VM slots, memory limits and test coverage.
 
@@ -94,14 +119,17 @@ tell, saying so: a gate signs `error` with why, and a
 negative leaves no result to attest. Each job of flake-check.yml has a
 `timeout-minutes` of its own: one that runs the gate or the negative gets
 its run's limit, the limits of its other steps and half an hour more, which
-burrow-workflows' `timeouts` test holds it to (#1488). A job with none
+`tests/workflows/timeouts.rs` holds it to (#1488). A job with none
 took GitHub's six hours, and one still going holds every failed job of
 its run from being run again.
 
 The negative builds each check it judges on its own, once what the check is
 built from has built under that hour, with Nix's shorter `timeout`
 (`CHECK_SECONDS` in `src/negative.rs`, which says why that figure), and keeps its
-log to say why it failed: no check is built a second time. A check that
+log to say why it failed: no check is built a second time. While a failure
+is checked on the base, the other builds start no next step, and once the
+base is caught the builds still running are stopped, with all they
+started: nothing they find could change what the run says (#1730). A check that
 timed out there, where every build its log started was its own, is the new
 tests catching the base when the same check passes on the base and on the
 PR's head: a test that a wait ends waits forever on the code with that
@@ -110,8 +138,8 @@ bug. Anything else about a timeout can't tell (#1212).
 ## A check that flakes
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
-keeps the contract in [docs/flaky-tests.md](../../docs/flaky-tests.md#what-a-gate-does)
-for its checks (`src/flaky.rs`); unset, it builds as it always did. After
+keeps the contract in [docs/CANON.md](../../docs/CANON.md#what-a-gate-does)
+for its checks (`src/retry.rs`); unset, it builds as it always did. After
 the build fails, a check whose own derivation is the one left to build (its
 `nix-store --realise --dry-run` names it alone) is built once more on its
 own, in the slot it took, linked apart from its first try, and without the
@@ -190,12 +218,17 @@ it broke.
 
 - `fail`: a check's build or evaluation failed, the flake doesn't evaluate,
   or the gate refuses the flake or how it was called (the same on a retry).
-- The gate leaves `fail`, or `error` and why on one line, in
-  `$RUNNER_TEMP/gate-result`. None, or one cut short, is `error`.
-- An error's reason is also an annotation on the job, for when nothing on
-  the disk could keep it, and is added to the log that's uploaded.
-- With legs, the gate job is `fail` if a leg it can hold to its log and
-  commit said so, and `error` otherwise.
+- `join` (in multi-job mode) and `run` (in single-job mode) write the unified
+  result file (`$RUNNER_TEMP/result.json`, `burrow-flake-result/v1`) and fall
+  back to `$RUNNER_TEMP/gate-error` if they broke before writing a result;
+  `predicate` attests `error` whenever no result file was written or the result
+  verdict is `error`.
+- An error's reason is also an annotation on the job (`::error title=The gate
+  broke::`), for when nothing on the disk could keep it, and is added to the
+  log that's uploaded.
+- In multi-job runs, `join` produces `fail` only when the plan or a verified
+  leg reported a check/flake failure, and `error` if any planned leg is
+  missing, tampered, mismatched on tree/plan digest, or broke.
 - What broke is remembered where the gate goes on (the other builds, the
   whole-flake fallback): if it then fails that's `error`, and if it passes
   it's a pass.
@@ -225,7 +258,9 @@ sorted:
 ```
 
 `workflow` is this workflow (`job.workflow_*`), `inputs` its inputs that
-can change a result, `build-skip` as a sorted set, and `builds` the build
+can change a result (`legs` holds the resolved effective leg cap from
+`BURROW_MAX_LEGS` with fallback to `inputs.legs` in multi-job mode, or `1` in
+single-job mode; `build-skip` is a sorted set), and `builds` the build
 store when configured (`BURROW_BUILDS_URL` and `BURROW_BUILDS_PUBLIC_KEY`,
 with `install-nix` on). With `gate-reuse` or a build store configured,
 every result the workflow attests carries it as the predicate's `gate`,
@@ -289,3 +324,78 @@ fails softly (`degraded/gate-reuse`).
 
 Nothing on a machine runs this, so it has no NixOS option: a caller turns
 it on with the workflow's two inputs.
+
+## Planning a run
+
+`burrow-flake-check plan` (`src/planner/`) is a pure function of a flake tree
+and the store (the local store and an optional configured build store), usable
+without GitHub or workflow YAML:
+
+- Evaluates every flake output once, in batches, under `memory.rs` memory
+  budgeting, recording per-output (`outputs[].eval_ms`, `checks[].eval_ms`:
+  each output's even share of its batch's time) and total `plan` evaluation
+  time (`timing.eval_ms`, `timing.discovery_ms`, `timing.store_query_ms`)
+  separately from build time and runner queue wait. Each batch's derivations
+  are rooted and checked in the store together.
+- Queries the local store, the configured build store (`--build-store` /
+  `BUILDS_SUBSTITUTER` / `BUILDS`), and active substituters to classify every
+  check as `cached` (with `cache_source` and optional `built_by` run metadata
+  when store provenance is present), `build` (with its exact `cold_drvs`), or
+  `skipped`.
+- Extracts shared cold derivations (`shared_cold`, needed by more than one
+  check and held by no store) in topological order for the plan job to build
+  and upload before any leg starts, and excludes them from all per-leg work
+  (disabled with `--no-shared-cold` when the build store is not writable, so
+  every check is assigned directly to a leg and no unshared prebuild is wasted).
+- Shares out remaining checks across `min(leg_derivations_to_build, max_legs)`
+  legs using cost-weighted LPT bin-packing (configurable via `--max-legs` or
+  `BURROW_MAX_LEGS`, including large caps such as 32–40+; 0 legs when nothing
+  needs building, 1 leg for a single changed check, disjoint across all legs).
+- Emits canonical sorted-key JSON (`burrow-flake-plan/v1`, to `--out` or
+  stdout), its SHA-256 plan digest (`--digest-out` or summary output), and
+  optional exported `.drv` closure archive (`--export-drvs` and
+  `--drvs-digest-out`) so build-only legs on fresh VMs can import their `.drv`
+  closures without re-evaluating the flake.
+
+## Build-only legs, shared cold builds, join, unified result file, and single-job mode
+
+- **`burrow-flake-check shared`** (`src/shared.rs`) runs in the `plan` job
+  before any leg starts when the build store is writable (the same condition as
+  `builds-write`): verifies `--plan` against `--plan-digest`, builds all
+  derivations in `plan.shared_cold` once, and writes `shared-result.json` +
+  `shared.log` before `builds-write` uploads them to the build store. When no
+  build store is writable (unset variables, fork PRs, or `install-nix: false`),
+  `plan` passes `--no-shared-cold` and the `shared` step is skipped. Single-job
+  mode (`burrow-flake-check run`, used on self-hosted runners with
+  `install-nix: false` and `legs: 1`) shares one local Nix store and keeps
+  shared cold builds enabled.
+- **`burrow-flake-check leg`** (`src/leg.rs`) verifies `--plan` against
+  `--plan-digest` (and optional `--tree`), optionally verifies and imports the
+  exported `.drv` archive (`--import-drvs` / `--drvs-digest`), failing
+  immediately on any mismatch before invoking Nix. It evaluates nothing and
+  builds only its assigned derivations, preserving `heavy` slots, `flaky`
+  retries and JSONL reporting, `max-silent-time`, optional per-build `timeout`,
+  and the whole-leg deadline (`--run-timeout`), writing a leg result record
+  (`burrow-flake-leg/v1`) with per-check `built`/`failed`/`flaked` status,
+  duration, cold derivations, optional runner queue wait, start/end free disk,
+  and the leg log.
+- **`burrow-flake-check join`** (`src/join.rs`) verifies the plan digest and
+  confirms every planned build has a result on the plan's tree and plan digest
+  (failing if any planned build is missing or any leg ran another tree or
+  plan), writing the run's single unified result file
+  (`burrow-flake-result/v1`, `src/result.rs`) containing the tree, gate
+  identity, per-output and total `plan` evaluation time kept separate from
+  build time and runner queue wait, each check's outcome (`cached` with
+  `cache_source` and `built_by`, `built`, `failed`, `flaked`, `skipped`, or
+  `unrun`), cold derivations, and per-job start/end free disk.
+- **`burrow-flake-check summary`** and **`burrow-flake-check predicate`**
+  (`src/result.rs`) render the GitHub step summary and the Conary v1
+  attestation predicate (byte-for-byte identical to `flake-check.yml`'s
+  `predicate.json` and single-line statement across `pass`, `fail`, `error`,
+  evaluated `checks` on pass, skipped checks, commit/revision subjects, and
+  `gate` identity) directly from the unified result file.
+- **`burrow-flake-check run`** (`src/single.rs`) runs `plan` (`max_legs = 1`),
+  shared cold builds, build-only leg execution (skipped when nothing needs
+  building), and `join` in one process for machine runners (`legs: 1`,
+  `install-nix: false`) and local `flake-gate`, writing the same unified result
+  file.

@@ -225,6 +225,7 @@ impl Machine<'_> {
                 system::journal(self, unit, since.at(self.now), until.at(self.now))
             }
             Query::Queue => system::queue(self),
+            Query::Settings => system::settings(self),
             Query::Why { issue } => system::why(self, issue),
             Query::Contains { repo, commit } => contains::answer(self, repo, commit),
             Query::Hotspots { repo, since } => hotspots::answer(self, repo, since.at(self.now)),

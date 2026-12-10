@@ -1,27 +1,28 @@
 # The shared CI for every repo whose gate is its flake (burrow's
-# lib/project.nix): check out, install Nix, `nix flake check`, then attest the
-# result for Conary's ledger; on a PR, also check that GitHub verifies every
-# signed commit it adds, and run its new tests on its base's code, where they
-# have to fail (with pr-gate off, only those two). A PR that changes only
-# what the caller's docs-paths lists takes the docs lane instead: only the
-# checks that read docs, and no proofs. A gate too long for one runner can
-# be split across legs, each on a runner of its own, and then attested
-# together by one more job. Called from a repo's own
-# workflow with `uses:`, whose job grants `id-token: write` and
-# `attestations: write`. Its
-# actions are pinned to commits (repos that allow only pinned actions need
-# that), and Renovate keeps the pins current.
+# lib/project.nix): plan once, build shared cold derivations once, fan out
+# build-only legs dynamically, join and write the unified result file, then
+# attest the result for Conary's ledger; on a PR, also check that GitHub
+# verifies every signed commit it adds, and run its new tests on its base's
+# code, where they have to fail (with pr-gate off, only those two). A PR that
+# changes only what the caller's docs-paths lists takes the docs lane instead:
+# only the checks that read docs, and no proofs. On a machine runner (legs: 1,
+# install-nix: false), plan, build, and join run in one job with the same
+# program. Called from a repo's own workflow with `uses:`, whose job grants
+# `id-token: write` and `attestations: write`. Its actions are pinned to
+# commits (repos that allow only pinned actions need that), and Renovate keeps
+# the pins current.
 #
-# The machine's build store (docs/gate-design.md, stage 1) is named by the
+# The machine's build store (docs/CANON.md, "The CI gate", stage 1) is named by the
 # caller's repository or organization Actions variables BURROW_BUILDS_URL (a
 # substituter's URL; its door is URL/upload) and BURROW_BUILDS_PUBLIC_KEY,
 # never by an input: a PR's run takes its caller from the PR. With both
 # variables set, every job that installs Nix probes the store (`soft/builds`,
 # reporting `degraded/builds` and building cold if unreachable) and names it
-# as a substituter with its public key from its first step; each leg uploads
-# what it built after its gate ran (`soft/builds-write`, except on a fork's
-# PR), and the attested result's `gate` field names the store. With the
-# variables unset, none of it runs.
+# as a substituter with its public key from its first step; the plan job
+# uploads shared cold builds before legs start and each leg uploads what it
+# built (`soft/builds-write`, except on a fork's PR), and the attested
+# result's `gate` field names the store. With the variables unset, none of it
+# runs.
 #
 # Each job runs once a PR at a time: a PR's new run (a push, or a retarget from
 # the caller's flake-retarget.yml, which has flake.yml's name) cancels what its
@@ -60,35 +61,25 @@ on:
         description: >-
           Evaluate each check, package, dev shell, formatter and NixOS system
           in a nix process of its own (as many side by side as the runner has
-          cores, while each has 2G of the memory free to the job, its
-          cgroups' limits counted, and one stopped to run again alone
-          should a bigger one run it out), then build the checks, rather than the
-          checks in one process and then everything in one
-          `nix flake check`.
-          For a flake whose evaluations don't fit in its runner's memory
-          together, even with no build beside them. It also checks nixosModules
-          and templates as nix flake check does, and forces lib and the outputs
-          nix flake check doesn't know, warning of these; it fails a flake with
-          an output nix flake check checks some other way (apps, overlays,
-          hydraJobs, bundlers, the old default* ones), or with a nixConfig.
-          It evaluates one snapshot of the checkout throughout, so it fails a
-          flake whose lock file needs changing, where nix flake check would
-          write it.
+          cores, while each has memory free to the job, its cgroups' limits
+          counted, and one stopped to run again alone should a bigger one run
+          it out), then build the checks. Kept as a workflow input for caller
+          and gate-reuse identity compatibility; the Stage 2 planner always
+          evaluates outputs apart once per run.
         type: boolean
         default: false
       legs:
         description: >-
-          How many jobs to split the gate across, 1 to 12, each on a runner of
-          its own, for a gate that takes too long on one; more than one needs
-          eval-apart. Every leg evaluates the plan, and leg K of N then
-          evaluates the outputs whose names hash to K (counting from 1) and
-          builds the checks among them. The legs are named `leg K of N`;
-          once they've all finished, a job named check, as the gate's own is
-          with one leg, says whether they all passed and attests that, with
-          their logs one after another as its log, once every leg checked the
-          same commit and shared out the same plan. On a PR that commit is
-          its head merged with its base as the lane job found the base, not
-          as it is when each job starts.
+          Fallback maximum number of build-only leg jobs when the repository or
+          organization Actions variable `BURROW_MAX_LEGS` is unset. The plan
+          job evaluates the flake once, builds derivations shared cold across
+          multiple checks before legs start, and emits a dynamic leg matrix of
+          `min(derivations_to_build, max_legs)` legs (zero legs when nothing
+          needs building). Legs are named `leg K of N`; the join job, named
+          `check`, verifies every planned build against the plan digest and
+          tree, writes the unified result file, and attests from it. On a
+          machine runner (`legs: 1`, `install-nix: false`), plan, build, and
+          join run in one job named `check` with the same program.
         type: number
         default: 1
       pr-gate:
@@ -150,19 +141,20 @@ on:
           gate-reuse-lookup whether CI already attested a pass of this same
           gate on this exact tree: the push's tree, this workflow's
           repository, file and commit (by the commit's tree), and its inputs
-          that can change a result (runner, install-nix, eval-apart, legs,
-          build-skip and flaky), and the build store if configured. Only a hit, the lookup answering this
-          request and naming a run of this repository, skips the gate: the
-          job named check reports the pass, linking the run it reused, and
-          builds and attests nothing. A miss, an error, an answer it
-          can't read or one that can't tell runs the whole gate, as it runs
-          without this. It also names that same gate in every result it
-          attests (the predicate's `gate`), so a later push can be matched
-          to it, and checks a commit of the tree alone, so its verdict is
-          the tree's: the flake's self.rev, revCount and lastModified come
-          from the tree, not the checked commit. crates/burrow-flake-check/
-          README.md, "Reusing an attested pass", is the contract. Needs
-          id-token write, as attesting does.
+          that can change a result (runner, install-nix, eval-apart, resolved
+          effective leg cap from `BURROW_MAX_LEGS` / `legs`, build-skip and
+          flaky), and the build store if configured. Only a hit,
+          the lookup answering this request and naming a run of this
+          repository, skips the gate: the job named check reports the pass,
+          linking the run it reused, and builds and attests nothing. A miss,
+          an error, an answer it can't read or one that can't tell runs the
+          whole gate, as it runs without this. It also names that same gate in
+          every result it attests (the predicate's `gate`), so a later push
+          can be matched to it, and checks a commit of the tree alone, so its
+          verdict is the tree's: the flake's self.rev, revCount and
+          lastModified come from the tree, not the checked commit.
+          crates/burrow-flake-check/README.md, "Reusing an attested pass", is
+          the contract. Needs id-token write, as attesting does.
         type: boolean
         default: false
       gate-reuse-lookup:
@@ -174,8 +166,8 @@ on:
       flaky:
         description: >-
           Give a check that fails one more try, and file one that then
-          passes as a `flaky:` issue (docs/flaky-tests.md): the flaky
-          action's start step before each leg's gate and its file step
+          passes as a `flaky:` issue (docs/CANON.md#flaky-tests): the flaky
+          action's start step before each leg's build and its file step
           after, built with the runner's cargo. Needs issues write, which a
           caller grants: a report it can't file fails the run.
         type: boolean
@@ -187,12 +179,7 @@ jobs:
   # train wouldn't take it), the docs lane when every path it changes is the
   # repo's documentation (docs-paths), and otherwise the whole gate. Its
   # check run names the base it chose against, and the docs lane's the
-  # commit the PR left that base at too: what a PR changes depends on both,
-  # so autoland counts a run only for the PR's base, and a docs lane only
-  # while the PR still leaves it there (its prs.py, LANE and DOCS_LANE). It
-  # runs on every PR, whatever the caller turns on, so a PR retargeted from
-  # a branch that has the docs lane to one that doesn't still gets a run
-  # autoland can tell is for its base.
+  # commit the PR left that base at too.
   lane:
     if: ${{ github.event_name == 'pull_request' }}
     name: lane into ${{ github.event.pull_request.base.ref }}
@@ -218,7 +205,7 @@ jobs:
           if [ "$PR_GATE" = false ] && [ "$BASE" = "$DEFAULT" ]; then lands=true; else lands=false; fi
           echo "a PR to $BASE (the default branch is $DEFAULT), pr-gate $PR_GATE: the train lands it: $lands"
           echo "lands=$lands" >>"$GITHUB_OUTPUT"
-      - if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.legs > 1)
+      - if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -229,9 +216,9 @@ jobs:
           fetch-depth: 0
           filter: blob:none
       # The base's tip as this job finds it: what the docs lane is judged
-      # against, and what every leg merges the head with (legs).
+      # against, and what plan and join merge the head with in multi-job runs.
       - id: tip
-        if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.legs > 1)
+        if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.ref }}
@@ -296,10 +283,7 @@ jobs:
   # "Reusing an attested pass"), asked before any job builds. Only its
   # `hit` skips the gate, and only a hit the runner read whole, for this
   # request, naming a run of this repository, sets it; this job failing,
-  # cancelled or never run leaves it unset, so the gate runs. A push of
-  # another branch (a train's candidate, which the train counts the
-  # attestation of) and a PR never ask; the runner holds the ref to the
-  # default branch's exact name, which an expression's == can't.
+  # cancelled or never run leaves it unset, so the gate runs.
   reuse:
     if: ${{ inputs.gate-reuse && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ${{ inputs.runner }}
@@ -314,7 +298,7 @@ jobs:
       hit: ${{ steps.lookup.outputs.hit }}
       run: ${{ steps.lookup.outputs.run }}
     steps:
-      # The build store (docs/gate-design.md, stage 1): probe it before Nix
+      # The build store (docs/CANON.md, "The CI gate", stage 1): probe it before Nix
       # starts so an unreachable store raises degraded/builds and the job
       # builds cold without stalling on dead retries. Never set global
       # fallback = true: a transient cache.nixos.org timeout would otherwise
@@ -341,6 +325,9 @@ jobs:
       - if: inputs.install-nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with: &nix-config
+          # Pinned to flake.lock's nixpkgs Nix version (I7), verified by SHA-256.
+          install_url: https://releases.nixos.org/nix/nix-2.34.9/install
+          install_sha256: a03ce2e9eaf4ea1560260b9a93e311dbaf589d28fb5c9318f8d9e768ee6339d8
           extra_nix_config: |
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-substituters = {0}', vars.BURROW_BUILDS_URL) || '' }}
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-trusted-public-keys = {0}', vars.BURROW_BUILDS_PUBLIC_KEY) || '' }}
@@ -358,10 +345,11 @@ jobs:
             crates
             lib
       # The gate this run is: this workflow, by its repository, file, commit
-      # and the commit's tree, its inputs that can change a result, and the
-      # build store when configured. Every job that attests names it in its
-      # predicate as `gate`, and the lookup is asked for it: one home, so
-      # the two can't drift.
+      # and the commit's tree, its inputs that can change a result (using the
+      # resolved effective leg cap from `vars.BURROW_MAX_LEGS` / `inputs.legs`
+      # in multi-job mode, or `1` in single-job mode), and the build store when
+      # configured. Every job that attests names it in its predicate as `gate`,
+      # and the lookup is asked for it: one home, so the two can't drift.
       - &identity
         id: identity
         if: ${{ (inputs.gate-reuse || (inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '')) && steps.tools.outcome == 'success' }}
@@ -373,6 +361,7 @@ jobs:
           RUNNER_LABEL: ${{ inputs.runner }}
           INSTALL_NIX: ${{ inputs.install-nix }}
           APART: ${{ inputs.eval-apart }}
+          BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
           SKIP: ${{ inputs.build-skip }}
           FLAKY: ${{ inputs.flaky }}
@@ -382,9 +371,49 @@ jobs:
         run: |
           commit=$(git -C .flake-check rev-parse 'HEAD^{commit}')
           [ "$commit" = "$WORKFLOW_SHA" ] || { echo "the workflow's checkout is $commit, not $WORKFLOW_SHA"; exit 1; }
+          parse_max_legs() {
+            local name=$1 raw=$2
+            raw=${raw#"${raw%%[![:space:]]*}"}
+            raw=${raw%"${raw##*[![:space:]]}"}
+            if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+              echo "$name: '$2' is not a positive integer" >&2
+              return 1
+            fi
+            raw=${raw#"${raw%%[!0]*}"}
+            if [ -z "$raw" ]; then
+              echo "$name must be at least 1" >&2
+              return 1
+            fi
+            if [ "${#raw}" -gt 18 ]; then
+              echo "$name: '$2' is out of range" >&2
+              return 1
+            fi
+            printf '%s' "$raw"
+          }
+          multi=false
+          if [ "$INSTALL_NIX" = true ] || jq -ne --argjson n "${LEGS:-1}" '$n > 1' >/dev/null 2>&1; then
+            multi=true
+          fi
+          if [ "$multi" = true ]; then
+            max_legs=${BURROW_MAX_LEGS:-}
+            max_legs=${max_legs#"${max_legs%%[![:space:]]*}"}
+            max_legs=${max_legs%"${max_legs##*[![:space:]]}"}
+            raw_legs=${LEGS:-}
+            raw_legs=${raw_legs#"${raw_legs%%[![:space:]]*}"}
+            raw_legs=${raw_legs%"${raw_legs##*[![:space:]]}"}
+            if [ -n "$max_legs" ]; then
+              effective_legs=$(parse_max_legs BURROW_MAX_LEGS "$BURROW_MAX_LEGS")
+            elif [ -n "$raw_legs" ]; then
+              effective_legs=$(parse_max_legs LEGS "$LEGS")
+            else
+              effective_legs=12
+            fi
+          else
+            effective_legs=1
+          fi
           jq -cnS --arg repository "$WORKFLOW_REPOSITORY" --arg file "$WORKFLOW_FILE" --arg commit "$commit" \
             --arg tree "$(git -C .flake-check rev-parse 'HEAD^{tree}')" --arg runner "$RUNNER_LABEL" \
-            --argjson nix "$INSTALL_NIX" --argjson apart "$APART" --argjson legs "$LEGS" --arg skip "$SKIP" \
+            --argjson nix "$INSTALL_NIX" --argjson apart "$APART" --argjson legs "$effective_legs" --arg skip "$SKIP" \
             --argjson flaky "$FLAKY" --argjson reuse "$REUSE" --arg builds "$BUILDS" --arg builds_key "$BUILDS_KEY" \
             '{source: (if $reuse then "tree" else "commit" end), workflow: {$repository, $file, $commit, $tree},
               inputs: {$runner, "install-nix": $nix, "eval-apart": $apart, $legs,
@@ -410,49 +439,38 @@ jobs:
         if: ${{ always() && steps.lookup.outcome == 'failure' }}
         shell: bash
         run: echo 'degraded/gate-reuse' >> "$GITHUB_STEP_SUMMARY"
-  # The whole gate, unless the train lands the PR or it takes the docs lane:
-  # anything else the lane job says, its failure included, is the whole gate.
-  # A cancelled lane job means the PR has a newer run (concurrency), which
-  # checks the head and base it has now: this one checks nothing. With legs,
-  # one job each, and then the gate job below says what they found.
-  check:
+  # Multi-job Stage 2 gate: plan once, build derivations shared cold across
+  # multiple checks and upload them to the build store before any leg starts
+  # (only when the build store is writable, so legs can substitute them rather
+  # than rebuilding), export planned leg `.drv` closures with a SHA-256 digest,
+  # and emit the dynamic leg matrix sized `min(derivations_to_build, max_legs)`
+  # using `vars.BURROW_MAX_LEGS` (falling back to `inputs.legs`), emitting zero
+  # legs when there is nothing to build.
+  plan:
     needs: [lane, reuse]
-    if: ${{ !cancelled() && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' && (needs.reuse.outputs.hit != 'true' || inputs.legs <= 1) }}
-    name: ${{ inputs.legs > 1 && format('leg {0} of {1}', matrix.leg, inputs.legs) || 'check' }}
-    strategy:
-      # Every leg runs to its end, as the gate builds every check it can
-      # (--keep-going): one failing says nothing of the others.
-      fail-fast: false
-      matrix:
-        # 1 to legs: an expression has no arithmetic, so a list of each.
-        leg: ${{ fromJSON('[[1], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]]')[inputs.legs] }}
+    if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' && needs.reuse.outputs.hit != 'true' }}
+    name: plan
     runs-on: ${{ inputs.runner }}
-    # Its gate's run (RUN_SECONDS in burrow-flake-check) and builds-write's
-    # 30, with half an hour for the rest: checkout, Nix, signing and upload.
-    # burrow-workflows' timeouts test holds every job here to its limit.
+    # RUN_SECONDS (180) + builds-write (30) + overhead (30).
     timeout-minutes: 240
     concurrency:
-      group: ${{ format('flake-check {0} check {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} leg {12} {13}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, matrix.leg, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} plan {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
-    # Each leg's log, its digest, the commit it checked and its plan, for the
-    # gate job: a matrix's legs combine their outputs, one name each.
     outputs:
-      leg-1: ${{ steps.leg.outputs.leg-1 }}
-      leg-2: ${{ steps.leg.outputs.leg-2 }}
-      leg-3: ${{ steps.leg.outputs.leg-3 }}
-      leg-4: ${{ steps.leg.outputs.leg-4 }}
-      leg-5: ${{ steps.leg.outputs.leg-5 }}
-      leg-6: ${{ steps.leg.outputs.leg-6 }}
-      leg-7: ${{ steps.leg.outputs.leg-7 }}
-      leg-8: ${{ steps.leg.outputs.leg-8 }}
-      leg-9: ${{ steps.leg.outputs.leg-9 }}
-      leg-10: ${{ steps.leg.outputs.leg-10 }}
-      leg-11: ${{ steps.leg.outputs.leg-11 }}
-      leg-12: ${{ steps.leg.outputs.leg-12 }}
-    # Inherit the caller's permissions here: callers grant contents: read,
-    # id-token: write, attestations: write, and (with flaky) issues: write.
+      artifact: ${{ steps.plan.outputs.artifact }}
+      digest: ${{ steps.plan.outputs.digest }}
+      drvs-digest: ${{ steps.plan.outputs.drvs-digest }}
+      legs: ${{ steps.plan.outputs.legs }}
+      leg-count: ${{ steps.plan.outputs.leg-count }}
+      has-legs: ${{ steps.plan.outputs.has-legs }}
+      shared-count: ${{ steps.plan.outputs.shared-count }}
+      plan-status: ${{ steps.plan.outputs.status }}
+      plan-error: ${{ steps.plan.outputs.error }}
+      tree: ${{ steps.plan.outputs.tree }}
+      builds-degraded: ${{ steps.builds.outcome == 'failure' && 'true' || 'false' }}
+      builds-fallback: ${{ steps.builds-fallback.outcome == 'failure' && 'true' || 'false' }}
+      builds-write-degraded: ${{ steps.builds-write.outcome == 'failure' && 'true' || 'false' }}
     steps:
-      # A hit (gate-reuse) builds nothing, so it checks nothing out.
       - &checkout
         if: needs.reuse.outputs.hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -465,13 +483,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       # A PR is checked merged with its base branch as that branch is now, when
-      # the job starts. GitHub's merge commit for the run (github.sha) is the
-      # base as it was when the event fired, which a run that waited in a
-      # runner's queue, or a re-run, would test long after its base moved on.
-      # With legs, as the lane job found it. The merge commit is dated when the
-      # newer of the two was committed, not when the job ran, so every leg,
-      # and a leg run again, checks one commit: the flake's rev and
-      # lastModified with it.
+      # the job starts (in single-job mode), or as the lane job found it (in
+      # multi-job mode, so plan and join see one exact commit and tree). The
+      # merge commit is dated when the newer of the two was committed.
       - &merge
         id: merge
         if: github.event_name == 'pull_request'
@@ -479,13 +493,13 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          LEGS: ${{ inputs.legs }}
+          PIN_TIP: ${{ inputs.install-nix || inputs.legs > 1 }}
           TIP: ${{ needs.lane.outputs.tip }}
         run: |
-          if [ "$LEGS" -le 1 ]; then
+          if [ "$PIN_TIP" != true ]; then
             tip=$(git rev-parse --verify "refs/remotes/origin/$BASE^{commit}")
           elif [ -z "$TIP" ]; then
-            echo "::error title=No base to merge with::the lane job didn't say where $BASE was, so no leg knows what to check $HEAD_SHA merged with"
+            echo "::error title=No base to merge with::the lane job didn't say where $BASE was, so no job knows what to check $HEAD_SHA merged with"
             exit 1
           elif ! tip=$(git rev-parse -q --verify "$TIP^{commit}"); then
             echo "::error title=No base to merge with::$BASE at $TIP, where the lane job found it, isn't in this checkout"
@@ -502,24 +516,19 @@ jobs:
             echo "::error title=Conflicts with its base::$HEAD_SHA no longer merges cleanly with $BASE at $tip, so nothing was checked. Merge $BASE into the branch and push."
             exit 1
           fi
-          # The base it merged onto, the merge's first parent.
           echo "tip=$tip" >> "$GITHUB_OUTPUT"
       - id: builds
         name: soft/builds
-        if: ${{ inputs.install-nix && needs.reuse.outputs.hit != 'true' && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
+        if: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
         continue-on-error: true
         shell: bash
         env: *builds-probe-env
         run: *builds-probe
       - *builds-degraded
-      - if: inputs.install-nix && needs.reuse.outputs.hit != 'true'
+      - if: inputs.install-nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with: *nix-config
-      # The gate's own files, at this workflow's commit: its script and the
-      # plan it evaluates (crates/burrow-flake-check), beside the checkout, which
-      # they're no part of (nix reads only what git tracks).
       - id: tools
-        if: needs.reuse.outputs.hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -528,223 +537,160 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/flake-check
-            .github/actions/flaky
             crates
             lib
-      # The gate this is, for the attestation to name.
-      - *identity
-      # The gate: the Rust runner owns the policy; gate.sh only bootstraps it.
-      # With gate-reuse, Nix reads a commit of the tree alone, so the verdict
-      # is the tree's (crates/burrow-flake-check/src/source.rs). With a build
-      # store named, on a runner whose store is the job's own, it keeps a
-      # flake's own nixConfig out of every build, since the store gets what
-      # this leg builds (builds.rs).
-      # flaky: FLAKY_EXPIRED and FLAKY_REPORT for the gate, which gives a
-      # check that fails one more try (docs/flaky-tests.md), from this
-      # workflow's own commit (the tools checkout).
-      - id: flaky-start
-        if: inputs.flaky && needs.reuse.outputs.hit != 'true'
-        uses: ./.flake-check/.github/actions/flaky
-        with:
-          step: start
-      - id: gate
-        if: needs.reuse.outputs.hit != 'true'
+      - id: plan
         shell: bash
         env:
           TREE_SOURCE: ${{ inputs.gate-reuse }}
           SKIP: ${{ inputs.build-skip }}
-          APART: ${{ inputs.eval-apart }}
+          BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
-          LEG: ${{ matrix.leg }}
+          CAN_SHARE_COLD: ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
           TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
           BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
-        run: bash "$TOOLS/gate.sh"
-      # With legs, a leg's log goes to the gate job, which attests the legs
-      # together: as an artifact named for the leg, with the log's digest, the
-      # commit it checked and the digest of the plan it took its share of
-      # (none if it stopped before it read one) and, last, how its gate
-      # failed if it said (src/verdict.rs), as the leg's own output,
-      # which GitHub keeps and nothing else in the run can write.
-      - id: leg
-        if: ${{ !cancelled() && steps.gate.outcome != 'skipped' && inputs.legs > 1 }}
+          BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
+        run: |
+          rm -rf "$RUNNER_TEMP/plan-artifact"
+          mkdir -p "$RUNNER_TEMP/plan-artifact"
+          artifact="flake-plan-$(cat /proc/sys/kernel/random/uuid)"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          rm -f -- "$RUNNER_TEMP/plan.status"
+          plan_args=(
+            --out "$RUNNER_TEMP/plan-artifact/plan.json"
+            --digest-out "$RUNNER_TEMP/plan.digest"
+            --roots-dir "$RUNNER_TEMP/plan-roots"
+            --export-drvs "$RUNNER_TEMP/plan-artifact/drvs.export"
+            --drvs-digest-out "$RUNNER_TEMP/drvs.digest"
+            --status-out "$RUNNER_TEMP/plan.status"
+          )
+          can_share_cold=$CAN_SHARE_COLD
+          if [ "$can_share_cold" = true ] && [ "$EVENT" = pull_request ] && [ "${WORKFLOW_REPOSITORY,,}" = "${REPO,,}" ]; then
+            if [ -z "$WORKFLOW_SHA" ] || [ -z "$DEFAULT_BRANCH" ] \
+                || ! git merge-base --is-ancestor "$WORKFLOW_SHA" "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" 2>/dev/null; then
+              echo "local workflow commit ${WORKFLOW_SHA:-unknown} is not on $DEFAULT_BRANCH: skipping shared cold prebuild"
+              can_share_cold=false
+            fi
+          fi
+          if [ "$can_share_cold" != true ]; then
+            plan_args+=(--no-shared-cold)
+          fi
+          set +e
+          bash "$TOOLS/run.sh" plan "${plan_args[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/plan-artifact/plan.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "legs=[]"
+              echo "leg-count=0"
+              echo "has-legs=false"
+              echo "shared-count=0"
+            } >> "$GITHUB_OUTPUT"
+            plan_status=
+            if [ -f "$RUNNER_TEMP/plan.status" ]; then
+              read -r plan_status < "$RUNNER_TEMP/plan.status" || true
+            fi
+            if [ "$rc" -eq 1 ] && [ "$plan_status" = fail ]; then
+              echo "status=fail" >> "$GITHUB_OUTPUT"
+            else
+              why=$(tail -n 1 "$RUNNER_TEMP/plan-artifact/plan.log" | tr '\r\n' '  ')
+              echo "status=error" >> "$GITHUB_OUTPUT"
+              echo "error=${why:-plan exited with $rc}" >> "$GITHUB_OUTPUT"
+            fi
+            exit "$rc"
+          fi
+          digest=$(tr -d '\r\n' < "$RUNNER_TEMP/plan.digest")
+          drvs_digest=
+          if [ -s "$RUNNER_TEMP/drvs.digest" ]; then
+            drvs_digest=$(tr -d '\r\n' < "$RUNNER_TEMP/drvs.digest")
+          fi
+          legs=$(jq -c '[.legs[].leg]' "$RUNNER_TEMP/plan-artifact/plan.json")
+          leg_count=$(jq -r '.summary.leg_count' "$RUNNER_TEMP/plan-artifact/plan.json")
+          shared_count=$(jq -r '.summary.shared_cold_drvs' "$RUNNER_TEMP/plan-artifact/plan.json")
+          has_legs=false
+          if [ "$leg_count" -gt 0 ]; then has_legs=true; fi
+          {
+            echo "status=pass"
+            echo "digest=$digest"
+            echo "drvs-digest=$drvs_digest"
+            echo "legs=$legs"
+            echo "leg-count=$leg_count"
+            echo "has-legs=$has_legs"
+            echo "shared-count=$shared_count"
+          } >> "$GITHUB_OUTPUT"
+      # Build derivations shared cold across multiple checks once in the plan
+      # job only when the build store is writable (the same condition as
+      # `builds-write`), so legs can substitute them instead of rebuilding.
+      - id: shared
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.shared-count != '0' && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         shell: bash
         env:
-          LEG: ${{ matrix.leg }}
+          PLAN_DIGEST: ${{ steps.plan.outputs.digest }}
+          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
+          BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
         run: |
-          name="flake-log-leg-$LEG-$(cat /proc/sys/kernel/random/uuid)"
-          sha=$(sha256sum "$RUNNER_TEMP/flake.log" | cut -d' ' -f1)
-          commit=$(git rev-parse 'HEAD^{commit}')
-          plan=none
-          if [ -f "$RUNNER_TEMP/plan.json" ]; then plan=$(sha256sum "$RUNNER_TEMP/plan.json" | cut -d' ' -f1); fi
-          said=
-          if [ -f "$RUNNER_TEMP/gate-result" ]; then read -r said < "$RUNNER_TEMP/gate-result" || true; fi
-          echo "leg $LEG's log: $name, sha256 $sha, of commit $commit and plan $plan"
-          { echo "name=$name"; echo "leg-$LEG=$name $sha $commit $plan${said:+ $said}"; } >> "$GITHUB_OUTPUT"
-      - if: ${{ !cancelled() && steps.leg.outputs.name }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.leg.outputs.name }}
-          path: ${{ runner.temp }}/flake.log
-      # flaky: what passed on its second try, filed. One it can't file fails
-      # the leg's job, which the gate job reads, and a pass whose report
-      # wasn't filed is signed an error (the subject step, next): an
-      # unrecorded flake is one nobody fixes.
-      - id: flaky-file
-        if: ${{ !cancelled() && inputs.flaky && steps.flaky-start.outcome == 'success' }}
-        uses: ./.flake-check/.github/actions/flaky
-        with:
-          step: file
-      # The gate's result, signed with this job's own GitHub identity, in the
-      # format Conary reads (FieldmouseWorks/Conary, docs/ci-attestation.md):
-      # every repo's with the job's own token, whose audience names the digest
-      # of what it attests, which is what Conary's train reads, and a public
-      # repo's as a Sigstore bundle too (GitHub attests a private repo's only
-      # on Enterprise Cloud). The token can say nothing else: its audience is
-      # this statement's, and it expires minutes after the job asks for it. A
-      # run with no OIDC token (a fork's PR, Dependabot's) can't sign, so it
-      # gets none and its result doesn't count as evidence. With legs, the
-      # gate job attests them, with this same script. A gate that didn't
-      # pass is a fail only where it said a check failed; else it broke,
-      # which is an error, and why goes in the predicate and the log
-      # (crates/burrow-flake-check/README.md, "A gate that breaks").
-      - id: subject
-        if: ${{ !cancelled() && steps.gate.outcome != 'skipped' && inputs.legs <= 1 && (github.event_name == 'push' || github.event_name == 'pull_request') }}
-        shell: bash
-        env: &subject-env
-          GH_TOKEN: ${{ github.token }}
-          OUTCOME: ${{ steps.gate.outcome }}
-          FILED: ${{ steps.flaky-file.outcome }}
-          SKIP: ${{ inputs.build-skip }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: &subject |
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "no OIDC token in this run, so no attestation"
-            exit 0
-          fi
-          result=pass why=
-          if [ "$OUTCOME" != success ]; then
-            said=
-            if [ -f "$RUNNER_TEMP/gate-result" ]; then read -r said < "$RUNNER_TEMP/gate-result" || true; fi
-            case $said in
-              fail) result=fail ;;
-              "error "?*) result=error why=${said#error } ;;
-              *) result=error why="the gate ended without saying a check failed (the job's log has the last it said)" ;;
-            esac
-          elif [ "$FILED" = failure ]; then
-            result=error why="its flaky checks' report couldn't be filed (docs/flaky-tests.md)"
-          fi
-          if [ "$result" = error ]; then
-            printf '\nflake-check: error: %s\n' "$why" >> "$RUNNER_TEMP/flake.log" || echo "no room to log why: $why"
-          fi
-          # Artifact names are shared by every job in a run, and a caller may
-          # run this job more than once (a matrix, a re-run), so each job's
-          # log and attestation get names of their own.
-          uuid=$(cat /proc/sys/kernel/random/uuid)
-          log="flake-log-$uuid"
-          dir="$RUNNER_TEMP/conary"
-          mkdir -p "$dir"
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            # The checked commit is the merge step's merge of the head onto
-            # the base branch; its parents name both.
-            { read -r tip; read -r head; } < <(git cat-file commit HEAD | sed -n 's/^parent //p')
-            [ "$head" = "$PR_HEAD" ] || { echo "checked $(git rev-parse HEAD) isn't a merge of $PR_HEAD"; exit 1; }
-            base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tip...$head" --jq .merge_base_commit.sha)
-            subject="$dir/conary-revision"
-            printf 'conary revision v1\n%s\n%s\n' "$base" "$head" > "$subject"
-            revision=$(jq -n --arg base "$base" --arg head "$head" '{$base, $head}')
-          else
-            subject="$dir/conary-commit"
-            printf 'conary commit v1\n%s\n' "$GITHUB_SHA" > "$subject"
-            revision=null
-          fi
-          # gate-reuse: the gate this was (the identity step's), last.
-          gate=null
-          if [ -s "$RUNNER_TEMP/gate.json" ]; then gate=$(cat "$RUNNER_TEMP/gate.json"); fi
-          jq -n --arg result "$result" --arg why "$why" --argjson revision "$revision" \
-            --arg tree "$(git rev-parse 'HEAD^{tree}')" --arg skip "$SKIP" \
-            --arg sha256 "$(sha256sum "$RUNNER_TEMP/flake.log" | cut -d' ' -f1)" --arg artifact "$log" --argjson gate "$gate" \
-            '{$result, $revision, $tree, skipped: ($skip | split(" ") | map(select(. != ""))), log: {$sha256, $artifact}}
-             + (if $why == "" then {} else {error: $why} end)
-             + if $gate == null then {} else {$gate} end' \
-            > "$dir/predicate.json"
-          cat "$subject" "$dir/predicate.json"
-          { echo "path=$subject"; echo "log=$log"; } >> "$GITHUB_OUTPUT"
-          # The statement is the subject, then the predicate on one line.
-          # The file keeps the token after it, as its last line.
-          attestation="$dir/conary-attestation"
-          { cat "$subject"; jq -c . "$dir/predicate.json"; } > "$attestation"
-          audience="conary-attestation:v1:sha256:$(sha256sum "$attestation" | cut -d' ' -f1)"
-          echo "signing with this job's token, audience $audience"
-          # Nothing in the audience needs escaping in a URL. GitHub's token
-          # service answers a 503 now and then; --retry asks again after any
-          # answer that says try later, rather than fail a gate that passed.
-          curl -fsS --retry 4 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -er .value >> "$attestation"
-          { echo "attestation=$attestation"; echo "attestation-name=conary-attestation-$uuid"; } >> "$GITHUB_OUTPUT"
-      - &log
-        if: ${{ !cancelled() && steps.subject.outputs.path }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.subject.outputs.log }}
-          path: ${{ runner.temp }}/flake.log
-      - &token
-        if: ${{ !cancelled() && steps.subject.outputs.attestation }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.subject.outputs.attestation-name }}
-          path: ${{ steps.subject.outputs.attestation }}
-      - &bundle
-        if: ${{ !cancelled() && steps.subject.outputs.path && !github.event.repository.private }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: ${{ steps.subject.outputs.path }}
-          predicate-type: https://github.com/FieldmouseWorks/Conary/blob/main/docs/ci-attestation.md#v1
-          predicate-path: ${{ runner.temp }}/conary/predicate.json
-      # The build store (docs/gate-design.md, "One build store, written by
-      # whoever may sign"): a leg whose gate ran, passed or failed, uploads
-      # what it built (what burrow-keep picks: the paths of the job's own
-      # store that no one signed) to the store the caller's Actions
-      # variables name, with its job's token. The store's door decides
-      # whether this job may write, not this step: a job it refuses says so
-      # and writes nothing, and a PR from a fork (which has no OIDC token)
-      # skips it altogether. Only on a runner whose store started empty
-      # (install-nix), where unsigned means this job's. burrow-keep-upload
-      # is built from this workflow's own commit (the tools checkout); a
-      # store that's down, slow or failing costs the run this step and its
-      # degradation, nothing more.
+          bash "$TOOLS/run.sh" shared \
+            --plan "$RUNNER_TEMP/plan-artifact/plan.json" \
+            --plan-digest "$PLAN_DIGEST" \
+            --roots-dir "$RUNNER_TEMP/plan-roots" \
+            --log "$RUNNER_TEMP/plan-artifact/shared.log" \
+            --out "$RUNNER_TEMP/plan-artifact/shared-result.json"
+      # Upload shared cold builds (and the runner if built cold) to the build
+      # store before any leg starts.
       - id: builds-write
         name: soft/builds-write
-        if: ${{ !cancelled() && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (steps.gate.outcome == 'success' || steps.gate.outcome == 'failure') && steps.tools.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ !cancelled() && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (steps.plan.outcome == 'success' || steps.shared.outcome == 'success' || steps.shared.outcome == 'failure') && steps.tools.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         timeout-minutes: 30
         shell: bash
         working-directory: .flake-check/crates
-        env:
+        env: &builds-write-env
           # Its intermediates too, which .cargo's build-dir would put in
           # the checkout.
           CARGO_TARGET_DIR: ${{ runner.temp }}/keep-build
           CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/keep-build
           BUILDS: ${{ vars.BURROW_BUILDS_URL }}
-        run: |
-          cargo build --release --locked --quiet -p burrow-keep --bin burrow-keep-upload
-          "$CARGO_TARGET_DIR/release/burrow-keep-upload" "$BUILDS"
-      - name: degraded/builds-write
+        run: &builds-write |
+          work=$(mktemp -d "$RUNNER_TEMP/keep-upload.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          repo=$(cd .. && pwd)
+          if command -v nix >/dev/null 2>&1 \
+              && [ -f "$repo/flake.nix" ] \
+              && nix build --extra-experimental-features 'nix-command flakes' --no-update-lock-file --out-link "$work/builds" "$repo#burrow-builds" \
+              && [ -x "$work/builds/bin/burrow-keep-upload" ]; then
+            bin="$work/builds/bin/burrow-keep-upload"
+          else
+            cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload
+            bin="$CARGO_TARGET_DIR/release/burrow-keep-upload"
+          fi
+          "$bin" "$BUILDS"
+      - &builds-write-degraded
+        name: degraded/builds-write
         if: ${{ always() && steps.builds-write.outcome == 'failure' }}
         shell: bash
         run: echo 'degraded/builds-write' >> "$GITHUB_STEP_SUMMARY"
-      # If soft/builds passed, record a degradation if the build store failed
-      # during substitution and the job fell back to building cold.
       - id: builds-fallback
         name: soft/builds-fallback
-        if: ${{ always() && !cancelled() && steps.builds.outcome == 'success' && (steps.gate.outcome == 'success' || steps.gate.outcome == 'failure') }}
+        if: ${{ always() && !cancelled() && steps.builds.outcome == 'success' && (steps.plan.outcome == 'success' || steps.plan.outcome == 'failure' || steps.shared.outcome == 'success' || steps.shared.outcome == 'failure') }}
         continue-on-error: true
         shell: bash
         env:
           BUILDS: ${{ vars.BURROW_BUILDS_URL }}
-          LOG: ${{ runner.temp }}/flake.log
+          LOG: ${{ runner.temp }}/plan-artifact/plan.log ${{ runner.temp }}/plan-artifact/shared.log
         run: &builds-fallback |
-          [ -f "$LOG" ] || exit 0
+          files=()
+          for f in $LOG; do [ -f "$f" ] && files+=("$f"); done
+          [ "${#files[@]}" -gt 0 ] || exit 0
           url=${BUILDS%%\?*}
           url=${url%/}
           [ -n "$url" ] || exit 0
@@ -786,34 +732,154 @@ jobs:
               print "substituter " u " served an untrusted substitute; Nix fell back to building cold"
               exit 1
             }
-          ' "$LOG"
+          ' "${files[@]}"
       - &builds-fallback-degraded
         name: degraded/builds-fallback
         if: ${{ always() && steps.builds-fallback.outcome == 'failure' }}
         shell: bash
         run: echo 'degraded/builds-fallback' >> "$GITHUB_STEP_SUMMARY"
-      # gate-reuse's hit: every step above skipped, so nothing was built or
-      # attested, and the gate passed as it did in the run named.
-      - &reused
-        id: reused
-        if: needs.reuse.outputs.hit == 'true'
+      - if: ${{ !cancelled() && steps.plan.outputs.artifact }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/plan-artifact
+  # Build-only legs: evaluate nothing; download the plan artifact, verify it
+  # against the plan job's output digest via `burrow-flake-check leg`, build
+  # only their assigned share, upload their builds to the build store, and
+  # upload their leg result and log. Skipped when the plan emitted zero legs.
+  leg:
+    needs: [lane, reuse, plan]
+    if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && needs.plan.result == 'success' && needs.plan.outputs.has-legs == 'true' }}
+    name: ${{ format('leg {0} of {1}', matrix.leg, needs.plan.outputs.leg-count) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on: ${{ inputs.runner }}
+    # RUN_SECONDS (180) + builds-write (30) + overhead (30).
+    timeout-minutes: 240
+    concurrency:
+      group: ${{ format('flake-check {0} leg {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} leg {12} {13}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, matrix.leg, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      cancel-in-progress: true
+    steps:
+      - id: builds
+        name: soft/builds
+        if: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
+        continue-on-error: true
+        shell: bash
+        env: *builds-probe-env
+        run: *builds-probe
+      - *builds-degraded
+      - if: inputs.install-nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with: *nix-config
+      - id: tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flake-check
+          persist-credentials: false
+          sparse-checkout: |
+            .github/flake-check
+            .github/actions/flaky
+            crates
+            lib
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/plan
+      - id: flaky-start
+        if: inputs.flaky
+        uses: ./.flake-check/.github/actions/flaky
+        with:
+          step: start
+      - id: leg
         shell: bash
         env:
-          RUN: ${{ needs.reuse.outputs.run }}
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+          DRVS_DIGEST: ${{ needs.plan.outputs.drvs-digest }}
+          LEG: ${{ matrix.leg }}
+          ATTEMPT: ${{ github.run_attempt }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
+          BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
         run: |
-          echo "this gate already passed on this tree, attested, in $RUN: reused, so nothing was built"
-          echo "The gate already passed on this tree in $RUN: reused, nothing built." >> "$GITHUB_STEP_SUMMARY"
-  # With legs, the gate's own verdict: whether every leg passed, on the commit
-  # each was to check and with one plan to share out, attested as the gate's
-  # result with this tree's subject, and the legs' logs, each the one its leg
-  # wrote, one after another as its log. It runs once every leg has finished, passed or failed, and
-  # attests nothing once one was cancelled (a newer run has the PR). Named
-  # check, as the gate's job is with one leg: by an expression, so the job
-  # skipped (with one leg) shows that, not a second check of that name.
+          rm -rf "$RUNNER_TEMP/leg-artifact"
+          mkdir -p "$RUNNER_TEMP/leg-artifact"
+          args=(
+            --plan "$RUNNER_TEMP/plan/plan.json"
+            --plan-digest "$PLAN_DIGEST"
+            --leg "$LEG"
+            --out "$RUNNER_TEMP/leg-artifact/leg-result.json"
+            --log "$RUNNER_TEMP/leg-artifact/leg.log"
+          )
+          attempt=${ATTEMPT:-${GITHUB_RUN_ATTEMPT:-}}
+          if [ -n "$attempt" ]; then args+=(--run-attempt "$attempt"); fi
+          if [ -n "$TREE" ]; then args+=(--tree "$TREE"); fi
+          if [ -f "$RUNNER_TEMP/plan/drvs.export" ] && [ -n "$DRVS_DIGEST" ]; then
+            args+=(--import-drvs "$RUNNER_TEMP/plan/drvs.export" --drvs-digest "$DRVS_DIGEST")
+          fi
+          bash "$TOOLS/run.sh" leg "${args[@]}"
+      - id: flaky-file
+        if: ${{ !cancelled() && inputs.flaky && steps.flaky-start.outcome == 'success' }}
+        uses: ./.flake-check/.github/actions/flaky
+        with:
+          step: file
+      - id: leg-artifact
+        if: ${{ !cancelled() && (steps.leg.outcome == 'success' || steps.leg.outcome == 'failure') }}
+        shell: bash
+        env:
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+          LEG: ${{ matrix.leg }}
+          ATTEMPT: ${{ github.run_attempt }}
+          FILED: ${{ steps.flaky-file.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/leg-artifact"
+          if [ "$FILED" = failure ]; then : > "$RUNNER_TEMP/leg-artifact/flaky-failed"; fi
+          attempt=${ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}
+          digest=${PLAN_DIGEST#sha256:}
+          if [ -n "$digest" ]; then
+            echo "name=flake-leg-$digest-$LEG-a$attempt-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=flake-leg-$LEG-a$attempt-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          fi
+      - if: ${{ !cancelled() && steps.leg-artifact.outputs.name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.leg-artifact.outputs.name }}
+          path: ${{ runner.temp }}/leg-artifact
+      - id: builds-write
+        name: soft/builds-write
+        if: ${{ !cancelled() && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (steps.leg.outcome == 'success' || steps.leg.outcome == 'failure') && steps.tools.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        working-directory: .flake-check/crates
+        env: *builds-write-env
+        run: *builds-write
+      - *builds-write-degraded
+      - id: builds-fallback
+        name: soft/builds-fallback
+        if: ${{ always() && !cancelled() && steps.builds.outcome == 'success' && (steps.leg.outcome == 'success' || steps.leg.outcome == 'failure') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          BUILDS: ${{ vars.BURROW_BUILDS_URL }}
+          LOG: ${{ runner.temp }}/leg-artifact/leg.log
+        run: *builds-fallback
+      - *builds-fallback-degraded
+  # Join job (named `check` in multi-job mode): runs `burrow-flake-check join`
+  # to verify all planned builds and tree match (including zero-leg runs when
+  # `plan` had nothing to build), writes the unified result file, prints the
+  # step summary from it, and signs the byte-identical attestation predicate
+  # generated from it.
   gate:
-    needs: [lane, reuse, check]
-    if: ${{ !cancelled() && inputs.legs > 1 && (needs.check.result == 'success' || needs.check.result == 'failure' || needs.reuse.outputs.hit == 'true') }}
-    name: ${{ inputs.legs > 1 && 'check' || 'gate' }}
+    needs: [lane, reuse, plan, leg]
+    if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && (needs.reuse.outputs.hit == 'true' || ((needs.plan.result == 'success' || needs.plan.result == 'failure') && needs.leg.result != 'cancelled')) }}
+    name: ${{ (inputs.install-nix || inputs.legs > 1) && 'check' || 'gate' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     concurrency:
@@ -826,83 +892,264 @@ jobs:
     steps:
       - *checkout
       - *merge
-      - if: needs.reuse.outputs.hit != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: flake-log-leg-*
-          path: ${{ runner.temp }}/legs
-      # The gate the legs ran, for the attestation to name.
+      - id: builds
+        name: soft/builds
+        if: ${{ inputs.install-nix && needs.reuse.outputs.hit != 'true' && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
+        continue-on-error: true
+        shell: bash
+        env: *builds-probe-env
+        run: *builds-probe
+      - *builds-degraded
+      - if: inputs.install-nix && needs.reuse.outputs.hit != 'true'
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with: *nix-config
       - id: tools
-        if: (inputs.gate-reuse || (inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '')) && needs.reuse.outputs.hit != 'true'
+        if: needs.reuse.outputs.hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .flake-check
           persist-credentials: false
-          sparse-checkout: .github/flake-check
+          sparse-checkout: |
+            .github/flake-check
+            crates
+            lib
       - *identity
+      - if: ${{ needs.reuse.outputs.hit != 'true' && needs.plan.outputs.artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/plan
+      - if: ${{ needs.reuse.outputs.hit != 'true' && needs.plan.result == 'success' && needs.plan.outputs.has-legs == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flake-leg-${{ needs.plan.outputs.digest }}-*
+          path: ${{ runner.temp }}/legs
       - id: gate
         if: needs.reuse.outputs.hit != 'true'
         shell: bash
         env:
-          LEGS: ${{ inputs.legs }}
-          RESULT: ${{ needs.check.result }}
-          OUTPUTS: ${{ toJSON(needs.check.outputs) }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+          PLAN_STATUS: ${{ needs.plan.outputs.plan-status }}
+          PLAN_ERROR: ${{ needs.plan.outputs.plan-error }}
+          PLAN_BUILDS_DEGRADED: ${{ needs.plan.outputs.builds-degraded }}
+          PLAN_BUILDS_FALLBACK: ${{ needs.plan.outputs.builds-fallback }}
+          PLAN_BUILDS_WRITE_DEGRADED: ${{ needs.plan.outputs.builds-write-degraded }}
+          SKIP: ${{ inputs.build-skip }}
+          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
+          BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
         run: |
-          # Each leg's log, the one it wrote: its job's output names the
-          # artifact, the log's digest and the commit it checked, which has
-          # to be the commit here, and the plan it took its share of, which
-          # has to be every other leg's, or some outputs could be no leg's.
-          # A leg with no output ended before its gate did. It's a fail
-          # only where such a leg said a check failed: anything else that
-          # fails this is an error, the first said being why.
+          tree=$(git rev-parse 'HEAD^{tree}')
           commit=$(git rev-parse 'HEAD^{commit}')
-          log=$RUNNER_TEMP/flake.log
-          : > "$log"
-          rm -f "$RUNNER_TEMP/gate-result"
-          failed=0 why='' check_failed=
-          broke() { echo "$1"; failed=1; why=${why:-$1}; }
-          plan=
-          for ((k = 1; k <= LEGS; k++)); do
-            read -r name sha checked split said < <(jq -r --arg k "leg-$k" '.[$k] // ""' <<< "$OUTPUTS")
-            if [ -z "$name" ]; then
-              broke "leg $k of $LEGS left no log: it ended before its gate did"
-            elif [[ ! $name =~ ^flake-log-leg-$k-[0-9a-f-]+$ ]] || [ ! -f "$RUNNER_TEMP/legs/$name/flake.log" ] \
-                || [ "$(sha256sum < "$RUNNER_TEMP/legs/$name/flake.log" | cut -d' ' -f1)" != "$sha" ]; then
-              broke "leg $k of $LEGS: its log here isn't the one it wrote, $name with sha256 $sha"
-            elif [ "$checked" != "$commit" ]; then
-              broke "leg $k of $LEGS checked $checked, not $commit"
-            else
-              echo "leg $k of $LEGS: $name, sha256 $sha"
-              { echo "leg $k of $LEGS:"; cat "$RUNNER_TEMP/legs/$name/flake.log"; } >> "$log"
-              case $said in
-                fail) check_failed=1 ;;
-                "error "?*) broke "leg $k of $LEGS: ${said#error }" ;;
-              esac
-              if [ "$split" = none ] || [ -z "$split" ]; then
-                broke "leg $k of $LEGS stopped before it read the plan"
-              elif [ -z "$plan" ]; then
-                plan=$split first=$k
-              elif [ "$split" != "$plan" ]; then
-                broke "leg $k of $LEGS took its share of another plan than leg $first: sha256 $split, not $plan"
-              fi
+          args=(
+            --tree "$tree"
+            --commit "$commit"
+            --skip "$SKIP"
+            --out "$RUNNER_TEMP/result.json"
+            --log-out "$RUNNER_TEMP/flake.log"
+            --error-out "$RUNNER_TEMP/gate-error"
+          )
+          if [ -s "$RUNNER_TEMP/gate.json" ]; then args+=(--gate-file "$RUNNER_TEMP/gate.json"); fi
+          if [ "$PLAN_BUILDS_DEGRADED" = true ]; then args+=(--degradation degraded/builds); fi
+          if [ "$PLAN_BUILDS_FALLBACK" = true ]; then args+=(--degradation degraded/builds-fallback); fi
+          if [ "$PLAN_BUILDS_WRITE_DEGRADED" = true ]; then args+=(--degradation degraded/builds-write); fi
+          if [ -z "$PLAN_DIGEST" ] || [ ! -f "$RUNNER_TEMP/plan/plan.json" ]; then
+            failed_kind=error
+            if [ "$PLAN_STATUS" = fail ]; then failed_kind=fail; fi
+            args+=(--plan-failed "$failed_kind")
+            if [ "$failed_kind" = error ]; then
+              why=${PLAN_ERROR:-"the plan job ended in $PLAN_RESULT without producing a plan"}
+              args+=(--plan-error "$why")
             fi
-          done
-          echo "the legs: $RESULT"
-          if [ "$failed" = 0 ] && [ "$RESULT" = success ]; then exit 0; fi
-          said="error ${why:-the legs ended in $RESULT, and none said a check failed}"
-          if [ -n "$check_failed" ]; then said=fail; fi
-          echo "$said" > "$RUNNER_TEMP/gate-result"
-          exit 1
-      - id: subject
+            if [ -f "$RUNNER_TEMP/plan/plan.log" ]; then args+=(--plan-log "$RUNNER_TEMP/plan/plan.log"); fi
+            bash "$TOOLS/run.sh" join "${args[@]}"
+            exit $?
+          fi
+          args+=(--plan "$RUNNER_TEMP/plan/plan.json" --plan-digest "$PLAN_DIGEST")
+          if [ -f "$RUNNER_TEMP/plan/shared-result.json" ]; then
+            args+=(--shared-result "$RUNNER_TEMP/plan/shared-result.json")
+          fi
+          if [ -f "$RUNNER_TEMP/plan/shared.log" ]; then
+            args+=(--shared-log "$RUNNER_TEMP/plan/shared.log")
+          fi
+          if [ -d "$RUNNER_TEMP/legs" ]; then
+            args+=(--legs-dir "$RUNNER_TEMP/legs")
+          fi
+          bash "$TOOLS/run.sh" join "${args[@]}"
+      # Sign the byte-identical Conary v1 attestation predicate generated from
+      # the unified result file (`burrow-flake-check predicate`).
+      - &subject
+        id: subject
         if: ${{ !cancelled() && steps.gate.outcome != 'skipped' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
         shell: bash
-        env: *subject-env
-        run: *subject
+        env: &subject-env
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.gate.outcome }}
+          FILED: ${{ steps.flaky-file.outcome }}
+          SKIP: ${{ inputs.build-skip }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
+          BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+        run: &subject-run |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "no OIDC token in this run, so no attestation"
+            exit 0
+          fi
+          uuid=$(cat /proc/sys/kernel/random/uuid)
+          log="flake-log-$uuid"
+          dir="$RUNNER_TEMP/conary"
+          mkdir -p "$dir"
+          pred_args=(
+            --log "$RUNNER_TEMP/flake.log"
+            --log-artifact "$log"
+            --tree "$(git rev-parse 'HEAD^{tree}')"
+            --out "$dir/predicate.json"
+            --compact-out "$dir/predicate-compact.json"
+          )
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The checked commit is the merge step's merge of the head onto
+            # the base branch; its parents name both.
+            { read -r tip; read -r head; } < <(git cat-file commit HEAD | sed -n 's/^parent //p')
+            [ "$head" = "$PR_HEAD" ] || { echo "checked $(git rev-parse HEAD) isn't a merge of $PR_HEAD"; exit 1; }
+            base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tip...$head" --jq .merge_base_commit.sha)
+            subject="$dir/conary-revision"
+            pred_args+=(--revision "$base:$head" --subject-out "$subject")
+          else
+            subject="$dir/conary-commit"
+            pred_args+=(--commit "$GITHUB_SHA" --subject-out "$subject")
+          fi
+          if [ -s "$RUNNER_TEMP/gate.json" ]; then
+            pred_args+=(--gate-file "$RUNNER_TEMP/gate.json")
+          fi
+          if [ -f "$RUNNER_TEMP/result.json" ] && [ -s "$RUNNER_TEMP/result.json" ]; then
+            pred_args+=(--result "$RUNNER_TEMP/result.json" --result-out "$RUNNER_TEMP/result.json")
+            if [ "$FILED" = failure ]; then
+              pred_args+=(--flaky-filed false)
+            fi
+          else
+            why=
+            if [ -f "$RUNNER_TEMP/gate-error" ] && [ -s "$RUNNER_TEMP/gate-error" ]; then
+              read -r why < "$RUNNER_TEMP/gate-error" || true
+            fi
+            why=${why:-"the gate ended without saying a check failed (the job's log has the last it said)"}
+            pred_args+=(--error "$why" --skip "$SKIP")
+          fi
+          bash "$TOOLS/run.sh" predicate "${pred_args[@]}"
+          cat "$subject" "$dir/predicate.json"
+          { echo "path=$subject"; echo "log=$log"; echo "result-name=flake-result-$uuid"; } >> "$GITHUB_OUTPUT"
+          # The statement is the subject, then the predicate on one line.
+          # The file keeps the token after it, as its last line.
+          attestation="$dir/conary-attestation"
+          { cat "$subject"; cat "$dir/predicate-compact.json"; } > "$attestation"
+          audience="conary-attestation:v1:sha256:$(sha256sum "$attestation" | cut -d' ' -f1)"
+          echo "signing with this job's token, audience $audience"
+          # GitHub's token service answers a 503 now and then; --retry asks
+          # again after any answer that says try later, rather than fail a
+          # gate that passed.
+          curl -fsS --retry 4 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -er .value >> "$attestation"
+          { echo "attestation=$attestation"; echo "attestation-name=conary-attestation-$uuid"; } >> "$GITHUB_OUTPUT"
+      - &log
+        if: ${{ !cancelled() && steps.subject.outputs.path }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.subject.outputs.log }}
+          path: ${{ runner.temp }}/flake.log
+      - &token
+        if: ${{ !cancelled() && steps.subject.outputs.attestation }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.subject.outputs.attestation-name }}
+          path: ${{ steps.subject.outputs.attestation }}
+      - &bundle
+        if: ${{ !cancelled() && steps.subject.outputs.path && !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.subject.outputs.path }}
+          predicate-type: https://github.com/FieldmouseWorks/Conary/blob/main/docs/ci-attestation.md#v1
+          predicate-path: ${{ runner.temp }}/conary/predicate.json
+      - &result-upload
+        if: ${{ !cancelled() && steps.subject.outputs.result-name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.subject.outputs.result-name }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: ignore
+      # gate-reuse's hit: every step above skipped, so nothing was built or
+      # attested, and the gate passed as it did in the run named.
+      - &reused
+        id: reused
+        if: needs.reuse.outputs.hit == 'true'
+        shell: bash
+        env:
+          RUN: ${{ needs.reuse.outputs.run }}
+        run: |
+          echo "this gate already passed on this tree, attested, in $RUN: reused, so nothing was built"
+          echo "The gate already passed on this tree in $RUN: reused, nothing built." >> "$GITHUB_STEP_SUMMARY"
+  # Machine runner (`legs: 1`, `install-nix: false`) and local `flake-gate`:
+  # runs plan, shared cold build, build-only leg, and join in one job with the
+  # same program (`burrow-flake-check run`), writing the unified result file,
+  # step summary, and byte-identical attestation predicate.
+  check:
+    needs: [lane, reuse]
+    if: ${{ !cancelled() && !inputs.install-nix && inputs.legs <= 1 && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' }}
+    name: ${{ !inputs.install-nix && inputs.legs <= 1 && 'check' || 'single' }}
+    runs-on: ${{ inputs.runner }}
+    # RUN_SECONDS (180) + overhead (30) within the 240-minute ceiling.
+    timeout-minutes: 240
+    concurrency:
+      group: ${{ format('flake-check {0} check {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      cancel-in-progress: true
+    # Inherit the caller's permissions here: callers grant contents: read,
+    # id-token: write, attestations: write, and (with flaky) issues: write.
+    steps:
+      - *checkout
+      - *merge
+      - id: tools
+        if: needs.reuse.outputs.hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flake-check
+          persist-credentials: false
+          sparse-checkout: |
+            .github/flake-check
+            .github/actions/flaky
+            crates
+            lib
+      - *identity
+      - id: flaky-start
+        if: inputs.flaky && needs.reuse.outputs.hit != 'true'
+        uses: ./.flake-check/.github/actions/flaky
+        with:
+          step: start
+      - id: gate
+        if: needs.reuse.outputs.hit != 'true'
+        shell: bash
+        env:
+          TREE_SOURCE: ${{ inputs.gate-reuse }}
+          SKIP: ${{ inputs.build-skip }}
+          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
+          BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
+          BURROW_BUILDS_PUBLIC_KEY: ${{ inputs.install-nix && vars.BURROW_BUILDS_PUBLIC_KEY || '' }}
+        run: |
+          args=(--out "$RUNNER_TEMP/result.json" --log "$RUNNER_TEMP/flake.log" --error-out "$RUNNER_TEMP/gate-error")
+          if [ -s "$RUNNER_TEMP/gate.json" ]; then args+=(--gate-file "$RUNNER_TEMP/gate.json"); fi
+          bash "$TOOLS/run.sh" run "${args[@]}"
+      - id: flaky-file
+        if: ${{ !cancelled() && inputs.flaky && steps.flaky-start.outcome == 'success' }}
+        uses: ./.flake-check/.github/actions/flaky
+        with:
+          step: file
+      - *subject
       - *log
       - *token
       - *bundle
+      - *result-upload
       - *reused
   # The docs lane: nothing the PR changes is anything the flake builds or
   # tests reads, so only the checks that read the documentation are built,

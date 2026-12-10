@@ -33,6 +33,10 @@
 //! key, its credit, its budget), ends its turn with words of its own
 //! ([`Refused`]).
 
+// API credentials (which bill the API) never reach a `claude` run; the
+// login's never reach a `claude-api` run, which gets only its own key:
+// burrow-process's one scrub list.
+use burrow_process::scrub::{ANTHROPIC_API_ENV, ANTHROPIC_LOGIN_ENV};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -73,20 +77,6 @@ impl Refused {
     }
 }
 
-/// The variables that carry an API credential, which bill the API: none
-/// reaches a `claude` run, and a `claude-api` run gets only its own key.
-pub const API_CREDENTIALS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-];
-/// The variables that carry the subscription's login: none reaches a
-/// `claude-api` run.
-pub const LOGIN_CREDENTIALS: &[&str] = &[
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-];
 /// Where Claude Code reads a key from a descriptor.
 const KEY_FD: &str = "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR";
 
@@ -166,13 +156,13 @@ fn prepare_credentials(
     mode: Mode,
     open_key: impl FnOnce() -> Result<File, Refused>,
 ) -> Result<Option<File>, Refused> {
-    for name in API_CREDENTIALS {
+    for name in ANTHROPIC_API_ENV {
         c.env_remove(name);
     }
     match mode {
         Mode::Claude => Ok(None),
         Mode::ClaudeApi => {
-            for name in LOGIN_CREDENTIALS {
+            for name in ANTHROPIC_LOGIN_ENV {
                 c.env_remove(name);
             }
             let file = open_key()?;

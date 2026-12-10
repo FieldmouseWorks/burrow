@@ -74,7 +74,9 @@ let
     })
   );
 
-  r2Patterns = import ./anthropic/r2.nix;
+  guard = import ./anthropic/guard.nix { inherit inputs pkgs lib config; };
+
+  r2Patterns = (import ./anthropic/r2.nix) ++ (config.burrow.claude.extraAsk or [ ]);
   # Convert each Claude Bash-pattern entry in r2.nix into Antigravity CLI
   # `command(...)` deny rules (plus `sudo` variants):
   # - Trailing ` *` is a whole-token prefix (e.g. `zfs destroy *` -> `command(zfs destroy)`).
@@ -113,7 +115,7 @@ let
     }
   );
 
-  hasMachineMd = config.burrow.claude.machineMd != "";
+  hasMachineMd = (config.burrow.claude.machineMd or "") != "";
   machinePluginDir = "/etc/burrow/antigravity-plugin";
 
   hostPluginConfig = pkgs.writeText "burrow-engine-antigravity-host.json" (
@@ -138,7 +140,7 @@ let
           cfg.settingsFile
         else
           defaultHostSettingsFile;
-      machine_plugin_dir = if hasMachineMd then machinePluginDir else null;
+      machine_plugin_dir = machinePluginDir;
       mode = cfg.host.mode;
       host_mode = true;
       dangerously_skip_permissions = false;
@@ -543,19 +545,45 @@ in
       }
     ];
 
-    environment.etc = lib.mkIf hasMachineMd {
-      "burrow/antigravity-plugin/plugin.json" = {
-        mode = "0444";
-        text = builtins.toJSON { name = "burrow-machine"; } + "\n";
+    burrow.tools.antigravity-guard = guard.antigravity;
+
+    environment.etc =
+      {
+        "burrow/antigravity-plugin/plugin.json" = {
+          mode = "0444";
+          text = builtins.toJSON { name = "burrow-machine"; } + "\n";
+        };
+        "burrow/antigravity-plugin/hooks.json" = {
+          mode = "0444";
+          text =
+            builtins.toJSON {
+              burrow-guard = {
+                PreToolUse = [
+                  {
+                    matcher = "run_command";
+                    hooks = [
+                      {
+                        type = "command";
+                        command = lib.getExe guard.antigravity;
+                        inherit (guard) timeout;
+                      }
+                    ];
+                  }
+                ];
+              };
+            }
+            + "\n";
+        };
+      }
+      // lib.optionalAttrs hasMachineMd {
+        "burrow/antigravity-plugin/rules/AGENTS.md" = {
+          mode = "0444";
+          text = config.burrow.claude.machineMd;
+        };
       };
-      "burrow/antigravity-plugin/rules/AGENTS.md" = {
-        mode = "0444";
-        text = config.burrow.claude.machineMd;
-      };
-    };
 
     systemd.tmpfiles.rules =
-      lib.optionals (hasMachineMd && config.users.users ? ${config.burrow.user}) (
+      lib.optionals (config.users.users ? ${config.burrow.user}) (
         let
           user = config.burrow.user;
           group = config.users.users.${user}.group;

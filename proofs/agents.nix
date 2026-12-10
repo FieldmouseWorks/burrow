@@ -7,7 +7,7 @@
 # proves it by this name: an engine's plugin adds its conformance here.
 { self, pkgs, ... }:
 let
-  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin;
+  example = self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
   # The example plugin as an engine that needs the network and no MCP server
   # or KVM, so the check sees both halves: what it declares works, and what
   # it doesn't is unavailable however much is approved.

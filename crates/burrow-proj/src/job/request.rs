@@ -10,43 +10,7 @@ use crate::engine::parse_engine;
 use crate::read;
 use crate::record::JobFile;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-/// Write `bytes` to a staging file created exclusively beside `path`: a name
-/// that exists already (another writer's, or an orphan a crash left, which
-/// may alias the live record) is never opened, and a fresh one is tried.
-fn stage(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    use io::Write;
-    static N: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let staged = path.with_file_name(format!(
-            "{}.new.{}.{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes) {
-                    let _ = fs::remove_file(&staged);
-                    return Err(e);
-                }
-                return Ok(staged);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
+use std::{collections::BTreeMap, io, path::PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -121,7 +85,7 @@ impl Request {
 
     /// The request a job from before the record says, in its files.
     fn unrecorded(job: &Job) -> Result<Self, String> {
-        match crate::retry::Identity::legacy_files(job)? {
+        match crate::turn::identity::Identity::legacy_files(job)? {
             Some(files) => Self::from(|key| files.get(key).cloned().flatten()),
             None => Self::from(|key| published(key).and_then(|f| read(&job.file(f)))),
         }
@@ -133,25 +97,13 @@ impl Request {
     fn adopt(self, job: &Job) -> Result<Self, String> {
         crate::ask::ensure(job)?;
         let path = Self::path(job);
-        let staged = stage(
-            &path,
-            serde_json::to_string(&self)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        let linked = fs::hard_link(&staged, &path);
-        let _ = fs::remove_file(&staged);
-        match linked {
-            Ok(()) => {
-                self.publish(job).map_err(|e| e.to_string())?;
-                Ok(self)
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let bytes = crate::state_reads::bytes(&path).map_err(|e| e.to_string())?;
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e.to_string()),
+        let bytes = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+        if crate::state_reads::create_exclusive(&path, &bytes).map_err(|e| e.to_string())? {
+            self.publish(job).map_err(|e| e.to_string())?;
+            Ok(self)
+        } else {
+            let bytes = crate::state_reads::bytes(&path).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
         }
     }
 
@@ -176,14 +128,8 @@ impl Request {
     pub fn save(&self, job: &Job) -> Result<(), String> {
         crate::ask::ensure(job)?;
         let path = Self::path(job);
-        let staged = stage(
-            &path,
-            serde_json::to_string(self)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        fs::rename(&staged, &path).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        crate::state_reads::write(&path, &bytes).map_err(|e| e.to_string())?;
         self.publish(job).map_err(|e| e.to_string())
     }
 
@@ -249,15 +195,20 @@ impl Request {
         ];
         for (f, value) in files {
             let path = job.file(f);
-            if read(&path).as_deref() == value.as_deref().map(|v| v.trim_end_matches('\n')) {
-                continue;
-            }
             match value {
-                Some(value) => crate::state_reads::write_public(&path, value)?,
-                None => match crate::state_reads::remove(&path) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                },
+                Some(value) => {
+                    if read(&path).as_deref() != Some(value.trim_end_matches('\n')) {
+                        crate::state_reads::write_public_replacing_dir(&path, value)?;
+                    }
+                }
+                None => {
+                    if path.symlink_metadata().is_ok() {
+                        match crate::state_reads::remove_any(&path) {
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -281,7 +232,8 @@ fn published(key: &str) -> Option<JobFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, retry::Identity};
+    use crate::{config::Config, turn::identity::Identity};
+    use std::fs;
 
     fn rig() -> (tempfile::TempDir, Config) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -410,7 +362,7 @@ mod tests {
         // the next writer would pick.
         let next = std::process::id();
         for i in 0..64 {
-            let orphan = path.with_file_name(format!("request.new.{next}.{i}"));
+            let orphan = path.with_file_name(format!(".state-{next}-{i}.tmp"));
             let _ = fs::hard_link(&path, orphan);
         }
         request.save(&job).unwrap();

@@ -1,4 +1,4 @@
-# builds: the machine's build store (docs/gate-design.md, "One build store,
+# builds: the machine's build store (docs/CANON.md, "One build store,
 # written by whoever may sign"), a Nix binary cache nginx serves as files,
 # at https://HOST/PATH, signed with the machine's own key.
 #
@@ -12,7 +12,9 @@
 # ledger's writers run cn) whether the job may sign, then takes only a public repo
 # this machine lists, and writes each NAR only once its hash is the
 # manifest's. Past `maxSize` it drops what nginx served longest ago: nginx
-# appends a line to fetched/NAR each time it serves that NAR.
+# appends a line to fetched/NAR each time it serves that NAR. What an upload
+# killed midway leaves (a temporary file, a NAR with no narinfo) counts
+# toward `maxSize` too, and goes once it's older than a door may run.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -28,7 +30,7 @@ let
   # off: each upload takes one of each in turn, never both at once.
   admitSocket = "/run/burrow-builds/admit.sock";
   # A refused upload's body, which nginx reads and drops, buffering none:
-  # a run that sends all of it before it reads (burrow-keep) hears why,
+  # a run that sends all of it before it reads (burrow-keep-upload) hears why,
   # rather than nginx closing on it after the default 30s.
   refusedBody = "lingering_time 5m;";
   path = lib.removeSuffix "/" cfg.path;
@@ -137,7 +139,7 @@ in
       type = types.ints.positive;
       default = 100 * 1024 * 1024 * 1024;
       defaultText = lib.literalExpression "100 GiB";
-      description = "The most bytes its NARs and narinfos take; past it, what was fetched longest ago goes.";
+      description = "The most bytes its NARs and narinfos take, with what uploads killed midway left; past it, what was fetched longest ago goes.";
     };
 
     maxUpload = mkOption {
@@ -203,6 +205,7 @@ in
     ];
 
     systemd.services."${account}-init" = {
+      burrow.pipeline.layer = "essential";
       description = "The build store's directories, and its key on first start";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
@@ -219,6 +222,7 @@ in
     # sockets.target, before the init service can run (it comes after
     # basic.target): each door waits for it instead.
     systemd.sockets.${account} = {
+      burrow.pipeline.layer = "train";
       description = "The build store's door";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ socket ];
@@ -234,6 +238,7 @@ in
     # nginx's check of an upload's head, before it takes the body: quick,
     # and with nothing of the store's to write.
     systemd.sockets."${account}-admit" = {
+      burrow.pipeline.layer = "train";
       description = "The build store's check of an upload's token";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ admitSocket ];
@@ -247,6 +252,7 @@ in
     };
 
     systemd.services."${account}-admit@" = {
+      burrow.pipeline.layer = "train";
       description = "A check of an upload's token";
       serviceConfig = hardening // {
         ExecStart = "${lib.getExe package} admit ${configFile}";
@@ -260,6 +266,7 @@ in
     };
 
     systemd.services."${account}@" = {
+      burrow.pipeline.layer = "train";
       description = "An upload to the build store";
       requires = [ "${account}-init.service" ];
       after = [ "${account}-init.service" ];
@@ -347,5 +354,6 @@ in
     # fetched/ missing, systemd would refuse to start nginx and every site
     # on it would go down; this way only the store's fetch log is lost.
     systemd.services.nginx.serviceConfig.ReadWritePaths = [ "-${cfg.dir}/fetched" ];
+    systemd.services.nginx.burrow.pipeline.layer = "essential";
   };
 }

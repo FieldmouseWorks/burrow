@@ -4,7 +4,8 @@
 //! rollback.
 
 use super::{
-    InForce, Offer, Roles, Setups, active, apply, default_offers_for, status, valid_setup,
+    InForce, Offer, Roles, Setups, active, apply, default_models, default_offers,
+    default_offers_for, default_routes, status, valid_setup,
 };
 use crate::{Config, live, now};
 use serde::{Deserialize, Serialize};
@@ -99,8 +100,22 @@ impl Config {
         self.overlay.with_extension("roles.json")
     }
 
-    fn roles_doc(&self) -> Result<Document, String> {
+    pub(crate) fn roles_doc(&self) -> Result<Document, String> {
         live::read(&self.roles_file())
+    }
+
+    /// The role settings' document and what's in force from it, read once
+    /// and checked as a turn checks them.
+    pub(crate) fn roles_in_force(&self) -> Result<(Document, InForce), String> {
+        let doc = self.roles_doc()?;
+        self.ready(&doc, false)?;
+        let in_force = doc.routing.in_force_with_plugins(
+            &doc.offers,
+            &self.engines,
+            &doc.plugins,
+            &doc.removed_fallbacks,
+        )?;
+        Ok((doc, in_force))
     }
 
     /// Whether migration was published, without attempting to consume roles.
@@ -133,21 +148,15 @@ impl Config {
     /// The role settings, read once and checked again: a document a hand
     /// edit broke fails the turn rather than running a default.
     pub fn role_view(&self) -> Result<View, String> {
-        let doc = self.roles_doc()?;
-        self.ready(&doc, false)?;
-        let in_force = doc.routing.in_force_with_plugins(
-            &doc.offers,
-            &self.engines,
-            &doc.plugins,
-            &doc.removed_fallbacks,
-        )?;
+        let (doc, in_force) = self.roles_in_force()?;
+        let set = (
+            !doc.routing.roles.is_empty() || in_force.roles != default_routes(),
+            !doc.routing.models.is_empty() || in_force.models != default_models(),
+            !doc.offers.is_empty() || in_force.offers != default_offers(),
+        );
         Ok(View {
             in_force,
-            set: (
-                !doc.routing.roles.is_empty(),
-                !doc.routing.models.is_empty() || !doc.plugins.is_empty(),
-                !doc.offers.is_empty() || !doc.plugins.is_empty(),
-            ),
+            set,
             setups: (!doc.setups.saved.is_empty()).then(|| {
                 serde_json::json!({
                     "active": active(&doc.routing, &doc.setups),
@@ -167,16 +176,15 @@ impl Config {
 
     /// `engines`: the setups and the routes in force, changing nothing.
     pub fn engines(&self) -> Result<String, String> {
-        let doc = self.roles_doc()?;
-        self.ready(&doc, false)?;
-        doc.routing.in_force_with_plugins(
-            &doc.offers,
+        let (doc, _) = self.roles_in_force()?;
+        let active = active(&doc.routing, &doc.setups);
+        Ok(status(
+            active.as_deref(),
+            &doc.routing,
+            &doc.setups,
             &self.engines,
             &doc.plugins,
-            &doc.removed_fallbacks,
-        )?;
-        let active = active(&doc.routing, &doc.setups);
-        Ok(status(active.as_deref(), &doc.routing, &doc.setups))
+        ))
     }
 
     /// What the request with RECEIPT was answered, once its change is

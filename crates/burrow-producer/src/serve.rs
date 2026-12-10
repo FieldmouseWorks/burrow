@@ -4,17 +4,45 @@
 //! long as its connection: the plugin sends its request and then nothing,
 //! so the connection ending means the plugin is gone (killed, past its
 //! deadline, cancelled), and its work is stopped and answers nothing.
+//! Nor below the producer's pipeline layer: each request reads the level
+//! first, and one below the layer is refused ([`Gate`]).
 use crate::wire::{self, Reply};
+use burrow_settings::pipeline::{Layer, admit};
 use conary_core::plugin::{Request, Response};
 use rustix::net::sockopt::socket_peercred;
 use std::io::{self, BufReader, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The pipeline layer a producer is in, and where the level is read
+/// (docs/CANON.md, The pipeline switch): every request reads it, and one
+/// below the layer is refused with why. A level that can't be read is
+/// `off`.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    pub pipeline: PathBuf,
+    pub layer: Layer,
+}
+
+impl Gate {
+    /// A gate that never closes: an `essential` producer's.
+    pub fn open() -> Self {
+        Self {
+            pipeline: PathBuf::new(),
+            layer: Layer::Essential,
+        }
+    }
+
+    /// Ok at a level that runs its layer, or why not.
+    pub fn admit(&self) -> Result<(), String> {
+        admit(&self.pipeline, self.layer)
+    }
+}
 
 /// The one account the flow runs its plugins as, which no authoring
 /// session shares (B3), by its uid.
@@ -22,6 +50,11 @@ use std::time::{Duration, Instant};
 pub struct Controller(pub u32);
 
 impl Controller {
+    /// Numeric user ID of this controller account.
+    pub fn uid(&self) -> u32 {
+        self.0
+    }
+
     /// The account named `name`, as /etc/passwd has it.
     pub fn named(name: &str) -> Result<Self, String> {
         let passwd =
@@ -40,13 +73,29 @@ impl Controller {
 #[derive(Clone)]
 pub struct Work {
     gone: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
 }
 
 impl Work {
-    fn new() -> Self {
+    fn new(draining: Arc<AtomicBool>) -> Self {
         Self {
             gone: Arc::new(AtomicBool::new(false)),
+            draining,
         }
+    }
+
+    /// A handle backed by a caller-owned cancellation flag, for services
+    /// that manage their own request lifecycle outside [`Server`].
+    pub fn with_flag(gone: Arc<AtomicBool>) -> Self {
+        Self {
+            gone,
+            draining: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A handle with explicit abandonment and producer-drain flags.
+    pub fn with_flags(gone: Arc<AtomicBool>, draining: Arc<AtomicBool>) -> Self {
+        Self { gone, draining }
     }
 
     /// Whether its connection has ended: the work stops, and publishes
@@ -55,9 +104,21 @@ impl Work {
         self.gone.load(Ordering::SeqCst)
     }
 
+    /// Whether the producer itself is draining for a restart/deploy: in-flight
+    /// worker units and durable state must be preserved so the restarted
+    /// producer re-adopts them instead of stopping or withdrawing them.
+    pub fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Whether either the caller disconnected or the producer is draining.
+    pub fn cancelled(&self) -> bool {
+        self.abandoned() || self.draining()
+    }
+
     /// Run `command` in a process group of its own, which is killed when
     /// it's past `until`, when it finishes, and as soon as the work is
-    /// abandoned.
+    /// abandoned or the producer is draining.
     pub fn run(
         &self,
         command: &mut Command,
@@ -65,7 +126,7 @@ impl Work {
         until: Instant,
         max: usize,
     ) -> Result<Output, String> {
-        burrow_process::output_unless(command, input, until, max, &|| self.abandoned())
+        burrow_process::output_unless(command, input, until, max, &|| self.cancelled())
     }
 }
 
@@ -73,18 +134,25 @@ impl Work {
 pub trait Handler: Fn(Request, &Work) -> Result<Response, String> + Send + Sync {}
 impl<T: Fn(Request, &Work) -> Result<Response, String> + Send + Sync> Handler for T {}
 
+/// How long [`Server::serve_until`] waits for active handler threads to detach
+/// during a clean drain before returning, well within systemd's 30s stop cap.
+const DRAIN_GRACE: Duration = Duration::from_secs(20);
+
 /// A producer's listening socket.
 pub struct Server {
+    path: PathBuf,
     listener: UnixListener,
     controller: Controller,
+    gate: Arc<Gate>,
 }
 
 impl Server {
     /// Listen at `path`, in place of any socket a stopped producer left
     /// there, for `controller` only. Anyone may connect: the peer check is
     /// the gate, so the socket's mode is set to let the controller, another
-    /// user, reach it whatever the umask.
-    pub fn bind(path: &Path, controller: Controller) -> io::Result<Self> {
+    /// user, reach it whatever the umask. Each request is let through
+    /// `gate` first.
+    pub fn bind(path: &Path, controller: Controller, gate: Gate) -> io::Result<Self> {
         use std::os::unix::fs::FileTypeExt;
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -100,18 +168,55 @@ impl Server {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
         Ok(Self {
+            path: path.to_owned(),
             listener,
             controller,
+            gate: Arc::new(gate),
         })
     }
 
-    /// Serve every connection, each on its own thread, until accepting
-    /// fails for good. Running short of descriptors or memory, or a peer
-    /// gone before it was accepted, only waits a moment.
+    /// Serve every connection, each on its own thread, until `SIGTERM`/`SIGINT`
+    /// begins a clean drain or accepting fails for good. Running short of
+    /// descriptors or memory, or a peer gone before it was accepted, only
+    /// waits a moment.
     pub fn serve(&self, handler: impl Handler + 'static) -> io::Result<()> {
+        let draining = Arc::new(AtomicBool::new(false));
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ])?;
+        let signal_handle = signals.handle();
+        let wake_flag = draining.clone();
+        let wake_path = self.path.clone();
+        let signal_thread = thread::spawn(move || {
+            if signals.forever().next().is_some() {
+                wake_flag.store(true, Ordering::SeqCst);
+                // Wake the blocking `accept()` immediately without polling.
+                let _ = UnixStream::connect(&wake_path);
+            }
+        });
+        let result = self.serve_until(handler, draining);
+        signal_handle.close();
+        let _ = signal_thread.join();
+        result
+    }
+
+    /// Serve connections until `draining` is set (and the listener is woken by
+    /// a brief connect to its socket path) or accepting fails permanently.
+    /// Waits up to [`DRAIN_GRACE`] for active connection threads to finish
+    /// detaching cleanly before returning.
+    pub fn serve_until(
+        &self,
+        handler: impl Handler + 'static,
+        draining: Arc<AtomicBool>,
+    ) -> io::Result<()> {
         use rustix::io::Errno;
         let handler = Arc::new(handler);
+        let active = Arc::new((Mutex::new(0usize), Condvar::new()));
         for stream in self.listener.incoming() {
+            if draining.load(Ordering::SeqCst) {
+                break;
+            }
             let stream = match stream {
                 Ok(stream) => stream,
                 Err(e)
@@ -128,10 +233,41 @@ impl Server {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            let (handler, controller) = (handler.clone(), self.controller);
-            thread::spawn(move || connection(stream, controller, &*handler));
+            if draining.load(Ordering::SeqCst) {
+                drop(stream);
+                break;
+            }
+            {
+                let mut count = active.0.lock().unwrap_or_else(|e| e.into_inner());
+                *count += 1;
+            }
+            let (handler, controller, gate, draining, active) = (
+                handler.clone(),
+                self.controller,
+                self.gate.clone(),
+                draining.clone(),
+                active.clone(),
+            );
+            thread::spawn(move || {
+                let _done = ActiveGuard(active);
+                connection(stream, controller, &gate, draining, &*handler);
+            });
+        }
+        let deadline = Instant::now() + DRAIN_GRACE;
+        let mut count = active.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, _) = active
+                .1
+                .wait_timeout(count, left)
+                .unwrap_or_else(|e| e.into_inner());
+            count = next;
         }
         Ok(())
     }
@@ -139,12 +275,36 @@ impl Server {
     /// Serve the next connection on this thread, to its end.
     pub fn once(&self, handler: &dyn Handler) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        connection(stream, self.controller, handler);
+        connection(
+            stream,
+            self.controller,
+            &self.gate,
+            Arc::new(AtomicBool::new(false)),
+            handler,
+        );
         Ok(())
     }
 }
 
-fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler) {
+struct ActiveGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+fn connection(
+    stream: UnixStream,
+    controller: Controller,
+    gate: &Gate,
+    draining: Arc<AtomicBool>,
+    handler: &dyn Handler,
+) {
     match socket_peercred(&stream) {
         Ok(cred) if cred.uid.as_raw() == controller.0 => {}
         Ok(cred) => {
@@ -158,6 +318,9 @@ fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler)
         }
         Err(e) => return refuse(&stream, format!("its peer can't be told: {e}")),
     }
+    if let Err(why) = gate.admit() {
+        return refuse(&stream, why);
+    }
     let Ok(read) = stream.try_clone() else {
         return refuse(&stream, "the connection can't be watched".into());
     };
@@ -170,7 +333,7 @@ fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler)
         Ok(None) => return,
         Err(e) => return refuse(&stream, format!("the request can't be read: {e}")),
     };
-    let work = Work::new();
+    let work = Work::new(draining);
     // The plugin sends nothing after its request: anything that ends this
     // read, its end or an error, is the plugin gone.
     let watched = work.clone();
@@ -189,7 +352,7 @@ fn connection(stream: UnixStream, controller: Controller, handler: &dyn Handler)
     // panicking handler included.
     let closing = Closing(&stream);
     let answer = handler(request, &work);
-    if !work.abandoned() {
+    if !work.cancelled() {
         let reply = match answer {
             Ok(response) => Reply::Answer(Box::new(response)),
             Err(why) => Reply::Refused(why),

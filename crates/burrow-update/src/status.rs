@@ -160,6 +160,14 @@ pub fn now() -> String {
     iso(Timestamp::now())
 }
 
+/// A time in seconds since the epoch, as `date -Is -d @SECS` says it.
+pub fn when(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())
+        .map_or_else(|| secs.to_string(), iso)
+}
+
 fn iso(t: Timestamp) -> String {
     t.to_zoned_datetime(TimeZone::system())
         .strftime("%Y-%m-%dT%H:%M:%S%:z")

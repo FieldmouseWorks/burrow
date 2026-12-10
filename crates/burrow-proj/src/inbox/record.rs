@@ -1,6 +1,6 @@
 //! An issue's record: where it stands with the inbox, what it waits on and
 //! what ends that, since when, when it's overdue, and what happens next
-//! (docs/proj-design.md, "One record per item"). [`Look::record`] is the one
+//! (docs/CANON.md, "proj's design"). [`Look::record`] is the one
 //! reading of what the inbox keeps of an issue (its record folder, its
 //! sorting record, the sorting waits, the task lists, the ready lists, the
 //! parked and retired marks) that says so, and every reader asks it: the
@@ -400,6 +400,7 @@ impl Look<'_, '_> {
     /// the caller has one, what GitHub says of it now (`issue`): only that
     /// can say why an issue the inbox keeps nothing of is unseen. Reads
     /// only.
+    #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
     pub(super) fn record(&self, repo: &str, n: &str, issue: Option<&Value>) -> Record {
         let p = self.pass;
         let name = format!("{repo}#{n}");
@@ -870,20 +871,23 @@ impl Look<'_, '_> {
 /// read the same way. None when the job holds nothing.
 fn job_wait(id: &str, jr: &crate::record::Record) -> Option<Wait> {
     use crate::record::{Stage as Turn, Wait as Held};
-    if jr.wait.contains(&Held::Owner) {
-        return Some(Wait::Owner(id.to_owned()));
-    }
-    if jr.wait.contains(&Held::Ask) {
-        return Some(Wait::Answer(id.to_owned()));
+    let asked = jr.wait.iter().find_map(|w| match w {
+        Held::Answer(q) => Some(q.owner),
+        _ => None,
+    });
+    match asked {
+        Some(true) => return Some(Wait::Owner(id.to_owned())),
+        Some(false) => return Some(Wait::Answer(id.to_owned())),
+        None => (),
     }
     match &jr.stage {
+        // Its park's wait comes first in the job's record.
         Turn::Parked => Some(Wait::Policy {
             job: id.to_owned(),
             ends: jr
                 .wait
-                .iter()
-                .find(|w| matches!(w, Held::Policy(_)))
-                .map_or_else(|| "the settings letting it run".into(), Held::ends),
+                .first()
+                .map_or_else(|| Held::Orphan.ends(), Held::ends),
         }),
         Turn::Queued | Turn::Running => Some(Wait::Job(id.to_owned())),
         Turn::Ended(_) if jr.wait.iter().any(Held::held) => Some(Wait::Job(id.to_owned())),

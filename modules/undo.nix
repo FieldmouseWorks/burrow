@@ -39,6 +39,7 @@ in
     ];
 
     systemd.services.prune-pre-snapshots = {
+      burrow.pipeline.layer = "essential";
       description = "Drop guard-hook snapshots older than ${toString cfg.keepDays} days";
       serviceConfig.Type = "oneshot";
       path = [ zfs pkgs.gawk pkgs.coreutils ];
@@ -49,7 +50,9 @@ in
           | while read -r snap; do zfs destroy "$snap"; done
       '';
     };
+    burrow.timerReason.prune-pre-snapshots = "snapshots age out with time; no event says one is old";
     systemd.timers.prune-pre-snapshots = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = "hourly";
@@ -60,6 +63,7 @@ in
     # Let the user snapshot (but not destroy) these datasets without sudo, so
     # the guard hook never needs a password or a prompt.
     systemd.services.zfs-delegate-dev = {
+      burrow.pipeline.layer = "essential";
       description = "Delegate ZFS snapshot rights to ${config.burrow.user}";
       wantedBy = [ "multi-user.target" ];
       after = [ "zfs-mount.service" ];

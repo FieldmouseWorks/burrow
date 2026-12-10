@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "subcommand dispatch")]
 fn run(agent: &Agent, w: &[String]) -> Result<(), Stop> {
     let cfg = agent.cfg;
     let word = w.first().map_or("ls", String::as_str);
@@ -185,6 +186,7 @@ fn run(agent: &Agent, w: &[String]) -> Result<(), Stop> {
         "start" => {
             agent.as_root(w)?;
             let sb = Sandbox::find(cfg, &id("start ID")?)?;
+            let _vm_lease = burrow_agent::admission::acquire(agent, Some(&sb.unit()))?;
             remove(&sb.file(sandbox::REMOVED))?;
             touch(&sb.file(sandbox::LAST_USED))?;
             sb.write_args(agent)?;
@@ -370,7 +372,9 @@ fn ls(agent: &Agent) {
 /// Stops the sandboxes nobody has used for a day (and the removed ones),
 /// unless someone is connected to them right now; saves and deletes the
 /// stopped ones past their expiry. One it can't save is kept, and one it
-/// can't see to is said, and the rest are still seen to.
+/// can't see to is said, and the rest are still seen to. Then, from ZFS's
+/// own listing, destroys what no sandbox claims (zfs.rs): what a make or a
+/// delete, this gc's own among them, left halfway.
 fn gc(agent: &Agent) -> Result<(), Stop> {
     let now = now() as i64;
     let mut failed = false;
@@ -379,6 +383,10 @@ fn gc(agent: &Agent) -> Result<(), Stop> {
             eprintln!("agent: {}: {e}", sb.id);
             failed = true;
         }
+    }
+    if let Err(e) = burrow_agent::zfs::sweep(agent, now) {
+        eprintln!("agent: {e}");
+        failed = true;
     }
     if failed {
         Err(Stop::Failed(String::new()))

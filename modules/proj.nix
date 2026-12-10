@@ -40,113 +40,13 @@ let
   # migrate` moves into the settings overlay once.
   oldConfig = "${config.users.users.${user}.home}/.config/proj";
   enginesConfig = pkgs.writeText "proj-engines-door.json" (builtins.toJSON {
-    inherit (cfg.engines.door) repo label authors;
+    inherit (cfg.engines.door) repo label;
+    inherit (config.burrow) authors;
     state = "${stateDir}/proj-engines";
     settings = config.burrow.settings.effective;
   });
 
-  creditFile = "${stateDir}/settings/overlay.credit.json";
-  anthropicCfg = config.burrow.claude;
-  apiModels = if anthropicCfg.api.models != null then anthropicCfg.api.models else anthropicCfg.plugin.models;
-  apiDefaultModel = if anthropicCfg.api.defaultModel != null then anthropicCfg.api.defaultModel else anthropicCfg.plugin.defaultModel;
-  apiDefaultEffort = if anthropicCfg.api.defaultEffort != null then anthropicCfg.api.defaultEffort else anthropicCfg.plugin.defaultEffort;
-  apiKeyFile = anthropicCfg.api.resolvedKeyFile;
-  hostClaudePlugin = import ./engines/anthropic/plugin.nix {
-    inherit (inputs) self;
-    inherit pkgs lib;
-    mode = "claude";
-    hostMode = true;
-    program = lib.getExe' anthropicCfg.package "claude";
-    models = anthropicCfg.plugin.models;
-    defaultModel = anthropicCfg.plugin.defaultModel;
-    defaultEffort = anthropicCfg.plugin.defaultEffort;
-    appendSystemPrompt = anthropicCfg.plugin.appendSystemPrompt;
-  };
-  hostClaudeApiPlugin = import ./engines/anthropic/plugin.nix {
-    inherit (inputs) self;
-    inherit pkgs lib apiKeyFile;
-    mode = "claude-api";
-    hostMode = true;
-    program = lib.getExe' anthropicCfg.package "claude";
-    models = apiModels;
-    defaultModel = apiDefaultModel;
-    defaultEffort = apiDefaultEffort;
-    apiBaseUrl = anthropicCfg.api.baseUrl;
-    maxBudgetUsd = anthropicCfg.api.maxBudgetUsd;
-    credit = {
-      inherit creditFile;
-      jobsDir = cfg.jobsDir;
-    };
-    appendSystemPrompt = anthropicCfg.plugin.appendSystemPrompt;
-  };
-  antigravityCfg = config.burrow.engines.antigravity or { enable = false; };
-  antigravityHostEnabled = (antigravityCfg.enable or false) && (antigravityCfg.host.enable or false);
-  # Sandbox-only engine plugins (wired from burrow.agents.engines.<name>.plugin,
-  # whose contract says they run only inside that engine's sandbox). Listed in
-  # `plugins` so a `--vm` turn can run them inside its sandbox over `agent sh`,
-  # and carried with their owner-approved `capabilities` in `sandboxPlugins` so
-  # host turns refuse them without running them and `--vm` turns enforce the
-  # same `burrow-grants` capability boundary before launch.
-  sandboxOnlyEngines = lib.filterAttrs (
-    name: e:
-    (e.plugin or null) != null
-    && name != "claude"
-    && name != "claude-api"
-    && !(antigravityHostEnabled && name == "antigravity")
-  ) (config.burrow.agents.engines or { });
-  sandboxOnlyPlugins = lib.mapAttrs (_: e: lib.getExe e.plugin) sandboxOnlyEngines;
-  sandboxPluginCapabilities = lib.mapAttrs (_: e: e.capabilities or [ ]) sandboxOnlyEngines;
-  # Dual-mode engines (host plugin wired in `plugins`, strict sandbox plugin
-  # wired in `burrow.agents.engines`): `--vm` turns run the strict sandbox
-  # plugin inside the VM and enforce its owner-approved capabilities.
-  vmPlugins = lib.optionalAttrs (
-    antigravityHostEnabled && ((config.burrow.agents.engines.antigravity.plugin or null) != null)
-  ) {
-    antigravity = {
-      plugin = lib.getExe config.burrow.agents.engines.antigravity.plugin;
-      capabilities = config.burrow.agents.engines.antigravity.capabilities or [ ];
-    };
-  };
-  # The engines wired here, which burrow.proj.plugins only adds to: one of
-  # its names replacing them (claude-api's credit and key, an engine's
-  # sandbox build) is refused by an assertion below.
-  wiredPlugins =
-    sandboxOnlyPlugins
-    // {
-      claude = lib.getExe hostClaudePlugin;
-      "claude-api" = lib.getExe hostClaudeApiPlugin;
-    }
-    // lib.optionalAttrs antigravityHostEnabled {
-      antigravity = lib.getExe antigravityCfg.hostPluginPackage;
-    };
-  replacedPlugins = lib.attrNames (builtins.intersectAttrs wiredPlugins cfg.plugins);
-  # Extra plugins in `burrow.proj.plugins` run on the host; prove in a pure,
-  # networkless Nix build sandbox that each declares a valid `describe` reply
-  # and does NOT require a sandbox (`Sandbox::Needs`), so a sandbox-required
-  # plugin can never execute on the host service user at turn time.
-  verifyHostPlugin =
-    name: pkg:
-    pkgs.runCommand "proj-host-plugin-${name}"
-      {
-        nativeBuildInputs = [ pkgs.jq ];
-      }
-      ''
-        exe=${lib.escapeShellArg (lib.getExe pkg)}
-        out_json=$(printf '{"contract":"conary-plugin/v5","kind":"describe"}\n' | "$exe") \
-          || { echo "burrow.proj.plugins.${name}: describe failed in pure build sandbox" >&2; exit 1; }
-        printf '%s' "$out_json" | jq -e --arg engine ${lib.escapeShellArg name} '
-          .contract == "conary-plugin/v1"
-          and .by.engine == $engine
-          and ((.capabilities.sandbox // "none") != "needs")
-        ' >/dev/null || {
-          echo "burrow.proj.plugins.${name}: plugin requires a sandbox (Sandbox::Needs) or failed describe validation; wire sandbox plugins under burrow.agents.engines.${name}.plugin instead." >&2
-          exit 1
-        }
-        mkdir -p "$out/bin"
-        ln -s "$exe" "$out/bin/${name}"
-      '';
-  extraHostPlugins = lib.mapAttrs (name: pkg: "${verifyHostPlugin name pkg}/bin/${name}") cfg.plugins;
-  hostPlugins = wiredPlugins // extraHostPlugins;
+  plugins = import ./proj/plugins.nix { inherit inputs config lib pkgs; };
 
   configFile = pkgs.writeText "proj.json" (builtins.toJSON {
     projects = projectsDir;
@@ -184,23 +84,35 @@ let
     heavySlots = if config.burrow.cpu.enable or false then config.burrow.cpu.heavy.slots else 0;
     inherit (cfg) meters;
     # The key the host plugin is given, so route readiness sees it too.
-    claudeApiKeyFile = apiKeyFile;
-    plugins = hostPlugins;
-    sandboxPlugins = sandboxPluginCapabilities;
-    inherit vmPlugins;
+    claudeApiKeyFile = plugins.apiKeyFile;
+    plugins = plugins.hostPlugins;
+    sandboxPlugins = plugins.sandboxPluginCapabilities;
+    inherit (plugins) vmPlugins;
     settings = config.burrow.settings.effective;
     policyUnit = "proj-policy.service";
+    inherit (cfg) layerUnits;
     # The configured sandbox wrapper; without sandboxes there are no VM jobs to stop.
     agentTool = if config.burrow.agents.enable or false then lib.getExe config.burrow.agents.package else null;
     usagePaid = cfg.usage.paid;
     usageTrickle = cfg.usageTrickle;
+    budgets = {
+      inherit (cfg.budgets)
+        turnCostUsd
+        jobCostUsd
+        unavailableTelemetry
+        pricing
+        reportRepo
+        ;
+    };
+    pruneAfterDays = cfg.pruneAfterDays;
     inherit oldConfig;
     # A path, not the file: the flake's values include ones that run proj
     # (a repo's proofRuns), so proj's config can't hold them.
     trackedSettings = "/etc/${settingsFile}";
     inbox = if cfg.inbox.enable then {
       state = "${stateDir}/proj-inbox";
-      inherit (cfg.inbox) labels roles ownerRole unstickLabel authors vm outsideLabel;
+      inherit (cfg.inbox) labels roles ownerRole unstickLabel vm outsideLabel;
+      inherit (config.burrow) authors;
       inherit (cfg.inbox) planning;
       host = config.networking.hostName;
       wake = inboxWake;
@@ -238,8 +150,13 @@ let
   policyService = {
     Type = "exec";
     ExecStart = "${proj}/bin/proj _policy";
+    # No clock runs the policy (burrow#1693): a failed pass is tried again
+    # here, backing off from 2s to 5min so one that keeps failing doesn't
+    # spin, and never given up on (startLimitIntervalSec = 0 below).
     Restart = "on-failure";
     RestartSec = "2s";
+    RestartSteps = 8;
+    RestartMaxDelaySec = "5min";
   };
 
   # proj-inbox, with the same config, whose inbox part is its own. The turns
@@ -254,6 +171,7 @@ let
     # emergency pool continue. Only the current scheduler uses the new
     # census lock. Type=notify makes the lock, not process startup, readiness.
     proj-retry-barrier = {
+      burrow.pipeline.layer = "essential";
       description = "Fence retained proj schedulers during deployment";
       wantedBy = [ "multi-user.target" ];
       restartIfChanged = false;
@@ -270,6 +188,7 @@ let
       };
     };
     proj-retry-transfer = {
+      burrow.pipeline.layer = "essential";
       description = "Transfer retained proj retries to the deployed scheduler";
       wantedBy = [ "multi-user.target" ];
       requires = [ "proj-retry-barrier.service" ];
@@ -290,12 +209,14 @@ in
     (import ./common.nix inputs)
     { key = "burrow/settings"; imports = [ (import ./settings.nix inputs) ]; }
     (lib.mkRemovedOptionModule [ "burrow" "proj" "paused" ] "Use burrow.settings.allowed and settings pause OWNER/REPO; runtime pauses need no deploy.")
+    (lib.mkRemovedOptionModule [ "burrow" "proj" "budgets" "sessionContextTokens" ] "No engine's context window is cut off: each model keeps its native window and compacts and continues on its own. Bound runaway work with burrow.proj.budgets.turnCostUsd and jobCostUsd.")
     { key = "burrow/anthropic"; imports = [ (import ./engines/anthropic.nix inputs) ]; }
     { key = "burrow/events"; imports = [ (import ./events.nix inputs) ]; }
     { key = "burrow/watchdog/sources"; imports = [ ./watchdog/sources.nix ]; }
     { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
     { key = "burrow/probe"; imports = [ (import ./probe.nix inputs) ]; }
     (import ./proj/scratch.nix inputs)
+    ./proj/budgets.nix
     # Who Renovate is: its App (updates.renovate.app) is one of the settings
     # this module renders for `proj settings show` (settings/tracked.nix),
     # and its default is derived, so it has to be here with proj alone too.
@@ -304,12 +225,28 @@ in
 
   options.burrow.proj = {
     enable = lib.mkEnableOption "proj, background agent jobs in each project";
+    claude.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = config.burrow.claude.enable or false;
+      defaultText = lib.literalExpression "config.burrow.claude.enable or false";
+      description = "Wire the host `claude` and `claude-api` engine plugins and package into proj.";
+    };
     slice = lib.mkOption {
       type = lib.types.str;
       default = "claude-jobs.slice";
       internal = true;
       readOnly = true;
       description = "The slice of the user's manager each job's unit runs in.";
+    };
+    layerUnits = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.enum [ "train" "proofs" "review" "jobs" ]);
+      default = { };
+      internal = true;
+      description = ''
+        System service units (`NAME.service`) allowed to assign a job's
+        pipeline layer via `proj run --layer`, mapped to each unit's own
+        `burrow.pipeline.layer` (never below it).
+      '';
     };
     usage.paid = lib.mkOption {
       type = lib.types.bool;
@@ -361,6 +298,20 @@ in
         says queued), so a launcher can hand over as much work as it likes.
         Each headless Claude holds a few GB. One more, run `--unstick` (the
         stuck issue's, `inbox.unstickLabel`), has a slot of its own besides.
+      '';
+    };
+    pruneAfterDays = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 14;
+      description = ''
+        Days after a job ends that its folder, and its control folder, are
+        kept. Past them, an ended job that holds nothing open (no question,
+        await, transfer or usage reset), that the stall watchdog doesn't
+        hold and no inbox record names, is pruned at the next turn's end
+        (proj-prune): a line of jobs/.pruned keeps its outcome, link and
+        last turn, and `proj lifecycle`, `state`, `find`, `why` and `log`
+        answer from it as for the ended job it was. A job with a turn in an
+        API credit's current cycle is kept, as its meter counts it.
       '';
     };
     usageTrickle = lib.mkOption {
@@ -509,12 +460,6 @@ in
         default = "engines";
         description = "The label on an issue asking for list, use NAME or use back.";
       };
-      authors = lib.mkOption {
-        type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-        default = cfg.inbox.authors;
-        defaultText = lib.literalExpression "config.burrow.proj.inbox.authors";
-        description = "GitHub accounts, with immutable numeric IDs, whose issues may switch setups. Anyone else's text, including an edit, is ignored.";
-      };
     };
 
     inbox = {
@@ -525,17 +470,24 @@ in
           Plan inbox tasks on fresh planner-role sessions before implementation.
           Large tasks become ordered child issues, with a durable parent
           checklist. Durable creation receipts admit generated children without
-          adding their creator to inbox.authors.
+          adding their creator to burrow.authors.
         '';
       };
       enable = lib.mkEnableOption ''
         proj-inbox: an open issue carrying a label in `inbox.labels` in a project's GitHub repo,
-        opened by one of `inbox.authors`, becomes a proj job in that project; its
+        opened by one of `burrow.authors`, becomes a proj job in that project; its
         answers go back as comments and their replies there continue it
       '';
       labels = lib.mkOption {
         type = lib.types.attrsOf (lib.types.strMatching "[a-z0-9][a-z0-9-]*");
-        default = { claude = "claude"; };
+        default =
+          if plugins.claudeHostEnabled then
+            { claude = "claude"; }
+          else if plugins.antigravityHostEnabled then
+            { agent = "antigravity"; }
+          else
+            { };
+        defaultText = lib.literalMD ''`{ claude = "claude"; }` when `burrow.proj.claude.enable` is on, `{ agent = "antigravity"; }` when only Antigravity host mode is enabled, else `{ }`'';
         description = "Issue labels and the engine each starts. Each label is created in each repo.";
       };
       roles = lib.mkOption {
@@ -560,26 +512,16 @@ in
           still waiting for its first turn, it starts that job over that way.
         '';
       };
-      authors = lib.mkOption {
-        type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-        default = [ ];
-        example = [ { login = "octocat"; id = 1; } ];
-        description = ''
-          GitHub accounts, with immutable numeric IDs, whose issues and replies the agents act on. Anyone else's
-          are left alone, labelled or not: an issue is a task given to an agent
-          with your logins.
-        '';
-      };
       vm = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Run issue jobs in Claude agent sandboxes (proj run --vm).";
+        description = "Run issue jobs in agent sandboxes (proj run --vm).";
       };
       outsideLabel = lib.mkOption {
         type = lib.types.str;
         default = "outside text";
         description = ''
-          The label on an issue carrying text from outside `authors`, whoever
+          The label on an issue carrying text from outside `burrow.authors`, whoever
           filed it: a game server filing its players' reports with an author's
           token, say. It never becomes a job, and is never sorted or handed on.
           Whatever files such issues puts this label on as it opens them.
@@ -588,7 +530,7 @@ in
       };
       triage = {
         enable = lib.mkEnableOption ''
-          triage: every other open issue one of `inbox.authors` opened in a
+          triage: every other open issue one of `burrow.authors` opened in a
           project's repo is sorted by a job of its own (the `triage` role's
           engine), which changes nothing and answers with a verdict the inbox
           carries out: `ready`, `later` or `tracker` as a label, the owner's
@@ -610,9 +552,21 @@ in
         };
         skip = lib.mkOption {
           type = lib.types.listOf lib.types.str;
-          default = [ "probe" "undo" "flaky" ];
-          apply = names: lib.unique (names ++ lib.optional cfg.engines.door.enable cfg.engines.door.label ++ lib.optional config.burrow.settings.door.enable config.burrow.settings.door.label);
-          description = "Labels whose issues other machinery owns: never sorted or handed on. The engines door's configured label always joins them while the door is on.";
+          default = lib.unique (
+            [ config.burrow.probe.label ]
+            ++ lib.optional (config.burrow ? ledger && config.burrow.ledger ? door) config.burrow.ledger.door.label
+            ++ lib.optional (config.burrow ? autoland && config.burrow.autoland ? flaky) config.burrow.autoland.flaky.label
+          );
+          defaultText = lib.literalMD "configured labels of `burrow.probe`, `burrow.ledger.door`, and `burrow.autoland.flaky`";
+          apply = names: lib.unique (
+            names
+            ++ lib.optional cfg.engines.door.enable cfg.engines.door.label
+            ++ lib.optional config.burrow.settings.door.enable config.burrow.settings.door.label
+            ++ lib.optional config.burrow.probe.enable config.burrow.probe.label
+            ++ lib.optional ((config.burrow.ledger.enable or false) && (config.burrow.ledger.door.enable or false)) config.burrow.ledger.door.label
+            ++ lib.optional ((config.burrow.autoland.enable or false) && (config.burrow.autoland.flaky.enable or false)) config.burrow.autoland.flaky.label
+          );
+          description = "Labels whose issues other machinery owns: never sorted or handed on. Configured labels of enabled doors (probe, undo, engines, settings) and flaky tests always join them.";
         };
         atOnce = lib.mkOption {
           type = lib.types.ints.positive;
@@ -622,12 +576,13 @@ in
         drain = lib.mkOption {
           type = lib.types.nullOr (lib.types.strMatching "[a-z0-9][a-z0-9-]*");
           default = null;
-          example = "claude";
+          example = "agent";
           description = ''
-            Hand `ready` issues to this engine's inbox label whenever it has an
-            idle slot (usage left, nobody in line and a slot free beyond
-            pipelineSlots), one a pass, the
-            pipeline's repos first, then the oldest. Null hands none on.
+            Hand `ready` issues to this inbox label (or the inbox label of
+            this engine) whenever the selected engine has an idle slot (usage
+            left, nobody in line and a slot free beyond pipelineSlots), one a
+            pass, the pipeline's repos first, then the oldest. Null hands none
+            on.
           '';
         };
         drainJobs = lib.mkOption {
@@ -647,11 +602,19 @@ in
       assertion = !cfg.inbox.planning || !cfg.inbox.vm;
       message = "burrow.proj.inbox.planning runs its planner jobs on the host; it cannot run inside an agent VM.";
     } {
-      assertion = replacedPlugins == [ ];
-      message = "burrow.proj.plugins adds engines; ${lib.concatStringsSep ", " replacedPlugins} already has its plugin wired (claude and claude-api, or burrow.agents.engines), which it would replace.";
-    }];
-    # Claude Code too, for when burrow.claude (which also installs it) is off.
-    environment.systemPackages = [ proj config.burrow.claude.package ];
+      assertion = plugins.replacedPlugins == [ ];
+      message = "burrow.proj.plugins adds engines; ${lib.concatStringsSep ", " plugins.replacedPlugins} already has its plugin wired (claude and claude-api, or burrow.agents.engines), which it would replace.";
+    }] ++ lib.mapAttrsToList (unit: layer: let
+      name = lib.removeSuffix ".service" unit;
+      service = config.systemd.services.${name} or null;
+    in {
+      assertion = lib.hasSuffix ".service" unit
+        && service != null
+        && (service.enable or false)
+        && (service.burrow.pipeline.layer or null) == layer;
+      message = "burrow.proj.layerUnits.${unit}: must name an enabled systemd service whose burrow.pipeline.layer is ${layer}.";
+    }) cfg.layerUnits;
+    environment.systemPackages = [ proj ] ++ lib.optional plugins.claudeHostEnabled config.burrow.claude.package;
     environment.etc.${settingsFile}.text = builtins.toJSON (import ./settings/tracked.nix { inherit lib options; });
     burrow.updates.health.proj-config = ''
       if [ "$(id -un)" = ${lib.escapeShellArg user} ]; then
@@ -674,19 +637,36 @@ in
     '';
 
     burrow.tools.proj = proj;
+    # What starts the policy's pass, with no clock (burrow#1693): every
+    # settings change leaves reconcile.wake, which the pass removes before it
+    # reads the policy, so one made as a pass ends is still there when the
+    # unit stops and starts it again (a path change on a running unit would
+    # be dropped). The overlay and the level are watched themselves too, for
+    # a change not made through the settings: below `jobs` every automated
+    # job parks, and at it they're released (burrow-proj's policy.rs).
     systemd.paths.burrow-settings-reconcile = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = [ config.burrow.settings.effective.overlay "/run/current-system" ];
+      pathConfig = {
+        PathExists = "${dirOf config.burrow.settings.effective.overlay}/reconcile.wake";
+        PathChanged = [ config.burrow.settings.effective.overlay config.burrow.pipeline.file ];
+      };
     };
-    systemd.timers.burrow-settings-reconcile = {
+    burrow.timerReason.proj-prune = "ended job folders age out with time even while the pipeline and its events are off; no event says one aged out";
+    systemd.timers.proj-prune = {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
-      timerConfig = { OnBootSec = "1s"; OnUnitInactiveSec = "30s"; };
+      timerConfig = {
+        OnCalendar = "daily";
+        Persistent = true;
+      };
     };
     systemd.services = {
       # Once: the settings record that they took them. Until then proj
       # refuses role settings, so the units that start or switch turns wait
       # on it; admission's own overlay stays readable throughout.
       proj-settings-migrate = {
+        burrow.pipeline.layer = "essential";
         description = "Move proj's old roles and models files into the settings";
         restartIfChanged = false;
         wantedBy = [ "multi-user.target" ];
@@ -703,14 +683,34 @@ in
           TimeoutStartSec = "infinity";
         };
       };
+      # A finished job's folders, once they've aged out (prune.rs).
+      proj-prune = {
+        burrow.pipeline.layer = "essential";
+        description = "Prune proj jobs that ended more than ${toString cfg.pruneAfterDays} days ago";
+        serviceConfig = {
+          Type = "oneshot";
+          User = user;
+          ExecStart = "${proj}/bin/proj _prune";
+          Nice = 19;
+          IOSchedulingClass = "idle";
+        };
+      };
       burrow-settings-reconcile = {
+        burrow.pipeline.layer = "essential";
         description = "Vacate and restore repository work from live settings";
+        # Run at boot and on each switch once multi-user.target starts (after
+        # systemd has reloaded and user managers have finished re-executing),
+        # rather than from a path watch on /run/current-system that fires mid-switch.
+        wantedBy = [ "multi-user.target" ];
+        after = [ "linger-users.service" ];
         restartIfChanged = false;
+        startLimitIntervalSec = 0;
         serviceConfig = policyService // {
           User = user;
         };
       };
     } // lib.genAttrs [ "proj-watch" "proj-watch@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "Resume proj jobs whose awaited PRs and issues changed${lib.optionalString (name == "proj-watch@") " in %I"}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -724,6 +724,16 @@ in
     # that started them.
     users.users.${user}.linger = lib.mkDefault true;
 
+    # A finished job's folders, once they've aged out (prune.rs): kicked at
+    # each turn's end (proj _ended) and by the events catch-up, with
+    # proj-prune.timer running daily as an essential backstop while the
+    # pipeline and its events service are off.
+    burrow.events.handlers.proj-prune = {
+      events = [ ];
+      repos = [ ];
+      perRepo = false;
+      unit = "proj-prune";
+    };
     # Jobs that ended their turn waiting on GitHub (proj await) get the next
     # one when what they wait on changes, so waiting holds no slot. A PR's or
     # issue's events start the look at its repo (proj-watch@OWNER-REPO), and so
@@ -740,12 +750,24 @@ in
     # instance name: a job's id is its project's folder name, spaces, `%` and
     # all.
     systemd.user.services.proj-policy = {
+      burrow.pipeline.layer = "essential";
       description = "Reconcile repository work when admission capacity changes";
       restartIfChanged = false;
+      startLimitIntervalSec = 0;
       unitConfig.ConditionUser = user;
       serviceConfig = policyService;
     };
+    # A job's wake (proj's policy::wake: a park, a turn's end, an unstick)
+    # is a file the pass removes before it looks, so one raised as a pass
+    # ends starts the next once this unit stops.
+    systemd.user.paths.proj-policy = {
+      burrow.pipeline.layer = "essential";
+      wantedBy = [ "default.target" ];
+      unitConfig.ConditionUser = user;
+      pathConfig.PathExists = "${cfg.jobsDir}/.policy-wake";
+    };
     systemd.user.services."proj-ended@" = {
+      burrow.pipeline.layer = "essential";
       description = "The end of a turn of proj job %I";
       unitConfig.ConditionUser = user;
       environment.PROJ_ENDED = "%I";
@@ -784,7 +806,9 @@ in
           proj list                         projects in ${projectsDir}
           proj run web "the task"           start a job; prints its id
           proj run --first web "the task"   the same, ahead of the line
-          proj run --pipeline burrow "..."  work on the pipeline itself: first of all, in its own slot
+          proj run --pipeline --key KEY --join burrow "..."
+                                            work on the pipeline itself: first of all, in its own slot;
+                                            KEY names the work, and a run under one at work, started the same way, joins its job
           proj run --app NAME web "task"    acting on GitHub as the App NAME
           proj run --role NAME web "task"   on the engine the settings give the role NAME
           proj status                       what's running, what finished
@@ -820,8 +844,8 @@ in
 
   (lib.mkIf cfg.engines.door.enable {
     assertions = [{
-      assertion = cfg.engines.door.authors != [ ];
-      message = "burrow.proj.engines.door.authors: name who may switch this machine's engines.";
+      assertion = config.burrow.authors != [ ];
+      message = "burrow.authors: name who may switch this machine's engines.";
     }];
     burrow.events.handlers.engines = {
       events = [ "issues" ];
@@ -844,6 +868,7 @@ in
       "d ${stateDir}/engines-door 0755 ${user} ${config.users.users.${user}.group} -"
     ];
     systemd.services.burrow-engines-door = {
+      burrow.pipeline.layer = "essential";
       description = "Switch saved engine setups from issues in ${cfg.engines.door.repo}";
       requires = [ "proj-settings-migrate.service" ];
       after = [ "network-online.target" "proj-settings-migrate.service" ];
@@ -855,7 +880,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         User = user;
-        ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engines-door}/bin/burrow-engines-door ${enginesConfig}";
+        ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings}/bin/burrow-engines-door ${enginesConfig}";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "full";
@@ -866,8 +891,8 @@ in
 
   (lib.mkIf cfg.inbox.enable {
     assertions = [{
-      assertion = cfg.inbox.authors != [ ];
-      message = "burrow.proj.inbox.authors: name who may hand the agents issues.";
+      assertion = config.burrow.authors != [ ];
+      message = "burrow.authors: name who may hand the agents issues.";
     }];
     environment.systemPackages = [ inbox ];
     # The steward has it forget a repo GitHub's name now means another of.
@@ -896,6 +921,7 @@ in
       wake = inboxDrainWake;
     };
     systemd.services = lib.genAttrs [ "proj-inbox" "proj-inbox@" ] (name: {
+      burrow.pipeline.layer = "jobs";
       description = "Hand GitHub issues labelled ${lib.concatStringsSep ", " (lib.attrNames cfg.inbox.labels)} to proj jobs${lib.optionalString (name == "proj-inbox@") " in %I"}";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -906,6 +932,7 @@ in
       };
     }) // {
       proj-inbox-drain = {
+        burrow.pipeline.layer = "jobs";
         description = "Hand a ready GitHub issue to an idle slot (proj-inbox's drain)";
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
@@ -920,7 +947,7 @@ in
 
     burrow.claude.referenceMd = lib.mkOrder 701 ''
       Issues work too: label one `${lib.concatStringsSep "` or `" (lib.attrNames cfg.inbox.labels)}` in a project's GitHub repo
-      (opened by ${lib.concatStringsSep " or " (map (a: a.login) cfg.inbox.authors)}) and within seconds it's a job there.
+      (opened by ${lib.concatStringsSep " or " (map (a: a.login) config.burrow.authors)}) and within seconds it's a job there.
       The answer comes back as a comment, a reply on the issue continues the job,
       and closing it or taking the label off ends it. `proj-inbox status` shows
       which issue is which job.${lib.optionalString (machineApp != null) " A person's issue's job acts on GitHub as

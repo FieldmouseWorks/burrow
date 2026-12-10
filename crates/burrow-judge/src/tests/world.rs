@@ -1,6 +1,6 @@
 //! The scripted GitHub: one PR that Conary's reads and burrow's writes
 //! both reach, so what the producer posts is what it reads back.
-use super::{FLOW, HEAD, PR, REPO, TREE};
+use super::{FLOW, HEAD, PR, REPO, TREE, user};
 use crate::Read;
 use crate::discussion::Discussion;
 use crate::producer::GitHub;
@@ -55,13 +55,14 @@ pub fn world() -> World {
                 resolved: true,
                 path: "src/lib.rs".into(),
                 line: Some(1),
+                review: None,
                 comments: vec![
                     ThreadComment {
-                        author: Some("reviewer".into()),
+                        author: Some(user("reviewer")),
                         body: "P2: the loop never ends".into(),
                     },
                     ThreadComment {
-                        author: Some(FLOW.into()),
+                        author: Some(user(FLOW)),
                         body: "It ends on the empty line, by design.".into(),
                     },
                 ],
@@ -69,7 +70,7 @@ pub fn world() -> World {
         )]),
         reviews: vec![
             json!({"id": 9, "state": "COMMENTED", "body": "One finding.",
-            "user": {"login": "reviewer", "type": "Bot"}}),
+            "user": burrow_github::fake::actor("reviewer")}),
         ],
         comments: vec![],
         check_runs: vec![],
@@ -139,13 +140,13 @@ impl Api for World {
             }
             ("POST", "/issues/5/comments") => {
                 pr.comments
-                    .push(json!({"user": {"login": FLOW, "type": "Bot"},
+                    .push(json!({"user": burrow_github::fake::actor(FLOW),
                     "body": body.unwrap()["body"]}));
                 ok(201, json!({}), &[])
             }
             ("GET", p) if p.starts_with("/issues/5/comments") => ok(200, json!(pr.comments), &[]),
             ("POST", p) if other(p).is_some() => {
-                let comment = json!({"user": {"login": FLOW, "type": "Bot"},
+                let comment = json!({"user": burrow_github::fake::actor(FLOW),
                     "body": body.unwrap()["body"]});
                 pr.others
                     .entry(other(p).unwrap())
@@ -193,7 +194,7 @@ impl conary_github::Source for World {
         let p = self.0.lock().unwrap();
         Ok(serde_json::from_value(json!({
             "number": n, "state": "open", "title": p.title, "body": p.body,
-            "user": {"login": "someone", "type": "User"},
+            "user": burrow_github::fake::actor("someone"),
             "head": {"sha": p.head, "ref": "topic", "repo": null},
             "base": {"sha": p.base_sha, "ref": p.base, "repo": null},
         }))

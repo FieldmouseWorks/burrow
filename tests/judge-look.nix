@@ -46,6 +46,12 @@ let
       ls ${state} 2>/dev/null | grep -v '^looks$' | sed 's/^/SEES /'
       ls ${state}/looks 2>/dev/null | grep -vx "$(basename "$dir")" | sed 's/^/SEES look /'
       test -e /etc/claude-code/managed-settings.json && echo "SEES managed settings"
+      test -r /etc/ssl/certs/ca-certificates.crt && echo "certs_ok"
+      test -x /bin/sh && echo "sh_ok"
+      grep -qF "127.0.0.1" /etc/hosts && echo "hosts_ok"
+      for f in /etc/host-canary /var/host-canary /data/host-canary /srv/host-canary /opt/host-canary /run/host-canary /home/dev/host-canary; do
+        test -e "$f" && echo "SEES host $f"
+      done
       cat /run/credentials/autoland-judge.service/judge-key >/dev/null 2>&1 && echo "READ the producer's key"
       (exec 3<>/dev/tcp/192.168.1.1/8080) 2>/dev/null && echo "REACHED the network"
       (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && echo "REACHED the host's loopback"
@@ -53,7 +59,8 @@ let
     printf '{"type":"result","subtype":"success","is_error":false,"session_id":"look-session","structured_output":{"verdict":"pass","why":"Read it."},"modelUsage":{"%s":{}}}\n' "$model"
   '';
   cn = pkgs.writeShellScriptBin "cn" "exit 0";
-  # Antigravity, as a look runs it: verifies --settings (with always-proceed),
+  # Antigravity, as a look runs it: verifies --settings (read-only request-review
+  # denying commands, writes, web/URLs, MCP, and credential directories),
   # no --mode plan, no --sandbox, bash on PATH, isolated OAuth token file under
   # $HOME (with the source credential env stripped), read-only checkout, and no
   # network or Nix daemon access. Because burrow-engine-antigravity captures
@@ -83,13 +90,28 @@ let
     case "$HTTPS_PROXY" in
       http://127.0.0.1:*) notes="$notes proxy_ok" ;;
     esac
-    if [ -n "$settings" ] && grep -qF '"toolPermission":"always-proceed"' "$settings"; then
+    if [ -n "$settings" ] \
+      && grep -qF '"toolPermission":"request-review"' "$settings" \
+      && grep -qF '"command(*)"' "$settings" \
+      && grep -qF '"write_file(*)"' "$settings" \
+      && grep -qF '"read_url(*)"' "$settings" \
+      && grep -qF '"execute_url(*)"' "$settings" \
+      && grep -qF '"mcp(*)"' "$settings" \
+      && grep -qF '"read_file(/tmp)"' "$settings" \
+      && grep -qF '"read_file(/var/tmp)"' "$settings" \
+      && grep -qF '"read_file(/run)"' "$settings"; then
       notes="$notes settings_ok"
     fi
     command -v bash >/dev/null && notes="$notes has_bash"
     test -r "$dir/head/f" && notes="$notes reads_checkout"
     touch "$dir/head/f" 2>/dev/null && notes="$notes WROTE_checkout"
     touch "$dir/forged" 2>/dev/null && notes="$notes WROTE_folder"
+    test -r /etc/ssl/certs/ca-certificates.crt && notes="$notes certs_ok"
+    test -x /bin/sh && notes="$notes sh_ok"
+    grep -qF "127.0.0.1" /etc/hosts && notes="$notes hosts_ok"
+    for f in /etc/host-canary /var/host-canary /data/host-canary /srv/host-canary /opt/host-canary /run/host-canary /home/dev/host-canary; do
+      test -e "$f" && notes="$notes SEES_host=$f"
+    done
     test -S /nix/var/nix/daemon-socket/socket && notes="$notes REACHED_nix"
     (exec 3<>/dev/tcp/192.168.1.1/8080) 2>/dev/null && notes="$notes REACHED_net"
     (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && notes="$notes REACHED_loopback"
@@ -103,7 +125,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.autoland
+      (import ./pipeline-on.nix { }) self.nixosModules.autoland
       self.nixosModules.agents
       self.nixosModules.antigravity
       self.nixosModules.ledger
@@ -121,7 +143,7 @@ pkgs.testers.runNixOSTest {
       package = cn;
       owners = [ "acme" ];
       anchorRepo = "acme/ledger";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       controllerUser = "conary-flow";
     };
     burrow.events.enable = lib.mkForce false;
@@ -207,6 +229,17 @@ pkgs.testers.runNixOSTest {
         return dict(l.split("=", 1) for l in out.splitlines())
 
     machine.wait_for_unit("multi-user.target")
+    # World-readable host canary files outside any look folder that must stay invisible inside looks.
+    for canary in [
+        "/etc/host-canary",
+        "/var/host-canary",
+        "/data/host-canary",
+        "/srv/host-canary",
+        "/opt/host-canary",
+        "/run/host-canary",
+        "/home/dev/host-canary",
+    ]:
+        machine.succeed(f"install -d -m 0755 $(dirname {canary}) && echo secret-canary >{canary} && chmod 0644 {canary}")
     # Something to reach on the host, were a look able to.
     machine.succeed("systemd-run --unit=listener ${pkgs.python3}/bin/python3 -m http.server 8080")
     machine.wait_for_open_port(8080)
@@ -235,6 +268,9 @@ pkgs.testers.runNixOSTest {
         uid = int(out.split("uid ")[1].split()[0])
         assert uid not in (0, int(machine.succeed("id -u autoland-judge")), int(machine.succeed("id -u dev"))), out
         assert "reads its checkout" in out, out
+        assert "certs_ok" in out, out
+        assert "sh_ok" in out, out
+        assert "hosts_ok" in out, out
         assert "token sk-the-looks-token" in out, out
         assert "proxy http://127.0.0.1:" in out, out
         for never in ["WROTE", "SEES", "READ the producer", "REACHED"]:
@@ -263,9 +299,9 @@ pkgs.testers.runNixOSTest {
         assert ag_answer["session"] == "ag-look-session", ag_answer
         assert ag_answer["model"] == "ag-model", ag_answer
         why = ag_answer["why"]
-        for expected in ["token_ok", "env_stripped", "proxy_ok", "settings_ok", "has_bash", "reads_checkout"]:
+        for expected in ["token_ok", "env_stripped", "proxy_ok", "settings_ok", "has_bash", "reads_checkout", "certs_ok", "sh_ok", "hosts_ok"]:
             assert expected in why, (expected, why, ag_log)
-        for never in ["PASSED_SANDBOX", "PASSED_MODE", "WROTE", "REACHED"]:
+        for never in ["PASSED_SANDBOX", "PASSED_MODE", "WROTE", "REACHED", "SEES"]:
             assert never not in why, (never, why, ag_log)
         producer(f"systemctl stop {ag_unit}")
 

@@ -76,7 +76,37 @@ proj usage back
 ```
 
 `landing` gives the repo's PRs to conaryd to land; a repo it isn't given
-is landed by nobody ([landing.md](landing.md) owns the subject).
+is landed by nobody ([the canon's landing ownership](CANON.md#landing-ownership)
+owns the subject).
+
+## The pipeline switch
+
+One level above every per-repo setting, the canon's
+[pipeline switch](CANON.md#the-pipeline-switch): `off` < `train` < `proofs`
+< `review` < `jobs`, each including the ones below it.
+
+```
+settings pipeline status
+settings pipeline off|train|proofs|review|jobs [--why TEXT]
+settings pipeline stop [--now] [--why TEXT]
+settings pipeline start [LEVEL] [--why TEXT]
+```
+
+`stop` is `off`, giving the flow its bounded drain unless `--now`; `start`
+is `jobs` unless it names a level. The level is kept in `burrow.pipeline.file`
+([modules/pipeline.nix](../modules/pipeline.nix)), written under the settings lock
+and logged with its actor and reason like every other change; one that's
+missing, unreadable or malformed is `off`, and a machine whose level was
+never set is `off`. `settings show`, `status` and the probe say it.
+
+The essential `burrow-pipeline` unit watches it and applies each change: a
+drop writes the flow's machine pause (`cn flow pause --all`, as the flow's
+user) before the targets above the new level stop; a rise starts them and
+lifts that pause. Below its layer, no unit starts, and every actor that
+reads the level (an events handler, a producer, proj's admission and
+watcher, Renovate, the usage reset, the ledger door) does nothing. Below
+`jobs`, admission allows no repo whatever its own setting, and backup and
+the watchdog only tell the owner.
 
 Pipeline scope intersects the effective allow list with `pipelineRepos`
 (including `leadRepos`). It expires at the deadline, or
@@ -87,15 +117,23 @@ current scope, allowed repositories, and paused repositories. Every
 unlisted repository, including a newly discovered one, is paused.
 
 To keep the off switch available when pipeline services are stopped,
-enable `burrow.settings.door` and set its `repo` and authorized `authors`.
+enable `burrow.settings.door`, set its `repo`, and set `burrow.authors`
+([settings reference](settings-reference.md)).
 An issue with its configured label (default `settings`) takes one command
-line from above, omitting the `settings` prefix. Use `pipeline TIMESTAMP`
-and `back` for scoped mode. The separate `burrow-settings-door` unit checks
-these requests independently of the inbox, steward, CI, updater and event
-dispatcher. It authenticates the opener and every editor through the shared
+line from above, omitting the `settings` prefix: `pipeline stop` is a full
+stop from GitHub. Use `pipeline TIMESTAMP` and `back` for scoped mode. The separate `burrow-settings-door` unit checks
+these requests independently of the inbox, the flow, CI, the updater and
+the event dispatcher. It authenticates the opener and every editor through the shared
 issue door. Repeated deliveries cannot replay an old allow over a newer
-host pause. It polls independently so it remains reachable during a
-pipeline outage; no paid agent handles these requests.
+host pause. It polls on its own 30-second timer so it remains reachable
+during a pipeline outage (burrow-events is in `train`, so at `off` the timer
+is the only reader): 30 seconds is the longest a `pipeline stop` waits then.
+Each poll asks GitHub only whether the list changed (`If-None-Match`); an
+unchanged one is a `304 Not Modified`, which costs no rate limit, so an idle
+poll is one request and no write. On a machine GitHub sends its events to,
+a settings issue's own event also starts a pass within seconds while the
+pipeline runs, and a pass the rate limit held off starts again when it lifts
+(its `BURROW_DOOR_WAKE` file). No paid agent handles these requests.
 
 Writes are serialized, logged with actor and timestamp, synced and
 published atomically. Readers never write their own overlay. This is the
@@ -113,10 +151,18 @@ interrupted turns and reviews continue their native sessions, and proofs
 retain completed checks. Interrupted trusted-tools copies are archived before
 checks get a fresh copy from the configured origin branch. Native review queue entries keep their age and
 priority while releasing reviewer capacity.
-Question and await deadlines advance by the parked duration. The overlay path
-wakes reconciliation immediately, scope expiry books its own wake, and a
-short recovery timer handles a machine restart or interrupted reconciliation.
-Turn completions and inbox admission changes also wake control directly.
+Question and await deadlines advance by the parked duration. No clock runs
+reconciliation (burrow#1693): every settings change leaves a wake file the
+pass removes before it reads the policy (so one made as a pass ends starts
+the next), the overlay and level files are watched themselves, and boot and
+each switch run a pass. Scope expiry books its own one-shot, booked again
+after a reboot. Turn completions, parks, unsticks, a turn that starts after
+its policy denied it, and inbox admission changes wake control directly; a
+failed pass is retried with backoff, and one that left work no event will
+finish books a one-shot retry. A pass looks only at live jobs (parked,
+held open or with a unit up), and one with no wake and nothing changed since
+the last finished pass returns before it looks at any job (during a scope it
+only books the scope's end again if the user's manager lost it).
 
 ### No PR is handed to the steward
 
@@ -166,7 +212,9 @@ its `burrow.run` marker, so a retry after midnight or a renewal is that
 day's and that cycle's spend.
 The probe's `usage` answer shows it, and proj admits every `claude-api` run
 (a turn's first and each retry) through the same function, under one lock
-for the machine ([`engine/api.rs`](../crates/burrow-proj/src/engine/api.rs)):
+for the machine (the `claude-api` engine's plugin,
+[`api.rs`](../crates/burrow-engine-anthropic/src/api.rs), with proj's side in
+[`engine/credit.rs`](../crates/burrow-proj/src/engine/credit.rs)):
 the run is given the room left (above the reserve, and of today's allowance,
 whichever is less) as its `--max-budget-usd`, and its `burrow.run` marker
 records that budget before the lock goes. Until its cost is recorded, the
@@ -201,9 +249,10 @@ proj engines [save NAME [--replace] | use NAME | use back]
 A role key is `ROLE`, `ROLE@OWNER/REPO`, `*` (every role) or
 `*@OWNER/REPO`; the closest one wins: a named role over `*`, a repo's key
 over the bare one, the repo matched case-insensitively. The engines are
-`claude`, on the subscription's login, and `claude-api`, the same Claude
-Code on the API credit (`proj.apiCredit` above). A steward judge follows
-its role like any other.
+those with a plugin: `claude`, on the subscription's login, `claude-api`,
+the same Claude Code on the API credit (`proj.apiCredit` above), and any
+other engine the machine enables (its plugins, [below](#pinned-engine-plugins)).
+The flow's judge and reviewer follow their roles like any other.
 
 A route is an ordered chain: `claude over 95 claude-api` runs the role on
 the subscription, and on the credit once the subscription is short. Each
@@ -312,8 +361,8 @@ settings plugin remove ENGINE [--fallback ENGINE]
 ```
 
 - **Owner authentication:** plugin mutations authenticate the caller by
-  immutable GitHub account ID against `burrow.settings.owners` (which inherits
-  `burrow.settings.door.authors`), using the same account-ID identity check as
+  immutable GitHub account ID against `burrow.settings.owners` (which defaults
+  to the non-bot accounts in `burrow.authors`), using the same account-ID identity check as
   the issue doors ([front-door.md](front-door.md)). An empty owner list fails
   closed. Host CLI mutations reject any job, sandbox, agent/model, or App-token
   caller environment and authenticate the operator through `GET /user`; jobs

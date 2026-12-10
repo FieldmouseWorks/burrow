@@ -45,6 +45,7 @@ fn show(cfg: &Config) -> Value {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn every_option_shown_comes_from_the_schema() {
     let (d, mut cfg) = crate::usage::tests::rig();
     let overlay = d.path().join("settings/overlay.json");
@@ -216,6 +217,7 @@ fn admission_reads_the_one_overlay_and_writes_without_a_tracked_document() {
     let (d, mut cfg) = crate::usage::tests::rig();
     let policy = burrow_settings::Config {
         overlay: d.path().join("overlay.json"),
+        pipeline: burrow_test::pipeline_jobs(),
         allowed: vec!["sam/kept".into()],
         pipeline_repos: vec!["sam/pipeline".into()],
         ..Default::default()

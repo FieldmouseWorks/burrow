@@ -49,7 +49,7 @@ let
         got += more
     print(got.split(b"\r\n")[0].decode())
   '';
-  # A client that sends its whole body before it reads, as burrow-keep
+  # A client that sends its whole body before it reads, as burrow-keep-upload
   # does: a MiB a second for longer than nginx lingers by default. Its
   # answer's status line, or a reset.
   sendsAll = pkgs.writeText "sends-all.py" ''
@@ -80,7 +80,7 @@ pkgs.testers.runNixOSTest {
   name = "builds";
 
   nodes.machine = {
-    imports = [ self.nixosModules.builds ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.builds ];
     burrow = {
       builds = {
         enable = true;
@@ -91,7 +91,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         package = cn;
         anchorRepo = "sam/homelab";
-        reviewers = [ "sams-steward[bot]" ];
+        reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ];
       };
       github = {
         apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; };

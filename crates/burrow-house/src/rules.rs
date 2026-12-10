@@ -158,7 +158,7 @@ pub fn renovate_claims(head: &str, body: &str) -> bool {
 }
 
 /// The mention that calls Codex's GitHub connector, the start of the
-/// steward's own ask (burrow-review-ask's `ASK`, which a test holds this to).
+/// steward's own ask (burrow-fix's `review_ask::ASK`, which a test holds this to).
 pub const MENTION: &str = "@codex";
 
 /// Whether a PR's title or body writes the connector's mention, as GitHub
@@ -447,6 +447,10 @@ pub const GUIDE: usize = 100;
 pub fn is_guide(path: &str) -> bool {
     path.rsplit('/').next() == Some("AGENTS.md")
 }
+
+/// What a Nix file says beside a timer it declares: why it's a timer, the
+/// option I4 (docs/CANON.md) makes every timer carry.
+pub const TIMER_REASON: &str = "timerReason";
 
 /// Whether a line sets up a timer: a systemd timer's keys, `startAt`, a
 /// systemd timer unit in Nix, a cron schedule.

@@ -72,6 +72,8 @@ impl Machine {
         // as of then.
         let sb = m.at.join("agents/demo-1");
         fs::create_dir_all(sb.join("data/dev/src")).unwrap();
+        fs::write(sb.join("ttl-days"), "7\n").unwrap();
+        fs::write(sb.join("last-used"), "").unwrap();
         fs::write(sb.join("project"), "demo\n").unwrap();
         let copied = Command::new("cp")
             .arg("-a")

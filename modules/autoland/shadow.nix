@@ -27,20 +27,21 @@
 # does. `autoland-flow-configs` writes each base with each role's choice
 # into the live directory every reader of the flow's configs reads (the
 # flow, its shadow and the plugins), at boot, at each switch and whenever
-# the role settings change (crates/burrow-flow-files, render.rs). conaryd
-# reads its config at each pass, so `proj settings role`, `model` or `proj
-# engines use` takes effect with no deploy (burrow#1393). A role whose
-# choice its jobs would refuse (no model, or one its engine doesn't offer)
-# fails the render, which then writes nothing.
+# the role settings change (crates/burrow-conary's burrow-flow-files,
+# render.rs). conaryd reads its config at each pass, so `proj settings
+# role`, `model` or `proj engines use` takes effect with no deploy
+# (burrow#1393). A role whose choice its jobs would refuse (no model, or
+# one its engine doesn't offer) fails the render, which then writes
+# nothing.
 { lib, pkgs, cfg, settings, ledger, flowFiles, config }:
 let
   inherit (config.burrow) stateDir;
   settingsSource = config.burrow.settings;
   minutes = m: m * 60;
-  bot = lib.hasSuffix "[bot]";
+  bot = a: lib.hasSuffix "[bot]" a.login;
+  inherit (settings) accounts;
   # A camelCase name in snake_case, as Conary's keys are: proofSlot, proof_slot.
   snake = s: lib.concatMapStrings (c: if c != lib.toLower c then "_${lib.toLower c}" else c) (lib.stringToCharacters s);
-  stewardLogin = "${cfg.app.slug}[bot]";
   # The plugins turned on, by the kind the flow knows each by.
   enabled = lib.filterAttrs (_: p: p.enable) { inherit (cfg.plugins) fix job judge proof; };
   # Those whose choice is a role's, rendered live, and those whose choice
@@ -112,16 +113,43 @@ let
     let
       own = overrides repo;
       rc = settings.defaults // own;
-      codex = rc.codex;
+      # Who reviews its PRs (the repo's `review`): what the flow waits for,
+      # whose posts it reads, and in which protocol. The connector's are the
+      # ledger's own (ledger.nix), which `cn` reads every repo with; the
+      # machine's own reviewer's (autoland/reviewer.nix) are its App's posts
+      # alone, in Conary's own protocol, which the flow records for this
+      # repo with its own adapter.
+      review = {
+        connector = {
+          reviewers = [ "codex" ];
+          authors = ledger.reviewAuthors;
+          adapter = ledger.reviewAdapter;
+          shape = "rounds";
+        };
+        none = {
+          reviewers = [ ];
+          authors = ledger.reviewAuthors;
+          adapter = ledger.reviewAdapter;
+          shape = "rounds";
+        };
+        machine = {
+          reviewers = [ "conary" ];
+          # None without its App, which autoland/reviewer.nix refuses:
+          # the flow then counts no one's posts as a review.
+          authors = lib.optional (cfg.reviewer.account != null) cfg.reviewer.account;
+          adapter = "conary";
+          shape = "two_pass";
+        };
+      }.${rc.review};
       proofs = lib.mapAttrs (_: j: { Job = j; }) rc.proofJobs
         // lib.mapAttrs (_: c: { Run = [ settings.bash "-c" c ]; }) rc.proofRuns
         // lib.mapAttrs (_: a: { Build = a; }) rc.proofBuilds;
       trusted = producers proofs;
-      people = lib.filter (a: !bot a) cfg.authors;
+      people = lib.filter (a: !bot a) accounts.authors;
     in {
       # Whose PRs are the steward's authors': its people, and the bots
-      # (their REST logins) whose PRs it lands too.
-      trusted_authors = cfg.authors ++ map (b: "${b}[bot]") settings.bots;
+      # whose PRs it lands too, each matched by its id.
+      trusted_authors = accounts.authors ++ accounts.bots;
       plugins = lib.mapAttrs (_: p: "${p.plugin}") enabled;
       evidence =
         if rc.trainNegative != null then {
@@ -132,43 +160,50 @@ let
         } // lib.optionalAttrs (trusted != [ ]) {
           producers = producersFile trusted;
         } else null;
-    } // lib.optionalAttrs (cfg.askAsOwner.door != null) {
+    } // lib.optionalAttrs (cfg.askAsOwner.door != null && rc.review != "machine") {
       # Where the connector takes no App's ask, the flow asks for a late
       # review through the owner's door (autoland/review-ask.nix), as the
       # steward does: its command, run with REPO PR HEAD, and its repos.
-      # Absent with no door: the flow then asks with its own comment.
+      # Absent with no door, and where the machine's own reviewer reviews,
+      # whom the owner's door never asks: the flow then asks with its own
+      # comment.
       review_ask = { inherit (cfg.askAsOwner.door) command repos; };
+    } // lib.optionalAttrs (cfg.reviewer.door != null && rc.review == "machine") {
+      # The machine's own two-pass reviewer has its own ask door (`burrow-reviewer ask`),
+      # isolated from the owner's door and restricted to repos with `review = "machine"`.
+      review_ask = { inherit (cfg.reviewer.door) command repos; };
     } // {
       settings = {
         inherit (rc) train rounds;
+        disputed_p2 = rc.disputedP2;
+        settled_context = cfg.context;
         # The most PRs a train candidate holds, as the steward's `cn train
         # step --size` says it.
         train_size = rc.trainSize;
-        job_login = settings.machineryLogin;
+        job_login = accounts.machinery;
         proof_slots = own.proofSlots or null;
         proof_timeout = minutes cfg.proofTimeoutMinutes;
         job_timeout = minutes cfg.jobTimeoutMinutes;
-        reviewers = lib.optional codex "codex";
-        # Codex's GitHub connector posts the reviews: the ledger's own list.
-        review_authors = ledger.reviewAuthors;
-        # And the protocol they speak, as `cn` is told it (ledger.nix).
-        review_adapter = ledger.reviewAdapter;
+        inherit (review) reviewers;
+        review_authors = review.authors;
+        review_adapter = review.adapter;
+        review_shape = review.shape;
         # The flow's own account: review-settled, the conary/train status and
         # its answers are read only from it.
-        flow_authors = [ stewardLogin ];
+        flow_authors = [ accounts.steward ];
         # Whose sealed judge and major verdicts count: the steward's App and,
         # where there's a machinery App, its bot (which renovate-sweep's jobs
         # and the judge producer post as); without one, the machine user's own
         # GitHub login, one of `people`, as the steward's `ours` reads it.
-        verdict_authors = [ stewardLogin ]
-          ++ (if settings.machineryLogin != null then [ settings.machineryLogin ] else people);
+        verdict_authors = [ accounts.steward ]
+          ++ (if accounts.machinery != null then [ accounts.machinery ] else people);
         # No job engine's commits go to a judge on their own: there are no
         # Codex jobs. One by none of the bots' addresses is someone editing a
         # dependency update.
         judge_engines = [ ];
         bot_emails = [ settings.dependabotEmail ];
         renovate_email = settings.renovateEmail;
-        renovate_login = settings.renovate;
+        renovate_login = accounts.renovate;
         hold_label = cfg.labels.hold;
         # The steward's one priority: its first label, ahead of the rest.
         # It knows no other level, so Conary's own `priority: …` labels are
@@ -198,7 +233,13 @@ let
         };
         hold_stall_after = minutes rc.holdStallAfter;
         train_stall_after = minutes rc.trainStallAfter;
+        renovate_run = config.burrow.updates.renovate.runTimeoutSeconds;
         renovate_sweep = settings.majorKey != null;
+        renovate_lock_wait = let lw = config.burrow.updates.renovate.lockWait; in {
+          event_gap = lib.attrByPath [ "burrow" "events" "handlers" "renovate-sweep" "gap" ] 20 config;
+          inherit (lw) pass asks standing releases;
+          release_gap = lw.releaseGap;
+        };
       } // lib.optionalAttrs (seals ? judge-seal) {
         # The judge's seal key, its sealFile, as the flow's controller alone
         # reads it.
@@ -245,9 +286,9 @@ let
     name = "${lib.toLower repo}.json";
     path = flowFile repo;
   }) cfg.shadow);
-  # What renders the live configs from the base (crates/burrow-flow-files,
-  # render.rs): the settings source, whose role overlay it reads, and each
-  # role-run plugin's role.
+  # What renders the live configs from the base (crates/burrow-conary's
+  # burrow-flow-files, render.rs): the settings source, whose role overlay
+  # it reads, and each role-run plugin's role.
   manifest = pkgs.writeText "autoland-flow-configs.json" (builtins.toJSON {
     settings = settingsSource.file;
     inherit base;
@@ -282,6 +323,7 @@ in
     };
     tmpfiles = lib.optionalAttrs on { ${live}.d = { mode = "0755"; user = renderUnit; group = renderUnit; }; };
     services = lib.optionalAttrs on { ${renderUnit} = {
+      burrow.pipeline.layer = "train";
       description = "autoland: render the flow's configs with each role's live choice";
       wantedBy = [ "multi-user.target" ];
       # No start limit: a few role changes in a row are a few starts, and
@@ -298,6 +340,7 @@ in
       };
     }; };
     paths = lib.optionalAttrs on { ${renderUnit} = {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig.PathChanged = [ rolesFile ];
     }; };
@@ -309,6 +352,7 @@ in
     again = seals ? major-seal;
   in {
     paths = lib.optionalAttrs again { ${keysAgain} = {
+      burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig = { PathChanged = [ seals.major-seal ]; Unit = "${keysAgain}.service"; };
     }; };
@@ -317,6 +361,7 @@ in
       # on the new key: conaryd's and the shadow's, which read it at each
       # pass anyway. Nothing when it isn't up: its start takes the key.
       ${keysAgain} = {
+        burrow.pipeline.layer = "train";
         description = "autoland: the flow's seal keys, taken again for renovate-sweep's new one";
         serviceConfig = {
           Type = "oneshot";
@@ -324,6 +369,7 @@ in
         };
       };
     } // lib.optionalAttrs (seals != { }) { ${keysUnit} = {
+      burrow.pipeline.layer = "train";
       description = "autoland: the flow's seal keys, for its controller alone";
       wantedBy = [ "multi-user.target" ];
       # renovate-sweep's key made, if it has none, before it's taken.

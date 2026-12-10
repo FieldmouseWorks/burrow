@@ -2,6 +2,10 @@
 //! Actions' token for one, or gh's own), the proxy and the host. burrow's
 //! programs that talk to GitHub share it; with the `fake` feature, their
 //! tests get a GitHub that answers from a script.
+//!
+//! door.rs is the door on a repo's issues that the programs answering an
+//! issue themselves (the probe, the settings and engines doors, the
+//! ledger's undo) share.
 
 use std::{fmt, thread, time::Duration};
 
@@ -520,6 +524,7 @@ pub fn encode(value: &str) -> String {
 }
 
 pub mod deferred;
+pub mod door;
 
 mod transport;
 pub use transport::{Gh, parse};

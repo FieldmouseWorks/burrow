@@ -299,8 +299,10 @@ pub struct JobRow {
     /// What `proj state` says.
     pub state: String,
     /// What a parked job waits for, as its park says: its repository to be
-    /// allowed, the inbox pass, a drain slot or a sorting slot.
-    /// Since version 3.
+    /// allowed, its repository's pause to lift, the pipeline's level to
+    /// reach its layer, the settings to be read, the inbox pass, a drain
+    /// slot or a sorting slot; "nothing it names" for a park from before it
+    /// said, which no look ends. Since version 3.
     #[serde(default)]
     pub parked_for: Option<String>,
     /// Its sandbox, with --vm.
@@ -511,17 +513,16 @@ pub(crate) fn row(job: &Job, view: View) -> JobRow {
     }
     JobRow {
         id: job.id.to_owned(),
-        parked_for: waits.iter().find_map(|w| match w {
-            Wait::Policy(what) => what.clone(),
-            _ => None,
-        }),
+        parked_for: (stage == crate::record::Stage::Parked)
+            .then(|| waits.first().map(Wait::says))
+            .flatten(),
         vm: lines(&job.file(JobFile::Agent)),
         apps: lines(&job.file(JobFile::App)),
-        demoted: demoted(job.cfg, &job.dir),
+        demoted: demoted(job),
         waiting_in_line: waits
             .iter()
             .filter_map(|w| match w {
-                Wait::Line { what, .. } => Some(what.clone()),
+                Wait::Slot(crate::wait::Kind::Heavy(what)) => Some(what.clone()),
                 _ => None,
             })
             .collect(),
@@ -558,10 +559,7 @@ pub(crate) fn job_slot(
             ..held(kind, name, SlotState::Starting, mtime(&job.dir), at)
         };
     };
-    let asked = record
-        .wait
-        .iter()
-        .any(|w| matches!(w, Wait::Ask | Wait::Owner));
+    let asked = record.wait.iter().any(|w| matches!(w, Wait::Answer(_)));
     let since_await = facts
         .awaits
         .iter()
@@ -578,7 +576,7 @@ pub(crate) fn job_slot(
     Slot {
         holder: Some(Holder {
             job: Some(id.to_owned()),
-            project: read(&job.file(JobFile::Project)).filter(|p| !p.is_empty()),
+            project: Some(crate::pick::project(&job)).filter(|p| !p.is_empty()),
             issue: facts.link.clone().or(issue),
             role: read(&job.file(JobFile::Role)).filter(|r| !r.is_empty()),
             class: None,
@@ -612,7 +610,7 @@ pub(crate) fn held(
 
 /// Latest engine and installation readings and their holds.
 fn meters(cfg: &Config, at: i64) -> Vec<Meter> {
-    use burrow_usage_reset::meter::{FRESH, Snapshot as Read, Span};
+    use burrow_settings::meter::{FRESH, Snapshot as Read, Span};
     use std::collections::BTreeSet;
     let holds = usage::all_out(cfg);
     let mut engines = BTreeSet::new();

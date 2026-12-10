@@ -91,40 +91,42 @@ if (cd "$d" && GATE_OUT=$tmp/out flake-gate); then fail "ran another ref's gate 
 # A gate step that runs the gate's own files (its TOOLS) runs them as the
 # workflow's commit has them: this repo's own, or the named repo's at the
 # ref it names.
-tools_wf() { shared '          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check' '          bash "$TOOLS/gate.sh"'; }
-gate_file() { mkdir -p "$1/.github/flake-check" && printf 'echo "%s $PWD" >> "$GATE_OUT"\n' "$2" > "$1/.github/flake-check/gate.sh"; }
+tools_wf() { shared '          TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check' '          bash "$TOOLS/run.sh" run'; }
+run_file() { mkdir -p "$1/.github/flake-check" && printf 'echo "%s $* $PWD" >> "$GATE_OUT"\n' "$2" > "$1/.github/flake-check/run.sh"; }
 d=$(repo "$(caller ./.github/workflows/flake-check.yml)" "$(tools_wf)")
-gate_file "$d" local && git -C "$d" add . && git -C "$d" commit -qm tools
+run_file "$d" local && git -C "$d" add . && git -C "$d" commit -qm tools
 (cd "$d" && GATE_OUT=$tmp/out flake-gate) || fail "a gate that runs its files failed"
-[ "$(tail -n 1 "$tmp/out")" = "local $d" ] || fail "ran its files as $(cat "$tmp/out")"
+[ "$(tail -n 1 "$tmp/out")" = "local run $d" ] || fail "ran its files as $(cat "$tmp/out")"
 (cd "$d" && flake-gate --print) > "$tmp/print"
 grep -qx "env: TOOLS=$d/.github/flake-check" "$tmp/print" || fail "printed its files' place as $(grep TOOLS "$tmp/print")"
 tools=$(mktemp -d "$tmp/tools.XXXXXX")
 mkdir -p "$tools/.github/workflows"
 tools_wf > "$tools/.github/workflows/flake-check.yml"
-gate_file "$tools" v1
+run_file "$tools" v1
 git -C "$tools" init -q && git -C "$tools" add . && git -C "$tools" commit -qm v1 && git -C "$tools" tag v1
-gate_file "$tools" v2
+run_file "$tools" v2
 git -C "$tools" commit -qam v2
 git config --global url."file://$tools".insteadOf https://github.com/o/tools
 d=$(repo "$(caller o/tools/.github/workflows/flake-check.yml@v1)")
 (cd "$d" && GATE_OUT=$tmp/out flake-gate) || fail "a named workflow that runs its files failed"
-[ "$(tail -n 1 "$tmp/out")" = "v1 $d" ] || fail "ran v1's files as $(cat "$tmp/out")"
+[ "$(tail -n 1 "$tmp/out")" = "v1 run $d" ] || fail "ran v1's files as $(cat "$tmp/out")"
 
 # The runner is delivered from the pinned workflow commit's flake via Nix,
-# never from the caller's checkout or compiler.nix.
+# never from the caller's checkout, compiler.nix, or deleted gate.sh.
 [ ! -e "$burrow/.github/flake-check/compiler.nix" ] || fail "compiler.nix still exists"
+[ ! -e "$burrow/.github/flake-check/gate.sh" ] || fail "gate.sh still exists"
 [ -z "${FLAKE_CHECK_RUNNER-}" ] || [ -x "$FLAKE_CHECK_RUNNER/bin/burrow-flake-check" ] || fail "FLAKE_CHECK_RUNNER has no burrow-flake-check binary"
 printf '{ # pinned workflow flake\n}\n' > "$tools/flake.nix"
 printf '{ }\n' > "$tools/flake.lock"
 mkdir -p "$tools/lib" "$tools/crates/burrow-flake-check/src"
 printf '# pinned lib\n' > "$tools/lib/project.nix"
 printf 'fn main() {}\n' > "$tools/crates/burrow-flake-check/src/main.rs"
-cp "$burrow/.github/flake-check/gate.sh" "$burrow/.github/flake-check/run.sh" "$tools/.github/flake-check/"
+cp "$burrow/.github/flake-check/run.sh" "$tools/.github/flake-check/"
 # Stand in for `nix build` to verify the exact invocation and that the pinned
-# workflow commit's flake (never the caller's) is built and rooted.
+# workflow commit's flake (never the caller's) is built and rooted, and all
+# subcommand arguments are forwarded to `burrow-flake-check`.
 mkdir -p "$tmp/fake-runner/bin" "$tmp/bootstrap-bin"
-printf '#!%s\nprintf "nix runner %%s\\n" "$1"\n' "$(command -v bash)" > "$tmp/fake-runner/bin/burrow-flake-check"
+printf '#!%s\nprintf "nix runner %%s\\n" "$*"\n' "$(command -v bash)" > "$tmp/fake-runner/bin/burrow-flake-check"
 chmod +x "$tmp/fake-runner/bin/burrow-flake-check"
 printf '#!%s\n' "$(command -v bash)" > "$tmp/bootstrap-bin/nix"
 cat >> "$tmp/bootstrap-bin/nix" <<'NIX_STUB'
@@ -150,7 +152,7 @@ git -C "$tools" add . && git -C "$tools" commit -qm rust && git -C "$tools" tag 
 d=$(repo "$(caller o/tools/.github/workflows/flake-check.yml@rust)")
 printf '{ # caller flake\n}\n' > "$d/flake.nix"
 (cd "$d" && FAKE_RUNNER="$tmp/fake-runner" GATE_OUT=$tmp/out flake-gate) > "$tmp/rust" || fail "the pinned Nix runner wasn't built"
-grep -qx 'nix runner gate' "$tmp/rust" || fail "ran another runner: $(cat "$tmp/rust")"
+grep -qx 'nix runner run' "$tmp/rust" || fail "ran another runner: $(cat "$tmp/rust")"
 
 # What it can't run as GitHub would, it refuses, and runs nothing.
 refused() {
@@ -170,7 +172,7 @@ refused "$(repo "$(caller ./.github/workflows/flake-check.yml)" "$(shared '     
 refused "$(repo "$(caller ./.github/workflows/flake-check.yml)" "$(shared | sed 's/shell: bash/shell: sh/')")" \
   "a step that isn't bash" "isn't shell: bash"
 refused "$(repo "$(caller ./.github/workflows/flake-check.yml)" "$(tools_wf)")" \
-  "a gate whose files aren't there" "there's no .github/flake-check/gate.sh beside it"
+  "a gate whose files aren't there" "there's no .github/flake-check/run.sh beside it"
 refused "$(repo "$(printf 'jobs:\n  one:\n    uses: %s\n  two:\n    uses: %s\n' \
   ./.github/workflows/flake-check.yml ./.github/workflows/flake-check.yml)" "$(shared)")" \
   "two gates, neither of them check" "several and none of them named check"
@@ -184,7 +186,8 @@ d=$(repo "$(caller ./.github/workflows/flake-check.yml '    with: { eval-apart: 
 (cd "$d" && GATE_OUT=$tmp/out flake-gate) || fail "check's gate of two failed"
 [ "$(cat "$tmp/out")" = "true||false|$d" ] || fail "ran another call's gate: $(cat "$tmp/out")"
 
-# burrow's own: CI's inputs, and the shared workflow's gate step as it is.
+# burrow's own: CI's inputs, and the shared workflow's single-job gate step
+# (`burrow-flake-check run`: plan + build + join).
 d=$(mktemp -d "$tmp/burrow.XXXXXX")
 cp -r "$burrow/.github" "$d/"
 mkdir "$d/crates"
@@ -196,19 +199,15 @@ yq '.jobs.check.steps[] | select(.id == "gate") | .run' "$d/.github/workflows/fl
 diff <(grep -vE '^(workflow|env): ' "$tmp/print") "$tmp/step" || fail "flake-gate runs another script than CI's gate step"
 # Its files, from the checkout the workflow came from.
 grep -qx "env: TOOLS=$d/.github/flake-check" "$tmp/print" || fail "burrow's gate runs its files from $(grep TOOLS "$tmp/print")"
-[ -f "$d/.github/flake-check/gate.sh" ] && [ -f "$d/crates/burrow-flake-check/src/plan.rs" ] || fail "burrow's gate has no files to run"
-# The whole flake at once holds 6-7G until its last build ends, beside every
-# other job on remi; one output at a time holds a fraction of that.
-grep -qx 'env: APART=true' "$tmp/print" || fail "burrow's gate evaluates the whole flake at once: $(head -3 "$tmp/print")"
+[ -f "$d/.github/flake-check/run.sh" ] && [ -f "$d/crates/burrow-flake-check/src/plan.rs" ] || fail "burrow's gate has no files to run"
+# Stage 2 single-job mode runs `burrow-flake-check run` (plan + build + join).
+grep -q 'run.sh" run' "$tmp/print" || fail "burrow's gate does not invoke run.sh run: $(cat "$tmp/print")"
 # It skips no check: the train counts no result that skipped one, and the
 # agents test, which needs nested KVM, is a proof, not a check.
 grep -qx 'env: SKIP=' "$tmp/print" || fail "burrow's gate skips $(grep SKIP "$tmp/print")"
-# CI splits it across legs; here it runs whole, every leg's share at once.
-grep -qE 'legs: ([2-9]|[1-9][0-9]+)$' "$d/.github/workflows/flake.yml" || fail "burrow's CI runs its gate in one leg"
-for leg in LEGS LEG; do
-  grep -qx "env: $leg=1" "$tmp/print" || fail "flake-gate runs one leg of several: $(grep LEG "$tmp/print")"
-done
-# No build store on a desk: its variable is empty, as GitHub gives it
+# No build store on a desk: its variables are empty, as GitHub gives them
 # unset.
 grep -qx "env: BUILDS=" "$tmp/print" || fail "flake-gate names a build store: $(grep BUILDS "$tmp/print")"
+grep -qx "env: BUILDS_SUBSTITUTER=" "$tmp/print" || fail "flake-gate names a substituter: $(grep BUILDS_SUBSTITUTER "$tmp/print")"
+grep -qx "env: BURROW_BUILDS_PUBLIC_KEY=" "$tmp/print" || fail "flake-gate names a build store key: $(grep BURROW_BUILDS_PUBLIC_KEY "$tmp/print")"
 echo "flake-gate: ok"

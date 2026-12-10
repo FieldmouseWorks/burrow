@@ -35,13 +35,14 @@ in pkgs.testers.runNixOSTest {
   # switch-to-configuration with an overlay.
   node.pkgsReadOnly = false;
   nodes.machine = { config, lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.updates ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; }) ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.updates ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; }) ];
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.claude.package = pkgs.hello;
     burrow.events = { host = "example.org"; secretFile = "/run/secrets/webhook"; };
     burrow.autoland = {
       enable = true;
       owners = [ "sam" ];
-      authors = [ "sam" ];
+      authors = [ { login = "sam"; id = 1; } ];
       app = { id = 123456; accountId = 123457; slug = "sams-steward"; keyFile = "/run/secrets/steward"; };
       pipelineRepos = [ "sam/box" ];
     };
@@ -53,12 +54,13 @@ in pkgs.testers.runNixOSTest {
     burrow.updates = { enable = true; origin = "https://github.com/sam/box"; };
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       inherit gh;
-      inbox = { enable = true; authors = [ { login = "sam"; id = 1; } ]; };
+      inbox = { enable = true; };
     };
     burrow.settings = {
       allowed = [ "sam/code" "sam/box" ];
-      door = { enable = true; repo = "sam/box"; authors = [ { login = "sam"; id = 1; } ]; inherit gh; };
+      door = { enable = true; repo = "sam/box"; inherit gh; };
     };
     environment.etc."settings-tracked".source = config.burrow.settings.file;
     environment.systemPackages = [ self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings ];
@@ -77,7 +79,7 @@ in pkgs.testers.runNixOSTest {
     machine.fail("burrow-settings /etc/settings-tracked allows sam/new")
     machine.succeed("touch /var/lib/settings-fixture/pause /var/lib/settings-fixture/limited")
     machine.succeed("systemctl start burrow-settings-door.service")
-    machine.succeed("test $(systemctl show -P Result burrow-settings-door.service) = success; test -s /var/lib/burrow/settings-door/wake.json")
+    machine.succeed("test $(systemctl show -P Result burrow-settings-door.service) = success; test -s /var/lib/burrow/settings-door-wake/wake.json")
     machine.succeed("burrow-settings /etc/settings-tracked allows sam/code")
     machine.succeed("rm /var/lib/settings-fixture/limited")
     machine.wait_until_fails("burrow-settings /etc/settings-tracked allows sam/code", timeout=90)

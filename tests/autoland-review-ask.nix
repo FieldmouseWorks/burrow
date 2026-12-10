@@ -1,4 +1,4 @@
-# The owner's door's broker (autoland/review-ask.nix, crates/burrow-review-ask
+# The owner's door's broker (autoland/review-ask.nix, crates/burrow-fix/src/review_ask.rs
 # broker.rs), for real, with the flow's controller of its own
 # (burrow.ledger.controllerUser), as conaryd runs it in a repo the door asks
 # in (burrow#1379):
@@ -51,14 +51,14 @@ pkgs.testers.runNixOSTest {
   name = "autoland-review-ask";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     config = {
       burrow.ledger = {
         enable = true;
         package = cn;
         owners = [ "acme" ];
         anchorRepo = repo;
-        reviewers = [ "acme-steward[bot]" ];
+        reviewers = [ { login = "acme-steward[bot]"; id = 2; } ];
         controllerUser = "conary-flow";
       };
       burrow.events = {
@@ -79,7 +79,7 @@ pkgs.testers.runNixOSTest {
       burrow.autoland = {
         enable = true;
         owners = [ "acme" ];
-        authors = [ "acme" ];
+        authors = [ { login = "acme"; id = 1; } ];
         app = { id = 1; accountId = 2; slug = "acme-steward"; keyFile = "/run/keys/steward.pem"; };
         shadow = [ repo ];
         askAsOwner.repos = [ repo ];

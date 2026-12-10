@@ -1,5 +1,5 @@
 # Every name an owner's list (burrow.agents.engines.NAME.capabilities) can
-# hold, as crates/burrow-grants names them, for the VM tests that approve
+# hold, as crates/burrow-settings/src/grants.rs names them, for the VM tests that approve
 # them (../agents-plugins.nix, ../../lib/engine-conformance.nix).
 {
   # What a plugin can be granted.

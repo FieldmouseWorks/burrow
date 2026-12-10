@@ -92,6 +92,30 @@ let
       sleep 0.5
     done
   '';
+  # Closed as its window would be (`Browser.close` over CDP), so Chromium
+  # flushes cookies held in memory before exiting; a SIGTERM skips that flush.
+  close = pkgs.writeShellScript "${account}-close" ''
+    set -euo pipefail
+    [ -n "''${MAINPID:-}" ] && [[ "$MAINPID" =~ ^[0-9]+$ ]] || {
+      echo "${account}-close: MAINPID isn't a process ID" >&2
+      exit 2
+    }
+    version=$(${lib.getExe pkgs.curl} -fsS --max-time 5 --max-filesize 65536 \
+      "http://127.0.0.1:${toString cfg.cdpPort}/json/version" 2>/dev/null) || exit 0
+    ws=$(printf '%s' "$version" | ${lib.getExe pkgs.jq} -er '.webSocketDebuggerUrl // empty')
+    [[ "$ws" == "ws://127.0.0.1:${toString cfg.cdpPort}/"* || "$ws" == "ws://localhost:${toString cfg.cdpPort}/"* ]] || {
+      echo "${account}-close: DevTools' WebSocket isn't on port ${toString cfg.cdpPort}" >&2
+      exit 1
+    }
+    printf '{"id":1,"method":"Browser.close"}\n' \
+      | ${pkgs.coreutils}/bin/timeout 5 ${lib.getExe pkgs.websocat} -n1 -t "$ws" >/dev/null
+    for _ in $(${pkgs.coreutils}/bin/seq 1 200); do
+      [ ! -e "/proc/$MAINPID" ] && exit 0
+      ${pkgs.coreutils}/bin/sleep 0.1
+    done
+    echo "${account}-close: the browser was still up 20s after Browser.close" >&2
+    exit 1
+  '';
   # Each piece runs as the browser's user, sees no /home, and writes only its
   # state and runtime dirs. Chromium's own sandbox needs user namespaces, so
   # those stay allowed.
@@ -217,6 +241,7 @@ in
       # The screen: an X server whose VNC is a socket only its user opens. No
       # TCP, no abstract socket; its X socket is in its private /tmp.
       "${account}-display" = {
+        burrow.pipeline.layer = "essential";
         description = "The browser's screen";
         wantedBy = [ "multi-user.target" ];
         # Everything else runs on the screen, so it all stops with the rules.
@@ -238,6 +263,7 @@ in
 
       # Every window full screen, and still so when the viewer resizes it.
       "${account}-wm" = onDisplay // {
+        burrow.pipeline.layer = "essential";
         description = "The browser's window manager";
         serviceConfig = confined // {
           ExecStart = "${pkgs.matchbox}/bin/matchbox-window-manager -use_titlebar no";
@@ -245,6 +271,7 @@ in
       };
 
       "${account}" = onDisplay // {
+        burrow.pipeline.layer = "essential";
         description = "The signed-in browser";
         environment = onDisplay.environment // { HOME = stateDir; };
         serviceConfig = confined // {
@@ -252,7 +279,7 @@ in
           StateDirectoryMode = "0700";
           # Closed as its window would be, so it writes its cookies first. As
           # burrow.user: the only one its DevTools port answers.
-          ExecStop = "+${pkgs.util-linux}/bin/runuser -u ${user} -- ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-browser-close}/bin/burrow-browser-close ${toString cfg.cdpPort}";
+          ExecStop = "+${pkgs.util-linux}/bin/runuser -u ${user} -- ${close}";
           # Started once Claude can drive it, so whatever waits on the unit
           # (a restart, a switch, a boot) waits for that. A loaded machine can
           # take minutes; past this it's restarted.
@@ -285,6 +312,7 @@ in
 
       # noVNC and the WebSocket it talks to the screen through.
       "${account}-viewer" = {
+        burrow.pipeline.layer = "essential";
         description = "The owner's view of the browser (noVNC)";
         # It asks for no password, so a page of any other site in the owner's
         # browser mustn't get to open its WebSocket.
@@ -311,6 +339,7 @@ in
     # where the firewall trusts an interface or opens the port more widely.
     networking.firewall.interfaces = lib.genAttrs cfg.viewer.interfaces (_: { allowedTCPPorts = [ cfg.viewer.port ]; });
     systemd.services."${account}-guard" = lib.mkIf (!nft) {
+      burrow.pipeline.layer = "essential";
       description = "Keep everyone but ${user} off the browser's ports";
       wantedBy = [ "multi-user.target" ];
       # A change replaces the table in place; a restart would open a gap.

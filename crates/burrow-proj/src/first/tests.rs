@@ -106,9 +106,7 @@ fn a_first_jobs_own_pr_is_labelled_first_when_it_awaits_it() {
         let job = job(&cfg, if how == "first" { "first" } else { "normal" });
         match how {
             "pipeline" => fs::write(job.dir.join("pipeline"), "").unwrap(),
-            "unstick" => crate::record::mark(&job, crate::record::Marker::Unstick)
-                .put("")
-                .unwrap(),
+            "unstick" => crate::job::Schedule::set_unstick(&job).unwrap(),
             _ => {}
         }
         fs::write(d.path().join("authored"), "").unwrap();

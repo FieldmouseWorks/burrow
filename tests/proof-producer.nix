@@ -4,8 +4,9 @@
 # as a user systemd makes for it, which sees only its run's folder as the
 # producer lays it out (producer.rs, `lay`), reads its copy of the repo
 # though it's another user's, and whose exit the unit keeps: 0 and 1 are a
-# pass and a fail, anything else (a run killed, a tree that isn't the
-# head's) no verdict, the unit gone. A build proves its derivation with the
+# pass and a fail, 2 the worker's word that the machine failed (a tree
+# that isn't the head's, a command killed), kept too, and a worker killed
+# no verdict, the unit gone. A build proves its derivation with the
 # machine's nix. One run can't reach another's processes or folder, nor the
 # mirrors or the producer's key; only the producer starts and stops runs,
 # and nothing else; and its runs end with it. The crate's tests
@@ -43,13 +44,13 @@ pkgs.testers.runNixOSTest {
   name = "proof-producer";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.autoland self.nixosModules.ledger self.nixosModules.github ];
     burrow.ledger = {
       enable = true;
       package = cn;
       owners = [ "acme" ];
       anchorRepo = "acme/ledger";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       controllerUser = "conary-flow";
     };
     burrow.events.enable = lib.mkForce false;
@@ -90,14 +91,14 @@ pkgs.testers.runNixOSTest {
         return f"${state}/runs/{id}"
 
     def shown(id):
-        out = machine.succeed(f"systemctl show -p ActiveState,SubState,Result,ExecMainCode,ExecMainStatus {unit(id)}")
+        out = machine.succeed(f"systemctl show -p LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus {unit(id)}")
         return dict(l.split("=", 1) for l in out.splitlines())
 
     # The worker's exit, as the producer reads it (producer.rs, `ended`):
     # only one systemd kept as the unit's success.
     def verdict(id):
         s = shown(id)
-        if (s["ActiveState"], s["SubState"], s["Result"], s["ExecMainCode"]) == ("active", "exited", "success", "1"):
+        if (s["LoadState"], s["ActiveState"], s["SubState"], s["Result"], s["ExecMainCode"]) == ("loaded", "active", "exited", "success", "1"):
             return int(s["ExecMainStatus"])
         return None
 
@@ -171,12 +172,24 @@ pkgs.testers.runNixOSTest {
         assert run("a2", {"Run": ["bash", "-c", "exit 3"]}) == 1, printed("a2")
         stop("a2")
 
-    with subtest("a run killed, or a tree that isn't the head's, is no verdict, and its unit goes"):
-        assert run("a3", {"Run": ["bash", "-c", "kill -9 $$"]}) is None, shown("a3")
-        assert run("a4", {"Run": ["true"]}, tree="0" * 40) is None, shown("a4")
-        for id in ["a3", "a4"]:
-            machine.wait_until_fails(f"systemctl list-units --all --plain --no-legend {unit(id)} | grep -q .", timeout=30)
-            stop(id)
+    with subtest("a worker killed keeps no exit, and its unit goes"):
+        # The command's parent is the worker itself (`enter` execs it).
+        assert run("a3", {"Run": ["bash", "-c", "kill -9 $PPID; sleep 30"]}) is None, shown("a3")
+        machine.wait_until_fails(f"systemctl list-units --all --plain --no-legend {unit('a3')} | grep -q .", timeout=30)
+        stop("a3")
+
+    with subtest("a command killed is the machine failing: its worker says so, and its unit keeps that"):
+        assert run("a6", {"Run": ["bash", "-c", "kill -9 $$"]}) == 2, shown("a6")
+        assert "the machine failing, not a verdict" in printed("a6"), printed("a6")
+        stop("a6")
+
+    with subtest("a worker that says the machine failed is no verdict, and its unit keeps that, with why in its log"):
+        # A tree that isn't the head's: the worker's own exit 2, kept
+        # until the producer stops the unit.
+        assert run("a4", {"Run": ["true"]}, tree="0" * 40) == 2, shown("a4")
+        assert "isn't in the mirror with tree" in printed("a4"), printed("a4")
+        stop("a4")
+        machine.wait_until_fails(f"systemctl list-units --all --plain --no-legend {unit('a4')} | grep -q .", timeout=30)
 
     with subtest("a build proves its derivation, from its copy of the repo, with the machine's nix"):
         assert run("b1", {"Build": "checks.x86_64-linux.ok"}) == 0, printed("b1")
@@ -199,6 +212,10 @@ pkgs.testers.runNixOSTest {
             "! test -e ${state}/records",
             f"! touch {folder('c2')}/forged",
             "! cat /run/credentials/autoland-proof.service/proof-key",
+            "! test -r /var/lib/burrow-eval",
+            "! test -w /var/lib/burrow-eval",
+            "test -S /run/burrow-eval/reserve.sock",
+            "! rm -f /run/burrow-eval/reserve.sock",
             f"test -r {folder('c2')}/repo.git/HEAD",
         ])]}) == 0, printed("c2")
         stop("c2")

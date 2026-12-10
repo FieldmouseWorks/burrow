@@ -26,11 +26,15 @@ let
   '';
 in
 {
-  imports = [ self.nixosModules.default ./host.nix ];
+  imports = [ (import ../pipeline-on.nix { }) self.nixosModules.default ./host.nix ];
   burrow = {
-    claude.enable = true;
+    # proj runs its jobs' `claude` from here (via proj.claude.enable) while
+    # keeping burrow.claude off so it does not bring Anthropic's two engines and
+    # their four guests into every host here (a Claude conformance test declares
+    # its own).
     claude.package = caller;
     proj.enable = true;
+    proj.claude.enable = true;
     proj.gh = gh;
     probe.repo = "o/machine";
     cpu.enable = true;
@@ -48,7 +52,7 @@ in
 
   programs.git.enable = true;
   environment.systemPackages = [
-    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin
+    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings
     pkgs.socat
   ];
   boot.kernelModules = [ "vhost_vsock" ];

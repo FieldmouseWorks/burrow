@@ -376,7 +376,12 @@ impl Pass<'_> {
             .clone()
             .filter(|m| !m.is_empty() && !self.inbox.vm)
             .filter(|_| issue["user"]["type"] == "Bot");
-        let new = New {
+        let role = if self.inbox.planning {
+            "planner"
+        } else {
+            "triage"
+        };
+        let mut new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             unstick: self.lane(issue),
             task_source: (self.inbox.planning && input.len() > crate::planning::MAX_INPUT)
@@ -387,17 +392,18 @@ impl Pass<'_> {
             kicks: vec!["proj-inbox".into()],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
-            role: Some(
-                if self.inbox.planning {
-                    "planner"
-                } else {
-                    "triage"
-                }
-                .into(),
-            ),
+            role: Some(role.into()),
+            join: true,
             ..New::default()
         };
-        start_job(self.cfg, &new, &self.project[repo], &task).map(|id| (id, input, seen))
+        // Its key binds the whole start: what it's handed (what its record
+        // keeps, and [`Pass::verdicts`] judges its answer by), its labels,
+        // and how it's routed and scheduled.
+        let project = &self.project[repo];
+        let key = super::job_keys::job_key(role, repo, &n, &new, project, &task);
+        new.key = Some(key.clone());
+        super::job_keys::supersede(self.cfg, role, repo, &n, &key)?;
+        start_job(self.cfg, &new, project, &task).map(|id| (id, input, seen))
     }
 
     /// Each of the repo's sorting jobs that has ended, carried out: its
@@ -407,6 +413,7 @@ impl Pass<'_> {
     /// sorted again as it stands. The issues whose verdicts were carried
     /// out, which the rest of this pass leaves be: its list of them is from
     /// before.
+    #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
     pub(super) fn verdicts(
         &mut self,
         repo: &str,
@@ -759,5 +766,8 @@ pub(super) enum Step {
 ///   it once its problem clears, with a job of its own on it where there is
 ///   one. A second job would only redo the first's work.
 pub(super) fn notice(issue: &Value) -> bool {
-    crate::question::is_notice(issue) || issue["body"].as_str().is_some_and(burrow_notify::handled)
+    crate::question::is_notice(issue)
+        || issue["body"]
+            .as_str()
+            .is_some_and(burrow_health::notify::handled)
 }

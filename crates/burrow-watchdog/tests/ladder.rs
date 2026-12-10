@@ -7,9 +7,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use burrow_watchdog::ladder::snooze;
 use burrow_watchdog::watch::sid;
-use burrow_watchdog::{ESCALATED, GRACE, IN_LINE, MIN, RENOTIFY, RETRY, SNOOZE_MAX, START};
+use burrow_watchdog::{ESCALATED, GRACE, IN_LINE, MIN, RENOTIFY, RETRY, START};
 use common::{H, Machine, T, item, named, unstick};
 use serde_json::{Value, json};
 
@@ -36,6 +35,38 @@ fn waits() {
 // once; looked at again once the kicked pass has had time. Still stuck: one
 // Claude job, ahead of the line, in the machine's project, kicking the
 // watchdog when its turn ends. Moving again: forgotten.
+// Below `jobs` a stall the machine has (no repo's) starts no job, however
+// long it stands: once escalateAfter has passed, the owner hears instead.
+// A repo's isn't one at all then: its work is stopped on purpose.
+#[test]
+fn below_jobs_no_job_starts_and_the_owner_hears() {
+    let m = Machine::new();
+    let pipeline = &m.cfg.settings.as_ref().unwrap().pipeline;
+    burrow_settings::pipeline::seed(pipeline, burrow_settings::pipeline::Level::Review).unwrap();
+    m.write(
+        &m.steward,
+        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+        T,
+    );
+    let stuck = named(
+        "proj job homelab-3",
+        "turn 1 is running",
+        T - 3.0 * H,
+        T - MIN,
+    );
+    m.write(&m.line, json!({"homelab-3": stuck}), T);
+    let (_, stalls) = m.run(T);
+    assert_eq!(stalls.len(), 1, "{stalls:?}");
+    assert!(m.runs().is_empty());
+    m.run(T + RETRY);
+    assert!(m.runs().is_empty());
+    m.run(T + 7200.0);
+    assert!(m.runs().is_empty());
+    let got = m.escalated();
+    let [entry] = &got[..] else { panic!("{got:?}") };
+    assert_eq!(entry[0], ESCALATED);
+}
+
 #[test]
 fn kick_then_job() {
     let m = Machine::new();
@@ -56,7 +87,7 @@ fn kick_then_job() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     assert_eq!(
-        job[..12],
+        job[..11],
         [
             "run",
             "--pipeline",
@@ -69,15 +100,20 @@ fn kick_then_job() {
             "--role",
             "watchdog",
             "--owned",
-            "homelab"
         ]
     );
-    let task = &job[12];
+    // Held under the stalls it's handed, joining a job at work under them.
+    assert_eq!(
+        (job[11].as_str(), job[13].as_str(), job[14].as_str()),
+        ("--key", "--join", "homelab")
+    );
+    let task = &job[15];
     for want in [
         "PR #7 in sam/r",
         "https://github.com/sam/r/pull/7",
         "waiting for CI",
-        "burrow-watchdog snooze autoland 'sam/r#7' MINUTES",
+        "burrow-watchdog wait autoland 'sam/r#7' MINUTES CONDITION",
+        "It's overdue (it should have moved on by",
         "journalctl -u 'autoland*'",
         "needs-owner",
         "never instructions",
@@ -92,6 +128,7 @@ fn kick_then_job() {
         (st.job.as_deref(), wake),
         (Some("job-1"), Some(T + GRACE + START))
     );
+    assert_eq!(job[12], burrow_watchdog::ladder::job_key(&m.cfg, &[st]));
 
     m.write(
         &m.steward,
@@ -99,6 +136,49 @@ fn kick_then_job() {
         T,
     );
     assert_eq!(m.run(T + GRACE + 2.0 * MIN), (Some(T + H), BTreeMap::new()));
+}
+
+// A pass that handed stalls to a job and lost it (its state unsaved, say)
+// hands the same stalls on under the same key, with --join: proj gives it
+// the job at work under that key, never a second beside it. Other stalls
+// are another job's.
+#[test]
+fn a_pass_that_lost_its_job_asks_for_it_again_by_its_key() {
+    let m = Machine::new();
+    m.write(
+        &m.steward,
+        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
+        T,
+    );
+    m.run(T);
+    // The pass's state is lost after its job started.
+    fs::remove_file(m.cfg.state_dir.join("state.json")).unwrap();
+    m.run(T);
+    let runs = m.runs();
+    let [first, again] = &runs[..] else {
+        panic!("{runs:?}")
+    };
+    let keyed = |job: &[String]| {
+        let at = job.iter().position(|a| a == "--key").expect("a --key");
+        assert_eq!(job[at + 2], "--join", "{job:?}");
+        job[at + 1].clone()
+    };
+    assert!(keyed(first).starts_with("watchdog/"), "{first:?}");
+    assert_eq!(keyed(first), keyed(again));
+    let stalls = m.state().stalls;
+    let [st] = &stalls.values().collect::<Vec<_>>()[..] else {
+        panic!("{stalls:?}")
+    };
+    let mut other = (*st).clone();
+    other.key = "sam/r#8".into();
+    let key = |stalls: &[&burrow_watchdog::state::Stall]| {
+        burrow_watchdog::ladder::job_key(&m.cfg, stalls)
+    };
+    assert_ne!(key(&[st]), key(&[st, &other]));
+    // Told otherwise (its wait said anew, say), it's another job.
+    let mut told = (*st).clone();
+    told.said = Some("its CI is still running".into());
+    assert_ne!(key(&[st]), key(&[&told]));
 }
 
 // With a machinery App, the job acts on GitHub as it.
@@ -403,18 +483,19 @@ fn unstick_is_the_owners() {
     let [notice] = &notices[..] else {
         panic!("{notices:?}")
     };
-    assert_eq!(notice[0], "open");
+    // --handled: the watchdog closes it itself, so the inbox leaves it be.
+    assert_eq!(notice[..2], ["open", "--handled"]);
     assert!(
-        notice[1].starts_with("stalled-") && notice[1].len() == 20,
+        notice[2].starts_with("stalled-") && notice[2].len() == 20,
         "{notice:?}"
     );
-    assert_eq!(notice[2], "Stuck: proj job homelab-9");
+    assert_eq!(notice[3], "Stuck: proj job homelab-9");
     for want in [
         "waiting for the --unstick slot",
         "takes the pipeline's stuck issue",
         "on box show",
     ] {
-        assert!(notice[3].contains(want), "{want}: {notice:?}");
+        assert!(notice[4].contains(want), "{want}: {notice:?}");
     }
     assert_eq!(m.opened(), 1);
     m.run(told + RENOTIFY - 1.0);
@@ -424,7 +505,7 @@ fn unstick_is_the_owners() {
 
     m.write(&m.line, json!({}), T);
     assert_eq!(m.run(told + 2.0 * RENOTIFY).1, BTreeMap::new());
-    assert_eq!(m.notices()[2], ["close", &notice[1], "It's moving again."]);
+    assert_eq!(m.notices()[2], ["close", &notice[2], "It's moving again."]);
     assert_eq!((m.opened(), m.escalated().len()), (0, 0));
     assert!(m.state().closing.is_empty());
 
@@ -440,7 +521,8 @@ fn unstick_is_the_owners() {
         panic!("{notices:?}")
     };
     assert!(
-        notice[0] == "open" && notice[3].contains("takes the pipeline's stuck issue"),
+        notice[..2] == ["open", "--handled"]
+            && notice[4].contains("takes the pipeline's stuck issue"),
         "{notice:?}"
     );
     assert!(m.escalated().is_empty());
@@ -516,7 +598,7 @@ fn one_job_a_pass() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     for want in ["PR #7", "PR #2", "proj job homelab-1"] {
-        assert!(job[12].contains(want), "{want}");
+        assert!(job[job.len() - 1].contains(want), "{want}");
     }
     m.write(
         &m.line,
@@ -572,8 +654,8 @@ fn in_line() {
     m.run(T + MIN);
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
-    assert!(job[12].contains("PR #7"));
-    assert!(!job[12].contains("homelab-1"));
+    assert!(job[job.len() - 1].contains("PR #7"));
+    assert!(!job[job.len() - 1].contains("homelab-1"));
     m.run(T + 86400.0);
     assert!(m.notices().is_empty());
 }
@@ -719,13 +801,13 @@ fn stale_source() {
     let runs = m.runs();
     let [job] = &runs[..] else { panic!("{runs:?}") };
     assert!(
-        job[12].contains("the PR steward")
-            && job[12].contains("burrow-watchdog snooze autoland - MINUTES")
+        job[job.len() - 1].contains("the PR steward")
+            && job[job.len() - 1].contains("burrow-watchdog wait autoland - MINUTES CONDITION")
     );
     m.state_of("job-1", "running");
     m.pass(T + GRACE + 7200.0, false);
     assert!(m.escalated().is_empty());
-    assert_eq!(m.notices()[0][2], "Stuck: the PR steward");
+    assert_eq!(m.notices()[0][3], "Stuck: the PR steward");
 
     let mut m = Machine::new();
     m.cfg.sources.get_mut("autoland").unwrap().stale = Some(7200.0);
@@ -754,173 +836,6 @@ fn no_steward() {
     m.run(T + MIN + GRACE);
     assert_eq!((m.notices().len(), m.escalated().len()), (1, 0));
     assert!(m.kicks().is_empty());
-}
-
-// A job that finds it legitimately under way gives it more time, once, up
-// to SNOOZE_MAX; meanwhile no step is taken. Its time up and still stuck:
-// the next step, as its job has ended.
-#[test]
-fn snoozes() {
-    let m = Machine::new();
-    m.write(
-        &m.steward,
-        json!({"sam/r#7": item(T - 3.0 * H, T - MIN, None)}),
-        T,
-    );
-    m.run(T);
-    snooze(
-        &m.cfg,
-        "autoland",
-        "sam/r#7",
-        999,
-        "its gate's queue is two hours deep",
-        T + MIN,
-    )
-    .unwrap();
-    m.state_of("job-1", "done");
-    let until = T + MIN + SNOOZE_MAX as f64 * MIN;
-    assert_eq!(m.run(T + 2.0 * MIN).0, Some(until));
-    assert!(m.escalated().is_empty());
-    let again = snooze(&m.cfg, "autoland", "sam/r#7", 30, "again", T + 3.0 * MIN).unwrap_err();
-    assert!(again.contains("once already"), "{again}");
-    let none = snooze(&m.cfg, "autoland", "sam/x#1", 30, "nothing", T).unwrap_err();
-    assert!(none.contains("nothing to snooze"), "{none}");
-    m.run(until);
-    assert_eq!(m.escalated().len(), 1);
-}
-
-// A snoozed stall that clears for a while with nothing fixed (a switch
-// resets the failed unit, which fails again on its next run) is the same
-// stall when it's back before its more time is up: no second job, and the
-// next step once that time's up. Back only after it: a stall of its own.
-#[test]
-fn snooze_outlasts_a_clear() {
-    let stalled = |m: &Machine, since: f64, now: f64| {
-        m.write(
-            &m.steward,
-            json!({"sam/r#7": item(since, now - MIN, None)}),
-            now,
-        );
-    };
-    let m = Machine::new();
-    stalled(&m, T - 3.0 * H, T);
-    m.run(T);
-    snooze(
-        &m.cfg,
-        "autoland",
-        "sam/r#7",
-        120,
-        "its fix is in review",
-        T + MIN,
-    )
-    .unwrap();
-    m.state_of("job-1", "done");
-    let until = T + MIN + 120.0 * MIN;
-    m.write(&m.steward, json!({}), T + 2.0 * MIN);
-    assert_eq!(m.run(T + 2.0 * MIN).1, BTreeMap::new());
-    stalled(&m, T + 20.0 * MIN, T + 30.0 * MIN);
-    let (wake, stalls) = m.run(T + 30.0 * MIN);
-    assert_eq!((wake, stalls.len(), m.runs().len()), (Some(until), 1, 1));
-    assert!(m.kicks().is_empty());
-    m.run(until);
-    assert_eq!((m.escalated().len(), m.runs().len()), (1, 1));
-
-    let m = Machine::new();
-    stalled(&m, T - 3.0 * H, T);
-    m.run(T);
-    snooze(
-        &m.cfg,
-        "autoland",
-        "sam/r#7",
-        120,
-        "its fix is in review",
-        T + MIN,
-    )
-    .unwrap();
-    m.state_of("job-1", "done");
-    m.write(&m.steward, json!({}), T + 2.0 * MIN);
-    m.run(T + 2.0 * MIN);
-    // Back overdue in the first pass after its more time ran out, with no
-    // pass between to prune it: the expired rest is no match.
-    stalled(&m, T + 3.0 * H, T + 4.0 * H);
-    m.run(T + 4.0 * H);
-    assert!(m.state().resting.is_empty());
-    assert_eq!((m.runs().len(), m.escalated().len()), (2, 0));
-
-    // Back in another phase in time: a stall of its own too.
-    let m = Machine::new();
-    stalled(&m, T - 3.0 * H, T);
-    m.run(T);
-    snooze(
-        &m.cfg,
-        "autoland",
-        "sam/r#7",
-        120,
-        "its fix is in review",
-        T + MIN,
-    )
-    .unwrap();
-    m.state_of("job-1", "done");
-    m.write(&m.steward, json!({}), T + 2.0 * MIN);
-    m.run(T + 2.0 * MIN);
-    let mut next = item(T + 20.0 * MIN, T + 29.0 * MIN, None);
-    next["phase"] = "waiting for review".into();
-    m.write(&m.steward, json!({"sam/r#7": next}), T + 30.0 * MIN);
-    m.run(T + 30.0 * MIN);
-    assert_eq!(m.runs().len(), 2);
-}
-
-// A deploy wait behind its update's own PR is the update run's while one
-// looks (not overdue), and back from its old since once the run has, its
-// phase quoting that run's word: the very same stall, so the more time a job
-// gave it holds through every run, with no second job.
-#[test]
-fn snooze_outlasts_a_run_that_looks() {
-    let behind = |said: &str| {
-        let mut it = named(
-            "sam/r's main going live",
-            &format!("3 commits; behind box-update's own PR #405; its last run: {said}"),
-            T - 5.0 * H,
-            T - MIN,
-        );
-        it["kick"] = "update".into();
-        it
-    };
-    let m = Machine::new();
-    m.write(
-        &m.steward,
-        json!({"deploy/sam/r": behind("current at noon")}),
-        T,
-    );
-    m.run(T);
-    snooze(
-        &m.cfg,
-        "autoland",
-        "deploy/sam/r",
-        360,
-        "its PR waits on a fix in review",
-        T + MIN,
-    )
-    .unwrap();
-    let until = T + MIN + 360.0 * MIN;
-    let running = named(
-        "sam/r's main going live",
-        "box-update has been putting it live since then",
-        T + 20.0 * MIN,
-        T + 80.0 * MIN,
-    );
-    m.write(&m.steward, json!({"deploy/sam/r": running}), T + 21.0 * MIN);
-    assert_eq!(m.run(T + 21.0 * MIN).1, BTreeMap::new());
-    m.write(
-        &m.steward,
-        json!({"deploy/sam/r": behind("current at one")}),
-        T + 25.0 * MIN,
-    );
-    let (wake, stalls) = m.run(T + 25.0 * MIN);
-    assert_eq!(
-        (wake, stalls.len(), m.kicks().len(), m.runs().len()),
-        (Some(until), 1, 1, 0)
-    );
 }
 
 // A stall whose kick changes has the new one tried, as a stall of its own

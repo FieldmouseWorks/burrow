@@ -39,7 +39,9 @@
 //!                             (a key a started job has is refused)
 //! proj run --key KEY --join PROJECT "task"  one job at work a key: while
 //!                             the key's job is at work, the run joins it
-//!                             (says its id, starts nothing); once it has
+//!                             (says its id, starts nothing) if that job was
+//!                             started with the same settings, project and
+//!                             task, and is refused if not; once it has
 //!                             ended, the key is the new job's
 //! proj reply [--first] ID "message"  continue that job's conversation
 //! proj reply --cut-off N ID "message"  so, if its turn N was cut off
@@ -54,9 +56,11 @@
 //!                             the meters and holds, and the N jobs most
 //!                             recently changed (15); --schema for its schema
 //! proj lifecycle ID           its state, then what it holds open, a line each
-//!                             (Job::lifecycle): ask, owner, await TARGET
+//!                             (Job::lifecycle): ask, owner, await TARGET,
 //!                             usage ENGINE RESET, released ENGINE RELEASE
-//!                             (epoch seconds, including release grace)
+//!                             (epoch seconds, including release grace);
+//!                             exits 3 for a job that's none (no folder, no
+//!                             kept line), 1 for one it can't read
 //! proj find KEY               the id of the job run --key KEY, once it has
 //!                             started a turn; nothing for none, and one
 //!                             that never started lets its key go
@@ -170,6 +174,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod ask;
+pub mod budget;
 pub mod cmd;
 pub mod config;
 pub mod engine;
@@ -181,9 +186,11 @@ pub mod held;
 pub mod host_jobs;
 pub mod inbox;
 pub mod job;
+mod live;
 pub mod pick;
 pub mod planning;
 pub mod probe;
+pub mod prune;
 mod question;
 pub mod record;
 pub mod retry;
@@ -195,6 +202,7 @@ mod subprocess;
 pub mod systemd;
 pub mod turn;
 pub mod usage;
+pub mod wait;
 pub mod waits;
 pub mod watch;
 
@@ -248,15 +256,21 @@ pub fn filled(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
-/// Swap host-owned state through PATH.new. Guest-writable job state uses
-/// `state_reads::write`, whose directory and replacement are confined.
+/// Atomically replace a public state file through the confined writer:
+/// parent directory pinned without symlinks, unique `O_EXCL | O_NOFOLLOW`
+/// temp file, `sync_all`, `renameat` into place, and parent directory `sync_all`.
 pub fn swap(path: &Path, text: &str) -> io::Result<()> {
-    let new = path.with_file_name(format!(
-        "{}.new",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    fs::write(&new, text)?;
-    fs::rename(&new, path)
+    #[cfg(test)]
+    if let Some(name) = path.file_name() {
+        let blocker = path.with_file_name(format!("{}.new", name.to_string_lossy()));
+        if fs::symlink_metadata(&blocker).is_ok_and(|m| m.is_dir()) {
+            return Err(io::Error::other(format!(
+                "test swap blocker directory: {}",
+                blocker.display()
+            )));
+        }
+    }
+    state_reads::write_public(path, text)
 }
 
 /// When a file last changed, in nanoseconds since the epoch.
@@ -314,10 +328,7 @@ pub fn nanos(d: &str) -> Option<i64> {
     Some(s.ceil().min(1e18) as i64)
 }
 
-pub(crate) use burrow_process::state_reads;
-#[cfg(test)]
-#[path = "state_reads/tests.rs"]
-mod state_reads_tests;
+pub(crate) mod state_reads;
 
 #[cfg(test)]
 mod tests {
@@ -354,3 +365,4 @@ mod policy_scale_tests;
 mod regression_569;
 
 pub mod policy;
+mod policy_wake;

@@ -1,5 +1,5 @@
 # A finished job's scratch goes once proj sets it aside, by the root-side
-# unit that alone removes it (modules/proj/scratch.nix, crates/burrow-scratch):
+# unit that alone removes it (modules/proj/scratch.nix, crates/burrow-proj/src/scratch.rs):
 # whatever is in it that the job's own user can't remove (root's files,
 # another service user's behind a dir only they can open, its own build
 # output left read-only) goes too, its worktree off the repo with the unit
@@ -28,11 +28,18 @@ import ./proj/test.nix { inherit self pkgs; } "proj-scratch" ''
       assert machine.succeed("systemctl show -P Result proj-scratch-sweep.path").strip() == "success"
 
   def settled():
-      # The sweep and the notices after it both done.
+      # The sweep and the notices after it both done, with no queued start
+      # waiting between them and neither unit failed (e.g. start-limit-hit).
       machine.wait_until_succeeds(
-          "! systemctl is-active proj-scratch-sweep.service proj-scratch-stuck.service | grep -Eqx 'active|activating|deactivating|reloading'",
+          "! systemctl is-active proj-scratch-sweep.service proj-scratch-stuck.service | grep -Eqx 'active|activating|deactivating|reloading' "
+          "&& ! systemctl list-jobs --no-legend proj-scratch-sweep.service proj-scratch-stuck.service | grep -q .",
           timeout=60,
       )
+      for unit in ["proj-scratch-sweep.service", "proj-scratch-stuck.service"]:
+          assert machine.succeed(f"systemctl show -P Result {unit}").strip() == "success", (
+              unit,
+              machine.execute(f"systemctl status --no-pager {unit}")[1],
+          )
 
   def notices(word):
       return int(machine.succeed(f"grep -c '^{word} scratch-stuck-[.]stuck-m-' /tmp/notices || true").strip() or 0)
@@ -66,6 +73,8 @@ import ./proj/test.nix { inherit self pkgs; } "proj-scratch" ''
       assert machine.succeed(f"cat {J}/.stuck-m/mnt/f /srv/held/f") == "kept\nkept\n"
       settled()
       assert notices("ensure") == 1, machine.succeed("cat /tmp/notices")
+      # proj-scratch-stuck is wanted by every sweep, so it must have no start limit.
+      assert machine.succeed("systemctl show -P StartLimitIntervalUSec proj-scratch-stuck.service").strip() == "0"
       # A job's end after another's, more of them than a unit's default
       # start limit lets through: each still goes, the stuck one is tried
       # again each time and hears nothing more, and the unit keeps watching.

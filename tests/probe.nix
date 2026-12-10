@@ -64,17 +64,17 @@ pkgs.testers.runNixOSTest {
   name = "probe";
 
   nodes.machine = { pkgs, ... }: {
-    imports = [ self.nixosModules.probe ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.probe ];
     users.users.dev = {
       isNormalUser = true;
       uid = 1001;
       # Its user manager runs without a login, as the probe's `units` reads it.
       linger = true;
     };
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.probe = {
       enable = true;
       repo = "sam/homelab";
-      authors = [ { login = "sam"; id = 1; } ];
       inherit gh;
       journal.units = [ "leaky.service" ];
     };

@@ -37,9 +37,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod request;
+mod schedule;
 mod start;
 
 pub(crate) use request::Request;
+pub(crate) use schedule::Schedule;
 #[cfg(test)]
 mod locking_tests;
 
@@ -146,7 +148,7 @@ impl<'a> Job<'a> {
             return Ok(());
         }
         let root = self.file(JobFile::Unstarted);
-        fs::create_dir_all(&root)?;
+        crate::state_reads::directory(&root)?;
         let attempt = tempfile::Builder::new()
             .prefix("attempt-")
             .tempdir_in(root)?
@@ -169,14 +171,28 @@ impl<'a> Job<'a> {
     }
 
     /// The lock turns start under: held, no turn starts until it's let go.
+    /// One waited for while the job was pruned ([`crate::prune`]) is
+    /// refused once had, its folder gone: nothing goes on to write into, or
+    /// beside, a folder that isn't there.
     pub fn lock(&self) -> io::Result<Held> {
-        Held::lock(self.lock_file()?)
+        self.still_here(Held::lock(self.lock_file()?)?)
     }
 
     /// The same lock, shared: while it's held, no turn is halfway through
     /// starting, so its state and turn count agree.
     pub fn read_lock(&self) -> io::Result<Held> {
-        Held::lock_shared(self.lock_file()?)
+        self.still_here(Held::lock_shared(self.lock_file()?)?)
+    }
+
+    fn still_here(&self, held: Held) -> io::Result<Held> {
+        if self.dir.is_dir() {
+            Ok(held)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} was pruned while this waited for its lock", self.id),
+            ))
+        }
     }
 
     pub(crate) fn try_lock(&self) -> io::Result<Option<Held>> {
@@ -190,7 +206,13 @@ impl<'a> Job<'a> {
     /// `NotFound` when the job has none, or its folder is going: the caller
     /// says whether such a job has anything for it.
     pub(crate) fn try_lock_existing(&self) -> io::Result<Option<Held>> {
-        Held::try_lock(crate::state_reads::Dir::open(&self.dir)?.append_file("lock")?)
+        Held::try_lock(self.existing_lock_file()?)
+    }
+
+    /// Its lock file, only if it has one, for the same reason: what
+    /// [`Job::try_lock_existing`] locks.
+    pub(crate) fn existing_lock_file(&self) -> io::Result<File> {
+        crate::state_reads::Dir::open(&self.dir)?.append_file("lock")
     }
 
     /// [`Job::read_lock`], unless a turn is starting or being stopped right
@@ -223,9 +245,20 @@ impl<'a> Job<'a> {
     /// holds, [`Job::holds`]. An error when either can't be read: the caller
     /// keeps the job, as one nothing can say of.
     pub fn lifecycle(&self) -> Result<(String, Vec<String>), String> {
-        let _held = self
-            .read_lock()
-            .map_err(|e| format!("{}: {e}", self.file(JobFile::Lock).display()))?;
+        let pruned = || crate::prune::gone(self.cfg, self.id);
+        if let Some(pruned) = pruned() {
+            return Ok((pruned.outcome, vec![]));
+        }
+        // Pruned while this waited for the lock: its line says it.
+        let _held = match self.read_lock() {
+            Ok(held) => held,
+            Err(e) => {
+                return match pruned() {
+                    Some(pruned) => Ok((pruned.outcome, vec![])),
+                    None => Err(format!("{}: {e}", self.file(JobFile::Lock).display())),
+                };
+            }
+        };
         crate::record::derive(self).lifecycle()
     }
 
@@ -233,10 +266,17 @@ impl<'a> Job<'a> {
     /// read as [`Job::lifecycle`] is: what a run under its key with
     /// `--join` joins.
     pub fn at_work(&self) -> Result<bool, String> {
-        let _held = self
-            .read_lock()
-            .map_err(|e| format!("{}: {e}", self.file(JobFile::Lock).display()))?;
-        crate::record::derive(self).at_work(crate::now())
+        let pruned = || crate::prune::gone(self.cfg, self.id).is_some();
+        if pruned() {
+            return Ok(false);
+        }
+        // Pruned while this waited for the lock: an ended job.
+        let _held = match self.read_lock() {
+            Ok(held) => held,
+            Err(_) if pruned() => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", self.file(JobFile::Lock).display())),
+        };
+        crate::record::derive(self).at_work()
     }
 
     /// Keeps the latest turn's answers as it left them, beside what it held

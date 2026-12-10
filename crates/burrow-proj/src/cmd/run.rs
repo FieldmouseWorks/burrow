@@ -2,20 +2,21 @@
 //! proj-inbox ([`crate::inbox`]) starts as these functions too.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
+
+use burrow_process::job_key;
 
 use super::{arg, put};
 use crate::config::Config;
 use crate::job::Job;
 use crate::pick::demoted;
 use crate::record::JobFile;
-use crate::systemd;
-use crate::turn::start;
-use crate::{Fail, filled, io_fail, now, read};
+use crate::turn::{NotStarted, start, start_if_admitted};
+use crate::{Fail, filled, io_fail, now};
 
 /// A new job's settings: `proj run`'s flags.
 #[derive(Clone, Debug, Default)]
@@ -46,13 +47,19 @@ pub struct New {
     pub app: Option<String>,
     /// When every turn's place in line dates from (slot::entry).
     pub since: Option<String>,
-    /// What its starter knows it by before it has its id (`proj find`).
+    /// What its starter knows it by before it has its id (`proj find`),
+    /// whatever became of the id: one proj takes
+    /// ([`job_key::valid`]).
     pub key: Option<String>,
     /// One job at work a key: a run under a key whose job is still at work
     /// joins that job (its id, nothing started), and one whose job has
     /// ended hands the key to the new job. Without it, a key a started job
     /// has is refused, however that job stands.
     pub join: bool,
+    /// Refuse to start or park a new job when policy denies admission: for
+    /// automated sweepers that should leave no parked job or held key behind
+    /// while a repository or pipeline layer is paused or disallowed.
+    pub if_admitted: bool,
     /// Inbox label or explicit per-job engine choice, kept for every turn.
     pub engine: Option<String>,
     /// Explicit per-job model choice, validated against the engine's declared
@@ -63,130 +70,96 @@ pub struct New {
     pub effort: Option<String>,
     /// The kind of work it is, which picks its engine (Config::roles).
     pub role: Option<String>,
+    /// The pipeline layer its automated work is in (`--layer`): `jobs`
+    /// unless its starter says.
+    pub layer: Option<burrow_settings::pipeline::Layer>,
 }
 
-/// A --key: what a starter names a job by before it has its id, so it can
-/// find the job (`proj find`) whatever became of the id. Letters, digits
-/// and `._/:-`, at most 200 of them, starting with a letter or digit.
-pub fn key_name(k: &str) -> bool {
-    k.len() <= 200
-        && k.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
-}
-
-/// Where a key is held: a link, in the jobs dir's `.keys`, to the job
-/// holding it, made at once or not at all, so two starters can't both
-/// take it. Its name is the key's, `/` as `+`, which no key has.
-fn key_path(cfg: &Config, key: &str) -> std::path::PathBuf {
-    cfg.jobs.join(".keys").join(key.replace('/', "+"))
-}
-
-/// A key's own lock, in `.keys/.locks` (no key's link starts with a dot),
-/// held while its link is read and judged, let go or taken: so a link a
-/// starter has just taken over is never let go on a judgment of the job it
-/// pointed at before.
-fn key_lock(cfg: &Config, key: &str) -> Result<crate::held::Held, Fail> {
-    let dir = cfg.jobs.join(".keys").join(".locks");
-    fs::create_dir_all(&dir).map_err(|e| io_fail(&dir, e))?;
-    let path = dir.join(key.replace('/', "+"));
-    let f = File::options()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .map_err(|e| io_fail(&path, e))?;
-    crate::held::Held::lock(f).map_err(|e| io_fail(&path, e))
-}
-
-/// The job holding the key, once it has started a turn. One that never
-/// did (its first turn or its sandbox failed to start) lets the key go,
-/// so it can be asked for again. That's judged under the key's lock and
-/// the job's, which its starter holds until it has started, or failed to:
-/// a start under way is waited for, never taken for one that failed. What
-/// can't be read fails: absence is only ever what was read.
-pub fn find(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    // No link, nothing to judge: a key no job has.
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_fail(&path, e)),
+impl New {
+    /// What a start is, for a key it joins by ([`held_keys::take_key`]):
+    /// every setting but the key and the join themselves, each in its
+    /// place and with whether it's set, the project as named and the task,
+    /// as one digest. Read off what the starter asked, before proj derives
+    /// anything, so a start retried the same is the same, and one routed,
+    /// scheduled or told otherwise (a role, an engine, a slot, an App, a
+    /// layer, a word of its task) is another, whatever key it came under.
+    pub fn fingerprint(&self, p: &str, task: &str) -> String {
+        let New {
+            inbox_issue,
+            task_source,
+            usage_kind,
+            local_work,
+            admission,
+            vm,
+            first,
+            pipeline,
+            unstick,
+            owned,
+            kicks,
+            limit,
+            idle,
+            link,
+            app,
+            since,
+            key: _,
+            join: _,
+            if_admitted: _,
+            engine,
+            model,
+            effort,
+            role,
+            layer,
+        } = self;
+        let flag = |b: &bool| if *b { "1" } else { "0" }.to_owned();
+        let set = |o: Option<&str>| o.map_or_else(|| "-".to_owned(), |s| format!("+{s}"));
+        let admission = admission
+            .as_ref()
+            .map(|a| serde_json::to_string(a).unwrap_or_default());
+        let mut parts = vec![
+            p.to_owned(),
+            task.to_owned(),
+            flag(inbox_issue),
+            set(task_source.as_deref()),
+            set(usage_kind.as_deref()),
+            flag(local_work),
+            set(admission.as_deref()),
+            flag(vm),
+            flag(first),
+            flag(pipeline),
+            flag(unstick),
+            flag(owned),
+            set(limit.as_deref()),
+            set(idle.as_deref()),
+            set(link.as_deref()),
+            set(app.as_deref()),
+            set(since.as_deref()),
+            set(engine.as_deref()),
+            set(model.as_deref()),
+            set(effort.as_deref()),
+            set(role.as_deref()),
+            set(layer.map(burrow_settings::pipeline::Layer::name)),
+            kicks.len().to_string(),
+        ];
+        parts.extend(kicks.iter().cloned());
+        job_key::digest(parts)
     }
-    let _key = key_lock(cfg, key)?;
-    find_held(cfg, key)
-}
 
-/// `find`, with the key's lock held.
-fn find_held(cfg: &Config, key: &str) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    let id = match fs::read_link(&path) {
-        Ok(id) => id.to_string_lossy().into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_fail(&path, e)),
-    };
-    let job = Job::new(cfg, &id);
-    let _held = job
-        .lock()
-        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
-    if job.turns().is_some() {
-        return Ok(Some(id));
-    }
-    // A turn whose start read as failed may have started all the same.
-    match systemd::show(cfg, &job.unit(), "LoadState").as_str() {
-        "not-found" => {}
-        "loaded" => return Ok(Some(id)),
-        other => {
-            return Err(Fail::new(
-                1,
-                format!(
-                    "proj find: can't tell whether {id} started (its unit's LoadState: {other:?})"
-                ),
-            ));
-        }
-    }
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_fail(&path, e)),
+    /// Work the machine starts, whoever runs it: on the pipeline, owned by
+    /// the starter that acts on each turn's end, or the inbox's (the one
+    /// starter that attributes usage). It's named before it starts and
+    /// joins the job at work under that name ([`super::starter::keyed`]),
+    /// as a machine unit's `proj run` is ([`super::starter::check`]).
+    fn machinery(&self) -> bool {
+        self.pipeline || self.owned || self.inbox_issue || self.usage_kind.is_some()
     }
 }
 
-/// The key taken for the new job `id`, or the job that has it: refused,
-/// or, with `join`, joined while it's still at work (`Some`, its id) and
-/// let go once it has ended. All of it under the key's lock, so two
-/// starters joining at once get one job.
-fn take_key(cfg: &Config, key: &str, id: &str, join: bool) -> Result<Option<String>, Fail> {
-    let path = key_path(cfg, key);
-    let _key = key_lock(cfg, key)?;
-    match std::os::unix::fs::symlink(id, &path) {
-        Ok(()) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(io_fail(&path, e)),
-    }
-    // One that never started lets it go, and, under the key's lock, it's
-    // this job's before anything else can judge or take it.
-    if let Some(had) = find_held(cfg, key)? {
-        if !join {
-            return Err(Fail::new(1, format!("proj run: {had} has the key {key}")));
-        }
-        let at_work = Job::new(cfg, &had).at_work().map_err(|e| {
-            Fail::new(
-                1,
-                format!("proj run: can't tell whether {had}, which has the key {key}, is still at work: {e}"),
-            )
-        })?;
-        if at_work {
-            return Ok(Some(had));
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_fail(&path, e)),
-        }
-    }
-    std::os::unix::fs::symlink(id, &path).map_err(|e| io_fail(&path, e))?;
-    Ok(None)
-}
+mod held_keys;
+mod refused;
+pub use held_keys::find;
+#[cfg(test)]
+use held_keys::key_lock;
+pub(crate) use held_keys::{keys, let_go};
 
 /// A --kick: HANDLER or HANDLER/OWNER/REPO.
 fn kick_name(k: &str) -> bool {
@@ -231,6 +204,7 @@ const SINCE: &str = "proj run --since TIME (Unix seconds, not after now)";
 const KEY: &str = "proj run --key KEY (letters, digits and ._/:-, at most 200)";
 
 /// `proj run` and `proj reply`.
+#[expect(clippy::too_many_lines, reason = "subcommand dispatch")]
 pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail> {
     let mut new = New::default();
     let mut cutoff = None;
@@ -288,7 +262,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
             Some("--key") => {
                 only_run("--key: the job's own is kept")?;
                 let k = value
-                    .filter(|k| key_name(k))
+                    .filter(|k| job_key::valid(k))
                     .ok_or_else(|| Fail::new(2, KEY))?;
                 new.key = Some(k.to_owned());
                 i += 1;
@@ -296,6 +270,10 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
             Some("--join") => {
                 only_run("--join: the job's own key is kept")?;
                 new.join = true;
+            }
+            Some("--if-admitted") => {
+                only_run("--if-admitted")?;
+                new.if_admitted = true;
             }
             Some("--app") => {
                 only_run("--app: the job's own is kept")?;
@@ -311,6 +289,19 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                     .filter(|t| since_time(t, now()))
                     .ok_or_else(|| Fail::new(2, SINCE))?;
                 new.since = Some(t.to_owned());
+                i += 1;
+            }
+            Some("--layer") => {
+                only_run("--layer: the job's own is kept")?;
+                use burrow_settings::pipeline::Layer;
+                let layer = match value {
+                    Some("train") => Layer::Train,
+                    Some("proofs") => Layer::Proofs,
+                    Some("review") => Layer::Review,
+                    Some("jobs") => Layer::Jobs,
+                    _ => return Err(Fail::new(2, "proj run --layer train|proofs|review|jobs")),
+                };
+                new.layer = Some(layer);
                 i += 1;
             }
             Some("--role") => {
@@ -390,7 +381,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
         }
         id.to_owned()
     } else {
-        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--role NAME] PROJECT \"task\"";
+        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--if-admitted] [--role NAME] [--layer LAYER] PROJECT \"task\"";
         let p = arg(args, i, usage)?;
         arg(args, i + 1, usage)?;
         if new.join && new.key.is_none() {
@@ -399,7 +390,8 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                 "proj run --join needs a --key: what it joins by",
             ));
         }
-        super::starter::check(new.role.as_deref())?;
+        super::starter::check(&new)?;
+        super::starter::check_layer(cfg, new.layer)?;
         start_job(cfg, &new, p, &args[i + 1])?
     };
     put(&format!("{id}\n"));
@@ -408,6 +400,25 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 
 /// A new job in the project, its first turn started with the task: its id.
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
+    start_job_with(cfg, new, p, task, "agent")
+}
+
+/// [`start_job`], its sandboxes made and removed with `agent` (the
+/// controller), which a test gives as its own.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+fn start_job_with(
+    cfg: &Config,
+    new: &New,
+    p: &str,
+    task: &str,
+    agent: &str,
+) -> Result<String, Fail> {
+    // What a start under a key joins by, as its starter asked it.
+    let fingerprint = new.fingerprint(p, task);
+    // Work the machine starts carries the key it joins by, before anything.
+    if new.machinery() {
+        super::starter::keyed(new)?;
+    }
     // A repo, OWNER/NAME, is its own clone among the projects (no folder's
     // name has a slash): what a starter that knows the repo alone names.
     let folder;
@@ -450,7 +461,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             "proj run --owned needs a --kick: what acts on each turn's end",
         ));
     }
-    if !new.key.as_deref().is_none_or(key_name) {
+    if !new.key.as_deref().is_none_or(job_key::valid) {
         return Err(Fail::new(2, KEY));
     }
     if new.app.is_some() && new.vm {
@@ -503,15 +514,51 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             override_engine = Some(effective.engine);
         }
     }
+    if new.join
+        && let Some(k) = &new.key
+        && let Some(had) = held_keys::join_existing(cfg, k, &fingerprint)?
+    {
+        eprintln!("proj run: joined {had}, which has the key {k} and is still at work");
+        return Ok(had);
+    }
+    let parent = std::env::var("PROJ_JOB").ok().filter(|s| !s.is_empty());
+    // A launch from inside a job inherits that job's automation: only a
+    // parent bound as manual can start manual work.
+    let automated = new.role.is_some()
+        || new.usage_kind.is_some()
+        || parent
+            .as_deref()
+            .is_some_and(|p| crate::policy::automated_parent(cfg, p));
+    let kind = crate::policy::kind(new.role.as_deref(), new.usage_kind.is_some() || automated);
+    let layer = new.layer.unwrap_or(burrow_settings::pipeline::Layer::Jobs);
+    let prechecked_identity = if new.if_admitted {
+        let identity = match &new.admission {
+            Some(identity) => identity.clone(),
+            None => crate::policy::identify(cfg, &project, automated, new.local_work)
+                .map_err(|e| Fail::new(1, e))?,
+        };
+        if let Some(rule) = crate::policy::would_deny(cfg, &identity, &kind, layer) {
+            return Err(Fail::new(
+                1,
+                format!(
+                    "proj run: admission denied ({})",
+                    crate::wait::Wait::Policy(rule).says()
+                ),
+            ));
+        }
+        Some(identity)
+    } else {
+        None
+    };
     let id = new_job(cfg, p)?;
     let job = Job::new(cfg, &id);
     // Held until its first turn has started or failed to, so what finds it
     // by its key never judges it halfway (find).
-    let _held = job
+    let held = job
         .lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
     if let Some(k) = &new.key {
-        let joined = take_key(cfg, k, &id, new.join);
+        let joined = held_keys::take_key(cfg, k, &id, new.join, &fingerprint);
         if !matches!(joined, Ok(None)) {
             let _ = fs::remove_dir_all(&job.dir);
         }
@@ -520,8 +567,9 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             return Ok(had);
         }
     }
-    let write =
-        |f: JobFile, text: &str| fs::write(job.file(f), text).map_err(|e| io_fail(&job.file(f), e));
+    let write = |f: JobFile, text: &str| {
+        crate::state_reads::write_public(job.file(f), text).map_err(|e| io_fail(&job.file(f), e))
+    };
     // What every turn of it runs as, kept where the job can't write it.
     let mut request = crate::job::Request {
         project: project.clone(),
@@ -536,21 +584,27 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         owned: new.owned,
     };
     request.save(&job).map_err(|e| Fail::new(1, e))?;
+    // How every turn of it is scheduled and bounded, also kept outside
+    // writable job metadata, with published copies written into job.dir.
+    let schedule = crate::job::Schedule {
+        unstick: new.unstick,
+        pipeline: new.pipeline,
+        timeout: new.limit.clone(),
+        idle: new.idle.clone(),
+        kick: new.kicks.clone(),
+        link: new.link.clone(),
+    };
+    schedule.save(&job).map_err(|e| Fail::new(1, e))?;
     if new.inbox_issue {
         write(JobFile::InboxIssue, "true\n")?;
     }
-    let parent = std::env::var("PROJ_JOB").ok().filter(|s| !s.is_empty());
-    // A launch from inside a job inherits that job's automation: only a
-    // parent bound as manual can start manual work.
-    let automated = new.role.is_some()
-        || new.usage_kind.is_some()
-        || parent
-            .as_deref()
-            .is_some_and(|p| crate::policy::automated_parent(cfg, p));
-    let identity = match &new.admission {
-        Some(identity) => identity.clone(),
-        None => crate::policy::identify(cfg, &project, automated, new.local_work)
-            .map_err(|e| Fail::new(1, e))?,
+    let identity = match prechecked_identity {
+        Some(identity) => identity,
+        None => match &new.admission {
+            Some(identity) => identity.clone(),
+            None => crate::policy::identify(cfg, &project, automated, new.local_work)
+                .map_err(|e| Fail::new(1, e))?,
+        },
     };
     if let Some(kind) = &new.usage_kind {
         write(JobFile::UsageKind, kind)?;
@@ -568,42 +622,19 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             })
             .unwrap_or("unknown"),
     )?;
-    if !new.kicks.is_empty() {
-        write(
-            JobFile::Kick,
-            &new.kicks
-                .iter()
-                .map(|k| format!("{k}\n"))
-                .collect::<String>(),
-        )?;
-    }
-    if let Some(t) = &new.limit {
-        write(JobFile::Timeout, &format!("{t}\n"))?;
-    }
-    if let Some(t) = &new.idle {
-        write(JobFile::Idle, &format!("{t}\n"))?;
-    }
     // Work on the pipeline holds the pipeline's slots only in its own
     // repos' projects (pick::class), and says so when it won't.
-    if new.pipeline {
-        write(JobFile::Pipeline, "")?;
-        if let Some(why) = demoted(cfg, &job.dir) {
-            eprintln!("proj: {id} {why}");
-        }
-    }
-    if new.unstick {
-        let unstick = crate::record::mark(&job, crate::record::Marker::Unstick);
-        unstick.put("").map_err(|e| unstick.fail(e))?;
+    if new.pipeline
+        && let Some(why) = demoted(&job)
+    {
+        eprintln!("proj: {id} {why}");
     }
     crate::ask::initialize(&job, new.link.as_deref()).map_err(|e| Fail::new(1, e))?;
-    if let Some(l) = &new.link {
-        write(JobFile::Link, &format!("{l}\n"))?;
-    }
     if let Some(t) = &new.since {
         write(JobFile::Since, &format!("{t}\n"))?;
     }
     if new.vm {
-        sandbox(cfg, "agent", &job, p, &mut request, &identity)?;
+        sandbox(cfg, agent, &job, p, &mut request, &identity)?;
     }
     let given = if let Some(source) = &new.task_source {
         write(JobFile::TaskSource, source)?;
@@ -614,14 +645,26 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     } else {
         task.to_owned()
     };
-    crate::policy::bind(
-        &job,
-        identity,
-        crate::policy::kind(new.role.as_deref(), new.usage_kind.is_some() || automated),
-    )
-    .map_err(|e| Fail::new(1, e))?;
-    start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;
-    Ok(id)
+    crate::policy::bind_in(&job, identity, kind, layer).map_err(|e| Fail::new(1, e))?;
+    if !new.if_admitted {
+        start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;
+        return Ok(id);
+    }
+    match start_if_admitted(cfg, &id, &given, new.first) {
+        Ok(()) => Ok(id),
+        Err(NotStarted::Failed(e)) => Err(Fail::new(1, e)),
+        // Refused since the precheck (the policy turned, or no slot is
+        // free), with nothing launched: it leaves nothing behind.
+        Err(NotStarted::Refused(why)) => Err(refused::take_back(
+            cfg,
+            &job,
+            held,
+            new.key.as_deref(),
+            request.agent.as_deref(),
+            agent,
+            why,
+        )),
+    }
 }
 
 /// Make `job`'s sandbox with `agent` (the controller) for the engine the
@@ -637,17 +680,19 @@ fn sandbox(
 ) -> Result<(), Fail> {
     let engine = crate::engine::for_sandbox(cfg, request, identity)
         .map_err(|e| Fail::new(1, format!("proj: {e}")))?;
-    let out = File::create(job.file(JobFile::Agent))
-        .map_err(|e| io_fail(&job.file(JobFile::Agent), e))?;
-    let s = Command::new(agent)
+    let out = Command::new(agent)
         .args(["new", project, "--engine", &engine])
-        .stdout(out)
-        .status()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|child| child.wait_with_output())
         .map_err(|e| Fail::new(1, format!("proj: agent: {e}")))?;
-    if !s.success() {
-        return Err(Fail::quiet(s.code().unwrap_or(1) as u8));
+    if !out.status.success() {
+        return Err(Fail::quiet(out.status.code().unwrap_or(1) as u8));
     }
-    request.agent = read(&job.file(JobFile::Agent)).filter(|a| !a.is_empty());
+    let id = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_owned();
+    request.agent = (!id.is_empty()).then_some(id);
     request.agent_engine = Some(engine);
     request.save(job).map_err(|e| Fail::new(1, e))
 }
@@ -723,6 +768,7 @@ fn deliver(
     }
     let st = job.state();
     crate::planning::admit(&job).map_err(|e| Fail::new(1, e))?;
+    crate::budget::admit(&job).map_err(|e| Fail::new(1, e))?;
     if st == "queued" || st == "running" {
         return Err(Fail::new(1, format!("{id} is still {st}")));
     }
@@ -739,6 +785,12 @@ fn resume_one(
 ) -> Result<Sharing, Fail> {
     let job = Job::new(cfg, id);
     let no = if cutoff.is_some() { 3 } else { 1 };
+    if let Some(pruned) = crate::prune::gone(cfg, id) {
+        return Err(Fail::new(
+            no,
+            format!("{id} can't be continued: {}", pruned.says().trim_end()),
+        ));
+    }
     if !filled(&job.file(JobFile::Session)) {
         return Err(Fail::new(
             no,
@@ -753,6 +805,7 @@ fn resume_one(
     crate::question::recover(&job).map_err(|e| Fail::new(no, e))?;
     let st = job.state();
     crate::planning::admit(&job).map_err(|e| Fail::new(no, e))?;
+    crate::budget::admit(&job).map_err(|e| Fail::new(no, e))?;
     if st == "queued" || st == "running" {
         return Err(Fail::new(no, format!("{id} is still {st}")));
     }

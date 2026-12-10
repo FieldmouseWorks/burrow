@@ -63,7 +63,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports = [
-      self.nixosModules.proj
+      (import ./pipeline-on.nix { }) self.nixosModules.proj
       self.nixosModules.watchdog
     ];
     burrow = {
@@ -73,6 +73,7 @@ pkgs.testers.runNixOSTest {
       watchdog.enable = true;
       proj = {
         enable = true;
+        claude.enable = true;
         minFreeMemory = 0;
         stallAfterMinutes = 30;
       };
@@ -85,7 +86,13 @@ pkgs.testers.runNixOSTest {
       group = "dev";
     };
     users.groups.dev.gid = 1001;
-    systemd.tmpfiles.rules = [ "d /data/dev/src/web 0755 dev dev -" ];
+    # Two projects, for two turns that run at once: at the defaults, one
+    # project's turns other than a steward's run one at a time
+    # (burrow.proj.maxJobsPerProject).
+    systemd.tmpfiles.rules = [
+      "d /data/dev/src/web 0755 dev dev -"
+      "d /data/dev/src/app 0755 dev dev -"
+    ];
   };
 
   testScript = ''
@@ -159,14 +166,19 @@ pkgs.testers.runNixOSTest {
         assert 6 <= took(a) < 12, took(a)
 
     with subtest("the watchdog's lock, held, holds up neither a turn's clock nor its end"):
-        # Both running and heard of before the lock is taken, as starting a
-        # turn tells the watchdog itself; each waits in line ten seconds on.
+        # Both running at once, each in a project of its own, and heard of
+        # before the lock is taken, as starting a turn tells the watchdog
+        # itself; each waits in line ten seconds on.
         a = proj('run --timeout 20s web "later 8 the gate lock"')
-        b = proj('run --idle 15s web "later 600 the heavy-run lock"')
+        b = proj('run --idle 15s app "later 600 the heavy-run lock"')
         for j in (a, b):
             wait_of(j, lambda w: w["phase"] == "turn 1 is running")
         machine.succeed("systemd-run --unit=hold-waits flock /data/dev/jobs/.waits.lock ${pkgs.coreutils}/bin/sleep 600")
         machine.wait_until_fails("flock -n /data/dev/jobs/.waits.lock true", timeout=10)
+        # Held while both run: a turn that ended first, or waited for the
+        # other's slot, would run its clock and its end with the lock free.
+        for j in (a, b):
+            assert state(j) == "running", (j, state(j))
         # Its twenty seconds and eight in line; quiet for fifteen, still in
         # line. The clock is read once a second, so a wait counts for up to a
         # read (a little more, on a loaded machine) more or less than it

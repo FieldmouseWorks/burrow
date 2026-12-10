@@ -56,7 +56,13 @@ fn migrating_open_questions_exposes_one_leader_and_one_reply_resumes_every_membe
         fs::write(host.join("question-id"), format!("question-{id}")).unwrap();
         fs::write(host.join("question-since"), since).unwrap();
         fs::write(host.join("question-text"), "May I proceed?").unwrap();
-        policy::mark(&job, "done", false, None).unwrap(); // accepted answers stay parked
+        policy::mark(
+            &job,
+            "done",
+            false,
+            burrow_proj::wait::Wait::Policy(burrow_proj::wait::Rule::Allowed),
+        )
+        .unwrap(); // accepted answers stay parked
     }
     let run = |args: &[&str]| {
         // Run from inside a job, a bare command's reply would go to the live

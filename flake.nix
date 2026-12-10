@@ -29,14 +29,19 @@
       # a key, so importing one twice (say, on its own and via default) is
       # harmless, and its file, so what it defines says where it came from
       # (in an error, and to update-origin) rather than nixpkgs' flake.nix.
+      # Each file is given the inputs once, so what a module binds outside
+      # its function (the agents' guest package set) is one per evaluation
+      # of this flake, however many machines import it.
       moduleFiles = {
         anthropic = "engines/anthropic.nix";
         antigravity = "engines/antigravity.nix";
       };
-      module = name: let file = moduleFiles.${name} or "${name}.nix"; in {
-        _file = toString ./modules/${file};
+      fileOf = name: moduleFiles.${name} or "${name}.nix";
+      applied = nixpkgs.lib.genAttrs names (name: import ./modules/${fileOf name} inputs);
+      module = name: {
+        _file = toString ./modules/${fileOf name};
         key = "burrow/${name}";
-        imports = [ (import ./modules/${file} inputs) ];
+        imports = [ applied.${name} ];
       };
       # The ledger's machines take Conary at the rev burrow's crates link
       # (packages.conary); burrow's checks build theirs with a stand-in for
@@ -82,15 +87,16 @@
             (nixpkgs.lib.optionalAttrs (name == "undo") { burrow.undo.datasets = [ "rpool/safe/data" ]; })
             (nixpkgs.lib.optionalAttrs (name == "backup") { burrow.backup = { repository = "rclone:offsite:backups/burrow"; passwordFile = "/run/secrets/backup-password"; rcloneConfigFile = "/run/secrets/backup-rclone"; datasets = [ "rpool/safe/data" ]; }; })
             (nixpkgs.lib.optionalAttrs (name == "updates") { burrow.updates.origin = "https://github.com/sam/homelab"; })
-            (nixpkgs.lib.optionalAttrs (name == "autoland") { burrow.autoland = { owners = [ "sam" ]; authors = [ "sam" ]; app = { id = 123456; accountId = 123457; slug = "sams-steward"; keyFile = "/run/secrets/autoland-app-key"; }; }; burrow.ledger = { enable = true; package = cnStandIn; anchorRepo = "sam/homelab"; }; })
+            (nixpkgs.lib.optionalAttrs (name == "autoland") { burrow.autoland = { owners = [ "sam" ]; authors = [ { login = "sam"; id = 1; } ]; app = { id = 123456; accountId = 123457; slug = "sams-steward"; keyFile = "/run/secrets/autoland-app-key"; }; }; burrow.ledger = { enable = true; package = cnStandIn; anchorRepo = "sam/homelab"; }; })
             (nixpkgs.lib.optionalAttrs (name == "house") { burrow.house.owners = [ "sam" ]; })
             (nixpkgs.lib.optionalAttrs (name == "dashboard") { burrow.dashboard = { host = "burrow.tail1234.ts.net"; owner = { id = 583231; login = "sam"; }; }; services.tailscale.enable = true; })
-            (nixpkgs.lib.optionalAttrs (name == "probe") { burrow.probe = { repo = "sam/homelab"; authors = [ { login = "sam"; id = 1; } ]; }; })
+            (nixpkgs.lib.optionalAttrs (name == "probe") { burrow.authors = [ { login = "sam"; id = 1; } ]; burrow.probe.repo = "sam/homelab"; })
             (nixpkgs.lib.optionalAttrs (name == "dispatch") { burrow.dispatch.runners.ci-runner = { repo = "sam/homelab"; labels = [ "homelab" ]; }; })
-            (nixpkgs.lib.optionalAttrs (name == "ledger") { burrow.ledger = { package = cnStandIn; owners = [ "sam" ]; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; sessionLinks = [ "sam/homelab" ]; daemon = true; }; })
-            (nixpkgs.lib.optionalAttrs (name == "builds") { burrow.builds = { host = "example.org"; repos = [ "sam/homelab" ]; }; burrow.ledger = { enable = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; }; burrow.github = { machinery = "workers"; apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; }; }; })
+            (nixpkgs.lib.optionalAttrs (name == "ledger") { burrow.ledger = { package = cnStandIn; owners = [ "sam" ]; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; sessionLinks = [ "sam/homelab" ]; daemon = true; }; })
+            (nixpkgs.lib.optionalAttrs (name == "builds") { burrow.builds = { host = "example.org"; repos = [ "sam/homelab" ]; }; burrow.ledger = { enable = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; }; burrow.github = { machinery = "workers"; apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; }; }; })
             (nixpkgs.lib.optionalAttrs (builtins.elem name [ "events" "autoland" ]) { burrow.events = { host = "example.org"; secretFile = "/run/secrets/burrow-webhook"; }; })
             (nixpkgs.lib.optionalAttrs (name == "antigravity") { burrow.engines.antigravity = { enable = true; package = antigravityStandIn; }; })
+            (nixpkgs.lib.optionalAttrs (name == "usage-reset") { burrow.claude.enable = true; })
             # github has no switch: it's on with an App to serve.
             (if name == "settings" || name == "antigravity" then { }
              else if name == "github" then { burrow.github.apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; }; }
@@ -100,17 +106,18 @@
       in pkgs.writeText "burrow-standalone-${name}" "${builtins.unsafeDiscardStringContext (runnable name machine).config.system.build.toplevel.drvPath}\n";
       # burrow's own programs, one Cargo workspace (crates/): their package
       # and their gate, built for every platform lib/project.nix knows. Its
-      # tests include the shared workflows' (crates/burrow-workflows), which
+      # tests include the shared workflows' (crates/burrow-flake-check/tests/workflows), which
       # read these files and run git, jq and nix, and the gate's run its VM
       # tests in a slot of the real heavy (burrow-heavy); proj's clone repos
       # to read their origins, gh-token's make keys with openssl, lock-age's
       # check its wait against what Renovate's lock-file wait reads
-      # (lock_wait.py), burrow-brief's that no other code holds its text, and
-      # house-sync's read burrow's own house blocks, burrow-settings' the
+      # (lock_wait.py), burrow-producer's brief tests that no other code holds its text, and
+      # burrow-house's read burrow's own house blocks, burrow-settings' the
       # settings reference it writes and its house guidance, and attestation's ask a
-      # token server of their own with curl, and baseline_docs's the docs a
-      # new repo's baseline names (modules/autoland/baseline-docs.json) and
-      # their links, and burrow-test's build two checkouts with the repo's
+      # token server of their own with curl, burrow-house's the canon's crate
+      # map (docs/CANON.md), and baseline_docs's the docs those tests read
+      # (modules/autoland/baseline-docs.json) and their links, and
+      # burrow-test's build two checkouts with the repo's
       # .cargo. No test reads README.md, AGENTS.md, CLAUDE.md or any
       # other doc under docs/: they're the docs lane's (.github/workflows/flake.yml).
       # Their nix is the newest, as the hosted runners' install-nix is: the
@@ -156,6 +163,7 @@
       # package by default.
       lib.conary = import ./lib/conary.nix { inherit (nixpkgs) lib; };
       lib.engineConformance = import ./lib/engine-conformance.nix { inherit self; };
+      lib.rolePolicyCheck = import ./lib/role-policy.nix { inherit self; };
 
       templates.default = {
         path = ./templates/project;
@@ -174,7 +182,45 @@
       # for a machine to install. There's no package of them all: a module
       # that ran one from it would change with every crate.
       packages = nixpkgs.lib.foldl' nixpkgs.lib.recursiveUpdate { } [
-        (nixpkgs.lib.mapAttrs (_: p: builtins.removeAttrs p [ "default" ]) crates.packages)
+        (nixpkgs.lib.mapAttrs (_: p:
+          let
+            # A folded crate's old package: the crate it folded into, run as
+            # the program it was.
+            alias = crate: program: p.${crate} // {
+              meta = (p.${crate}.meta or { }) // { mainProgram = program; };
+            };
+          in
+          builtins.removeAttrs p [ "default" ] // {
+            # Compatibility aliases for folded S5 crates whose programs keep
+            # their old names (out-of-band `nix run ...#burrow-robot` recovery
+            # instructions, and downstream machine flakes).
+            burrow-boot = alias "burrow-switch" "burrow-boot";
+            burrow-heartbeat = alias "burrow-health" "burrow-heartbeat";
+            burrow-notify = alias "burrow-health" "burrow-notify";
+            burrow-robot = alias "burrow-ops" "burrow-robot";
+            burrow-firmware = alias "burrow-ops" "burrow-firmware";
+            burrow-units = alias "burrow-watchdog" "burrow-units";
+            house-sync = alias "burrow-house" "house-sync";
+          }
+          # Compatibility aliases for a machine's flake that runs a
+          # dependency-upkeep program by its old crate's package.
+          // nixpkgs.lib.genAttrs [ "burrow-renovate" "cargo-follow" "advisory-watch" "lock-age" ] (alias "burrow-deps")
+          # And for one that runs a Conary glue program (S4) by its old
+          # crate's package.
+          // nixpkgs.lib.genAttrs [ "burrow-landing" "burrow-flow-files" "burrow-ledger-access" "burrow-ledger-door" "burrow-ledger-sync" ] (alias "burrow-conary")
+          # And for one that runs a settings-side (S4) or Anthropic-side (S3)
+          # program by its old crate's package.
+          // nixpkgs.lib.genAttrs [ "burrow-engines-door" "burrow-example-plugin" ] (alias "burrow-settings")
+          // nixpkgs.lib.genAttrs [ "burrow-guard" "burrow-usage-reset" ] (alias "burrow-engine-anthropic")
+          # And for one that runs an S2/S3/S5 folded program by its old
+          # crate's package.
+          // {
+            burrow-brief = alias "burrow-producer" "burrow-brief";
+            burrow-review-ask = alias "burrow-fix" "burrow-review-ask";
+            burrow-scratch = alias "burrow-proj" "burrow-scratch";
+            flaky = alias "burrow-flake-check" "flaky";
+          }
+        ) crates.packages)
         { ${system}.flake-gate = pkgs.callPackage ./tools/flake-gate/package.nix { }; }
         # Conary at that pin: burrow.ledger.package's default, for every
         # platform the crates are built for.

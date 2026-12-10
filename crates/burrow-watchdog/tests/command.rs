@@ -2,8 +2,9 @@
 //! burrow-events' kick port for real processes and sockets.
 
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, pipe};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use burrow_events::http::listen;
@@ -14,9 +15,18 @@ fn script(path: &Path, body: &str) {
 }
 
 fn watchdog(config: &Path, args: &[&str]) -> Output {
+    // What it reads a held condition with comes first: systemd's and
+    // GitHub's stand-ins, beside its config.
+    let bin = config.parent().unwrap().join("bin");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     Command::new(burrow_test::program!("burrow-watchdog"))
         .args(args)
         .env("WATCHDOG_CONFIG", config)
+        .env("PATH", path)
         .output()
         .unwrap()
 }
@@ -26,8 +36,7 @@ fn text(b: &[u8]) -> String {
 }
 
 // A pass kicks one stall's pass and hands the other to a job; status shows
-// it all and changes nothing; snooze gives one more time, and takes only
-// what it should.
+// it all and changes nothing; wait holds one on a condition.
 #[test]
 fn command() {
     let dir = tempfile::tempdir().unwrap();
@@ -53,14 +62,17 @@ fn command() {
     )
     .unwrap();
     let config = d.join("config.json");
+    let level = burrow_settings::pipeline::Level::Jobs;
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
     fs::write(
         &config,
         json!({
-            "settings": {"overlay":d.join("overlay.json"),"allowed":["sam/r","sam/q"],"pipelineRepos":[]},
+            "settings": {"overlay":d.join("overlay.json"),"allowed":["sam/r","sam/q"],"pipelineRepos":[],
+                         "pipeline": d.join("pipeline.json")},
             "stateDir": state, "proj": d.join("proj"), "project": "homelab", "jobTimeout": 60, "jobIdle": 20,
             "sources": {"autoland": {"file": watch, "about": "the PR steward", "look": "journalctl -u autoland.",
                                      "kick": "autoland", "stale": null}},
-            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200,
+            "kick": format!("http://127.0.0.1:{port}/kick"), "escalateAfter": 7200, "releasedGrace": 300,
             "stewardKick": "autoland", "labels": null, "notify": d.join("notify"), "owner": "Sam", "host": "box",
         })
         .to_string(),
@@ -94,8 +106,8 @@ fn command() {
     assert!(
         // Whether the machine is out of Claude usage, which would hold it.
         log.starts_with(
-            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned homelab "
-        ),
+            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key watchdog/"
+        ) && log.contains(" --join homelab "),
         "{log}"
     );
     assert!(log.contains("PR #2") && !log.contains("PR #7"), "{log}");
@@ -103,27 +115,109 @@ fn command() {
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
     assert!(wake[""].as_f64().is_some(), "{wake}");
 
-    let snoozed = watchdog(
-        &config,
-        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
+    // systemd has one unit, building; GitHub has no PR 9.
+    let bin = d.join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("systemctl"),
+        "case \"$*\" in\n*' -- box-build.service') printf 'LoadState=loaded\\nActiveState=activating\\n' ;;\n*) printf 'LoadState=not-found\\nActiveState=inactive\\n' ;;\nesac\n",
     );
-    assert!(snoozed.status.success(), "{}", text(&snoozed.stderr));
-    assert!(text(&snoozed.stdout).starts_with("snoozed until "));
-    let status = text(&watchdog(&config, &["status"]).stdout);
+    script(
+        &bin.join("gh"),
+        "printf 'HTTP/2.0 404 Not Found\\n\\n{\"message\":\"Not Found\"}'\nexit 1\n",
+    );
+    holds(&config);
+}
+
+// wait holds a stall on a condition it reads as named, and takes only what
+// it should.
+fn holds(config: &Path) {
+    let unit = "box-build.service";
+    let held = watchdog(
+        config,
+        &[
+            "wait",
+            "autoland",
+            "sam/q#2",
+            "30",
+            "unit",
+            unit,
+            "activating",
+            "a long build",
+        ],
+    );
+    assert!(held.status.success(), "{}", text(&held.stderr));
     assert!(
-        status.contains("stalled (more time: a long build): PR #2"),
+        text(&held.stdout).starts_with(&format!("waiting on {unit} is activating until ")),
+        "{}",
+        text(&held.stdout)
+    );
+    let status = text(&watchdog(config, &["status"]).stdout);
+    assert!(
+        status.contains(&format!("(waiting on {unit} is activating until "))
+            && status.contains(": a long build): PR #2"),
         "{status}"
     );
-    assert!(status.contains("stalled (kicked): PR #7"), "{status}");
+    assert!(status.contains("(kicked): PR #7"), "{status}");
 
-    let twice = watchdog(&config, &["snooze", "autoland", "sam/q#2", "30", "again"]);
-    assert!(!twice.status.success() && text(&twice.stderr).contains("once already"));
+    // What isn't there holds nothing: a unit systemd has no file for, and
+    // a PR GitHub has none of. An issue is never read as a PR.
+    for (condition, said) in [
+        (
+            &["unit", "box-none.service", "inactive"][..],
+            "box-none.service is inactive doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/pull/9", "open"],
+            "is open doesn't hold now (it reads \"missing\")",
+        ),
+        (
+            &["pr", "https://github.com/sam/r/issues/9", "open"],
+            "an issue, not a PR",
+        ),
+    ] {
+        let mut args = vec!["wait", "autoland", "sam/q#2", "30"];
+        args.extend(condition);
+        args.push("why");
+        let out = watchdog(config, &args);
+        assert!(
+            !out.status.success() && text(&out.stderr).contains(said),
+            "{condition:?}: {}",
+            text(&out.stderr)
+        );
+    }
+
+    let none = watchdog(
+        config,
+        &[
+            "wait",
+            "autoland",
+            "sam/x#1",
+            "30",
+            "unit",
+            unit,
+            "activating",
+            "why",
+        ],
+    );
+    assert!(!none.status.success() && text(&none.stderr).contains("nothing to hold"));
+    let mood = watchdog(
+        config,
+        &["wait", "autoland", "sam/q#2", "30", "mood", "fine", "why"],
+    );
+    assert!(!mood.status.success() && text(&mood.stderr).contains("a condition is"));
     for bad in [
-        &["snooze", "autoland", "x", "soon", "why"][..],
+        &[
+            "wait", "autoland", "x", "soon", "unit", unit, "inactive", "why",
+        ][..],
+        &[
+            "wait", "autoland", "sam/q#2", "30", "unit", unit, "inactive",
+        ],
+        &["snooze", "autoland", "sam/q#2", "30", "a long build"],
         &["status", "now"],
         &["pass"],
     ] {
-        let out = watchdog(&config, bad);
+        let out = watchdog(config, bad);
         assert!(
             !out.status.success() && text(&out.stderr).contains("usage"),
             "{bad:?}"
@@ -142,5 +236,173 @@ fn bad_config() {
         !out.status.success() && text(&out.stderr).contains("config.json"),
         "{}",
         text(&out.stderr)
+    );
+}
+
+fn broken_pipe_config(d: &Path) -> PathBuf {
+    let state = d.join("state");
+    fs::create_dir(&state).unwrap();
+    script(
+        &d.join("proj"),
+        "case $1 in run) echo job-1 ;; state) echo running ;; esac\n",
+    );
+    let level = burrow_settings::pipeline::Level::Jobs;
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
+
+    let source = |name: &str| {
+        json!({
+            "file": d.join(format!("{name}.json")),
+            "about": name,
+            "look": format!("journalctl -u {name}."),
+            "kick": null,
+            "stale": null
+        })
+    };
+    let config = d.join("config.json");
+    fs::write(
+        &config,
+        json!({
+            "settings": {
+                "overlay": d.join("overlay.json"),
+                "allowed": ["sam/r"],
+                "pipelineRepos": [],
+                "pipeline": d.join("pipeline.json")
+            },
+            "stateDir": state,
+            "proj": d.join("proj"),
+            "project": "homelab",
+            "jobTimeout": 60,
+            "jobIdle": 20,
+            "sources": {
+                "autoland": source("autoland"),
+                "conary-flow": source("conary-flow"),
+                "degradations": source("degradations"),
+                "proj": source("proj"),
+                "units": source("units"),
+            },
+            "kick": "http://127.0.0.1:0/kick",
+            "escalateAfter": 7200,
+            "releasedGrace": 300,
+            "stewardKick": null,
+            "labels": null,
+            "notify": "",
+            "owner": "Sam",
+            "host": "box",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    config
+}
+
+fn run_with_closed_stdout(bin: &str, config: &Path, args: &[&str]) -> Output {
+    let (reader, writer) = pipe().unwrap();
+    drop(reader);
+    Command::new(bin)
+        .args(args)
+        .env("WATCHDOG_CONFIG", config)
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn status_and_pass_exit_cleanly_on_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = broken_pipe_config(d);
+    let bin = burrow_test::program!("burrow-watchdog");
+
+    // Sub-case A: pre-closed stdout pipe on `status`.
+    let out = run_with_closed_stdout(bin, &config, &["status"]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "pre-closed status failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+
+    // Sub-case B: mid-stream close (> pipe buffer) on `status`, modeling `status | grep -q` / `| head -n 1`.
+    let now = burrow_watchdog::now();
+    let mut items = serde_json::Map::new();
+    for i in 0..2500 {
+        items.insert(
+            format!("sam/r#{i}"),
+            json!({
+                "what": format!("PR #{i}"),
+                "link": null,
+                "phase": "waiting for CI to complete on this pull request",
+                "since": now - 3600.0,
+                "due": now - 60.0,
+                "kick": null
+            }),
+        );
+    }
+    fs::write(
+        d.join("conary-flow.json"),
+        json!({"at": now, "items": items}).to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(bin)
+        .arg("status")
+        .env("WATCHDOG_CONFIG", &config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::with_capacity(64, stdout);
+    let mut line = String::new();
+    let mut saw_conary = false;
+    for _ in 0..5 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.contains("conary-flow: written") {
+            saw_conary = true;
+            break;
+        }
+    }
+    assert!(saw_conary, "expected conary-flow header in status output");
+    drop(reader);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "mid-stream close status failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+
+    // Sub-case C: pre-closed stdout pipe on a pass with no args still completes and saves state.
+    fs::write(
+        d.join("conary-flow.json"),
+        json!({
+            "at": now,
+            "items": {
+                "sam/r#1": {
+                    "what": "PR #1",
+                    "link": null,
+                    "phase": "waiting for CI",
+                    "since": now - 10800.0,
+                    "due": now - 60.0,
+                    "kick": null
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_with_closed_stdout(bin, &config, &[]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "pre-closed pass failed ({}): {}",
+        out.status,
+        text(&out.stderr)
+    );
+    assert!(
+        d.join("state").join("state.json").exists(),
+        "pass with closed stdout did not save state.json"
     );
 }

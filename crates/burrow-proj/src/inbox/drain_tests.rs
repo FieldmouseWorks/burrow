@@ -56,7 +56,7 @@ fn the_drain_picks() {
         // on, though a ready list kept from before still names it.
         {
             let mut i = found("sam/game", 4, "sam", &["ready"], old);
-            i["body"] = json!(format!("It's flaky.\n\n{}", burrow_notify::HANDLED));
+            i["body"] = json!(format!("It's flaky.\n\n{}", burrow_health::notify::HANDLED));
             i
         },
     ] {
@@ -639,6 +639,7 @@ fn paused_ready_issues_wait_without_relabelling() {
         .unwrap();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("overlay.json"),
+        pipeline: burrow_test::pipeline_jobs(),
         allowed: vec!["sam/game".into(), "sam/burrow".into()],
         pipeline_repos: vec!["sam/box".into(), "sam/burrow".into()],
         ..Default::default()
@@ -675,6 +676,7 @@ fn paused_records_keep_results_without_holding_shared_capacity() {
     fs::write(drained.join(files::File::Job), "s1\n").unwrap();
     b.cfg.settings = Some(burrow_settings::Config {
         overlay: b.path("overlay.json"),
+        pipeline: burrow_test::pipeline_jobs(),
         allowed: vec!["sam/game".into(), "sam/burrow".into()],
         pipeline_repos: vec!["sam/box".into(), "sam/burrow".into()],
         ..Default::default()
@@ -842,7 +844,13 @@ fn drain_counts_turns_instead_of_parked_jobs() {
                 fs::write(job.turn("1", "slot"), "1").unwrap();
             }
             if state == "paused" {
-                crate::policy::mark(&job, "running", false, None).unwrap();
+                crate::policy::mark(
+                    &job,
+                    "running",
+                    false,
+                    crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+                )
+                .unwrap();
                 b.cfg
                     .settings
                     .as_mut()

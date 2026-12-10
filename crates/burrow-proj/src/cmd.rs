@@ -12,16 +12,18 @@ use crate::host_jobs::View;
 use crate::job::{Job, awaits, kick};
 use crate::record::{JobFile, Marker, TurnFile, TurnMarker};
 use crate::snapshot::{self, Snapshot};
-use crate::turn::{exec, lines};
+use crate::turn::exec;
 use crate::waits::rewatch;
-use crate::{Fail, io_fail, now, read, scratch, slot, systemd, usage, watch};
+use crate::{Fail, io_fail, now, scratch, slot, systemd, usage, watch};
 
+mod lifecycle;
 mod run;
 mod starter;
 
-pub(crate) use run::key_name;
-pub(crate) use run::reply_answer;
+#[cfg(test)]
+pub(crate) use run::find;
 pub use run::{New, reply, start_job};
+pub(crate) use run::{keys, let_go, reply_answer};
 
 /// What a command prints: a reader that's gone (`proj status | head`) is no
 /// failure of the command's.
@@ -52,6 +54,7 @@ pub fn dispatch(cfg: &Config, args: &[String]) -> Result<(), Fail> {
 /// A command, its output rendered for `view`. Only
 /// [`crate::host_jobs::view`] asks for [`View::Bridge`], after validating
 /// the bridge's grammar.
+#[expect(clippy::too_many_lines, reason = "subcommand dispatch")]
 pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(), Fail> {
     match args.first().map(String::as_str).filter(|a| !a.is_empty()) {
         Some("_retry_format") => {
@@ -107,20 +110,17 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
         }
         Some("state") => {
             let id = arg(args, 1, "usage: proj state ID")?;
-            put(&format!("{}\n", Job::new(cfg, id).state()));
+            let state =
+                crate::prune::read_job(cfg, id, || Job::new(cfg, id).state(), |p| p.outcome);
+            put(&format!("{state}\n"));
             Ok(())
         }
         Some("lifecycle") => {
-            let id = arg(args, 1, "usage: proj lifecycle ID")?;
-            let job = Job::new(cfg, id);
-            if !job.dir.is_dir() {
-                return Err(Fail::new(1, format!("no job {id}")));
-            }
-            let (state, held) = job.lifecycle().map_err(|e| Fail::new(1, e))?;
-            put(&std::iter::once(state)
-                .chain(held)
-                .map(|l| format!("{}\n", view.plain(&l)))
-                .collect::<String>());
+            put(&lifecycle::said(
+                cfg,
+                arg(args, 1, "usage: proj lifecycle ID")?,
+                view,
+            )?);
             Ok(())
         }
         Some("why") => {
@@ -138,15 +138,29 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
                 return Ok(());
             }
             let job = Job::new(cfg, id);
-            if !job.dir.is_dir() {
-                return Err(Fail::new(1, format!("no job {id}")));
-            }
-            let record = crate::record::derive(&job);
-            put(&if json {
-                format!("{}\n", record.json(id))
-            } else {
-                view.plain(&record.why(id))
-            });
+            let said = crate::prune::read_job(
+                cfg,
+                id,
+                || {
+                    if !job.dir.is_dir() {
+                        return Err(Fail::new(1, format!("no job {id}")));
+                    }
+                    let record = crate::record::derive(&job);
+                    Ok(if json {
+                        format!("{}\n", record.json(id))
+                    } else {
+                        view.plain(&record.why(id))
+                    })
+                },
+                |pruned| {
+                    Ok(if json {
+                        format!("{}\n", pruned.why_json())
+                    } else {
+                        view.plain(&pruned.says())
+                    })
+                },
+            )?;
+            put(&said);
             Ok(())
         }
         Some("find") => {
@@ -180,6 +194,7 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             Ok(())
         }
         Some("usage") => usage::cmd(cfg, args, &mut put),
+        Some("probe") => crate::probe::host_client(cfg, &args[1..]).map_err(|e| Fail::new(1, e)),
         Some("await") => wait_on(cfg, &args[1..]),
         Some("split") => {
             let id = this_job("PROJ_JOB", "proj split is for the inbox job being split")?;
@@ -201,11 +216,15 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             let job = Job::new(cfg, &id);
             if !job.file(JobFile::InboxIssue).exists()
                 || !cfg.inbox.as_ref().is_some_and(|i| i.planning)
-                || read(&job.file(JobFile::Link))
-                    .as_deref()
-                    .and_then(target)
-                    .is_none()
             {
+                return Err(Fail::new(
+                    2,
+                    "split needs an inbox issue with planning enabled",
+                ));
+            }
+            let schedule = crate::job::Schedule::peek(&job)
+                .map_err(|e| Fail::new(1, format!("couldn't read the job's schedule: {e}")))?;
+            if schedule.link.as_deref().and_then(target).is_none() {
                 return Err(Fail::new(
                     2,
                     "split needs an inbox issue with planning enabled",
@@ -231,13 +250,39 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
             put(&format!("merged under {leader}'s notice\n"));
             Ok(())
         }
-        Some("_policy") => crate::policy::reconcile(cfg).map_err(|e| Fail::new(1, e)),
+        Some("_policy") => crate::policy::reconcile_woken(cfg).map_err(|e| Fail::new(1, e)),
+        // The policy's own one-shots (its scope's end, a retry): a wake its
+        // unit takes, or a pass where none runs it.
+        Some("_policy_wake") => match cfg.policy_unit {
+            Some(_) => {
+                crate::policy::wake(cfg);
+                Ok(())
+            }
+            None => crate::policy::reconcile(cfg).map_err(|e| Fail::new(1, e)),
+        },
         Some("_questions") => {
             put(&serde_json::to_string(&crate::ask::owner_lines(cfg)).unwrap());
             Ok(())
         }
         Some("_watch") => watch::look(cfg, args.get(1).map_or("", String::as_str)),
         Some("_ended") => ended(cfg),
+        Some("_prune") => {
+            let dry = match args.get(1).map(String::as_str) {
+                None => false,
+                Some("--dry-run") if args.len() == 2 => true,
+                _ => return Err(Fail::new(2, "usage: proj _prune [--dry-run]")),
+            };
+            let report = crate::prune::pass(cfg, dry).map_err(|e| Fail::new(1, e))?;
+            put(&report.says());
+            match report.failed.first() {
+                None => Ok(()),
+                Some(e) => Err(Fail::new(1, format!("proj _prune: {e}"))),
+            }
+        }
+        Some("pruned") => {
+            put(&crate::prune::command(cfg, &args[1..]).map_err(|e| Fail::new(1, e))?);
+            Ok(())
+        }
         Some("_handover_format") => {
             put(&format!("{}\n", slot::HANDOVER_FORMAT));
             Ok(())
@@ -310,30 +355,66 @@ fn log(cfg: &Config, args: &[String], view: View) -> Result<(), Fail> {
         }
         i += 1;
     }
-    let job = Job::new(cfg, id);
-    // The latest turn's only when no turn was asked for.
-    let n = match n {
-        Some(n) => n,
-        None => job
-            .turns()
-            .ok_or_else(|| Fail::new(1, format!("proj: {id} has no turns")))?,
-    };
-    if raw {
-        let stream = job.turn_file(&n, TurnFile::Jsonl);
-        crate::state_reads::copy(&stream, &mut io::stdout().lock())
-            .map_err(|e| io_fail(&stream, e))?;
-        return Ok(());
-    }
-    match told_as(cfg, id, &n, view) {
-        Ok(text) => {
-            put(&text);
+    match read_log(cfg, id, n.as_deref(), raw, view) {
+        LogOut::Bytes(bytes) => {
+            let _ = io::stdout().lock().write_all(&bytes);
             Ok(())
         }
-        Err(text) => {
+        LogOut::Stream(mut file) => match io::copy(&mut file, &mut io::stdout().lock()) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                Err(Fail::new(1, format!("proj: stdout: {e}")))
+            }
+            _ => Ok(()),
+        },
+        LogOut::QuietErr(text) => {
             put(&text);
             Err(Fail::quiet(1))
         }
+        LogOut::Fail(fail) => Err(fail),
     }
+}
+
+pub(crate) enum LogOut {
+    Bytes(Vec<u8>),
+    Stream(File),
+    QuietErr(String),
+    Fail(Fail),
+}
+
+pub(crate) fn read_log(
+    cfg: &Config,
+    id: &str,
+    turn: Option<&str>,
+    raw: bool,
+    view: View,
+) -> LogOut {
+    crate::prune::read_job(
+        cfg,
+        id,
+        || {
+            let job = Job::new(cfg, id);
+            // The latest turn's only when no turn was asked for.
+            let n = match turn {
+                Some(n) => n.to_owned(),
+                None => match job.turns() {
+                    Some(n) => n,
+                    None => return LogOut::Fail(Fail::new(1, format!("proj: {id} has no turns"))),
+                },
+            };
+            if raw {
+                let stream = job.turn_file(&n, TurnFile::Jsonl);
+                return match crate::state_reads::open(&stream) {
+                    Ok(file) => LogOut::Stream(file),
+                    Err(e) => LogOut::Fail(io_fail(&stream, e)),
+                };
+            }
+            match told_as(cfg, id, &n, view) {
+                Ok(text) => LogOut::Bytes(text.into_bytes()),
+                Err(text) => LogOut::QuietErr(text),
+            }
+        },
+        |pruned| LogOut::Bytes(view.plain(&pruned.says()).into_bytes()),
+    )
 }
 
 /// Turn N's answer, and how the turn ended, as `proj log` says them; Err
@@ -485,13 +566,13 @@ pub fn halt(cfg: &Config, job: &Job, withdraw: bool) -> Result<(), Fail> {
     // the turn is known to be over: one that ended on its own between the
     // look and the stop is stopped all the same, and one systemd can't be
     // asked about may still be running.
-    let _ = crate::record::mark(job, Marker::Await).remove_file();
+    let _ = crate::record::mark(job, Marker::Await).remove();
     for f in [JobFile::AwaitNext, JobFile::GithubPending] {
-        let _ = fs::remove_file(job.file(f));
+        let _ = crate::state_reads::remove(job.file(f));
     }
     if rc != 0 && !systemd::gone(cfg, &unit) {
         if let Some(n) = &n {
-            let _ = crate::record::mark_turn(job, n, TurnMarker::Stopped).remove_file();
+            let _ = crate::record::mark_turn(job, n, TurnMarker::Stopped).remove();
         }
         rewatch(cfg, &[id]);
         return Err(Fail::new(
@@ -521,6 +602,9 @@ pub fn halt(cfg: &Config, job: &Job, withdraw: bool) -> Result<(), Fail> {
         kick(cfg, ["proj-watch".into()]);
     }
     rewatch(cfg, &[id]);
+    // A stopped drained or sorting job frees its place, which a parked one
+    // may wait for: no turn's end need say so.
+    crate::policy::wake(cfg);
     if crate::question::needs_watch(job) {
         kick(cfg, ["proj-watch".to_owned()]);
     }
@@ -549,9 +633,10 @@ pub fn unstick(cfg: &Config, id: &str) -> Result<(), Fail> {
     if !job.dir.is_dir() {
         return Err(Fail::new(1, format!("no job {id}")));
     }
-    let unstick = crate::record::mark(&job, Marker::Unstick);
-    unstick.write("").map_err(|e| unstick.fail(e))?;
+    crate::job::Schedule::set_unstick(&job).map_err(|e| Fail::new(1, e))?;
     rewatch(cfg, &[id]);
+    // A park waiting for a drain or sorting slot may go now (resumption).
+    crate::policy::wake(cfg);
     Ok(())
 }
 
@@ -674,7 +759,7 @@ pub(crate) fn record_wait(
     crate::state_reads::write(&next, crate::github_quota::captured(job)?)
         .map_err(|e| io_fail(&next, e))?;
     crate::ask::declare(job, "await").map_err(|e| Fail::new(1, e))?;
-    let _ = fs::remove_file(job.file(JobFile::GithubPending));
+    let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
     // Awaited now, whatever comes of this.
     crate::first::mark_all(cfg, job, &found);
     put(&format!(
@@ -708,7 +793,8 @@ pub(crate) fn baselines(
                 ),
             ));
         }
-        text += &format!("{repo}#{n}\t{}\t{fp}\n", now());
+        let seen = crate::wait::Wait::Changed(format!("{repo}#{n}"), fp.to_string());
+        text += &seen.await_line(now()).unwrap_or_default();
     }
     Ok(text)
 }
@@ -747,10 +833,10 @@ fn ends(cfg: &Config, how: &str, args: &[String]) -> Result<(), Fail> {
 
 /// Record the declaration and return the instruction the engine receives.
 fn declare_end(job: &Job, how: &str) -> Result<&'static str, Fail> {
-    let _ = fs::remove_file(job.file(JobFile::AwaitNext));
+    let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
     crate::ask::declare(job, how).map_err(|e| Fail::new(1, e))?;
     if how == "done" {
-        let _ = fs::remove_file(job.file(JobFile::OpenQuestion));
+        let _ = crate::state_reads::remove(job.file(JobFile::OpenQuestion));
     }
     Ok(
         if how == "ask" && job.file(JobFile::OpenQuestion).exists() {
@@ -780,10 +866,23 @@ fn ended(cfg: &Config) -> Result<(), Fail> {
     let done = finish(cfg, &id);
     crate::snapshot::stream::notify(cfg);
     crate::record::noted(&Job::new(cfg, &id), "its turn ended");
+    // What has aged out goes now that a turn has: no timer needed for it.
+    crate::job::kick(cfg, ["proj-prune".into()]);
     done
 }
 
 pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
+    let done = finish_turn(cfg, id);
+    // What the turn left open (an await, a question, a transfer) the policy
+    // looks after from now on, its unit gone: in its index after what it
+    // left is written, then woken, however the end went, a transfer's early
+    // return or a failure included (crate::live).
+    crate::live::track(cfg, id);
+    crate::policy::wake(cfg);
+    done
+}
+
+fn finish_turn(cfg: &Config, id: &str) -> Result<(), Fail> {
     let job = Job::new(cfg, id);
     if job
         .turns()
@@ -826,12 +925,19 @@ pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
     crate::inbox::settle::ended(cfg, id);
     crate::policy::wake(cfg);
     rewatch(cfg, &[id]);
-    let mut names = lines(&job.file(JobFile::Kick));
+    let mut names = Vec::new();
+    let schedule_err = match crate::job::Schedule::peek(&job) {
+        Ok(s) => {
+            names.extend(s.kick);
+            None
+        }
+        Err(e) => Some(e),
+    };
     if !matches!(crate::ask::load(&job), Ok(None)) || crate::ask::host_path(&job, "label").exists()
     {
         names.extend(["proj-watch".into(), "autoland".into()]);
     }
-    if crate::question::needs_watch(&job) {
+    if crate::question::needs_watch(&job) || crate::budget::report::has_pending_reports(&job) {
         names.push("proj-watch".into());
     }
     for a in awaits(&crate::record::await_text(&job).unwrap_or_default()) {
@@ -856,13 +962,19 @@ pub(crate) fn finish(cfg: &Config, id: &str) -> Result<(), Fail> {
     }
     // A resume may own the lock while waiting for this oneshot to finish.
     // The watcher kick above retains reconciliation when it cannot run here.
-    let Some(_held) = job
+    if let Some(_held) = job
         .try_lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
-    else {
-        return Ok(());
-    };
-    crate::question::notify(cfg, &job).map_err(|e| Fail::new(1, e))?;
+    {
+        crate::question::notify(cfg, &job).map_err(|e| Fail::new(1, e))?;
+        let _ = crate::budget::report::deliver_standalone(cfg, &job);
+    }
+    if let Some(e) = schedule_err {
+        return Err(Fail::new(
+            1,
+            format!("couldn't read the job's schedule: {e}"),
+        ));
+    }
     Ok(())
 }
 

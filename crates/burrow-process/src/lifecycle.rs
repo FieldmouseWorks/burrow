@@ -4,6 +4,11 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// What `proj lifecycle` exits with for a job that's none: its folder isn't
+/// there and no line is kept for it, as proj could read both. Anything it
+/// can't read of a job is 1, and nothing takes that for ended.
+pub const NONE: u8 = 3;
+
 /// How a Claude job stands and what it holds open, read together (`proj
 /// lifecycle`, burrow-proj's Job::lifecycle, under the job's turn-start
 /// lock), so no turn starts between the two.
@@ -19,7 +24,8 @@ pub struct Lifecycle {
 impl Lifecycle {
     /// What `proj` (the program at `proj`) says of job `jid`. Nothing can
     /// say (state None) when proj can't: it couldn't read the job's
-    /// record, or isn't there to ask.
+    /// record, or isn't there to ask; and for a job that's none ([`NONE`]),
+    /// which a caller that tells it apart reads for itself.
     pub fn read(proj: &Path, jid: &str) -> Lifecycle {
         let Ok(out) = Command::new(proj)
             .args(["lifecycle", jid])

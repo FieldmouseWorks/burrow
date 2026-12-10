@@ -38,29 +38,52 @@ pub fn active(cfg: &Config, unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether `systemctl --user` failed because the user manager's private socket
+/// was momentarily unavailable (for example, while `switch-to-configuration`
+/// re-executes `user@UID.service`).
+fn transient_bus_error(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr);
+    msg.contains("Failed to connect to user scope bus")
+        || msg.contains("Failed to get D-Bus connection")
+        || msg.contains("Connection refused")
+        || msg.contains("Connection reset by peer")
+        || msg.contains("Transport endpoint is not connected")
+        || msg.contains("Broken pipe")
+}
+
 /// The units matching `pattern` that are up, by name as systemd spells
 /// them, in one look: every state but inactive and failed, so a unit not
 /// listed is one [`gone`] would say is. None when it can't be told.
 pub fn up(cfg: &Config, pattern: &str) -> Option<std::collections::HashSet<String>> {
-    let out = systemctl(cfg)
-        .args([
-            "list-units",
-            "--plain",
-            "--no-legend",
-            "--no-pager",
-            "--state=active,activating,deactivating,reloading,refreshing,maintenance",
-            pattern,
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
-            .collect(),
-    )
+    // A user manager closes its private socket briefly while re-executing
+    // during a system switch; retry only on bus disconnect errors.
+    for attempt in 0..20 {
+        let out = systemctl(cfg)
+            .args([
+                "list-units",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                "--state=active,activating,deactivating,reloading,refreshing,maintenance",
+                pattern,
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+                    .collect(),
+            );
+        }
+        if attempt + 1 < 20 && transient_bus_error(&out.stderr) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 /// One of the unit's properties, "" when it can't be told.

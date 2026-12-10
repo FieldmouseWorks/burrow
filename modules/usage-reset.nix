@@ -1,6 +1,6 @@
 # usage-reset: the Claude plan's banked weekly reset gets used, once, when the
 # week's usage is nearly gone, rather than every Claude on the machine
-# stopping at the limit with a reset sitting unused (crates/burrow-usage-reset).
+# stopping at the limit with a reset sitting unused (crates/burrow-engine-anthropic/src/usage_reset.rs).
 # Each pass also keeps Claude's meter (its session and week) for proj's usage
 # hold, and books the next no more than 15 minutes on so it stays fresh.
 # Each pass reads the weekly meter through Claude Code itself, as burrow.user,
@@ -18,7 +18,7 @@ let
   name = "burrow-usage-reset";
   dir = "${config.burrow.stateDir}/usage-reset";
   meters = "${dir}/meters";
-  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-usage-reset;
+  package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engine-anthropic;
 
   configFile = pkgs.writeText "${name}.json" (builtins.toJSON {
     claude = lib.getExe' config.burrow.claude.package "claude";
@@ -26,6 +26,8 @@ let
     inherit (cfg) below;
     inherit meters;
     stateDir = dir;
+    # Below `jobs` a pass does nothing (crates/burrow-engine-anthropic/src/usage_reset.rs).
+    pipeline = config.burrow.pipeline.file;
     notify = lib.optionalString (config.burrow.tools ? notify) (lib.getExe config.burrow.tools.notify);
   });
 in
@@ -55,6 +57,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.burrow.claude.enable or false;
+        message = "burrow.usageReset watches Claude Code's weekly usage meter and requires burrow.claude.enable = true.";
+      }
+    ];
     burrow.proj.meters = lib.mkDefault meters;
     burrow.events.handlers.usage-reset = {
       # Nothing on GitHub: its own wake-ups, and the hourly catch-up.
@@ -65,12 +73,13 @@ in
       wake = "${dir}/wake.json";
     };
     systemd.services.${name} = {
+      burrow.pipeline.layer = "jobs";
       description = "Use the Claude plan's banked weekly reset when the week is nearly gone";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       environment.USAGE_RESET_CONFIG = "${configFile}";
       serviceConfig = {
-        Type = "oneshot";
+        Type = "notify";
         # Claude Code's login, and its config, are the user's.
         User = user;
         # Claude Code asks whether to trust a folder on its first start
@@ -79,10 +88,21 @@ in
         # the pass still runs and says so if it meets the question.
         ExecStartPre = "-${utils.escapeSystemdExecArgs [ (lib.getExe config.burrow.tools.claude-trust) "${dir}/claude" ]}";
         ExecStart = "${package}/bin/${name}";
-        # Past the longest pass its own waits allow (a minute for each of
-        # Claude Code's screens): one cut off after its yes is settled by the
-        # next, never pressed again.
-        TimeoutStartSec = "15min";
+        # Each Claude Code query and reset screen keeps its own internal
+        # timeout, while Type=notify keeps systemctl start synchronous until
+        # burrow-usage-reset finishes its pass and sends READY=1 (+ BARRIER=1)
+        # before exiting 0 (restartIfChanged = false via burrow.events keeps
+        # switches from waiting on a running pass). On unit stop or host
+        # shutdown, KillMode = "mixed" sends SIGTERM only to the main process
+        # so it waits for .oauth_refresh.lock to clear before ending Claude
+        # Code, keeping TimeoutStopSec finite for burrow.switch while
+        # EXTEND_TIMEOUT_USEC extends it when stopped while the pipeline is at
+        # jobs. On pipeline stop (< jobs), it bounds that wait within this
+        # unit's 30s stop budget without extending systemd's deadline.
+        NotifyAccess = "main";
+        TimeoutStartSec = "infinity";
+        KillMode = "mixed";
+        TimeoutStopSec = "30s";
       };
     };
     systemd.tmpfiles.settings.burrow = {

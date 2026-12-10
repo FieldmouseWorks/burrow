@@ -29,7 +29,42 @@ let
   };
   proj = fixture.config.burrow.tools.proj;
   tracked = fixture.config.environment.etc."burrow/settings.json".source;
+  # The settings door, on a machine GitHub sends its events to (the
+  # example) and on one it doesn't (proj alone).
+  doorOn = { burrow.authors = [ { login = "sam"; id = 1; } ]; burrow.settings.door = { enable = true; repo = "sam/kept"; }; };
+  hooked = (fixture.extendModules { modules = [ doorOn ]; }).config;
+  unhooked = (nixpkgs.lib.nixosSystem {
+    modules = [ self.nixosModules.proj ../examples/machine.nix { burrow.proj.enable = true; } doorOn ];
+  }).config;
+  sys = fixture.config.systemd;
+  overlayDir = dirOf fixture.config.burrow.settings.effective.overlay;
 in
+# No clock runs the policy (burrow#1693): a settings change's own wake, the
+# overlay's and the level's paths, a job's wake, boot and each switch.
+assert !(sys.timers ? burrow-settings-reconcile);
+assert !(fixture.config.burrow.timerReason ? burrow-settings-reconcile);
+assert sys.paths.burrow-settings-reconcile.pathConfig.PathExists == "${overlayDir}/reconcile.wake";
+assert builtins.elem fixture.config.burrow.pipeline.file sys.paths.burrow-settings-reconcile.pathConfig.PathChanged;
+assert builtins.elem "multi-user.target" sys.services.burrow-settings-reconcile.wantedBy;
+assert sys.user.paths.proj-policy.pathConfig.PathExists == "${fixture.config.burrow.proj.jobsDir}/.policy-wake";
+# A failed pass is tried again, backing off, never given up on.
+assert sys.services.burrow-settings-reconcile.serviceConfig.Restart == "on-failure";
+assert sys.services.burrow-settings-reconcile.serviceConfig.RestartMaxDelaySec == "5min";
+assert sys.services.burrow-settings-reconcile.startLimitIntervalSec == 0;
+assert sys.user.services.proj-policy.startLimitIntervalSec == 0;
+# The door keeps its own clock, apart from the pipeline, and takes the
+# events' fast path only where GitHub sends them.
+assert hooked.systemd.timers.burrow-settings-door.timerConfig.OnUnitInactiveSec == "30s";
+assert hooked.burrow.timerReason.burrow-settings-door != "";
+assert hooked.burrow.events.handlers.settings-door.events == [ "issues" ];
+assert hooked.burrow.events.handlers.settings-door.repos == [ "sam/kept" ];
+assert hooked.burrow.events.handlers.settings-door.layer == "essential";
+assert hooked.burrow.events.handlers.settings-door.wake == hooked.systemd.services.burrow-settings-door.environment.BURROW_DOOR_WAKE;
+assert !(unhooked.burrow.events.handlers ? settings-door);
+# Both door machines evaluate whole: their own assertions hold too.
+assert builtins.all (a: a.assertion) (hooked.assertions ++ unhooked.assertions);
+assert builtins.elem "d ${dirOf hooked.systemd.services.burrow-settings-door.environment.BURROW_DOOR_WAKE} 0755 ${hooked.burrow.user} - -" hooked.systemd.tmpfiles.rules;
+assert unhooked.systemd.timers.burrow-settings-door.timerConfig.OnUnitInactiveSec == "30s";
 assert fixture.config.systemd.services.proj-settings-migrate.serviceConfig.Type == "notify";
 assert !fixture.config.systemd.services.proj-settings-migrate.restartIfChanged;
 assert builtins.elem "proj-role-migration" fixture.config.burrow.updates.requiredHealth;
@@ -71,6 +106,7 @@ pkgs.runCommand "settings-check" { nativeBuildInputs = [ pkgs.jq pkgs.check-json
   check-jsonschema --schemafile schema.json show.json
 
   want() { got=$(jq -cS "$1" show.json); [ "$got" = "$(echo "$2" | jq -cS .)" ] || { echo "$1: $got, not $2"; exit 1; }; }
+  want '.options["authors"] | .value |= sort_by(.id)' '{"value":[{"id":1,"login":"sam"},{"id":123457,"login":"sams-steward[bot]"}],"origin":"flake"}'
   want '.options["autoland.rounds"]' '{"value":3,"origin":"flake"}'
   want '.options["proj.maxJobs"]' '{"value":6,"origin":"flake"}'
   want '.options["autoland.jobIdleMinutes"]' '{"value":20,"origin":"default"}'
@@ -109,6 +145,7 @@ pkgs.runCommand "settings-check" { nativeBuildInputs = [ pkgs.jq pkgs.check-json
   cp ${alone} settings.json
   run settings show --json >alone.json
   want() { got=$(jq -cS "$1" alone.json); [ "$got" = "$(echo "$2" | jq -cS .)" ] || { echo "proj alone: $1: $got, not $2"; exit 1; }; }
+  want '.options["authors"]' '{"value":[],"origin":"default"}'
   want '.options["updates.renovate.app"]' '{"value":null,"origin":"default"}'
   want '.options["autoland.rounds"]' '{"value":5,"origin":"default"}'
   cp ${aloneApp} settings.json

@@ -7,6 +7,7 @@ inputs:
 {
   key = "burrow/common";
   imports = [
+    (import ./pipeline.nix inputs)
     ./mcp.nix
     # So the module that owns an engine can declare its sandbox entry alone.
     ./agents/engines.nix
@@ -92,6 +93,18 @@ inputs:
             description = "Who the agents answer to, as the machine's CLAUDE.md names them.";
           };
 
+          authors = mkOption {
+            type = types.listOf (import ../lib/github-author.nix { inherit lib; });
+            default = [ ];
+            example = [ { login = "sam"; id = 1; } ];
+            description = ''
+              GitHub accounts, with immutable numeric IDs, whose issues, comments
+              and edits this machine's issue doors accept (proj inbox, engines
+              door, probe, undo door and settings door). Anyone else's text is
+              ignored.
+            '';
+          };
+
           undo.datasets = mkOption {
             type = types.listOf types.str;
             default = [ ];
@@ -164,6 +177,10 @@ inputs:
               workflow runbooks here so everyday sessions stay slim.
             '';
           };
+
+          evalReserve.enable = lib.mkEnableOption "trusted machine-wide evaluation reservation service (/run/burrow-eval/reserve.sock)" // {
+            internal = true;
+          };
         };
 
         config.environment.etc = {
@@ -183,6 +200,42 @@ inputs:
         # has no folder to make.
         config.systemd.tmpfiles.rules = lib.optional (config.users.users ? ${config.burrow.user})
           "d ${config.burrow.projectsDir} 0755 ${config.burrow.user} ${config.users.users.${config.burrow.user}.group} -";
+
+        config.users.users = lib.mkIf config.burrow.evalReserve.enable {
+          burrow-eval = {
+            isSystemUser = true;
+            group = "burrow-eval";
+          };
+        };
+
+        config.users.groups = lib.mkIf config.burrow.evalReserve.enable {
+          burrow-eval = { };
+        };
+
+        config.systemd.services.burrow-eval-reserve = lib.mkIf config.burrow.evalReserve.enable {
+          burrow.pipeline.layer = "essential";
+          description = "Trusted machine-wide Nix evaluation memory reservation coordinator";
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "notify";
+            User = "burrow-eval";
+            Group = "burrow-eval";
+            RuntimeDirectory = "burrow-eval";
+            RuntimeDirectoryMode = "0755";
+            StateDirectory = "burrow-eval";
+            StateDirectoryMode = "0700";
+            ExecStart = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-process}/bin/burrow-eval-reserve /run/burrow-eval/reserve.sock /var/lib/burrow-eval";
+            Restart = "always";
+            RestartSec = "1s";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateDevices = true;
+            PrivateNetwork = true;
+            UMask = "0077";
+          };
+        };
 
         # gh, for the modules that call it and the users who run it
         # (github/gh.nix). github.nix's wrapper of it takes its place there.

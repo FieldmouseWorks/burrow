@@ -1,13 +1,13 @@
 # robot: Hetzner's out-of-band controls (rescue system, hard reset, wake-on-LAN)
 # for a Hetzner dedicated server, from the server itself or from anywhere with
-# the Robot credentials (crates/burrow-robot). Cancelling and reinstalling are left
-# out on purpose, and the guard (crates/burrow-guard) asks before a raw call to them.
+# the Robot credentials (crates/burrow-ops). Cancelling and reinstalling are left
+# out on purpose, and the guard (crates/burrow-engine-anthropic/src/guard.rs) asks before a raw call to them.
 inputs:
 { config, lib, pkgs, ... }:
 let
   cfg = config.burrow.robot;
 
-  # What crates/burrow-robot reads (its Config), and the command with it
+  # What crates/burrow-ops's robot module reads (its Config), and the command with it
   # built in. sudo, for a credentials file only root may read, is the
   # caller's own.
   robotConfig = pkgs.writeText "robot.json" (builtins.toJSON {
@@ -17,7 +17,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = "robot";
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-robot}/bin/burrow-robot \
+    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ops}/bin/burrow-robot \
       $out/bin/robot --add-flags ${robotConfig}
   '';
 in

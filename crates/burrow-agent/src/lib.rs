@@ -32,8 +32,12 @@
 //! push from the host.
 //!
 //! A sandbox nobody has used for 7 days is saved (agent fetch) and deleted by
-//! `agent gc`; one left running unused for a day is stopped first.
+//! `agent gc`; one left running unused for a day is stopped first. gc also
+//! lists ZFS itself, and destroys what a make or a delete that died halfway
+//! left there, once nothing has claimed it for an hour and no VM runs on it
+//! (zfs.rs).
 
+pub mod admission;
 pub mod confine;
 pub mod git_config;
 pub mod list;
@@ -43,6 +47,7 @@ pub mod plugin;
 pub mod sandbox;
 pub mod save;
 pub mod ssh;
+pub mod zfs;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -53,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
-use burrow_grants::{Approved, Grants, mcp};
+use burrow_settings::grants::{Approved, Grants, mcp};
 use conary_core::plugin as contract;
 use serde::Deserialize;
 
@@ -91,6 +96,24 @@ pub struct Config {
     pub sudo: PathBuf,
     /// What running an engine's plugin takes of the machine.
     pub plugins: PluginHost,
+    /// MiB of RAM each microVM is configured with (`burrow.agents.memory`).
+    #[serde(default = "default_memory")]
+    pub memory: u64,
+    /// Optional total MiB budget across all concurrent microVMs
+    /// (`burrow.agents.maxMemory`).
+    #[serde(default)]
+    pub max_memory: Option<u64>,
+    /// Optional maximum concurrent microVMs (`burrow.agents.maxVms`).
+    #[serde(default)]
+    pub max_vms: Option<usize>,
+    /// Trusted machine-wide evaluation reservation coordinator socket when
+    /// `burrow.evalReserve.enable` is on (`/run/burrow-eval/reserve.sock`).
+    #[serde(default)]
+    pub eval_reserve_socket: Option<PathBuf>,
+    /// Root-owned runtime directory (`0700`, outside the `kvm`-writable `root`)
+    /// holding `.vm-lock` and `.vm-leases.json` (`/run/burrow-agent`).
+    #[serde(default)]
+    pub admission_dir: Option<PathBuf>,
     /// Where the programs it runs by name are: zfs, git, ssh, ssh-keygen,
     /// socat, systemctl, runuser, setpriv, bwrap, timeout, install and
     /// chown. Ahead of the PATH it was given.
@@ -218,6 +241,8 @@ pub struct Agent<'a> {
     exe: PathBuf,
     config: PathBuf,
     path: OsString,
+    #[cfg(test)]
+    pub(crate) meminfo_override: Option<PathBuf>,
 }
 
 impl<'a> Agent<'a> {
@@ -233,6 +258,8 @@ impl<'a> Agent<'a> {
             exe,
             config: config.to_owned(),
             path,
+            #[cfg(test)]
+            meminfo_override: None,
         })
     }
 
@@ -342,7 +369,7 @@ pub(crate) fn stderr() -> Result<Stdio, String> {
         .map_err(|e| format!("stderr: {e}"))
 }
 
-fn shown<S: AsRef<OsStr>>(prog: &str, args: &[S]) -> String {
+pub(crate) fn shown<S: AsRef<OsStr>>(prog: &str, args: &[S]) -> String {
     let mut out = prog.to_owned();
     for a in args {
         out.push(' ');
@@ -365,9 +392,67 @@ pub fn read(path: &Path) -> Result<String, String> {
     Ok(text.trim_end_matches('\n').to_owned())
 }
 
-/// Writes `text` and a newline, as `echo TEXT >FILE` did.
+/// Default per-sandbox RAM in MiB, matching `burrow.agents.memory`.
+fn default_memory() -> u64 {
+    8192
+}
+
+/// Writes `text` and a newline, as `echo TEXT >FILE` did, but whole or not
+/// at all ([`durable_write`]): a kill never leaves it empty or half written.
 pub fn write_line(path: &Path, text: &str) -> Result<(), String> {
-    fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))
+    durable_write(path, format!("{text}\n").as_bytes())
+}
+
+/// [`write_line`], its file made `owner`'s (`chown`'s USER:GROUP) before
+/// it's there, so it's never there as anyone else's.
+pub(crate) fn write_line_owned(
+    agent: &Agent,
+    owner: &str,
+    path: &Path,
+    text: &str,
+) -> Result<(), String> {
+    staged_write(path, format!("{text}\n").as_bytes(), |staged| {
+        agent.run("chown", &[OsStr::new(owner), staged.as_os_str()])
+    })
+}
+
+/// Atomically and durably replaces `path` with `bytes` (mode 0644), syncing
+/// both the staged file and its parent directory so a crash never leaves a
+/// half-written record.
+pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    staged_write(path, bytes, |_| Ok(()))
+}
+
+/// [`durable_write`], with `ready` done to the staged file, by its path,
+/// before it's renamed over `path`. If `ready` fails, nothing is replaced.
+fn staged_write(
+    path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut staged = tempfile::Builder::new()
+        .prefix(".state-")
+        .tempfile_in(dir)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .and_then(|()| staged.write_all(bytes))
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    ready(staged.path())?;
+    staged
+        .persist(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// `touch FILE`: there, and modified now.
@@ -417,8 +502,75 @@ pub fn stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use burrow_grants::Capability;
+    use super::*;
+    use burrow_settings::grants::Capability;
     use conary_core::plugin;
+    use std::os::unix::fs::MetadataExt;
+
+    /// What's in `dir` that a write left staged.
+    fn staged(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".state-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_line_is_there_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("ttl-days");
+        write_line(&at, "7").unwrap();
+        assert_eq!(fs::read_to_string(&at).unwrap(), "7\n");
+        let before = fs::metadata(&at).unwrap().ino();
+        // Rewritten, it's a new file renamed over the old: never the old
+        // one cut to nothing and written again.
+        write_line(&at, "30").unwrap();
+        assert_eq!(fs::read_to_string(&at).unwrap(), "30\n");
+        assert_ne!(fs::metadata(&at).unwrap().ino(), before);
+        assert_eq!(staged(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_owned_line_is_its_owners_before_its_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let sandbox = dir.path().join("web-1");
+        fs::create_dir_all(&sandbox).unwrap();
+        let at = sandbox.join("project");
+        let said = dir.path().join("chown.said");
+        // chown says what it was given, and whether the file was there yet.
+        burrow_test::executable(
+            bin.join("chown"),
+            format!(
+                "#!/bin/sh\n[ -e '{}' ] && t=there || t=absent\n\
+                 printf '%s %s %s\\n' \"$1\" \"$(basename \"$2\")\" $t >> '{}'\n\
+                 [ ! -e '{}' ]\n",
+                at.display(),
+                said.display(),
+                dir.path().join("refuse").display()
+            ),
+        );
+        let mut cfg = crate::new::tests::config(dir.path());
+        cfg.path = bin.display().to_string();
+        let agent = Agent::new(&cfg, Path::new("/nonexistent.json")).unwrap();
+        write_line_owned(&agent, "dev:kvm", &at, "web").unwrap();
+        assert_eq!(fs::read_to_string(&at).unwrap(), "web\n");
+        let said_then = fs::read_to_string(&said).unwrap();
+        let [owner, name, then] = said_then.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{said_then}");
+        };
+        assert_eq!((owner, then), ("dev:kvm", "absent"), "{said_then}");
+        assert!(name.starts_with(".state-"), "{name}");
+
+        // A chown that fails publishes nothing, and leaves nothing staged.
+        fs::write(dir.path().join("refuse"), "").unwrap();
+        let other = sandbox.join("plugin");
+        assert!(write_line_owned(&agent, "dev:kvm", &other, "x").is_err());
+        assert!(!other.exists());
+        assert_eq!(staged(&sandbox), Vec::<String>::new());
+    }
 
     #[test]
     fn a_plugin_is_granted_from_its_own_engines_list() {

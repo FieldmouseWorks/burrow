@@ -1,6 +1,6 @@
 # The flow's state (Conary's docs/flow.md, "State and workers"), carried
 # over whenever who runs the flow changes (burrow.ledger.flow.data,
-# crates/burrow-ledger-access's `flow`). The flow, as burrow.user, keeps a
+# crates/burrow-conary's ledger_access/flow.rs). The flow, as burrow.user, keeps a
 # PR's record and a pause; the controller turned on (burrow.ledger
 # .controllerUser) still sees both, and so does the next one when it's
 # changed, and burrow.user again when it's turned off, the user it had
@@ -12,7 +12,7 @@
 # flow doesn't start on no state.
 #
 # cn here is a stand-in that keeps `flow pause` and reads `flow status`
-# where Conary does (conary-github's flow/persist.rs and pause.rs: the
+# where Conary does (conary-flow's flow/persist.rs and pause.rs: the
 # repo's directory under CONARY_DATA's flow/, its `open`, its records and
 # its `pause`). `conary` runs it on a real Conary's cn instead:
 #
@@ -44,13 +44,35 @@ let
           jq -n --argjson r "$read_at" --argjson s "$switches" --argjson d "$degraded" \
             '{read_at: $r, switches: $s} + (if $d == [] then {} else {degraded: $d} end)'
           ;;
+        "undo "*)
+          [ -d "$root" ] && [ -r "$root" ] || { echo "$root: unreadable" >&2; exit 1; }
+          [ ! -e "$root/flow/machine.pause" ] || { echo "machine paused" >&2; exit 65; }
+          spec=""
+          for arg in "''${@:2}"; do
+            case "$arg" in
+              *#*) spec=$arg; break ;;
+            esac
+          done
+          repo=''${spec%#*}
+          d=$root/flow/''${repo,,}
+          [ ! -e "$d/pause" ] || { echo "$repo paused" >&2; exit 65; }
+          printf '{"undos":[{"repo":"%s","pr":99}]}\n' "$repo"
+          ;;
         # The ledger's build loads its policy.
         *) exit 0 ;;
       esac
     '';
   };
   cn = if conary == null then standIn else conary;
-  # A PR's record as Conary saves one (conary-github's persist.rs Record),
+  doorGh = pkgs.writeShellScriptBin "gh" ''
+    case "$1 ''${2:-}" in
+      "auth token") echo gho_stand_in ;;
+      "api "*) printf 'HTTP/2.0 200\r\nContent-Type: application/json\r\n\r\n[]' ;;
+      *) echo "gh $*: unexpected" >&2; exit 1 ;;
+    esac
+  '';
+  machinePause = pkgs.writeText "machine.pause" (builtins.toJSON { scope = "machine"; reason = "stop"; at = 1; });
+  # A PR's record as Conary saves one (conary-flow's flow/persist.rs Record),
   # its memory holding a review asked and a stall clock, and the PRs the
   # flow last read open.
   record = pkgs.writeText "5.json" (builtins.toJSON {
@@ -89,13 +111,19 @@ pkgs.testers.runNixOSTest {
   name = "ledger-flow-data";
 
   nodes.machine = { config, lib, ... }: let ledger = config.burrow.ledger; in {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.ledger = {
       enable = true;
       package = cn;
+      gh = doorGh;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
+      door = {
+        enable = true;
+        repo = "sam/homelab";
+      };
     };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;
@@ -185,6 +213,50 @@ pkgs.testers.runNixOSTest {
         shows_both(flow, "conary-flow")
         machine.fail(f"test -e {old}")
         unreadable(flow, machine.succeed("id -u dev").strip())
+
+    with subtest("as the controller, the undo door still sees pauses without seeing the controller's flow data"):
+        if ${if conary == null then "True" else "False"}:
+            unit = machine.succeed("systemctl cat burrow-ledger-door.service")
+            cfg_path = next(line.split()[-1] for line in unit.splitlines() if line.startswith("ExecStart="))
+            door_cn = json.loads(machine.succeed(f"cat {cfg_path}"))["cn"]
+
+            # Controller holds a repository pause on sam/plain and private flow files.
+            machine.succeed("systemctl start burrow-ledger-door.service")
+            rc, err = machine.execute(f"runuser -u dev -- {door_cn} undo sam/plain#5 --reason test 2>&1")
+            assert rc != 0 and "sam/plain paused" in err, (rc, err)
+            machine.fail("test -e /run/burrow-ledger-door/pauses/flow/sam/plain/5.json")
+            machine.fail("test -e /run/burrow-ledger-door/pauses/flow/sam/plain/open")
+            assert machine.succeed(f"stat -c '%U %a' {flow}").strip() == "conary-flow 700"
+            unreadable(flow, machine.succeed("id -u dev").strip())
+            machine.fail("runuser -u dev -- touch /run/burrow-ledger-door/tamper")
+
+            # Dropping the pause lets the undo door succeed on the next pass.
+            machine.succeed(f"rm {flow}/flow/sam/plain/pause")
+            machine.succeed("systemctl start burrow-ledger-door.service")
+            out = machine.succeed(f"runuser -u dev -- {door_cn} undo sam/plain#5 --reason test")
+            assert '"pr":99' in out, out
+
+            # A machine-wide pause stops the undo door too.
+            machine.succeed(f"runuser -u conary-flow -- cp ${machinePause} {flow}/flow/machine.pause")
+            machine.succeed("systemctl start burrow-ledger-door.service")
+            rc, err = machine.execute(f"runuser -u dev -- {door_cn} undo sam/plain#5 --reason test 2>&1")
+            assert rc != 0 and "machine paused" in err, (rc, err)
+
+            # A symlink planted at a pause location fails closed and exposes nothing.
+            machine.succeed("echo root >/var/lib/root-secret && chmod 600 /var/lib/root-secret")
+            machine.succeed(f"rm {flow}/flow/machine.pause")
+            machine.succeed(f"runuser -u conary-flow -- ln -s /var/lib/root-secret {flow}/flow/machine.pause")
+            machine.fail("systemctl start burrow-ledger-door.service")
+            machine.succeed("systemctl reset-failed burrow-ledger-door.service")
+            assert machine.succeed("stat -c '%U %a' /var/lib/root-secret").strip() == "root 600"
+            machine.fail("runuser -u dev -- cat /var/lib/root-secret")
+
+            # Restore clean repo pause state as conary-flow for subsequent subtests.
+            machine.succeed(f"rm {flow}/flow/machine.pause /var/lib/root-secret")
+            machine.succeed(f"runuser -u conary-flow -- env CONARY_DATA={flow} cn flow pause sam/plain --reason held")
+            machine.succeed("systemctl start burrow-ledger-door.service")
+            rc, err = machine.execute(f"runuser -u dev -- {door_cn} undo sam/plain#5 --reason test 2>&1")
+            assert rc != 0 and "sam/plain paused" in err, (rc, err)
 
     with subtest("changed, the next controller has it, and the last keeps none"):
         first = machine.succeed("id -u conary-flow").strip()

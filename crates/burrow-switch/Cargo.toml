@@ -1,15 +1,17 @@
 [package]
 name = "burrow-switch"
-description = "HOST-switch and HOST-confirm: system changes with a dead man's switch"
+description = "HOST-switch, HOST-confirm and HOST-boot: system changes with a dead man's switch and trial boots"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+burrow-process = { path = "../burrow-process" }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }

@@ -9,7 +9,7 @@
 { self, pkgs }:
 let
   system = pkgs.stdenv.hostPlatform.system;
-  examplePlugin = self.packages.${system}.burrow-example-plugin;
+  examplePlugin = self.packages.${system}.burrow-settings;
 
   # Third conformance plugin v1 (Nix-built package in /nix/store).
   thirdV1 = pkgs.runCommand "third-conformance-plugin-1.0.0" {
@@ -81,12 +81,14 @@ pkgs.testers.runNixOSTest {
   name = "settings-plugins";
   nodes.machine = { lib, ... }: {
     imports = [
-      self.nixosModules.proj
+      (import ./pipeline-on.nix { }) self.nixosModules.proj
       ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs = { }; fileSystems = { }; boot = { }; })
     ];
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       minFreeMemory = 0;
       inherit gh;
     };
@@ -98,7 +100,6 @@ pkgs.testers.runNixOSTest {
       door = {
         enable = true;
         repo = "sam/box";
-        authors = [ { login = "sam"; id = 1; } ];
         inherit gh;
       };
     };

@@ -1,12 +1,13 @@
 # The house style
 
-What every repo shares beyond the [repo baseline](repo-baseline.md): the same
-rules for agents and the same commit style. Each piece has one home, so a
-change is made once and reaches every repo.
+What every repo shares: the same rules for agents, the same commit style and
+the same [baseline](#the-repo-baseline) of files. Each piece has one home, so
+a change is made once and reaches every repo. Where the baseline sits in the
+pipeline is [the canon's](CANON.md#the-repo-baseline).
 
 | Layer | Home | What's in it |
 |---|---|---|
-| The machine | `burrow.claude` | Permissions, the guard, the one-way doors, and which model does what. Every Claude on the box gets it; nothing in a repo repeats it. |
+| The machine | `burrow.claude` and the settings overlay | Permissions, the guard and the one-way doors (`burrow.claude`); which engine, model and effort each role runs on ([settings](settings.md)). Every session on the box gets them; nothing in a repo repeats them. |
 | Every repo | The blocks in `house/`, copied into AGENTS.md | The house rules and the commit style ([`house/rules.md`](../house/rules.md)), how a PR lands ([`house/prs.md`](../house/prs.md)), and the shared review rules ([`house/review.md`](../house/review.md)). They live in the repo because Codex, cloud sessions and outside contributors never see the machine. |
 | Every code repo | [`lib/project.nix`](../lib/project.nix), through its `flake.nix` | The toolchains, and the gate: format, lint and tests in `nix flake check`. CI only calls it. |
 | Each project | the repo itself | Its domain rules, its own review risks, how to build and test it, its verification tools, ADRs, status docs and deploys. |
@@ -92,12 +93,13 @@ Every repo with code gets a `flake.nix` from the template
   when the copy of `flake-check.yml` that signed it is at a commit on burrow's
   main, so a repo's candidates and negatives call it from there, never from
   their own tree. burrow's own `flake.yml` does that in a second call,
-  `train`, at `@main`, for its candidates (its whole gate, legs and all) and
+  `train`, pinned to a commit on `main` (checked by `.github/workflows/house.yml`),
+  for its candidates (its whole gate, legs and all) and
   its PRs to main (their only negative, pr-gate off), while `check` keeps every
-  PR's own gate until the train lands burrow's PRs, and its negative on a PR
-  to any other base: the train's configuration
+  PR's own gate, and its negative on a PR to any other base: the train's
+  configuration
   names `train / check` and `train / negative`
-  ([train.rs](../crates/burrow-workflows/tests/workflows/train.rs) holds which run takes
+  ([train.rs](../crates/burrow-flake-check/tests/workflows/train.rs) holds which run takes
   which call). Both callers route the train call using exact branch names in
   `train-route`: GitHub expression equality would also match case variants of
   the default branch, which are distinct git branches. `flake-gate` runs a
@@ -107,14 +109,15 @@ Every repo with code gets a `flake.nix` from the template
   lane: only the checks named in `docs-checks`, and none of autoland's
   proofs. Every repo runs it again for a new base, from the template's
   `flake-retarget.yml`, which takes pull_request's `edited` so `flake.yml`
-  doesn't: autoland counts a run only for the base it judged, and what a PR
+  doesn't: the flow counts a run only for the base it judged, and what a PR
   changes depends on its base, but a title or body edit also starts a run of
   whichever workflow takes `edited`, whose job skips, and that run in
   `flake.yml` would keep a ruleset from counting the required `check / check`.
   Check what the build
-  reads before listing a path: burrow's
-  own `docs/` and `house/` are in its machines' config, so they aren't on
-  its list. A repo's heavier gates (VM replays, browser tiers, databases)
+  reads before listing a path: the docs burrow's crates' tests read (its
+  canon, whose crate map they hold every crate to, the settings reference
+  and the docs they link, listed in `modules/autoland/baseline-docs.json`)
+  and its `house/` aren't on its list. A repo's heavier gates (VM replays, browser tiers, databases)
   stay its own jobs, alongside it, and run their tools from `nix develop`.
 - Beside it, `.github/workflows/house.yml` from the template runs burrow's
   [house action](../.github/actions/house/action.yml) on every PR, and again
@@ -183,6 +186,43 @@ CONTRIBUTING asks for it.
 - ADRs, status docs, PR and issue templates, CONTRIBUTING.
 - Its license.
 
+## The repo baseline
+
+What every repo is held to, brought up to it in one PR, opened ready for
+review, that goes through the same flow as any other:
+
+- **CI** on every PR that builds the code and runs its tests, in any repo
+  with code: the [flake gate](#the-gate-is-the-flake), from burrow's
+  template, with the template's house workflow beside it. Pin actions to a
+  commit (Renovate keeps them current). Jobs the flake can't hold stay
+  alongside it.
+- **Rust workspaces** turn on `too_many_lines = "warn"` under
+  `[workspace.lints.clippy]` (or `[lints.clippy]` in a single-crate repo),
+  with every member inheriting `[lints] workspace = true`, so CI's clippy
+  holds function length by machine. An existing over-length function carries
+  a per-function `#[expect(clippy::too_many_lines, reason = "...")]` until
+  it's shortened.
+- **Code scanning** in a public repo: a `code-scanning.yml` like
+  [burrow's](../.github/workflows/code-scanning.yml) calling the shared
+  [`codeql.yml`](../.github/workflows/codeql.yml) with the repo's CodeQL
+  languages, and GitHub's default setup off (the two can't both upload).
+- **AGENTS.md** with [the house blocks](#the-house-blocks), the review block
+  inside `## Code Review Rules` followed by the repo's own P1 risks, plus
+  what the repo's own agents need (how to build, test and run it). The
+  reviewers apply only that section of the AGENTS.md nearest each changed
+  file, as the base branch has it, so review rules under any other heading
+  move under it.
+- **CLAUDE.md** containing `@AGENTS.md`, then anything only Claude needs.
+- **README.md**: what it is, how to build and run it, and its license.
+- **.gitignore** for the language's build output and editor files.
+- **LICENSE** in public repos (ask the owner which, if there's none).
+- **One dependency bot.** Renovate covers every repo from the machine (a
+  `renovate.json` only adds to it). A repo set aside for Dependabot on
+  purpose goes on `burrow.updates.renovate.followOnly`, so Renovate still
+  moves its pins on the owner's own repos and nothing else.
+- **CODEOWNERS** only for paths the owner must sign off on themselves, never
+  `*`: the owner can't approve PRs their own sessions open.
+
 ## Executable fixtures in burrow's Rust tests
 
 [`burrow-test`](../crates/burrow-test/src/lib.rs) owns executable installation:
@@ -196,7 +236,7 @@ For directory permissions and non-executable file metadata, use
 `burrow_test::permissions(path, mode)`. It refuses execute bits on a file. `burrow_test::copy_file(from, to)`
 copies data fixtures and refuses executable sources or destinations.
 The workspace's
-[`test_executables`](../crates/burrow-workflows/tests/workflows/test_executables.rs)
+[`test_executables`](../crates/burrow-flake-check/tests/workflows/test_executables.rs)
 test follows inline and external test modules and rejects direct permission
 setters, including aliases, macro calls and permission-changing commands.
 To run its negative control against another checkout's `crates/`, set

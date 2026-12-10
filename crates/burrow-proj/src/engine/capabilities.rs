@@ -5,7 +5,7 @@ use crate::{
     config::{Config, McpServer},
     job::Job,
 };
-pub use burrow_grants::Capability;
+pub use burrow_settings::grants::Capability;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -62,6 +62,7 @@ fn var(env: Env, name: &str) -> Option<PathBuf> {
     env(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn resolve(
     cfg: &Config,
     job: &Job,

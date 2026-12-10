@@ -66,21 +66,30 @@ fn path(file: &str) -> Regex {
 
 /// How the guidance names the option: its name or a dotted tail of it of
 /// two parts or more, `burrow.` before it or not, or its last part alone
-/// when that's a word of its own making (`maxJobs`, not `rounds`).
+/// when that's a word of its own making (`maxJobs`, not `rounds`). A one-part
+/// lowercase option (`authors`) needs the `burrow.` prefix so ordinary prose
+/// mentioning authors isn't mistaken for the setting.
 fn names(s: &Setting) -> Regex {
     let parts: Vec<_> = s.name.split('.').collect();
-    let mut tails: Vec<String> = (0..parts.len().saturating_sub(1))
-        .map(|i| escape(&parts[i..].join(".")))
-        .collect();
-    let last = parts[parts.len() - 1];
-    if last.chars().any(|c| c.is_ascii_uppercase()) {
-        tails.push(escape(last));
-    }
-    Regex::new(&format!(
-        r"(?:^|[^\w.])(?:burrow\.)?(?:{})(?:$|[^\w.]|\.(?:\s|$))",
-        tails.join("|")
-    ))
-    .expect("an option's names are a regex")
+    let pattern = if parts.len() == 1 {
+        let last = parts[0];
+        if last.chars().any(|c| c.is_ascii_uppercase()) {
+            format!(r"(?:burrow\.)?{}", escape(last))
+        } else {
+            format!(r"burrow\.{}", escape(last))
+        }
+    } else {
+        let mut tails: Vec<String> = (0..parts.len() - 1)
+            .map(|i| escape(&parts[i..].join(".")))
+            .collect();
+        let last = parts[parts.len() - 1];
+        if last.chars().any(|c| c.is_ascii_uppercase()) {
+            tails.push(escape(last));
+        }
+        format!(r"(?:burrow\.)?(?:{})", tails.join("|"))
+    };
+    Regex::new(&format!(r"(?:^|[^\w.]){pattern}(?:$|[^\w.]|\.(?:\s|$))"))
+        .expect("an option's names are a regex")
 }
 
 /// What states its value: any of [`VALUE`], a word its kind allows, or

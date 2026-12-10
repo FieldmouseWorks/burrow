@@ -14,14 +14,20 @@
 # which its group lets it read and the log write: never another run's
 # folder, tree or processes, another repo's mirror, nor the producer's
 # key, records or App. The verdict is the work's exit, which the unit
-# keeps (0 or 1 leave it active, anything else fails it), and the producer
-# alone may start and stop those units (polkit).
+# keeps (0 or 1, or 2 for the machine failing, leave it active; a kill or
+# a timeout fails it), and the producer alone may start and stop those
+# units (polkit).
 #
 # Off by default: Conary#314 turns the flow's plugins on, with the
 # producer's key and its line in the machine's producers file.
 # Part of burrow.autoland, which imports it.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.autoland.plugins.proof;
   autoland = config.burrow.autoland;
@@ -90,6 +96,17 @@ in
       '';
     };
 
+    nixJobs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 3;
+      description = ''
+        How many derivations a proof's build has Nix build at once in its
+        heavy slot (heavy's `--nix-jobs`, which divides the slot's threads
+        among them): the VM tests a proof runs, side by side. 1 is one at a
+        time, as every heavy run builds.
+      '';
+    };
+
     timeoutMinutes = lib.mkOption {
       type = lib.types.ints.positive;
       default = autoland.proofTimeoutMinutes;
@@ -106,6 +123,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer;
         credential = "proof-key";
         flow = autoland.flowConfigs;
@@ -117,7 +136,18 @@ in
         systemctl = "${config.systemd.package}/bin/systemctl";
         timeout = cfg.timeoutMinutes * 60;
         nix = "${config.nix.package}/bin";
-        heavy = if config.burrow.cpu.enable then [ "${config.burrow.tools.heavy}/bin/heavy" "--" ] else null;
+        # A build's worker holds one slot from its first nix call to its
+        # end (work.rs, `hold`), with nixJobs derivations at once.
+        heavy =
+          if config.burrow.cpu.enable then
+            [
+              "${config.burrow.tools.heavy}/bin/heavy"
+              "--nix-jobs"
+              (toString cfg.nixJobs)
+              "--"
+            ]
+          else
+            null;
         # The unit's own /var/tmp (PrivateTmp, which DynamicUser brings),
         # gone when the unit is: a run's clone and its home.
         trees = "/var/tmp";
@@ -150,6 +180,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    burrow.evalReserve.enable = true;
     assertions = [
       {
         assertion = config.burrow.ledger.enable && flow.controller != null;
@@ -177,6 +208,7 @@ in
     systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
 
     systemd.services.autoland-proof = {
+      burrow.pipeline.layer = "proofs";
       description = "Conary's proof producer: the flow's proofs, run and signed";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each
@@ -193,8 +225,9 @@ in
         LoadCredential = [ "proof-key:${cfg.keyFile}" ];
         # Its mirrors and runs' specs, for its worker's group to read.
         UMask = "0027";
-        # A restart stops the runs whose requests it lost, and their
-        # plugins see their connections close.
+        # On a deploy restart, the producer drains cleanly and leaves live
+        # worker units running to re-adopt on startup; lowering the pipeline
+        # layer stops every unit via pipeline-proofs.target.
         Restart = "on-failure";
       };
     };
@@ -202,16 +235,23 @@ in
     # One run's work: its exit, kept until the producer stops it, is the
     # verdict (crates/burrow-proof, work.rs).
     systemd.services."${worker}@" = {
+      burrow.pipeline.layer = "proofs";
       description = "A proof producer's run %i";
-      # Its producer, which alone reads how it ended: a run outliving it
-      # is no one's.
-      bindsTo = [ "autoland-proof.service" ];
-      after = [ "autoland-proof.service" ];
-      # Anything but 0 or 1 is no verdict: the unit fails, and goes.
+      # Survives a producer restart for a deploy so the restarted producer
+      # re-adopts it; lowering the pipeline layer stops it via
+      # pipeline-proofs.target (`burrow.pipeline.layer`).
+      after = [ "burrow-eval-reserve.service" ];
+      wants = [ "burrow-eval-reserve.service" ];
+      # A kill or a timeout keeps no exit: the unit fails, and goes.
       unitConfig.CollectMode = "inactive-or-failed";
       # A switch leaves a run be: its producer stops it.
       restartIfChanged = false;
-      path = [ pkgs.bash pkgs.coreutils config.programs.git.package config.nix.package ];
+      path = [
+        pkgs.bash
+        pkgs.coreutils
+        config.programs.git.package
+        config.nix.package
+      ];
       environment = {
         # Its copy of its repo is the producer's, which git (and nix's git)
         # refuses to read unless it's named safe.
@@ -222,8 +262,10 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        # A fail is a verdict too, kept as the unit's success.
-        SuccessExitStatus = "1";
+        # A fail is a verdict too, and the worker's own word that the
+        # machine failed (2) is no verdict but is kept as well, so the
+        # producer reads it, and why, before systemd collects the unit.
+        SuccessExitStatus = "1 2";
         # A user of its own, named for the run (an unnamed one would be
         # named for the template, which every run would share), and the
         # producer's group, for its run's folder, the only part of the

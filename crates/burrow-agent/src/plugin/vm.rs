@@ -48,6 +48,7 @@ impl Vm<'_> {
     /// Boots it, runs the request, and kills it: the plugin's answer, its
     /// log handed to `log` as it comes.
     pub fn run(&self, request: String, log: &mut dyn FnMut(String)) -> Result<String, String> {
+        let _vm_lease = crate::admission::acquire(self.agent, None)?;
         let (dir, a) = (&self.dir, self.attach);
         self.directory()?;
         let mut running = Running(Vec::new());

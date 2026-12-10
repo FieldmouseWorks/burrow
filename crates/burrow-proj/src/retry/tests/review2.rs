@@ -65,9 +65,17 @@ fn startup_without_an_outcome_is_rate_limited_without_blocking_other_jobs() {
         format!("#!/bin/sh\necho launched >>'{}'\n", count.display()),
     );
     pass(&r.cfg).unwrap();
+    // The launch published its attempt. Stamped again now, the two seconds
+    // it defers the next launch can't run out before the next look on a
+    // loaded runner.
+    let attempt = Job::new(&r.cfg, "broken").turn("1", "retry-attempt");
+    assert!(attempt.exists());
+    let stamp = || swap(&attempt, &now_nanos().to_string()).unwrap();
+    stamp();
     assert_eq!(pass(&r.cfg).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
     pending(&r, "healthy");
+    stamp();
     assert_eq!(pass(&r.cfg).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
 }
@@ -98,7 +106,7 @@ fn legacy_adoption_requires_kernel_census_waiting_not_sandbox_artifacts() {
     )
     .unwrap();
     start(&mut r, "legacy", "old", "/ordinary");
-    until(|| fs::read_dir(r.cfg.jobs.join(".queue")).unwrap().count() == 1);
+    until(|| queued_count(&r.cfg) == 1);
     let job = Job::new(&r.cfg, "legacy");
     fs::remove_file(job.turn("1", "execution")).unwrap();
     let barrier = File::create(r.cfg.jobs.join(".slots/.lock")).unwrap();

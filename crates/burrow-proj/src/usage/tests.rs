@@ -227,9 +227,8 @@ fn the_close_until_it_got_through_and_the_record_a_stall_after() {
 /// watches: each is looked at again (one whose job is gone, dropped).
 #[test]
 fn every_change_looks_at_every_watched_turn_again() {
-    let (d, cfg) = rig();
-    let waits = d.path().join(".waits");
-    fs::create_dir_all(&waits).unwrap();
+    let (_d, cfg) = rig();
+    let file = cfg.waits.clone().unwrap();
     for (when, change) in [
         (
             "record",
@@ -239,9 +238,15 @@ fn every_change_looks_at_every_watched_turn_again() {
         ),
         ("back", Box::new(|c: &Config| back(c, None))),
     ] {
-        fs::write(waits.join("gone-1"), "{}\n").unwrap();
+        let gone = json!({"what": "proj job gone-1", "phase": "turn 1 is running",
+            "since": 1, "due": 2, "link": null, "kick": null});
+        fs::write(
+            &file,
+            json!({"at": 1, "items": {"gone-1": gone}}).to_string(),
+        )
+        .unwrap();
         change(&cfg);
-        assert!(!waits.join("gone-1").exists(), "{when}");
+        assert!(crate::waits::entry_of(&cfg, "gone-1").is_none(), "{when}");
     }
 }
 

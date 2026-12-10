@@ -61,6 +61,7 @@ pub fn execute(
 
 /// [`execute`], forwarding each complete stdout line from Claude Code to
 /// `on_line` in real time as it arrives.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn execute_with_stream(
     config: &PluginConfig,
     grants: &command::Grants,
@@ -654,6 +655,15 @@ pub fn classify_output(
 fn classify_refusal(mode: Mode, last: &Value, records: &[Value], now: i64) -> Option<Refusal> {
     match mode {
         Mode::Claude => {
+            if last["subtype"] == "error_max_budget_usd" {
+                let reason = error_text(last)
+                    .unwrap_or_else(|| "claude reached its --max-budget-usd ceiling".to_owned());
+                return Some(Refusal {
+                    kind: RefusalKind::BudgetExhausted,
+                    reason,
+                    resets_at: None,
+                });
+            }
             let (resets_at, reason) = claude::refused_records(last, records.iter().cloned(), now)?;
             let kind = if reason == claude::LOGGED_OUT {
                 RefusalKind::LoginExpired

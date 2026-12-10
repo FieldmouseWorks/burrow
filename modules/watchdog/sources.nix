@@ -24,8 +24,14 @@ in
       description = ''
         What it watches, by name: each a JSON file its source rewrites with
         what it waits on now, `{"at": EPOCH, "items": {KEY: {"what", "link",
-        "phase", "since", "due", "kick"}}}` (crates/burrow-watchdog). The
-        modules that have such waits add theirs.
+        "phase", "since", "due", "kick"}}}` (crates/burrow-watchdog). An
+        item may also say what its source found of what ends its wait, for
+        the one stall rule: `wait` (it, in words), `wait_on` (what can end
+        it, any one of them: `job:ID`, a PR or issue, or in words what no
+        item is), `released` (when what ends it came
+        about), `never` (why nothing can end it) and `paused` (the owner's
+        pause it waits on, in words: shown, never a stall, and no `due`).
+        The modules that have such waits add theirs.
       '';
       type = types.attrsOf (types.submodule {
         options = {
@@ -58,6 +64,18 @@ in
           };
         };
       });
+    };
+
+    ownerNotices = mkOption {
+      default = { };
+      type = types.attrsOf types.str;
+      description = ''
+        Owner-notice projection files, by source name: each a JSON file
+        (`{"at": EPOCH, "notices": {KEY: {...}}}`) listing active owner
+        requests (joined on Conary's subject key) and flow owner notices.
+        The watchdog publishes each once via notify (closing it when it
+        clears) and writes their deduplicated digest to owner-notices.json.
+      '';
     };
   };
 }

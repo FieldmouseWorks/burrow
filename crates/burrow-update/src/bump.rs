@@ -1,5 +1,10 @@
 //! What's new upstream: every flake input, and Claude Code's latest release,
-//! brought into the clone and committed as a bump.
+//! brought into the clone and committed as a bump. An input that follows
+//! another's (a machine's nixpkgs taken from its module source's lock, say)
+//! isn't bumped on its own: it moves when that one does, and the bump says
+//! so.
+
+use std::collections::BTreeSet;
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -12,7 +17,8 @@ use crate::{Broke, Config};
 /// pins it.
 pub const CLAUDE: &str = "claude-code";
 
-/// The flake's inputs, as nix reads its lock.
+/// The flake's inputs a bump brings up to upstream, as nix reads its lock:
+/// its roots, but those that follow another's.
 pub fn inputs(cfg: &Config) -> Result<Vec<String>, Broke> {
     let out = cfg
         .run_as_user("nix")
@@ -30,7 +36,11 @@ pub fn inputs(cfg: &Config) -> Result<Vec<String>, Broke> {
         return Err(Broke("nix flake metadata: no root inputs".into()));
     };
     // In order, as jq's keys has them.
-    let mut inputs: Vec<String> = inputs.keys().cloned().collect();
+    let mut inputs: Vec<String> = inputs
+        .iter()
+        .filter(|(_, entry)| entry.is_string())
+        .map(|(name, _)| name.clone())
+        .collect();
     inputs.sort();
     Ok(inputs)
 }
@@ -122,12 +132,25 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// What moved since `base`: "nixpkgs cd4ea8d -> 1a2b3c4" for each of
-/// `inputs` whose locked commit did, and Claude Code's version.
+/// `inputs`, and each root of either lock (one that follows another's
+/// included), whose locked commit did, and Claude Code's version.
 pub fn describe(cfg: &Config, inputs: &[String], base: &str) -> Vec<String> {
     let old_lock = shown(cfg, base, "flake.lock");
     let new_lock = read(&cfg.work.join("flake.lock"));
+    let roots = |lock: &Value| -> Vec<String> {
+        lock["nodes"]["root"]["inputs"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let names: BTreeSet<String> = inputs
+        .iter()
+        .cloned()
+        .chain(roots(&old_lock))
+        .chain(roots(&new_lock))
+        .collect();
     let mut moved = Vec::new();
-    for i in inputs {
+    for i in &names {
         let (old, new) = (locked(&old_lock, i), locked(&new_lock, i));
         if old != new {
             moved.push(format!("{i} {old} -> {new}"));
@@ -155,14 +178,30 @@ pub fn said(moved: &[String]) -> String {
 }
 
 /// The commit `input` is locked to in `lock`, short, as `git log --oneline`
-/// shows one: nothing for an input that isn't locked to one, or that
-/// follows another's (which says what moved).
+/// shows one: the one it follows, when it follows another's, and nothing
+/// for an input that isn't locked to one.
 fn locked(lock: &Value, input: &str) -> String {
-    let node = lock["nodes"]["root"]["inputs"][input]
-        .as_str()
-        .unwrap_or("");
+    let node = node(lock, &lock["nodes"]["root"]["inputs"][input], 0).unwrap_or("");
     let rev = lock["nodes"][node]["locked"]["rev"].as_str().unwrap_or("");
     rev.chars().take(7).collect()
+}
+
+/// The lock's node an input's `entry` names: itself, or, for one that
+/// follows another's (a path of input names from the root), the node at the
+/// end of that path, which may follow another in turn (lib/lock-node.nix
+/// reads it the same way). Nothing when the path leads nowhere.
+fn node<'a>(lock: &'a Value, entry: &'a Value, depth: u8) -> Option<&'a str> {
+    match entry {
+        Value::String(name) => Some(name),
+        Value::Array(path) if depth < 32 => path.iter().try_fold("root", |at, step| {
+            node(
+                lock,
+                &lock["nodes"][at]["inputs"][step.as_str()?],
+                depth + 1,
+            )
+        }),
+        _ => None,
+    }
 }
 
 fn read(path: &std::path::Path) -> Value {

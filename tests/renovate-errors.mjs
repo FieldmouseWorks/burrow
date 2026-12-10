@@ -1,4 +1,4 @@
-// The wrapper's contract with Renovate (crates/burrow-renovate, run.rs):
+// The wrapper's contract with Renovate (crates/burrow-deps, renovate/run.rs):
 // discovery narrowed by autodiscoverFilter still lists the installation, and
 // a rate limit met there reaches the JSON error log, through the file
 // descriptor the wrapper hands it, as typed rate-limit-exceeded errors.

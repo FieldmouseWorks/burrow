@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use burrow_github::{Gh, call, call_once};
-use burrow_systemd::working;
+use burrow_process::systemd::working;
 use serde_json::{Value, json};
 
 use crate::config::{Config, Fresh};

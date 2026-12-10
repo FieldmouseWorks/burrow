@@ -205,3 +205,209 @@ fn recording_a_choice_never_follows_job_state_links_and_reports_failures() {
     fs::create_dir_all(dir.join("3.engine")).unwrap();
     assert!(job.record_choice("3", &set).is_err());
 }
+
+#[test]
+fn confined_atomic_writes_replace_symlinks_and_reject_symlinked_parents() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+    let denied = p.join("denied");
+    fs::write(&denied, "denied host secret\n").unwrap();
+
+    let dir = p.join("job");
+    fs::create_dir(&dir).unwrap();
+
+    // Symlink at target: write, write_public, swap, and guest::declare all
+    // replace the link atomically without modifying the denied target.
+    for (name, via) in [
+        ("private", "write"),
+        ("public", "write_public"),
+        ("swapped", "swap"),
+        ("guest.json", "guest"),
+    ] {
+        let target = dir.join(name);
+        symlink(&denied, &target).unwrap();
+        match via {
+            "write" => crate::state_reads::write(&target, "new-private\n").unwrap(),
+            "write_public" => crate::state_reads::write_public(&target, "new-public\n").unwrap(),
+            "swap" => crate::swap(&target, "new-swapped\n").unwrap(),
+            "guest" => crate::guest::declare(&target, &["done".into()]).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(fs::read_to_string(&denied).unwrap(), "denied host secret\n");
+        assert!(!target.is_symlink(), "{name} should no longer be a symlink");
+    }
+
+    // Hard link at target: replaced with a new inode, denied file untouched.
+    let hard = dir.join("hard");
+    fs::hard_link(&denied, &hard).unwrap();
+    crate::swap(&hard, "replaced-hard\n").unwrap();
+    assert_eq!(fs::read_to_string(&denied).unwrap(), "denied host secret\n");
+    assert_eq!(fs::read_to_string(&hard).unwrap(), "replaced-hard\n");
+
+    // Symlinked parent directory: refused before creating any temp file.
+    let real = p.join("real-host-dir");
+    fs::create_dir(&real).unwrap();
+    let escaped = p.join("escaped");
+    symlink(&real, &escaped).unwrap();
+    assert!(crate::state_reads::write(escaped.join("out"), "bad").is_err());
+    assert!(crate::swap(&escaped.join("out"), "bad").is_err());
+    assert!(fs::read_dir(&real).unwrap().next().is_none());
+}
+
+#[test]
+fn one_way_timeout_never_follows_symlinks_planted_in_job_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+    let mut cfg: Config = serde_json::from_value(example()).unwrap();
+    cfg.jobs = p.join("jobs");
+    cfg.host_state = Some(p.join("host-state"));
+    cfg.kick.clear();
+    cfg.tools.systemctl = p.join("systemctl");
+    burrow_test::executable(&cfg.tools.systemctl, "#!/bin/sh\nexit 3\n");
+
+    let job = Job::new(&cfg, "j-one-way");
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    crate::ask::record(
+        &job,
+        &crate::ask::Recommendation {
+            default: "keep existing state".into(),
+            one_way: true,
+            about: None,
+        },
+    )
+    .unwrap();
+    crate::ask::finish(&cfg, &job, "ask").unwrap();
+
+    // Move the question deadline into the past so ask::expire fires the
+    // one-way timeout path for turn 2.
+    let qpath = crate::ask::host_path(&job, "question");
+    let mut q: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&qpath).unwrap()).unwrap();
+    q["due"] = serde_json::json!(crate::now() - 10);
+    crate::state_reads::write(&qpath, q.to_string()).unwrap();
+
+    let denied = p.join("denied-host-file");
+    fs::write(&denied, "denied host secret\n").unwrap();
+    for name in ["2.result", "2.end", "2.outcome", "2.jsonl", "2.timeout"] {
+        symlink(&denied, job.path(name)).unwrap();
+    }
+
+    {
+        let _lock = job.lock().unwrap();
+        assert_eq!(crate::ask::expire(&cfg, &job).unwrap(), None);
+    }
+
+    assert_eq!(
+        fs::read_to_string(&denied).unwrap(),
+        "denied host secret\n",
+        "one-way timeout must not write through job.dir symlinks"
+    );
+    for name in ["2.result", "2.end", "2.outcome", "2.jsonl", "2.timeout"] {
+        let path = job.path(name);
+        assert!(
+            !path.is_symlink(),
+            "{name} should be replaced with a regular file"
+        );
+        assert!(path.is_file(), "{name} should exist as a regular file");
+    }
+    assert_eq!(crate::read(&job.turn("2", "end")).as_deref(), Some("done"));
+    assert_eq!(
+        crate::read(&job.turn("2", "outcome")).as_deref(),
+        Some("done")
+    );
+    assert!(
+        crate::read(&job.turn("2", "result"))
+            .unwrap()
+            .contains("keep existing state")
+    );
+}
+
+#[test]
+fn confined_writes_and_remove_any_clear_obstructing_directories_without_following_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+
+    let protected = p.join("protected-host-dir");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("keep"), "untouched\n").unwrap();
+
+    let dir = p.join("job");
+    fs::create_dir(&dir).unwrap();
+
+    // Obstruct target with a non-empty directory containing both a regular file
+    // and a symlink pointing outside into `protected`.
+    let timeout = dir.join("timeout");
+    fs::create_dir_all(timeout.join("nested")).unwrap();
+    fs::write(timeout.join("nested/junk"), "noise").unwrap();
+    symlink(&protected, timeout.join("escape")).unwrap();
+
+    // Default atomic writers refuse to delete an obstructing directory.
+    assert!(crate::state_reads::write_public(&timeout, "30m\n").is_err());
+    assert!(timeout.is_dir());
+
+    // Published-file restoration explicitly clears directory obstructions safely.
+    crate::state_reads::write_public_replacing_dir(&timeout, "30m\n").unwrap();
+    assert!(timeout.is_file() && !timeout.is_dir());
+    assert_eq!(fs::read_to_string(&timeout).unwrap(), "30m\n");
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+
+    // Same for remove_any: clears an obstructing directory without entering
+    // symlinks inside it.
+    let idle = dir.join("idle");
+    fs::create_dir_all(idle.join("sub")).unwrap();
+    fs::write(idle.join("sub/file"), "junk").unwrap();
+    symlink(&protected, idle.join("escape")).unwrap();
+
+    crate::state_reads::remove_any(&idle).unwrap();
+    assert!(idle.symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+}
+
+#[test]
+fn confined_restoration_clears_unreadable_nested_directory_obstructions() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+
+    let protected = p.join("protected-host-dir");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("keep"), "untouched\n").unwrap();
+
+    let dir = p.join("job");
+    fs::create_dir(&dir).unwrap();
+
+    let timeout = dir.join("timeout");
+    fs::create_dir_all(timeout.join("nested")).unwrap();
+    fs::write(timeout.join("nested/junk"), "noise").unwrap();
+    symlink(&protected, timeout.join("escape")).unwrap();
+    burrow_test::permissions(timeout.join("nested"), 0o000);
+    burrow_test::permissions(&timeout, 0o000);
+
+    crate::state_reads::write_public_replacing_dir(&timeout, "30m\n").unwrap();
+    assert!(timeout.is_file() && !timeout.is_dir());
+    assert_eq!(fs::read_to_string(&timeout).unwrap(), "30m\n");
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+
+    let idle = dir.join("idle");
+    fs::create_dir_all(idle.join("nested")).unwrap();
+    fs::write(idle.join("nested/file"), "junk").unwrap();
+    symlink(&protected, idle.join("escape")).unwrap();
+    burrow_test::permissions(idle.join("nested"), 0o000);
+    burrow_test::permissions(&idle, 0o000);
+
+    crate::state_reads::remove_any(&idle).unwrap();
+    assert!(idle.symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_to_string(protected.join("keep")).unwrap(),
+        "untouched\n"
+    );
+}

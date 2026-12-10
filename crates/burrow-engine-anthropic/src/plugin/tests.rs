@@ -112,8 +112,14 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
         ("GH_TOKEN", "ghp_secret".into()),
         ("GITHUB_TOKEN", "ghs_secret".into()),
         ("GH_TOKEN_SOCKET", "/run/gh.sock".into()),
-        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret".into()),
+        ("GH_ENTERPRISE_TOKEN", "ghe_secret".into()),
+        ("GITHUB_ENTERPRISE_TOKEN", "ghe_secret".into()),
         ("ANTHROPIC_API_KEY", "api-secret".into()),
+        ("ANTHROPIC_AUTH_TOKEN", "auth-secret".into()),
+        ("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "3".into()),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret".into()),
+        ("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh-secret".into()),
+        ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "4".into()),
         ("UNRELATED_SECRET", "do-not-forward".into()),
         (
             "PROJ_CAPABILITIES",
@@ -131,7 +137,11 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
                     "args": ["-", "UNIX-CONNECT:/run/agent/mcp-0.sock"],
                     "env": {
                         "KEEP": "yes",
-                        "GH_TOKEN": "must-be-stripped"
+                        "GH_TOKEN": "must-be-stripped",
+                        "GITHUB_TOKEN": "must-be-stripped",
+                        "GH_TOKEN_SOCKET": "must-be-stripped",
+                        "GH_ENTERPRISE_TOKEN": "must-be-stripped",
+                        "GITHUB_ENTERPRISE_TOKEN": "must-be-stripped"
                     }
                 }
             })
@@ -161,22 +171,20 @@ fn grants_from_env_allowlists_granted_capabilities_and_strips_github_and_creds()
         Some("1")
     );
     // Ungranted capabilities and forbidden variables are absent.
-    for absent in [
-        "PROJ_HOST_JOBS_SOCKET",
-        "HTTP_PROXY",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN_SOCKET",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "UNRELATED_SECRET",
-    ] {
-        assert!(!grants.env.contains_key(absent), "{absent} leaked");
+    let scrubbed = burrow_process::scrub::FORBIDDEN_GITHUB_ENV
+        .iter()
+        .chain(burrow_process::scrub::FORBIDDEN_ANTHROPIC_ENV);
+    for absent in ["PROJ_HOST_JOBS_SOCKET", "HTTP_PROXY", "UNRELATED_SECRET"]
+        .iter()
+        .chain(scrubbed)
+    {
+        assert!(!grants.env.contains_key(*absent), "{absent} leaked");
     }
     let notes = grants.servers.get("notes").expect("mcp server");
     assert_eq!(notes.command, "/bin/socat");
     assert_eq!(notes.env.get("KEEP").map(String::as_str), Some("yes"));
-    assert!(!notes.env.contains_key("GH_TOKEN"));
+    // Every GitHub credential, GITHUB_ENTERPRISE_TOKEN too.
+    assert_eq!(notes.env.keys().collect::<Vec<_>>(), ["KEEP"]);
     // `github` and `environment` are never retained in PROJ_CAPABILITIES.
     let caps: Vec<String> = serde_json::from_str(&grants.env["PROJ_CAPABILITIES"]).unwrap();
     assert!(!caps.contains(&"github".to_owned()));
@@ -496,4 +504,239 @@ fn judge_mode_rejects_nonzero_exit_even_with_success_json() {
     let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
     assert_eq!(res.exit_code, EXIT_FAILURE);
     assert!(res.response.is_none());
+}
+
+#[test]
+fn judge_mode_allows_engine_default_model_when_omitted() {
+    use conary_core::plugin::{Capabilities, Negotiated};
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen_args = dir.path().join("seen-args");
+    let claude_bin = dir.path().join("fake-claude-default");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"judge-def\",\"structured_output\":{{\"verdict\":\"pass\",\"why\":\"Default model clean.\"}},\"modelUsage\":{{\"engine-default\":{{\"outputTokens\":1}}}}}}\\n'\n",
+        seen_args.display()
+    );
+    burrow_test::executable(&claude_bin, script);
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    cfg.judge_mode = true;
+
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "BURROW_JUDGE_JSON_SCHEMA",
+            r#"{"type":"object","required":["verdict","why"]}"#.to_owned(),
+        ),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Judge with engine default.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: None,
+                effort: None,
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: Some(Negotiated {
+            by: Identity {
+                engine: "claude".into(),
+                session: None,
+            },
+            offers: Offers {
+                models: vec![],
+                capabilities: Capabilities {
+                    sandbox: Sandbox::Brings,
+                    network: true,
+                    devices: vec![],
+                    mcp: false,
+                },
+                meters: vec![],
+            },
+        }),
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_OK, "stderr: {:?}", res.diagnostic);
+    let resp = res.response.expect("response");
+    assert_eq!(resp.execution.as_ref().unwrap().model, None);
+    let args: Vec<String> = std::fs::read_to_string(&seen_args)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!args.iter().any(|a| a == "--model"), "args: {args:?}");
+
+    // Empty modelUsage is rejected when model is omitted.
+    let empty_bin = dir.path().join("fake-claude-empty-usage");
+    burrow_test::executable(
+        &empty_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"judge-def\",\"structured_output\":{\"verdict\":\"pass\",\"why\":\"Clean.\"},\"modelUsage\":{}}\\n'\n",
+    );
+    cfg.program = Some(empty_bin);
+    let bad = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(bad.exit_code, EXIT_FAILURE);
+    assert!(bad.response.is_none());
+}
+
+#[test]
+fn judge_mode_classifies_usage_limit_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_bin = dir.path().join("fake-claude-usage");
+    burrow_test::executable(
+        &claude_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"is_error\":true,\"api_error\":\"usage_limit_reached\",\"result\":\"Claude AI usage limit reached\"}\\n'\nexit 1\n",
+    );
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    cfg.judge_mode = true;
+
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "BURROW_JUDGE_JSON_SCHEMA",
+            r#"{"type":"object","required":["verdict","why"]}"#.to_owned(),
+        ),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Judge this PR.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: None,
+                effort: None,
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_REFUSED_USAGE);
+    assert!(res.response.is_none());
+}
+
+#[test]
+fn proj_max_budget_usd_passes_flag_in_claude_and_tightens_claude_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen_args = dir.path().join("seen-args");
+    let claude_bin = dir.path().join("fake-claude-budget");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"s-b\",\"result\":\"ok\",\"total_cost_usd\":0.10}}\\n'\n",
+        seen_args.display()
+    );
+    burrow_test::executable(&claude_bin, script);
+
+    let req_for = |engine: &str| Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Budgeted run.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: engine.into(),
+                model: Some("test-model-a".into()),
+                effort: Some("medium".into()),
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+
+    // Mode::Claude passes PROJ_MAX_BUDGET_USD (micro-dollars -> USD string) to --max-budget-usd.
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin.clone());
+    let env_claude: BTreeMap<&str, String> = BTreeMap::from([
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "3000000".to_owned()),
+    ]);
+    let res = handle_request(&cfg, &req_for("claude"), &|k| env_claude.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_OK, "diag: {:?}", res.diagnostic);
+    let args = std::fs::read_to_string(&seen_args).unwrap();
+    assert!(
+        args.contains("--max-budget-usd\n3\n") || args.contains("--max-budget-usd\n3.00"),
+        "args: {args}"
+    );
+
+    // Mode::ClaudeApi uses the tighter of config.max_budget_usd ($10) and PROJ_MAX_BUDGET_USD ($2.50).
+    let mut api_cfg = sample_config(Mode::ClaudeApi);
+    api_cfg.program = Some(claude_bin);
+    api_cfg.max_budget_usd = Some(10_000_000);
+    let env_api: BTreeMap<&str, String> = BTreeMap::from([
+        ("ANTHROPIC_API_KEY", "sk-ant-test".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "2500000".to_owned()),
+    ]);
+    let res = handle_request(
+        &api_cfg,
+        &req_for("claude-api"),
+        &|k| env_api.get(k).cloned(),
+        0,
+    );
+    assert_eq!(res.exit_code, EXIT_OK, "diag: {:?}", res.diagnostic);
+    let args = std::fs::read_to_string(&seen_args).unwrap();
+    assert!(args.contains("--max-budget-usd\n2.5"), "args: {args}");
+}
+
+#[test]
+fn claude_mode_classifies_error_max_budget_usd_as_budget_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_bin = dir.path().join("fake-claude-over-budget");
+    burrow_test::executable(
+        &claude_bin,
+        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true,\"session_id\":\"s-cap\",\"total_cost_usd\":3.01}\\n'\nexit 1\n",
+    );
+    let mut cfg = sample_config(Mode::Claude);
+    cfg.program = Some(claude_bin);
+    let env_map: BTreeMap<&str, String> = BTreeMap::from([
+        ("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token".to_owned()),
+        ("PROJ_CAPABILITIES", r#"["workspace"]"#.to_owned()),
+        ("PROJ_MAX_BUDGET_USD", "3000000".to_owned()),
+    ]);
+    let req = Request {
+        contract: conary_core::plugin::CONTRACT.into(),
+        task: Task::Job {
+            repo: "owner/repo".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            prompt: "Over budget.".into(),
+            model: None,
+            effort: None,
+        },
+        execution: Some(Execution {
+            choice: Some(Choice {
+                engine: "claude".into(),
+                model: Some("test-model-a".into()),
+                effort: Some("medium".into()),
+            }),
+            context: Context::Fresh,
+        }),
+        negotiated: None,
+    };
+    let res = handle_request(&cfg, &req, &|k| env_map.get(k).cloned(), 0);
+    assert_eq!(res.exit_code, EXIT_REFUSED_USAGE);
+    let diag = res.diagnostic.expect("refusal diagnostic");
+    match diag {
+        DiagnosticEvent::Refusal { refusal, .. } => {
+            assert_eq!(refusal.kind, RefusalKind::BudgetExhausted);
+        }
+        other => panic!("expected Refusal(BudgetExhausted), got {other:?}"),
+    }
 }

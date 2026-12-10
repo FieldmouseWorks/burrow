@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn fresh_meter_runs_the_held_turn_and_closes_its_notice() {
-    use burrow_usage_reset::meter::{FRESH, Snapshot, Window};
+    use burrow_settings::meter::{FRESH, Snapshot, Window};
     let tmp = TempDir::new().unwrap();
     let jobs = jobs_dir(&tmp);
     let notices = jobs.join("notices");
@@ -112,6 +112,7 @@ fn a_sandboxs_turn_takes_a_slot_past_this_machines_login_hold() {
 // stay stuck behind the old engine's usage hold: slot admission refreshes its
 // choice from host-owned settings and lets it take a free slot immediately.
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn a_queued_turn_moves_off_a_held_engine_when_its_role_reroutes() {
     let tmp = TempDir::new().unwrap();
     let jobs = jobs_dir(&tmp);
@@ -181,7 +182,7 @@ fn a_queued_turn_moves_off_a_held_engine_when_its_role_reroutes() {
         model: None,
         effort: None,
     };
-    crate::retry::Identity::capture_choice(&job, "1", &initial).unwrap();
+    crate::turn::identity::Identity::capture_choice(&job, "1", &initial).unwrap();
     job.record_choice("1", &initial).unwrap();
 
     let wait_cfg = cfg.clone();
@@ -216,7 +217,7 @@ fn a_queued_turn_moves_off_a_held_engine_when_its_role_reroutes() {
     );
     let slot = waiter.join().unwrap();
     assert!(jobs.join("w0/1.slot").exists());
-    let updated = crate::retry::Identity::load(&job, "1")
+    let updated = crate::turn::identity::Identity::load(&job, "1")
         .unwrap()
         .unwrap()
         .choice;

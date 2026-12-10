@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod explain;
 pub(crate) mod store;
 pub use store::{Migration, View, legacy_file};
 
@@ -183,16 +184,37 @@ pub fn best<'v, V: 'v>(
     role: &str,
     repo: Option<&str>,
 ) -> Option<&'v V> {
-    entries
+    best_entry(entries, role, repo).map(|(_, v)| v)
+}
+
+/// [`best`], with the key that matched.
+pub fn best_entry<'v, V: 'v>(
+    entries: impl IntoIterator<Item = (&'v str, &'v V)>,
+    role: &str,
+    repo: Option<&str>,
+) -> Option<(&'v str, &'v V)> {
+    ranked(entries, role, repo).into_iter().next()
+}
+
+/// Every role key that matches ROLE in REPO, closest first: the first is
+/// [`best_entry`]'s (of keys equally close, the last given).
+pub fn ranked<'v, V: 'v>(
+    entries: impl IntoIterator<Item = (&'v str, &'v V)>,
+    role: &str,
+    repo: Option<&str>,
+) -> Vec<(&'v str, &'v V)> {
+    let mut matched: Vec<_> = entries
         .into_iter()
-        .filter_map(|(k, v)| {
+        .enumerate()
+        .filter_map(|(at, (k, v))| {
             Key::parse(k)
                 .ok()?
                 .specificity(role, repo)
-                .map(|rank| (rank, v))
+                .map(|rank| (rank, at, k, v))
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, v)| v)
+        .collect();
+    matched.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
+    matched.into_iter().map(|(_, _, k, v)| (k, v)).collect()
 }
 
 /// The settings in force: the schema's defaults with the overlay's values
@@ -213,23 +235,46 @@ pub struct InForce {
 impl InForce {
     /// The route ROLE in REPO takes. The schema's `*` always matches.
     pub fn route(&self, role: &str, repo: Option<&str>) -> &Route {
-        best(self.roles.iter().map(|(k, v)| (k.as_str(), v)), role, repo)
+        self.route_entry(role, repo)
             .expect("the schema's default routes every role")
+            .1
+    }
+
+    /// [`Self::route`], with the role key it came from.
+    pub fn route_entry(&self, role: &str, repo: Option<&str>) -> Option<(&str, &Route)> {
+        best_entry(self.route_keys(), role, repo)
+    }
+
+    /// Every route key, as [`best`] takes them.
+    pub fn route_keys(&self) -> impl Iterator<Item = (&str, &Route)> {
+        self.roles.iter().map(|(k, v)| (k.as_str(), v))
     }
 
     /// ROLE's model and effort on ENGINE in REPO.
     pub fn tuning(&self, role: &str, repo: Option<&str>, engine: &str) -> Tuning {
-        best(
-            self.models.iter().filter_map(|(k, v)| {
-                k.split_once(' ')
-                    .filter(|(_, on)| *on == engine)
-                    .map(|(key, _)| (key, v))
-            }),
-            role,
-            repo,
-        )
-        .cloned()
-        .unwrap_or_default()
+        self.tuning_entry(role, repo, engine)
+            .map(|(_, tuning)| tuning.clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::tuning`], with the role key it came from; none when no key
+    /// names ENGINE, the engine's own model and effort.
+    pub fn tuning_entry(
+        &self,
+        role: &str,
+        repo: Option<&str>,
+        engine: &str,
+    ) -> Option<(&str, &Tuning)> {
+        best_entry(self.tuning_keys(engine), role, repo)
+    }
+
+    /// Every tuning on ENGINE by its role key, as [`best`] takes them.
+    pub fn tuning_keys<'s>(&'s self, engine: &str) -> impl Iterator<Item = (&'s str, &'s Tuning)> {
+        self.models.iter().filter_map(move |(k, v)| {
+            k.split_once(' ')
+                .filter(|(_, on)| *on == engine)
+                .map(|(key, _)| (key, v))
+        })
     }
 
     /// Validate `(model, effort)` for `engine`, preserving per-model effort
@@ -358,15 +403,91 @@ pub fn default_offers() -> BTreeMap<String, Offer> {
     declared("proj.engineOffers")
 }
 
-/// Default offers seeded with any additional configured engine plugins.
+/// Default offers seeded with any configured engine plugins. When `configured`
+/// is non-empty, only configured valid non-retired engines remain offered so
+/// disabled engines (such as `claude` on a solo-Antigravity host) are excluded.
 pub fn default_offers_for(configured: &[String]) -> BTreeMap<String, Offer> {
-    let mut offers = default_offers();
+    let declared = default_offers();
+    if configured.is_empty() {
+        return declared;
+    }
+    let mut offers = BTreeMap::new();
     for name in configured {
         if valid_engine_name(name) && !retired_engine(name) {
-            offers.entry(name.clone()).or_default();
+            offers
+                .entry(name.clone())
+                .or_insert_with(|| declared.get(name).cloned().unwrap_or_default());
         }
     }
     offers
+}
+
+/// Default routes seeded from configured engines or installed plugins when
+/// the schema's default `*` engine is not configured on the machine.
+pub(crate) fn default_routes_for(
+    configured: &[String],
+    plugins: &BTreeMap<String, crate::plugins::InstalledPlugin>,
+) -> BTreeMap<String, Route> {
+    let declared = default_routes();
+    if configured.is_empty()
+        || declared.get("*").is_some_and(|route| {
+            configured.iter().any(|e| e == &route.engine) || plugins.contains_key(&route.engine)
+        })
+    {
+        return declared;
+    }
+    if let Some(first) = configured
+        .iter()
+        .chain(plugins.keys())
+        .find(|name| valid_engine_name(name) && !retired_engine(name))
+    {
+        return BTreeMap::from([(
+            "*".to_owned(),
+            Route {
+                engine: first.clone(),
+                over: Vec::new(),
+            },
+        )]);
+    }
+    declared
+}
+
+/// Default `* ENGINE` model tuning entries for the machine's active engines.
+pub(crate) fn default_models_for(
+    configured: &[String],
+    plugins: &BTreeMap<String, crate::plugins::InstalledPlugin>,
+) -> BTreeMap<String, Tuning> {
+    let declared = default_models();
+    if configured.is_empty() {
+        let mut models = declared;
+        for name in plugins.keys() {
+            if valid_engine_name(name) && !retired_engine(name) {
+                models.entry(format!("* {name}")).or_default();
+            }
+        }
+        return models;
+    }
+    let mut models = BTreeMap::new();
+    for name in configured.iter().chain(plugins.keys()) {
+        if valid_engine_name(name) && !retired_engine(name) {
+            let key = format!("* {name}");
+            models
+                .entry(key.clone())
+                .or_insert_with(|| declared.get(&key).cloned().unwrap_or_default());
+        }
+    }
+    models
+}
+
+/// Validate one `removedFallbacks` entry against the offered engines.
+pub(crate) fn check_removed_fallback(
+    removed: &str,
+    fallback: &str,
+    offers: &BTreeMap<String, Offer>,
+) -> Result<(), String> {
+    engine_syntax(removed)?;
+    known_engine(fallback, offers)
+        .map_err(|e| format!("removed fallback {removed} -> {fallback}: {e}"))
 }
 
 /// Merge persisted offers over the machine's default offers and any live
@@ -428,18 +549,11 @@ impl Roles {
         let plugin_models = plugin_models_for(offers, plugins);
         self.check_with_plugins(&offered, &plugin_models)?;
         for (removed, fallback) in removed_fallbacks {
-            engine_syntax(removed)?;
-            known_engine(fallback, &offered)
-                .map_err(|e| format!("removed fallback {removed} -> {fallback}: {e}"))?;
+            check_removed_fallback(removed, fallback, &offered)?;
         }
-        let mut roles = default_routes();
+        let mut roles = default_routes_for(configured, plugins);
         roles.extend(self.roles.clone());
-        let mut models = default_models();
-        for name in configured.iter().chain(plugins.keys()) {
-            if valid_engine_name(name) && !retired_engine(name) {
-                models.entry(format!("* {name}")).or_default();
-            }
-        }
+        let mut models = default_models_for(configured, plugins);
         models.extend(self.models.clone());
         Ok(InForce {
             roles,
@@ -630,29 +744,7 @@ pub(crate) fn apply(
             *roles = next;
         }
         ["offer", on, what @ ("models" | "efforts"), words @ ..] => {
-            if !plugins.contains_key(*on) {
-                offerable_engine(on, configured_engines)?;
-            } else {
-                engine_syntax(on)?;
-            }
-            if let Some(w) = words.iter().find(|w| !plain(w)) {
-                return Err(format!("{w:?} is not a plain word"));
-            }
-            let mut next = offered(offers)?;
-            let offer = next.entry((*on).to_owned()).or_default();
-            let list: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-            if *what == "models" {
-                offer.models = list;
-            } else {
-                offer.efforts = list;
-            }
-            let mut stored = offers.clone();
-            stored.insert((*on).to_owned(), next[*on].clone());
-            // Withdrawing what a role is set to would leave it on a model
-            // its engine doesn't have.
-            let pm = plugin_models_for(&stored, plugins);
-            roles.check_with_plugins(&next, &pm)?;
-            *offers = stored;
+            apply_offer(roles, offers, configured_engines, plugins, on, what, words)?;
         }
         ["engines", "save", name, rest @ ..] => {
             if !valid_setup(name) {
@@ -688,15 +780,74 @@ pub(crate) fn apply(
                 .then(|| (*name).to_owned())
                 .or_else(|| active(roles, setups));
         }
+        ["engines", "delete", name] => delete_setup(setups, name)?,
         _ => return Err(USAGE.into()),
     }
     if args[0] != "engines" && active(roles, setups).is_none() {
         setups.active = None;
     }
-    Ok(status(before.as_deref(), roles, setups))
+    Ok(status(
+        before.as_deref(),
+        roles,
+        setups,
+        configured_engines,
+        plugins,
+    ))
 }
 
-pub(crate) const USAGE: &str = "usage: settings role ROLE ENGINE [over PCT ENGINE]... | role ROLE unset | model ROLE ENGINE MODEL|- [EFFORT|-] | model ROLE ENGINE unset | offer ENGINE models|efforts WORD... | engines [save NAME [--replace] | use NAME | use back]";
+/// `engines delete NAME`: the setup goes, and whatever named it; the
+/// settings in force stay. What `use back` restores is named by a saved
+/// setup equal to it ([`status`]), so it goes only when no other one is.
+fn delete_setup(setups: &mut Setups, name: &str) -> Result<(), String> {
+    let gone = setups
+        .saved
+        .remove(name)
+        .ok_or_else(|| format!("unknown setup: {name}"))?;
+    if setups.active.as_deref() == Some(name) {
+        setups.active = None;
+    }
+    if setups.previous.as_ref() == Some(&gone) && !setups.saved.values().any(|s| *s == gone) {
+        setups.previous = None;
+    }
+    Ok(())
+}
+
+fn apply_offer(
+    roles: &Roles,
+    offers: &mut BTreeMap<String, Offer>,
+    configured_engines: &[String],
+    plugins: &BTreeMap<String, crate::plugins::InstalledPlugin>,
+    on: &str,
+    what: &str,
+    words: &[&str],
+) -> Result<(), String> {
+    if !plugins.contains_key(on) {
+        offerable_engine(on, configured_engines)?;
+    } else {
+        engine_syntax(on)?;
+    }
+    if let Some(w) = words.iter().find(|w| !plain(w)) {
+        return Err(format!("{w:?} is not a plain word"));
+    }
+    let mut next = merge_offers_with_plugins(offers, configured_engines, plugins)?;
+    let offer = next.entry(on.to_owned()).or_default();
+    let list: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    if what == "models" {
+        offer.models = list;
+    } else {
+        offer.efforts = list;
+    }
+    let mut stored = offers.clone();
+    stored.insert(on.to_owned(), next[on].clone());
+    // Withdrawing what a role is set to would leave it on a model
+    // its engine doesn't have.
+    let pm = plugin_models_for(&stored, plugins);
+    roles.check_with_plugins(&next, &pm)?;
+    *offers = stored;
+    Ok(())
+}
+
+pub(crate) const USAGE: &str = "usage: settings role ROLE ENGINE [over PCT ENGINE]... | role ROLE unset | model ROLE ENGINE MODEL|- [EFFORT|-] | model ROLE ENGINE unset | offer ENGINE models|efforts WORD... | engines [save NAME [--replace] | use NAME | use back | delete NAME] | roles | why ROLE [OWNER/REPO] | check";
 
 /// The setup whose values are the ones in force: the last one put in force
 /// while it still is, else any equal one.
@@ -711,7 +862,13 @@ pub(crate) fn active(roles: &Roles, setups: &Setups) -> Option<String> {
 
 /// What `engines` says: the setups, which is active, and each role's route
 /// over the defaults. No model id: an issue door answers with it.
-pub(crate) fn status(before: Option<&str>, roles: &Roles, setups: &Setups) -> String {
+pub(crate) fn status(
+    before: Option<&str>,
+    roles: &Roles,
+    setups: &Setups,
+    configured: &[String],
+    plugins: &BTreeMap<String, crate::plugins::InstalledPlugin>,
+) -> String {
     let active = active(roles, setups);
     let previous = setups.previous.as_ref().map(|p| {
         setups
@@ -734,7 +891,7 @@ pub(crate) fn status(before: Option<&str>, roles: &Roles, setups: &Setups) -> St
         };
         out += &format!("{mark} {name}\n");
     }
-    let mut routes = default_routes();
+    let mut routes = default_routes_for(configured, plugins);
     routes.extend(roles.roles.clone());
     for (key, route) in routes {
         out += &format!("{key} {}\n", route.text());

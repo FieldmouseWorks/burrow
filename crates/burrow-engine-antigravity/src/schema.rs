@@ -57,3 +57,63 @@ impl Schema {
             .map_err(|e| format!("{e:#}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compiles_and_validates_reviewer_answer_schema() {
+        let raw = r#"{
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["findings", "summary"],
+            "properties": {
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "line", "severity", "title", "body", "covers"],
+                        "properties": {
+                            "path": {"type": "string", "minLength": 1},
+                            "line": {"type": ["integer", "null"], "minimum": 1},
+                            "severity": {"enum": ["P0", "P1", "P2", "P3"]},
+                            "title": {"type": "string", "minLength": 1},
+                            "body": {"type": "string", "minLength": 1},
+                            "covers": {"type": "string"}
+                        }
+                    }
+                },
+                "summary": {"type": "string", "minLength": 1}
+            }
+        }"#;
+        let schema = Schema::compile(raw).unwrap();
+        assert!(
+            schema
+                .validate(&json!({"findings": [], "summary": "Clean diff."}))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate(&json!({
+                    "findings": [{
+                        "path": "src/a.rs",
+                        "line": null,
+                        "severity": "P1",
+                        "title": "Bug",
+                        "body": "Fails.",
+                        "covers": "All callers"
+                    }],
+                    "summary": "One bug."
+                }))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate(&json!({"summary": "Missing findings"}))
+                .is_err()
+        );
+    }
+}

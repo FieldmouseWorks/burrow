@@ -19,7 +19,7 @@ let
         time.sleep(1)
   '';
   machine = oomd: {
-    imports = [ self.nixosModules.ops ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ops ];
     burrow.ops = { enable = true; inherit oomd; };
     services.openssh.enable = true;
     virtualisation.memorySize = 1024;

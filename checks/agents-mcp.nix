@@ -24,6 +24,8 @@ pkgs.runCommand "agents-mcp-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   holds '.mcpServers.notes == {command: "/run/current-system/sw/bin/notes-mcp", args: [], env: {SETTING: "value"}, actsAsOwner: false}'
   holds '[.mcpServers[] | keys == ["actsAsOwner", "args", "command", "env"]] | all'
   holds '.engines.claude.mcpServers == ["notes"]'
+  holds '.evalReserveSocket == "/run/burrow-eval/reserve.sock"'
+  holds '.admissionDir == "/run/burrow-agent"'
   # It refuses a field it doesn't know, and one that's missing.
   ${pkgs.lib.getExe agent} ls
   touch $out

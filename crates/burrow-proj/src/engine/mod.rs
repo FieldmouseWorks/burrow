@@ -23,7 +23,10 @@ mod stream;
 
 pub use command::{LONG, NEXT};
 pub use handoff::{first_prompt, first_prompt_for};
-pub use plugin::{PluginRefusal, RefusalKind, RunResult, Running, SpawnError, exec_plugin, spawn};
+pub use plugin::{
+    PluginRefusal, RefusalKind, RunResult, Running, SpawnError, exec_plugin, spawn,
+    spawn_with_budget,
+};
 pub use stream::{
     Said, answer, clear_session, is_error, last_result, names_session, record_session,
     refused_file, result_of, results, resume_for, stream_names_session, stream_session,
@@ -92,7 +95,7 @@ impl Default for Choice {
 /// the files a job may write.
 pub fn choice(cfg: &Config, job: &Job) -> Result<Choice, String> {
     if let Some(n) = job.turns()
-        && let Some(identity) = crate::retry::Identity::load(job, &n)?
+        && let Some(identity) = crate::turn::identity::Identity::load(job, &n)?
     {
         let removed = cfg
             .settings
@@ -139,14 +142,14 @@ pub(crate) fn refresh_queued(cfg: &Config, job: &Job, n: &str) -> Result<Option<
         return Ok(None);
     };
     let live = requested(cfg, job, &request, request.engine.as_deref())?;
-    let saved = crate::retry::Identity::load(job, n)?;
+    let saved = crate::turn::identity::Identity::load(job, n)?;
     if let Some(saved) = saved {
         if saved.choice.engine == live.engine {
             return Ok(Some(saved.choice));
         }
-        crate::retry::Identity::reroute(job, n, &live)?;
+        crate::turn::identity::Identity::reroute(job, n, &live)?;
     } else {
-        crate::retry::Identity::capture_choice(job, n, &live)?;
+        crate::turn::identity::Identity::capture_choice(job, n, &live)?;
     }
     let _ = job.record_choice(n, &live);
     crate::snapshot::stream::notify(cfg);

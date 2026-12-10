@@ -37,18 +37,23 @@
 //! its answer comes from a folder only the producer and that look can
 //! write: no `burrow.user` process, which every authoring session is, can
 //! answer in the judge's place.
+use crate::admission;
 use crate::discussion::{self, current, highest_generation};
+use crate::inflight::{
+    self, HeadClaim, Inflight, InflightPhase, InflightStore, read_claim, remove_claim_file,
+    write_claim,
+};
 use crate::{Config, Read};
 use burrow_github::{Api, call};
 use burrow_producer::jobs::Offer;
-use burrow_producer::publish;
-use burrow_producer::records::{Record, Records, Target};
+use burrow_producer::publish::{self, RecordEnd};
+use burrow_producer::records::{End, Record, Records, Target};
 use burrow_producer::serve::Work;
 use burrow_producer::sign::{Judgment, Signer};
 use conary_core::plugin::{Answer, Context, Provenance, Request, Response, Sessions, Task};
 use conary_github::flow::{Basis, SealKey, Settings};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -68,6 +73,68 @@ pub trait Judges: Send + Sync {
     }
     /// The judge's answer to `request`, for as long as `work` lasts.
     fn judge(&self, request: &Request, work: &Work) -> Result<Response, String>;
+    /// Like [`judge`], persisting phase transitions via `on_phase` and
+    /// optionally resuming a re-adopted [`InflightPhase`] without launching a
+    /// duplicate build or look unit.
+    fn judge_tracked(
+        &self,
+        request: &Request,
+        work: &Work,
+        _on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        _resumed: Option<InflightPhase>,
+    ) -> Result<Response, String> {
+        self.judge(request, work)
+    }
+    /// Inspect and adopt a surviving look/build unit for `inflight` during
+    /// startup reconciliation. Returns `Ok(true)` if live and adopted.
+    fn adopt_inflight(&self, _inflight: &Inflight) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Stop and clean up a startup-rejected inflight unit. Returns `Ok(true)`
+    /// once confirmed stopped (invoking `on_stopped`), or `Ok(false)` if
+    /// `stop` failed transiently and a background retry was scheduled (which
+    /// invokes `on_stopped` once `stop` succeeds).
+    fn reject_inflight(
+        &self,
+        _inflight: &Inflight,
+        on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<bool, String> {
+        on_stopped();
+        Ok(true)
+    }
+    /// Stop and clean up a previously adopted unit.
+    fn stop_adopted(&self, _phase: &InflightPhase) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether `phase`'s look or build unit is still tracked by pause watching
+    /// (for example because stopping it failed and retries are still active).
+    fn is_tracked(&self, _phase: &InflightPhase) -> bool {
+        false
+    }
+    /// Attach `on_stopped` (e.g. removing the inflight file) to an active
+    /// stop-retry entry for `phase`, returning `true` if the unit is still
+    /// tracked or `false` if it has already stopped.
+    fn attach_stop_retry(
+        &self,
+        _phase: &InflightPhase,
+        _on_stopped: Box<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        false
+    }
+    /// Stop any loaded look/build units not in `kept_looks`/`kept_builds` and
+    /// remove orphaned `looks/` and `runs/` folders.
+    fn cleanup_orphans(
+        &self,
+        _kept_looks: &HashSet<String>,
+        _kept_builds: &HashSet<String>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+}
+
+struct AdoptedJudgment {
+    inflight: Inflight,
+    record: Record<Judgment>,
 }
 
 pub struct Producer {
@@ -78,6 +145,9 @@ pub struct Producer {
     signer: Signer,
     seal: SealKey,
     records: Records,
+    inflight: InflightStore,
+    /// Re-adopted live judgments from before a restart, keyed by [`pr_key`].
+    adopted: Mutex<HashMap<String, AdoptedJudgment>>,
     /// Every judge session it has accepted, so none judges twice.
     sessions: Sessions,
     /// Held while a generation is allocated.
@@ -136,6 +206,7 @@ impl Producer {
         seal: SealKey,
     ) -> Result<Self, String> {
         let records = Records::open(&cfg.state.join("records")).map_err(|e| e.to_string())?;
+        let inflight = InflightStore::open(&cfg.state.join("inflight"))?;
         Ok(Self {
             cfg,
             read,
@@ -144,35 +215,137 @@ impl Producer {
             signer,
             seal,
             records,
+            inflight,
+            adopted: Mutex::default(),
             sessions: Sessions::default(),
             generations: Mutex::new(()),
             publishing: Mutex::default(),
         })
     }
 
-    /// At startup: finish each judgment a crash interrupted. One whose
-    /// comment may have gone out (committed) gets its comment, posted only
-    /// if it isn't there, and then its check run; any other is withdrawn,
-    /// its generation burned. Nothing is judged again. How many it
-    /// finished.
+    /// At startup: re-adopt live surviving look/build units recorded in
+    /// `inflight/`, stop any orphaned or paused units, finish committed
+    /// judgments (comment if absent, then check run), and withdraw orphaned
+    /// uncommitted records. How many records it finished.
     pub fn reconcile(&self) -> Result<usize, String> {
+        let mut candidates = Vec::new();
+        let mut keep_records = HashSet::new();
+        let mut kept_looks = HashSet::new();
+        let mut kept_builds = HashSet::new();
+        for entry in self.inflight.read_all()? {
+            if admission::repo_admitted(&self.cfg.settings, &entry.repo).is_ok()
+                && self.judges.adopt_inflight(&entry)?
+            {
+                keep_records.insert(entry.record_id.clone());
+                match &entry.phase {
+                    InflightPhase::Looking { look_id, .. } => {
+                        kept_looks.insert(look_id.clone());
+                    }
+                    InflightPhase::Building { build_id, .. } => {
+                        kept_builds.insert(build_id.clone());
+                    }
+                }
+                candidates.push(entry);
+            } else {
+                let store = self.inflight.clone();
+                let remove_id = entry.id.clone();
+                let stopped = self.judges.reject_inflight(
+                    &entry,
+                    Box::new(move || {
+                        store.remove(&remove_id);
+                    }),
+                )?;
+                if !stopped {
+                    // Stop failed transiently and is being retried in the
+                    // background by `VacateWatcher`; keep the folder/unit out
+                    // of synchronous `cleanup_orphans` so startup completes
+                    // while retries continue with the inflight record intact.
+                    match &entry.phase {
+                        InflightPhase::Looking { look_id, .. } => {
+                            kept_looks.insert(look_id.clone());
+                        }
+                        InflightPhase::Building { build_id, .. } => {
+                            kept_builds.insert(build_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.judges.cleanup_orphans(&kept_looks, &kept_builds)?;
+
         let mut api = (self.github)();
         let seal = &self.seal;
-        publish::reconcile_with::<Judgment>(
+        let finished = publish::reconcile_adopting_with::<Judgment>(
             &mut *api,
             &self.records,
             &self.signer,
+            &keep_records,
             &mut |api, record| {
                 let j = record
                     .data()
                     .ok_or_else(|| format!("record {} holds no judgment", record.id()))?;
+                let _ = self.promote_claim(&j.repo, j.pr, &j.revision.head, record.id());
                 let body = comment(seal, j)?;
                 if !posted(api, &j.repo, j.pr, &body)? {
                     post(api, &j.repo, j.pr, &body)?;
                 }
                 Ok(())
             },
-        )
+            &mut |api, end_of, mut adopted_records| {
+                self.reconcile_claims(end_of, &keep_records)?;
+                let mut adopted = self
+                    .adopted
+                    .lock()
+                    .map_err(|_| "the adopted lock is poisoned")?;
+                for entry in &candidates {
+                    if let Some(record) = adopted_records.remove(&entry.record_id) {
+                        let key = pr_key(&entry.repo, entry.pr);
+                        if let Some(mut prev) = adopted.remove(&key)
+                            && let Err(why) = self.retire_adopted(api, &mut prev)
+                        {
+                            adopted.insert(key, prev);
+                            return Err(why);
+                        }
+                        adopted.insert(
+                            key,
+                            AdoptedJudgment {
+                                inflight: entry.clone(),
+                                record,
+                            },
+                        );
+                    } else {
+                        let store = self.inflight.clone();
+                        let remove_id = entry.id.clone();
+                        let _ = self.judges.reject_inflight(
+                            entry,
+                            Box::new(move || {
+                                store.remove(&remove_id);
+                            }),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(finished)
+    }
+
+    fn retire_adopted(&self, api: &mut dyn Api, stale: &mut AdoptedJudgment) -> Result<(), String> {
+        self.judges.stop_adopted(&stale.inflight.phase)?;
+        publish::withdraw(api, &self.records, &mut stale.record)?;
+        let _ = self.release_claim_for(
+            &stale.inflight.repo,
+            stale.inflight.pr,
+            &stale.inflight.revision.head,
+            stale.record.id(),
+        );
+        self.inflight.remove(&stale.inflight.id);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adopted_len(&self) -> usize {
+        self.adopted.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// One request: its answer, or why there's none.
@@ -189,6 +362,27 @@ impl Producer {
         else {
             return Err("the judge judges alone".into());
         };
+        admission::repo_admitted(&self.cfg.settings, repo)?;
+        let req_key = inflight::request_key(&request)?;
+        let pk = pr_key(repo, *pr);
+        let taken = self
+            .adopted
+            .lock()
+            .map_err(|_| "the adopted lock is poisoned")?
+            .remove(&pk);
+        if let Some(mut existing) = taken {
+            if existing.inflight.key == req_key {
+                return self.handle_joined(&request, work, existing);
+            }
+            let mut api = (self.github)();
+            if let Err(why) = self.retire_adopted(&mut *api, &mut existing) {
+                self.adopted
+                    .lock()
+                    .map_err(|_| "the adopted lock is poisoned")?
+                    .insert(pk, existing);
+                return Err(why);
+            }
+        }
         // What the plugin offers, read once, now, next to the flow's
         // describe: what ran is held to this, whatever the settings say by
         // the time the look starts or answers.
@@ -241,13 +435,71 @@ impl Producer {
             work,
             record,
             &offer,
+            &req_key,
             (revision, tree, generation),
+            None,
+        )
+    }
+
+    fn handle_joined(
+        &self,
+        request: &Request,
+        work: &Work,
+        mut joined: AdoptedJudgment,
+    ) -> Result<Response, String> {
+        let offer = Offer {
+            engine: joined.inflight.offer_engine.clone(),
+            models: joined.inflight.offer_models.clone(),
+        };
+        let mut api = (self.github)();
+        let flow = match self.cfg.flow(&joined.inflight.repo) {
+            Ok(f) if !f.settings.verdict_authors.is_empty() && self.sealed_alike(&f.settings) => f,
+            Ok(_) => {
+                if let Err(why) = self.retire_adopted(&mut *api, &mut joined) {
+                    let pk = pr_key(&joined.inflight.repo, joined.inflight.pr);
+                    if let Ok(mut map) = self.adopted.lock() {
+                        map.insert(pk, joined);
+                    }
+                    return Err(why);
+                }
+                return Err(format!(
+                    "the flow in {} no longer accepts this producer's judgments",
+                    joined.inflight.repo
+                ));
+            }
+            Err(why) => {
+                if let Err(retire_err) = self.retire_adopted(&mut *api, &mut joined) {
+                    let pk = pr_key(&joined.inflight.repo, joined.inflight.pr);
+                    if let Ok(mut map) = self.adopted.lock() {
+                        map.insert(pk, joined);
+                    }
+                    return Err(retire_err);
+                }
+                return Err(why);
+            }
+        };
+        let _ = flow;
+        self.issue(
+            &mut *api,
+            request,
+            work,
+            joined.record,
+            &offer,
+            &joined.inflight.key,
+            (
+                joined.inflight.revision,
+                joined.inflight.tree,
+                joined.inflight.generation,
+            ),
+            Some(joined.inflight.phase),
         )
     }
 
     /// The judgment `record` is for, judged, held to GitHub again and
-    /// published. Until it's committed, an error withdraws it: no check run
-    /// was started for it, and its generation is burned.
+    /// published. Until it's committed, an error withdraws it (unless the
+    /// producer is draining for a deploy restart, which preserves both the
+    /// record and its `inflight` entry for re-adoption).
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
         api: &mut dyn Api,
@@ -255,15 +507,57 @@ impl Producer {
         work: &Work,
         mut record: Record<Judgment>,
         offer: &Offer,
+        req_key: &str,
         judged: (conary_github::flow::Revision, String, u64),
+        resumed: Option<InflightPhase>,
     ) -> Result<Response, String> {
-        let (judgment, response) = match self.judge(request, work, offer, judged) {
-            Ok(done) => done,
-            Err(why) => {
-                let _ = publish::withdraw(api, &self.records, &mut record);
-                return Err(why);
-            }
+        let Task::Judge { repo, pr, .. } = &request.task else {
+            return Err("the judge judges alone".into());
         };
+        let rec_id = record.id().to_owned();
+        let last_phase: Mutex<Option<InflightPhase>> = Mutex::new(resumed.clone());
+        let on_phase = |phase: InflightPhase| {
+            *last_phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(phase.clone());
+            self.inflight.write(&Inflight {
+                id: rec_id.clone(),
+                key: req_key.to_owned(),
+                record_id: rec_id.clone(),
+                repo: repo.clone(),
+                pr: *pr,
+                revision: judged.0.clone(),
+                tree: judged.1.clone(),
+                generation: judged.2,
+                offer_engine: offer.engine.clone(),
+                offer_models: offer.models.clone(),
+                phase,
+            })
+        };
+        let (judgment, response) =
+            match self.judge(request, work, offer, judged.clone(), &on_phase, resumed) {
+                Ok(done) => done,
+                Err(why) => {
+                    if !work.draining() {
+                        let last = last_phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let attached = last.as_ref().is_some_and(|phase| {
+                            let store = self.inflight.clone();
+                            let remove_id = rec_id.clone();
+                            self.judges.is_tracked(phase)
+                                && self.judges.attach_stop_retry(
+                                    phase,
+                                    Box::new(move || {
+                                        store.remove(&remove_id);
+                                    }),
+                                )
+                        });
+                        if !attached {
+                            self.inflight.remove(&rec_id);
+                        }
+                        let _ = publish::withdraw(api, &self.records, &mut record);
+                    }
+                    return Err(why);
+                }
+            };
+        self.inflight.remove(&rec_id);
         let body = comment(&self.seal, &judgment)?;
         let key = pr_key(&judgment.repo, judgment.pr);
         let (repo, pr, generation) = (judgment.repo.clone(), judgment.pr, judgment.generation);
@@ -280,7 +574,9 @@ impl Producer {
             }),
             None => Ok(()),
         };
-        let superseded = earlier.and_then(|()| self.superseded(&repo, pr, generation));
+        let superseded = earlier
+            .and_then(|()| admission::repo_admitted(&self.cfg.settings, &repo))
+            .and_then(|()| self.superseded(&repo, pr, generation));
         if let Err(why) = superseded {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
@@ -289,19 +585,27 @@ impl Producer {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
         }
-        if work.abandoned() {
+        if work.cancelled() {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err("its request was abandoned: it publishes nothing".into());
         }
         // The head is this PR's from here on: no other PR's judgment
-        // publishes a run on it.
-        if let Err(why) = self.claim(&repo, pr, &head) {
+        // publishes a run on it. Written as a provisional claim tied to
+        // `record.id()` until `commit()` succeeds, so a crash before commit
+        // rolls back the uncommitted claim at startup without ever disturbing
+        // an already-committed claim.
+        if let Err(why) = self.claim(&repo, pr, &head, record.id()) {
             let _ = publish::withdraw(api, &self.records, &mut record);
             return Err(why);
         }
         // Past here what goes out stands: what fails is finished before this
         // PR's next judgment goes out, or at startup.
-        self.records.commit(&mut record)?;
+        if let Err(why) = self.records.commit(&mut record) {
+            let _ = self.release_claim_for(&repo, pr, &head, record.id());
+            let _ = publish::withdraw(api, &self.records, &mut record);
+            return Err(why);
+        }
+        let _ = self.promote_claim(&repo, pr, &head, record.id());
         let published = post(api, &repo, pr, &body)
             .and_then(|()| publish::complete(api, &self.records, &self.signer, work, &mut record));
         if let Err(why) = published {
@@ -370,14 +674,10 @@ impl Producer {
     /// judgment would no longer verify.
     fn held_by(&self, repo: &str, pr: u64, head: &str) -> Result<(), String> {
         let path = self.head_file(repo, head);
-        let held = match std::fs::read_to_string(&path) {
-            Ok(text) => text
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("{} isn't a PR", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+        let Some(claim) = read_claim(&path)? else {
+            return Ok(());
         };
+        let held = claim.pr();
         if held != pr {
             return Err(format!(
                 "{repo}'s commit {head} carries #{held}'s judgment, and Conary reads one judgment's run a commit: #{pr} needs a commit of its own to be judged"
@@ -388,23 +688,93 @@ impl Producer {
 
     /// `head` made `repo`'s PR `pr`'s, kept before its judgment commits,
     /// unless another PR's it is. Called with the publishing lock held, so
-    /// two PRs on one head can't both claim it.
-    fn claim(&self, repo: &str, pr: u64, head: &str) -> Result<(), String> {
+    /// two PRs on one head can't both claim it. If no claim exists yet,
+    /// writes a provisional claim bound to `record_id` that is promoted on
+    /// commit and rolled back on crash before commit.
+    fn claim(&self, repo: &str, pr: u64, head: &str, record_id: &str) -> Result<(), String> {
         self.held_by(repo, pr, head)?;
         let path = self.head_file(repo, head);
         if path.exists() {
             return Ok(());
         }
-        let dir = path.parent().ok_or("a head file has a directory")?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir)?;
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            file.write_all(pr.to_string().as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&path).map_err(|e| e.error)?;
-            std::fs::File::open(dir)?.sync_all()
+        write_claim(&path, &format!("{pr} {record_id}"))
+    }
+
+    /// Promote a provisional claim bound to `record_id` into a permanent
+    /// committed claim (`"<pr>"`). No-op if already committed or absent.
+    fn promote_claim(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        record_id: &str,
+    ) -> Result<(), String> {
+        let path = self.head_file(repo, head);
+        if matches!(
+            read_claim(&path)?,
+            Some(HeadClaim::Provisional { pr: p, record_id: r }) if p == pr && r == record_id
+        ) {
+            write_claim(&path, &pr.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Remove a provisional claim only if it still belongs to `(pr, record_id)`.
+    /// Committed claims (`"<pr>"`) and claims for other records are never touched.
+    fn release_claim_for(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        record_id: &str,
+    ) -> Result<(), String> {
+        let path = self.head_file(repo, head);
+        if matches!(
+            read_claim(&path)?,
+            Some(HeadClaim::Provisional { pr: p, record_id: r }) if p == pr && r == record_id
+        ) {
+            remove_claim_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile provisional head claims left behind by a crash between
+    /// `claim()` and `commit()`/`promote_claim()`. Committed claims are never
+    /// disturbed; provisional claims whose record ended `Published` are
+    /// promoted, while provisional claims for withdrawn/uncommitted records
+    /// not in `keep_records` are removed.
+    fn reconcile_claims(
+        &self,
+        end_of: &RecordEnd<'_>,
+        keep_records: &HashSet<String>,
+    ) -> Result<(), String> {
+        let dir = self.cfg.state.join("heads");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
-        write().map_err(|e| format!("{}: {e}", path.display()))
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let Some(HeadClaim::Provisional { pr, record_id }) = read_claim(&path)? else {
+                continue;
+            };
+            if keep_records.contains(&record_id) {
+                continue;
+            }
+            match end_of(&record_id).map_err(|e| format!("record {record_id}: {e}"))? {
+                Some(End::Published) => write_claim(&path, &pr.to_string())?,
+                Some(End::Withdrawn) | None => remove_claim_file(&path)?,
+            }
+        }
+        Ok(())
     }
 
     /// A look's judgment of `request`, held to the request, to the
@@ -416,6 +786,8 @@ impl Producer {
         work: &Work,
         offer: &Offer,
         (revision, tree, generation): (conary_github::flow::Revision, String, u64),
+        on_phase: &dyn Fn(InflightPhase) -> Result<(), String>,
+        resumed: Option<InflightPhase>,
     ) -> Result<(Judgment, Response), String> {
         let Task::Judge {
             repo,
@@ -429,8 +801,10 @@ impl Producer {
         else {
             return Err("the judge judges alone".into());
         };
-        let answer = self.judges.judge(request, work)?;
-        if work.abandoned() {
+        let answer = self
+            .judges
+            .judge_tracked(request, work, on_phase, resumed)?;
+        if work.cancelled() {
             return Err("its request was abandoned: it publishes nothing".into());
         }
         if answer.contract != request.contract {

@@ -218,12 +218,6 @@ fn line_of_size(tmp: &TempDir, jobs: &Path, n: usize) -> Kid {
         args.extend(["_exec".to_owned(), j.clone(), "1".into(), "normal".into()]);
         fs::create_dir_all(jobs.join(&j)).unwrap();
         let p = ["burrow", "box", "web"][i % 3];
-        crate::policy::bind(
-            &Job::new(&config(jobs, 1), &j),
-            crate::policy::Identity::Repository(format!("sam/{p}")),
-            crate::policy::Kind::Automated,
-        )
-        .unwrap();
         let project = tmp.path().join(p);
         fs::write(
             jobs.join(&j).join("project"),
@@ -231,6 +225,12 @@ fn line_of_size(tmp: &TempDir, jobs: &Path, n: usize) -> Kid {
         )
         .unwrap();
         File::create(jobs.join(&j).join("pipeline")).unwrap();
+        crate::policy::bind(
+            &Job::new(&config(jobs, 1), &j),
+            crate::policy::Identity::Repository(format!("sam/{p}")),
+            crate::policy::Kind::Automated,
+        )
+        .unwrap();
     }
     let kid = spawn_child("hold", jobs, 1, &args);
     let pid = kid.0.id();
@@ -289,7 +289,7 @@ fn counted_look() {
     let mut cfg = config(&jobs, 6);
     cfg.tools.git = stub;
     let _holder = line_of_size(&tmp, &jobs, 60);
-    let seen = look(&cfg, "none", &jobs.join("none"), Class::Normal).unwrap();
+    let seen = look(&cfg, "none", &Job::new(&cfg, "none"), Class::Normal).unwrap();
     let runs = fs::read_to_string(&log).unwrap().lines().count();
     assert_eq!(runs, 3, "a look's git runs for 3 projects");
     assert_eq!(seen.line.len(), 60);
@@ -314,7 +314,7 @@ fn a_look_clears_dead_places() {
     .unwrap();
     fs::write(queue.join("2-3001-job8"), "999999999\n").unwrap();
     fs::write(queue.join("2-3002-job7"), "").unwrap();
-    let seen = look(&cfg, "none", &jobs.join("none"), Class::Normal).unwrap();
+    let seen = look(&cfg, "none", &Job::new(&cfg, "none"), Class::Normal).unwrap();
     assert_eq!(seen.line.len(), 2);
     assert_eq!(in_queue(&jobs), 2, "dead places stayed");
 }
@@ -333,7 +333,7 @@ fn a_look_reads_the_slots() {
     a.try_lock().unwrap();
     b.try_lock().unwrap();
     fs::write(slots.join("1.who"), "normal\t/src/my web\n").unwrap();
-    let seen = look(&cfg, "none", &jobs.join("none"), Class::Normal).unwrap();
+    let seen = look(&cfg, "none", &Job::new(&cfg, "none"), Class::Normal).unwrap();
     assert_eq!(
         seen.slots[0],
         Slot::Held {
@@ -356,7 +356,7 @@ fn a_look_reads_the_slots() {
     a.unlock().unwrap();
     b.unlock().unwrap();
     c.unlock().unwrap();
-    let seen = look(&cfg, "none", &jobs.join("none"), Class::Normal).unwrap();
+    let seen = look(&cfg, "none", &Job::new(&cfg, "none"), Class::Normal).unwrap();
     assert!(seen.slots.iter().all(|s| *s == Slot::Free));
     assert!(!seen.busy);
 }
@@ -849,8 +849,10 @@ fn out_of_usage(jobs: &Path) {
     .unwrap();
 }
 
-/// Clear both the v2 hold store and its legacy mirror.
+/// Clear both the v2 hold store and its legacy mirror under the usage lock so
+/// a concurrent `usage::remind` cannot resurrect the hold right after removal.
 fn clear_usage(jobs: &Path) {
+    let _lock = crate::usage::lock(&config(jobs, 1)).unwrap();
     let _ = fs::remove_file(jobs.join(crate::usage::FILE));
     let _ = fs::remove_file(jobs.join(crate::usage::LEGACY_FILE));
 }
@@ -936,6 +938,131 @@ fn a_slot_stays_with_what_its_turn_left() {
         drop(left);
         until("the slot frees once what was left is gone", || free(&slot));
     }
+}
+
+#[test]
+fn a_job_with_known_unstick_keeps_the_unstick_slot_when_its_schedule_is_unreadable() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = crate::job::Job::new(&cfg, "u");
+    fs::create_dir_all(jobs.join("u")).unwrap();
+    fs::write(jobs.join("u/project"), "/src/web\n").unwrap();
+    admission::bind_fixture(&jobs, 1);
+    crate::ask::ensure(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+
+    let _slot = super::take_with_unstick(&cfg, "u", "1", Class::Normal, false, true).unwrap();
+    assert_eq!(
+        fs::read_to_string(jobs.join("u/1.slot")).unwrap(),
+        "unstick\n"
+    );
+}
+
+#[test]
+fn an_unreadable_schedule_without_known_unstick_fails_slot_admission() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let cfg = config(&jobs, 1);
+    let job = crate::job::Job::new(&cfg, "j");
+    fs::create_dir_all(jobs.join("j")).unwrap();
+    fs::write(jobs.join("j/project"), "/src/web\n").unwrap();
+    admission::bind_fixture(&jobs, 1);
+    crate::ask::ensure(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+
+    let err = super::take_with_unstick(&cfg, "j", "1", Class::Normal, false, false).unwrap_err();
+    assert!(
+        err.to_string().contains("couldn't read the job's schedule"),
+        "{err}"
+    );
+    assert!(!jobs.join("j/1.slot").exists());
+}
+
+#[test]
+fn unreadable_pipeline_waiter_preserves_pipeline_reservation_in_look() {
+    let tmp = TempDir::new().unwrap();
+    let jobs = jobs_dir(&tmp);
+    let mut cfg = config(&jobs, 3);
+    cfg.pipeline_slots = 1;
+    cfg.max_jobs_per_project = 2;
+    fs::create_dir_all(jobs.join("pipe")).unwrap();
+    fs::create_dir_all(jobs.join("ord")).unwrap();
+    fs::write(jobs.join("pipe/project"), "/src/pipe\n").unwrap();
+    fs::write(jobs.join("ord/project"), "/src/ord\n").unwrap();
+    admission::bind_fixture(&jobs, 3);
+
+    fs::create_dir_all(jobs.join(".slots")).unwrap();
+    fs::create_dir_all(jobs.join(".queue")).unwrap();
+    let slot1 = File::create(jobs.join(".slots/1")).unwrap();
+    slot1.try_lock().unwrap();
+    fs::write(jobs.join(".slots/1.who"), "normal\t/src/other\n").unwrap();
+
+    let pipe_kid = spawn_child(
+        "hold",
+        &jobs,
+        1,
+        &["_exec".into(), "pipe".into(), "1".into(), "normal".into()],
+    );
+    let pipe_pid = pipe_kid.0.id();
+    until("the pipeline waiter's command line", || {
+        fs::read(format!("/proc/{pipe_pid}/cmdline"))
+            .is_ok_and(|c| c.windows(5).any(|w| w == b"_exec"))
+    });
+    fs::write(jobs.join(".queue/0-100-pipe"), format!("{pipe_pid}\n")).unwrap();
+
+    let pipe_job = Job::new(&cfg, "pipe");
+    crate::ask::ensure(&pipe_job).unwrap();
+    fs::write(crate::ask::host_path(&pipe_job, "schedule"), "{not json").unwrap();
+
+    let ord_queue = jobs.join(".queue/2-200-ord");
+    fs::write(&ord_queue, format!("{}\n", std::process::id())).unwrap();
+
+    let ord_job = Job::new(&cfg, "ord");
+    let seen = super::look(&cfg, "2-200-ord", &ord_job, Class::Normal).unwrap();
+    assert!(
+        seen.line
+            .iter()
+            .any(|w| w.name == "0-100-pipe" && w.class == Class::Pipeline),
+        "{:?}",
+        seen.line
+    );
+    let picked = crate::pick::pick_budget(&cfg, &seen.slots, &seen.line, 1);
+    let selected: Vec<&str> = picked
+        .iter()
+        .map(|&(i, _)| seen.line[i].name.as_str())
+        .collect();
+    assert_eq!(selected, vec!["0-100-pipe"]);
+
+    fs::remove_file(jobs.join(".queue/0-100-pipe")).unwrap();
+    fs::create_dir_all(jobs.join("bad")).unwrap();
+    fs::write(jobs.join("bad/project"), "/src/bad\n").unwrap();
+    admission::bind_fixture(&jobs, 3);
+    let bad_kid = spawn_child(
+        "hold",
+        &jobs,
+        1,
+        &["_exec".into(), "bad".into(), "1".into(), "normal".into()],
+    );
+    let bad_pid = bad_kid.0.id();
+    until("the unreadable non-pipeline waiter's command line", || {
+        fs::read(format!("/proc/{bad_pid}/cmdline"))
+            .is_ok_and(|c| c.windows(5).any(|w| w == b"_exec"))
+    });
+    fs::write(jobs.join(".queue/2-100-bad"), format!("{bad_pid}\n")).unwrap();
+
+    let bad_job = Job::new(&cfg, "bad");
+    crate::ask::ensure(&bad_job).unwrap();
+    fs::write(crate::ask::host_path(&bad_job, "schedule"), "{not json").unwrap();
+
+    let err = match super::look(&cfg, "2-200-ord", &ord_job, Class::Normal) {
+        Err(e) => e,
+        Ok(_) => panic!("expected unreadable non-pipeline schedule to fail look"),
+    };
+    assert!(
+        err.to_string().contains("couldn't read job bad's schedule"),
+        "{err}"
+    );
 }
 
 mod reset;

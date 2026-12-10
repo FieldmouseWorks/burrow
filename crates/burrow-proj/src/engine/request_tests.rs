@@ -86,6 +86,8 @@ fn a_jobs_own_writes_never_change_what_it_runs_as() {
         owned: true,
         kicks: vec!["starter".into()],
         local_work: true,
+        key: Some("starter/1".into()),
+        join: true,
         ..Default::default()
     };
     let id = crate::cmd::start_job(&f.cfg, &new, "project", "the task").unwrap();
@@ -121,7 +123,7 @@ fn a_jobs_own_writes_never_change_what_it_runs_as() {
         Some("claude")
     );
     assert_eq!(
-        crate::retry::Identity::load(&job, "2")
+        crate::turn::identity::Identity::load(&job, "2")
             .unwrap()
             .unwrap()
             .choice

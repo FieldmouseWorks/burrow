@@ -1,6 +1,6 @@
 [package]
 name = "burrow-proof"
-description = "A proof check that's a program: run by the autoland steward in a unit of the machine user's own, or by Conary's proof plugin and its producer, which signs what it ran; systemd bounds and ends it, each command fenced in a cgroup of its own"
+description = "Proof checks through Conary's proof plugin and its producer, which signs what it ran; each command fenced in a cgroup of its own"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 burrow-github = { path = "../burrow-github" }
 burrow-process = { path = "../burrow-process" }
 burrow-producer = { path = "../burrow-producer" }
+burrow-settings = { path = "../burrow-settings" }
 # The plugin contract, the flow's recipes and settings are Conary's, pinned
 # with the kit's by Cargo.lock.
 conary-core.workspace = true
@@ -17,7 +18,6 @@ conary-github.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ureq.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

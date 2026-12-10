@@ -88,8 +88,11 @@ pub fn main(cfg: &Config, args: &[String]) -> Result<(), Fail> {
                 "proj-inbox: a pass is still going after ten minutes; nothing forgotten",
             ));
         };
-        let _permit = resumption::Permit::pass(held);
-        return forget(cfg, &inbox.state, repo);
+        let permit = resumption::Permit::pass(held);
+        let result = forget(cfg, &inbox.state, repo);
+        // What it forgot held places parked work may wait for.
+        release_parked(cfg, permit);
+        return result;
     }
     let pass = resumption::Permit::pass(Held::lock(pass).map_err(|e| io_fail(&lock, e))?);
     let mut p = Pass {
@@ -353,6 +356,7 @@ impl Pass<'_> {
         }
         let (_enrollment, enrolled) = self.enroll(repo, issue)?;
         let issue = &enrolled;
+        let n = raw(&issue["number"]);
         let pipeline = self
             .cfg
             .pipeline_repos
@@ -366,9 +370,9 @@ impl Pass<'_> {
             .filter(|_| issue["user"]["type"] == "Bot");
         // Handed on by the drain, nobody's waiting on it: it takes its place
         // in line.
-        let drained = self.drained(repo, &raw(&issue["number"]));
+        let drained = self.drained(repo, &n);
         let (role, engine) = self.routing(issue);
-        let new = New {
+        let mut new = New {
             admission: Some(crate::policy::Identity::Repository(repo.to_owned())),
             inbox_issue: true,
             usage_kind: Some(usage::kind(self.cfg.steward_account.as_ref(), issue)),
@@ -381,14 +385,16 @@ impl Pass<'_> {
             kicks: vec![format!("proj-inbox/{repo}")],
             link: Some(raw(&issue["html_url"])).filter(|l| !l.is_empty() && l != "null"),
             app,
+            join: true,
             ..New::default()
         };
-        let id = start_job(
-            self.cfg,
-            &new,
-            &self.project[repo],
-            &self.task(repo, issue, comments),
-        )?;
+        // Its key binds the whole start: what it's handed (what its record
+        // keeps), and how its labels route and schedule it.
+        let (project, task) = (&self.project[repo], self.task(repo, issue, comments));
+        let key = job_keys::job_key("issue", repo, &n, &new, project, &task);
+        new.key = Some(key.clone());
+        job_keys::supersede(self.cfg, "issue", repo, &n, &key)?;
+        let id = start_job(self.cfg, &new, project, &task)?;
         if !drained && !self.lane(issue) && issue["user"]["type"] != "Bot" {
             let job = crate::job::Job::new(self.cfg, &id);
             let path = crate::ask::host_path(&job, "question-reader");
@@ -762,6 +768,7 @@ description says \"Fixes #{n}\" (or \"Refs #{n}\" if it doesn't settle the issue
     /// of reach, and for how long. Not a failed unit when GitHub couldn't be
     /// asked: one would read as a broken update in the health check after a
     /// switch. The journal says it every pass, the owner after an hour.
+    #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
     fn finish(&self, only: &str) -> Result<(), Fail> {
         let now = now();
         let wake = &self.inbox.wake;
@@ -907,11 +914,13 @@ fn say(f: Fail) {
 }
 
 mod answers;
+mod budget;
 mod claims;
 mod closing_pr;
 pub(crate) use closing_pr::carried_lines;
 mod drain;
 pub(crate) mod enrollment;
+mod job_keys;
 pub(crate) use drain::job_paused;
 mod jobs;
 mod maintained;
@@ -937,6 +946,8 @@ mod enrollment_review_tests;
 #[cfg(test)]
 mod handed_tests;
 #[cfg(test)]
+mod keyed_tests;
+#[cfg(test)]
 mod once_tests;
 #[cfg(test)]
 mod parking_tests;
@@ -956,6 +967,8 @@ mod sorting_tests;
 mod tests;
 #[cfg(test)]
 mod view_tests;
+#[cfg(test)]
+mod wait_tests;
 
 mod usage;
 

@@ -31,8 +31,15 @@ let
       }
     ];
   };
+  # Refusal and host-mode checks exercise modules/engines/antigravity.nix
+  # rather than the sandbox images; turning burrow.agents off there keeps
+  # NixOS's systemd assertions from re-evaluating every microVM guest on
+  # each extendModules variant.
+  noAgents = machine.extendModules {
+    modules = [ { burrow.agents.enable = pkgs.lib.mkForce false; } ];
+  };
   # `mcp` in capabilities is refused: the plugin hands the CLI no servers.
-  withMcp = machine.extendModules {
+  withMcp = noAgents.extendModules {
     modules = [
       {
         burrow.engines.antigravity.capabilities = [
@@ -47,7 +54,7 @@ let
     !a.assertion
     && pkgs.lib.hasPrefix "burrow.engines.antigravity: `mcp` can't be in capabilities" a.message
   ) withMcp.config.assertions;
-  withHomeFile = machine.extendModules {
+  withHomeFile = noAgents.extendModules {
     modules = [
       {
         burrow.engines.antigravity = {
@@ -61,6 +68,7 @@ let
   withDedicatedHost = withHomeFile.extendModules {
     modules = [
       {
+        burrow.claude.extraAsk = [ "terraform destroy *" ];
         burrow.engines.antigravity.host = {
           enable = true;
           credentialFile = "/run/secrets/antigravity-host-credential";
@@ -68,6 +76,7 @@ let
       }
     ];
   };
+  guardExe = pkgs.lib.getExe withDedicatedHost.config.burrow.tools.antigravity-guard;
   dedicatedHostValid = builtins.all (a: a.assertion) withDedicatedHost.config.assertions;
   hostMissingCredRefused =
     pkgs.lib.any
@@ -99,7 +108,7 @@ let
   badHomePathsRefused = builtins.all (
     bad:
     let
-      badMachine = machine.extendModules {
+      badMachine = noAgents.extendModules {
         modules = [
           {
             burrow.engines.antigravity = {
@@ -119,7 +128,7 @@ let
   homeFilePlugin = withHomeFile.config.burrow.engines.antigravity.pluginPackage;
   hostPlugin = withDedicatedHost.config.burrow.engines.antigravity.hostPluginPackage;
   call = "${
-    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-example-plugin
+    self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings
   }/bin/burrow-example-plugin-call";
 in
 pkgs.runCommand "engine-antigravity-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
@@ -157,10 +166,35 @@ pkgs.runCommand "engine-antigravity-config-check" { nativeBuildInputs = [ pkgs.j
     and (.permissions.deny | index("command(sudo zfs destroy)") != null)
     and (.permissions.deny | index("command(regex:mkfs.*)") != null)
     and (.permissions.deny | index("command(regex:sudo mkfs.*)") != null)
+    and (.permissions.deny | index("command(fwupdmgr install)") != null)
+    and (.permissions.deny | index("command(sudo fwupdmgr install)") != null)
     and (.permissions.deny | index("command(regex:fwupdmgr update.*)") != null)
+    and (.permissions.deny | index("command(rclone purge)") != null)
+    and (.permissions.deny | index("command(gh repo delete)") != null)
+    and (.permissions.deny | index("command(terraform destroy)") != null)
+    and (.permissions.deny | index("command(sudo terraform destroy)") != null)
     and (.permissions.deny | index("command(regex:git push --force origin main.*)") != null)
     and (.permissions.deny | index("command(mkfs)") == null)
   ' "$hostSettings" >/dev/null
+
+  hooksJson=${
+    pkgs.writeText "hooks.json" withDedicatedHost.config.environment.etc."burrow/antigravity-plugin/hooks.json".text
+  }
+  jq -e '
+    .["burrow-guard"].PreToolUse[0].matcher == "run_command"
+    and (.["burrow-guard"].PreToolUse[0].hooks[0].command | endswith("/bin/antigravity-guard"))
+    and .["burrow-guard"].PreToolUse[0].hooks[0].timeout == 10
+  ' "$hooksJson" >/dev/null
+
+  export XDG_RUNTIME_DIR=$TMPDIR
+  hook() {
+    jq -n --arg cmd "$1" '{hookEventName:"PreToolUse",cwd:"/",toolCall:{name:"run_command",args:{CommandLine:$cmd}}}' \
+      | ${guardExe}
+  }
+  [ "$(hook 'ls' | jq -r '.decision')" = "allow" ]
+  [ "$(hook 'efibootmgr -o 0001' | jq -r '.decision')" = "force_ask" ]
+  [ "$(hook 'git push -f origin feature' | jq -r '.decision')" = "deny" ]
+  [ "$(hook 'curl -X POST https://robot-ws.your-server.de/server/1.2.3.4/cancellation' | jq -r '.decision')" = "force_ask" ]
 
   [ ${pkgs.lib.boolToString mcpRefused} = true ] || { echo "mcp in capabilities was not refused"; exit 1; }
   [ ${pkgs.lib.boolToString homeFileValid} = true ] || { echo "valid home-file config failed assertions"; exit 1; }

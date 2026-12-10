@@ -1,0 +1,731 @@
+//! Gate joiner (`burrow-flake-check join`):
+//! verifies the plan digest, confirms every build the plan asked for has a
+//! result on the plan's tree (failing if any planned build is missing or any
+//! leg ran a different tree or plan), and writes the run's single unified
+//! result file (`burrow-flake-result/v1`), optionally rendering the step
+//! summary and Conary attestation predicate directly from it.
+use super::*;
+use crate::planner::{CheckStatus, GatePlan, PlannedLeg};
+use crate::result::{
+    CheckOutcome, CheckResult, DiskSpace, GateResult, GateVerdict, JobRecord, LEG_CONTRACT,
+    LOG_STREAM_BUF_BYTES, LegCheckOutcome, LegCheckResult, LegResult, LogRef, PlanEvalTiming,
+    RESULT_CONTRACT, Revision, RunTiming, check_deadline, sha256_file_until,
+};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::time::Instant;
+
+/// Inputs for pure plan + leg joining.
+#[derive(Debug, Clone)]
+pub struct JoinInputs {
+    pub plan_bytes: Vec<u8>,
+    pub expected_plan_digest: String,
+    pub expected_tree: Option<String>,
+    pub leg_results: Vec<LegResult>,
+    pub leg_logs: BTreeMap<usize, PathBuf>,
+    pub shared_log: Option<PathBuf>,
+    pub log_out: Option<PathBuf>,
+    pub log_sha256: Option<String>,
+    pub log_artifact: Option<String>,
+    pub gate: Option<serde_json::Value>,
+    pub commit: Option<String>,
+    pub revision: Option<Revision>,
+    pub skip_override: Option<Vec<String>>,
+    pub shared_build_ms: u64,
+    pub shared_build_status: Option<GateVerdict>,
+    pub shared_build_error: Option<String>,
+    pub plan_queue_wait_ms: Option<u64>,
+    pub plan_disk: Option<DiskSpace>,
+    pub join_queue_wait_ms: Option<u64>,
+    pub join_disk: DiskSpace,
+    pub flaky_filed: Option<bool>,
+    pub extra_degradations: Vec<String>,
+    pub deadline: Option<Instant>,
+}
+
+/// Validate every leg result against the verified plan digest, tree identity,
+/// planned leg list, and optional leg log digests.
+fn validate_legs(
+    plan: &GatePlan,
+    plan_digest: &str,
+    leg_results: &[LegResult],
+    leg_logs: &BTreeMap<usize, PathBuf>,
+    shared_failed: bool,
+    deadline: Option<Instant>,
+) -> Result<BTreeMap<usize, LegResult>> {
+    let planned_legs: BTreeMap<usize, &PlannedLeg> = plan.legs.iter().map(|l| (l.leg, l)).collect();
+    let mut by_leg: BTreeMap<usize, LegResult> = BTreeMap::new();
+    for lr in leg_results {
+        if lr.contract != LEG_CONTRACT {
+            return Err(err(format!(
+                "leg {} has unexpected contract {:?}, expected {LEG_CONTRACT:?}",
+                lr.leg, lr.contract
+            )));
+        }
+        if lr.run_attempt == Some(0) {
+            return Err(err(format!("leg {} has invalid run_attempt 0", lr.leg)));
+        }
+        let leg_digest = lr
+            .plan_digest
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(lr.plan_digest.trim());
+        if leg_digest != plan_digest {
+            return Err(err(format!(
+                "leg {} ran a different plan: sha256:{leg_digest}, expected sha256:{plan_digest}",
+                lr.leg
+            )));
+        }
+        if lr.tree != plan.tree {
+            return Err(err(format!(
+                "leg {} ran a different tree than the plan: {:?} vs {:?}",
+                lr.leg, lr.tree, plan.tree
+            )));
+        }
+        if !planned_legs.contains_key(&lr.leg) {
+            return Err(err(format!(
+                "leg {} is not in the plan (plan expects {} leg(s))",
+                lr.leg,
+                plan.legs.len()
+            )));
+        }
+        if by_leg.contains_key(&lr.leg) {
+            return Err(err(format!("duplicate result for leg {}", lr.leg)));
+        }
+        if let Some(log_path) = leg_logs.get(&lr.leg)
+            && let Some(expected_sha) = &lr.log_sha256
+        {
+            let actual_sha = sha256_file_until(log_path, deadline)?;
+            if actual_sha != *expected_sha {
+                return Err(err(format!(
+                    "leg {} log digest mismatch: expected {expected_sha}, got {actual_sha}",
+                    lr.leg
+                )));
+            }
+        }
+        by_leg.insert(lr.leg, lr.clone());
+    }
+    for &k in leg_logs.keys() {
+        if !planned_legs.contains_key(&k) {
+            return Err(err(format!(
+                "unexpected log for leg {k} which is not in the plan"
+            )));
+        }
+    }
+    if !(shared_failed && by_leg.is_empty() && leg_logs.is_empty()) {
+        for &k in planned_legs.keys() {
+            if !by_leg.contains_key(&k) {
+                return Err(err(format!(
+                    "missing result for planned leg {k} of {}",
+                    planned_legs.len()
+                )));
+            }
+        }
+    }
+    Ok(by_leg)
+}
+
+/// Confirm every planned build check has an exact result in its assigned leg
+/// (by check name and derivation path), with no unexpected or duplicate checks.
+fn collect_leg_checks(
+    plan: &GatePlan,
+    by_leg: &BTreeMap<usize, LegResult>,
+    shared_build_status: Option<GateVerdict>,
+) -> Result<BTreeMap<String, (usize, LegCheckResult)>> {
+    let planned_by_leg: BTreeMap<usize, BTreeSet<&str>> = plan
+        .legs
+        .iter()
+        .map(|l| (l.leg, l.checks.iter().map(String::as_str).collect()))
+        .collect();
+    let shared_drvs: BTreeSet<&str> = plan.shared_cold.iter().map(|s| s.drv.as_str()).collect();
+
+    let mut by_check: BTreeMap<String, (usize, LegCheckResult)> = BTreeMap::new();
+    for (&leg_num, lr) in by_leg {
+        let allowed = planned_by_leg
+            .get(&leg_num)
+            .ok_or_else(|| err(format!("unexpected leg {leg_num}")))?;
+        let mut seen = BTreeSet::new();
+        for c in &lr.checks {
+            if !seen.insert(c.name.as_str()) {
+                return Err(err(format!(
+                    "leg {leg_num} reported duplicate check {:?}",
+                    c.name
+                )));
+            }
+            if !allowed.contains(c.name.as_str()) {
+                return Err(err(format!(
+                    "leg {leg_num} reported check {:?} which was not assigned to it",
+                    c.name
+                )));
+            }
+            if by_check
+                .insert(c.name.clone(), (leg_num, c.clone()))
+                .is_some()
+            {
+                return Err(err(format!(
+                    "check {:?} was reported by more than one leg",
+                    c.name
+                )));
+            }
+        }
+    }
+
+    for pc in &plan.checks {
+        if pc.status != CheckStatus::Build {
+            continue;
+        }
+        let Some(assigned) = pc.assigned_leg else {
+            if shared_drvs.contains(pc.drv.as_str()) {
+                if shared_build_status.is_none() {
+                    return Err(err(format!(
+                        "planned build {:?} (shared_cold) has no result",
+                        pc.name
+                    )));
+                }
+                continue;
+            }
+            return Err(err(format!(
+                "planned build {:?} has no assigned_leg in plan",
+                pc.name
+            )));
+        };
+        let Some(leg_res) = by_leg.get(&assigned) else {
+            if matches!(
+                shared_build_status,
+                Some(GateVerdict::Fail | GateVerdict::Error)
+            ) && by_leg.is_empty()
+            {
+                continue;
+            }
+            return Err(err(format!(
+                "missing leg {assigned} for planned build {:?}",
+                pc.name
+            )));
+        };
+        match by_check.get(&pc.name) {
+            Some((got_leg, got)) => {
+                if *got_leg != assigned {
+                    return Err(err(format!(
+                        "planned build {:?} was reported by leg {got_leg}, expected leg {assigned}",
+                        pc.name
+                    )));
+                }
+                if got.drv != pc.drv {
+                    return Err(err(format!(
+                        "planned build {:?} built derivation {:?}, expected {:?}",
+                        pc.name, got.drv, pc.drv
+                    )));
+                }
+            }
+            None if leg_res.status == GateVerdict::Error => {
+                // Leg errored before finishing its report; handled as GateVerdict::Error below.
+            }
+            None => {
+                return Err(err(format!(
+                    "planned build {:?} (leg {assigned}) has no result",
+                    pc.name
+                )));
+            }
+        }
+    }
+    Ok(by_check)
+}
+
+struct StreamingLogWriter {
+    writer: io::BufWriter<fs::File>,
+    hasher: Sha256,
+    buf: [u8; LOG_STREAM_BUF_BYTES],
+    deadline: Option<Instant>,
+}
+
+impl StreamingLogWriter {
+    fn create(path: &Path, deadline: Option<Instant>) -> Result<Self> {
+        check_deadline(deadline, "combining logs")?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::File::create(path)
+            .map_err(|e| err(format!("couldn't create {}: {e}", path.display())))?;
+        Ok(Self {
+            writer: io::BufWriter::new(file),
+            hasher: Sha256::new(),
+            buf: [0u8; LOG_STREAM_BUF_BYTES],
+            deadline,
+        })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        check_deadline(self.deadline, "combining logs")?;
+        self.hasher.update(bytes);
+        self.writer
+            .write_all(bytes)
+            .map_err(|e| err(format!("couldn't write combined log: {e}")))
+    }
+
+    fn stream_file(
+        &mut self,
+        path: &Path,
+        label: &str,
+        prefix_if_nonempty: Option<&[u8]>,
+    ) -> Result<()> {
+        check_deadline(self.deadline, "combining logs")?;
+        let mut reader = io::BufReader::new(
+            fs::File::open(path)
+                .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?,
+        );
+        let mut prefix = prefix_if_nonempty;
+        loop {
+            check_deadline(self.deadline, "combining logs")?;
+            let n = reader
+                .read(&mut self.buf)
+                .map_err(|e| err(format!("couldn't read {label} {}: {e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            if let Some(p) = prefix.take() {
+                self.hasher.update(p);
+                self.writer
+                    .write_all(p)
+                    .map_err(|e| err(format!("couldn't write combined log: {e}")))?;
+            }
+            self.hasher.update(&self.buf[..n]);
+            self.writer
+                .write_all(&self.buf[..n])
+                .map_err(|e| err(format!("couldn't write combined log: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String> {
+        check_deadline(self.deadline, "combining logs")?;
+        self.writer
+            .flush()
+            .map_err(|e| err(format!("couldn't flush combined log: {e}")))?;
+        Ok(self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
+pub(crate) fn combine_logs(
+    plan_legs: usize,
+    shared_log: Option<&Path>,
+    leg_logs: &BTreeMap<usize, PathBuf>,
+    log_out: &Path,
+    verdict: GateVerdict,
+    error_msg: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<String> {
+    let mut out = StreamingLogWriter::create(log_out, deadline)?;
+    if let Some(shared) = shared_log
+        && shared.is_file()
+    {
+        out.stream_file(shared, "shared log", Some(b"shared cold builds:\n"))?;
+    }
+    for (&k, path) in leg_logs {
+        if plan_legs > 1 {
+            out.write_bytes(format!("leg {k} of {plan_legs}:\n").as_bytes())?;
+        }
+        out.stream_file(path, &format!("leg {k} log"), None)?;
+    }
+    if verdict == GateVerdict::Error
+        && let Some(why) = error_msg
+        && !why.is_empty()
+    {
+        out.write_bytes(format!("\nflake-check: error: {why}\n").as_bytes())?;
+    }
+    out.finish()
+}
+
+fn assemble_checks(
+    plan: &GatePlan,
+    by_check: &BTreeMap<String, (usize, LegCheckResult)>,
+    shared_build_status: Option<GateVerdict>,
+    shared_build_ms: u64,
+) -> Vec<CheckResult> {
+    let shared_drvs: BTreeSet<&str> = plan.shared_cold.iter().map(|s| s.drv.as_str()).collect();
+    plan.checks
+        .iter()
+        .map(|pc| match pc.status {
+            CheckStatus::Cached => CheckResult {
+                name: pc.name.clone(),
+                what: pc.what.clone(),
+                drv: pc.drv.clone(),
+                eval_ms: pc.eval_ms,
+                outcome: CheckOutcome::Cached,
+                cache_source: pc.cache_source,
+                built_by: pc.built_by.clone(),
+                duration_ms: None,
+                cold_drvs: Vec::new(),
+                leg: None,
+                attempts: 0,
+            },
+            CheckStatus::Skipped => CheckResult {
+                name: pc.name.clone(),
+                what: pc.what.clone(),
+                drv: pc.drv.clone(),
+                eval_ms: pc.eval_ms,
+                outcome: CheckOutcome::Skipped,
+                cache_source: None,
+                built_by: None,
+                duration_ms: None,
+                cold_drvs: Vec::new(),
+                leg: None,
+                attempts: 0,
+            },
+            CheckStatus::Build => match by_check.get(&pc.name) {
+                Some((leg_num, res)) => {
+                    let outcome = match res.outcome {
+                        LegCheckOutcome::Built => CheckOutcome::Built,
+                        LegCheckOutcome::Failed => CheckOutcome::Failed,
+                        LegCheckOutcome::Flaked => CheckOutcome::Flaked,
+                    };
+                    let cold = if !pc.cold_drvs.is_empty() {
+                        pc.cold_drvs.clone()
+                    } else {
+                        res.cold_drvs.clone()
+                    };
+                    CheckResult {
+                        name: pc.name.clone(),
+                        what: pc.what.clone(),
+                        drv: pc.drv.clone(),
+                        eval_ms: pc.eval_ms,
+                        outcome,
+                        cache_source: None,
+                        built_by: None,
+                        duration_ms: res.duration_ms,
+                        cold_drvs: cold,
+                        leg: Some(*leg_num),
+                        attempts: res.attempts,
+                    }
+                }
+                None if pc.assigned_leg.is_none() && shared_drvs.contains(pc.drv.as_str()) => {
+                    let dur = (plan.shared_cold.len() == 1).then_some(shared_build_ms);
+                    let (outcome, attempts, duration_ms) = match shared_build_status {
+                        Some(GateVerdict::Pass) => (CheckOutcome::Built, 1, dur),
+                        Some(GateVerdict::Fail) => (CheckOutcome::Failed, 1, dur),
+                        Some(GateVerdict::Error) | None => (CheckOutcome::Unrun, 0, None),
+                    };
+                    CheckResult {
+                        name: pc.name.clone(),
+                        what: pc.what.clone(),
+                        drv: pc.drv.clone(),
+                        eval_ms: pc.eval_ms,
+                        outcome,
+                        cache_source: None,
+                        built_by: None,
+                        duration_ms,
+                        cold_drvs: pc.cold_drvs.clone(),
+                        leg: None,
+                        attempts,
+                    }
+                }
+                None => CheckResult {
+                    name: pc.name.clone(),
+                    what: pc.what.clone(),
+                    drv: pc.drv.clone(),
+                    eval_ms: pc.eval_ms,
+                    outcome: CheckOutcome::Unrun,
+                    cache_source: None,
+                    built_by: None,
+                    duration_ms: None,
+                    cold_drvs: pc.cold_drvs.clone(),
+                    leg: pc.assigned_leg,
+                    attempts: 0,
+                },
+            },
+        })
+        .collect()
+}
+
+fn determine_verdict(
+    by_leg: &BTreeMap<usize, LegResult>,
+    checks: &[CheckResult],
+    shared_build_status: Option<GateVerdict>,
+    shared_build_error: Option<&str>,
+    flaky_filed: Option<bool>,
+) -> (GateVerdict, Option<String>) {
+    if shared_build_status == Some(GateVerdict::Error) {
+        let reason = shared_build_error
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shared cold build broke without saying why");
+        return (
+            GateVerdict::Error,
+            Some(format!("shared cold build: {reason}")),
+        );
+    }
+    let first_leg_error = by_leg.values().find_map(|lr| {
+        (lr.status == GateVerdict::Error).then(|| {
+            let reason = lr
+                .error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("leg broke without saying why");
+            format!("leg {}: {reason}", lr.leg)
+        })
+    });
+    if let Some(why) = first_leg_error {
+        return (GateVerdict::Error, Some(why));
+    }
+    if shared_build_status == Some(GateVerdict::Fail)
+        || checks.iter().any(|c| c.outcome == CheckOutcome::Failed)
+        || by_leg.values().any(|lr| lr.status == GateVerdict::Fail)
+    {
+        return (GateVerdict::Fail, None);
+    }
+    if flaky_filed == Some(false) {
+        return (
+            GateVerdict::Error,
+            Some(
+                "its flaky checks' report couldn't be filed (docs/CANON.md#flaky-tests)".to_owned(),
+            ),
+        );
+    }
+    if checks.iter().any(|c| c.outcome == CheckOutcome::Unrun) {
+        return (
+            GateVerdict::Error,
+            Some("one or more checks ended without a result".to_owned()),
+        );
+    }
+    (GateVerdict::Pass, None)
+}
+
+fn build_timing_and_jobs(
+    plan: &GatePlan,
+    by_leg: &BTreeMap<usize, LegResult>,
+    inputs: &JoinInputs,
+    verdict: GateVerdict,
+    error_msg: &Option<String>,
+    join_ms: u64,
+    join_disk: DiskSpace,
+) -> (RunTiming, Vec<JobRecord>) {
+    let max_leg_ms = by_leg.values().map(|l| l.duration_ms).max().unwrap_or(0);
+    let sum_leg_ms: u64 = by_leg.values().map(|l| l.duration_ms).sum();
+    let plan_wait = inputs.plan_queue_wait_ms.or(plan.timing.queue_wait_ms);
+    let legs_wait = by_leg.values().filter_map(|l| l.queue_wait_ms).max();
+    let join_wait = inputs.join_queue_wait_ms;
+    let queue_wait_ms = if plan_wait.is_some() || legs_wait.is_some() || join_wait.is_some() {
+        Some(
+            plan_wait
+                .unwrap_or(0)
+                .saturating_add(legs_wait.unwrap_or(0))
+                .saturating_add(join_wait.unwrap_or(0)),
+        )
+    } else {
+        None
+    };
+
+    let (plan_status, plan_error) = match inputs.shared_build_status {
+        Some(GateVerdict::Error) => (
+            GateVerdict::Error,
+            Some(
+                inputs
+                    .shared_build_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("shared cold build broke without saying why")
+                    .to_owned(),
+            ),
+        ),
+        Some(GateVerdict::Fail) => (GateVerdict::Fail, None),
+        Some(GateVerdict::Pass) | None => (GateVerdict::Pass, None),
+    };
+    let mut jobs = Vec::with_capacity(by_leg.len() + 2);
+    jobs.push(JobRecord {
+        job: "plan".to_owned(),
+        status: plan_status,
+        duration_ms: plan.timing.total_ms.saturating_add(inputs.shared_build_ms),
+        queue_wait_ms: plan_wait,
+        disk: inputs
+            .plan_disk
+            .clone()
+            .or_else(|| plan.disk.clone())
+            .unwrap_or_default(),
+        error: plan_error,
+    });
+    for (&k, lr) in by_leg {
+        jobs.push(JobRecord {
+            job: format!("leg-{k}"),
+            status: lr.status,
+            duration_ms: lr.duration_ms,
+            queue_wait_ms: lr.queue_wait_ms,
+            disk: lr.disk.clone(),
+            error: lr.error.clone(),
+        });
+    }
+    jobs.push(JobRecord {
+        job: "join".to_owned(),
+        status: verdict,
+        duration_ms: join_ms,
+        queue_wait_ms: join_wait,
+        disk: join_disk,
+        error: error_msg.clone(),
+    });
+
+    let timing = RunTiming {
+        plan: PlanEvalTiming {
+            discovery_ms: plan.timing.discovery_ms,
+            eval_ms: plan.timing.eval_ms,
+            eval_outputs_sum_ms: plan.timing.eval_outputs_sum_ms,
+            store_query_ms: plan.timing.store_query_ms,
+            total_ms: plan.timing.total_ms,
+        },
+        shared_build_ms: inputs.shared_build_ms,
+        build_ms: inputs.shared_build_ms.saturating_add(max_leg_ms),
+        build_sum_ms: inputs.shared_build_ms.saturating_add(sum_leg_ms),
+        queue_wait_ms,
+        join_ms,
+    };
+    (timing, jobs)
+}
+
+fn resolve_log_ref(
+    plan_legs: usize,
+    inputs: &JoinInputs,
+    verdict: GateVerdict,
+    error_msg: Option<&str>,
+) -> Result<Option<LogRef>> {
+    let log_sha = if let Some(log_out) = &inputs.log_out {
+        Some(combine_logs(
+            plan_legs,
+            inputs.shared_log.as_deref(),
+            &inputs.leg_logs,
+            log_out,
+            verdict,
+            error_msg,
+            inputs.deadline,
+        )?)
+    } else {
+        inputs.log_sha256.clone()
+    };
+    Ok(match (log_sha, inputs.log_artifact.clone()) {
+        (Some(sha256), Some(artifact)) => Some(LogRef { sha256, artifact }),
+        _ => None,
+    })
+}
+
+/// Join a digest-verified [`GatePlan`] and its [`LegResult`]s into the run's
+/// single unified [`GateResult`].
+pub fn join_plan(mut inputs: JoinInputs) -> Result<GateResult> {
+    let started = Instant::now();
+    let plan = planner::verify_plan(&inputs.plan_bytes, &inputs.expected_plan_digest)?;
+    let plan_digest = planner::plan_digest(&inputs.plan_bytes);
+
+    if let Some(want_tree) = &inputs.expected_tree {
+        let got = plan.tree.git_tree.as_deref().unwrap_or("");
+        if got != want_tree {
+            return Err(err(format!(
+                "plan tree mismatch: expected {want_tree}, plan has {got:?}"
+            )));
+        }
+    }
+
+    check_deadline(inputs.deadline, "join")?;
+    let shared_failed = matches!(
+        inputs.shared_build_status,
+        Some(GateVerdict::Fail | GateVerdict::Error)
+    );
+    let by_leg = validate_legs(
+        &plan,
+        &plan_digest,
+        &inputs.leg_results,
+        &inputs.leg_logs,
+        shared_failed,
+        inputs.deadline,
+    )?;
+    let by_check = collect_leg_checks(&plan, &by_leg, inputs.shared_build_status)?;
+    let checks = assemble_checks(
+        &plan,
+        &by_check,
+        inputs.shared_build_status,
+        inputs.shared_build_ms,
+    );
+    let (verdict, error_msg) = determine_verdict(
+        &by_leg,
+        &checks,
+        inputs.shared_build_status,
+        inputs.shared_build_error.as_deref(),
+        inputs.flaky_filed,
+    );
+
+    let log = resolve_log_ref(plan.legs.len(), &inputs, verdict, error_msg.as_deref())?;
+
+    let skipped = match inputs.skip_override.clone() {
+        Some(list) => list,
+        None => plan
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Skipped)
+            .map(|c| c.name.clone())
+            .collect(),
+    };
+
+    let join_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    inputs.join_disk.finish();
+    let join_disk = inputs.join_disk.clone();
+    let (timing, jobs) = build_timing_and_jobs(
+        &plan, &by_leg, &inputs, verdict, &error_msg, join_ms, join_disk,
+    );
+
+    let flaky_checks: Vec<String> = checks
+        .iter()
+        .filter(|c| c.outcome == CheckOutcome::Flaked)
+        .map(|c| c.name.clone())
+        .collect();
+    let degradations: Vec<String> = inputs
+        .extra_degradations
+        .into_iter()
+        .chain(
+            by_leg
+                .values()
+                .flat_map(|lr| lr.degradations.iter().cloned()),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let commit = inputs.commit.or_else(|| plan.tree.git_commit.clone());
+
+    Ok(GateResult {
+        contract: RESULT_CONTRACT.to_owned(),
+        result: verdict,
+        error: error_msg,
+        tree: plan.tree,
+        commit,
+        revision: inputs.revision,
+        gate: inputs.gate,
+        plan_digest,
+        system: plan.system,
+        store: plan.store,
+        skipped,
+        log,
+        timing,
+        unknown_outputs: plan.unknown_outputs,
+        outputs: plan.outputs,
+        checks,
+        shared_cold: plan.shared_cold,
+        jobs,
+        flaky_checks,
+        degradations,
+    })
+}
+
+pub(crate) fn load_gate_file(path: &Path) -> Result<serde_json::Value> {
+    let bytes = fs::read(path)
+        .map_err(|e| err(format!("couldn't read gate file {}: {e}", path.display())))?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| err(format!("invalid gate JSON {}: {e}", path.display())))?;
+    if !val.is_object() {
+        return Err(err(format!(
+            "gate file {} must be a JSON object",
+            path.display()
+        )));
+    }
+    Ok(val)
+}

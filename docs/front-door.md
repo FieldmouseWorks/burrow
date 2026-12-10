@@ -15,7 +15,7 @@ the box; a job holds an agent, and its memory, only for as long as it works.
 2. **Run:** a build, gate or proof whose exit is its verdict. The repo names
    it in `proofBuilds` or `proofRuns`, and conaryd's proof plugin runs it
    on each settled PR's head and posts its status
-   ([the PR flow](repo-baseline.md#the-pr-flow-the-steward), step 7). A job
+   ([the PR flow](CANON.md#31-pr-landing-and-two-pass-review), its evidence). A job
    told to run one command and report, or a `proofJobs` prompt that asks for
    no more, is a run that hasn't been written yet.
 3. **Job:** code or judgment in a project, handed over as an issue
@@ -45,7 +45,7 @@ box on a private repo's issues (`burrow.probe.repo`, the machine flake's
 own, say), in seconds and without starting a Claude.
 
 - **Ask:** open an issue there labelled `probe` (`probe.label`), as one of
-  `probe.authors` (the inbox's, unless set), or as the configured
+  `burrow.authors` ([settings reference](settings-reference.md)), or as the configured
   `github.machinery` App. A job uses the in-job path below. Ask with a question a line:
   - `memory`: RAM, swap, the ZFS ARC, pressure, and the cgroups holding the most
   - `units`: failed units and jobs under way, the system's and the user's
@@ -60,6 +60,9 @@ own, say), in seconds and without starting a Claude.
     include Renovate's full pass (`renovate.service`) and repository passes
     (`renovate@*.service`), so jobs can diagnose their failed runs.
   - `queue`: `proj status`
+  - `settings`: `settings show`, the policy in force: the pipeline's level,
+    what may run, what's paused, and who lands each repo. Read-only; changing it is the settings
+    door's ([settings.md](settings.md))
   - `deployed`: the running and booted systems, the generation, the inputs'
     revisions, and what `HOST-update` last found live
   - `contains REPO COMMIT`: whether a commit is an ancestor of the running
@@ -151,7 +154,8 @@ reversible default resumes it, or `proj stop` ends it, the job is still at work:
 question, a one-way one left for the owner, the PRs and issues it awaits),
 read together under its turn-start lock, and nothing takes one that holds
 anything for ended, however its turn ended, or starts a second job on its
-work. `proj why ID` says the rest of its record: what each wait is and what
+work. It exits 3 only for a job that's none (no folder, no kept line), and
+1 for one it can't read, which nothing takes for ended either. `proj why ID` says the rest of its record: what each wait is and what
 ends it, since when, when it's overdue, what happens next, and the changes
 its history noted (`--json` for the record whole, with how its latest turn
 said it ends and the engine, model, effort and session that turn ran on).
@@ -161,7 +165,7 @@ said it ends and the engine, model, effort and session that turn ran on).
 Use the engines door when the chat asks to move the machine between saved
 engine setups, or back to the previous one. No job or session needs to start.
 The machine flake enables `burrow.proj.engines.door` and sets its `repo`;
-`label` defaults to `engines`, and `authors` to the inbox's authors.
+`label` defaults to `engines`, and it reads `burrow.authors`.
 
 Open an issue there with that label, as an author, whose body is one line:
 `list`, `use NAME` or `use back`. The door is a caller of the settings
@@ -183,10 +187,9 @@ stop those mistakes before new turns have to discover them.
 
 ## Undo with no Claude
 
-`burrow.ledger.door` (crates/burrow-ledger-door) asks Conary's ledger for an
+`burrow.ledger.door` (crates/burrow-conary's ledger_door.rs) asks Conary's ledger for an
 undo on the same kind of issue: `undo`-labelled (`door.label`), in the
-probe's repo and from its authors unless set otherwise (`door.repo`,
-`door.authors`).
+probe's repo unless set otherwise (`door.repo`) and from `burrow.authors`.
 
 - **Ask:** one line, in `cn undo`'s words: `undo OWNER/REPO#N` (the change
   that PR is), `undo --actor SESSION_URL` (everything an agent session
@@ -217,11 +220,11 @@ into project jobs.
 
 - **Start:** open an issue in the project's own GitHub repo (one checked out in
   `burrow.projectsDir`) with a label from `inbox.labels`, as one of
-  `inbox.authors`. Put the whole brief in the body: the job knows only the
+  `burrow.authors`. Put the whole brief in the body: the job knows only the
   issue. Within seconds it's a `proj run` job in that project, and the
   issue gets an "On it" comment naming the job.
 - **Answer:** when the job finishes a turn, its answer is posted to the issue.
-- **Follow-ups:** reply on the issue. Replies from `inbox.authors` go to the
+- **Follow-ups:** reply on the issue. Replies from `burrow.authors` go to the
   same job as its next turn (`proj reply`), with everything it already did in
   context. A reply sent while a turn runs waits for it to finish.
 - **Done:** a turn that ends `proj done` closes the issue once its answer is
@@ -242,26 +245,28 @@ into project jobs.
   automatic triage and draining cannot undo it. Await wakes and deadline
   resumes check the issue's live labels too, so parking wins even before the inbox processes the label event.
   Remove `later` and restore an engine label to start a fresh job.
-- **Who:** only `inbox.authors` can hand the box work; everyone else's issues
-  Author lists use `{ login = "NAME"; id = ACCOUNT_ID; }`, shared by the inbox,
-  engines door, probe and undo door. The positive numeric account ID grants
+- **Who:** only `burrow.authors` can hand the box work; everyone else's issues
+  and comments are ignored, labelled or not, except that a labelled issue
+  someone else opened gets one comment saying no job will start. Jobs have
+  the box user's permissions.
+
+  `burrow.authors` is declared once in the machine's flake (see the
+  [settings reference](settings-reference.md) for its shape) and read by the
+  inbox, engines door, probe, undo door and settings door. The positive numeric
+  account ID grants
   access; the login is only a display label. GitHub's authenticated REST
   `user.id` and GraphQL `databaseId` identify openers and every writer,
   including editors, title changers, commenters and edit deleters. A reused
   login never transfers access. An App's `accountId` is its bot user's ID,
   distinct from its App `id`.
-
-  and comments are ignored, labelled or not, except that a labelled issue
-  someone else opened gets one comment saying no job will start. Claude jobs
-  have the box user's permissions.
 - **Task lists:** a parent split into children moves on as each child is
-  done (burrow's `docs/task-planning.md`). When no pass can tell, an author
+  done ([task planning](CANON.md#task-planning)). When no pass can tell, an author
   records it from the host, never from a job: `proj plan done OWNER/REPO#N
   PR-URL` for a merged PR that landed it some other way, or `proj plan done
   OWNER/REPO#N --no-pr REASON` for a closed child whose record was the
   deliverable.
-- Jobs are headless (`claude -p`).
-  They can't stop to ask mid-turn: they end the turn with their question and
+- Jobs are headless: each turn runs through its engine's plugin, with no
+  terminal. They can't stop to ask mid-turn: they end the turn with their question and
   pick up from your reply.
 - On the box: `proj-inbox status` maps issues to jobs, `proj log ID` shows an
   answer, and `proj why OWNER/REPO#N` (the probe's `why OWNER/REPO#N` off the
@@ -278,7 +283,7 @@ into project jobs.
 ### Triage and the drain: issues nobody labelled
 
 With `inbox.triage.enable`, an issue doesn't need a label to get done. Every
-open issue one of `inbox.authors` opened, with none of the labels below, an
+open issue one of `burrow.authors` opened, with none of the labels below, an
 engine's or one in `triage.skip` (probe, undo, flaky: other machinery's), and
 no machine notice no job is handed (a question's, below, or one its opener
 marked `--handled`: HOST-update's, which it settles itself, with a job of its
@@ -297,7 +302,7 @@ repo, changes nothing, and answers with a verdict the inbox carries out.
 
 An issue whose body a bot maintains (Renovate's Dependency Dashboard, opened
 by a bot account) is labelled `tracker` without a job, and is never split or
-planned: the bot rewrites it every run (docs/task-planning.md).
+planned: the bot rewrites it every run ([task planning](CANON.md#task-planning)).
 
 An answer with no verdict is `later`, saying so. A sorting job that ends with no
 answer at all (its engine refused it, say) leaves the issue as it was: it's
@@ -321,8 +326,9 @@ the engine's inbox label and is a job like any other from there, closed when
 it's done. A handed-on job takes its place in line rather than going first.
 Jobs parked on awaits or questions release drain capacity; waking turns join the normal
 queue. A waking turn that finds no drain or sorting slot is parked until one
-frees, and each inbox pass releases what it can before it ends; `proj status`
-says what a parked job waits for. Paused repos reserve no drain capacity and their automated wakeups wait
+frees, and whichever look sees it free releases it (each inbox pass before it
+ends, the watcher's, the policy's), so a release that's lost costs nothing;
+`proj status` says what a parked job waits for. Paused repos reserve no drain capacity and their automated wakeups wait
 for the pause to lift.
 Rank issues with `priority: high`, `priority: medium` or `priority: low`.
 Priority comes first (no label means medium), then pipeline repos, then oldest
@@ -347,7 +353,7 @@ its players' reports, say, even with an author's token) puts that label on as
 it opens the issue, and no job ever starts from it, engine label or not. That
 text gets to an agent only through an author who opens an issue of their own
 for it. A job whose issue gets the label later, or whose opener
-leaves `inbox.authors`, is stopped at once, even while it waits for a slot or
+leaves `burrow.authors`, is stopped at once, even while it waits for a slot or
 as its issue closes, and the issue hears why.
 
 Which model and effort runs each role (`ROLE` or `ROLE@OWNER/REPO`) are

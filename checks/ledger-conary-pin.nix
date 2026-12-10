@@ -14,7 +14,7 @@ let
     modules = [
       self.nixosModules.ledger
       ../examples/machine.nix
-      { burrow.ledger = { enable = true; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; } // package; }
+      { burrow.ledger = { enable = true; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; } // package; }
     ];
   }).config;
   failing = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
@@ -32,7 +32,7 @@ let
     "burrow's Conary says its rev" = self.packages.${system}.conary.rev == pin;
     "a project's package says its commit" = project.default.rev == other;
     # rust.members: burrow's own, each a package of its own.
-    "a project's members say their commit" = self.packages.${system}.burrow-ledger-access.rev == (self.rev or self.dirtyRev);
+    "a project's members say their commit" = self.packages.${system}.burrow-conary.rev == (self.rev or self.dirtyRev);
   };
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) checks);
 in

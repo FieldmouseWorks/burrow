@@ -1,7 +1,10 @@
 //! Durable repository identity and vacating. A pause is a parked job, never a
 //! stop: its brief, session, scratch, question and awaits remain its own.
 use crate::record::{JobFile, TurnFile};
+use crate::wait::{Facts, Rule, Wait};
 use crate::{config::Config, job::Job, now, read, swap, systemd};
+use burrow_settings::pipeline::{Layer, Level};
+use burrow_settings::registry::{self, Class};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -12,7 +15,7 @@ pub enum Identity {
     Local,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Manual,
     Sorting,
@@ -23,17 +26,32 @@ struct Admission {
     identity: Identity,
     kind: Kind,
     agent: Option<String>,
+    /// The pipeline layer its automated work is in: `jobs` unless its
+    /// starter said (`proj run --layer`, the fix broker's `proofs`). One
+    /// bound before layers were kept is `jobs`.
+    #[serde(default = "jobs")]
+    layer: Layer,
+}
+
+fn jobs() -> Layer {
+    Layer::Jobs
 }
 
 pub(crate) fn path(job: &Job, name: &str) -> std::path::PathBuf {
     crate::ask::host_path(job, &format!("policy-{name}"))
 }
 pub fn bind(job: &Job, identity: Identity, kind: Kind) -> Result<(), String> {
+    bind_in(job, identity, kind, Layer::Jobs)
+}
+
+/// [`bind`], its automated work in `layer`.
+pub fn bind_in(job: &Job, identity: Identity, kind: Kind, layer: Layer) -> Result<(), String> {
     crate::ask::ensure(job)?;
     let record = Admission {
         identity,
         kind,
         agent: crate::job::Request::load(job)?.agent,
+        layer,
     };
     swap(
         &path(job, "admission"),
@@ -43,7 +61,7 @@ pub fn bind(job: &Job, identity: Identity, kind: Kind) -> Result<(), String> {
 }
 pub fn kind(role: Option<&str>, inbox: bool) -> Kind {
     match role {
-        Some("triage" | "planner") => Kind::Sorting,
+        Some(name) if registry::find(name).is_some_and(|e| e.class == Class::Sort) => Kind::Sorting,
         Some(_) => Kind::Automated,
         None if inbox => Kind::Automated,
         None => Kind::Manual,
@@ -74,54 +92,186 @@ pub fn identify(
     }
 }
 
-fn admission(job: &Job) -> Result<Admission, String> {
+fn read_admission(job: &Job) -> Result<Option<Admission>, String> {
     match fs::read(path(job, "admission")) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let source = read(&crate::ask::host_path(job, "source"))
-                .and_then(|s| s.split_once('#').map(|(repo, _)| repo.to_owned()));
-            let identity = match source {
-                Some(repo) => Identity::Repository(repo),
-                None => identify(
-                    job.cfg,
-                    &crate::job::Request::load(job)?.project,
-                    true,
-                    false,
-                )?,
-            };
-            // Legacy automation is never inferred to be local from a failed
-            // lookup. Modern launchers bind identity before exposing job state.
-            bind(job, identity, Kind::Automated)?;
-            admission(job)
-        }
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
+
+fn admission(job: &Job) -> Result<Admission, String> {
+    if let Some(record) = read_admission(job)? {
+        return Ok(record);
+    }
+    let source = read(&crate::ask::host_path(job, "source"))
+        .and_then(|s| s.split_once('#').map(|(repo, _)| repo.to_owned()));
+    let identity = match source {
+        Some(repo) => Identity::Repository(repo),
+        None => identify(
+            job.cfg,
+            &crate::job::Request::load(job)?.project,
+            true,
+            false,
+        )?,
+    };
+    // Legacy automation is never inferred to be local from a failed
+    // lookup. Modern launchers bind identity before exposing job state.
+    bind(job, identity, Kind::Automated)?;
+    read_admission(job)?
+        .ok_or_else(|| "policy admission record disappeared after binding".to_owned())
+}
 pub fn denied(job: &Job) -> bool {
-    denied_by(job, |repo| {
-        job.cfg
-            .settings
-            .as_ref()
-            .map_or(Err(String::new()), |s| s.decision(repo))
+    denial(job).is_some()
+}
+
+/// What in the settings denies the job now, if anything: [`denial_by`] at
+/// the level they read.
+pub(crate) fn denial(job: &Job) -> Option<Rule> {
+    let settings = job.cfg.settings.as_ref();
+    denial_by(job, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
     })
 }
 
-/// [`denied`] by the decision `decide` gives for a repository, so a scan can
-/// ask the settings once per repository and judge every job by the same one.
+/// The pipeline's level these settings read: `off` with none, or when it
+/// can't be read.
+pub(crate) fn level(settings: Option<&burrow_settings::Config>) -> Level {
+    settings.map_or(Level::Off, burrow_settings::Config::level)
+}
+
+/// [`denied`] at the pipeline's `level`, by the decision `decide` gives for
+/// a repository, so a scan can ask the settings once per repository and
+/// judge every job by the same one. Below its layer (`jobs`, unless its
+/// starter said) every job but a manual one is denied, local and sorting
+/// ones too (docs/CANON.md, The pipeline switch): the level comes before
+/// any repository's say.
 pub fn denied_by(
     job: &Job,
-    mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+    level: Level,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
 ) -> bool {
+    denial_by(job, level, decide).is_some()
+}
+
+fn judge_policy(
+    identity: &Identity,
+    kind: &Kind,
+    layer: Layer,
+    level: Level,
+    mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
+    if !matches!(kind, Kind::Manual) && !layer.runs_at(level) {
+        return Some(Rule::Level);
+    }
+    let Identity::Repository(repo) = identity else {
+        return None;
+    };
+    let Ok(d) = decide(repo) else {
+        return Some(Rule::Unreadable);
+    };
+    if d.vacate {
+        Some(Rule::Paused)
+    } else if matches!(kind, Kind::Automated) && !d.admits(layer) {
+        Some(if layer.runs_at(d.level) {
+            Rule::Allowed
+        } else {
+            Rule::Level
+        })
+    } else {
+        None
+    }
+}
+
+/// [`denied_by`], saying by which rule: what a park on the policy waits on.
+pub(crate) fn denial_by(
+    job: &Job,
+    level: Level,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
     let Ok(a) = admission(job) else {
-        return true;
+        return Some(Rule::Unreadable);
     };
-    let Identity::Repository(repo) = a.identity else {
-        return false;
-    };
-    let Ok(d) = decide(&repo) else {
-        return true;
-    };
-    d.vacate || matches!(a.kind, Kind::Automated) && !d.allowed
+    judge_policy(&a.identity, &a.kind, a.layer, level, decide)
+}
+
+/// Read-only [`denial_by`]: never writes `policy-admission` or spawns `git`.
+/// None for a job with no admission bound yet, which the policy's pass binds
+/// before it judges; unreadable or malformed admission records fail closed.
+pub(crate) fn denial_read_by(
+    job: &Job,
+    level: Level,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
+    match read_admission(job) {
+        Ok(Some(a)) => judge_policy(&a.identity, &a.kind, a.layer, level, decide),
+        Ok(None) => None,
+        Err(_) => Some(Rule::Unreadable),
+    }
+}
+
+/// [`denial`] for a reader that only reads: none for a job with no
+/// admission bound yet, which the policy's pass binds before it judges.
+pub(crate) fn denial_read(job: &Job) -> Option<Rule> {
+    let settings = job.cfg.settings.as_ref();
+    denial_read_by(job, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
+    })
+}
+
+/// Whether a job with `(identity, kind, layer)` would be denied by the
+/// settings now, before creating its directory or parking it.
+pub(crate) fn would_deny(
+    cfg: &Config,
+    identity: &Identity,
+    kind: &Kind,
+    layer: Layer,
+) -> Option<Rule> {
+    let settings = cfg.settings.as_ref();
+    judge_policy(identity, kind, layer, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
+    })
+}
+
+/// One read of the pipeline's settings, so a scan judges every job against
+/// the same snapshot and level without reloading settings per job.
+pub(crate) struct View {
+    level: Level,
+    policy: Option<Result<burrow_settings::Snapshot, String>>,
+}
+
+impl View {
+    pub(crate) fn load(cfg: &Config) -> Self {
+        let settings = cfg.settings.as_ref();
+        let policy = settings.map(burrow_settings::Config::snapshot);
+        let level = match &policy {
+            Some(Ok(snapshot)) => snapshot.level(),
+            _ => level(settings),
+        };
+        Self { level, policy }
+    }
+
+    fn decide(&self, repo: &str) -> Result<burrow_settings::Decision, String> {
+        match &self.policy {
+            Some(Ok(snapshot)) => Ok(snapshot.decision(repo)),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(String::new()),
+        }
+    }
+
+    pub(crate) fn denial(&self, job: &Job) -> Option<Rule> {
+        denial_by(job, self.level, |repo| self.decide(repo))
+    }
+
+    pub(crate) fn denied(&self, job: &Job) -> bool {
+        self.denial(job).is_some()
+    }
+
+    pub(crate) fn denied_read(&self, job: &Job) -> bool {
+        denial_read_by(job, self.level, |repo| self.decide(repo)).is_some()
+    }
 }
 
 /// Bound identity for downstream runtime readers, never mutable job metadata.
@@ -138,16 +288,43 @@ pub struct Park {
     pub turn: String,
     pub first: bool,
     pub at: i64,
-    /// What it waits for, as `proj status` says it: [`DENIED`] or an inbox
-    /// [`crate::inbox::resumption::Wait`]. None in a park from before it was
-    /// kept.
+    /// What it waits for, in the words `proj status` says ([`Wait::says`]),
+    /// which an older proj reads. None in a park from before it was kept.
     #[serde(default)]
-    pub wait: Option<String>,
+    wait: Option<String>,
+    /// What ends it. None in a park from before waits were typed, whose
+    /// words say it ([`Wait::said`]): a park that names no wait is an orphan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ends: Option<Wait>,
 }
 
-/// What a job parked by the policy (its repository paused or not allowed
-/// automated work) waits for.
-pub(crate) const DENIED: &str = "its repository to be allowed";
+impl Park {
+    /// A park of `turn`, from `state`, since `at`, that `wait` ends.
+    pub fn new(state: &str, turn: &str, first: bool, at: i64, wait: Wait) -> Park {
+        let mut park = Park {
+            state: state.into(),
+            turn: turn.into(),
+            first,
+            at,
+            wait: None,
+            ends: None,
+        };
+        park.waiting(wait);
+        park
+    }
+
+    /// What ends it.
+    pub fn wait(&self) -> Wait {
+        self.ends
+            .clone()
+            .unwrap_or_else(|| Wait::said(self.wait.as_deref()))
+    }
+
+    fn waiting(&mut self, wait: Wait) {
+        self.wait = Some(wait.says());
+        self.ends = Some(wait);
+    }
+}
 
 pub fn parked(job: &Job) -> bool {
     path(job, "park").exists()
@@ -163,37 +340,43 @@ pub(crate) fn pending(job: &Job) -> bool {
     path(job, "restoring").exists() || parked(job)
 }
 
-/// What a parked job waits for, if its park says.
-pub(crate) fn waits_for(job: &Job) -> Option<String> {
+/// Since when a parked job waits, as its park says.
+pub(crate) fn parked_at(job: &Job) -> Option<i64> {
     let bytes = fs::read(path(job, "park")).ok()?;
-    serde_json::from_slice::<Park>(&bytes).ok()?.wait
+    Some(serde_json::from_slice::<Park>(&bytes).ok()?.at)
 }
 
-/// Park the job's latest turn, waiting for `wait`; None keeps what an
-/// earlier park of the job said. A park of the same turn is left as it is:
-/// its reason changes only through [`refresh`], under the job's lock.
-pub fn mark(job: &Job, state: &str, mut first: bool, wait: Option<&str>) -> Result<(), String> {
+/// What a parked job waits on, as its park says: None for a job with no
+/// park that can be read.
+pub(crate) fn waits_for(job: &Job) -> Option<Wait> {
+    let bytes = fs::read(path(job, "park")).ok()?;
+    Some(serde_json::from_slice::<Park>(&bytes).ok()?.wait())
+}
+
+/// Park the job's latest turn until `wait` ends: one the policy's pass can
+/// read ([`Wait::parks`]), or the park is refused. A park of the same turn
+/// is left as it is: its wait changes only through [`refresh`], under the
+/// job's lock.
+pub fn mark(job: &Job, state: &str, mut first: bool, wait: Wait) -> Result<(), String> {
+    if !wait.parks() {
+        return Err(format!(
+            "a park waits only on what the policy reads, not {}",
+            wait.label()
+        ));
+    }
     let turn = job.turns().unwrap_or_default();
-    let mut waiting = wait.map(str::to_owned);
     if let Ok(bytes) = fs::read(path(job, "park")) {
         let prior: Park = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if prior.turn == turn {
             return Ok(());
         }
         first |= prior.first;
-        waiting = waiting.or(prior.wait);
     }
     let retry = crate::retry::Checkpoint::load(job, &turn).ok().flatten();
     if let Some(checkpoint) = &retry {
         first |= checkpoint.first;
     }
-    let record = Park {
-        state: state.into(),
-        turn: turn.clone(),
-        first,
-        at: now(),
-        wait: waiting,
-    };
+    let record = Park::new(state, &turn, first, now(), wait);
     let mut order = None;
     if let Ok(entries) = fs::read_dir(job.cfg.jobs.join(".queue")) {
         for e in entries.flatten() {
@@ -221,26 +404,29 @@ pub fn mark(job: &Job, state: &str, mut first: bool, wait: Option<&str>) -> Resu
         &serde_json::to_string(&record).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // After the park: a pass that takes the job out of its index before
+    // this then sees the park, and one after it sees the job put back.
+    crate::live::track(job.cfg, job.id);
     wake(job.cfg);
     Ok(())
 }
 
-/// A parked job now waits for `wait`. Under the job's lock (`_held`), which
+/// A parked job now waits on `wait`. Under the job's lock (`_held`), which
 /// stops and turn starts take, so it reads the park as it stands: only a
 /// park of the job's latest turn takes the reason, and nothing else in it
 /// changes. One a stop removed, or a newer turn's start replaced, is left as
 /// it is, and no park is ever made here.
-fn refresh(job: &Job, _held: &crate::held::Held, wait: &str) -> Result<(), String> {
+fn refresh(job: &Job, _held: &crate::held::Held, wait: Wait) -> Result<(), String> {
     let bytes = match fs::read(path(job, "park")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
     let mut park: Park = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if job.turns().as_deref() != Some(park.turn.as_str()) || park.wait.as_deref() == Some(wait) {
+    if job.turns().as_deref() != Some(park.turn.as_str()) || park.wait() == wait {
         return Ok(());
     }
-    park.wait = Some(wait.to_owned());
+    park.waiting(wait);
     swap(
         &path(job, "park"),
         &serde_json::to_string(&park).map_err(|e| e.to_string())?,
@@ -250,7 +436,20 @@ fn refresh(job: &Job, _held: &crate::held::Held, wait: &str) -> Result<(), Strin
 
 /// Runs in its own independent unit, so vacating the caller cannot kill the
 /// reconciler. All records are committed before stopping any process group.
+/// Always a pass: for a caller that may have freed capacity no wake says
+/// (an inbox pass, as it ends).
 pub fn reconcile(cfg: &Config) -> Result<(), String> {
+    run(cfg, true)
+}
+
+/// `proj _policy`, which its units start on each wake, boot and switch
+/// ([`crate::policy_wake`]): a pass, unless none was woken and nothing it
+/// reads changed since the last that finished.
+pub fn reconcile_woken(cfg: &Config) -> Result<(), String> {
+    run(cfg, false)
+}
+
+fn run(cfg: &Config, mut woken: bool) -> Result<(), String> {
     fs::create_dir_all(&cfg.jobs).map_err(|e| e.to_string())?;
     let lock = fs::File::options()
         .create(true)
@@ -260,11 +459,27 @@ pub fn reconcile(cfg: &Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     loop {
+        // The wakes first, then what they say changed: one raised from here
+        // on ends this pass with a changed generation, or starts the next.
+        woken |= crate::policy_wake::take(cfg);
         let before = generation(cfg)?;
-        reconcile_pass(cfg, &before)?;
+        if !woken && crate::policy_wake::idle(cfg, &read_policy(&before))? {
+            // The scope's one-shot doesn't outlive the user's manager, whose
+            // restart starts this with nothing changed: booked again if gone.
+            return crate::policy_wake::arm_expiry(cfg);
+        }
+        // A pass that fails partway leaves the next one nothing to skip.
+        crate::policy_wake::unsettle(cfg)?;
+        let deferred = reconcile_pass(cfg, &before)?;
         if before == generation(cfg)? {
+            if deferred {
+                crate::policy_wake::retry(cfg)?;
+            } else {
+                crate::policy_wake::settled(cfg, &read_policy(&before))?;
+            }
             return Ok(());
         }
+        woken = true;
     }
 }
 
@@ -279,70 +494,67 @@ fn overlay(cfg: &Config) -> Result<Vec<u8>, String> {
     }
 }
 
-type Generation = (Vec<u8>, Option<i64>, Option<String>);
+type Generation = (Vec<u8>, Level, Option<i64>, bool);
+
+/// What a [`Generation`] says of the policy, its wake left out.
+fn read_policy(generation: &Generation) -> (&[u8], &str, Option<i64>) {
+    (&generation.0, generation.1.name(), generation.2)
+}
 
 fn generation(cfg: &Config) -> Result<Generation, String> {
     Ok((
         overlay(cfg)?,
+        // A change of level parks or releases automated work like a
+        // change of the overlay does.
+        level(cfg.settings.as_ref()),
         // A malformed policy is still denied by each admission reader;
         // fingerprint its bytes without preventing vacating.
         cfg.settings
             .as_ref()
             .and_then(|s| s.scope_until().ok().flatten()),
-        read(&cfg.jobs.join(".policy-wake")),
+        // A wake since the pass took them: something it read may have moved.
+        crate::policy_wake::raised(cfg),
     ))
 }
 
-fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), String> {
-    let mut ids: Vec<_> = fs::read_dir(&cfg.jobs)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    ids.sort_by_key(|id| read(&path(&Job::new(cfg, id), "order")).unwrap_or_else(|| id.clone()));
+/// One pass over the live jobs ([`crate::live`]): whether it left work no
+/// event will say it can finish.
+fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<bool, String> {
     // One look at which job units are up, not one per job: a denied job
     // with nothing up and nothing held has nothing to vacate. Taken after
     // this pass's generation, so a unit started under an earlier policy is
-    // either listed here or ends this pass with a changed generation.
+    // either listed here or ends this pass with a changed generation; one
+    // that starts after it finds itself denied and wakes the next
+    // (`turn::exec`).
     let up =
         systemd::up(cfg, "proj-*.service").ok_or("could not list the job units that are up")?;
+    let mut ids: Vec<_> = crate::live::candidates(cfg, &up)
+        .map_err(|e| format!("could not list the live jobs: {e}"))?
+        .into_iter()
+        .collect();
+    ids.sort_by_key(|id| read(&path(&Job::new(cfg, id), "order")).unwrap_or_else(|| id.clone()));
+    // The policy, read once for the pass: every job judged by the same one.
+    let policy = View::load(cfg);
     let mut errors = Vec::new();
+    let mut deferred = false;
     for id in ids {
         let job = Job::new(cfg, &id);
         let was = parked(&job);
-        if let Err(error) = reconcile_job(cfg, &id, release_generation, &up) {
-            errors.push(format!("{id}: {error}"));
+        match reconcile_job(cfg, &id, release_generation, &up, policy.denial(&job)) {
+            Ok(left) => deferred |= left,
+            Err(error) => errors.push(format!("{id}: {error}")),
         }
         if parked(&job) != was {
             crate::record::noted(&job, "the policy's pass");
         }
+        crate::live::settle(cfg, &id, &up);
     }
     // What the watchdog watches, its waits as the policy leaves them: a job
     // it denied or parked drops out, and one it released rewatched itself.
     // Never every job there is, which would put back long-finished ones
     // whose waits were settled weeks ago.
-    crate::waits::rewatch_all(cfg);
-    if let Some(until) = cfg
-        .settings
-        .as_ref()
-        .and_then(|s| s.scope_until().ok().flatten())
-        && read(&cfg.jobs.join(".policy-expiry")).as_deref() != Some(&until.to_string())
-    {
-        let ok = systemd::systemd_run(cfg)
-            .args(["--quiet", "--collect"])
-            .arg(format!("--unit=proj-policy-expiry-{until}"))
-            .arg(format!("--on-active={}s", (until - now()).max(1)))
-            .arg("--timer-property=AccuracySec=1s")
-            .arg(&cfg.me)
-            .arg("_policy")
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return Err("could not schedule policy expiry".into());
-        }
-        swap(&cfg.jobs.join(".policy-expiry"), &until.to_string()).map_err(|e| e.to_string())?;
-    }
+    deferred |= !crate::waits::rewatch_all(cfg);
+    crate::policy_wake::arm_expiry(cfg)?;
     use std::hash::{Hash, Hasher};
     let mut generation = std::collections::hash_map::DefaultHasher::new();
     if let Some(settings) = &cfg.settings {
@@ -355,6 +567,7 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
             Err(e) => return Err(e.to_string()),
         }
         settings.scope_until()?.hash(&mut generation);
+        settings.level().name().hash(&mut generation);
     }
     let generation = generation.finish().to_string();
     if read(&cfg.jobs.join(".policy-generation")).as_deref() != Some(&generation) {
@@ -365,18 +578,22 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<(), S
         swap(&cfg.jobs.join(".policy-generation"), &generation).map_err(|e| e.to_string())?;
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(deferred)
     } else {
         Err(errors.join("; "))
     }
 }
 
+/// One job's part of a pass, `denied` by the rule the pass judged it: whether
+/// it left work no event will say it can finish.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 fn reconcile_job(
     cfg: &Config,
     id: &str,
     release_generation: &Generation,
     up: &std::collections::HashSet<String>,
-) -> Result<(), String> {
+    denied: Option<Rule>,
+) -> Result<bool, String> {
     let job = Job::new(cfg, id);
     if path(&job, "restoring").exists() && !parked(&job) && systemd::gone(cfg, &job.unit()) {
         let rec: Park =
@@ -391,28 +608,31 @@ fn reconcile_job(
         fs::rename(path(&job, "restoring"), path(&job, "park")).map_err(|e| e.to_string())?;
     }
     if job.turns().is_none() {
-        return Ok(());
+        return Ok(false);
     }
-    if denied(&job) {
+    let mut left = false;
+    if let Some(rule) = denied {
         if !parked(&job) && !up.contains(&job.unit()) && job.holds()?.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Activating and deactivating units can still hold descendants and
         // inherited locks; only a known gone unit has vacated.
         let active = !systemd::gone(cfg, &job.unit());
         if !parked(&job) {
             if !active && job.holds()?.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let state = job.state();
             let first = job.turns().is_some_and(|n| {
                 read(&job.turn_file(&n, TurnFile::Priority)).as_deref() == Some("first")
             });
-            mark(&job, &state, first, Some(DENIED))?;
+            mark(&job, &state, first, Wait::Policy(rule))?;
         } else if let Some(held) = job.try_lock().map_err(|e| e.to_string())? {
-            // A stop or a turn start holding it is changing the park; the
-            // next pass says what's left. Vacating never waits for either.
-            refresh(&job, &held, DENIED)?;
+            refresh(&job, &held, Wait::Policy(rule))?;
+        } else {
+            // A stop or a turn start holding it is changing the park; a
+            // later pass says what's left. Vacating never waits for either.
+            left = waits_for(&job) != Some(Wait::Policy(rule));
         }
         // stop kills the complete cgroup: inherited job, heavy and engine
         // locks are freed even when descendants ignored TERM.
@@ -430,13 +650,18 @@ fn reconcile_job(
         // generation. Otherwise an unpause mid-pass can release a later
         // job after an earlier one was already skipped under the old pause.
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         // Both can block; a policy change meanwhile ends this pass, and the
         // next one restarts from the front of the order.
         let held = job.lock().map_err(|e| e.to_string())?;
+        if crate::budget::is_capped(&job) {
+            cancel(&job)?;
+            drop(held);
+            return Ok(false);
+        }
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         // Its place first, from files and the units that are up: a parked
         // job with nowhere to run isn't released this pass, so GitHub isn't
@@ -444,8 +669,24 @@ fn reconcile_job(
         // pass spent the installation's hourly allowance on jobs it couldn't
         // start (two thousand reads an hour with 127 parked).
         let capacity = crate::inbox::resumption::admission(cfg, &job)?;
-        if let crate::inbox::resumption::Resume::Waiting(wait) = capacity {
-            return refresh(&job, &held, wait.says());
+        // What its park waits on, read as it stands: the pass judged the
+        // settings, and its admission says the inbox's slots. Until that
+        // ends it stays parked, whatever woke this pass; once it has,
+        // what's still in the way (a slot) is what it waits on next.
+        let wait = waits_for(&job).unwrap_or(Wait::Orphan);
+        let mut facts = match &wait {
+            Wait::Slot(_) | Wait::Policy(_) => Facts::of(cfg),
+            other => Facts::local(cfg, &job, &[other]),
+        };
+        facts.settings = crate::wait::Settings::Allow;
+        facts.admitted(&capacity);
+        if !wait.ended(&facts) {
+            return Ok(false);
+        }
+        // What frees its place wakes the policy: a turn's end, an unstick,
+        // an inbox pass as it ends; and whichever look comes next reads it.
+        if let crate::inbox::resumption::Resume::Waiting(slot) = capacity {
+            return refresh(&job, &held, slot).map(|()| false);
         }
         match crate::inbox::enrollment::check(&job)? {
             crate::inbox::enrollment::Admission::Ready => (),
@@ -454,17 +695,19 @@ fn reconcile_job(
                 // park left by a stop interrupted before policy cleanup.
                 cancel(&job)?;
                 eprintln!("{message}");
-                return Ok(());
+                return Ok(false);
             }
         }
         if &generation(cfg)? != release_generation {
-            return Ok(());
+            return Ok(false);
         }
         let mut rec: Park =
             serde_json::from_slice(&fs::read(path(&job, "park")).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         if !systemd::gone(cfg, &job.unit()) {
-            return Ok(());
+            // Its end wakes the policy (`proj _ended`); should it never
+            // come, a later pass tries again.
+            return Ok(true);
         }
         shift_waits(&job, &mut rec)?;
         swap(
@@ -482,7 +725,7 @@ fn reconcile_job(
         }
         let result = if rec.state == "queued" {
             if job.retry_pending(&rec.turn) {
-                crate::retry::Identity::restore(&job, &rec.turn)?;
+                crate::turn::identity::Identity::restore(&job, &rec.turn)?;
             }
             crate::turn::launch(cfg, &job, rec.first)
                 .then_some(())
@@ -515,7 +758,7 @@ fn reconcile_job(
             ["proj-watch".into(), "proj-inbox".into(), "autoland".into()],
         );
     }
-    Ok(())
+    Ok(left)
 }
 
 fn remove_places(cfg: &Config, id: &str) -> Result<(), String> {
@@ -590,21 +833,29 @@ pub(crate) fn earlier_pending(job: &Job) -> bool {
     let Ok(choice) = crate::engine::choice(job.cfg, job) else {
         return true;
     };
-    fs::read_dir(&job.cfg.jobs)
-        .into_iter()
+    // A restoration was a park first, so it's in the live index
+    // ([`crate::live`]); every folder only before that was ever seeded.
+    let ids = crate::live::indexed(job.cfg)
+        .ok()
         .flatten()
-        .flatten()
-        .any(|entry| {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if id == job.id || id.starts_with('.') {
-                return false;
-            }
-            let other = Job::new(job.cfg, &id);
-            path(&other, "restoring").exists()
-                && read(&path(&other, "order")).is_some_and(|earlier| earlier < order)
-                && !denied(&other)
-                && crate::engine::choice(job.cfg, &other).is_ok_and(|c| c.engine == choice.engine)
-        })
+        .unwrap_or_else(|| {
+            fs::read_dir(&job.cfg.jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
+    ids.into_iter().any(|id| {
+        if id == job.id || id.starts_with('.') {
+            return false;
+        }
+        let other = Job::new(job.cfg, &id);
+        path(&other, "restoring").exists()
+            && read(&path(&other, "order")).is_some_and(|earlier| earlier < order)
+            && !denied(&other)
+            && crate::engine::choice(job.cfg, &other).is_ok_and(|c| c.engine == choice.engine)
+    })
 }
 
 fn agent_command(cfg: &Config, verb: &str, id: &str) -> Result<(), String> {
@@ -641,15 +892,23 @@ pub(crate) fn wake(cfg: &Config) {
     let Some(unit) = &cfg.policy_unit else {
         return;
     };
-    if let Err(error) = swap(
-        &cfg.jobs.join(".policy-wake"),
-        &crate::now_nanos().to_string(),
-    ) {
+    if let Err(error) = crate::policy_wake::raise(cfg) {
         eprintln!("proj: could not retain policy wake: {error}");
     }
     let _ = systemd::systemctl(cfg)
         .args(["start", "--no-block", unit])
         .output();
+}
+
+/// A turn starting: one a policy has since denied, after the pass that
+/// change woke had listed the units that were up, wakes the next pass,
+/// which that one missed (burrow#1693). Whether it did.
+pub(crate) fn wake_if_denied(job: &Job) -> bool {
+    let denied = denied(job);
+    if denied {
+        wake(job.cfg);
+    }
+    denied
 }
 
 #[cfg(test)]
@@ -677,5 +936,39 @@ mod parent_tests {
         assert!(automated_parent(&cfg, "auto"));
         // Unknown parents fail closed.
         assert!(automated_parent(&cfg, "gone"));
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn kind_reads_registry_sort_class_without_hardcoding_role_names() {
+        for e in registry::REGISTRY {
+            let want = if e.class == Class::Sort {
+                Kind::Sorting
+            } else {
+                Kind::Automated
+            };
+            assert_eq!(kind(Some(e.name), false), want, "{}", e.name);
+            assert_eq!(kind(Some(e.name), true), want, "{}", e.name);
+        }
+        assert_eq!(kind(Some("unregistered-role"), false), Kind::Automated);
+        assert_eq!(kind(None, true), Kind::Automated);
+        assert_eq!(kind(None, false), Kind::Manual);
+
+        let src = fs::read_to_string(burrow_test::manifest_dir!().join("src/policy.rs")).unwrap();
+        let non_test = src.split("#[cfg(test)]").next().unwrap();
+        for sort_role in registry::REGISTRY
+            .iter()
+            .filter(|e| e.class == Class::Sort)
+            .map(|e| e.name)
+        {
+            assert!(
+                !non_test.contains(&format!("\"{sort_role}\"")),
+                "policy.rs must read Class::Sort from registry rather than hardcoding {sort_role:?}"
+            );
+        }
     }
 }

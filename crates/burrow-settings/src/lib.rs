@@ -3,10 +3,17 @@
 //! to change it. Other settings can join this document without another store.
 pub mod credit;
 pub mod door;
+pub mod engines_door;
+pub mod example_plugin;
+pub mod grants;
 pub mod landing;
 mod live;
+pub mod meter;
+pub mod pipeline;
+mod set;
 pub use live::{path_exists, publish, receipt_key};
 pub mod plugins;
+pub mod registry;
 pub mod roles;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -15,6 +22,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub overlay: PathBuf,
+    /// The pipeline switch (pipeline.rs). Left out, or empty, it reads as
+    /// `off`: a document that names no switch admits no automated work.
+    #[serde(default)]
+    pub pipeline: PathBuf,
     /// Legacy role inputs. Role mutations wait for their migration; admission
     /// remains independent and available throughout the cutover.
     #[serde(default)]
@@ -75,7 +86,17 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
+    /// The pipeline's level when it was decided. Below `jobs` no automated
+    /// work is allowed, whatever the repo's own setting, and a reader's
+    /// exceptions (local work, sorting) answer to it first.
+    pub level: pipeline::Level,
+    /// Whether the repo's jobs-layer automated work may move: the level is
+    /// `jobs` and the repo's own setting lets it.
     pub allowed: bool,
+    /// The repo's own setting, apart from the level: what work of a lower
+    /// layer (a fix the broker started, in `proofs`) answers to beside it
+    /// ([`Decision::admits`]).
+    pub permitted: bool,
     pub retry_at: Option<i64>,
     pub vacate: bool,
     /// The repo's PRs handed to the steward while it was paused, before it
@@ -84,6 +105,14 @@ pub struct Decision {
     /// Who holds the repo's landing now: conaryd lands nothing unless it's
     /// `owner` with no handover under way.
     pub landing: landing::Holding,
+}
+
+impl Decision {
+    /// Whether automated work of LAYER may move in the repo: its layer runs
+    /// at the level, and the repo's own setting lets it.
+    pub fn admits(&self, layer: pipeline::Layer) -> bool {
+        layer.runs_at(self.level) && self.permitted
+    }
 }
 
 /// One PR a trusted request handed to the steward despite its repo's pause,
@@ -141,13 +170,45 @@ pub struct Snapshot {
     state: Overlay,
     record: landing::Record,
     at: i64,
+    /// Read with the overlay. One kept from before the switch existed reads
+    /// as `off`.
+    #[serde(default)]
+    level: pipeline::Level,
 }
 
 impl Snapshot {
+    /// The pipeline's level this generation was taken at.
+    pub fn level(&self) -> pipeline::Level {
+        self.level
+    }
+
+    /// Whether the repo's own setting lets its automated work move, apart
+    /// from the level: for a reader whose own layer the level already
+    /// gates (the landing record's, which conaryd reads in `train`).
+    pub fn repo_allowed(&self, repo: &str) -> bool {
+        self.config.permits_at(&self.state, repo, self.at)
+    }
+
+    /// When a scoped pipeline hold on REPO expires, apart from the pipeline
+    /// level: for a `train`-layer reader (`burrow-landing`) that removes held
+    /// repos from conaryd's events file even when `jobs` is off.
+    pub fn repo_retry_at(&self, repo: &str) -> Option<i64> {
+        let permitted = self.repo_allowed(repo);
+        self.state
+            .pipeline_until
+            .filter(|t| !permitted && *t > self.at)
+    }
+
     pub fn decision(&self, repo: &str) -> Decision {
-        let allowed = self.config.permits_at(&self.state, repo, self.at);
+        // The level first: below `jobs` nothing automated is admitted, and
+        // no per-repo allow or scope can say otherwise.
+        let jobs = self.level.admits(pipeline::Level::Jobs);
+        let permitted = self.repo_allowed(repo);
+        let allowed = jobs && permitted;
         Decision {
+            level: self.level,
             allowed,
+            permitted,
             vacate: self.state.repos.get(&repo.to_ascii_lowercase()) == Some(&false)
                 || (self.state.pipeline_until.is_some_and(|t| t > self.at)
                     && !self
@@ -155,10 +216,7 @@ impl Snapshot {
                         .pipeline_repos
                         .iter()
                         .any(|r| r.eq_ignore_ascii_case(repo))),
-            retry_at: self
-                .state
-                .pipeline_until
-                .filter(|t| !allowed && *t > self.at),
+            retry_at: jobs.then(|| self.repo_retry_at(repo)).flatten(),
             handed: handed(&self.state, repo),
             landing: self.record.holding(repo),
         }
@@ -205,17 +263,19 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
-/// What a well-formed request that the steward served is refused with, now
-/// that it's gone (burrow#1310): handing a repo back to it, and handing it
-/// one PR of a paused repo (a handoff, which nothing else would spend). The
-/// door answers with it; a command refuses with it before writing anything.
+/// What a well-formed request is refused with before anything is read: a
+/// `set` or `unset` of an option the door doesn't write (with the reason
+/// the schema declares) or of a value its kind doesn't take, and what the
+/// steward served, now that it's gone (burrow#1310): handing a repo back to
+/// it, and handing it one PR of a paused repo (a handoff, which nothing
+/// else would spend). The door answers with it; a command refuses with it
+/// before writing anything.
 pub fn refused(args: &[String]) -> Option<String> {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(Err(why)) = set::ask(&words) {
+        return Some(why);
+    }
+    match words.as_slice() {
         ["land", target, head] if commit(head) => handoff(target).map(|(_, repo, _)| {
             format!(
                 "nothing is handed a PR any more: the steward is gone (burrow#1310). In a \
@@ -225,11 +285,7 @@ pub fn refused(args: &[String]) -> Option<String> {
             )
         }),
         ["landing", repo, "steward"] if burrow_github::repo_name(repo) => {
-            let repo = repo.to_ascii_lowercase();
-            Some(format!(
-                "{repo} can't be handed back to the steward: the steward is gone (burrow#1310). \
-                 To stop conaryd landing it, pause it (settings pause {repo})."
-            ))
+            Some(set::kept_by_conaryd(&repo.to_ascii_lowercase()))
         }
         _ => None,
     }
@@ -238,24 +294,21 @@ pub fn refused(args: &[String]) -> Option<String> {
 /// The door validates requests before attempting mutations; malformed issues
 /// are answered rather than blocking later off requests.
 pub fn valid_command(args: &[String]) -> bool {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
         ["show" | "back"] => true,
+        ["set" | "unset", ..] => set::ask(&words).is_some_and(|ask| ask.is_ok()),
         ["allow" | "pause", repo] => burrow_github::repo_name(repo),
         ["land", target, head] => handoff(target).is_some() && commit(head),
         ["landing", repo, owner] => {
             burrow_github::repo_name(repo) && landing::Owner::parse(owner).is_some()
         }
-        ["pipeline", until] => until.parse::<i64>().is_ok_and(|t| t > now()),
-        ["credit", rest @ ..] => credit::valid(rest),
-        ["plugin", ..] => {
-            let words: Vec<&str> = args.iter().map(String::as_str).collect();
-            plugins::valid_command(&words)
+        ["pipeline", until] if until.parse::<i64>().is_ok() => {
+            until.parse::<i64>().is_ok_and(|t| t > now())
         }
+        ["pipeline", rest @ ..] => pipeline::ask(rest).is_some(),
+        ["credit", rest @ ..] => credit::valid(rest),
+        ["plugin", ..] => plugins::valid_command(&words),
         _ => false,
     }
 }
@@ -317,7 +370,13 @@ impl Config {
             state: self.read()?,
             record: self.record()?,
             at: now(),
+            level: self.level(),
         })
+    }
+
+    /// The pipeline's level in force now (`off` when it can't be read).
+    pub fn level(&self) -> pipeline::Level {
+        pipeline::level(&self.pipeline)
     }
 
     /// Every PR handed to the steward, as `owner/repo#n` and its handoff.
@@ -347,8 +406,10 @@ impl Config {
                     .any(|r| r.eq_ignore_ascii_case(repo)))
     }
 
+    /// The policy's summary, then each option the settings config holds
+    /// with its value, layer and last logged change.
     pub fn show(&self) -> Result<String, String> {
-        self.show_for(&[])
+        Ok(self.show_for(&[])? + &self.options()?)
     }
 
     /// Include discovered repositories when presenting the machine's queue.
@@ -401,7 +462,8 @@ impl Config {
             }
         }
         Ok(format!(
-            "Automated work: {}; allowed: {}; paused: {}; all unlisted repos paused (including new repos){}{}\n",
+            "{}\nAutomated work: {}; allowed: {}; paused: {}; all unlisted repos paused (including new repos){}{}\n",
+            pipeline::describe(&pipeline::read(&self.pipeline)),
             scoped.map_or("allow list".into(), |t| format!("pipeline-only until {t}")),
             allowed.join(", "),
             paused.join(", "),
@@ -439,7 +501,50 @@ impl Config {
         self.change(args, actor, Some(&receipt.to_string_lossy()))
     }
 
+    /// Where a change to the policy is said to its reconciler (`proj
+    /// _policy`): a file beside the overlay that each pass removes before it
+    /// reads the policy, watched with `PathExists=` (modules/proj.nix). Left
+    /// there by a change that lands as a pass ends, it starts the next one;
+    /// a path change on a running unit would be dropped (burrow#1693).
+    pub fn reconcile_wake(&self) -> PathBuf {
+        self.overlay.with_file_name("reconcile.wake")
+    }
+
+    /// Raise [`Config::reconcile_wake`]. The change itself is committed:
+    /// failing to say so leaves the overlay and level path watches to.
+    fn wake_reconciler(&self) {
+        let wake = self.reconcile_wake();
+        if let Err(e) = std::fs::write(&wake, now().to_string()) {
+            eprintln!(
+                "settings: could not wake the reconciler at {}: {e}",
+                wake.display()
+            );
+        }
+    }
+
     fn change(
+        &self,
+        args: &[String],
+        actor: &str,
+        receipt: Option<&str>,
+    ) -> Result<String, String> {
+        let said = self.change_settings(args, actor, receipt)?;
+        // What only reads leaves the reconciler be; anything else may have
+        // moved what it reads (an allow or pause, the level, the scope).
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let reads = match words.as_slice() {
+            ["show" | "engines" | "roles" | "check"] | ["engines", "list"] | ["why", ..] => true,
+            ["plugin", "list" | "show" | "picker" | "verify", ..] => true,
+            ["pipeline", rest @ ..] => pipeline::ask(rest) == Some(pipeline::Ask::Status),
+            _ => false,
+        };
+        if !reads {
+            self.wake_reconciler();
+        }
+        Ok(said)
+    }
+
+    fn change_settings(
         &self,
         args: &[String],
         actor: &str,
@@ -452,6 +557,11 @@ impl Config {
         match words.as_slice() {
             ["show"] => return self.show(),
             ["engines"] | ["engines", "list"] => return self.engines(),
+            ["roles"] => return self.role_list(),
+            ["why", role] => return self.role_why(role, None),
+            ["why", role, repo] => return self.role_why(role, Some(repo)),
+            ["why", ..] => return Err(roles::USAGE.into()),
+            ["check"] => return self.role_check(),
             ["plugin", "list" | "show" | "picker" | "verify", ..] => {
                 return self.plugin_read_command(&words);
             }
@@ -462,6 +572,17 @@ impl Config {
                 );
             }
             _ => {}
+        }
+        if let ["pipeline", rest @ ..] = words.as_slice()
+            && let Some(ask) = pipeline::ask(rest)
+        {
+            let key = receipt
+                .map(|r| receipt_key(std::path::Path::new(r)))
+                .transpose()?;
+            return self.change_pipeline(ask, args, actor, key.as_deref());
+        }
+        if let Some(ask) = set::ask(&words) {
+            return self.change_set(ask?, args, actor, receipt);
         }
         if let ["credit", ..] = words.as_slice() {
             let key = receipt
@@ -482,69 +603,7 @@ impl Config {
             actor,
             receipt,
             args,
-            |state: &mut Overlay| {
-                match words.as_slice() {
-                    [verb @ ("allow" | "pause"), repo] if burrow_github::repo_name(repo) => {
-                        let repo = repo.to_ascii_lowercase();
-                        if *verb == "pause" {
-                            // A pause is newer than any handoff in its repo.
-                            let prefix = format!("{repo}#");
-                            state.handoffs.retain(|pr, _| !pr.starts_with(&prefix));
-                        }
-                        state.repos.insert(repo, *verb == "allow");
-                    }
-                    // The steward's: the handoff is used up (its PR landed or
-                    // closed). Only the head it was given, so a newer request
-                    // for another head stays.
-                    ["spent", target, head] => {
-                        let (key, _, _) = handoff(target).ok_or("spent needs OWNER/REPO#N")?;
-                        if state
-                            .handoffs
-                            .get(&key)
-                            .is_none_or(|h| !h.head.eq_ignore_ascii_case(head))
-                        {
-                            return Ok(None);
-                        }
-                        state.handoffs.remove(&key);
-                    }
-                    // `steward` is refused before this (refused).
-                    ["landing", repo, "conaryd"] if burrow_github::repo_name(repo) => {
-                        let repo = repo.to_ascii_lowercase();
-                        if !self.may_have(&repo) {
-                            return Err(format!(
-                                "conaryd has no flow configuration for {repo}: add it to burrow.landing.conaryd first"
-                            ));
-                        }
-                        state.landing.insert(repo.clone(), landing::Owner::Conaryd);
-                        return Ok(Some(format!(
-                            "{repo}'s landing goes to the conaryd flow once nothing is left at work there. \
-                             settings show says where it stands."
-                        )));
-                    }
-                    ["pipeline", until] => {
-                        let t: i64 = until
-                            .parse()
-                            .map_err(|_| "pipeline needs a Unix timestamp")?;
-                        if t <= now() {
-                            return Err("pipeline deadline must be in the future".into());
-                        }
-                        state.pipeline_until = Some(t);
-                    }
-                    ["back"] => state.pipeline_until = None,
-                    _ => {
-                        return Err(format!(
-                            "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
-{}
-{}
-{}",
-                            roles::USAGE,
-                            credit::USAGE,
-                            plugins::USAGE
-                        ));
-                    }
-                }
-                Ok(Some(String::new()))
-            },
+            |state: &mut Overlay| self.apply_overlay_command(state, &words),
         )?;
         match answer {
             Some(said) if !said.is_empty() => Ok(said),
@@ -553,6 +612,77 @@ impl Config {
             }
             _ => self.show(),
         }
+    }
+
+    fn apply_overlay_command(
+        &self,
+        state: &mut Overlay,
+        words: &[&str],
+    ) -> Result<Option<String>, String> {
+        match words {
+            [verb @ ("allow" | "pause"), repo] if burrow_github::repo_name(repo) => {
+                let repo = repo.to_ascii_lowercase();
+                if *verb == "pause" {
+                    // Paused already or not (`put` revokes for a repo it
+                    // newly pauses).
+                    set::revoke(state, &repo);
+                }
+                let mut repos = state.repos.clone();
+                repos.insert(repo, *verb == "allow");
+                self.put(state, set::Put::Repos(repos))?;
+            }
+            // The steward's: the handoff is used up (its PR landed or
+            // closed). Only the head it was given, so a newer request
+            // for another head stays.
+            ["spent", target, head] => {
+                let (key, _, _) = handoff(target).ok_or("spent needs OWNER/REPO#N")?;
+                if state
+                    .handoffs
+                    .get(&key)
+                    .is_none_or(|h| !h.head.eq_ignore_ascii_case(head))
+                {
+                    return Ok(None);
+                }
+                state.handoffs.remove(&key);
+            }
+            // `steward` is refused before this (refused).
+            ["landing", repo, "conaryd"] if burrow_github::repo_name(repo) => {
+                let repo = repo.to_ascii_lowercase();
+                if !self.may_have(&repo) {
+                    return Err(set::no_flow(&repo));
+                }
+                let mut given = state.landing.clone();
+                given.insert(repo.clone(), landing::Owner::Conaryd);
+                self.put(state, set::Put::Landing(given))?;
+                return Ok(Some(format!(
+                    "{repo}'s landing goes to the conaryd flow once nothing is left at work there. \
+                     settings show says where it stands."
+                )));
+            }
+            ["pipeline", until] => {
+                let t: i64 = until
+                    .parse()
+                    .map_err(|_| "pipeline needs a Unix timestamp")?;
+                self.put(state, set::Put::Until(Some(t)))?;
+            }
+            ["back"] => self.put(state, set::Put::Until(None))?,
+            _ => {
+                return Err(format!(
+                    "usage: settings show | allow OWNER/REPO | pause OWNER/REPO | landing OWNER/REPO conaryd | pipeline UNTIL | back
+{}
+{}
+{}
+{}
+{}",
+                    set::USAGE,
+                    pipeline::USAGE,
+                    roles::USAGE,
+                    credit::USAGE,
+                    plugins::USAGE
+                ));
+            }
+        }
+        Ok(Some(String::new()))
     }
 }
 
@@ -565,10 +695,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config {
             overlay: dir.path().join("overlay.json"),
+            pipeline: dir.path().join("pipeline.json"),
             allowed: vec!["sam/box".into(), "sam/game".into()],
             pipeline_repos: vec!["sam/box".into()],
             ..Default::default()
         };
+        pipeline::seed(&cfg.pipeline, pipeline::Level::Jobs).unwrap();
         assert!(!cfg.allows("sam/new").unwrap());
         assert!(cfg.allows("SAM/GAME").unwrap());
         cfg.command(&["pipeline".into(), (now() + 60).to_string()], "test")
@@ -595,6 +727,52 @@ mod tests {
             cfg.allows("sam/box").is_err(),
             "read errors cannot enable work"
         );
+    }
+
+    /// Every change wakes the reconciler through a file that outlives a
+    /// pass already under way (burrow#1693); a read doesn't.
+    #[test]
+    fn a_change_leaves_the_reconciler_a_wake_and_a_read_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            overlay: dir.path().join("overlay.json"),
+            pipeline: dir.path().join("pipeline.json"),
+            ..Default::default()
+        };
+        pipeline::seed(&cfg.pipeline, pipeline::Level::Jobs).unwrap();
+        let wake = cfg.reconcile_wake();
+        assert_eq!(wake, dir.path().join("reconcile.wake"));
+        for read in [
+            &["show"][..],
+            &["pipeline", "status"],
+            &["engines"],
+            &["plugin", "list"],
+            &["roles"],
+            &["why", "fix"],
+            &["why", "fix", "sam/box"],
+            &["check"],
+        ] {
+            let args: Vec<String> = read.iter().map(|w| (*w).to_owned()).collect();
+            let _ = cfg.command(&args, "test");
+            assert!(!wake.exists(), "{read:?} only reads");
+        }
+        for change in [
+            &["pause", "sam/box"][..],
+            &["allow", "sam/box"],
+            &["pipeline", "train"],
+            &["back"],
+        ] {
+            let args: Vec<String> = change.iter().map(|w| (*w).to_owned()).collect();
+            cfg.command(&args, "test").unwrap();
+            assert!(wake.exists(), "{change:?} changes what the policy reads");
+            fs::remove_file(&wake).unwrap();
+        }
+        // One refused changes nothing, and wakes nothing.
+        assert!(
+            cfg.command(&["pause".into(), "not a repo".into()], "test")
+                .is_err()
+        );
+        assert!(!wake.exists());
     }
 
     #[test]

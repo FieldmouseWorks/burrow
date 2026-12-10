@@ -36,6 +36,7 @@ let
     echo "$CONARY_REVIEWERS" >/tmp/cn-reviewers
     echo "$CONARY_REVIEW_AUTHORS" >/tmp/cn-review-authors
     echo "$CONARY_REVIEW_ADAPTER" >/tmp/cn-review-adapter
+    echo "''${CONARY_CACHE_DIR:-none} ''${CONARY_INDEX_DIR:-none}" >/tmp/cn-cache
     echo "''${GH_TOKEN:-none} ''${CONARY_TOKEN_COMMAND:-none}" >/tmp/cn-auth
     case $1 in
       init) touch "$CONARY_LEDGER/anchor" ;;
@@ -64,14 +65,14 @@ let
     inherit gh;
     owners = [ "sam" "kim" ];
     anchorRepo = "sam/homelab";
-    reviewers = [ "steward[bot]" ];
+    reviewers = [ { login = "steward[bot]"; id = 2; } ];
   };
 in
 pkgs.testers.runNixOSTest {
   name = "ledger";
 
   nodes.machine = { lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = ledger;
     # The test starts the full pass more often than systemd's start limit
     # lets a unit start.
@@ -83,7 +84,7 @@ pkgs.testers.runNixOSTest {
   };
   # The same, as the machine's own App, with GitHub's App API a stand-in.
   nodes.app = { lib, ... }: {
-    imports = [ self.nixosModules.ledger self.nixosModules.github ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger self.nixosModules.github ];
     burrow.github = {
       apps.workers = {
         id = 7; accountId = 8;
@@ -106,6 +107,24 @@ pkgs.testers.runNixOSTest {
       serviceConfig.ExecStart = import ./github-app.nix { inherit pkgs; };
     };
   };
+  # Real Conary binary: proves conaryd (DynamicUser=true, CacheDirectory="conaryd")
+  # creates ledger-index.db on disk at /var/cache/private/conaryd without falling
+  # back to in-memory Reader, survives restarts against a read-only ledger, and
+  # keeps sync's 0700 cache/index private to burrow.user while other users keep
+  # their default per-user fallback.
+  nodes.daemon = { config, lib, ... }: {
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    burrow.ledger = {
+      enable = true;
+      daemon = true;
+      owners = [ "sam" ];
+      anchorRepo = "sam/homelab";
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
+    };
+    burrow.events.enable = lib.mkForce false;
+    users.users.dev.isNormalUser = true;
+    users.users.other = { isNormalUser = true; group = config.users.users.dev.group; };
+  };
 
   testScript = ''
     import json
@@ -123,16 +142,24 @@ pkgs.testers.runNixOSTest {
         assert calls() == ["init", "sync sam/a", "sync sam/a"], calls()
 
     with subtest("only the steward's App's word is its, never the token's own login"):
-        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]\n"
+        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]:2\n"
 
     with subtest("the connector's posts are the reviewer's word, recorded unattested"):
-        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]\n"
+        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]:199175422\n"
         # In the connector's own protocol, which cn's default isn't.
         assert machine.succeed("cat /tmp/cn-review-adapter") == "codex\n"
 
     with subtest("as the user, cn has gh's login for every repo"):
         assert machine.succeed("cat /tmp/cn-auth") == "gho_stand_in none\n", machine.succeed("cat /tmp/cn-auth")
         assert machine.succeed("cat /tmp/gh-calls") == "auth token none\n" * 2
+
+    with subtest("sync writers use private 0700 cache/index dir and global env stays unset"):
+        assert machine.succeed("cat /tmp/cn-cache") == "/var/cache/conary/sync /var/cache/conary/sync\n"
+        assert machine.succeed("stat -c '%U %G %a' /var/cache/conary").strip() == "root root 755"
+        assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/sync").strip() == "dev users 700"
+        assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "dev users 700"
+        machine.fail("runuser -l dev -c 'printenv CONARY_CACHE_DIR'")
+        machine.fail("runuser -l dev -c 'printenv CONARY_INDEX_DIR'")
 
     with subtest("a full pass syncs every owner's repos in one cn sync"):
         machine.succeed("rm /tmp/cn-calls")
@@ -225,5 +252,53 @@ pkgs.testers.runNixOSTest {
         assert calls() == ["sync kim/c"], calls()
         machine.succeed("journalctl --sync")
         machine.succeed("journalctl -u burrow-ledger.service | grep -F \"couldn't list sam's repos\"")
+
+    with subtest("real conaryd creates ledger-index.db on disk under DynamicUser and serves queries across restarts"):
+        daemon.wait_for_unit("multi-user.target")
+        key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        daemon.succeed(
+            f"echo none >/var/lib/burrow/conary/anchor && echo {key} >/var/lib/burrow/conary/key.pub"
+            " && chown -R dev:users /var/lib/burrow/conary && chmod 0555 /var/lib/burrow/conary && chmod 0444 /var/lib/burrow/conary/anchor /var/lib/burrow/conary/key.pub"
+        )
+        daemon.wait_until_succeeds("systemctl is-active -q conaryd.service", timeout=60)
+        daemon.wait_until_succeeds("test -S /run/conary/conaryd.sock", timeout=60)
+
+        def rpc_list(as_user):
+            cmd = (
+                "${pkgs.python3}/bin/python3 -c 'import json, socket; "
+                "s = socket.socket(socket.AF_UNIX); s.connect(\"/run/conary/conaryd.sock\"); "
+                "s.sendall((json.dumps({\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"change.list\",\"params\":{}}) + \"\\n\").encode()); "
+                "print(s.makefile().readline().strip())'"
+            )
+            return json.loads(daemon.succeed(f"runuser -u {as_user} -- {cmd}"))
+
+        # DynamicUser CacheDirectory="conaryd" creates /var/cache/private/conaryd (real dir, 0700)
+        # with /var/cache/conaryd symlinked to it; conaryd must open LedgerIndex on disk.
+        assert daemon.succeed("stat -c '%F %a' /var/cache/private/conaryd").strip() == "directory 700"
+        assert daemon.succeed("stat -c '%F %a' /var/cache/private/conaryd/ledger-index.db").strip() == "regular file 600"
+        assert daemon.succeed("stat -c '%F %a' /var/cache/private/conaryd/CACHEDIR.TAG").strip() == "regular file 600"
+        assert rpc_list("dev") == {"jsonrpc": "2.0", "id": 1, "result": []}
+        assert rpc_list("other") == {"jsonrpc": "2.0", "id": 1, "result": []}
+
+        # Survives restart with the read-only ledger and keeps ledger-index.db private on disk.
+        daemon.succeed("systemctl restart conaryd.service")
+        daemon.wait_until_succeeds("systemctl is-active -q conaryd.service", timeout=60)
+        daemon.wait_until_succeeds("test -S /run/conary/conaryd.sock", timeout=60)
+        assert daemon.succeed("stat -c '%F %a' /var/cache/private/conaryd/ledger-index.db").strip() == "regular file 600"
+        assert rpc_list("other") == {"jsonrpc": "2.0", "id": 1, "result": []}
+
+    with subtest("real cn builds sync index in /var/cache/conary/sync and isolates other users"):
+        daemon.succeed("runuser -u dev -- env CONARY_LEDGER=/var/lib/burrow/conary CONARY_INDEX_DIR=/var/cache/conary/sync cn log")
+        assert daemon.succeed("stat -c '%U %F %a' /var/cache/conary/sync/ledger-index.db").strip() == "dev regular file 600"
+        assert daemon.succeed("stat -c '%U %F %a' /var/cache/conary/sync/CACHEDIR.TAG").strip() == "dev regular file 600"
+        verify = json.loads(daemon.succeed("runuser -u dev -- env CONARY_LEDGER=/var/lib/burrow/conary CONARY_INDEX_DIR=/var/cache/conary/sync cn index verify"))
+        assert verify["ok"] is True, verify
+        # Other user has no global CONARY_INDEX_DIR, cannot enter dev's 0700 cache,
+        # and cleanly uses its own per-user cache dir against the read-only ledger.
+        daemon.fail("runuser -u other -- ls /var/cache/conary/sync")
+        daemon.fail("runuser -u other -- ls /var/cache/private/conaryd")
+        daemon.fail("runuser -l other -c 'printenv CONARY_INDEX_DIR'")
+        daemon.succeed("runuser -l other -c 'cn log'")
+        daemon.succeed("find /home/other/.cache/conary/index -name ledger-index.db | grep -q ledger-index.db")
   '';
 }

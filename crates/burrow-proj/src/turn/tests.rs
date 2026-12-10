@@ -98,3 +98,192 @@ fn a_refused_retry_keeps_the_answer_the_turn_has() {
         "done, no next step said"
     );
 }
+
+#[test]
+fn watch_escalates_sigkill_to_process_group_for_sigterm_ignoring_child_and_grandchild() {
+    use super::watch::Run;
+    use super::{Config, Job, now_nanos};
+    use crate::record::TurnMarker;
+    use rustix::process::{Pid, test_kill_process, test_kill_process_group};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();
+    cfg.jobs = dir.path().join("jobs");
+    cfg.waits = None;
+    cfg.kick.clear();
+    let job = Job::new(&cfg, "watch-term");
+    fs::create_dir_all(&job.dir).unwrap();
+    let waitdir = job.turn("1", "waits");
+    fs::create_dir_all(&waitdir).unwrap();
+    fs::write(job.turn("1", "jsonl"), "").unwrap();
+
+    let gc_pid_file = dir.path().join("grandchild.pid");
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        r#"trap '' TERM
+(trap '' TERM; exec sleep 60) &
+printf '%s\n' "$!" > "$1"
+wait"#,
+        "sh",
+    ])
+    .arg(&gc_pid_file)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .process_group(0);
+    let child = cmd.spawn().unwrap();
+    let pgid = Pid::from_child(&child);
+
+    // Wait deterministically until the grandchild is spawned and its PID recorded.
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let gc_pid = loop {
+        if let Ok(text) = fs::read_to_string(&gc_pid_file)
+            && let Ok(raw) = text.trim().parse::<i32>()
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "grandchild pid was never written"
+        );
+        sleep(Duration::from_millis(10));
+    };
+    assert!(
+        test_kill_process(gc_pid).is_ok(),
+        "grandchild should be alive"
+    );
+
+    // Set deadline in the past so Clock::tick immediately triggers stop().
+    crate::record::mark_turn(&job, "1", TurnMarker::Deadline)
+        .write(format!("{}\n", now_nanos() - 1_000_000))
+        .unwrap();
+
+    let started = Instant::now();
+    let (status, cut) = Run {
+        cfg: &cfg,
+        job: &job,
+        n: "1",
+        engine: "claude",
+        waitdir: &waitdir,
+        quiet: 0,
+    }
+    .watch_with(
+        child,
+        0,
+        Duration::from_secs(10),
+        Duration::from_millis(150),
+    );
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "watch hung instead of escalating SIGKILL: {:?}",
+        started.elapsed()
+    );
+    assert!(!cut);
+    assert!(job.turn("1", "late").exists());
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "child should be killed by SIGKILL"
+    );
+    assert!(
+        test_kill_process(gc_pid).is_err(),
+        "SIGTERM-ignoring grandchild must be killed with its process group"
+    );
+    assert!(
+        test_kill_process_group(pgid).is_err(),
+        "process group must be empty after escalation"
+    );
+}
+
+#[test]
+fn watch_reaps_sigterm_ignoring_grandchild_when_child_exits_on_sigterm() {
+    use super::watch::Run;
+    use super::{Config, Job};
+    use rustix::process::{Pid, test_kill_process, test_kill_process_group};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: Config = serde_json::from_value(crate::config::tests::example()).unwrap();
+    cfg.jobs = dir.path().join("jobs");
+    cfg.waits = None;
+    cfg.kick.clear();
+    let job = Job::new(&cfg, "watch-gc");
+    fs::create_dir_all(&job.dir).unwrap();
+    let waitdir = job.turn("1", "waits");
+    fs::create_dir_all(&waitdir).unwrap();
+    let stream = job.turn("1", "jsonl");
+    fs::write(&stream, "").unwrap();
+    // Backdate stream mtime so --idle triggers immediately.
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&stream)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let gc_pid_file = dir.path().join("grandchild.pid");
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        r#"(trap '' TERM; exec sleep 60) &
+printf '%s\n' "$!" > "$1"
+trap 'exit 0' TERM
+while true; do sleep 1; done"#,
+        "sh",
+    ])
+    .arg(&gc_pid_file)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .process_group(0);
+    let child = cmd.spawn().unwrap();
+    let pgid = Pid::from_child(&child);
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let gc_pid = loop {
+        if let Ok(text) = fs::read_to_string(&gc_pid_file)
+            && let Ok(raw) = text.trim().parse::<i32>()
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            break pid;
+        }
+        assert!(Instant::now() < ready_deadline);
+        sleep(Duration::from_millis(10));
+    };
+
+    let started = Instant::now();
+    let (_status, cut) = Run {
+        cfg: &cfg,
+        job: &job,
+        n: "1",
+        engine: "claude",
+        waitdir: &waitdir,
+        quiet: 1_000_000_000,
+    }
+    .watch_with(
+        child,
+        0,
+        Duration::from_secs(10),
+        Duration::from_millis(150),
+    );
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!cut);
+    assert!(job.turn("1", "quiet").exists());
+    assert!(
+        test_kill_process(gc_pid).is_err(),
+        "grandchild ignoring SIGTERM must be killed even if leader exited on SIGTERM"
+    );
+    assert!(test_kill_process_group(pgid).is_err());
+}

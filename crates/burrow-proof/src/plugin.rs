@@ -4,6 +4,7 @@
 //! models, Conary refuses a proof plugin that offers one), answers Conary's
 //! proof and prepare fixtures itself, and forwards every other request to
 //! the producer ([`crate::producer`]).
+use burrow_producer::mirror::{self, Mirror};
 use conary_core::plugin::{
     Answer, Capabilities, CheckResult, Identity, Kind, Sandbox, Task, Verdict,
 };
@@ -21,6 +22,9 @@ pub struct Config {
     pub socket: PathBuf,
     /// The flow's controller user, the one account that may ask.
     pub controller: String,
+    /// The pipeline switch (modules/pipeline.nix): each request reads the
+    /// level, and one below the producer's layer is refused.
+    pub pipeline: PathBuf,
     /// The producer's name, as the machine's producers file has it, and
     /// the systemd credential its key comes as.
     pub producer: String,
@@ -74,9 +78,15 @@ impl Config {
         self.bench().run(id)
     }
 
-    /// A repo's mirror, which only the producer writes.
-    pub fn mirror(&self, repo: &str) -> PathBuf {
-        self.state.join("git").join(format!("{repo}.git"))
+    /// A repo's mirror, which only the producer writes, its refs
+    /// `refs/proof/HEAD` (burrow-producer's [`Mirror`]).
+    pub fn mirror(&self, repo: &str) -> Mirror {
+        Mirror::new(
+            self.state.join("git").join(format!("{repo}.git")),
+            &self.git,
+            mirror::url(&self.github, repo),
+            "proof",
+        )
     }
 
     /// A repo's flow configuration.

@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{self, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::{env, fs};
@@ -14,6 +15,7 @@ use burrow_events::line::{DEBOUNCE, Line, Pass};
 use burrow_events::outbox::Outbox;
 use burrow_events::passes::{Systemctl, Yields, check_yields, refresh, serve};
 use burrow_events::routes::{Handlers, Lines, delivery, kick};
+use burrow_events::stop::{STOPPED, Service, wind_down};
 use burrow_events::taken::{DRAIN, Taken};
 use burrow_events::{http, now, supervise};
 use signal_hook::consts::SIGTERM;
@@ -25,6 +27,9 @@ fn main() -> ExitCode {
             // With no handlers too: exiting would be a restart every few
             // seconds.
             let gone = supervise(threads);
+            if gone == STOPPED {
+                return ExitCode::SUCCESS;
+            }
             eprintln!("burrow-events: {gone} stopped; exiting for a restart");
             ExitCode::FAILURE
         }
@@ -35,18 +40,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// On SIGTERM, answer the deliveries `taken` and exit.
-fn exit_on_stop(taken: Taken) -> io::Result<()> {
-    let mut signals = Signals::new([SIGTERM])?;
+/// On SIGTERM, wind the service down (`stop`), then end: the thread
+/// `supervise` names STOPPED, on which the process exits 0.
+fn stop_on_term(mut signals: Signals, service: Service) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().spawn(move || {
-        if signals.forever().next().is_some() {
-            if !taken.stop(DRAIN) {
-                eprintln!("burrow-events: stopping with a delivery unanswered");
-            }
-            process::exit(0);
+        if signals.forever().next().is_some() && !wind_down(&service, DRAIN) {
+            eprintln!("burrow-events: stopped with work unfinished");
         }
-    })?;
-    Ok(())
+    })
 }
 
 /// Start the listeners and the handlers' lines: the threads the service
@@ -75,8 +76,10 @@ fn run() -> Result<Vec<(String, JoinHandle<()>)>, String> {
         line.event(Pass::Full, now() - DEBOUNCE); // catching up
     }
     let mut threads = Vec::new();
-    let taken = Taken::default();
-    exit_on_stop(taken.clone()).map_err(|e| format!("SIGTERM: {e}"))?;
+    // Taken before anything starts, so a stop that comes while it does is
+    // held for the thread that winds it down.
+    let signals = Signals::new([SIGTERM]).map_err(|e| format!("SIGTERM: {e}"))?;
+    let (taken, kicks_taken) = (Taken::default(), Taken::default());
 
     // GitHub's deliveries, where the machine takes them (a host and a secret).
     if cfg.deliveries {
@@ -92,7 +95,7 @@ fn run() -> Result<Vec<(String, JoinHandle<()>)>, String> {
                 http::serve(
                     listener,
                     Arc::new(move |req| delivery(&h, &l, o.as_deref(), &secret, req)),
-                    taken,
+                    taken.clone(),
                 )
             })
             .map_err(|e| format!("deliveries: {e}"))?;
@@ -101,14 +104,27 @@ fn run() -> Result<Vec<(String, JoinHandle<()>)>, String> {
     }
     // What's held for conaryd, sent on until it takes it: what an earlier
     // run held too.
-    if let Some(o) = outbox {
+    if let Some(o) = outbox.clone() {
         let t = thread::Builder::new()
-            .spawn(move || o.forward())
+            .spawn(move || {
+                // It ends only on a stop, whose own thread ends the service.
+                o.forward();
+                loop {
+                    thread::park();
+                }
+            })
             .map_err(|e| format!("conaryd's outbox: {e}"))?;
         threads.push(("conaryd's outbox".to_owned(), t));
     }
     let (h, l) = (handlers.clone(), lines.clone());
-    let (port, t) = http::listen(cfg.kick_port, Arc::new(move |req| kick(&h, &l, req)))
+    let (port, t) = TcpListener::bind(("127.0.0.1", cfg.kick_port))
+        .and_then(|listener| {
+            http::serve(
+                listener,
+                Arc::new(move |req| kick(&h, &l, req)),
+                kicks_taken.clone(),
+            )
+        })
         .map_err(|e| format!("kicks: {e}"))?;
     let names: Vec<&str> = handlers.keys().map(String::as_str).collect();
     eprintln!("kicks on 127.0.0.1:{port}: {}", names.join(", "));
@@ -126,5 +142,13 @@ fn run() -> Result<Vec<(String, JoinHandle<()>)>, String> {
             .map_err(|e| format!("{name}: {e}"))?;
         threads.push((name.clone(), t));
     }
+    let service = Service {
+        listeners: vec![taken, kicks_taken],
+        outbox,
+        handlers,
+        lines,
+    };
+    let t = stop_on_term(signals, service).map_err(|e| format!("SIGTERM: {e}"))?;
+    threads.push((STOPPED.to_owned(), t));
     Ok(threads)
 }

@@ -2,7 +2,7 @@
 //! a stuck-role job is told, read whole in review. `BLESS=1` rewrites them.
 use crate::brief;
 use crate::stuck::Ask;
-use burrow_brief::Stuck;
+use burrow_producer::brief::Stuck;
 use std::path::Path;
 
 #[test]

@@ -12,7 +12,7 @@ let
       self.nixosModules.dispatch
       ../examples/machine.nix
       {
-        burrow.ledger = { enable = true; daemon = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ "sams-steward[bot]" ]; };
+        burrow.ledger = { enable = true; daemon = true; package = cnStandIn; anchorRepo = "sam/homelab"; reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ]; };
         burrow.events = { host = "example.org"; secretFile = "/run/secrets/burrow-webhook"; };
       }
     ] ++ modules;
@@ -48,6 +48,21 @@ let
     "nginx passes the vhost path to it" =
       hosted.services.nginx.virtualHosts."example.org".locations."/conary/gate-reuse".proxyPass == "http://127.0.0.1:8091"
       && hosted.burrow.ledger.gateReuse.url == "https://example.org/conary/gate-reuse";
+    "gate-reuse gets its own 0700 cache/index dir and ReadWritePaths under ProtectSystem=strict" =
+      let d = hosted.systemd.tmpfiles.settings.burrow."/var/cache/conary/gate-reuse".d; in
+      hosted.systemd.services.conary-gate-reuse.environment.CONARY_CACHE_DIR == "/var/cache/conary/gate-reuse"
+      && hosted.systemd.services.conary-gate-reuse.environment.CONARY_INDEX_DIR == "/var/cache/conary/gate-reuse"
+      && lib.elem "/var/cache/conary/gate-reuse" hosted.systemd.services.conary-gate-reuse.serviceConfig.ReadWritePaths
+      && d.mode == "0700"
+      && d.user == hosted.burrow.user
+      && d.group == hosted.users.users.${hosted.burrow.user}.group
+      && !(off.systemd.tmpfiles.settings.burrow ? "/var/cache/conary/gate-reuse");
+    "conaryd uses its DynamicUser CacheDirectory real path and global env stays clean" =
+      hosted.systemd.services.conaryd.serviceConfig.CacheDirectory == "conaryd"
+      && hosted.systemd.services.conaryd.serviceConfig.CacheDirectoryMode == "0700"
+      && hosted.systemd.services.conaryd.environment.CONARY_INDEX_DIR == "/var/cache/private/conaryd"
+      && !(hosted.environment.variables ? CONARY_CACHE_DIR)
+      && !(hosted.environment.variables ? CONARY_INDEX_DIR);
   };
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) checks);
 in

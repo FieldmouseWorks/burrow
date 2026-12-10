@@ -7,7 +7,7 @@
 # `evidence.producers` names, with its unpadded base64url public key and
 # trusted for its own checks alone: the proofs' names, or the judge's
 # judgment. Conary's own loaders read each config and producers file
-# (crates/burrow-flow-files), as the machine's build does. The judge's
+# (crates/burrow-conary's burrow-flow-files), as the machine's build does. The judge's
 # rendering is shown on its producers alone, which need no build of it;
 # the proof and fix plugins are rendered
 # whole. With every plugin off, a config is byte for byte what it was before
@@ -109,6 +109,11 @@ let
       lib.hasInfix "/bin/burrow-proof-plugin plugin /etc/burrow/autoland-proof-plugin.json" (plain plugins.proof.plugin.text)
       && plain "${on.environment.etc."burrow/autoland-proof-plugin.json".source}"
         == plain (lib.last (lib.splitString " " on.systemd.services.autoland-proof.serviceConfig.ExecStart));
+    # A proof's build holds one heavy slot with nixJobs derivations at
+    # once (3 unless the flake sets it), which heavy divides its threads
+    # among (crates/burrow-proof, work.rs `hold`).
+    proofNixJobs = on.burrow.cpu.enable
+      && lib.take 4 plugins.proof.config.heavy == [ "${on.burrow.tools.heavy}/bin/heavy" "--nix-jobs" "3" "--" ];
     offNoProducers = producers off "sam/homelab" == null;
     plainNoProducers = producers on "sam/plain" == null;
     # Bare has evidence, and its proof producer no check there.
@@ -169,7 +174,7 @@ let
     ];
   };
   wrong = lib.attrNames (lib.filterAttrs (_: ok: !ok) wired);
-  flowFiles = "${self.packages.${system}.burrow-flow-files}/bin/burrow-flow-files";
+  flowFiles = "${self.packages.${system}.burrow-conary}/bin/burrow-flow-files";
   # Homelab's producers file, as the machine builds it, with its producer
   # trusted for no check.
   untrusted = pkgs.testers.testBuildFailure ((producers on "sam/homelab").overrideAttrs {

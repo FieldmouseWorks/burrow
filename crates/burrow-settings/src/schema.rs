@@ -76,6 +76,43 @@ impl Change {
     }
 }
 
+/// What the settings door's `set NAME VALUE` and `unset NAME` do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    /// Write it to the settings overlay, checked against its kind. The
+    /// overlay outlives a deploy, so a change lasts as [`Lasts`] says: none
+    /// ends at the next deploy.
+    Overlay(Lasts),
+    /// Refuse it, for this reason: what a change takes instead.
+    Refused(&'static str),
+}
+
+/// How long a change the door writes to the overlay lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lasts {
+    /// Until it's changed back.
+    Changed,
+    /// Until it's changed back or the time it names passes.
+    TimePasses,
+}
+
+impl Lasts {
+    /// What the door's answer says of it.
+    pub fn says(self) -> &'static str {
+        match self {
+            Lasts::Changed => {
+                "This lasts until it's changed back: a deploy leaves the overlay as it is."
+            }
+            Lasts::TimePasses => {
+                "This lasts until that time passes or it's changed back: a deploy leaves the overlay as it is."
+            }
+        }
+    }
+}
+
+/// Why `set` refuses every option the flake sets.
+pub const NIX: &str = "the machine's flake sets it and Nix builds it into what reads it: a change is a PR to the flake and a deploy";
+
 /// What it is when nothing sets it.
 #[derive(Debug)]
 pub enum Fallback {
@@ -98,6 +135,8 @@ pub struct Setting {
     /// The part of the pipeline that reads it.
     pub owner: &'static str,
     pub change: Change,
+    /// Whether the door's `set` and `unset` write it.
+    pub write: Write,
 }
 
 impl Setting {
@@ -142,10 +181,33 @@ const CREDIT_OVERLAY: &str = crate::credit::FILE;
 const OVERLAY: &str = "settings/overlay.json";
 /// Role routing and tuning, beside it under the same lock (roles::store).
 const ROLES_OVERLAY: &str = "settings/overlay.roles.json";
+/// Why `set` refuses each live option kept outside the overlay: a whole
+/// value would skip what its own command checks.
+const ROLE_BY_ROLE: &str = "it's kept with the role settings over the machine's own defaults, each route checked against what its engines offer: change one role at a time with settings role ROLE ENGINE [over PCT ENGINE]... or role ROLE unset";
+const MODEL_BY_MODEL: &str = "it's kept with the role settings over the machine's own defaults, each checked against what its engine offers: change one at a time with settings model ROLE ENGINE MODEL|- [EFFORT|-] or model ROLE ENGINE unset";
+const OFFER_BY_OFFER: &str = "it's kept with the role settings, and withdrawing what a role is set to is refused: change one engine's at a time with settings offer ENGINE models|efforts WORD...";
+const SETUP_BY_NAME: &str = "a setup is saved from the roles in force and put in force whole: settings engines save NAME [--replace], engines use NAME or engines use back";
+const OWNERS_INSTALL: &str = "only an authenticated owner installs, updates or removes a plugin, once its artifact is verified: settings plugin install|update|remove";
+const CREDIT_STAMPED: &str = "the door stamps when it's set, so what it has spent can't be written away: settings credit BUDGET RENEWS MONTHLY RESERVE, or credit off";
+const PROJ_HOLDS: &str =
+    "it's proj's own record in its jobs directory: proj usage hold UNTIL or proj usage back";
 const REPOS: Kind = Kind::List(&Kind::Repo);
+const POSITIVE_ID: Kind = Kind::Count { min: 1 };
+const AUTHOR: Kind = Kind::Record(&[
+    Field {
+        name: "login",
+        kind: &Kind::Text,
+    },
+    Field {
+        name: "id",
+        kind: &POSITIVE_ID,
+    },
+]);
+const AUTHORS: Kind = Kind::List(&AUTHOR);
 const LANDING_OWNER: Kind = Kind::OneOf(&["conaryd"]);
 const MINUTES: Kind = Kind::Count { min: 1 };
 const SLOTS: Kind = Kind::Count { min: 1 };
+const DAYS: Kind = Kind::Count { min: 1 };
 const ENGINE: Kind = Kind::Engine;
 const DRAIN: Kind = Kind::Maybe(&ENGINE);
 const MAYBE_TEXT: Kind = Kind::Maybe(&Kind::Text);
@@ -359,6 +421,7 @@ const fn flake(
         help,
         owner,
         change: Change::Deploy,
+        write: Write::Refused(NIX),
     }
 }
 
@@ -368,6 +431,7 @@ const fn live(
     kind: &'static Kind,
     default: &'static str,
     file: &'static str,
+    write: Write,
     help: &'static str,
 ) -> Setting {
     Setting {
@@ -377,6 +441,7 @@ const fn live(
         help,
         owner: "proj",
         change: Change::Live { file },
+        write,
     }
 }
 
@@ -405,6 +470,14 @@ fn renovate_app(values: &Values) -> Option<Value> {
 
 /// Every option, in the order `settings show` lists them.
 pub static SETTINGS: &[Setting] = &[
+    // Doors: who may drive the machine's issue doors.
+    flake(
+        "authors",
+        &AUTHORS,
+        Is("[]"),
+        "doors",
+        "GitHub accounts ({login, id}) authorized to drive this machine's issue doors (proj inbox, engines door, probe, undo door and settings door); only the positive numeric account id grants access.",
+    ),
     // proj: its slots and what it holds back.
     flake(
         "proj.maxJobs",
@@ -441,6 +514,13 @@ pub static SETTINGS: &[Setting] = &[
         "How many Claude turns run at once while the line from a usage hold drains after its reset.",
     ),
     flake(
+        "proj.pruneAfterDays",
+        &DAYS,
+        Is("14"),
+        "proj",
+        "How long after a job ends its folders are kept. Past it, a job that holds nothing open and no inbox record names is pruned (proj _prune, at each turn's end): one line of jobs/.pruned keeps what it was, and it reads as the ended job it was. Never one with a turn in an API credit's cycle.",
+    ),
+    flake(
         "proj.usage.paid",
         &Kind::Bool,
         Is("false"),
@@ -459,6 +539,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&Kind::Bool),
         "{}",
         OVERLAY,
+        Write::Overlay(Lasts::Changed),
         "Runtime repository permissions overriding settings.allowed; false vacates every role immediately.",
     ),
     live(
@@ -466,6 +547,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Maybe(&Kind::Count { min: 0 }),
         "null",
         OVERLAY,
+        Write::Overlay(Lasts::TimePasses),
         "Until this timestamp only pipeline repositories may move; null means no scoped hold.",
     ),
     // Who lands each repo's PRs: conaryd, or nobody (Conary#313, burrow#1310).
@@ -481,6 +563,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&LANDING_OWNER),
         "{}",
         OVERLAY,
+        Write::Overlay(Lasts::Changed),
         "Each repo given to conaryd (settings landing OWNER/REPO conaryd); any other is landed by nobody. burrow-landing moves a repo once the one holding it has let go of its work there.",
     ),
     flake(
@@ -574,7 +657,7 @@ pub static SETTINGS: &[Setting] = &[
         &MINUTES,
         Is("60"),
         "autoland",
-        "How long each turn of a steward's Claude job may run.",
+        "How long each turn of a job the flow starts (a fix, a judge look, a proof run) may run: its job_timeout in the flow configuration conaryd reads.",
     ),
     flake(
         "autoland.jobIdleMinutes",
@@ -588,7 +671,14 @@ pub static SETTINGS: &[Setting] = &[
         &MINUTES,
         Is("180"),
         "autoland",
-        "How long a proof build or run the steward does itself may take.",
+        "How long a proof build or run the flow's proof plugin does itself may take, a heavy slot's wait included: its proof_timeout in the flow configuration. A repo may set its own.",
+    ),
+    flake(
+        "autoland.plugins.proof.nixJobs",
+        &Kind::Count { min: 1 },
+        Is("3"),
+        "autoland",
+        "How many derivations a proof's build has Nix build at once in its heavy slot (the VM tests it runs, side by side), each with its part of the slot's threads; 1 is one at a time.",
     ),
     flake(
         "autoland.baselinePerPass",
@@ -602,7 +692,7 @@ pub static SETTINGS: &[Setting] = &[
         &REPOS,
         Is("[]"),
         "autoland",
-        "Repos where the steward asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-review-ask).",
+        "Repos where the flow asks Codex's connector for a late review as the owner, through its one door that acts as them (crates/burrow-fix/src/review_ask.rs): its review_ask.",
     ),
     flake(
         "autoland.askAsOwner.perDay",
@@ -616,7 +706,7 @@ pub static SETTINGS: &[Setting] = &[
         &Kind::Map(&Kind::Object),
         Is("{}"),
         "autoland",
-        "Per-repo overrides (OWNER/NAME) of the steward's rounds, waits and checks.",
+        "Per-repo overrides (OWNER/NAME) of the flow configuration's rounds, waits and checks.",
     ),
     flake(
         "github.machinery",
@@ -633,7 +723,7 @@ pub static SETTINGS: &[Setting] = &[
             from: renovate_app,
         },
         "renovate",
-        "The App Renovate acts as, and spends the allowance of: one of its own keeps a long pass from stalling every other job. Its bot authors Renovate's commits (gitAuthor) and is who the steward knows Renovate's PRs by.",
+        "The App Renovate acts as, and spends the allowance of: one of its own keeps a long pass from stalling every other job. Its bot authors Renovate's commits (gitAuthor) and is who the flow knows Renovate's PRs by (its renovate_login).",
     ),
     // What changes live, in proj's files.
     live(
@@ -641,6 +731,7 @@ pub static SETTINGS: &[Setting] = &[
         &ROLES,
         r#"{"*": {"engine": "claude"}}"#,
         ROLES_OVERLAY,
+        Write::Refused(ROLE_BY_ROLE),
         "Which engine runs each role (ROLE, ROLE@OWNER/REPO, * for every role, *@OWNER/REPO), and the engines a turn moves on to, in order (over: once the engine before has used pct percent of its meter, or is out of usage, the turn takes the first after it with room). The closest key wins: a named role over *, a repo's over the bare one.",
     ),
     live(
@@ -648,6 +739,7 @@ pub static SETTINGS: &[Setting] = &[
         &MODELS,
         r#"{"* claude": {"model": null, "effort": null}, "* claude-api": {"model": null, "effort": null}}"#,
         ROLES_OVERLAY,
+        Write::Refused(MODEL_BY_MODEL),
         "Each role's model and effort on each engine (ROLE[@OWNER/REPO] ENGINE), keyed as proj.roles is; null is the engine's own setting. Each must be one proj.engineOffers lists.",
     ),
     live(
@@ -655,6 +747,7 @@ pub static SETTINGS: &[Setting] = &[
         &OFFERS,
         r#"{"claude": {"models": [], "efforts": ["low", "medium", "high", "xhigh", "max"]}, "claude-api": {"models": [], "efforts": ["low", "medium", "high", "xhigh", "max"]}}"#,
         ROLES_OVERLAY,
+        Write::Refused(OFFER_BY_OFFER),
         "The models and efforts each engine offers on the machine: the only ones proj.models may name. Model ids live here, never in a tracked file.",
     ),
     live(
@@ -662,6 +755,7 @@ pub static SETTINGS: &[Setting] = &[
         &SETUPS,
         r#"{"active": null, "saved": {}}"#,
         ROLES_OVERLAY,
+        Write::Refused(SETUP_BY_NAME),
         "Saved engine setups (proj engines save/use), each a named set of proj.roles and proj.models values, and the one in force.",
     ),
     live(
@@ -669,6 +763,7 @@ pub static SETTINGS: &[Setting] = &[
         &INSTALLED_PLUGINS,
         "{}",
         ROLES_OVERLAY,
+        Write::Refused(OWNERS_INSTALL),
         "Pinned engine plugins installed through the owner settings write door, with verified source, version, sha256, and validated describe models, efforts, and capabilities.",
     ),
     live(
@@ -676,6 +771,7 @@ pub static SETTINGS: &[Setting] = &[
         &CREDIT,
         "null",
         CREDIT_OVERLAY,
+        Write::Refused(CREDIT_STAMPED),
         "The expiring API credit the claude-api engine spends (settings credit BUDGET RENEWS MONTHLY RESERVE, or off): budgetUsd is its balance at since (when it was set), renews the UTC day it expires and renews to monthlyUsd, again each month from that day, and reserveUsd is never spent. The engine has room while spent + reserve < budget and today's spend < (budget - spent before today) / UTC days left, today included. Null, or a value or turn cost that can't be read, is no room.",
     ),
     live(
@@ -683,6 +779,7 @@ pub static SETTINGS: &[Setting] = &[
         &HOLDS,
         "{}",
         ".usage-holds.json",
+        Write::Refused(PROJ_HOLDS),
         "Active usage and login holds keyed by engine name (* for an owner pause over every engine): no turn on a held engine takes a slot until its hold ends. Empty object for none.",
     ),
 ];
@@ -869,6 +966,27 @@ mod tests {
         }
     }
 
+    /// The door writes only what the overlay keeps, each with a default
+    /// `unset` puts back, and refuses the rest with a reason: every flake
+    /// option with the flake's.
+    #[test]
+    fn only_the_overlays_options_are_written_and_the_rest_say_why() {
+        for s in SETTINGS {
+            match (s.write, s.change) {
+                (Write::Overlay(_), Change::Live { file }) => {
+                    assert_eq!(file, OVERLAY, "{}", s.name);
+                    assert!(s.default_value().is_some(), "{}", s.name);
+                }
+                (Write::Overlay(_), Change::Deploy) => panic!("{}: a flake option", s.name),
+                (Write::Refused(why), Change::Deploy) => assert_eq!(why, NIX, "{}", s.name),
+                (Write::Refused(why), Change::Live { file }) => {
+                    assert_ne!(file, OVERLAY, "{}: the overlay keeps it", s.name);
+                    assert!(why.contains("settings ") || why.contains("proj "), "{why}");
+                }
+            }
+        }
+    }
+
     /// The exported schema refuses what `check` refuses of an engine name:
     /// a retired engine as well as bad syntax.
     #[test]
@@ -900,6 +1018,9 @@ mod tests {
         assert!(HOLD.check(&json!({"until": -1})).is_err());
         assert!(REPOS.check(&json!(["sam/box"])).is_ok());
         assert!(REPOS.check(&json!(["sam"])).is_err());
+        assert!(AUTHORS.check(&json!([{"login": "sam", "id": 1}])).is_ok());
+        assert!(AUTHORS.check(&json!([{"login": "sam", "id": 0}])).is_err());
+        assert!(AUTHORS.check(&json!([{"login": "sam"}])).is_err());
         let credit = json!({"budgetUsd": 214.37, "renews": "2026-12-05", "monthlyUsd": 200, "reserveUsd": 5.5, "since": 1});
         assert!(CREDIT.check(&credit).is_ok());
         assert!(CREDIT.check(&Value::Null).is_ok());

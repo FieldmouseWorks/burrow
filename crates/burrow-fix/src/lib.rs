@@ -23,6 +23,7 @@
 //!   role, one live a PR, through its own plugin ([`job_plugin`]).
 //! - [`discussion`]: what of a PR's discussion a stuck-role job is shown,
 //!   its configured authors' alone.
+//! - [`review_ask`]: the owner's door for connector review asks (`burrow-review-ask`).
 use conary_core::plugin::{
     Answer, Capabilities, FindingAnswer, FixResult, Identity, Kind, Next, Problem, Sandbox, Task,
 };
@@ -33,7 +34,9 @@ pub mod answers;
 pub mod brief;
 pub mod broker;
 pub mod discussion;
+pub mod review_ask;
 pub mod stuck;
+pub mod verdict;
 
 /// What the module tells the plugin and the broker, one file for both.
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +46,9 @@ pub struct Config {
     pub socket: PathBuf,
     /// The flow's controller user, the one account that may ask.
     pub controller: String,
+    /// The pipeline switch (modules/pipeline.nix): each request reads the
+    /// level, and one below the producer's layer is refused.
+    pub pipeline: PathBuf,
     /// The settings source, where the fixing role's route and its engine's
     /// offers are kept: what the plugin describes itself by, read when it's
     /// asked, so a live change to them is what it offers next.
@@ -155,6 +161,8 @@ fn proj_on(cfg: &Config, role: &str) -> burrow_producer::jobs::Proj {
         proj: cfg.proj.clone(),
         jobs: cfg.jobs.clone(),
         role: role.to_owned(),
+        // The fix broker's: its fixes run from `proofs` up.
+        layer: burrow_settings::pipeline::Layer::Proofs,
         app: cfg.app.clone(),
         timeout: cfg.timeout.clone(),
         idle: cfg.idle.clone(),

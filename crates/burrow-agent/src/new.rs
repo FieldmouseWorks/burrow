@@ -1,14 +1,15 @@
 //! `agent new`: a fresh sandbox for a project, on a clone of the data
 //! dataset as of now, for free until something changes.
 
-use std::fs::{self, File};
+use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::path::{project_name, resolve, slug};
 use crate::sandbox::{self, Sandbox};
-use crate::{Agent, Config, hostname, read, ssh, touch, write_line};
+use crate::{Agent, Config, durable_write, hostname, ssh, touch, write_line, write_line_owned};
 
 /// The new sandbox's project, the paths it also gets, whether it skips the
 /// allowlist, and the engine it's for.
@@ -129,11 +130,14 @@ pub fn new(agent: &Agent, args: &[String]) -> Result<String, String> {
 }
 
 /// Root's side: the clone, the sandbox's directory and what's in it, then
-/// its VM started. Returns its id.
+/// its VM started. Returns its id. Any failure after clone creation rolls
+/// back the newly created ZFS dataset and snapshot.
 pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
     let cfg = agent.cfg;
     let settings = claude_settings(&cfg.home)?;
-    let (n, id, d) = clone(agent, &ask.project)?;
+    crate::admission::check(agent, None)?;
+    let mut created = clone_guarded(agent, &ask.project)?;
+    let (n, id, d) = (created.n, created.id.clone(), created.dir.clone());
     let owned = format!("{}:kvm", cfg.user);
     let dir = d.to_string_lossy().into_owned();
     agent.run("chown", &[&owned, &dir])?;
@@ -190,8 +194,9 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", settings_path.display()))?;
     agent.run("chown", &[owner.as_str(), &settings_path.to_string_lossy()])?;
 
+    // Its record, and its project last: what a make killed before then
+    // leaves is no sandbox, and its ZFS the sweep's (zfs.rs).
     let at = |name: &str| d.join(name);
-    write_line(&at(sandbox::PROJECT), &ask.project)?;
     write_line(&at(sandbox::CID), &(1000 + n).to_string())?;
     write_line(
         &at(sandbox::NET),
@@ -203,9 +208,8 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
     let (shares, mounts) = shares(cfg, &d, &ask.project, &ask.withs)?;
     fs::write(at(sandbox::SHARES), shares).map_err(|e| format!("{dir}/shares: {e}"))?;
     fs::write(at(sandbox::MOUNTS), mounts).map_err(|e| format!("{dir}/mounts: {e}"))?;
-    let mut chown = vec![owned];
+    let mut chown = vec![owned.clone()];
     for f in [
-        sandbox::PROJECT,
         sandbox::CID,
         sandbox::NET,
         sandbox::ENGINE,
@@ -219,25 +223,106 @@ pub fn make(agent: &Agent, ask: &Ask) -> Result<String, String> {
     agent.run("chown", &chown)?;
     symlink(&cfg.engine(&ask.engine)?.runner, at("current"))
         .map_err(|e| format!("{dir}/current: {e}"))?;
+    Sandbox {
+        id: id.clone(),
+        dir: d.clone(),
+    }
+    .write_args(agent)?;
+    write_line_owned(agent, &owned, &at(sandbox::PROJECT), &ask.project)?;
     let sb = Sandbox::find(cfg, &id)?;
-    sb.write_args(agent)?;
+    let _vm_lease = crate::admission::acquire(agent, Some(&sb.unit()))?;
+    created.mark_units_started();
     agent.run("systemctl", &["start", &sb.unit()])?;
+    created.disarm();
     Ok(id)
 }
 
-/// A new sandbox's number, id and directory, with its clone of the data as
-/// of now in it.
-pub(crate) fn clone(agent: &Agent, project: &str) -> Result<(u32, String, PathBuf), String> {
+/// RAII rollback guard for a newly created ZFS sandbox clone and snapshot.
+/// Unless [`disarm`](Self::disarm) is called, dropping it stops any units
+/// started for the sandbox, un-claims it (its project) and destroys the
+/// newly created ZFS dataset and snapshot ([`crate::zfs::teardown`]). What a
+/// rollback that fails, or a make that's killed, leaves, `agent gc` finds
+/// in ZFS and destroys (`zfs::sweep`).
+pub(crate) struct CreatedClone<'a> {
+    agent: &'a Agent<'a>,
+    pub n: u32,
+    pub id: String,
+    pub dir: PathBuf,
+    snapshot_created: bool,
+    dataset_created: bool,
+    units_started: bool,
+    armed: bool,
+}
+
+impl CreatedClone<'_> {
+    pub(crate) fn mark_units_started(&mut self) {
+        self.units_started = true;
+    }
+
+    pub(crate) fn disarm(mut self) -> (u32, String, PathBuf) {
+        self.armed = false;
+        (self.n, self.id.clone(), self.dir.clone())
+    }
+}
+
+impl Drop for CreatedClone<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.units_started {
+            let _ = self.agent.quietly(
+                "systemctl",
+                &[
+                    "stop",
+                    &sandbox::unit(&self.id),
+                    &format!("microvm-virtiofsd@{}.service", self.id),
+                    &format!("agent-shares@{}.service", self.id),
+                ],
+            );
+        }
+        if let Err(e) = crate::zfs::teardown(
+            self.agent,
+            &self.id,
+            self.dataset_created,
+            self.snapshot_created,
+        ) {
+            eprintln!(
+                "agent: rollback of {} failed, so `agent gc` destroys what's left: {e}",
+                self.id
+            );
+        }
+    }
+}
+
+/// A new sandbox's number, id and directory, guarded so any failure during
+/// ZFS creation or subsequent setup rolls back the dataset and snapshot.
+pub(crate) fn clone_guarded<'a>(
+    agent: &'a Agent<'a>,
+    project: &str,
+) -> Result<CreatedClone<'a>, String> {
     let cfg = agent.cfg;
     let n = next_number(&cfg.root)?;
     let id = format!("{}-{n}", slug(project));
-    let snapshot = format!("{}@agent-{id}", cfg.data_dataset);
-    let mine = format!("{}/{id}", cfg.dataset);
-    agent.run("zfs", &["snapshot", &snapshot])?;
-    agent.run("zfs", &["create", &mine])?;
-    agent.run("zfs", &["clone", &snapshot, &format!("{mine}/data")])?;
+    let snapshot = crate::zfs::snapshot_name(cfg, &id);
+    let mine = crate::zfs::dataset_name(cfg, &id);
     let dir = cfg.root.join(&id);
-    Ok((n, id, dir))
+    let mut guard = CreatedClone {
+        agent,
+        n,
+        id,
+        dir,
+        snapshot_created: false,
+        dataset_created: false,
+        units_started: false,
+        armed: true,
+    };
+    agent.run("zfs", &["snapshot", &snapshot])?;
+    guard.snapshot_created = true;
+    agent.run("zfs", &["create", &mine])?;
+    guard.dataset_created = true;
+    agent.run("zfs", &["clone", &snapshot, &format!("{mine}/data")])?;
+    Ok(guard)
 }
 
 /// Only the host's model choices belong in the guest: its `model`, and the
@@ -280,23 +365,27 @@ fn claude_settings(host_home: &Path) -> Result<serde_json::Value, String> {
     Ok(guest)
 }
 
-/// The next sandbox's number, one past the last one made.
+/// The next sandbox's number, one past the last one made, updated durably and
+/// atomically under an exclusive flock so a crash never corrupts `.counter`.
 fn next_number(root: &Path) -> Result<u32, String> {
     let lock = root.join(".lock");
-    let held = File::create(&lock).map_err(|e| format!("{}: {e}", lock.display()))?;
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive)
+    let _held = burrow_process::lock::open_exclusive(&lock, std::time::Duration::from_secs(30))
         .map_err(|e| format!("{}: {e}", lock.display()))?;
     let counter = root.join(".counter");
-    let last = match fs::metadata(&counter) {
-        Ok(_) => {
-            let n = read(&counter)?;
+    let last = match fs::read_to_string(&counter) {
+        Ok(text) => {
+            let n = text.trim_end_matches('\n');
             n.parse::<u32>()
                 .map_err(|_| format!("{}: not a number: {n}", counter.display()))?
         }
-        Err(_) => 0,
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("{}: {e}", counter.display())),
     };
-    write_line(&counter, &(last + 1).to_string())?;
-    Ok(last + 1)
+    let next = last
+        .checked_add(1)
+        .ok_or_else(|| format!("{}: counter overflow", counter.display()))?;
+    durable_write(&counter, format!("{next}\n").as_bytes())?;
+    Ok(next)
 }
 
 /// The sandbox's shares, one a line (tag, path on the host, path in the
@@ -358,6 +447,7 @@ pub(crate) mod tests {
             "defaultEngine": "claude",
             "forwardOpen": "/nix/store/x-proxy-3129",
             "root": dir.join("agents"),
+            "admissionDir": dir.join("admission"),
             "src": dir.join("data/dev/src"),
             "data": dir.join("data"),
             "dataDataset": "rpool/safe/data",
@@ -541,8 +631,141 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(next_number(d.path()), Ok(1));
         assert_eq!(next_number(d.path()), Ok(2));
-        assert_eq!(read(&d.path().join(".counter")).unwrap(), "2");
+        assert_eq!(crate::read(&d.path().join(".counter")).unwrap(), "2");
+        // Atomic durable write leaves no staging files behind.
+        let names: Vec<_> = fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".state-"))
+            .collect();
+        assert!(names.is_empty(), "leftover staging files: {names:?}");
         fs::write(d.path().join(".counter"), "x\n").unwrap();
         assert!(next_number(d.path()).is_err());
+    }
+
+    #[test]
+    fn concurrent_counter_updates_under_flock_never_collide_or_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let got: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let path = d.path();
+                let got = &got;
+                s.spawn(move || {
+                    for _ in 0..15 {
+                        let n = next_number(path).unwrap();
+                        got.lock().unwrap().push(n);
+                    }
+                });
+            }
+        });
+        let mut nums = got.into_inner().unwrap();
+        nums.sort_unstable();
+        assert_eq!(nums, (1..=120).collect::<Vec<_>>());
+        assert_eq!(crate::read(&d.path().join(".counter")).unwrap(), "120");
+    }
+
+    #[test]
+    fn zfs_clone_rolls_back_snapshot_and_dataset_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let zfs_log = dir.path().join("zfs.log");
+        burrow_test::executable(
+            bin.join("zfs"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"$FAIL_ON\" ]; then exit 1; fi\n\
+                 if [ \"$1\" = create ]; then mkdir -p \"{}\"; fi\n",
+                zfs_log.display(),
+                dir.path().join("agents/${2#*/}").display()
+            ),
+        );
+        let mut c_cfg = config(dir.path());
+        fs::create_dir_all(&c_cfg.root).unwrap();
+        let create_bin = dir.path().join("bin-create");
+        fs::create_dir_all(&create_bin).unwrap();
+        let create_log = dir.path().join("zfs-create.log");
+        burrow_test::executable(
+            create_bin.join("zfs"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1\" != create ] || exit 1\n",
+                create_log.display()
+            ),
+        );
+        c_cfg.path = create_bin.display().to_string();
+        let create_agent = Agent::new(&c_cfg, Path::new("/nonexistent.json")).unwrap();
+        assert!(clone_guarded(&create_agent, "web").is_err());
+        let logged = fs::read_to_string(&create_log).unwrap();
+        assert_eq!(
+            logged.lines().collect::<Vec<_>>(),
+            [
+                "snapshot rpool/safe/data@agent-web-1",
+                "create rpool/agents/web-1",
+                "destroy rpool/safe/data@agent-web-1",
+            ]
+        );
+
+        // Failure on `zfs clone` destroys both the new dataset and snapshot.
+        let clone_bin = dir.path().join("bin-clone");
+        fs::create_dir_all(&clone_bin).unwrap();
+        let clone_log = dir.path().join("zfs-clone.log");
+        burrow_test::executable(
+            clone_bin.join("zfs"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1\" != clone ] || exit 1\n",
+                clone_log.display()
+            ),
+        );
+        c_cfg.path = clone_bin.display().to_string();
+        let clone_agent = Agent::new(&c_cfg, Path::new("/nonexistent.json")).unwrap();
+        assert!(clone_guarded(&clone_agent, "web").is_err());
+        let logged = fs::read_to_string(&clone_log).unwrap();
+        assert_eq!(
+            logged.lines().collect::<Vec<_>>(),
+            [
+                "snapshot rpool/safe/data@agent-web-2",
+                "create rpool/agents/web-2",
+                "clone rpool/safe/data@agent-web-2 rpool/agents/web-2/data",
+                "destroy -r rpool/agents/web-2",
+                "destroy rpool/safe/data@agent-web-2",
+            ]
+        );
+
+        // Failure after clone (e.g. `chown` fails in `new::make`) rolls back ZFS too.
+        burrow_test::executable(bin.join("chown"), "#!/bin/sh\nexit 1\n");
+        let mut make_cfg = config(dir.path());
+        make_cfg.path = bin.display().to_string();
+        make_cfg.max_memory = Some(16_384);
+        make_cfg.home = dir.path().join("home");
+        fs::create_dir_all(&make_cfg.home).unwrap();
+        let meminfo = dir.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 67108864 kB\nMemAvailable: 58720256 kB\n",
+        )
+        .unwrap();
+        let mut make_agent = Agent::new(&make_cfg, Path::new("/nonexistent.json")).unwrap();
+        make_agent.meminfo_override = Some(meminfo);
+        let ask = Ask {
+            project: "web".into(),
+            withs: Vec::new(),
+            open: false,
+            engine: "claude".into(),
+        };
+        assert!(make(&make_agent, &ask).is_err());
+        let logged = fs::read_to_string(&zfs_log).unwrap();
+        assert_eq!(
+            logged.lines().collect::<Vec<_>>(),
+            [
+                "snapshot rpool/safe/data@agent-web-3",
+                "create rpool/agents/web-3",
+                "clone rpool/safe/data@agent-web-3 rpool/agents/web-3/data",
+                "destroy -r rpool/agents/web-3",
+                "destroy rpool/safe/data@agent-web-3",
+            ]
+        );
     }
 }

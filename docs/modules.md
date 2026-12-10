@@ -14,7 +14,7 @@ see [README.md](../README.md).
   project can override it. The only prompts are `permissions.ask` rules for
   one-way doors (R2: destroying pools, wiping disks, flashing firmware,
   deleting remote data, force-pushing `main`). The standing-authority
-  commands in `modules/engines/anthropic/standing.nix` (`proj reply`, `settings land`,
+  commands in `modules/engines/anthropic/standing.nix` (`proj reply`,
   taking a label off, `gh run rerun`) are `permissions.allow` rules, so a
   session whose mode puts Claude Code's auto-mode check in front of its
   commands doesn't have that check refuse them; the one-way doors still ask
@@ -71,7 +71,7 @@ see [README.md](../README.md).
   new kernel, initrd or command line once when idle and makes it the
   default only after it came up; one that panics or hangs resets into the last
   good one and is never tried again. Trials wait for project jobs, sandboxes,
-  runner jobs, updates and steward passes. Completion events retry promptly
+  runner jobs, updates and the flow's proofs. Completion events retry promptly
   and always wait for work; `trialBoot.at` is the daily backstop, and only it
   overrides busy work, once a trial has waited two days. A kernel that failed
   is unqueued, never trialled.
@@ -87,8 +87,9 @@ see [README.md](../README.md).
   the repository back, checks the newest backup holds everything its snapshot
   had, and restores the flake's checkout to scratch to compare with that
   snapshot, byte for byte (`HOST-backup drill PATH` for anything else).
-  Failures go to an agent job, and to you once the newest copy off the box is
-  `staleAfter` hours old.
+  Failures go to an agent job at the pipeline's `jobs` level (only a notice
+  below it), and to you once the newest copy off the box is `staleAfter`
+  hours old.
 - **`ops`** (`burrow.ops`): perf, bpftrace, bcc, strace, gdb, tcpdump,
   nvme-cli, smartctl, fwupd and friends, a systemd hardware watchdog (with
   `watchdogIdentity`, the board's own one, whichever driver came up first, and
@@ -121,7 +122,7 @@ see [README.md](../README.md).
   it, the meters and holds, its schema in `crates/burrow-proj/state.schema.json`). At most `maxJobs` turns run at
   once, `maxJobsPerProject` from one project, and the rest queue (`proj status
   --line` shows the whole line, next first, with each turn's wait; `--first`
-  goes ahead, and `--pipeline` jobs, the steward's and renovate-sweep's and
+  goes ahead, and `--pipeline` jobs, the flow plugins' and renovate-sweep's and
   issues in `autoland.pipelineRepos`, go ahead of everything and have
   `pipelineSlots` slots of their own in those repos' projects,
   `autoland.leadRepos`' first of all, and go ahead of the line in any other,
@@ -135,16 +136,21 @@ see [README.md](../README.md).
   slice), and each may have a cap of its own (`jobMemoryMax`, none by
   default). With `inbox.enable`, an issue carrying a configured engine label
   (such as `claude`) in a project's
-  GitHub repo, opened by one of `inbox.authors`, becomes a job too: the answer
+  GitHub repo, opened by one of `burrow.authors`, becomes a job too: the answer
   comes back as a comment and a reply there continues it; `proj done` closes its issue.
   Automated admission and runtime pauses use [the settings source](settings.md).
+  A job that ended `proj.pruneAfterDays` ago ([reference](settings-reference.md))
+  and holds nothing open is pruned at a turn's end (`proj-prune`): its folders
+  go, and a line of `jobs/.pruned` keeps what it was, which `proj lifecycle`,
+  `state`, `find`, `why` and `log` answer from; `proj pruned ID` shows or
+  corrects it.
   With `inbox.triage`, every other issue the
   authors open is sorted by a job of its own (`ready`, `later`, `tracker`, the
   owner's call, or closed as a duplicate or done), and `triage.drain` hands
   `ready` ones to an engine's idle slots ([front door](front-door.md#triage-and-the-drain-issues-nobody-labelled)).
   Triage and the drain leave same-repo issue references in a queued, running
   or awaiting inbox job's handed brief alone until that job ends. One that also
-  has `inbox.unstickLabel` (the steward's stuck issue) is run `--unstick`. Every
+  has `inbox.unstickLabel` (the stuck issue) is run `--unstick`. Every
   turn says what comes next before it answers: `proj await` a PR or issue (the
   job holds no slot and is resumed when it changes; one already merged or
   closed is refused, so the job goes on), `proj ask --default "TEXT" [--one-way]`
@@ -157,7 +163,7 @@ see [README.md](../README.md).
   scrubber even inside a sandbox, without credentials or a probe issue.
   A turn that won't declare what comes next is told once and answers again,
   and still silent is a stall. Only jobs whose starter acts on each turn's end
-  (`--owned`: the steward's, the watchdog's) needn't say. A run an engine
+  (`--owned`: the watchdog's) needn't say. A run an engine
   refuses because its usage is spent (a weekly or five-hour allowance,
   or extra-usage cap) holds that engine's queue until the limit
   resets: no turn on that engine takes a slot till then, the refused turn waits
@@ -179,20 +185,19 @@ see [README.md](../README.md).
   planner sizes each inbox task before implementation. Large tasks become
   ordered child issues, one outstanding child per parent, with a checklist
   updated when each child's PR lands. Durable creation receipts admit
-  generated children without widening `inbox.authors`. A worker can
+  generated children without widening `burrow.authors`. A worker can
   use `proj split FILE` when its task needs another split. See
-  [task planning](task-planning.md) for the state and retry protocol.
+  [task planning](CANON.md#task-planning) for the state and retry protocol.
   After a reset, `burrow.proj.usageTrickle` caps concurrent turns on that
   engine while the pre-reset queue drains, including pipeline turns. The emergency
   `--unstick` slot stays independent; ordinary concurrency returns
   once no pre-reset turn remains queued.
   Each role's model and effort are live settings
   ([settings](settings.md#engines-models-and-efforts-per-role)).
-  Machine starters always name a role: `flaky`, `dependency-dashboard`,
-  `baseline`, `stuck`, `advisory`, `backup`, `firmware`, `update`,
-  `red-main`, `renovate-sweep`, `watchdog`, `triage`, `planner`, and the
-  steward's `steward-handed`, `steward-redFixed`, `steward-failFixed`,
-  `steward-conflictFixed`, `steward-proved`, and `steward-judged` roles. Inbox issues use `stuck` when they
+  Machine starters always name a role
+  ([crates/burrow-settings/src/registry.rs](../crates/burrow-settings/src/registry.rs));
+  the flow plugins default theirs (`plugins.fix.role`, `plugins.judge.role`).
+  Inbox issues use `stuck` when they
   have `inbox.unstickLabel`; other bot issues use `machine-inbox`. Machines map
   their own labels to roles with `burrow.proj.inbox.roles` (for example
   career drift), including machines without an App; the unstick label
@@ -203,7 +208,22 @@ see [README.md](../README.md).
   set, so that role chooses the engine and tuning each turn while engine
   labels only enroll them; leaving `ownerRole` unset keeps label routing.
   A machine unit invoking `proj run` must supply `--role`, including units
-  declared by the machine itself. Interactive shells and existing
+  declared by the machine itself, and every job the machine starts (a
+  unit's, `--pipeline`, `--owned`, the inbox's) a key it joins by
+  (`--key KEY --join`, the canon's [jobs and admission](CANON.md#33-jobs-and-admission)):
+  proj refuses one without, so a start retried after an error past it joins
+  the job it started. A key names its whole start: what it's about, then a
+  digest of every flag, the project and the task it passes (`burrow_process::job_key`,
+  and for the inbox how an issue's labels route and schedule it), so a start
+  on changed input, labels or flags is another job: the inbox stops the
+  one started for its issue as it was, and every other starter keeps a
+  record of the job it handed the work to and hands it to no other while
+  that one is at work. proj holds every join to the same: it
+  takes only the job at work started with the same settings, project and
+  task, and refuses one started otherwise until that job ends. A job is admitted at the pipeline's
+  `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
+  such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
+  never below its own layer): below its layer it parks. Interactive shells and existing
   proj jobs retain the roleless form for work an agent hands on.
   Jobs consume the
   [job capability contract](../crates/burrow-proj/src/engine/capabilities.rs): writable
@@ -216,7 +236,7 @@ see [README.md](../README.md).
   JSONL parsing, usage/login refusal classification and `claude-api` credit
   admission live in
   [crates/burrow-engine-anthropic](../crates/burrow-engine-anthropic). An engine plugin is granted only
-  [part of that contract](engines.md#a-plugins-grants). A turn whose conversation is lost
+  [part of that contract](CANON.md#a-plugins-grants). A turn whose conversation is lost
   receives the preceding turns' questions and answers.
   Local jobs inspect and recover other host jobs with the ordinary
   `proj status`, `state`, `lifecycle`, `log`, `find`, `list`, `reply`, `stop` and `withdraw`
@@ -231,7 +251,7 @@ see [README.md](../README.md).
   The [front door](front-door.md#jobs-the-inbox-nothing-to-approve)
   says which label fits which work.
   Retained retries follow the deployed scheduler too;
-  [the deployment protocol](proj-deploy.md) keeps their turn and legacy
+  [the deployment protocol](../crates/burrow-proj/DEPLOY-COMPAT.md) keeps their turn and legacy
   usage records intact.
 
   Saved engine setups are named sets of those settings: `proj engines save
@@ -259,19 +279,27 @@ see [README.md](../README.md).
   modules, its login (`credentialFile`, handed in as the systemd credential
   `agent.credential`), its own egress hosts on its own filtered proxy, and
   the capabilities and MCP servers the owner approved for it
-  ([a plugin's grants](engines.md#a-plugins-grants)). A VM for one engine gets none
-  of another's. An engine's `plugin` runs in
-  [a VM of its own per call](engines.md#a-plugins-sandbox), as
+  ([a plugin's grants](CANON.md#a-plugins-grants)). A VM for one engine gets none
+  of another's. Every guest is built on one package set they share (nixpkgs
+  with unfree packages allowed, never the host's): a guest module may add an
+  overlay, which costs that guest a set of its own, but not set
+  `nixpkgs.config`. An engine's `plugin` runs in
+  [a VM of its own per call](CANON.md#a-plugins-sandbox), as
   `agent-plugin-NAME`, with its grants and nothing else, and passes
-  [its conformance check](engines.md#a-plugins-conformance-check)
+  [its conformance check](CANON.md#a-plugins-conformance-check)
   (`lib.engineConformance`) there. `agent fetch` runs
   git confined to the sandbox's clone and the project's repository, so a
   link planted in a clone reaches nothing else. Idle ones stop after a day
-  and are saved and deleted after a week. Opt-in per task.
+  and are saved and deleted after a week; `agent gc` also lists ZFS itself
+  and destroys any sandbox dataset or `@agent-` snapshot that no sandbox has
+  claimed for an hour and no VM runs on, which is what a make or a delete
+  that died halfway leaves. A sandbox's `project` is written last of its
+  record, whole or not at all, so one without the rest, or empty, is no
+  claim. Opt-in per task.
 - **`probe`** (`burrow.probe`): `burrow-probe`: read-only questions about the
   box, asked as an issue labelled `probe` in a private repo
   (`burrow.probe.repo`) and answered there in seconds, with no agent:
-  `memory`, `units`, `crashes EXE [SINCE]`, `journal UNIT SINCE UNTIL`, `queue`,
+  `memory`, `units`, `crashes EXE [SINCE]`, `journal UNIT SINCE UNTIL`, `queue`, `settings`,
   `why OWNER/REPO#N`, `deployed`, `contains REPO COMMIT`,
   `hotspots OWNER/REPO [SINCE]`, `usage [SINCE] [--totals]`, `oom [SINCE]`, one
   a line, above any `---` rule (a signature under it is left be). No shell, journals only of the units on its allowlist, every
@@ -313,7 +341,10 @@ see [README.md](../README.md).
   machine's instructions tell agents to go at a person's pace and to ask before
   anything that posts, sends, pays or deletes as you.
 - **`settings`** (`burrow.settings`): Installs `burrow-settings`, publishes the
-  deployed effective settings schema alongside the live overlay, and optionally
+  deployed effective settings schema alongside the live overlay, applies the
+  [pipeline switch](settings.md#the-pipeline-switch) through the essential
+  `burrow-pipeline` unit (every module's units name their layer:
+  `burrow.pipeline.layer`, and every timer its `burrow.timerReason`), and optionally
   enables the independent GitHub settings issue door (`burrow.settings.door`)
   so operational changes work even when the pipeline and event dispatcher are
   down. See [settings](settings.md) and the
@@ -321,7 +352,7 @@ see [README.md](../README.md).
 - **`toolbox`** (`burrow.toolbox`): The dev tools projects and agents expect
   (gh, jj, rust, go, node, python, uv, qemu, nix-ld, direnv, `flaky`, which
   quarantines a gate's flaky tests:
-  [docs/flaky-tests.md](flaky-tests.md), and `flake-gate`, which runs a
+  [flaky tests](CANON.md#flaky-tests), and `flake-gate`, which runs a
   repo's CI gate here: the shared workflow's gate step, with the inputs the
   repo's `flake.yml` gives it). The sandboxes always get it.
 - **`rust-cache`** (`burrow.rustCache`): Every Rust build on the machine
@@ -352,7 +383,7 @@ see [README.md](../README.md).
   `RUST_TEST_THREADS`); `heavy --all -- COMMAND`
   takes every slot instead, for a run that must have the machine to itself
   (a long gate with a deadline, a nightly); `heavy status` says which are
-  busy. A repo's own queue (the steward's proof slots, a repo's gate lock)
+  busy. A repo's own queue (the flow's proof slots, a repo's gate lock)
   still picks which of its jobs goes next.
 - **`github`** (`burrow.github`): Tokens of GitHub Apps of yours, for what on
   the machine should act as an App rather than as your own gh login. Each
@@ -383,7 +414,10 @@ see [README.md](../README.md).
   It books its own next look, sooner the faster the week is going, and never
   more than 15 minutes on: no timer. Each pass also keeps Claude's meters,
   its five-hour session and week, for proj's usage holds. Each fresh reading replaces
-  `meters/ENGINE.json` and appends to `meters/log` in its state dir.
+  `meters/ENGINE.json` and appends to `meters/log` in its state dir. A Claude
+  Code of its own is never sent SIGKILL while it holds its login's refresh
+  lock (`.oauth_refresh.lock`, in its config folder): it's frozen, the lock
+  looked at, and let go on until the lock is free (#1699).
 
 ## Review and landing
 
@@ -401,7 +435,7 @@ see [README.md](../README.md).
   its settings here; one in `burrow.landing.conaryd` is given to conaryd
   with one live setting, `settings landing OWNER/REPO conaryd`, and
   burrow-landing hands it over once nothing is left at work there
-  ([docs/landing.md](landing.md)). A repo conaryd isn't given is landed by
+  ([landing ownership](CANON.md#landing-ownership)). A repo conaryd isn't given is landed by
   nobody. The steward that landed them, and kept up each repo's settings,
   Renovate dashboard, flaky tests, baseline and branches, is gone
   (burrow#1310); upkeep's own pass brings those back (burrow#1302 to
@@ -427,10 +461,13 @@ see [README.md](../README.md).
   `plugins.judge.enable` (off) runs Conary's judge plugin and its producer
   (`crates/burrow-judge`): each request held to the PR's head, base,
   description and discussion on GitHub, judged in a look of the producer's
-  own: Claude Code on the judging role's model (`plugins.judge.role`), in
-  a fresh session, as a user systemd makes for it, reading a checkout the
-  producer fetched, with its own login (`plugins.judge.claudeTokenFile`)
-  and no network but Anthropic's API, none of it burrow.user's (a head no
+  own: the judging role's engine and model (`plugins.judge.role`), through
+  that engine's judge plugin (`conary-plugin` v5: Claude Code with
+  `plugins.judge.claudeTokenFile`, or Antigravity where
+  `burrow.engines.antigravity` is on with its credential), in a fresh
+  session, as a user systemd makes for it, reading a checkout the producer
+  fetched, with its own login and no network but its engine's hosts, none
+  of it burrow.user's (a head no
   CI reported on is built first: each check the flow gives a program for,
   run as the proof worker runs one, in a unit of its own with no network
   and no Nix daemon, and the look shown what came of it); then
@@ -468,7 +505,11 @@ see [README.md](../README.md).
   against the anchor. Its `cn` and conaryd are Conary at the rev burrow's
   crates link (`crates/Cargo.lock`, `burrow.lib.conary`), so the flow and
   the judge that checks it compute alike: bumping that pin moves both, and a
-  `package` built from another rev fails the build. With `daemon`, conaryd serves the ledger's calls on
+  `package` built from another rev fails the build. Rebuildable per-consumer
+  caches (`cache.db`) and ledger indexes (`ledger-index.db`) live in private
+  `0700` subdirectories under `cacheDir` (`/var/cache/conary` by default), one
+  per service (`sync`, `gate-reuse`, `flow`), while `conaryd` uses its own
+  `DynamicUser` cache directory (`/var/cache/private/conaryd`). With `daemon`, conaryd serves the ledger's calls on
   `/run/conary/conaryd.sock`, read-only, as a user of its own, with no
   network, and every agent session of `burrow.user` gets them, and `why`, as the
   `conary` MCP server. With `door`, an issue labelled `undo` in the probe's
@@ -479,7 +520,7 @@ see [README.md](../README.md).
   this machine's runners), and over HTTPS at `path` on the events host for
   GitHub's (Conary's docs/gate-reuse.md); the socket's conaryd stays as it
   is. `policy` is
-  Conary's class policy, which the steward asks for every PR it settles
+  Conary's class policy, which the flow asks for every PR it settles
   (`cn class`): which paths make a change R2 (CODEOWNERS and secrets by
   default), which are documentation (a change to them alone gets no review
   round, unless it's R2), and which repos go live when they land. With
@@ -497,7 +538,7 @@ see [README.md](../README.md).
   timer. Each repo's webhook (kept by autoland, on its own repos and on the
   projects' in `projectsDir`) posts to `https://HOST/PATH`, and every delivery
   GitHub signed starts the pass of each handler that takes its event, for that
-  repo: the steward's, `proj-watch`'s, `proj-inbox`'s, `HOST-update`'s,
+  repo: `proj-watch`'s, `proj-inbox`'s, `HOST-update`'s,
   Renovate's and `renovate-sweep`'s. A handler can take only some repos, only
   pushes to the default branch, only the other events about some branches, and
   only the issue events about issues with some titles; one told issues has an
@@ -511,13 +552,24 @@ see [README.md](../README.md).
   locally, and so does a switch that changes a handler's
   units. systemd holds the socket deliveries come in on, so one sent while
   burrow-events restarts waits for it, and one it had taken is answered
-  before it stops. The one timer is an hourly catch-up,
+  before it stops. It serves at most 16 connections a port at once (the
+  rest wait on the socket), and a stop also starts no more passes, stops
+  conaryd's forwarder between sends (what it holds stays on disk) and
+  removes the issue lists it told passes, then exits 0. The one timer is an hourly catch-up,
   for deliveries GitHub never resends and repos too new to have a hook.
 - **`watchdog`** (`burrow.watchdog`): `burrow-watchdog`: work that has stopped
   moving gets a look before anyone has to notice it. Each source keeps a file
   of what it waits on now and by when that should be over: proj, every job's turn waiting in line (`proj.stallAfterMinutes`), running
   past its timeout, awaiting GitHub past `awaitHours`, or ended without
-  saying what comes next or in a failure (at once). Past a deadline it kicks
+  saying what comes next or in a failure (at once), and every park; proj's
+  items also say what ends each wait (the other sources, so far, only
+  their deadlines). One rule reads every source: a wait released but not
+  moving (what ends it came about `releasedGraceMinutes` ago and nothing
+  stepped), one that can't end (a cycle of waits, found across every
+  source that names what it waits on, a wait on a job or a kind of slot
+  this machine doesn't have, or a park that names none), or one past its
+  deadline is a stall. A paused repo's wait is shown as paused in `status`,
+  never a stall. A stall gets its kind named all the way up. It kicks
   that item's pass (one kick for all that share it, and none again when the
   run it started fails), then hands
   every stall that's ready to one agent job ahead of proj's line, then puts
@@ -528,7 +580,16 @@ see [README.md](../README.md).
   withdrawn (`proj withdraw`, which ends a job only while its turn waits for a
   slot, so one that has started is never stopped), so it never takes a slot
   for nothing. A job that finds one
-  legitimately slow gives it more time, once, with a reason. While proj says
+  legitimately waiting ends with `burrow-watchdog wait SOURCE KEY MINUTES
+  CONDITION... WHY`, a condition the watchdog reads itself (a PR's state,
+  a label on an issue, a unit's state, the revision the machine runs) and
+  a deadline (six hours at most): nothing launches while it holds, a job
+  launches once it changes (read every five minutes while a hold stands,
+  and at the deadline before anything else), and the stall goes on up
+  only if it still holds when the deadline passes. A condition it can't
+  read holds; one on what isn't there (no
+  such PR, issue or unit) never does, and an issue's URL is never taken
+  for a PR's. While proj says
   an engine is out of usage, it holds what only that engine can move (a
   turn in proj's line, a wait its source says is on a job using it) and not
   already on the issue or yours, and takes each up again from its kick after
@@ -536,7 +597,7 @@ see [README.md](../README.md).
   written, a turn past its deadline) still gets its kick, and when no engine
   can take it, you hear of it by the deadline a job's would have had. It
   books its own next pass for the next deadline: no timer,
-  and no GitHub calls of its own. `burrow-watchdog status` shows what it
+  and no GitHub calls of its own but reading a held condition. `burrow-watchdog status` shows what it
   watches. With `units.enable` (on with the watchdog), what's broken on the
   machine itself is a source too (`burrow-units`): a failed unit, and a
   program that dumped core, whoever ran it, is a stall `units.graceMinutes`
@@ -553,7 +614,7 @@ see [README.md](../README.md).
   access: the host holds the units lock, records the clearance and requests
   a pass. Only executable names cross the socket. With
   `degradations.enable`, repeated soft CI failures feed the same ladder:
-  [workflow degradations](degradations.md) describes the signal and options.
+  [workflow degradations](CANON.md#degradations) describes the signal and options.
 - **`dispatch`** (`burrow.dispatch`): `burrow-dispatch`: what every PR waits
   on together, the machine's Actions runners and its deploy, keeps moving. A
   runner (`runners`, by unit, with the repo and labels it takes jobs for) that
@@ -592,7 +653,7 @@ see [README.md](../README.md).
   merges, closes or changes code. `burrow-dispatch status` shows what it sees
   and the moves it has made.
 - **`builds`** (`burrow.builds`): The machine's build store
-  ([gate design](gate-design.md#2-one-build-store-written-by-whoever-may-sign)):
+  ([the gate's build store](CANON.md#one-build-store-written-by-whoever-may-sign)):
   a Nix binary cache nginx serves at `https://HOST/PATH`, signed with a key
   the machine makes on first start and never hands out (its public half at
   `PATH/public-key`). A run writes it through the door
@@ -603,8 +664,11 @@ see [README.md](../README.md).
   without a job's token can't make nginx buffer an upload; then for the
   manifest's audience), takes only a public repo in `repos`, writes each NAR only once its hash is
   the manifest's, and past `maxSize` drops what nginx served longest ago.
-  flake-check.yml writes it, in shadow for now, once a repo's or its
-  organization's Actions variables name it: `BURROW_BUILDS_URL`
+  What it counts is what the store's directory holds, so what an upload
+  killed midway leaves (a temporary file, a NAR with no narinfo) counts
+  too, and goes once it's three hours old, past the longest a door runs.
+  flake-check.yml writes it, and every job that installs Nix substitutes
+  from it, once a repo's or its organization's Actions variables name it: `BURROW_BUILDS_URL`
   (`https://HOST/PATH`) and `BURROW_BUILDS_PUBLIC_KEY` (`PATH/public-key`).
 
 ## Upkeep and alerts
@@ -612,8 +676,14 @@ see [README.md](../README.md).
 - **`updates`** (`burrow.updates`): Everything current, unattended.
   `HOST-update` (on each push to the flake's main or a watched input, and
   hourly for nixpkgs and, when `claudeManifest` is configured, Claude Code)
-  bumps the flake's inputs and Claude Code manifest, builds, runs your VM
-  tests, switches with the dead man's switch,
+  bumps the flake's inputs and Claude Code manifest (an input that follows
+  another's, such as nixpkgs taken from the module source's lock so the
+  machine builds what that source was proved on, moves only with that one,
+  and the bump says so: burrow's nix lock refresh is nightly, so a nixpkgs
+  fix takes up to a day and the bump's own checks to arrive, and one that
+  can't wait is patched ahead by `advisory-watch`), builds, regenerates any
+  configured pin files (`burrow.updates.pins`) onto its bump commit before
+  running your VM tests, switches with the dead man's switch,
   compares health checks before and after (`HOST-health`), confirms and pushes
   to main (as a PR the merge train lands, when the flake's repo has its train
   on); anything that breaks reverts and goes to an agent job. A failed VM test
@@ -622,7 +692,16 @@ see [README.md](../README.md).
   too, so a merged PR goes live the same way. It never tests or switches to a
   main that has moved on: it looks again before each VM test (and in its
   heavy slot) and before the switch, and starts over from the new head. Waiting
-  for a slot doesn't count against its time limit. The `proj-config` health check
+  for a slot doesn't count against its time limit. Starting over, or after a
+  run that was cut short (a kill, `nix-daemon` lost), it brings in the bump
+  it was testing (its flake.lock and Claude Code manifest) rather than
+  what's newest, for a day from when those inputs were fetched and while
+  main hasn't changed either file; any other end of a bump is done with it. A VM
+  test's result is kept by its tree and by its derivation for a day, so a
+  test main's move didn't touch isn't built again, and one that failed isn't
+  tried again blindly. A remembered pass counts for its day even after a
+  garbage collection takes the test's output away. A test that was killed (an
+  out-of-memory kill, a signal) or lost `nix-daemon` keeps nothing. The `proj-config` health check
   runs `proj check-config` as `burrow.user`, validating the deployed config
   and the role settings every turn reads before confirmation. Failed
   checks include stderr diagnostics in the rollback notice. A check that
@@ -634,9 +713,11 @@ see [README.md](../README.md).
   repo, and all of them run hourly; it acts as `burrow.updates.renovate.app`,
   the machinery's App unless it names one of its own, so its GitHub allowance
   stalls only Renovate, and its commits are that App's bot, whose PRs the
-  steward knows as Renovate's), `cargo-follow` (`follow`: a Cargo pin on
+  flow knows as Renovate's), `cargo-follow` (`follow`: a Cargo pin on
   another repo's main kept at its head as one PR, opened or refreshed on
-  either repo's push; the manifest's
+  either repo's push, and left at its head from its review to its merge, so
+  an upstream that lands often doesn't start its checks over each time and
+  what's past it goes in the next PR; the manifest's
   `metadata.follow` says what changes there are inert, so a commit that only
   moves the upstream's own pin back on the follower opens none, and two
   repos pinning each other don't chase one another), `advisory-watch` (CISA KEV, vulnix,
@@ -648,7 +729,11 @@ see [README.md](../README.md).
   requests section, [house/prs.md](../house/prs.md), and the shared review
   rules, [house/review.md](../house/review.md), each between its markers in
   AGENTS.md) kept the same as burrow's, as one PR per repo when a block
-  changes. Broken markers, and repos it couldn't get through, go to the owner
+  changes. The same pass keeps each repo's copies of the pipeline's labels
+  (`burrow.house.labels`, from `burrow.autoland.labels`): one that's missing
+  is made and a colour or description that drifted is put back, the repo's
+  own labels are left alone, and `retiredLabels` go once nothing open carries
+  them. Broken markers, and repos it couldn't get through, go to the owner
   through `notify`; a pass GitHub's rate limit holds off is booked again for
   when it lifts, not a failure. See [docs/house-style.md](house-style.md).
 - **`notify`** (`burrow.notify`): `HOST-notify`: what the owner must know, as
@@ -677,7 +762,5 @@ machine's own GitHub traffic (Renovate, notices, the ledger, house-sync, and
 the agent jobs it starts by itself) acts as a GitHub App of yours when
 `burrow.github.machinery` names one, and as the user's gh login otherwise; work
 the user asks for (an issue of theirs in the inbox, a session of theirs) acts
-as them either way. The autoland steward acts as an App of its own
-(`burrow.autoland.app`;
-[docs/repo-baseline.md](repo-baseline.md#the-stewards-github-app) says how to
-make one).
+as them either way. The flow (conaryd) acts as an App of its own
+(`burrow.autoland.app`, whose description lists the permissions it needs).

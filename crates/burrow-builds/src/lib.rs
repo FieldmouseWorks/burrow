@@ -1,4 +1,4 @@
-//! The machine's build store (`burrow.builds`, docs/gate-design.md, "One
+//! The machine's build store (`burrow.builds`, docs/CANON.md, "One
 //! build store, written by whoever may sign"): a Nix binary cache in a
 //! directory nginx serves as it is, and the door that writes it.
 //!
@@ -7,13 +7,15 @@
 //! manifest's digest ([`audience`]). It admits the job by Conary's rule,
 //! asked of `cn attest job` ([`door`]), writes each NAR only once its hash is
 //! the manifest's, signs its narinfo with the machine's key, and drops what
-//! was fetched longest ago past the store's cap ([`Store::prune`]).
+//! was fetched longest ago past the store's cap ([`Store::prune`]). What it
+//! counts and drops is what the store's directory lists, so what an upload
+//! killed midway leaves is counted, then removed ([`LEFTOVER_AGE`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -22,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod door;
+pub mod keep;
 
 /// An upload's token's audience: this, then its manifest's SHA-256 in
 /// lowercase hex, as an attestation's names its statement.
@@ -238,6 +241,92 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// How long what no upload finished is left before it's removed: past the
+/// two hours a door may run (its unit's RuntimeMaxSec, modules/builds.nix),
+/// so it's no running upload's, whatever lock it holds.
+pub const LEFTOVER_AGE: Duration = Duration::from_secs(3 * 3600);
+
+/// A file in the store's directory, as it lists it.
+struct Found {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+/// A path the store holds whole: its narinfo, its NAR, and its NAR's
+/// `fetched/` file when nginx has served it.
+struct Whole {
+    hash: String,
+    info: Found,
+    nar: Found,
+    fetched: Option<Found>,
+}
+
+/// What the store's directory holds, by name alone: each narinfo and NAR
+/// by its path's hash part, each `fetched/` file by its NAR's, and the files
+/// an upload writes before it renames them in (`.tmp*`, at the top and in
+/// `tmp/`). Nothing else is listed, nor ever removed: `nix-cache-info`,
+/// `public-key`, `tmp/lock`, or any file of no shape of these.
+#[derive(Default)]
+struct Listing {
+    infos: BTreeMap<String, Found>,
+    nars: BTreeMap<String, Found>,
+    fetched: BTreeMap<String, Found>,
+    temps: Vec<Found>,
+}
+
+/// Whether `s` is a store path's hash part, as the store names its files.
+fn is_hash(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| ALPHABET.contains(&b))
+}
+
+/// The regular files directly in `dir`, by name: none when it isn't there.
+/// One gone since it was listed isn't there to count.
+fn files(dir: &Path) -> io::Result<Vec<(String, Found)>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if meta.is_file() {
+            out.push((
+                name,
+                Found {
+                    path: entry.path(),
+                    size: meta.len(),
+                    // None to tell its age by: as new as can be, so kept.
+                    modified: meta.modified().unwrap_or_else(|_| SystemTime::now()),
+                },
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The store path a narinfo names, when it reads.
+fn store_path(info: &Path) -> Option<String> {
+    let text = fs::read_to_string(info).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("StorePath: ").map(str::to_owned))
+}
+
+/// Removes `path`, which may be gone already.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The cache: `nix-cache-info`, a narinfo per path, its NAR under `nar/`
 /// by the path's hash part, and under `fetched/` a file per NAR that nginx appends a line to each
 /// time it serves it, so its time says when it was last fetched.
@@ -328,6 +417,9 @@ impl Store {
     ) -> Result<Uploaded, Stopped> {
         let lock = File::create(self.dir.join("tmp/lock"))?;
         lock.lock()?;
+        // What an upload killed midway left goes first, not only after
+        // one that ends well.
+        self.sweep()?;
         let mut done = Uploaded::default();
         for e in &manifest.paths {
             let mut tmp = tempfile::NamedTempFile::new_in(self.dir.join("tmp"))?;
@@ -401,52 +493,113 @@ impl Store {
         info
     }
 
-    /// Drops what was fetched longest ago (its NAR's `fetched/` file's time,
-    /// or when it was written for one never fetched) until what the store
-    /// holds fits its cap: each narinfo first, so no reader finds one
-    /// without its NAR. What it dropped, by path. Called under the lock.
-    pub fn prune(&self) -> io::Result<Vec<String>> {
-        let mut held = Vec::new();
-        let mut total = 0;
-        for f in fs::read_dir(&self.dir)? {
-            let f = f?;
-            let name = f.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".narinfo") {
+    /// What the store's directory lists ([`Listing`]).
+    fn listing(&self) -> io::Result<Listing> {
+        let mut l = Listing::default();
+        for (name, f) in files(&self.dir)? {
+            if let Some(h) = name.strip_suffix(".narinfo").filter(|h| is_hash(h)) {
+                l.infos.insert(h.to_owned(), f);
+            } else if name.starts_with(".tmp") {
+                l.temps.push(f);
+            }
+        }
+        for (dir, into) in [("nar", &mut l.nars), ("fetched", &mut l.fetched)] {
+            for (name, f) in files(&self.dir.join(dir))? {
+                if let Some(h) = name.strip_suffix(".nar").filter(|h| is_hash(h)) {
+                    into.insert(h.to_owned(), f);
+                }
+            }
+        }
+        for (name, f) in files(&self.dir.join("tmp"))? {
+            if name.starts_with(".tmp") {
+                l.temps.push(f);
+            }
+        }
+        Ok(l)
+    }
+
+    /// What no upload finished, removed once it's been left
+    /// [`LEFTOVER_AGE`]: a temporary file an upload was killed writing, a
+    /// NAR with no narinfo (an upload killed between the two, or a prune),
+    /// a narinfo with no NAR, and a fetch's file for no path the store
+    /// holds whole. The paths it holds whole, and the bytes of what it kept
+    /// of the rest, too new to tell from an upload's.
+    fn sweep(&self) -> io::Result<(Vec<Whole>, u64)> {
+        let Listing {
+            mut infos,
+            mut nars,
+            mut fetched,
+            temps,
+        } = self.listing()?;
+        let mut whole = Vec::new();
+        for (hash, info) in std::mem::take(&mut infos) {
+            match nars.remove(&hash) {
+                Some(nar) => whole.push(Whole {
+                    fetched: fetched.remove(&hash),
+                    hash,
+                    info,
+                    nar,
+                }),
+                None => {
+                    infos.insert(hash, info);
+                }
+            }
+        }
+        let left = temps
+            .into_iter()
+            .chain(infos.into_values())
+            .chain(nars.into_values())
+            .chain(fetched.into_values());
+        let stale = SystemTime::now()
+            .checked_sub(LEFTOVER_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut kept = 0;
+        for f in left {
+            if f.modified > stale {
+                kept += f.size;
                 continue;
             }
-            let text = fs::read_to_string(f.path())?;
-            let field = |k: &str| {
-                text.lines()
-                    .find_map(|l| l.strip_prefix(k).map(str::to_owned))
-                    .unwrap_or_default()
-            };
-            let (path, url) = (field("StorePath: "), field("URL: "));
-            let nar = self.dir.join(&url);
-            let size = f.metadata()?.len() + fs::metadata(&nar).map_or(0, |m| m.len());
-            let fetched = self
-                .dir
-                .join("fetched")
-                .join(nar.file_name().unwrap_or_default());
-            let at = fs::metadata(&fetched)
-                .or_else(|_| fs::metadata(&nar))
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            total += size;
-            held.push((at, f.path(), nar, fetched, path, size));
+            match remove(&f.path) {
+                Ok(()) => eprintln!(
+                    "burrow-builds: removed {}, which no upload finished",
+                    f.path.display()
+                ),
+                Err(e) => {
+                    eprintln!("burrow-builds: {}: {e}", f.path.display());
+                    kept += f.size;
+                }
+            }
         }
-        held.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok((whole, kept))
+    }
+
+    /// Drops what was fetched longest ago (its NAR's `fetched/` file's time,
+    /// or when it was written for one never fetched) until what the store
+    /// holds fits its cap: what its directory lists, so what no upload
+    /// finished counts too, and goes first once it's old ([`Self::sweep`]).
+    /// Each narinfo before its NAR, so no reader finds one without its NAR.
+    /// What it dropped, by path (by hash part, for a narinfo that doesn't
+    /// read). Called under the lock.
+    pub fn prune(&self) -> io::Result<Vec<String>> {
+        let (whole, mut total) = self.sweep()?;
+        let mut held: Vec<(SystemTime, u64, Whole)> = whole
+            .into_iter()
+            .map(|w| {
+                let at = w.fetched.as_ref().map_or(w.nar.modified, |f| f.modified);
+                (at, w.info.size + w.nar.size, w)
+            })
+            .collect();
+        total += held.iter().map(|h| h.1).sum::<u64>();
+        held.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.hash.cmp(&b.2.hash)));
         let mut dropped = Vec::new();
-        for (_, info, nar, fetched, path, size) in held {
+        for (_, size, w) in held {
             if total <= self.max_size {
                 break;
             }
-            fs::remove_file(&info)?;
-            for gone in [nar, fetched] {
-                match fs::remove_file(gone) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-            }
+            let path = store_path(&w.info.path).unwrap_or_else(|| w.hash.clone());
+            remove(&w.info.path)?;
+            remove(&w.nar.path)?;
+            remove(&self.dir.join("fetched").join(format!("{}.nar", w.hash)))?;
             total -= size;
             dropped.push(path);
         }

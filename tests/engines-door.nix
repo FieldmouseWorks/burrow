@@ -15,16 +15,17 @@ in
 pkgs.testers.runNixOSTest {
   name = "engines-door";
   nodes.machine = { config, ... }: {
-    imports = [ self.nixosModules.proj ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj ];
     users.users.dev.isNormalUser = true;
+    burrow.authors = [ { login = "sam"; id = 1; } ];
     burrow.claude.package = pkgs.hello;
     burrow.proj = {
       enable = true;
+      claude.enable = true;
       inherit gh;
       engines.door = {
         enable = true;
         repo = "sam/box";
-        authors = [ { login = "sam"; id = 1; } ];
       };
     };
     # Prove readable wake permissions even with a restrictive service umask.

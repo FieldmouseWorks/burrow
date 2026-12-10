@@ -1,6 +1,7 @@
 //! What HOST-update's steps are told: modules/updates.nix writes it for the
 //! machine.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,8 +39,8 @@ pub struct Config {
     #[serde(skip)]
     pub work_limit: Option<Duration>,
     /// burrow-update itself, unwrapped: what a VM test runs in its heavy
-    /// slot, as the user, to look at origin's main once more before the
-    /// test starts (`unless-moved`, follow.rs).
+    /// slot, as the user, to look at origin's main once more and evaluate
+    /// the test's derivation before it's built (`vm-test`, check.rs).
     pub program: PathBuf,
     /// The machine's own project, where its fix jobs go (proj run), and the
     /// App they act as on GitHub, when it has one.
@@ -48,6 +49,11 @@ pub struct Config {
     /// Its PR's settings, when the flake's PRs land through its merge
     /// train; null otherwise.
     pub train: Option<Train>,
+    /// Opt-in gate-reuse covers check (`cn gate-reuse covers`), so a tree the
+    /// merge train already gated can skip covered VM checks (burrow#1686).
+    /// `None` disables the check and runs every VM test locally.
+    #[serde(default)]
+    pub covers: Option<Covers>,
     /// Where its clone comes from: the flake's repo.
     pub origin: String,
     /// The operator's checkout of the flake, which a run brings along to
@@ -63,6 +69,10 @@ pub struct Config {
     pub releases: String,
     /// The VM tests an update passes before it goes live.
     pub checks: Vec<String>,
+    /// Pin files (`rel_path -> flake output attribute`) regenerated onto a
+    /// bump commit before VM tests run (pins.rs).
+    #[serde(default)]
+    pub pins: BTreeMap<String, String>,
     /// The dead man's switch window for an update.
     pub within: String,
     /// Where the switch keeps its state: a switch is pending while it has a
@@ -72,6 +82,9 @@ pub struct Config {
     pub current_system: PathBuf,
     /// What keeps it to one run at a time.
     pub lock: PathBuf,
+    /// Its burrow-events handler's wake file: a run GitHub's rate limit
+    /// held off books itself there for when it lifts (train.rs's `look`).
+    pub wake: PathBuf,
     /// The timers `status` lists.
     pub timers: Vec<String>,
     pub tools: Tools,
@@ -123,10 +136,28 @@ pub struct Train {
     pub first: Option<String>,
 }
 
+/// Asking `cn gate-reuse covers` whether the merge train already attested
+/// a passing gate covering the run's VM tests on the exact tree (burrow#1686).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Covers {
+    /// Conary's `cn` binary.
+    pub cn: PathBuf,
+    /// The gate-reuse configuration (`--config`), shared with conaryd's lookup.
+    pub config: PathBuf,
+    /// The ledger directory (`--ledger`), read-only.
+    pub ledger: PathBuf,
+    /// The flake's repository on GitHub (`OWNER/NAME`), as `--repo`.
+    pub repo: String,
+}
+
 impl Config {
     pub fn read(path: &Path) -> Result<Config, String> {
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let cfg: Config =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::pins::validate_config(&cfg).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(cfg)
     }
 }
 
@@ -145,6 +176,8 @@ mod tests {
             "program": "/b/burrow-update", "project": "homelab", "app": "workers",
             "train": {"repo": "sam/homelab", "branch": "box-update", "settled": "review-settled",
                       "context": "conary/train", "steward": "sams-steward"},
+            "covers": {"cn": "/b/cn", "config": "/etc/gate-reuse.json",
+                       "ledger": "/var/lib/conary", "repo": "sam/homelab"},
             "origin": "https://github.com/sam/homelab", "flake": "/home/sam/homelab",
             "group": "users", "owner": "Sam", "manifest": "claude-code.json",
             "releases": "https://downloads.example/claude", "checks": ["agents"],
@@ -155,10 +188,18 @@ mod tests {
                       "vulnix": "/b/vulnix", "curl": "/b/curl", "install": "/b/install",
                       "logger": "/b/systemd-cat", "systemctl": "/b/systemctl"},
         });
+        // Past what one json! takes.
+        config["wake"] = "/s/update-wake.json".into();
         std::fs::write(&path, config.to_string()).unwrap();
         let cfg = Config::read(&path).unwrap();
         assert_eq!(cfg.train.unwrap().steward, "sams-steward");
+        let covers = cfg.covers.unwrap();
+        assert_eq!(covers.cn.to_str(), Some("/b/cn"));
+        assert_eq!(covers.config.to_str(), Some("/etc/gate-reuse.json"));
+        assert_eq!(covers.ledger.to_str(), Some("/var/lib/conary"));
+        assert_eq!(covers.repo, "sam/homelab");
         assert_eq!(cfg.program.to_str(), Some("/b/burrow-update"));
+        assert_eq!(cfg.wake.to_str(), Some("/s/update-wake.json"));
         assert_eq!(
             (cfg.heavy.unwrap().to_str(), cfg.app.as_deref()),
             (Some("/b/heavy"), Some("workers"))
@@ -168,15 +209,31 @@ mod tests {
             (Some("claude-code.json"), Some("/b/box-boot"))
         );
         // Outside a train, on a machine without heavy slots, an App, Claude
-        // Code pinned or a trial boot.
-        for k in ["train", "heavy", "app", "manifest"] {
+        // Code pinned, covers, or a trial boot.
+        for k in ["train", "covers", "heavy", "app", "manifest"] {
             config[k] = serde_json::Value::Null;
         }
         config["tools"]["boot"] = serde_json::Value::Null;
         std::fs::write(&path, config.to_string()).unwrap();
         let cfg = Config::read(&path).unwrap();
-        assert!(cfg.train.is_none() && cfg.heavy.is_none() && cfg.app.is_none());
+        assert!(
+            cfg.train.is_none() && cfg.covers.is_none() && cfg.heavy.is_none() && cfg.app.is_none()
+        );
         assert!(cfg.manifest.is_none() && cfg.tools.boot.is_none());
+        // Omitting `covers` altogether defaults to None.
+        config.as_object_mut().unwrap().remove("covers");
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert!(Config::read(&path).unwrap().covers.is_none());
+        config["covers"] = serde_json::json!({
+            "cn": "/b/cn", "config": "/c", "ledger": "/l", "repo": "sam/homelab", "extra": true
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert!(
+            Config::read(&path)
+                .unwrap_err()
+                .contains("unknown field `extra`")
+        );
+        config["covers"] = serde_json::Value::Null;
         config["tools"]["git"] = "/b/git".into();
         std::fs::write(&path, config.to_string()).unwrap();
         assert!(
@@ -197,6 +254,7 @@ mod tests {
         config["checks"] = serde_json::json!([]);
         std::fs::write(&path, config.to_string()).unwrap();
         assert!(Config::read(&path).unwrap().checks.is_empty());
+        assert!(Config::read(&path).unwrap().pins.is_empty());
         config["tools"].as_object_mut().unwrap().remove("vulnix");
         std::fs::write(&path, config.to_string()).unwrap();
         assert!(
@@ -205,5 +263,57 @@ mod tests {
                 .contains("missing field `vulnix`")
         );
         assert!(Config::read(&dir.path().join("none.json")).is_err());
+    }
+
+    #[test]
+    fn reads_and_validates_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = serde_json::json!({
+            "update": "box-update", "host": "box", "state": "/s", "work": "/w",
+            "user": "sam", "home": "/home/sam", "uid": 1000, "runuser": "/b/runuser", "path": "/b",
+            "configuration": "box", "system": "x86_64-linux", "heavy": null,
+            "program": "/b/burrow-update", "project": "homelab", "app": null,
+            "train": null, "origin": "https://github.com/sam/homelab", "flake": "/home/sam/homelab",
+            "group": "users", "owner": "Sam", "manifest": "claude-code.json",
+            "releases": "https://downloads.example/claude", "checks": [],
+            "within": "15min", "switchState": "/run/box-switch", "currentSystem": "/run/current-system",
+            "lock": "/run/box-update.lock", "timers": ["burrow-events-catch-up.timer"],
+            "tools": {"sudo": "/b/sudo", "switch": "/b/box-switch", "confirm": "/b/box-confirm",
+                      "boot": null, "health": "/b/box-health", "notify": "/b/box-notify",
+                      "vulnix": "/b/vulnix", "curl": "/b/curl", "install": "/b/install",
+                      "logger": "/b/systemd-cat", "systemctl": "/b/systemctl"},
+        });
+        config["wake"] = "/s/update-wake.json".into();
+        config["pins"] =
+            serde_json::json!({"tests/secrets.json": "legacyPackages.x86_64-linux.pins.secrets"});
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert_eq!(
+            Config::read(&path)
+                .unwrap()
+                .pins
+                .get("tests/secrets.json")
+                .map(String::as_str),
+            Some("legacyPackages.x86_64-linux.pins.secrets")
+        );
+        for (bad_pins, err) in [
+            (serde_json::json!({"../bad": "pins.a"}), "invalid pin path"),
+            (
+                serde_json::json!({"claude-code.json": "pins.a"}),
+                "invalid pin path",
+            ),
+            (
+                serde_json::json!({"tests/a.json": "pins.a#b"}),
+                "invalid pin output",
+            ),
+            (
+                serde_json::json!({"tests/a.json": "-flag"}),
+                "invalid pin output",
+            ),
+        ] {
+            config["pins"] = bad_pins;
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(Config::read(&path).unwrap_err().contains(err));
+        }
     }
 }

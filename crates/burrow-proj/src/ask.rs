@@ -292,6 +292,19 @@ pub(crate) fn clear(job: &Job) {
 
 /// Called under the job lock. The wake belongs to proj-watch, including jobs
 /// with no GitHub target. An unavailable starter is retried without losing intent.
+/// Whether the wait on question `q` has ended by its deadline, which its
+/// default answers (a one-way one's goes to the owner then): the same
+/// check every look makes of it ([`crate::wait::Wait::ended`]).
+fn defaulted(q: &Question) -> bool {
+    let id = q.id.clone().unwrap_or_default();
+    let facts = crate::wait::Facts {
+        now: crate::now(),
+        deadlines: [(id.clone(), q.due)].into(),
+        ..crate::wait::Facts::default()
+    };
+    crate::wait::Wait::Answer(crate::wait::Question { id, owner: false }).ended(&facts)
+}
+
 pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     crate::question::recover(job)?;
     if crate::question::acceptance_pending(job)? {
@@ -304,7 +317,7 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     if job.end_pending() || matches!(job.state().as_str(), "queued" | "running") {
         return Ok(Some(q.due.max(crate::now() + 60)));
     }
-    if crate::now() < q.due {
+    if !defaulted(&q) {
         return Ok(Some(q.due));
     }
     // Admission may inspect another job under its lock. Do that before
@@ -320,7 +333,7 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
     // and is read here, or finds this default accepted and its question retired.
     let registry = locked(cfg)?;
     let Some(q) = load(job)? else { return Ok(None) };
-    if crate::now() < q.due {
+    if !defaulted(&q) {
         return Ok(Some(q.due));
     }
     let time = burrow_probe::answer::utc(q.due);
@@ -355,17 +368,27 @@ pub(crate) fn expire(cfg: &Config, job: &Job) -> Result<Option<i64>, String> {
         swap(job.turn_file(&ntext, TurnFile::Jsonl), serde_json::json!({"type":"result", "subtype":"success", "is_error":false, "result":text}).to_string()).map_err(|e| e.to_string())?;
         job.set_turns(n).map_err(|e| e.to_string())?;
         for path in [host_path(job, "question"), job.file(JobFile::OpenQuestion)] {
-            let _ = fs::remove_file(path);
+            let _ = crate::state_reads::remove(path);
         }
-        let _ = crate::record::mark(job, Marker::Await).remove_file();
+        let _ = crate::record::mark(job, Marker::Await).remove();
         drop(registry);
         if let Some(inbox) = &cfg.inbox {
             crate::inbox::record::undrain(&inbox.state, job.id);
         }
-        let kicks = crate::turn::lines(&job.file(JobFile::Kick));
-        crate::job::kick(cfg, kicks);
+        // Its drain place is free: a parked job may wait for it.
+        crate::policy::wake(cfg);
+        let schedule_err = match crate::job::Schedule::peek(job) {
+            Ok(s) => {
+                crate::job::kick(cfg, s.kick);
+                None
+            }
+            Err(e) => Some(e),
+        };
         crate::job::kick(cfg, vec!["autoland".into()]);
         crate::scratch::clear(cfg, job.id);
+        if let Some(e) = schedule_err {
+            return Err(format!("couldn't read the job's schedule: {e}"));
+        }
     } else {
         let prompt = format!(
             "No answer by {time}. Take your reversible recommended answer now: {}\n\nCarry out that default and say on the issue that you took it because the question timed out. Do not ask the same question again.",

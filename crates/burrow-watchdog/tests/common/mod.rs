@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
-use burrow_watchdog::MIN;
 use burrow_watchdog::config::{Config, Labels, Source};
+use burrow_watchdog::hold::Condition;
 use burrow_watchdog::ladder::run;
 use burrow_watchdog::state::{Stall, State, load};
 use burrow_watchdog::world::World;
+use burrow_watchdog::{GRACE, MIN};
 use serde_json::{Value, json};
 
 /// The tests' clock.
@@ -42,6 +43,11 @@ pub struct Fake {
     pub opened: RefCell<BTreeSet<String>>,
     /// The notices notify asked to open and hasn't seen closed.
     pub kept: RefCell<BTreeSet<String>>,
+    /// What each held stall's condition reads, by its words; one not here
+    /// can't be read.
+    pub readings: RefCell<HashMap<String, String>>,
+    /// Every condition read, by its words.
+    pub read: RefCell<Vec<String>>,
 }
 
 impl World for Fake {
@@ -96,7 +102,9 @@ impl World for Fake {
     }
 
     fn notify(&self, args: &[&str]) -> Option<i32> {
-        let key = args[1].to_owned();
+        // Notify's key follows `open`/`ensure`'s optional `--handled`.
+        let flagged = matches!(args, ["open" | "ensure", "--handled", ..]);
+        let key = args[if flagged { 2 } else { 1 }].to_owned();
         if args[0] == "pending" {
             return Some(if self.kept.borrow().contains(&key) {
                 0
@@ -108,7 +116,7 @@ impl World for Fake {
             .borrow_mut()
             .push(args.iter().map(|a| a.to_string()).collect());
         match args[0] {
-            "open" if !self.down.get() && !self.opened.borrow().contains(&key) => {
+            "open" | "ensure" if !self.down.get() && !self.opened.borrow().contains(&key) => {
                 self.kept.borrow_mut().insert(key.clone());
                 self.opened.borrow_mut().insert(key);
             }
@@ -119,6 +127,11 @@ impl World for Fake {
             _ => {}
         }
         Some(0)
+    }
+
+    fn reading(&self, on: &Condition) -> Option<String> {
+        self.read.borrow_mut().push(on.says());
+        self.readings.borrow().get(&on.says()).cloned()
     }
 }
 
@@ -141,11 +154,15 @@ impl Machine {
             dir.path().join("steward.json"),
             dir.path().join("line.json"),
         );
+        // The pipeline at `jobs`: every layer runs, its job escalations too.
+        let level = burrow_settings::pipeline::Level::Jobs;
+        burrow_settings::pipeline::seed(&dir.path().join("pipeline.json"), level).unwrap();
         let cfg = Config {
             settings: Some(burrow_settings::Config {
                 overlay: dir.path().join("overlay.json"),
                 allowed: vec!["sam/r".into(), "sam/q".into()],
                 pipeline_repos: vec!["sam/r".into()],
+                pipeline: dir.path().join("pipeline.json"),
                 ..Default::default()
             }),
             state_dir: state,
@@ -171,6 +188,7 @@ impl Machine {
                     },
                 ),
             ]),
+            owner_notices: BTreeMap::new(),
             proj: "proj".into(),
             project: "homelab".into(),
             job_timeout: 60,
@@ -178,6 +196,7 @@ impl Machine {
             app: None,
             kick: "http://127.0.0.1:8788/kick".into(),
             escalate_after: 7200.0,
+            released_grace: GRACE,
             steward_kick: Some("autoland".into()),
             labels: Some(Labels {
                 owner: "needs-owner".into(),
@@ -208,7 +227,7 @@ impl Machine {
             self.write(&self.steward, got["items"].clone(), now);
         }
         run(&self.cfg, &self.world, now).unwrap();
-        let wake: Value = load(&self.cfg.state_dir, "wake.json");
+        let wake: Value = load(&self.cfg.state_dir, "wake.json").unwrap();
         (wake.get("").and_then(Value::as_f64), self.state().stalls)
     }
 
@@ -217,12 +236,17 @@ impl Machine {
     }
 
     pub fn state(&self) -> State {
-        load(&self.cfg.state_dir, "state.json")
+        load(&self.cfg.state_dir, "state.json").unwrap()
     }
 
     /// What the stuck issue is to carry.
     pub fn escalated(&self) -> Vec<[String; 3]> {
-        load(&self.cfg.state_dir, "escalated.json")
+        load(&self.cfg.state_dir, "escalated.json").unwrap()
+    }
+
+    /// Deduplicated owner-notice digest entries.
+    pub fn owner_digest(&self) -> Vec<[String; 3]> {
+        load(&self.cfg.state_dir, "owner-notices.json").unwrap()
     }
 
     pub fn runs(&self) -> Vec<Vec<String>> {
@@ -256,6 +280,14 @@ impl Machine {
 
     pub fn opened(&self) -> usize {
         self.world.opened.borrow().len()
+    }
+
+    /// What a condition, by its words, reads from now on.
+    pub fn reads(&self, on: &str, reading: &str) {
+        self.world
+            .readings
+            .borrow_mut()
+            .insert(on.into(), reading.into());
     }
 
     pub fn state_of(&self, job: &str, state: &str) {

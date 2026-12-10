@@ -1,18 +1,14 @@
-# The ledger's gate-reuse lookup (burrow.ledger.gateReuse), running: on, a
-# conaryd of its own answers an unsigned request with a refusal, over
-# loopback and over the vhost's HTTPS path, with a configuration whose
-# signer is the train's and whose token is the ledger's own; the socket's
-# conaryd keeps no network. Off, nothing listens. Which config it's given
-# is checks/ledger-gate-reuse-config.nix's.
-#
-# burrow has no Conary of its own, so conaryd here is a stand-in that reads
-# its configuration as Conary's reader does (`Settings`, in conary-github's
-# reuse.rs: these fields and no others) and refuses an unsigned request.
-# `conary` runs it on a real Conary instead:
+# The ledger's gate-reuse lookup (burrow.ledger.gateReuse), running on the
+# real conaryd: on, a conaryd of its own answers an unsigned request with a
+# refusal, over loopback and over the vhost's HTTPS path, with a configuration
+# whose signer is the train's and whose token is the ledger's own, and builds
+# its private ledger-index.db in /var/cache/conary/gate-reuse under
+# ProtectSystem=strict; the socket's conaryd keeps no network and builds its
+# own index in /var/cache/private/conaryd. Off, nothing listens. Which config
+# it's given is checks/ledger-gate-reuse-config.nix's.
 #
 #   nix build .#checks.x86_64-linux.ledger-gate-reuse -L
-#   nix build --impure --expr '(builtins.getFlake "path:'$PWD'").inputs.nixpkgs.legacyPackages.x86_64-linux.callPackage ./tests/ledger-gate-reuse.nix { self = builtins.getFlake "path:'$PWD'"; conary = CONARY; }'
-{ self, pkgs, conary ? null }:
+{ self, pkgs, conary ? self.packages.${pkgs.stdenv.hostPlatform.system}.conary }:
 let
   # GitHub's answer to the token the user's gh login has.
   gh = pkgs.writeShellScriptBin "gh" ''
@@ -29,7 +25,8 @@ let
     import socket
     import threading
 
-    # conary-github's reuse::Settings: these fields, no others, and the
+    # conary-flow's reuse::Settings (re-exported as
+    # conary_github::reuse::Settings): these fields, no others, and the
     # first four required.
     FIELDS = {"listen", "repos", "token_command", "signer", "fresh", "api",
               "server"}
@@ -88,7 +85,7 @@ let
         sock.accept()[0].close()
   '';
   cn = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
-  package = if conary != null then conary else pkgs.symlinkJoin { name = "conary-stand-in"; paths = [ cn conaryd ]; };
+  standIn = pkgs.symlinkJoin { name = "conary-stand-in"; paths = [ cn conaryd ]; };
 
   # The vhost's certificate, for example.org.
   tls = pkgs.runCommand "example.org-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -98,15 +95,22 @@ let
       -keyout $out/key.pem -out $out/cert.pem
   '';
 
-  machine = gateReuse: { lib, ... }: {
-    imports = [ self.nixosModules.ledger ];
+  machine = gateReuse: { config, lib, ... }: {
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
     burrow.ledger = {
       enable = true;
       daemon = true;
-      inherit package gh;
+      package =
+        if conary == null then
+          standIn
+        else if conary ? override then
+          conary.override { git = config.programs.git.package; }
+        else
+          conary;
+      inherit gh;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ "steward[bot]" ];
+      reviewers = [ { login = "steward[bot]"; id = 2; } ];
       inherit gateReuse;
     };
     # The lookup's units only: burrow-events would start the full pass,
@@ -175,9 +179,24 @@ pkgs.testers.runNixOSTest {
         on.succeed("systemctl show -P PrivateNetwork conaryd.service | grep -x yes")
         on.succeed("test -S /run/conary/conaryd.sock")
 
+    with subtest("gate-reuse creates ledger-index.db in its private 0700 dir under ProtectSystem=strict and survives restarts"):
+        assert on.succeed("stat -c '%U %G %a' /var/cache/conary/gate-reuse").strip() == "dev users 700"
+        assert on.succeed("stat -c '%U %F %a' /var/cache/conary/gate-reuse/ledger-index.db").strip() == "dev regular file 600"
+        assert on.succeed("stat -c '%U %F %a' /var/cache/conary/gate-reuse/CACHEDIR.TAG").strip() == "dev regular file 600"
+        assert on.succeed("stat -c '%F %a' /var/cache/private/conaryd/ledger-index.db").strip() == "regular file 600"
+        # Read-only ledger dir + restart: gate-reuse stays healthy on its private index dir.
+        on.succeed("chmod 0555 /var/lib/burrow/conary && chmod 0444 /var/lib/burrow/conary/anchor /var/lib/burrow/conary/key.pub")
+        on.succeed("systemctl restart conary-gate-reuse.service")
+        on.wait_until_succeeds("systemctl is-active -q conary-gate-reuse.service", timeout=60)
+        on.wait_for_open_port(8091, "127.0.0.1")
+        assert status(on, "http://127.0.0.1:8091/") in ("400", "401")
+        assert on.succeed("stat -c '%U %F %a' /var/cache/conary/gate-reuse/ledger-index.db").strip() == "dev regular file 600"
+
     with subtest("off, nothing listens"):
         off.fail("systemctl cat conary-gate-reuse.service")
         off.fail("ss -Htln | grep -w 8091")
+        off.fail("test -e /var/cache/conary/gate-reuse")
         off.succeed("test -S /run/conary/conaryd.sock")
+        assert off.succeed("stat -c '%F %a' /var/cache/private/conaryd/ledger-index.db").strip() == "regular file 600"
   '';
 }

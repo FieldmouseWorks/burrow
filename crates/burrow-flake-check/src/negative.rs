@@ -2,9 +2,18 @@
 use super::*;
 #[path = "classify.rs"]
 pub(crate) mod classify;
+#[path = "coverage.rs"]
+mod coverage;
 #[path = "removal.rs"]
 mod removal;
+#[path = "schedule.rs"]
+mod schedule;
+#[path = "siblings.rs"]
+mod siblings;
+#[path = "whole.rs"]
+mod whole;
 use removal::{Change, Names};
+use siblings::Siblings;
 // Go's and Rust's sibling files (`foo_test.go`, `foo_tests.rs`) use the
 // suffix pattern globally; other suffix-named tests count when they live
 // under one of the test-directory patterns.
@@ -210,8 +219,17 @@ impl Negative {
         apart.push(lock);
         Ok(())
     }
-    fn evaluate(&self, tree: &Path, q: &str, root_name: &str) -> Result<Output> {
-        self.evaluate_in(&memory::Slot::alone(), tree, q, root_name)
+    pub(super) fn evaluate_maybe(
+        &self,
+        slot: Option<&memory::Slot>,
+        tree: &Path,
+        q: &str,
+        root_name: &str,
+    ) -> Result<Output> {
+        match slot {
+            Some(slot) => self.evaluate_in(slot, tree, q, root_name),
+            None => memory::solo(|slot| self.evaluate_in(slot, tree, q, root_name)),
+        }
     }
     fn evaluate_in(
         &self,
@@ -247,32 +265,65 @@ enum Alone {
     Failed(Vec<u8>),
     /// What it's built from didn't build, or can't be told.
     Unsure,
+    /// A catch was confirmed elsewhere before it finished: it says nothing.
+    Stopped,
 }
 impl Negative {
+    /// A check built on its own, by the run itself (to verify a catch, or
+    /// a tree a removal makes): nothing else stops it.
+    fn alone(&self, drv: &str, roots: &Path) -> Result<Alone> {
+        self.alone_among(drv, roots, &Siblings::default(), &|| true)
+    }
     /// A check built on its own: what it's built from first, under the
     /// gate's limits (a cold dependency can be slow), once more if that
-    /// fails, as a flaky one can; then the check alone, in a child given
-    /// [`CHECK_SECONDS`], its log kept to say why it failed.
-    fn alone(&self, drv: &str, roots: &Path) -> Result<Alone> {
+    /// fails, as a flaky one can; then the check alone, given
+    /// [`CHECK_SECONDS`], its log kept to say why it failed. Each is the
+    /// exact shared builder, heavy's wrapper included, in a child among
+    /// `siblings`, so a catch confirmed elsewhere stops it; and none starts
+    /// until `go_on` says it may: not while a caught failure is verified,
+    /// nor once one is confirmed.
+    fn alone_among(
+        &self,
+        drv: &str,
+        roots: &Path,
+        siblings: &Siblings,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Alone> {
         let Ok(deps) = classify::inputs(drv) else {
             println!("can't tell what {drv} is built from");
             return Ok(Alone::Unsure);
         };
-        if !build::checks(None, &deps, roots)? && !build::checks(None, &deps, roots)? {
+        let build = |targets: &[String], limit: &str, log: &mut dyn Write| -> Result<bool> {
+            let mut args = vec!["--build", s(roots)];
+            args.extend(targets.iter().map(String::as_str));
+            let mut c = merged(s(&env::current_exe()?), &args);
+            c.env("NIX_CONFIG", format!("{}{limit}", builds::nix_config()));
+            Ok(siblings.tee(c, log, &mut io::stdout())?.code == 0)
+        };
+        let mut built = deps.is_empty();
+        for _ in 0..2 {
+            if built {
+                break;
+            }
+            if !go_on() {
+                return Ok(Alone::Stopped);
+            }
+            built = build(&deps, "", &mut io::sink())?;
+        }
+        if !built {
+            // A build stopped by a catch confirmed elsewhere says nothing.
+            if !go_on() {
+                return Ok(Alone::Stopped);
+            }
             println!("what {drv} is built from didn't build, so it can't tell");
             return Ok(Alone::Unsure);
         }
-        // The exact shared builder, heavy's wrapper included, in a child.
-        let mut c = merged(
-            s(&env::current_exe()?),
-            &["--build", s(roots), &format!("{drv}^*")],
-        );
-        c.env(
-            "NIX_CONFIG",
-            format!("{}\ntimeout = {CHECK_SECONDS}", builds::nix_config()),
-        );
+        if !go_on() {
+            return Ok(Alone::Stopped);
+        }
         let mut log = Vec::new();
-        Ok(if tee(c, &mut log, &mut io::stdout())?.code == 0 {
+        let limit = format!("\ntimeout = {CHECK_SECONDS}");
+        Ok(if build(&[format!("{drv}^*")], &limit, &mut log)? {
             Alone::Passed
         } else {
             Alone::Failed(log)
@@ -281,19 +332,24 @@ impl Negative {
     /// Whether a check that failed on its own failed on the new tests:
     /// itself, and not for a file the tree took away (`removal.rs`).
     /// Anything else can't tell.
-    fn caught(&self, t: &Target, log: &[u8]) -> Result<bool> {
+    fn caught(&self, t: &Target, log: &[u8], slot: &memory::Slot) -> Result<bool> {
         let Some(timed_out) = failed_itself(&t.drv, log) else {
             return Ok(false);
         };
-        if self.removal_breaks(Some(t))? {
-            return self.fails_restored(t, log);
+        if self.removal_breaks(Some(t), Some(slot))? {
+            return self.fails_restored(t, log, Some(slot));
         }
-        self.tests_own(t, timed_out)
+        self.tests_own(t, timed_out, Some(slot))
     }
     /// Whether a check that failed itself is the new tests catching the
     /// base: the same check on the base passes, and, where it timed out, on
     /// the head.
-    fn tests_own(&self, t: &Target, timed_out: bool) -> Result<bool> {
+    pub(super) fn tests_own(
+        &self,
+        t: &Target,
+        timed_out: bool,
+        slot: Option<&memory::Slot>,
+    ) -> Result<bool> {
         let work = &self.work.0;
         if !t.base.is_empty() && !matches!(self.alone(&t.base, &work.join("roots"))?, Alone::Passed)
         {
@@ -304,7 +360,7 @@ impl Negative {
             return Ok(false);
         }
         if timed_out {
-            return self.passes_on_head(t, work);
+            return self.passes_on_head(t, work, slot);
         }
         Ok(true)
     }
@@ -312,7 +368,7 @@ impl Negative {
     /// the PR's head: passing there, its timing out is the new tests
     /// catching the base (a test of a wait's end waits forever on code
     /// that never ends it), and isn't built a second time.
-    fn passes_on_head(&self, t: &Target, work: &Path) -> Result<bool> {
+    fn passes_on_head(&self, t: &Target, work: &Path, slot: Option<&memory::Slot>) -> Result<bool> {
         println!(
             "{} timed out after {} minutes: building the same check on the head",
             t.drv,
@@ -322,7 +378,7 @@ impl Negative {
         if !tree.exists() {
             checkout(&self.head, &tree)?;
         }
-        let o = self.evaluate(&tree, &t.q, &format!("{}.head", t.i))?;
+        let o = self.evaluate_maybe(slot, &tree, &t.q, &format!("{}.head", t.i))?;
         let drv = value(&o);
         if drv.is_empty() {
             println!(
@@ -433,6 +489,36 @@ struct Target {
     drv: String,
     base: String,
 }
+fn is_vm_test(drv: &str) -> bool {
+    drv.contains("-vm-test-run-")
+}
+impl Negative {
+    fn build_targets(&self, targets: &mut [Target], roots: &Path) -> Result<(bool, bool)> {
+        targets.sort_by_key(|t| is_vm_test(&t.drv));
+        println!(
+            "each check builds on its own, once what it's built from has: for {} minutes at most",
+            CHECK_SECONDS / 60
+        );
+        // Check builds run after eval; start with a fresh memory limit instead
+        // of inheriting any concurrency throttling from eval-apart.
+        let build_side = memory::side();
+        let siblings = Siblings::default();
+        schedule::run(
+            targets,
+            &build_side,
+            |t, go_on| {
+                let res = self.alone_among(&t.drv, roots, &siblings, go_on)?;
+                if matches!(res, Alone::Passed) {
+                    println!("{} built: it passes", t.drv);
+                }
+                Ok(res)
+            },
+            |t, log, slot| self.caught(t, log, slot),
+            || siblings.stop(),
+        )
+    }
+}
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn negative() -> Result<bool> {
     let mut n = Negative {
         work: Work::new("negative")?,
@@ -541,20 +627,7 @@ pub fn negative() -> Result<bool> {
     names.dedup();
     fs::create_dir(work.join("roots"))?;
     let side = memory::side();
-    // Every check on the base, then every check on the negative tree: a
-    // check's two weigh the same, so side by side a big one would be twice.
-    let tasks: Vec<_> = ["base", "negative"]
-        .into_iter()
-        .flat_map(|at| names.iter().enumerate().map(move |(i, name)| (i, name, at)))
-        .collect();
-    let evals = memory::parallel(&tasks, side, |(i, name, at), slot| {
-        n.evaluate_in(
-            slot,
-            &work.join(at),
-            &nix_string(name),
-            &format!("{i}.{at}"),
-        )
-    });
+    let evals = whole::evaluations(&n, &names, &side)?;
     let mut targets = Vec::new();
     let mut caught = false;
     // Without the names nothing passed there, so only a catch counts.
@@ -590,8 +663,8 @@ pub fn negative() -> Result<bool> {
                 base: bv,
             };
             if caught
-                || (!names_broken && !n.removal_breaks(Some(&t))?)
-                || n.fails_restored(&t, &[])?
+                || (!names_broken && !n.removal_breaks(Some(&t), None)?)
+                || n.fails_restored(&t, &[], None)?
             {
                 caught = true;
             } else {
@@ -614,26 +687,10 @@ pub fn negative() -> Result<bool> {
         }
     }
     let roots = work.join("roots");
-    if !targets.is_empty() {
-        println!(
-            "each check builds on its own, once what it's built from has: for {} minutes at most",
-            CHECK_SECONDS / 60
-        );
-    }
-    let built = memory::parallel(&targets, side, |t, _| n.alone(&t.drv, &roots));
-    for (t, b) in targets.iter().zip(built) {
-        match b.map_err(|e| err(e.to_string()))? {
-            Alone::Passed => println!("{} built: it passes", t.drv),
-            Alone::Unsure => unsure = true,
-            Alone::Failed(log) => {
-                // One catch is the result, and each costs more builds.
-                if caught || n.caught(t, &log)? {
-                    caught = true;
-                } else {
-                    unsure = true;
-                }
-            }
-        }
+    if !caught && !targets.is_empty() {
+        let (built_caught, built_unsure) = n.build_targets(&mut targets, &roots)?;
+        caught |= built_caught;
+        unsure |= built_unsure;
     }
     if !caught && unsure {
         return Ok(false);
@@ -643,7 +700,13 @@ pub fn negative() -> Result<bool> {
         return n.found("fail", Some(&tree));
     }
     let when = n.when.clone();
-    coverage(&mut n, &targets, &added, (&fork, &head, &tree, &when), side)?;
+    coverage::coverage(
+        &mut n,
+        &targets,
+        &added,
+        (&fork, &head, &tree, &when),
+        &side,
+    )?;
     if !n.unrun.is_empty() || !n.skipped.is_empty() {
         if !n.unrun.is_empty() {
             println!(
@@ -667,149 +730,6 @@ pub fn negative() -> Result<bool> {
         );
         n.found("pass", Some(&tree))
     }
-}
-fn coverage(
-    n: &mut Negative,
-    targets: &[Target],
-    added: &[String],
-    revision: (&str, &str, &str, &str),
-    side: usize,
-) -> Result<()> {
-    let (fork, head, tree, when) = revision;
-    let work = n.work.0.clone();
-    let qs = targets
-        .iter()
-        .map(|t| t.q.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let apply = format!(
-        "o: map (n: (o.checks.{}.${{n}} or {{ }}).testFiles or null) [ {qs} ]",
-        n.system
-    );
-    let o = output(cmd(
-        "nix",
-        &[
-            "eval",
-            "--no-update-lock-file",
-            "--option",
-            "eval-cache",
-            "false",
-            "--log-format",
-            "internal-json",
-            "--json",
-            &format!("{}#.", s(&work.join("base"))),
-            "--apply",
-            &apply,
-        ],
-    ))?;
-    if !o.status.success() {
-        classify::errors(&o.stderr);
-        return Err(err(
-            "which tests the checks run doesn't evaluate on the base, so it can't tell",
-        ));
-    }
-    let all_runs: Vec<serde_json::Value> = serde_json::from_slice(&o.stdout)?;
-    let mut covered = Vec::new();
-    let mut undeclared = Vec::new();
-    for (k, t) in targets.iter().enumerate() {
-        // Preserve the JSON type: the string "null" is invalid metadata,
-        // not an absent declaration.
-        let runs = all_runs.get(k).unwrap_or(&serde_json::Value::Null);
-        let Some(globs) = parse_test_files(runs) else {
-            undeclared.push(k);
-            continue;
-        };
-        let Ok(globs) = globs else {
-            return Err(err(format!(
-                "{}'s testFiles isn't a list of paths from the repo's root, so it can't tell",
-                t.drv
-            )));
-        };
-        let globs: Vec<_> = globs.iter().map(|v| format!(":(glob){v}")).collect();
-        let refs: Vec<_> = globs.iter().map(String::as_str).collect();
-        if !refs.is_empty() {
-            covered.extend(diff(fork, head, true, &refs)?);
-        }
-    }
-    if !undeclared.is_empty() {
-        fs::create_dir(work.join("one"))?;
-        for (j, f) in added.iter().enumerate() {
-            let index = work.join(format!("one/{j}.index"));
-            checked(index_git(&index, &["read-tree", tree]))?;
-            // What the fork had at f: a file, nothing, or a directory the
-            // PR made a file of (#1426), put back file by file.
-            let was = nul(&checked(git(&[
-                "--literal-pathspecs",
-                "ls-tree",
-                "-r",
-                "-z",
-                "--format=%(objectmode),%(objectname),%(path)",
-                fork,
-                "--",
-                f,
-            ]))?)?;
-            checked(index_git(
-                &index,
-                &["update-index", "--force-remove", "--", f],
-            ))?;
-            for at in &was {
-                checked(index_git(
-                    &index,
-                    &["update-index", "--add", "--cacheinfo", at],
-                ))?;
-            }
-            let one = string(index_git(&index, &["write-tree"]))?;
-            let one = negative_commit(&one, fork, head, when, ", but one")?;
-            let dir = work.join(format!("one/{j}"));
-            fs::create_dir(&dir)?;
-            checkout(&one, &dir.join("negative"))?;
-            std::os::unix::fs::symlink(work.join("negative"), dir.join("base"))?;
-        }
-        let tasks: Vec<_> = (0..added.len())
-            .flat_map(|j| undeclared.iter().map(move |k| (j, *k)))
-            .collect();
-        let evals = memory::parallel(&tasks, side, |(j, k), slot| {
-            n.evaluate_in(
-                slot,
-                &work.join(format!("one/{j}/negative")),
-                &targets[*k].q,
-                &format!("one-{j}-{k}"),
-            )
-        });
-        for j in 0..added.len() {
-            for (at, k) in undeclared.iter().enumerate() {
-                let o=evals[j*undeclared.len()+at].as_ref().map_err(|e|err(format!("check {}'s evaluation without {} left nothing to read, so it can't tell: {e}",targets[*k].name,added[j])))?;
-                if !o.status.success() {
-                    println!(
-                        "check {} doesn't evaluate without {}:",
-                        targets[*k].name, added[j]
-                    );
-                    classify::errors(&o.stderr);
-                    let dir = work.join(format!("one/{j}"));
-                    n.failed_there(
-                        o,
-                        &dir.join("negative"),
-                        &dir.join("base"),
-                        Some(&targets[*k].q),
-                    )?;
-                    covered.push(added[j].clone());
-                    break;
-                }
-                if value(o) != targets[*k].drv {
-                    covered.push(added[j].clone());
-                    break;
-                }
-            }
-        }
-    }
-    n.unrun = added
-        .iter()
-        .filter(|f| !covered.contains(f))
-        .cloned()
-        .collect();
-    n.unrun.sort();
-    n.unrun.dedup();
-    Ok(())
 }
 /// Every `.path` under `.inputs` in `nix flake archive --dry-run --json`.
 fn input_paths(json: &[u8]) -> Result<Vec<String>> {
@@ -842,32 +762,6 @@ fn input_paths(json: &[u8]) -> Result<Vec<String>> {
     }
     Ok(out)
 }
-/// Parses a check's `testFiles` metadata: `None` when absent (`null`),
-/// `Some(Ok(paths))` when a valid list of repo-relative globs, or `Some(Err)`
-/// on malformed metadata.
-fn parse_test_files(v: &serde_json::Value) -> Option<Result<Vec<String>>> {
-    if v.is_null() {
-        return None;
-    }
-    let Some(arr) = v.as_array() else {
-        return Some(Err(err("not an array")));
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(s) = item.as_str() else {
-            return Some(Err(err("not a string")));
-        };
-        if s.is_empty()
-            || s.starts_with([':', '/'])
-            || s.chars().any(char::is_control)
-            || s.split('/').any(|part| part == "..")
-        {
-            return Some(Err(err("invalid testFiles glob")));
-        }
-        out.push(s.to_owned());
-    }
-    Some(Ok(out))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,24 +782,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_test_files_preserves_null_and_rejects_bad_paths() {
-        assert!(parse_test_files(&serde_json::Value::Null).is_none());
+    fn non_vm_checks_are_ordered_ahead_of_vm_tests() {
+        let mut drvs = [
+            "/nix/store/aaa-vm-test-run-z.drv",
+            "/nix/store/bbb-crates-rust-clippy.drv",
+            "/nix/store/ccc-vm-test-run-a.drv",
+            "/nix/store/ddd-crates-rust-test.drv",
+        ];
+        drvs.sort_by_key(|d| is_vm_test(d));
         assert_eq!(
-            parse_test_files(&serde_json::json!(["tests/**", "foo/bar.rs"]))
-                .unwrap()
-                .unwrap(),
-            ["tests/**", "foo/bar.rs"]
+            drvs,
+            [
+                "/nix/store/bbb-crates-rust-clippy.drv",
+                "/nix/store/ddd-crates-rust-test.drv",
+                "/nix/store/aaa-vm-test-run-z.drv",
+                "/nix/store/ccc-vm-test-run-a.drv",
+            ]
         );
-        for bad in [
-            serde_json::json!("null"),
-            serde_json::json!([""]),
-            serde_json::json!([":(glob)tests/**"]),
-            serde_json::json!(["/etc/passwd"]),
-            serde_json::json!(["../outside"]),
-            serde_json::json!(["a\nb"]),
-            serde_json::json!([123]),
-        ] {
-            assert!(parse_test_files(&bad).unwrap().is_err(), "{bad}");
-        }
     }
 }

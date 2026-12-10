@@ -17,7 +17,7 @@
 # new there: the base can't tell a new directory of fixtures from a crate.
 # A root package, or one holding others, has Cargo's own target
 # directories too.
-# Only builtins: the negative run's tests (crates/burrow-workflows) import it.
+# Only builtins: the negative run's tests (crates/burrow-flake-check/tests/workflows) import it.
 { root, prefix, packages, include }:
 let
   inherit (builtins) any attrNames concatMap elem readDir stringLength substring;

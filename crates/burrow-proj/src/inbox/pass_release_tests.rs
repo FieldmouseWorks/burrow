@@ -1,18 +1,19 @@
 //! A parked handoff is released by the inbox pass that holds the lock it
 //! would otherwise wait for (#1009): passes run back to back, so a release
 //! that only ever tries for that lock almost never gets it.
-use super::resumption::{Permit, Wait};
+use super::resumption::Permit;
 use super::sorting_tests::Box;
 use crate::held::Held;
 use crate::inbox::record::files;
 use crate::job::Job;
+use crate::wait::{Kind, Rule, Wait};
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 
 /// Two drained workers, "waiting" and "active", with "active" holding the
 /// one drain slot while the `active` file is there. Returns the file
 /// systemd-run touches when a turn launches.
-fn drained_pair(fixture: &mut Box) -> PathBuf {
+pub(super) fn drained_pair(fixture: &mut Box) -> PathBuf {
     fixture.cfg.inbox.as_mut().unwrap().wake = fixture.path("wake.json");
     fixture.cfg.kick.clear();
     fixture.cfg.notify = None;
@@ -26,9 +27,13 @@ fn drained_pair(fixture: &mut Box) -> PathBuf {
     );
     let launched = fixture.path("launched");
     fixture.cfg.tools.systemd_run = fixture.path("systemd-run");
+    // A turn's launch (`_exec`), not the policy booking a pass of its own.
     burrow_test::executable(
         &fixture.cfg.tools.systemd_run,
-        format!("#!/bin/sh\ntouch '{}'\n", launched.display()),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *' _exec '*) touch '{}';; esac\n",
+            launched.display()
+        ),
     );
     for id in ["waiting", "active"] {
         fixture.job_ending(id, "done", Some("await"), "kept");
@@ -42,7 +47,7 @@ fn drained_pair(fixture: &mut Box) -> PathBuf {
     launched
 }
 
-fn wake_lock(fixture: &Box) -> File {
+pub(super) fn wake_lock(fixture: &Box) -> File {
     OpenOptions::new()
         .append(true)
         .create(true)
@@ -77,8 +82,8 @@ fn a_pass_holding_the_lock_throughout_releases_a_parked_drained_turn() {
     assert!(crate::policy::parked(&job));
     assert!(!launched.exists());
     assert_eq!(
-        crate::policy::waits_for(&job).as_deref(),
-        Some(Wait::Pass.says())
+        crate::policy::waits_for(&job),
+        Some(Wait::Slot(Kind::Inbox))
     );
     assert!(
         row(&job).contains("[waiting for the inbox pass]"),
@@ -127,8 +132,8 @@ fn a_parked_job_its_repository_is_then_denied_says_so_and_keeps_its_place() {
     let job = Job::new(&fixture.cfg, "waiting");
     crate::turn::start(&fixture.cfg, job.id, "the await changed", true).unwrap();
     assert_eq!(
-        crate::policy::waits_for(&job).as_deref(),
-        Some(Wait::Drain.says())
+        crate::policy::waits_for(&job),
+        Some(Wait::Slot(Kind::Drain))
     );
     let park = |job: &Job| -> crate::policy::Park {
         serde_json::from_slice(&fs::read(crate::policy::path(job, "park")).unwrap()).unwrap()
@@ -145,7 +150,7 @@ fn a_parked_job_its_repository_is_then_denied_says_so_and_keeps_its_place() {
     crate::policy::reconcile(&fixture.cfg).unwrap();
     assert!(!launched.exists());
     let after = park(&job);
-    assert_eq!(after.wait.as_deref(), Some(crate::policy::DENIED));
+    assert_eq!(after.wait(), Wait::Policy(Rule::Paused));
     assert_eq!(
         (&after.state, &after.turn, after.first, after.at),
         (&before.state, &before.turn, before.first, before.at)
@@ -155,7 +160,7 @@ fn a_parked_job_its_repository_is_then_denied_says_so_and_keeps_its_place() {
         order
     );
     assert!(
-        row(&job).contains("[waiting for its repository to be allowed]"),
+        row(&job).contains("[waiting for its repository's pause to lift]"),
         "{}",
         row(&job)
     );
@@ -180,8 +185,8 @@ fn a_reason_refresh_never_brings_back_a_park_a_stop_removed() {
     let stopping = job.lock().unwrap();
     crate::policy::reconcile(&fixture.cfg).unwrap();
     assert_eq!(
-        crate::policy::waits_for(&job).as_deref(),
-        Some(Wait::Drain.says()),
+        crate::policy::waits_for(&job),
+        Some(Wait::Slot(Kind::Drain)),
         "the refresh waits for the stop rather than race it"
     );
     crate::policy::cancel(&job).unwrap();
@@ -212,6 +217,6 @@ fn only_the_locked_refresh_rewrites_a_parks_reason() {
     let before = fs::read(crate::policy::path(&job, "park")).unwrap();
     // The denial path's unlocked mark of a park it found already made, for
     // the same turn, leaves it exactly as it is.
-    crate::policy::mark(&job, "queued", true, Some(crate::policy::DENIED)).unwrap();
+    crate::policy::mark(&job, "queued", true, Wait::Policy(Rule::Allowed)).unwrap();
     assert_eq!(fs::read(crate::policy::path(&job, "park")).unwrap(), before);
 }

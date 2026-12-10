@@ -64,105 +64,37 @@ let
   # config names the flow's configs (`flow`), and those name the plugin.
   etcConfig = "burrow/autoland-judge-plugin.json";
 
-  claudeJudgePlugin = import ../engines/anthropic/plugin.nix {
-    inherit (inputs) self;
-    inherit pkgs lib;
-    mode = "claude";
-    judgeMode = true;
-    program = lib.getExe' config.burrow.claude.package "claude";
+  lookEnginesLib = import ./look-engines.nix;
+  lookEngines = lookEnginesLib.mk {
+    inherit
+      inputs
+      config
+      lib
+      pkgs
+      package
+      configFile
+      state
+      ;
+    claudeTokenFile = cfg.claudeTokenFile;
+    claudeHosts = cfg.hosts;
+    engines = cfg.engines;
+    timeoutMinutes = cfg.timeoutMinutes;
+    serviceName = producer;
+    lookUnitPrefix = look;
+    credentialPrefix = "judge-login";
+    userPrefix = "judge";
+    antigravityVariant = "judge";
+    lookDescription = "A judge producer's";
+    bindsToService = false;
   };
-
-  agCfg = config.burrow.engines.antigravity or { enable = false; };
-  agBinary =
-    if (agCfg.binary or null) != null then
-      agCfg.binary
-    else if (agCfg.package or null) != null then
-      lib.getExe agCfg.package
-    else
-      null;
-  defaultAgJudgeSettingsFile = pkgs.writeText "burrow-antigravity-judge-settings.json" (
-    builtins.toJSON {
-      toolPermission = "always-proceed";
-      permissions = {
-        deny = [
-          "command(systemctl)"
-          "command(sudo systemctl)"
-        ];
-      };
-    }
-  );
-  agJudgeConfig = pkgs.writeText "burrow-engine-antigravity-judge.json" (
-    builtins.toJSON {
-      binary = agBinary;
-      models = [ ];
-      credential_env = agCfg.credentialEnv or "BURROW_ANTIGRAVITY_CREDENTIAL";
-      target_credential_env = agCfg.targetCredentialEnv or null;
-      credential_mode = agCfg.credentialMode or "home-file";
-      credential_home_path =
-        agCfg.credentialHomePath or ".gemini/antigravity-cli/antigravity-oauth-token";
-      settings_file =
-        if (agCfg.settingsFile or null) != null then
-          agCfg.settingsFile
-        else
-          defaultAgJudgeSettingsFile;
-      # Headless judge runs disable slash commands (`--mode plan` is ignored
-      # with a warning when slash commands are disabled and falls back to
-      # `request-review`, which aborts the turn on the first tool call).
-      # The look systemd unit itself provides OS-level isolation (`DynamicUser`,
-      # `PrivateNetwork`, read-only checkout, no Nix daemon), so Antigravity's
-      # nested `--sandbox` (which cannot resolve NixOS `bash` on PATH) is off.
-      mode = null;
-      dangerously_skip_permissions = false;
-      sandbox = false;
-      disable_slash_commands = true;
-      output_format = "stream-json";
-      deadline_secs = cfg.timeoutMinutes * 60;
-      network = true;
-    }
-  );
-  agPluginBin = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-engine-antigravity;
-  agJudgePlugin =
-    pkgs.runCommand "burrow-engine-antigravity-judge"
-      {
-        nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-        meta.mainProgram = "burrow-engine-antigravity-judge";
-        passthru.config = agJudgeConfig;
-      }
-      ''
-        makeBinaryWrapper ${lib.getExe' agPluginBin "burrow-engine-antigravity"} \
-          $out/bin/burrow-engine-antigravity-judge \
-          --set BURROW_ANTIGRAVITY_CONFIG ${agJudgeConfig}
-      '';
-
-  wiredEngines =
-    lib.optionalAttrs (cfg.claudeTokenFile != null) {
-      claude = {
-        plugin = claudeJudgePlugin;
-        credentialFile = cfg.claudeTokenFile;
-        credentialEnv = "CLAUDE_CODE_OAUTH_TOKEN";
-        hosts = cfg.hosts;
-      };
-    }
-    //
-      lib.optionalAttrs
-        ((agCfg.enable or false) && (agCfg.credentialFile or null) != null && agBinary != null)
-        {
-          antigravity = {
-            plugin = agJudgePlugin;
-            credentialFile = agCfg.credentialFile;
-            credentialEnv = agCfg.credentialEnv;
-            hosts = agCfg.hosts;
-          };
-        };
-  allEngines = wiredEngines // cfg.engines;
-  validEngineName = name: builtins.match "[a-z0-9][a-z0-9-]*" name != null;
-  renderedEngines = lib.mapAttrs (name: eng: {
-    plugin = lib.getExe eng.plugin;
-    unit = "${look}-${name}";
-    credential = "judge-login-${name}";
-    credential_env = eng.credentialEnv;
-    hosts = eng.hosts;
-  }) allEngines;
+  inherit (lookEngines)
+    antigravityPlugin
+    allEngines
+    validEngineName
+    renderedEngines
+    lookUnitNames
+    lookServices
+    ;
 in
 {
   options.burrow.autoland.plugins.judge = {
@@ -261,28 +193,10 @@ in
         (when `burrow.engines.antigravity.enable` and `credentialFile` are set)
         are wired automatically.
       '';
-      type = lib.types.attrsOf (
-        lib.types.submodule {
-          options = {
-            plugin = lib.mkOption {
-              type = lib.types.package;
-              description = "Conary v5 `job` plugin package configured for read-only judge looks.";
-            };
-            credentialFile = lib.mkOption {
-              type = lib.types.str;
-              description = "Root-readable isolated login credential file loaded into the look unit.";
-            };
-            credentialEnv = lib.mkOption {
-              type = lib.types.str;
-              description = "Environment variable name under which the plugin reads its login.";
-            };
-            hosts = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              description = "Egress host allowlist on port 443 (exact hosts or leading `*.` wildcards).";
-            };
-          };
-        }
-      );
+      type = lookEnginesLib.engineOptionType {
+        inherit lib;
+        label = "judge";
+      };
     };
 
     timeoutMinutes = lib.mkOption {
@@ -290,6 +204,17 @@ in
       default = autoland.jobTimeoutMinutes;
       defaultText = lib.literalExpression "config.burrow.autoland.jobTimeoutMinutes";
       description = "How long a look may run before it's stopped and judges nothing.";
+    };
+
+    parallel = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = ''
+        Maximum concurrent judge looks across repositories, further bounded by
+        `burrow.proj.maxJobs` and active `proj` slots under S3 admission while
+        keeping each look in its own `DynamicUser` + per-engine credential unit
+        (`burrow#1186`).
+      '';
     };
 
     app = lib.mkOption {
@@ -313,6 +238,8 @@ in
       default = {
         inherit socket;
         inherit (flow) controller;
+        # Below its layer the producer refuses every request.
+        pipeline = config.burrow.pipeline.file;
         inherit (cfg) producer role;
         credential = "judge-key";
         seal = "judge-seal";
@@ -333,6 +260,28 @@ in
         # The build unit's own /var/tmp (PrivateTmp, which DynamicUser
         # brings), gone when the unit is: a build's clone and its home.
         trees = "/var/tmp";
+        # Route offline judge builds through burrow-heavy slot admission so no
+        # judge build runs unslotted.
+        heavy =
+          if config.burrow.cpu.enable then
+            [
+              "${config.burrow.tools.heavy}/bin/heavy"
+              "--"
+            ]
+          else
+            null;
+        meters = lib.attrByPath [ "burrow" "proj" "meters" ] null config;
+        usage_holds =
+          if lib.attrByPath [ "burrow" "proj" "enable" ] false config then
+            lib.attrByPath [ "burrow" "proj" "jobsDir" ] null config
+          else
+            null;
+        inherit (cfg) parallel;
+        max_jobs =
+          if lib.attrByPath [ "burrow" "proj" "enable" ] false config then
+            lib.attrByPath [ "burrow" "proj" "maxJobs" ] cfg.parallel config
+          else
+            cfg.parallel;
       };
       description = "What the plugin, the producer and its looks read.";
     };
@@ -351,7 +300,7 @@ in
       type = lib.types.package;
       readOnly = true;
       internal = true;
-      default = agJudgePlugin;
+      default = antigravityPlugin;
       description = "The wrapped Antigravity plugin package wired for judge looks.";
     };
   };
@@ -390,11 +339,29 @@ in
     };
 
     # Its mirrors and its looks' folders, for each look's user, in its
-    # group, to read the one that's its own.
-    systemd.tmpfiles.rules = [ "d ${state} 0750 ${producer} ${producer} -" ];
+    # group, to read the one that's its own. When proj is enabled, pre-create
+    # its slot lock files (owned by burrow.user, world-readable 0644) so
+    # autoland-judge can take read-only `flock(LOCK_EX)` reservations on them
+    # without ever writing into burrow.user's jobs directory.
+    systemd.tmpfiles.rules = [
+      "d ${state} 0750 ${producer} ${producer} -"
+    ]
+    ++ lib.optionals (lib.attrByPath [ "burrow" "proj" "enable" ] false config) (
+      let
+        projUser = config.burrow.user;
+        projGroup = config.users.users.${projUser}.group;
+        jobsDir = config.burrow.proj.jobsDir;
+        maxJobs = config.burrow.proj.maxJobs;
+      in
+      [ "d ${jobsDir}/.slots 0755 ${projUser} ${projGroup} -" ]
+      ++ map (i: "f ${jobsDir}/.slots/${toString i} 0644 ${projUser} ${projGroup} -") (
+        lib.range 1 maxJobs
+      )
+    );
 
     systemd.services = {
       ${producer} = {
+        burrow.pipeline.layer = "review";
         description = "Conary's judge producer: the flow's judgments, sealed and signed";
         wantedBy = [ "multi-user.target" ];
         # After the flow's configs are rendered, which it reads at each
@@ -413,9 +380,9 @@ in
             "judge-seal:${cfg.sealFile}"
           ];
           UMask = "0027";
-          # A restart drops its requests, whose plugins see their connections
-          # close, and stops their looks; what a crash left is finished at
-          # its start.
+          # On a deploy restart, the producer drains cleanly and leaves live
+          # look and build units running to re-adopt on startup; lowering the
+          # pipeline layer still stops every unit via pipeline-review.target.
           Restart = "on-failure";
         };
       };
@@ -424,9 +391,8 @@ in
       # exit, kept until the producer stops it, is how it came out
       # (crates/burrow-judge, build.rs).
       "${build}@" = {
+        burrow.pipeline.layer = "review";
         description = "A judge producer's build %i, of a head no CI reported on";
-        bindsTo = [ "${producer}.service" ];
-        after = [ "${producer}.service" ];
         # Anything but 0 or 1 is no outcome: the unit fails, and goes.
         unitConfig.CollectMode = "inactive-or-failed";
         restartIfChanged = false;
@@ -476,58 +442,14 @@ in
         };
       };
     }
-    // lib.mapAttrs' (
-      name: eng:
-      # One judgment's look for a single engine: its own template unit so
-      # systemd loads only this engine's login credential into the unit.
-      lib.nameValuePair "${look}-${name}@" {
-        description = "A judge producer's ${name} look %i";
-        # Its producer, which alone reads what it answers: a look outliving it
-        # is no one's.
-        bindsTo = [ "${producer}.service" ];
-        after = [ "${producer}.service" ];
-        unitConfig.CollectMode = "inactive-or-failed";
-        # A switch leaves a look be: its producer stops it.
-        restartIfChanged = false;
-        path = lib.optionals (name == "antigravity") [ pkgs.bash ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          # A user of its own, named for the look, and the producer's group,
-          # for its look's folder, the only part of the producer's state it
-          # sees. Other users' processes it doesn't see.
-          DynamicUser = true;
-          User = "judge-%i";
-          ProtectProc = "invisible";
-          ProtectHome = true;
-          SupplementaryGroups = [ producer ];
-          # Nothing of burrow's state but its folder, nothing of the
-          # projects', and none of the machine's settings for Claude (its
-          # managed settings and CLAUDE.md, which are for authoring).
-          TemporaryFileSystem = [
-            "${stateDir}:ro"
-            "/etc/claude-code:ro"
-          ]
-          ++ [ "${config.burrow.projectsDir}:ro" ];
-          BindPaths = [ "${state}/looks/%i" ];
-          # No network of its own: its one way out is its folder's gate, and
-          # no Nix daemon whose fetches would be a way out.
-          PrivateNetwork = true;
-          InaccessiblePaths = [ "-/nix/var/nix/daemon-socket" ];
-          LoadCredential = [ "judge-login-${name}:${eng.credentialFile}" ];
-          ExecStart = "${lib.getExe package} look ${configFile} %i";
-          TimeoutStartSec = cfg.timeoutMinutes * 60;
-          UMask = "0077";
-        };
-      }
-    ) allEngines;
+    // lookServices;
 
     # The producer starts and stops its looks' and builds' units, and
     # nothing else.
     security.polkit.enable = true;
     security.polkit.extraConfig =
       let
-        allowedUnits = map (name: "${look}-${name}") (lib.attrNames allEngines) ++ [ build ];
+        allowedUnits = lookUnitNames ++ [ build ];
       in
       ''
         polkit.addRule(function(action, subject) {

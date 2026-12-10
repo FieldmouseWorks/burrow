@@ -1,6 +1,6 @@
 # HOST-notify: how the machine tells its owner something they must know, as
 # one GitHub issue per problem (GitHub's app puts it on their phone), closed by
-# itself when the problem clears (crates/burrow-notify). With no repo, notices
+# itself when the problem clears (crates/burrow-health). With no repo, notices
 # go to the journal only. The trial boots and the update pipeline use it.
 inputs:
 { config, lib, pkgs, ... }:
@@ -23,7 +23,7 @@ let
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
     meta.mainProgram = name;
   } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-notify}/bin/burrow-notify \
+    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-health}/bin/burrow-notify \
       $out/bin/${name} --add-flags ${notifyConfig} \
       --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.systemd config.burrow.github.machineGh ]}
   '';

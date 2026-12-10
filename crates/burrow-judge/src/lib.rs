@@ -24,12 +24,18 @@
 //! judge's place. A head no CI reported on is built first, in units of
 //! their own as burrow-proof's worker runs a proof ([`build`]), and the
 //! look judges what came of it.
+pub mod admission;
 pub mod brief;
 pub mod build;
 pub mod discussion;
-pub mod egress;
+pub use burrow_producer::egress;
+pub mod inflight;
 pub mod look;
+mod look_adopt;
+mod look_layout;
 pub mod producer;
+pub mod reviewer;
+mod vacate;
 pub mod worker;
 
 use conary_core::plugin::{Answer, Capabilities, Identity, Judgment, Kind, Sandbox, Task};
@@ -64,6 +70,9 @@ pub struct Config {
     /// The flow's controller user, the one account that may ask the
     /// producer.
     pub controller: String,
+    /// The pipeline switch (modules/pipeline.nix): each request reads the
+    /// level, and one below the producer's layer is refused.
+    pub pipeline: PathBuf,
     /// The producer's name, as the machine's producers file has it, and
     /// the systemd credentials its signing key and its seal key come as.
     pub producer: String,
@@ -108,6 +117,28 @@ pub struct Config {
     /// build's clone and home go, in its unit.
     pub build: String,
     pub trees: PathBuf,
+    /// Heavy slot wrapper command (`heavy --`) for `autoland-judge-build@`
+    /// runs so no judge build runs unslotted when `burrow.cpu.enable` is on.
+    #[serde(default)]
+    pub heavy: Option<Vec<String>>,
+    /// Optional directory holding per-engine usage meter snapshots.
+    #[serde(default)]
+    pub meters: Option<PathBuf>,
+    /// Optional `proj` jobs directory holding `.usage-holds.json` / `.slots/`
+    /// for shared S3 usage-hold and concurrency admission.
+    #[serde(default)]
+    pub usage_holds: Option<PathBuf>,
+    /// Maximum concurrent judge looks across repositories.
+    #[serde(default = "default_parallel")]
+    pub parallel: usize,
+    /// Machine-wide S3 model-session cap (`burrow.proj.maxJobs` when proj is
+    /// enabled); defaults to `parallel` when omitted.
+    #[serde(default)]
+    pub max_jobs: Option<usize>,
+}
+
+fn default_parallel() -> usize {
+    2
 }
 
 impl Config {
@@ -116,18 +147,22 @@ impl Config {
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// What a build's worker reads of it: burrow-proof's, with no Nix, no
-    /// heavy slot and no network, as a build runs a program, offline, and
-    /// nothing else.
+    /// What a build's worker reads of it: burrow-proof's, with no Nix and no
+    /// network, routed through the machine's heavy slot admission when configured.
     pub fn bench(&self) -> burrow_proof::plugin::Bench<'_> {
         burrow_proof::plugin::Bench {
             state: &self.state,
             git: &self.git,
             nix: None,
-            heavy: None,
+            heavy: self.heavy.as_deref(),
             trees: &self.trees,
             offline: true,
         }
+    }
+
+    /// Effective S3 model-session limit shared with `proj`.
+    pub fn effective_max_jobs(&self) -> usize {
+        self.max_jobs.unwrap_or(self.parallel).max(1)
     }
 
     /// A repo's flow configuration, read now.
@@ -204,18 +239,6 @@ pub(crate) fn id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether `repo` is OWNER/NAME.
-pub(crate) fn named(repo: &str) -> bool {
-    let plain = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    };
-    repo.split_once('/')
-        .is_some_and(|(owner, name)| plain(owner) && plain(name))
-}
-
 /// What a judge request names, held to its form: a repo, a PR, a full
 /// head, a fresh look, a reason and a context. Either side refuses a
 /// request that isn't one.
@@ -238,7 +261,7 @@ pub(crate) fn held(request: &conary_core::plugin::Request) -> Result<(), String>
     else {
         return Err("the judge judges alone".into());
     };
-    if !named(repo) || *pr == 0 || !id(head) {
+    if !burrow_github::repo_name(repo) || *pr == 0 || !id(head) {
         return Err("a judgment names its repo, its PR and its head's full id".into());
     }
     let basis = conary_github::flow::Basis {

@@ -38,6 +38,17 @@ pub fn client(path: &Path, words: &[String]) -> Result<(), String> {
     print!("{}", exchange(path, words)?);
     Ok(())
 }
+
+/// Host-side `proj probe QUESTION...` using the host's configured probe and
+/// shared per-job budget accounting.
+pub fn host_client(cfg: &Config, words: &[String]) -> Result<(), String> {
+    if words.is_empty() {
+        return Err("usage: proj probe QUESTION...".into());
+    }
+    let text = answer_raw(cfg, &words.join(" "))?;
+    print!("{text}");
+    Ok(())
+}
 fn exchange(path: &Path, words: &[String]) -> Result<String, String> {
     result(&request(path, words.join(" ").as_bytes(), 65536)?)
 }
@@ -122,32 +133,40 @@ fn guest_exchange(path: &Path, words: &[String]) -> Result<String, String> {
     }
 }
 
+fn answer_raw(cfg: &Config, question: &str) -> Result<String, String> {
+    let mut probe = cfg
+        .probe
+        .clone()
+        .ok_or("the host has no probe configured")?;
+    probe.proj = Some(cfg.me.clone());
+    let q = burrow_probe::query::Query::parse(question)?;
+    let uid = fs::read_to_string("/proc/self/status")
+        .map_err(|e| e.to_string())?
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Uid:")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or("no host uid")?;
+    let now = crate::now();
+    let machine = burrow_probe::answer::Machine {
+        cfg: &probe,
+        root: "/".into(),
+        now,
+        uid,
+        run: &burrow_probe::answer::Commands,
+    };
+    let out = machine.answer(&q)?;
+    if let burrow_probe::query::Query::Usage { since, .. } = &q {
+        let jobs = crate::budget::probe::render_jobs_section(cfg, since.at(now), now);
+        return Ok(crate::budget::probe::splice_into_usage_answer(out, &jobs));
+    }
+    Ok(out)
+}
+
 fn answer(cfg: &Config, question: &str) -> String {
-    let answer = (|| {
-        let mut probe = cfg
-            .probe
-            .clone()
-            .ok_or("the host has no probe configured")?;
-        probe.proj = Some(cfg.me.clone());
-        let q = burrow_probe::query::Query::parse(question)?;
-        let uid = fs::read_to_string("/proc/self/status")
-            .map_err(|e| e.to_string())?
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("Uid:")
-                    .and_then(|s| s.split_whitespace().next())
-                    .and_then(|s| s.parse().ok())
-            })
-            .ok_or("no host uid")?;
-        let machine = burrow_probe::answer::Machine {
-            cfg: &probe,
-            root: "/".into(),
-            now: crate::now(),
-            uid,
-            run: &burrow_probe::answer::Commands,
-        };
-        machine.answer(&q)
-    })();
+    let answer = answer_raw(cfg, question);
     // Errors can contain journal or command output too.
     let clean = |s: String| {
         let scrubbed = burrow_probe::scrub::scrub(&s);

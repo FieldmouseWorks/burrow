@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 pub mod api;
 pub mod claude;
 pub mod command;
+pub mod guard;
 pub mod limit;
 pub mod plugin;
 pub mod stream;
+pub mod usage_reset;
 
 /// Which Anthropic authentication mode Claude Code runs under.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

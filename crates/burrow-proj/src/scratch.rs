@@ -14,10 +14,49 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::job::Job;
+
+pub mod notice;
+pub mod sweep;
+
+pub use notice::notice;
+pub use sweep::{Sweep, sweep};
+
+/// What proj renames a finished job's scratch to start with: the name the path
+/// unit watches (modules/proj/scratch.nix reads this line for its glob).
+pub const GONE: &str = ".gone-";
+
+/// What an entry the sweep couldn't remove is renamed to start with: out of
+/// the watched name, tried again on each later sweep.
+pub const STUCK: &str = ".stuck-";
+
+/// Linux `NAME_MAX`: every path component `burrow-scratch` constructs fits
+/// within it so renames never fail with `ENAMETOOLONG`.
+pub const NAME_MAX: usize = 255;
+
+/// A name to set job `id`'s scratch aside under, one no other clear takes:
+/// two at once can't take each other's, and one set aside earlier that the
+/// sweep hasn't reached yet (or couldn't remove) never stands in the way.
+pub fn aside(id: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = SET_ASIDE.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!("-{}-{now}-{n}", std::process::id());
+    let max_id = NAME_MAX.saturating_sub(GONE.len() + suffix.len());
+    let mut end = max_id.min(id.len());
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{GONE}{}{suffix}", &id[..end])
+}
+
+/// How many this process has set aside.
+static SET_ASIDE: AtomicU64 = AtomicU64::new(0);
 
 /// Packfile count above which a repo's common git dir gets a serialized
 /// geometric repack when a finished job's worktrees are pruned.
@@ -42,7 +81,10 @@ pub fn dir(cfg: &Config, id: &str) -> PathBuf {
 /// comes next) keeps its scratch: what it awaits, or a reply, resumes it there.
 /// A reply to a job that was over finds its scratch made afresh, empty.
 pub fn over(job: &Job) -> bool {
-    if crate::policy::parked(job) || crate::policy::path(job, "restoring").exists() {
+    if crate::policy::parked(job)
+        || crate::policy::path(job, "restoring").exists()
+        || crate::budget::is_capped(job)
+    {
         return false;
     }
     // A question whose authority can't be read is still a question.
@@ -79,7 +121,7 @@ pub fn clear(cfg: &Config, id: &str) {
     }
     let scratch = dir(cfg, id);
     let repos = worktree_repos(cfg, &scratch);
-    let gone = cfg.scratch.join("jobs").join(burrow_scratch::aside(id));
+    let gone = cfg.scratch.join("jobs").join(aside(id));
     if fs::rename(&scratch, &gone).is_err() {
         return;
     }

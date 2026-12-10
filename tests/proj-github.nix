@@ -404,11 +404,17 @@ import ./proj/test.nix { inherit self pkgs; } "proj-github" ''
 
   with subtest("the stuck issue's job waits in no line, and one already waiting in it leaves it once the label comes"):
       machine.succeed("su - dev -c 'git -C /data/dev/src/uk init -q && git -C /data/dev/src/uk remote add origin https://github.com/o/u'")
+      # Every slot full: the two ordinary turns in the general slots first,
+      # then the pipeline turn in its own. Started together, the pipeline
+      # turn could look before an ordinary one was in line and take the
+      # lowest free slot, a general one (pick.rs), leaving that ordinary
+      # turn only the pipeline's slot, which it can't take.
       ua = proj('run web "sleep 600"')
       ub = proj('run web "sleep 600"')
-      uq = proj('run --pipeline web "sleep 600"')
-      for j in (ua, ub, uq):
+      for j in (ua, ub):
           machine.wait_until_succeeds(f"su - dev -c 'proj state {j}' | grep -x running", timeout=120)
+      uq = proj('run --pipeline --key github/uq --join web "sleep 600"')
+      machine.wait_until_succeeds(f"su - dev -c 'proj state {uq}' | grep -x running", timeout=120)
       def inbox_jobs():
           listed = machine.succeed("su - dev -c 'proj-inbox status'").splitlines()
           return dict(line.split()[0::2] for line in listed if line.startswith("o/u#"))
@@ -434,10 +440,9 @@ import ./proj/test.nix { inherit self pkgs; } "proj-github" ''
       w = waits()[waiting]
       assert w["unstick"] is True and w["phase"] == "turn 1 is waiting for the --unstick slot, which another --unstick turn holds", w
       # A turn begun before the switch that brought proj unstick writes the
-      # job's waits without it, as it takes a slot, waits inside its run or
+      # job's entry without it, as it takes a slot, waits inside its run or
       # ends: every pass tells the watchdog again.
-      machine.succeed(f"cd /data/dev/jobs && ${pkgs.jq}/bin/jq -c 'del(.unstick)' .waits/{waiting} >/tmp/w && cp /tmp/w .waits/{waiting}"
-                      f" && ${pkgs.jq}/bin/jq -c --arg id {waiting} 'del(.items[$id].unstick)' .waits.json >/tmp/w && cp /tmp/w .waits.json")
+      machine.succeed(f"cd /data/dev/jobs && ${pkgs.jq}/bin/jq -c --arg id {waiting} 'del(.items[$id].unstick)' .waits.json >/tmp/w && cp /tmp/w .waits.json")
       assert "unstick" not in waits()[waiting], waits()[waiting]
       machine.succeed("su - dev -c 'proj-inbox o/u'")
       assert waits()[waiting]["unstick"] is True, waits()[waiting]

@@ -8,12 +8,6 @@ let
       {
         burrow.proj.inbox = {
           enable = true;
-          authors = [
-            {
-              login = "octocat";
-              id = 1;
-            }
-          ];
         };
         burrow.proj.engines.door = {
           enable = true;
@@ -24,6 +18,32 @@ let
       }
     ];
   };
+  customSkip = self.nixosConfigurations.example.extendModules {
+    modules = [
+      {
+        burrow.proj.inbox.enable = true;
+        burrow.probe.label = "my-probe";
+        burrow.ledger.door.label = "my-undo";
+        burrow.proj.engines.door = {
+          enable = true;
+          repo = "sam/homelab";
+          label = "my-engines";
+        };
+        burrow.settings.door = {
+          enable = true;
+          repo = "sam/homelab";
+          label = "my-settings";
+        };
+      }
+    ];
+  };
+  # burrow.autoland.flaky.label is read-only: "flaky" is the fixed cross-repo
+  # CI protocol label owned by burrow-flake-check and .github/actions/flaky.
+  overriddenFlaky = builtins.tryEval (
+    (self.nixosConfigurations.example.extendModules {
+      modules = [ { burrow.autoland.flaky.label = "my-flaky"; } ];
+    }).config.burrow.autoland.flaky.label
+  );
   excludesMachinery =
     authors:
     builtins.all (author: author.id != inbox.config.burrow.github.machineApp.accountId) authors;
@@ -70,7 +90,7 @@ let
     modules = [ { burrow.proj.plugins.claude-api = pkgs.hello; } ];
   };
   refused = builtins.filter (a: !a.assertion) replaced.config.assertions;
-  injected = inbox.config.burrow.proj.inbox.authors ++ [
+  injected = inbox.config.burrow.authors ++ [
     {
       login = "renamed-machinery";
       id = inbox.config.burrow.github.machineApp.accountId;
@@ -87,8 +107,21 @@ assert inbox.config.burrow.events.handlers.engines.repos == [ "sam/homelab" ];
 assert builtins.elem "proj-config" inbox.config.burrow.updates.requiredHealth;
 assert builtins.elem "switch-engines" inbox.config.burrow.proj.inbox.triage.skip;
 assert builtins.elem "custom" inbox.config.burrow.proj.inbox.triage.skip;
+assert builtins.elem "flaky" inbox.config.burrow.proj.inbox.triage.skip;
+assert !overriddenFlaky.success;
+assert builtins.all (l: builtins.elem l customSkip.config.burrow.proj.inbox.triage.skip) [
+  "my-probe"
+  "my-undo"
+  "flaky"
+  "my-engines"
+  "my-settings"
+];
+assert builtins.all (l: !(builtins.elem l customSkip.config.burrow.proj.inbox.triage.skip)) [
+  "probe"
+  "undo"
+];
 assert inbox.config.burrow.proj.inbox.planning;
-assert excludesMachinery inbox.config.burrow.proj.inbox.authors;
+assert excludesMachinery inbox.config.burrow.authors;
 assert !(excludesMachinery injected);
 assert builtins.elem "pull_request" inbox.config.burrow.events.handlers.proj-inbox.events;
 # An issue's event tells the inbox's pass that issue alone, in burrow-events'
@@ -119,6 +152,11 @@ pkgs.runCommand "proj-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   fi
   jq -e '(.plugins.antigravity | endswith("/bin/burrow-engine-antigravity-host")) and (.vmPlugins.antigravity.plugin | endswith("/bin/burrow-engine-antigravity")) and (.vmPlugins.antigravity.capabilities | index("workspace") != null)' "$conf" >/dev/null \
     || { echo "proj.json did not wire dual-mode antigravity host + vm plugins cleanly: $(jq '{plugins, vmPlugins}' "$conf")"; exit 1; }
+  jq -e '.budgets.turnCostUsd == 3 and .budgets.jobCostUsd == 25 and .budgets.unavailableTelemetry == "estimate"' "$conf" >/dev/null \
+    || { echo "proj.json budgets defaults mismatch: $(jq .budgets "$conf")"; exit 1; }
+  # No engine's context window is cut off: proj.json names no context ceiling.
+  jq -e '.budgets | has("sessionContextTokens") | not' "$conf" >/dev/null \
+    || { echo "proj.json still sets a context-window cutoff: $(jq .budgets "$conf")"; exit 1; }
   got=$(${self.nixosConfigurations.example.config.burrow.tools.proj}/bin/proj state no-such-job)
   [ "$got" = failed ] || { echo "proj state said: $got"; exit 1; }
   got=$(${inbox.config.burrow.tools.proj-inbox}/bin/proj-inbox status)
@@ -126,5 +164,8 @@ pkgs.runCommand "proj-config-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   # check-config also holds the sandbox controller proj pauses and
   # releases VM jobs with to a program it can run (#711).
   ${self.nixosConfigurations.example.config.burrow.tools.proj}/bin/proj check-config
+  customConf=$(sed -n 's/.*export PROJ_CONFIG=\([^ ]*\) .*/\1/p' ${customSkip.config.burrow.tools.proj}/bin/proj | head -n 1)
+  jq -e '(.inbox.triage.skip | sort) == ["flaky", "my-engines", "my-probe", "my-settings", "my-undo"]' "$customConf" >/dev/null \
+    || { echo "custom triage skip labels did not flow into proj.json: $(jq -c .inbox.triage.skip "$customConf")"; exit 1; }
   touch $out
 ''

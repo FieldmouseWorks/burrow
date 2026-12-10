@@ -92,6 +92,7 @@ fn the_view_and_the_pass_agree_on_a_finished_planners_slot_and_asking_changes_no
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn each_stage_an_issue_can_be_in_derives_to_its_record() {
     let check =
         |b: &Box, n: u64, given: Option<serde_json::Value>, stage: Stage, wait: Option<Wait>| {
@@ -675,7 +676,13 @@ fn a_jobs_question_and_park_are_what_its_issue_waits_on() {
     fs::write(crate::ask::host_path(&w, "question-needs-owner"), "1\n").unwrap();
 
     // Parked by the policy: its own park, not its repo's pause.
-    crate::policy::mark(&w, "done", false, Some("a free claude slot")).unwrap();
+    crate::policy::mark(
+        &w,
+        "done",
+        false,
+        crate::wait::Wait::Slot(crate::wait::Kind::Drain),
+    )
+    .unwrap();
     let jr = crate::record::derive(&w);
     assert_eq!(jr.stage, crate::record::Stage::Parked, "{jr:?}");
     fs::remove_file(crate::ask::host_path(&w, "question-needs-owner")).unwrap();
@@ -683,7 +690,7 @@ fn a_jobs_question_and_park_are_what_its_issue_waits_on() {
     fs::remove_file(b.cfg.jobs.join("j1/1.end")).unwrap();
     let r = b.pass().look().record("sam/box", "7", None);
     assert!(
-        matches!(&r.wait, Some(Wait::Policy { job, ends }) if job == "j1" && ends.contains("a free claude slot")),
+        matches!(&r.wait, Some(Wait::Policy { job, ends }) if job == "j1" && ends.contains("a drain slot")),
         "{r:?}"
     );
 
@@ -691,11 +698,17 @@ fn a_jobs_question_and_park_are_what_its_issue_waits_on() {
     fs::remove_file(crate::ask::host_path(&job, "question-needs-owner")).unwrap();
     fs::remove_file(crate::ask::host_path(&job, "question")).unwrap();
     fs::remove_file(b.cfg.jobs.join("s3/1.end")).unwrap();
-    crate::policy::mark(&job, "done", false, Some("a free claude slot")).unwrap();
+    crate::policy::mark(
+        &job,
+        "done",
+        false,
+        crate::wait::Wait::Slot(crate::wait::Kind::Drain),
+    )
+    .unwrap();
     let r = b.pass().look().record("sam/box", "3", None);
     assert_eq!(r.stage, Stage::Sorting);
     assert!(
-        matches!(&r.wait, Some(Wait::Policy { job, ends }) if job == "s3" && ends.contains("a free claude slot")),
+        matches!(&r.wait, Some(Wait::Policy { job, ends }) if job == "s3" && ends.contains("a drain slot")),
         "{r:?}"
     );
 }

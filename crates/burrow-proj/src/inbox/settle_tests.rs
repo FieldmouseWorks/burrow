@@ -308,13 +308,13 @@ fn a_late_end_never_settles_the_job_that_replaced_it() {
 /// Policy releases s1's parked turn `turn`, from `state`: its restoration is
 /// prepared, and not yet accepted by an `_exec`.
 fn restoring(job: &Job, state: &str, turn: &str) {
-    let rec = crate::policy::Park {
-        state: state.into(),
-        turn: turn.into(),
-        first: false,
-        at: 0,
-        wait: None,
-    };
+    let rec = crate::policy::Park::new(
+        state,
+        turn,
+        false,
+        0,
+        crate::wait::Wait::Policy(crate::wait::Rule::Allowed),
+    );
     fs::write(
         crate::policy::path(job, "restoring"),
         serde_json::to_string(&rec).unwrap(),

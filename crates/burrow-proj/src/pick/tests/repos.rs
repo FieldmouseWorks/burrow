@@ -7,13 +7,19 @@ use std::process::Command;
 
 use super::super::{Classes, demoted, github_repo, pipeline_project};
 use super::{Class, Config, case, config};
+use crate::job::Job;
+
+fn job_at<'a>(cfg: &'a Config, dir: &'a Path) -> Job<'a> {
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    Job::new(cfg, id)
+}
 
 fn class(cfg: &Config, dir: &Path, given: Class) -> Class {
-    Classes::default().class(cfg, dir, given)
+    Classes::default().class(&job_at(cfg, dir), given).unwrap()
 }
 
 fn place(cfg: &Config, name: &str, dir: &Path) -> (Class, String) {
-    Classes::default().place(cfg, name, dir)
+    Classes::default().place(name, &job_at(cfg, dir)).unwrap()
 }
 
 /// Clones and jobs in a scratch dir.
@@ -84,7 +90,7 @@ fn plc(cfg: &Config, name: &str, dir: &Path, want: Class, renamed: &str) {
 
 fn dem(cfg: &Config, dir: &Path, want: &str) {
     assert_eq!(
-        demoted(cfg, dir).unwrap_or_default(),
+        demoted(&job_at(cfg, dir)).unwrap_or_default(),
         want,
         "demoted {}",
         dir.display()
@@ -97,9 +103,11 @@ fn dem(cfg: &Config, dir: &Path, want: &str) {
 // it to its project's cap and off the pipeline's slots: one repo's PRs can't
 // fill the machine.
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn pipeline_repos() {
     let mut cfg = config();
     let t = Scratch::new();
+    cfg.jobs = t.path("jobs");
     for (name, url) in [
         ("https", "https://github.com/sam/burrow.git"),
         ("slash", "https://github.com/sam/burrow/"),
@@ -189,7 +197,7 @@ fn pipeline_repos() {
     // And proj says so of the ones it demotes, by the repo the origin names
     // and never the origin itself, which can hold a token; and of no other.
     for j in [&tk, &f] {
-        let got = demoted(&cfg, j).unwrap_or_default();
+        let got = demoted(&job_at(&cfg, j)).unwrap_or_default();
         assert!(
             !got.to_lowercase().contains("secret"),
             "demoted shows the origin's token: {got}"
@@ -237,6 +245,7 @@ fn pipeline_repos() {
 fn the_flake() {
     let mut cfg = config();
     let t = Scratch::new();
+    cfg.jobs = t.path("jobs");
     t.clone("homelab", "https://github.com/sam/homelab");
     t.clone("psiv", "https://github.com/sam/psiv");
     std::os::unix::fs::symlink("homelab", t.path("flake-link")).unwrap();
@@ -300,4 +309,24 @@ fn the_flake() {
         cfg.flake = flake.into();
         cls(&cfg, &e, Class::Normal, Class::Steward);
     }
+}
+
+#[test]
+fn unreadable_schedule_or_request_returns_error_from_class_and_place() {
+    let t = Scratch::new();
+    let mut cfg = config();
+    cfg.jobs = t.path("jobs");
+    t.job("p", true, Some(&t.at("proj")));
+    let job = Job::new(&cfg, "p");
+    crate::ask::ensure(&job).unwrap();
+
+    fs::write(crate::ask::host_path(&job, "schedule"), "{not json").unwrap();
+    assert!(Classes::default().class(&job, Class::Normal).is_err());
+    assert!(Classes::default().place("0-100-p", &job).is_err());
+
+    fs::remove_file(crate::ask::host_path(&job, "schedule")).unwrap();
+    crate::job::Schedule::load(&job).unwrap();
+    fs::write(crate::ask::host_path(&job, "request"), "{not json").unwrap();
+    assert!(Classes::default().class(&job, Class::Normal).is_err());
+    assert!(Classes::default().place("0-100-p", &job).is_err());
 }

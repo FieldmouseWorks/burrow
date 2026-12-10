@@ -3,22 +3,26 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::process::Command;
-use std::thread::sleep;
 use std::time::{Duration, SystemTime};
-
-use rustix::process::{Pid, Signal, kill_process};
 
 use crate::config::Config;
 use crate::engine::{self, LONG, NEXT, RefusalKind, SpawnError, answer, is_error};
 use crate::job::{Job, kick};
 use crate::pick::{Class, demoted};
-use crate::question::Answer;
 use crate::record::{JobFile, Marker, TurnFile, TurnMarker, deadline};
 use crate::waits::{rewatch, rewatch_later};
-use crate::{Fail, filled, nanos, now, now_nanos, read, scratch, slot, systemd, usage};
-use watch::Run;
+use crate::{Fail, filled, nanos, now, now_nanos, read, scratch, slot, usage};
+use watch::{Run, oom_kills, reap};
+
+mod start;
+pub use start::start;
+#[cfg(test)]
+pub(crate) use start::write_prompt;
+pub(crate) use start::{
+    NotStarted, initialize_deadline, launch, start_admitted, start_answer, start_closed,
+    start_default, start_if_admitted,
+};
 
 /// What a run killed for memory before it answered is told in the next.
 const KILLED: &str = "Your last run was killed for memory before you answered, and everything it had running went with it. Carry on from where you left off: see what had already finished before you run anything again.";
@@ -42,257 +46,19 @@ fn turn_refused(job: &Job, n: &str, text: &str, outcome: &dyn Fn(&str)) -> Fail 
 /// what it was refused saying and the turn's prompt.
 pub(crate) const SPENT: &str = "Your last run was refused before it finished: Claude was out of usage, and every Claude job waited until it was back. It's back now. Carry on from where you left off: see what had already finished before you run anything again. What it said, and what you were asked this turn:";
 
-/// Start the job's next turn with this prompt, ahead of the line or not.
-/// Fails, saying why, when it can't: the job is then as it was.
-pub fn start(cfg: &Config, id: &str, msg: &str, first: bool) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Update, None)
-}
-
-/// News that what the job awaited closed: that settles a reversible open
-/// question ([`Answer::Closed`]), whose receipt carries `what` as its cause.
-pub(crate) fn start_closed(cfg: &Config, id: &str, msg: &str, what: String) -> Result<(), String> {
-    start_with(cfg, id, msg, false, Answer::Closed(what), None)
-}
-
-/// An explicit operator or authorized human issue reply answers the question.
-pub(crate) fn start_answer(cfg: &Config, id: &str, msg: &str, first: bool) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Person, None)
-}
-
-/// The deadline's reversible default answers the question: the launch's
-/// receipt carries that as the question's cause.
-pub(crate) fn start_default(
-    cfg: &Config,
-    id: &str,
-    msg: &str,
-    capacity: &crate::inbox::resumption::Resume,
-) -> Result<(), String> {
-    start_with(cfg, id, msg, false, Answer::Deadline, Some(capacity))
-}
-
-/// Restoration already owns the serialized inbox admission permit.
-pub(crate) fn start_admitted(
-    cfg: &Config,
-    id: &str,
-    msg: &str,
-    first: bool,
-    permit: &crate::inbox::resumption::Resume,
-) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Update, Some(permit))
-}
-
-/// A failed write may leave a truncated file. Never leave that prompt in
-/// the live history, even when the caller cannot publish the new turn.
-pub(crate) fn write_prompt(path: &Path, message: &str) -> std::io::Result<()> {
-    if let Err(e) = crate::state_reads::write(path, format!("{message}\n")) {
-        let _ = crate::state_reads::remove(path);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn start_with(
-    cfg: &Config,
-    id: &str,
-    msg: &str,
-    first: bool,
-    answer: Answer,
-    permit: Option<&crate::inbox::resumption::Resume>,
-) -> Result<(), String> {
-    let job = Job::new(cfg, id);
-    crate::inbox::enrollment::admit(&job)?;
-    crate::planning::admit(&job)?;
-    let unit = job.unit();
-    if job
-        .turns()
-        .is_some_and(|n| crate::record::transferring(&job, &n))
-    {
-        return Err(format!(
-            "proj: {id}'s retained retry is being transferred; try again"
-        ));
-    }
-    // The last turn reads as ended once it has written its outcome, but its
-    // unit is there until it's over, and no unit starts under that name
-    // until it's gone; its _ended (telling the watchdog, kicking proj-watch,
-    // which can start this turn) is queued as it goes, and runs after. Both
-    // waited out, for a minute at most, before this turn is written, so
-    // _ended only ever reads the turn it ends as the latest.
-    for i in 1..=120 {
-        systemd::reset_failed(cfg, &unit);
-        if systemd::show(cfg, &unit, "LoadState") != "loaded" && !job.end_pending() {
-            break;
-        }
-        if i == 120 {
-            return Err(format!(
-                "proj: {id}'s last turn is still ending, so its next can't start yet"
-            ));
-        }
-        sleep(Duration::from_millis(500));
-    }
-    // The last turn's answers are kept before the next rewrites them (its
-    // end may not have run, or failed): no turn starts on a capture that
-    // failed.
-    // A job from before each turn kept its own files has its last turn's
-    // moved into place before the next turn's prompt makes them look older.
-    job.adopt();
-    job.capture()
-        .map_err(|e| format!("proj: {id}'s last turn's answers aren't kept yet: {e}"))?;
-    let last: u64 = match job.turns() {
-        None => 0,
-        Some(t) => t
-            .parse()
-            .map_err(|_| format!("proj: {id}'s turns isn't a number: {t}"))?,
-    };
-    job.quarantine_unstarted(last)
-        .map_err(|e| format!("proj: quarantine unstarted turns: {e}"))?;
-    let question = crate::question::Resume::prepare_as(&job, answer)?;
-    let msg = question.prompt(msg);
-    let n = last + 1;
-    // The last turn's waits are the new turn's to clear (exec), so a turn
-    // that can't start, or a start killed partway, leaves the job as it was.
-    let prompt = job.prompt(&n.to_string());
-    let couldnt = || format!("proj: turn {n} of {id} couldn't start");
-    let undo = || {
-        if n == 1 {
-            let _ = crate::record::mark(&job, Marker::Turns).remove();
-        } else {
-            let _ = job.set_turns(n - 1);
-        }
-        let _ = crate::state_reads::remove(&prompt);
-    };
-    if let Err(e) = write_prompt(&prompt, &msg) {
-        // write can leave a truncated or partial prompt even on failure.
-        undo();
-        return Err(format!("proj: {}: {e}", prompt.display()));
-    }
-    let acquired;
-    let capacity = if let Some(permit) = permit {
-        permit
-    } else {
-        match crate::inbox::resumption::admission(cfg, &job) {
-            Ok(gate) => {
-                acquired = gate;
-                &acquired
-            }
-            Err(error) => {
-                undo();
-                return Err(error);
-            }
-        }
-    };
-    if job.set_turns(n).is_err() {
-        undo();
-        return Err(couldnt());
-    }
-    // Claude is what goes first when memory runs out, not whatever it's
-    // next to. Past its own cap the kernel kills the job's biggest process
-    // (a build or an evaluation it ran, as a rule) and the turn carries on,
-    // told the command was killed: systemd's default OOMPolicy would stop
-    // the whole turn. Its end is a unit of its own, however the turn ends:
-    // what kills the turn's whole cgroup (systemd-oomd does) would take an
-    // ExecStopPost with it. The name is doubled up on its backslashes, which
-    // systemd-run reads as escapes.
-    let _ = fs::write(
-        job.turn_file(&n.to_string(), TurnFile::Priority),
-        if first { "first" } else { "normal" },
-    );
-    // What it parks waiting for: None, not parked; Some(None), behind an
-    // earlier park of the job, whose wait it keeps.
-    let wait = if crate::policy::denied(&job) {
-        Some(Some(crate::policy::DENIED))
-    } else if let crate::inbox::resumption::Resume::Waiting(wait) = capacity {
-        Some(Some(wait.says()))
-    } else if crate::policy::parked(&job) {
-        Some(None)
-    } else {
-        None
-    };
-    let started = if let Some(wait) = wait {
-        crate::policy::mark(&job, "queued", first, wait)?;
-        true
-    } else {
-        launch(cfg, &job, first)
-    };
-    if !started {
-        undo();
-        return Err(couldnt());
-    }
-    // Accepted resumption owns the previous intent, including an error
-    // recovery. A failed launch above leaves it durable for another attempt.
-    let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
-    // systemd has accepted this turn. Reconciliation errors cannot turn it
-    // into a failed start: callers must consume its input exactly once.
-    let reconcile_pending = if let Err(e) = question.commit() {
-        eprintln!("proj: accepted turn {n} of {id}; question reconciliation pending: {e}");
-        true
-    } else {
-        false
-    };
-    if crate::ask::host_path(&job, "label").exists() {
-        crate::job::kick(cfg, ["proj-watch".into(), "autoland".into()]);
-    }
-    if reconcile_pending || crate::question::needs_watch(&job) {
-        kick(cfg, ["proj-watch".to_owned()]);
-    }
-    rewatch(cfg, &[id]);
-    crate::record::noted(&job, &format!("turn {n} started"));
-    Ok(())
-}
-
-pub(crate) fn launch(cfg: &Config, job: &Job, first: bool) -> bool {
-    let Ok(request) = crate::job::Request::load(job) else {
-        return false;
-    };
-    let end = job.end_unit();
-    let unit = job.unit();
-    let id = job.id;
-    let hook = end.replace('\\', "\\\\");
-    systemd::systemd_run(cfg)
-        .args(["--quiet", "--collect"])
-        .arg(format!("--unit={unit}"))
-        .arg(format!("--slice={}", cfg.slice))
-        .arg(format!("--property=MemoryMax={}", cfg.job_memory_max))
-        .arg("--property=OOMPolicy=continue")
-        .arg("--property=OOMScoreAdjust=500")
-        .arg(format!("--property=WorkingDirectory={}", request.project))
-        .arg(format!("--property=OnSuccess={hook}"))
-        .arg(format!("--property=OnFailure={hook}"))
-        .arg(&cfg.me)
-        .args(["_exec", id, if first { "first" } else { "normal" }])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-pub(crate) fn initialize_deadline(
-    job: &Job,
-    n: &str,
-    retry: Option<&crate::retry::Checkpoint>,
-    total: i64,
-) -> std::io::Result<()> {
-    if retry.is_none_or(|s| s.initial()) {
-        let gone = |removed: std::io::Result<()>| match removed {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-        gone(crate::record::mark_turn(job, n, TurnMarker::Deadline).remove())?;
-        gone(crate::record::mark_turn(job, n, TurnMarker::Wait).remove())?;
-        gone(crate::state_reads::remove(job.turn_file(n, TurnFile::Late)))?;
-        if total > 0 {
-            let taken = crate::record::slot_taken(job, n).unwrap_or_else(now_nanos);
-            crate::record::mark_turn(job, n, TurnMarker::Deadline)
-                .write(format!("{}\n", taken + total))?;
-        }
-    }
-    Ok(())
-}
-
 /// One turn of a job, inside its own systemd unit: `first` or `normal`, as
 /// it was started.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     let job = Job::new(cfg, id);
     let n = job
         .turns()
         .ok_or_else(|| Fail::new(1, format!("proj: {id} has no turn to run")))?;
+    // Started under a policy that has since denied it, after the pass the
+    // change woke had listed the units that were up: that pass missed it,
+    // so the next one is this turn's to wake (burrow#1693). It's parked
+    // (and stopped) before it can take a slot (slot::took_slot).
+    crate::policy::wake_if_denied(&job);
     // Serialize receipt acceptance with the launcher and watcher. The launcher
     // holds this lock through systemd-run, but never waits for _exec to finish.
     {
@@ -315,8 +81,10 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     // writes its own to await.next, and await only once it ends; how it says
     // it ends goes to end.next.
     if !crate::record::transferring(&job, &n) {
+        crate::budget::snapshot_prior_awaits(&job);
         crate::ask::clear_declaration(&job).map_err(|e| Fail::new(1, e))?;
         let _ = crate::record::mark(&job, Marker::Await).remove();
+        let _ = crate::record::mark(&job, Marker::AwaitNews).remove();
         let _ = crate::state_reads::remove(job.file(JobFile::AwaitNext));
     }
     if read(&job.file(JobFile::GithubPending)).is_some_and(|text| {
@@ -324,12 +92,31 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     }) {
         let _ = crate::state_reads::remove(job.file(JobFile::GithubPending));
     }
+    match crate::budget::cap_checked(&job) {
+        Ok(Some(cap)) => {
+            outcome(&format!("budget cap exceeded: {}", cap.breach.summary));
+            return Err(Fail::quiet(1));
+        }
+        Err(e) => {
+            let msg = format!("budget cap exceeded (budget-cap state unreadable: {e})");
+            outcome(&msg);
+            return Err(Fail::new(1, msg));
+        }
+        Ok(None) => {}
+    }
     let retry =
         crate::retry::Checkpoint::load(&job, &n).map_err(|e| Fail::new(1, e.to_string()))?;
     // What it was started as, never what the job wrote of itself since: its
     // published copy goes back to match before anything reads it.
     let request = match crate::job::Request::restore(&job) {
         Ok(r) => r,
+        Err(e) => {
+            outcome(&e);
+            return Err(Fail::quiet(1));
+        }
+    };
+    let schedule = match crate::job::Schedule::restore(&job) {
+        Ok(s) => s,
         Err(e) => {
             outcome(&e);
             return Err(Fail::quiet(1));
@@ -357,7 +144,8 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             return Err(Fail::quiet(1));
         }
     };
-    crate::retry::Identity::capture_choice(&job, &n, &choice).map_err(|e| Fail::new(1, e))?;
+    crate::turn::identity::Identity::capture_choice(&job, &n, &choice)
+        .map_err(|e| Fail::new(1, e))?;
     job.record_choice(&n, &choice)
         .map_err(|e| Fail::new(1, format!("couldn't record the turn's engine: {e}")))?;
     // As its App, or not at all ([`github_app`]). Its env, read now, is what
@@ -377,7 +165,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         }
     }
     // In the turn's journal too, where its wait would be looked into.
-    if let Some(why) = demoted(cfg, &job.dir) {
+    if let Some(why) = demoted(&job) {
         eprintln!("proj: {why}");
     }
     let given = if given == "first" {
@@ -388,7 +176,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     // Both initial waits and retained retries follow the deployed scheduler.
     // A retry checkpoint makes that handover resume this turn in place.
     let take = |hand_over: bool, engine: &str| {
-        slot::take_engine(cfg, id, &n, given, hand_over, engine)
+        slot::take_engine_with_unstick(cfg, id, &n, given, hand_over, engine, schedule.unstick)
             .map_err(|e| Fail::new(1, format!("proj: {e}")))
     };
     let mut held = Some(take(true, &choice.engine)?);
@@ -397,8 +185,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     choice = engine::choice(cfg, &job).map_err(|e| Fail::new(1, e))?;
     // It's at work now, which is news to what it was started to kick: a turn
     // can wait in line for hours, and the steward says which it is.
-    kick(cfg, lines(&job.file(JobFile::Kick)));
-    let limit = read(&job.file(JobFile::Timeout)).unwrap_or_else(|| cfg.timeout.clone());
+    kick(cfg, schedule.kick.clone());
+    let limit = schedule
+        .timeout
+        .clone()
+        .unwrap_or_else(|| cfg.timeout.clone());
     // One budget for the whole turn from the moment it took its slot,
     // however many runs it takes and the clearing up between them, to the
     // nanosecond; 0 is none. Its deadline is kept in N.deadline, which the
@@ -445,9 +236,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         crate::snapshot::stream::notify(cfg);
     }
     rewatch(cfg, &[id]);
-    let quiet = read(&job.file(JobFile::Idle))
+    let quiet = schedule
+        .idle
+        .as_deref()
         .filter(|i| !i.is_empty())
-        .and_then(|i| nanos(&i))
+        .and_then(nanos)
         .unwrap_or(0);
     let mut killed = 0;
     let mut session_reset = false;
@@ -497,7 +290,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                 })?;
             }
         }
-        kick(cfg, lines(&job.file(JobFile::Kick)));
+        kick(cfg, schedule.kick.clone());
         let state = crate::retry::Checkpoint::load(&job, &n)
             .map_err(|e| Fail::new(1, e.to_string()))?
             .ok_or_else(|| Fail::new(1, "retry checkpoint disappeared"))?;
@@ -517,7 +310,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         };
         let same_conv =
             engine::conversation_of(&next.engine) == engine::conversation_of(&from.engine);
-        crate::retry::Identity::reroute(&job, &n, &next).map_err(|e| Fail::new(1, e))?;
+        crate::turn::identity::Identity::reroute(&job, &n, &next).map_err(|e| Fail::new(1, e))?;
         job.record_choice(&n, &next)
             .map_err(|e| Fail::new(1, format!("couldn't record the turn's engine: {e}")))?;
         eprintln!(
@@ -526,6 +319,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         );
         Ok(Some((next, same_conv)))
     };
+    let mut budget_trigger: Option<crate::budget::CapTrigger> = None;
     let (last, mut rc) = loop {
         // Where this run's stream starts: an earlier run's answer isn't its.
         let from = fs::metadata(&stream).map_or(0, |m| m.len());
@@ -546,7 +340,20 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                 break (None, 1);
             }
         };
-        let (run, cut, ran) = match engine::spawn(
+        let run_budget_micros = match crate::budget::check_before_run(
+            cfg,
+            &job,
+            &n,
+            &choice.engine,
+            choice.model.clone(),
+        ) {
+            Ok(micros) => micros,
+            Err(trigger) => {
+                budget_trigger = Some(trigger);
+                break (None, 1);
+            }
+        };
+        let (run, cut, ran, live_trigger) = match engine::spawn_with_budget(
             cfg,
             &job,
             &n,
@@ -556,10 +363,11 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             must,
             &app_env,
             &choice,
+            run_budget_micros,
         ) {
             Ok(mut running) => {
                 let child = running.child.take().expect("plugin child spawned");
-                let (status, cut) = Run {
+                let (status, cut, live_trigger) = Run {
                     cfg,
                     job: &job,
                     n: &n,
@@ -567,9 +375,14 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     waitdir: &waitdir,
                     quiet,
                 }
-                .watch(child, from);
+                .watch(child, from, choice.model.as_deref());
                 drop(bridge);
-                (running.finish(status, cut, cfg, &job, &n, from), cut, true)
+                (
+                    running.finish(status, cut, cfg, &job, &n, from),
+                    cut,
+                    true,
+                    live_trigger,
+                )
             }
             // Refused before it started: nothing ran, and the route takes
             // the turn on as it does a run the plugin refused.
@@ -580,7 +393,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     refusal: Some(refusal),
                     rc: 1,
                 };
-                (run, false, false)
+                (run, false, false, None)
             }
             Err(SpawnError::Failed(e)) => {
                 drop(bridge);
@@ -590,6 +403,20 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         };
         let rc = run.rc;
         let last = run.last;
+        let native_budget = run
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.kind == RefusalKind::BudgetExhausted)
+            && !cfg.uses_credit_meter(&choice.engine);
+        let cap_trigger = live_trigger
+            .or_else(|| crate::budget::evaluate_after_run(cfg, &job, &n, native_budget));
+        if let Some(trigger) = cap_trigger {
+            budget_trigger = Some(trigger);
+            if let Some(a) = agent.as_deref() {
+                let _ = stopped("agent", a);
+            }
+            break (None, 1);
+        }
         let oomed = oom_kills() > ooms;
         let declaration_error = agent
             .as_deref()
@@ -638,7 +465,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     );
                     continue;
                 }
-                record_turn_usage(&job, &n, &choice, started);
+                crate::budget::record_turn_usage(&job, &n, &choice, started);
                 return Err(turn_refused(&job, &n, &refusal.reason, &outcome));
             }
             Some(refusal) if !refusal.kind.holds_the_engine() => {
@@ -689,12 +516,12 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
                     );
                     break (Some(answered), 0);
                 }
-                record_turn_usage(&job, &n, &choice, started);
+                crate::budget::record_turn_usage(&job, &n, &choice, started);
                 return Err(turn_refused(&job, &n, &refusal.reason, &outcome));
             }
             Some(refusal) => {
                 if refusal.kind == RefusalKind::LoginExpired && agent.is_some() {
-                    record_turn_usage(&job, &n, &choice, started);
+                    crate::budget::record_turn_usage(&job, &n, &choice, started);
                     let msg = usage::login::sandbox_message(&choice.engine);
                     let _ = crate::state_reads::write(
                         job.turn_file(&n, TurnFile::Result),
@@ -813,11 +640,16 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     };
     // Record normalized per-run usage/cost metadata at turn end so
     // `burrow-probe` and `burrow-dashboard` read one engine-agnostic format.
-    record_turn_usage(&job, &n, &choice, now());
+    crate::budget::record_turn_usage(&job, &n, &choice, now());
     // The turn ends as its last run did; its answer is every run's.
     let text = answer(&stream);
     if !text.is_empty() {
         let _ = crate::state_reads::write(job.turn_file(&n, TurnFile::Result), format!("{text}\n"));
+    }
+    match crate::budget::finalize_capped_turn(cfg, &job, &n, budget_trigger, &outcome) {
+        Ok(true) => return Err(Fail::quiet(1)),
+        Ok(false) => {}
+        Err(e) => return Err(Fail::new(1, e)),
     }
     if let Some(last) = last {
         rc = 0;
@@ -854,11 +686,14 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             // Swapped in whole, so _watch never reads half of it.
             let _ = crate::record::mark(&job, Marker::Await).write(&kept);
         }
+        if done && end == "done" {
+            crate::budget::clear_prior_awaits(&job);
+        }
         for f in [JobFile::AwaitNext, JobFile::EndNext] {
             let _ = crate::state_reads::remove(job.file(f));
         }
     } else if job.turn_file(&n, TurnFile::Quiet).exists() {
-        let idle = read(&job.file(JobFile::Idle)).unwrap_or_default();
+        let idle = schedule.idle.as_deref().unwrap_or_default();
         outcome(&format!("went quiet for {idle}"));
     } else if job.turn_file(&n, TurnFile::Late).exists() {
         outcome(&format!("timed out after {limit}"));
@@ -869,36 +704,6 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
     match rc {
         0 => Ok(()),
         rc => Err(Fail::quiet(u8::try_from(rc).unwrap_or(1))),
-    }
-}
-
-/// Write normalized per-run usage/cost metadata (`<N>.usage.json`) for this turn.
-fn record_turn_usage(job: &Job, n: &str, choice: &engine::Choice, fallback_started: i64) {
-    let Ok(turn_num) = n.parse::<u64>() else {
-        return;
-    };
-    let stream = job.turn_file(n, TurnFile::Jsonl);
-    if fs::metadata(&stream).map_or(true, |m| m.len() == 0) {
-        return;
-    }
-    match burrow_probe::usage_record::TurnUsage::from_job_turn(
-        &job.dir,
-        job.id,
-        turn_num,
-        &choice.engine,
-        choice.model.clone(),
-        fallback_started,
-    ) {
-        Ok(record) if !record.runs.is_empty() => {
-            if let Ok(json) = serde_json::to_string(&record) {
-                let _ = crate::state_reads::write(
-                    job.turn_file(n, TurnFile::Usage),
-                    format!("{json}\n"),
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("proj: couldn't record turn {n} normalized usage: {e}"),
     }
 }
 
@@ -936,60 +741,7 @@ fn stopped(agent: &str, id: &str) -> bool {
     ok
 }
 
-/// Everything in this process's unit but itself: what a run left behind, in
-/// whatever process group, TERM first, then KILL. False if any of it is
-/// still there after that.
-fn reap() -> bool {
-    let me = process::id();
-    let Some(cgroup) = cgroup() else {
-        return true;
-    };
-    let procs = cgroup.join("cgroup.procs");
-    let mut signals = vec![Some(Signal::TERM)];
-    signals.extend([None; 9]);
-    signals.push(Some(Signal::KILL));
-    signals.extend([None; 9]);
-    for sig in signals {
-        let others: Vec<Pid> = fs::read_to_string(&procs)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|p| p.trim().parse::<u32>().ok())
-            .filter(|&p| p != me)
-            .filter_map(|p| Pid::from_raw(p as i32))
-            .collect();
-        if others.is_empty() {
-            return true;
-        }
-        if let Some(sig) = sig {
-            for p in others {
-                let _ = kill_process(p, sig);
-            }
-        }
-        sleep(Duration::from_secs(1));
-    }
-    false
-}
-
-/// This process's unit's cgroup.
-fn cgroup() -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    Some(PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')))
-}
-
-/// How many of the unit's processes the kernel has killed for memory, past
-/// whichever cap: the job's own, its slice's or the machine's.
-fn oom_kills() -> u64 {
-    cgroup()
-        .and_then(|c| fs::read_to_string(c.join("memory.events")).ok())
-        .and_then(|events| {
-            events
-                .lines()
-                .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
-        })
-        .unwrap_or(0)
-}
-
+pub(crate) mod identity;
 mod watch;
 
 #[cfg(test)]

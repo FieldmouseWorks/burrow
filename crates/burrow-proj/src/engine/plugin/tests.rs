@@ -120,6 +120,7 @@ fn job_json(
 /// engine enum) negotiates `describe`, runs fresh and continued turns, emits
 /// normalized usage and `Next::Ask`, and persists its engine-scoped session.
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn third_party_conary_v5_plugin_runs_fresh_continue_usage_and_next_ask() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, project) = setup(&tmp);
@@ -350,6 +351,7 @@ fn plugin_rejects_mismatched_engine_identity_and_provenance() {
 /// are classified purely from plugin diagnostics, never provider text scraping;
 /// pre-start credit refusals leave `N.jsonl` untouched so retries keep prior answers.
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn structured_stderr_refusals_classify_without_provider_strings() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, project) = setup(&tmp);
@@ -514,6 +516,7 @@ exec "$@"
 /// guest's `proj` declares the next step, a stale declaration removed first;
 /// what the plugin declares there is what the host collects into the job.
 #[test]
+#[expect(clippy::too_many_lines, reason = "legacy test")]
 fn sandboxed_turn_runs_its_plugin_in_the_jobs_sandbox_with_the_turns_context() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, project) = setup(&tmp);
@@ -979,4 +982,46 @@ fn reported_usage_goes_into_a_streamed_result_that_carries_none() {
             "{stream}"
         );
     }
+}
+
+#[test]
+fn sandboxed_forwards_proj_max_budget_usd_only_when_positive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, project) = setup(&tmp);
+    let job = make_job(&cfg, &project, "job-vm-budget");
+    let plugin = Path::new("/run/current-system/sw/bin/burrow-engine-anthropic");
+
+    let args_for = |budget: Option<u64>| -> Vec<String> {
+        let mut cmd = Command::new("timeout");
+        launch::sandboxed(&mut cmd, &job, "1", "demo-4", false, plugin, budget);
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let with_cap = args_for(Some(3_000_000));
+    assert!(
+        with_cap.iter().any(|a| a == "PROJ_MAX_BUDGET_USD=3000000"),
+        "expected PROJ_MAX_BUDGET_USD=3000000 in guest env args: {with_cap:?}"
+    );
+    assert!(
+        with_cap.iter().any(|a| a == "PROJ_STREAM_EVENTS=1"),
+        "expected PROJ_STREAM_EVENTS=1 alongside budget: {with_cap:?}"
+    );
+
+    let without_cap = args_for(None);
+    assert!(
+        !without_cap
+            .iter()
+            .any(|a| a.starts_with("PROJ_MAX_BUDGET_USD=")),
+        "None budget must omit PROJ_MAX_BUDGET_USD: {without_cap:?}"
+    );
+
+    let zero_cap = args_for(Some(0));
+    assert!(
+        !zero_cap
+            .iter()
+            .any(|a| a.starts_with("PROJ_MAX_BUDGET_USD=")),
+        "zero budget must omit PROJ_MAX_BUDGET_USD: {zero_cap:?}"
+    );
 }

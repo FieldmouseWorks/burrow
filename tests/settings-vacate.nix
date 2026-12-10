@@ -26,8 +26,9 @@ let
 in pkgs.testers.runNixOSTest {
   name = "settings-vacate";
   nodes.machine = { config, lib, ... }: {
-    imports = [ self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; }) ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; }) ];
     burrow = {
+      authors = [ { login = "sam"; id = 1; } ];
       claude.package = engine "claude";
       cpu.enable = true;
       settings.allowed = [ "o/r" "o/web" ];
@@ -37,9 +38,10 @@ in pkgs.testers.runNixOSTest {
       };
       proj = {
         enable=true;
+        claude.enable=true;
         inherit gh;
         maxJobs=1; pipelineSlots=0; maxJobsPerProject=10; minFreeMemory=0;
-        inbox = { enable=true; planning=false; authors=[ { login = "sam"; id = 1; } ]; triage = { enable=true; drain="claude"; drainJobs=1; }; };
+        inbox = { enable=true; planning=false; triage = { enable=true; drain="claude"; drainJobs=1; }; };
       };
     };
     environment.systemPackages = [ pkgs.git pkgs.jq ];
@@ -60,7 +62,16 @@ in pkgs.testers.runNixOSTest {
     def dev(cmd):
         return machine.succeed("runuser -u dev -- bash -lc " + shlex.quote(cmd)).strip()
     with subtest("a busy policy reader does not hold either service startup"):
-        machine.succeed("systemctl stop burrow-settings-reconcile.timer burrow-settings-reconcile.path burrow-settings-reconcile.service")
+        # Reconcile runs on switch via multi-user.target, not a /run/current-system path watch.
+        paths = machine.succeed("systemctl show -P Paths burrow-settings-reconcile.path")
+        assert "/run/current-system" not in paths, paths
+        assert "multi-user.target" in machine.succeed("systemctl show -P WantedBy burrow-settings-reconcile.service").split()
+        # No clock runs it (burrow#1693): a settings change leaves a wake the
+        # pass removes, so one made as a pass ends starts the next.
+        assert "reconcile.wake" in paths, paths
+        machine.fail("systemctl cat burrow-settings-reconcile.timer")
+        assert "/data/dev/jobs/.policy-wake" in dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P Paths proj-policy.path")
+        machine.succeed("systemctl stop burrow-settings-reconcile.path burrow-settings-reconcile.service")
         dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop proj-policy.service")
         machine.succeed("install -d -o dev -g dev /data/dev/jobs")
         machine.succeed("systemd-run --unit=policy-lock --uid=dev -- ${pkgs.util-linux}/bin/flock /data/dev/jobs/.policy.lock ${pkgs.runtimeShell} -c '${pkgs.coreutils}/bin/touch /tmp/policy-locked; exec ${pkgs.coreutils}/bin/sleep infinity'")
@@ -78,7 +89,7 @@ in pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ActiveState proj-policy.service | grep -x inactive", timeout=30)
         machine.succeed("test $(systemctl show -P Result burrow-settings-reconcile.service) = success")
         assert dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P Result proj-policy.service") == "success"
-        machine.succeed("systemctl start burrow-settings-reconcile.path burrow-settings-reconcile.timer")
+        machine.succeed("systemctl start burrow-settings-reconcile.path")
     def state(j):
         return dev("proj state " + j)
     def eventually(j, expected):
@@ -100,27 +111,31 @@ in pkgs.testers.runNixOSTest {
       "repos/o/r/pulls/1/reviews":[], "repos/o/r/commits/a/check-runs":{"check_runs":[]},
       "repos/o/r/commits/a/status":{"state":"success","total_count":0}, "repos/o/r/issues/1/comments":[]
     }.items(): data(path,val)
-    baseopts="--owned --kick proj-inbox/o/r "
-    opts="--role testing "+baseopts
-    ask=dev("proj run "+opts+"ib fixture-ask")
+    # Work the machine starts, each start under a key of its own.
+    started=[0]
+    def baseopts():
+      started[0]+=1
+      return "--owned --kick proj-inbox/o/r --key vacate/"+str(started[0])+" --join "
+    def opts(): return "--role testing "+baseopts()
+    ask=dev("proj run "+opts()+"ib fixture-ask")
     eventually(ask,"done")
-    aw=dev("proj run "+opts+"ib fixture-await")
+    aw=dev("proj run "+opts()+"ib fixture-await")
     eventually(aw,"done")
     question=machine.succeed("cat /var/lib/burrow/proj-questions/"+ask+"/question")
     awaiting=machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")
-    run=dev("proj run "+opts+"ib hold")
+    run=dev("proj run "+opts()+"ib hold")
     eventually(run,"running")
-    queued=dev("proj run --first "+opts+"ib hold")
+    queued=dev("proj run --first "+opts()+"ib hold")
     eventually(queued,"queued")
     queued_turn=machine.succeed("cat /data/dev/jobs/"+queued+"/turns")
     # The other slot it can run in beside the one that's taken.
-    code=dev("proj run --unstick --role coding "+baseopts+"ib hold")
+    code=dev("proj run --unstick --role coding "+baseopts()+"ib hold")
     eventually(code,"running")
     for j in [run,code]: machine.wait_until_succeeds("test -s /data/dev/jobs/"+j+"/session")
     sessions={j:machine.succeed("cat /data/dev/jobs/"+j+"/session") for j in [run,code]}
     machine.succeed("install -d -o dev -g dev /var/lib/burrow/proj-inbox/o_r-20")
     dev("printf 'o/r#20\\n' >/var/lib/burrow/proj-inbox/o_r-20/drained; printf '%s\\n' "+code+" >/var/lib/burrow/proj-inbox/o_r-20/job")
-    permitted=dev("proj run --role testing --owned --kick proj-inbox/o/web web fixture-finish")
+    permitted=dev("proj run --role testing --owned --kick proj-inbox/o/web --key vacate/permitted --join web fixture-finish")
     eventually(permitted,"queued")
     dev("settings pause o/r")
     for j in [ask,aw,run,queued,code]: eventually(j,"parked")
@@ -157,5 +172,29 @@ in pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /data/dev/jobs/"+j+"/session")==sessions[j]
     assert dev("proj state "+ask)=="done" and "[asks]" in dev("proj status 100")
     assert machine.succeed("cat /data/dev/jobs/"+aw+"/await").split("\t")[0]==awaiting[0]
+    # A scope's end releases what it held with no clock but its own: the
+    # one-shot the pass books for it.
+    until=int(machine.succeed("date +%s"))+20
+    dev("settings pipeline "+str(until))
+    scoped=dev("proj run "+opts()+"ib fixture-finish")
+    eventually(scoped,"parked")
+    machine.succeed("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user list-timers --all --no-legend 'proj-policy-expiry-*' | grep -q proj-policy-expiry-"+str(until))
+    eventually(scoped,"done")
+    # Idle, at `jobs` and at `off`: nothing starts either policy unit, and
+    # no retry is booked (burrow#1693).
+    def starts():
+        system = machine.succeed("systemctl show -P ExecMainStartTimestampMonotonic burrow-settings-reconcile.service").strip()
+        user = dev("XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ExecMainStartTimestampMonotonic proj-policy.service")
+        return (system, user)
+    for level in ["jobs", "off"]:
+        if level == "off":
+            dev("settings pipeline off")
+        machine.wait_until_succeeds("test $(systemctl show -P ActiveState burrow-settings-reconcile.service) = inactive", timeout=30)
+        machine.wait_until_succeeds("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user show -P ActiveState proj-policy.service | grep -qx inactive", timeout=30)
+        machine.sleep(5)
+        before = starts()
+        machine.sleep(60)
+        assert starts() == before, (level, before, starts())
+        machine.fail("runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user list-timers --all --no-legend 'proj-policy-retry-*' | grep -q proj-policy-retry")
   '';
 }

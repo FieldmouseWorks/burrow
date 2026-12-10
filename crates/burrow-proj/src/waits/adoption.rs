@@ -107,25 +107,29 @@ fn local(cfg: &Config) -> io::Result<bool> {
         migration.save(&pending)?;
         complete = scanned;
     }
-    let mut ids: BTreeSet<String> = [".waits", HELD]
-        .iter()
-        .flat_map(|d| fs::read_dir(cfg.jobs.join(d)).into_iter().flatten())
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.') && !n.ends_with(".new"))
-        .collect();
+    // Every job the watchdog has now, paused or not, is looked at again:
+    // a pause lifted, or a release come, is in no other event.
+    let mut ids: BTreeSet<String> = to_look_at(cfg)?;
     if let Some(migration) = &migration {
         ids.extend(migration.found.iter().cloned());
     }
     // One systemd census for liveness; settled jobs need no per-job call.
     let up = crate::systemd::up(cfg, "proj-*.service");
-    ids.extend(
-        fs::read_dir(&cfg.jobs)
+    // The live jobs' index (crate::live), not every folder there ever was
+    // (burrow#1693): a job with a unit up or anything held is in it. Every
+    // folder only when systemd can't say what's up.
+    let scan: Vec<String> = match up.as_ref().map(|up| crate::live::candidates(cfg, up)) {
+        Some(Ok(live)) => live.into_iter().collect(),
+        _ => fs::read_dir(&cfg.jobs)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+    };
+    ids.extend(
+        scan.into_iter()
             .filter(|n| !n.starts_with('.') && live(cfg, n, up.as_ref())),
     );
     // Deployment may have changed while discovery was reading job state.
@@ -154,6 +158,8 @@ fn local(cfg: &Config) -> io::Result<bool> {
 /// A completed transaction leaves no eligibility to retain. An unfinished
 /// one keeps its old snapshots, and adds the next enabled interval's snapshot
 /// before scanning again, so neither interval loses unreadable legacy jobs.
+/// The next enabled interval's watch file is none written yet, until its
+/// first publication ([`PUBLISHED`]).
 pub(super) fn reset(cfg: &Config) -> io::Result<()> {
     let held = cfg.jobs.join(HELD);
     let adopted = held.join(ADOPTED);
@@ -171,10 +177,13 @@ pub(super) fn reset(cfg: &Config) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    match fs::remove_file(adopted) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    for gone in [adopted, held.join(PUBLISHED)] {
+        match fs::remove_file(gone) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
     }
+    Ok(())
 }
 
 /// Shared by discovery, completion and watchdog-disabled marker reset.
@@ -243,7 +252,11 @@ fn unheld(
         && !job.file(JobFile::Owned).try_exists()?
         && !crate::policy::path(&job, "park").try_exists()?
         && policies.iter().any(|policy| {
-            crate::policy::denied_by(&job, |repo| {
+            let level = policy.as_ref().map_or(
+                burrow_settings::pipeline::Level::Off,
+                burrow_settings::Snapshot::level,
+            );
+            crate::policy::denied_by(&job, level, |repo| {
                 policy
                     .as_ref()
                     .map(|s| s.decision(repo))

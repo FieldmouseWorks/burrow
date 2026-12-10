@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
-use burrow_grants::{Capability, Grants};
+use burrow_settings::grants::{Capability, Grants};
 use conary_core::plugin::{Task, fixtures};
 use serde::{Deserialize, Serialize};
 

@@ -37,6 +37,8 @@ const { platformScmImpls } = await import(`${dist}/modules/platform/scm.js`);
 const { setPlatformApi } = await import(`${dist}/modules/platform/index.js`);
 const { GithubDigestDatasource } = await import(`${dist}/modules/datasource/github-digest/index.js`);
 const { GitRefsDatasource } = await import(`${dist}/modules/datasource/git-refs/index.js`);
+const { NpmDatasource } = await import(`${dist}/modules/datasource/npm/index.js`);
+const { detectVulnerabilityAlerts } = await import(`${dist}/workers/repository/init/vulnerability.js`);
 
 const OLD = "1111111111111111111111111111111111111111";
 const NEW = "2222222222222222222222222222222222222222";
@@ -58,6 +60,14 @@ GitRefsDatasource.prototype.getReleases = async ({ packageName }) => git(package
   : null;
 GitRefsDatasource.prototype.getDigest = async ({ packageName }, value) =>
   git(packageName) && value === "main" ? NEW : null;
+NpmDatasource.prototype.getReleases = async ({ packageName }) => packageName === "lodash"
+  ? {
+    releases: [
+      { version: "4.17.20", releaseTimestamp: new Date(Date.now() - 86_400_000 * 30).toISOString() },
+      { version: "4.17.21", releaseTimestamp: new Date(Date.now() - 60_000).toISOString() },
+    ],
+  }
+  : null;
 
 // The platform and the repo's git, as processing a branch sees them: the
 // branch absent, or present with its PR open and already on the update.
@@ -73,6 +83,23 @@ const answers = {
   getBranchStatusCheck: async () => null,
   setBranchStatus: async ({ context, state }) => { statuses[context] = state; },
   refreshPr: async () => {},
+  getVulnerabilityAlerts: async () => [
+    {
+      security_vulnerability: {
+        package: { ecosystem: "npm", name: "lodash" },
+        severity: "high",
+        first_patched_version: { identifier: "4.17.21" },
+      },
+      security_advisory: {
+        ghsa_id: "GHSA-35jh-r3h4-6jhm",
+        summary: "Command injection in lodash",
+        description: "Test advisory",
+        severity: "high",
+        identifiers: [{ value: "GHSA-35jh-r3h4-6jhm" }],
+        references: [],
+      },
+    },
+  ],
 };
 platforms.set("fake", new Proxy(answers, { get: (target, name) => target[name] }));
 const repoGit = {
@@ -187,12 +214,40 @@ for (const [label, owner, repo, pinned, ages, when] of flakes) {
   }
 }
 // A project whose own dependencies Dependabot keeps (the example's
-// followOnly, sam/kept): with both homelabs' workflows and a flake pinned to
-// the trusted owner's, only that owner's branch pins come up, in their one
-// batch; someone else's pins, their commit pin and every lock file refresh
-// stay off. Every branch is listed here, refreshes included.
+// followOnly, sam/kept): with both homelabs' workflows, a flake pinned to
+// the trusted owner's, and a vulnerable npm dependency with a GitHub security
+// alert, only that owner's branch pins come up, in their one batch; someone
+// else's pins, their commit pin, every lock file refresh, and vulnerability
+// alert PRs stay off (Dependabot opens security PRs there). In a regular
+// managed repo (sam/project), the same security alert still opens an
+// immediate PR labelled `security`.
 {
-  Object.assign(config, { repository: "sam/kept" });
+  at(NIGHT);
+  age = 40;
+  for (const repo of ["sam/project", "sam/kept"]) {
+    const repoConfig = await detectVulnerabilityAlerts({ ...config, repository: repo });
+    const packageFiles = {
+      npm: [{
+        packageFile: "package.json",
+        deps: [{
+          depName: "lodash",
+          packageName: "lodash",
+          datasource: "npm",
+          depType: "dependencies",
+          currentValue: "4.17.20",
+          currentVersion: "4.17.20",
+        }],
+      }],
+    };
+    await fetchUpdates(repoConfig, packageFiles);
+    const { branches } = await branchifyUpgrades(repoConfig, packageFiles);
+    const vulnBranches = branches.filter((b) => !b.isLockFileMaintenance).sort((x, y) => x.branchName.localeCompare(y.branchName));
+    const summary = vulnBranches.length
+      ? vulnBranches.map((b) => `${b.branchName} [${prepareLabels(b).join(", ")}]`).join(", ")
+      : "none";
+    console.log(`vuln ${repo}: ${summary}`);
+  }
+  const keptConfig = await detectVulnerabilityAlerts({ ...config, repository: "sam/kept" });
   const files = {
     ".github/workflows/flake.yml": workflow("sam"),
     ".github/workflows/other.yml": workflow("kim"),
@@ -202,18 +257,16 @@ for (const [label, owner, repo, pinned, ages, when] of flakes) {
     fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     fs.writeFileSync(path.join(dir, name), text);
   }
-  at(NIGHT);
-  age = 40;
   const packageFiles = {};
   for (const [manager, names] of [["github-actions", [".github/workflows/flake.yml", ".github/workflows/other.yml"]], ["nix", ["flake.nix"]]]) {
     packageFiles[manager] = [];
     for (const name of names) {
-      const res = await extractPackageFile(manager, files[name], name, mergeChildConfig(config, { manager, ...config[manager] }));
+      const res = await extractPackageFile(manager, files[name], name, mergeChildConfig(keptConfig, { manager, ...keptConfig[manager] }));
       if (res) packageFiles[manager].push({ packageFile: name, ...res });
     }
   }
-  await fetchUpdates(config, packageFiles);
-  const { branches } = await branchifyUpgrades(config, packageFiles);
+  await fetchUpdates(keptConfig, packageFiles);
+  const { branches } = await branchifyUpgrades(keptConfig, packageFiles);
   for (const b of branches.sort((x, y) => x.branchName.localeCompare(y.branchName))) {
     const updates = b.upgrades.map((u) => `${u.manager} ${u.depName} ${u.updateType} ${(u.newDigest ?? "").slice(0, 7)}`).sort().join(", ");
     console.log(`kept 40 min: ${b.branchName}: ${b.prTitle}: ${updates}`);

@@ -63,6 +63,10 @@ esac
             b.join("stubborn"),
             "#!/bin/sh\ntrap '' TERM\nsleep 30 &\necho $! >>\"$PIDS\"\nwait\nwait\n",
         );
+        script(
+            b.join("locked"),
+            "#!/bin/sh\nmkdir -p \"$SETTLE_LOCK\"\ntouch \"$LOCK_READY\"\nwhile [ -e \"$SETTLE_LOCK\" ]; do sleep 0.05; done\ntouch \"$LOCK_DONE\"\nexit 1\n",
+        );
         bin
     })
     .path()
@@ -655,4 +659,71 @@ fn a_descendant_holding_stderr_does_not_delay_the_verdict() {
         stdout(&ran),
         "check:descendant is failing\ncheck:descendant: diagnostic\n"
     );
+}
+
+#[test]
+fn a_settle_lock_defers_timeout_termination_until_cleared() {
+    use std::time::SystemTime;
+
+    let m = Machine::new(&[("claude-login", "locked")]);
+    let lock_path = m.path("oauth_refresh.lock");
+    let ready_path = m.path("lock_ready");
+    let done_path = m.path("lock_done");
+    let mut config: serde_json::Value = serde_json::from_str(&m.read("config.json")).unwrap();
+    config["checkSettleLocks"] = serde_json::json!({ "claude-login": lock_path });
+    fs::write(m.path("config.json"), config.to_string()).unwrap();
+
+    let child = Command::new(burrow_test::program!("burrow-health"))
+        .arg(m.path("config.json"))
+        .env("SETTLE_LOCK", &lock_path)
+        .env("LOCK_READY", &ready_path)
+        .env("LOCK_DONE", &done_path)
+        .env("SYSTEMCTL_LOG", m.path("systemctl.log"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_path.exists() {
+        assert!(Instant::now() < wait_deadline, "locked check did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Past the 1s checkTimeout: fresh lock defers both SIGTERM and SIGKILL.
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(lock_path.exists());
+    assert!(!done_path.exists());
+    assert!(
+        !gone(&child.id().to_string()),
+        "burrow-health exited while settle lock was fresh"
+    );
+
+    fs::remove_dir(&lock_path).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "check:claude-login fail\n"
+    );
+    assert!(
+        done_path.exists(),
+        "locked check was killed before lock cleared"
+    );
+
+    // A stale settle lock (>= 60s old) does not hold off termination.
+    let stale_machine = Machine::new(&[("slow", "slow")]);
+    let stale_lock = stale_machine.path("stale.lock");
+    let stale_file = fs::File::create(&stale_lock).unwrap();
+    stale_file
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    let mut config: serde_json::Value =
+        serde_json::from_str(&stale_machine.read("config.json")).unwrap();
+    config["checkSettleLocks"] = serde_json::json!({ "slow": stale_lock });
+    fs::write(stale_machine.path("config.json"), config.to_string()).unwrap();
+    let start = Instant::now();
+    let ran = stale_machine.run(&[], &[]);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(stdout(&ran), "check:slow fail\n");
 }

@@ -13,6 +13,8 @@ use burrow_github::{Api, call};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use std::collections::{HashMap, HashSet};
+
 /// Start `record`'s check run, in progress, carrying the record's id as its
 /// `external_id`, so startup can find it again after a crash.
 pub fn start<T: Serialize + Clone>(
@@ -39,6 +41,9 @@ pub fn start<T: Serialize + Clone>(
     records.started(record, id)
 }
 
+/// Durable commit step invoked inside [`complete_around_commit`].
+pub type Commit<'a> = dyn FnMut() -> Result<(), String> + 'a;
+
 /// Publish `record`'s result on its check run, signed, and end it as
 /// published. If `work` was abandoned and the record isn't committed, or
 /// it holds no result, it's withdrawn instead, and that's an error.
@@ -49,7 +54,29 @@ pub fn complete<T: Signable>(
     work: &Work,
     record: &mut Record<T>,
 ) -> Result<Signed, String> {
-    finish(api, records, signer, work.abandoned(), record)
+    complete_around_commit(api, records, signer, work, record, |commit| commit())
+}
+
+/// Like [`complete`], running `around_commit` around the durable commit step
+/// when `record` isn't already committed, so callers can serialize commit-time
+/// side-effects with their own locks. `around_commit` must call `commit` to
+/// durably commit `record`.
+pub fn complete_around_commit<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    work: &Work,
+    record: &mut Record<T>,
+    around_commit: impl FnOnce(&mut Commit<'_>) -> Result<(), String>,
+) -> Result<Signed, String> {
+    finish_around_commit(
+        api,
+        records,
+        signer,
+        work.abandoned(),
+        record,
+        around_commit,
+    )
 }
 
 /// Publish committed `record`'s result on its check run, signed, with no
@@ -112,6 +139,24 @@ pub fn reconcile<T: Signable>(
     reconcile_with::<T>(api, records, signer, &mut |_, _| Ok(()))
 }
 
+/// Lookup reporting whether a record id ended as [`End::Published`].
+pub type Published<'a> = dyn Fn(&str) -> std::io::Result<bool> + 'a;
+
+/// Like [`reconcile`], then runs `after` with a lookup reporting whether a
+/// record id ended as [`End::Published`], keeping record reads confined to
+/// startup reconciliation.
+pub fn reconcile_and<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    after: &mut dyn FnMut(&Published<'_>) -> Result<(), String>,
+) -> Result<usize, String> {
+    let finished = reconcile::<T>(api, records, signer)?;
+    let published = |id: &str| Ok(records.end_of(id)? == Some(End::Published));
+    after(&published)?;
+    Ok(finished)
+}
+
 /// What [`reconcile_with`] finishes for a committed record before its
 /// check run.
 pub type Before<'a, T> = dyn FnMut(&mut dyn Api, &Record<T>) -> Result<(), String> + 'a;
@@ -127,9 +172,35 @@ pub fn reconcile_with<T: Signable>(
     signer: &Signer,
     before: &mut Before<'_, T>,
 ) -> Result<usize, String> {
+    let (finished, _) = reconcile_adopting::<T>(api, records, signer, &HashSet::new(), before)?;
+    Ok(finished)
+}
+
+/// Like [`reconcile_with`], except uncommitted records whose ids appear in
+/// `keep` (still owned by live re-adopted runs) are returned in `adopted`
+/// instead of being withdrawn, after recovering any check-run id started
+/// before the restart. Committed records are still finished even if named in
+/// `keep`, and non-kept uncommitted records are still withdrawn.
+pub fn reconcile_adopting<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    before: &mut Before<'_, T>,
+) -> Result<(usize, HashMap<String, Record<T>>), String> {
     let mut finished = 0;
+    let mut adopted = HashMap::new();
     let mut failed = Vec::new();
     for mut record in records.unfinished::<T>().map_err(|e| e.to_string())? {
+        if !record.committed() && keep.contains(record.id()) {
+            match found(api, records, &mut record) {
+                Ok(()) => {
+                    adopted.insert(record.id().to_owned(), record);
+                }
+                Err(e) => failed.push(format!("{}: {e}", record.id())),
+            }
+            continue;
+        }
         let done = found(api, records, &mut record).and_then(|()| {
             if record.committed() {
                 before(api, &record)?;
@@ -144,10 +215,59 @@ pub fn reconcile_with<T: Signable>(
         }
     }
     if failed.is_empty() {
-        Ok(finished)
+        Ok((finished, adopted))
     } else {
         Err(failed.join("; "))
     }
+}
+
+/// Uncommitted records preserved during startup reconciliation for live runs.
+pub type AdoptedRecords<T> = HashMap<String, Record<T>>;
+
+/// Callback invoked after [`reconcile_adopting_and`] finishes startup records.
+pub type AfterAdopting<'a, T> =
+    dyn FnMut(&Published<'_>, AdoptedRecords<T>) -> Result<(), String> + 'a;
+
+/// Lookup reporting how a record id ended on disk (`Published`, `Withdrawn`,
+/// or `None` if unfinished or absent).
+pub type RecordEnd<'a> = dyn Fn(&str) -> std::io::Result<Option<End>> + 'a;
+
+/// Callback invoked after [`reconcile_adopting_with`] finishes startup records.
+pub type AfterReconcile<'a, T> =
+    dyn FnMut(&mut dyn Api, &RecordEnd<'_>, AdoptedRecords<T>) -> Result<(), String> + 'a;
+
+/// Like [`reconcile_adopting`], then runs `after` with `&mut api`, a lookup
+/// reporting how each record id ended on disk, and the preserved uncommitted
+/// records.
+pub fn reconcile_adopting_with<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    before: &mut Before<'_, T>,
+    after: &mut AfterReconcile<'_, T>,
+) -> Result<usize, String> {
+    let (finished, adopted) = reconcile_adopting::<T>(api, records, signer, keep, before)?;
+    let end_of = |id: &str| records.end_of(id);
+    after(api, &end_of, adopted)?;
+    Ok(finished)
+}
+
+/// Like [`reconcile_adopting`], then runs `after` with a lookup reporting
+/// whether a record id ended as [`End::Published`], keeping record reads
+/// confined to startup reconciliation.
+pub fn reconcile_adopting_and<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    keep: &HashSet<String>,
+    after: &mut AfterAdopting<'_, T>,
+) -> Result<usize, String> {
+    let (finished, adopted) =
+        reconcile_adopting::<T>(api, records, signer, keep, &mut |_, _| Ok(()))?;
+    let published = |id: &str| Ok(records.end_of(id)? == Some(End::Published));
+    after(&published, adopted)?;
+    Ok(finished)
 }
 
 pub(crate) fn finish<T: Signable>(
@@ -156,6 +276,17 @@ pub(crate) fn finish<T: Signable>(
     signer: &Signer,
     abandoned: bool,
     record: &mut Record<T>,
+) -> Result<Signed, String> {
+    finish_around_commit(api, records, signer, abandoned, record, |commit| commit())
+}
+
+fn finish_around_commit<T: Signable>(
+    api: &mut dyn Api,
+    records: &Records,
+    signer: &Signer,
+    abandoned: bool,
+    record: &mut Record<T>,
+    around_commit: impl FnOnce(&mut Commit<'_>) -> Result<(), String>,
 ) -> Result<Signed, String> {
     if record.end().is_some() {
         return Err(format!("record {} has ended", record.id()));
@@ -181,7 +312,11 @@ pub(crate) fn finish<T: Signable>(
     // is finished at startup by publishing the same result again (signing
     // is deterministic), never by withdrawing what may already be out.
     if !record.committed() {
-        records.commit(record)?;
+        let mut commit = || records.commit(record);
+        around_commit(&mut commit)?;
+        if !record.committed() {
+            return Err(format!("record {} was not committed", record.id()));
+        }
     }
     if record.run().is_none() {
         start(api, records, record)?;

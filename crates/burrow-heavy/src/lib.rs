@@ -1,7 +1,7 @@
 //! heavy: one machine-wide set of slots for heavy work (a gate, a VM test, a
 //! replay, a large build), shared by every repo, runner and account.
 //!
-//!   heavy [--wait SECONDS] [--first | --all] -- COMMAND...  |  heavy status
+//!   heavy [--wait SECONDS] [--first | --all] [--nix-jobs N] -- COMMAND...  |  heavy status
 //!
 //! COMMAND runs in the first free slot, and waits in line for one while all
 //! are busy or others wait ahead of it (up to `--wait` seconds, then exit
@@ -10,14 +10,21 @@
 //! (HOST-update's VM tests). It gets the slot's share of
 //! the threads in HEAVY_JOBS, and CARGO_BUILD_JOBS and RUST_TEST_THREADS from
 //! it unless they're set already. NIX_CONFIG defaults to max-jobs = 1 and
-//! cores = the share, before any caller settings so those win. These bound
-//! Nix's per-client build concurrency and advertised cores, not a CPU quota.
+//! cores = the share, before any caller settings so those win; with
+//! `--nix-jobs N` it sets max-jobs = min(N, share) and divides the share among
+//! them (cores = share / max-jobs), so max-jobs * cores stays within the
+//! share, for a caller that builds independent derivations (VM tests) side by
+//! side.
+//! These bound Nix's per-client build concurrency and advertised cores, not
+//! a CPU quota.
 //! With `--all` it takes every slot instead,
 //! and gets all of the threads: for a run that has to have the machine to
 //! itself, such as a long gate with a deadline. While one waits, no
 //! ordinary run starts, so the machine empties under it. Its exit status passes through. Inside a
-//! slot (HEAVY_SLOT set) heavy just runs the command, so wrapped tools can
-//! call each other.
+//! slot (HEAVY_SLOT set, [`in_slot`]) heavy just runs the command
+//! ([`exec`]), with the slot's NIX_CONFIG as it is (a nested `--nix-jobs`
+//! changes nothing), so wrapped tools can call each other. A plugin VM's
+//! `heavy` (burrow-agent's plugin/guest.rs) keeps the rule with these.
 //!
 //! A slot is a lock file that anyone may read; flock(2) needs no more, so
 //! runners with a read-only /run share them too. The command never gets the
@@ -25,7 +32,7 @@
 //! can't hold the slot.
 
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -53,8 +60,21 @@ pub const BUSY: u8 = 75;
 /// The exit status for a call heavy can't read.
 pub const USAGE: u8 = 2;
 
+/// The variable heavy gives the command it runs: which slot that is (its
+/// number, `all`, or `host` for the one a plugin VM's host holds for it).
+pub const SLOT: &str = "HEAVY_SLOT";
+
+/// Whether a process whose [`SLOT`] is `slot` runs in a slot already, where
+/// heavy just runs the command: a nested call that waited for a slot of its
+/// own would wait on the one its caller holds, and the caller on it. Set
+/// and not empty. Setting it by hand only skips a wait the caller could
+/// skip by not calling heavy.
+pub fn in_slot(slot: Option<&OsStr>) -> bool {
+    slot.is_some_and(|s| !s.is_empty())
+}
+
 const USAGE_LINE: &str =
-    "usage: heavy [--wait SECONDS] [--first | --all] -- COMMAND...  |  heavy status";
+    "usage: heavy [--wait SECONDS] [--first | --all] [--nix-jobs N] -- COMMAND...  |  heavy status";
 
 /// A line to stderr, best effort: heavy's own words are only ever
 /// diagnostics, and the command's status is what the caller acts on.
@@ -75,10 +95,11 @@ pub enum Call {
     Status,
     /// COMMAND in a slot, or in every slot as `Class::All`, after whoever
     /// is ahead of its class in the line, giving up after `wait` seconds if
-    /// one is set.
+    /// one is set, with Nix building `nix_jobs` derivations at once.
     Run {
         wait: Option<u64>,
         class: Class,
+        nix_jobs: u64,
         command: Vec<OsString>,
     },
 }
@@ -89,20 +110,28 @@ pub fn parse(args: &[OsString]) -> Option<Call> {
     if args.first().is_some_and(|a| a == "status") {
         return Some(Call::Status);
     }
+    let number = |value: &OsString| -> Option<u64> {
+        let value = value.to_str()?;
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    };
     let mut wait = None;
+    let mut nix_jobs = 1;
     let mut class = Class::Ordinary;
     let mut rest = args;
     loop {
         match rest {
             [flag, value, more @ ..] if flag == "--wait" => {
-                let value = value.to_str()?;
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                wait = Some(value.parse().ok()?);
+                wait = Some(number(value)?);
                 rest = more;
             }
-            [flag] if flag == "--wait" => return None,
+            [flag, value, more @ ..] if flag == "--nix-jobs" => {
+                nix_jobs = number(value).filter(|&n| n >= 1)?;
+                rest = more;
+            }
+            [flag] if flag == "--wait" || flag == "--nix-jobs" => return None,
             [flag, more @ ..] if flag == "--all" || flag == "--first" => {
                 let asked = if flag == "--all" {
                     Class::All
@@ -128,8 +157,19 @@ pub fn parse(args: &[OsString]) -> Option<Call> {
     Some(Call::Run {
         wait,
         class,
+        nix_jobs,
         command: rest.to_vec(),
     })
+}
+
+/// What a slot's command is given as NIX_CONFIG before the caller's own:
+/// up to `jobs` derivations at once (capped at the slot's `share` of the
+/// threads), each with its part of `share`, so max-jobs * cores stays
+/// within the share.
+pub fn nix_config(share: u64, jobs: u64) -> String {
+    let share = share.max(1);
+    let jobs = jobs.clamp(1, share);
+    format!("max-jobs = {jobs}\ncores = {}\n", share / jobs)
 }
 
 /// Each slot's share of the threads, at least one.
@@ -153,21 +193,21 @@ pub fn main(config: &Config, args: &[OsString]) -> u8 {
     let share = share(threads, config.slots);
     match call {
         Call::Status => status(config, share, threads),
-        Call::Run { command, .. }
-            if std::env::var_os("HEAVY_SLOT").is_some_and(|s| !s.is_empty()) =>
-        {
-            exec(&command)
+        Call::Run { command, .. } if in_slot(std::env::var_os(SLOT).as_deref()) => {
+            exec(&command[0], &command[1..])
         }
         Call::Run {
             wait,
             class: Class::All,
+            nix_jobs,
             command,
-        } => take_all(config, threads, wait, &command),
+        } => take_all(config, threads, wait, nix_jobs, &command),
         Call::Run {
             wait,
             class,
+            nix_jobs,
             command,
-        } => take(config, share, class, wait, &command),
+        } => take(config, share, class, wait, nix_jobs, &command),
     }
 }
 
@@ -189,10 +229,12 @@ fn status(config: &Config, share: u64, threads: u64) -> u8 {
     0
 }
 
-/// Inside a slot already: the command itself, in heavy's place.
-fn exec(command: &[OsString]) -> u8 {
-    let e = Command::new(&command[0]).args(&command[1..]).exec();
-    note!("heavy: {}: {e}", command[0].display());
+/// Inside a slot already ([`in_slot`]): the command itself, in heavy's
+/// place. It returns only if the command couldn't start, with the shell's
+/// status for that.
+pub fn exec(program: &OsStr, args: &[OsString]) -> u8 {
+    let e = Command::new(program).args(args).exec();
+    note!("heavy: {}: {e}", program.display());
     not_run(&e)
 }
 
@@ -260,7 +302,14 @@ impl Clock {
 /// Takes the first free slot and runs the command in it, waiting in line
 /// for one while every slot is busy, while anyone is ahead, or while an
 /// `--all` run has the turn. The place goes once it has the slot.
-fn take(config: &Config, share: u64, class: Class, wait: Option<u64>, command: &[OsString]) -> u8 {
+fn take(
+    config: &Config,
+    share: u64,
+    class: Class,
+    wait: Option<u64>,
+    nix_jobs: u64,
+    command: &[OsString],
+) -> u8 {
     let place = match Place::take(&config.dir, class) {
         Ok(place) => place,
         Err(code) => return code,
@@ -292,7 +341,7 @@ fn take(config: &Config, share: u64, class: Class, wait: Option<u64>, command: &
     match got {
         Err(code) => code,
         Ok(Some((i, slot))) => {
-            let code = run::run(config, &i.to_string(), share, command);
+            let code = run::run(config, &i.to_string(), share, nix_jobs, command);
             drop(slot);
             code
         }
@@ -315,7 +364,13 @@ fn take(config: &Config, share: u64, class: Class, wait: Option<u64>, command: &
 /// starts, so the machine empties under the run instead of new arrivals
 /// taking each slot as it comes free. Holding the turn throughout also
 /// keeps two of these from waiting on each other's slots.
-fn take_all(config: &Config, threads: u64, wait: Option<u64>, command: &[OsString]) -> u8 {
+fn take_all(
+    config: &Config,
+    threads: u64,
+    wait: Option<u64>,
+    nix_jobs: u64,
+    command: &[OsString],
+) -> u8 {
     let place = match Place::take(&config.dir, Class::All) {
         Ok(place) => place,
         Err(code) => return code,
@@ -361,7 +416,7 @@ fn take_all(config: &Config, threads: u64, wait: Option<u64>, command: &[OsStrin
         }
     }
     drop(line);
-    let code = run::run(config, "all", threads, command);
+    let code = run::run(config, "all", threads, nix_jobs, command);
     drop(held);
     drop(turn);
     code
@@ -437,6 +492,7 @@ mod tests {
         Some(Call::Run {
             wait,
             class: Class::Ordinary,
+            nix_jobs: 1,
             command: args(command),
         })
     }
@@ -445,6 +501,7 @@ mod tests {
         Some(Call::Run {
             wait,
             class: Class::All,
+            nix_jobs: 1,
             command: args(command),
         })
     }
@@ -491,10 +548,35 @@ mod tests {
             Some(Call::Run {
                 wait: Some(5),
                 class: Class::First,
+                nix_jobs: 1,
                 command: args(&["x"]),
             })
         );
         assert_eq!(parse(&args(&["--", "--first"])), run(None, &["--first"]));
+        assert_eq!(
+            parse(&args(&["--nix-jobs", "3", "--wait", "5", "--", "x"])),
+            Some(Call::Run {
+                wait: Some(5),
+                class: Class::Ordinary,
+                nix_jobs: 3,
+                command: args(&["x"]),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["--", "--nix-jobs", "3"])),
+            run(None, &["--nix-jobs", "3"])
+        );
+    }
+
+    #[test]
+    fn nix_jobs_divide_the_share_and_one_is_todays() {
+        assert_eq!(nix_config(6, 1), "max-jobs = 1\ncores = 6\n");
+        assert_eq!(nix_config(6, 3), "max-jobs = 3\ncores = 2\n");
+        assert_eq!(nix_config(6, 4), "max-jobs = 4\ncores = 1\n");
+        // Asked for more jobs than the slot's share: capped so max-jobs * cores <= share.
+        assert_eq!(nix_config(2, 3), "max-jobs = 2\ncores = 1\n");
+        assert_eq!(nix_config(1, 3), "max-jobs = 1\ncores = 1\n");
+        assert_eq!(nix_config(0, 3), "max-jobs = 1\ncores = 1\n");
     }
 
     #[test]
@@ -514,8 +596,21 @@ mod tests {
             &["--first"],
             &["--first", "--all", "x"],
             &["--all", "--first", "x"],
+            &["--nix-jobs"],
+            &["--nix-jobs", "0", "--", "x"],
+            &["--nix-jobs", "x", "--", "x"],
+            &["--nix-jobs", "3"],
         ] {
             assert_eq!(parse(&args(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_slot_is_one_heavy_set_and_not_empty() {
+        assert!(!in_slot(None));
+        assert!(!in_slot(Some(OsStr::new(""))));
+        for slot in ["1", "all", "host"] {
+            assert!(in_slot(Some(OsStr::new(slot))), "{slot}");
         }
     }
 

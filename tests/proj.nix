@@ -26,14 +26,14 @@
 { self, pkgs }:
 import ./proj/test.nix { inherit self pkgs; } "proj" ''
 
-  with subtest("real machine units require roles while job units may omit them"):
+  with subtest("real machine units require roles and keys while job units may omit them"):
       import shlex
-      for starter_unit, role, job, expected in [
-          ("proj-role-admission-agent.service", False, True, 1),
-          ("proj-role-admission-missing.service", False, False, 2),
-          ("proj-role-admission-named.service", True, False, 1),
+      for starter_unit, flags, job, expected, message in [
+          ("proj-role-admission-agent.service", "", True, 1, "no such project:"),
+          ("proj-role-admission-missing.service", "", False, 2, "needs --role NAME"),
+          ("proj-role-admission-unkeyed.service", "--role flaky ", False, 2, "needs --key KEY --join"),
+          ("proj-role-admission-named.service", "--role flaky --key admission/flaky --join ", False, 1, "no such project:"),
       ]:
-          flags = "--role flaky " if role else ""
           script = (
               'test -n "$INVOCATION_ID" || exit 99; '
               f'/run/current-system/sw/bin/proj run {flags}missing-role-project task '
@@ -46,7 +46,6 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
               f"systemd-run --quiet --wait --pipe --collect --unit={starter_unit} "
               f"--property=User=dev {env} /bin/sh -c {shlex.quote(script)}"
           )
-          message = "needs --role NAME" if expected == 2 else "no such project:"
           assert message in out, (starter_unit, out)
 
   with subtest("Claude has no ceiling and no throttle of its own, and may swap"):
@@ -159,14 +158,14 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
       machine.fail(f"su - dev -c 'PROJ_JOB={a} proj ask \"why\"'")
       # --owned: what it kicks acts on its end, so it needn't say, isn't
       # told to, and its end is nobody else's.
-      machine.fail("su - dev -c 'proj run --owned web hello'")
+      machine.fail("su - dev -c 'proj run --owned --key owned/0 --join web hello'")
       machine.succeed("touch /tmp/silent")
-      o = proj("run --owned --kick autoland/o/w web silent")
+      o = proj("run --owned --kick autoland/o/w --key owned/1 --join web silent")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {o}' | grep -x done", timeout=120)
       assert proj(f"log {o}") == "did silent", proj(f"log {o}")
       assert "proj done" not in machine.succeed("cat /tmp/args")
       machine.fail(f"test -e /data/dev/jobs/{o}/1.end")
-      o2 = proj("run --owned --kick autoland/o/w web fail")
+      o2 = proj("run --owned --kick autoland/o/w --key owned/2 --join web fail")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {o2}' | grep -x error", timeout=120)
       waits(lambda w: o not in w and o2 not in w)
       machine.succeed("rm /tmp/silent")
@@ -212,10 +211,12 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
       queued = int(machine.succeed(f"stat -c %Y /data/dev/jobs/{c}/prompt.1"))
       assert w[c]["phase"] == "turn 1 is waiting in line for a slot" and w[c]["due"] == queued + 7200, w[c]
       assert "/kick/watchdog" in machine.succeed("cat /tmp/kicks").split()
-      # A turn's end changes what it waits on, and kicks it too.
+      # A turn's end changes what it waits on, and kicks both the watchdog
+      # and proj-prune.
       machine.succeed("truncate -s 0 /tmp/kicks")
       proj(f"stop {a}")
       assert a not in waits() and "/kick/watchdog" in machine.succeed("cat /tmp/kicks").split()
+      machine.wait_until_succeeds("grep -x /kick/proj-prune /tmp/kicks", timeout=30)
       machine.wait_until_succeeds(f"su - dev -c 'proj state {c}' | grep -x done", timeout=120)
       proj(f"stop {b}")
       waits(lambda w: a not in w and b not in w and c not in w)
@@ -247,6 +248,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
   with subtest("a timeout reads as timeout(1) reads it: fractions, and 0 for none"):
       a = proj("run web hello")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {a}' | grep -x done", timeout=120)
+      schedule_path = f"/var/lib/burrow/proj-questions/{a}/schedule"
       for limit, task, st in [
           ("0", "sleep 3", "done"),
           ("1.5h", "hello", "done"),
@@ -255,9 +257,19 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
           ("0.1s", "sleep 0.5", "timed out after 0.1s"),
           ("soon", "hello", "failed"),
       ]:
-          machine.succeed(f"echo {limit} >/data/dev/jobs/{a}/timeout")
+          schedule = json.loads(machine.succeed(f"cat {schedule_path}"))
+          schedule["timeout"] = limit
+          machine.succeed(f"printf '%s' {shlex.quote(json.dumps(schedule))} >{schedule_path}")
           proj(f'reply {a} "{task}"')
           machine.wait_until_succeeds(f"su - dev -c 'proj state {a}' | grep -x '{st}'", timeout=120)
+          if limit == "0.1s":
+              # The timeout is its starter's: one the job writes into its own
+              # files changes nothing, and the published copy is put back.
+              machine.succeed(f"echo 0 >/data/dev/jobs/{a}/timeout")
+              proj(f'reply {a} "sleep 0.5"')
+              turn = machine.succeed(f"cat /data/dev/jobs/{a}/turns").strip()
+              machine.wait_until_succeeds(f"grep -x 'timed out after 0.1s' /data/dev/jobs/{a}/{turn}.outcome", timeout=120)
+              machine.succeed(f"grep -x 0.1s /data/dev/jobs/{a}/timeout")
 
   with subtest("a job run --since dates from then, and only a time not after now will do"):
       s = proj("run --since 1700000000 web silent")
@@ -407,7 +419,7 @@ import ./proj/test.nix { inherit self pkgs; } "proj" ''
       cleared(q)
       # An --owned job's turn that awaits nothing is its last.
       machine.succeed("touch /tmp/silent")
-      o = proj("run --owned --kick autoland/o/w web scratch")
+      o = proj("run --owned --kick autoland/o/w --key owned/3 --join web scratch")
       machine.wait_until_succeeds(f"su - dev -c 'proj state {o}' | grep -x done", timeout=120)
       cleared(o)
       machine.succeed("rm /tmp/silent")

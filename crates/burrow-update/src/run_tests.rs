@@ -243,8 +243,15 @@ fn an_input_that_doesnt_build_is_held_back_and_the_rest_go() {
     assert!(logs.join("build-all.log").exists() && logs.join("build-burrow.log").exists());
     assert!(!logs.join("build-nixpkgs.log").exists());
     let job = jobs(&m);
+    // Under the problem and its inputs, then all it was started with.
     assert!(
-        job.starts_with("run --pipeline --role update --key box-update/build-inputs/burrow --join homelab box-update: these updates don't build with box's flake: burrow. "),
+        job.starts_with("run --pipeline --role update --key box-update/build-inputs/burrow/"),
+        "{job}"
+    );
+    assert!(
+        job.contains(
+            " --join homelab box-update: these updates don't build with box's flake: burrow. "
+        ),
         "{job}"
     );
     assert!(m.cfg.state.join("jobs/build-inputs").exists());
@@ -311,9 +318,9 @@ fn a_vm_test_the_updates_break_holds_them() {
     assert!(jobs(&m).contains(
         "box-update: the VM test vm fails with these updates on top of main: nixpkgs aaaaaaa -> ccccccc. It passes on main, so the updates break it."
     ));
-    // One job for the test and the inputs it fails with.
+    // One job for the test and the inputs it fails with, as it's told.
     assert!(
-        jobs(&m).contains("--key box-update/check-vm/burrow:nixpkgs --join "),
+        jobs(&m).contains("--key box-update/check-vm/burrow:nixpkgs/"),
         "{}",
         jobs(&m)
     );

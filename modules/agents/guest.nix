@@ -1,8 +1,10 @@
 # The agent sandbox: a microVM that `agent new` (../agents.nix) boots for one
 # task, on its own ZFS clone of the data dataset. ../agents.nix builds one
-# image of it per engine (burrow.agents.engines), with the host's user and
-# time zone, that engine's packages and its guest modules, and no other
-# engine's. What differs per VM (which project it sees, its vsock address,
+# image of it per engine (burrow.agents.engines; engines that would be the
+# same build share one), with the host's user and time zone, that engine's
+# packages and its guest modules, and no other engine's, on the package set
+# every guest shares (nixpkgs with unfree packages allowed, never the
+# host's). What differs per VM (which project it sees, its vsock address,
 # its network policy, its engine's login) comes in at boot as systemd
 # credentials and QEMU arguments that `agent` writes next to the VM, so
 # starting one builds nothing.
@@ -20,12 +22,29 @@ let
   # Through the proxy only (../agents.nix): QEMU forwards this one address to
   # it, and nothing else leaves the VM.
   proxy = "http://10.0.2.100:3128";
+
+  # microvm.nix's guest optimizations (closure size, boot time), less the
+  # overlay they give every guest. It changes only stratovirt, which a qemu
+  # guest never builds, and any overlay at all makes a guest a package set
+  # of its own rather than the one they share (../agents.nix). The fix is
+  # upstream's, an overlay only for a stratovirt guest; until then, a
+  # microvm.nix whose module no longer looks like this stops evaluation
+  # here rather than this dropping something else.
+  optimization = "${inputs.microvm}/nixos-modules/microvm/optimization.nix";
+  upstream = import optimization;
+  optimized = lib.setFunctionArgs (args:
+    let module = upstream args; in
+    assert module._type or null == "if" && lib.attrNames (module.content.nixpkgs or { }) == [ "overlays" ]
+      || throw "agents/guest.nix: microvm.nix's ${optimization} changed shape; look again at what its overlay does before dropping it";
+    module // { content = removeAttrs module.content [ "nixpkgs" ]; }) (lib.functionArgs upstream);
 in
 {
   imports = [
     inputs.microvm.nixosModules.microvm
+    { _file = optimization; imports = [ optimized ]; }
     (import ../toolbox.nix inputs)
   ];
+  disabledModules = [ optimization ];
 
   options.burrow.agentGuest = {
     consoleLevel = lib.mkOption {
@@ -49,7 +68,6 @@ in
 
     networking.hostName = "agent";
     system.stateVersion = "26.05";
-    nixpkgs.config.allowUnfree = true;
 
     microvm = {
       hypervisor = "qemu";

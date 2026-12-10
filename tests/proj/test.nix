@@ -32,7 +32,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = {
     imports = [
-      self.nixosModules.proj
+      (import ../pipeline-on.nix { }) self.nixosModules.proj
       self.nixosModules.watchdog
       pipelineRepos
     ];
@@ -45,8 +45,10 @@ pkgs.testers.runNixOSTest {
       # On, so proj keeps its waits and kicks it; it never runs here (no
       # burrow-events), the test reads what proj writes.
       watchdog.enable = true;
+      authors = [ { login = "sam"; id = 1; } { login = "sam-steward[bot]"; id = 2; } ];
       proj = {
         enable = true;
+        claude.enable = true;
         # Two slots for anyone, one more for pipeline jobs alone, and no cap
         # that binds before the slots run out (proj's pick tests have those).
         maxJobs = 3;
@@ -69,7 +71,6 @@ pkgs.testers.runNixOSTest {
           # configuration. proj-planning runs this fixture with planning on.
           inherit planning;
           enable = true;
-          authors = [ { login = "sam"; id = 1; } { login = "sam-steward[bot]"; id = 2; } ];
         };
       };
       # The App the machine's own work acts as. Its socket isn't asked here:
@@ -147,12 +148,17 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_open_port(8788)
 
     def kicks():
-        # proj's own. The watchdog's are looked at apart: proj kicks it at
-        # every change. /kick/units is burrow-units-watch's, never proj's: it
-        # asks for a pass each time pid 1 says a unit started or finished,
-        # which here is burrow-settings-reconcile's timer every 30 to 70s,
-        # and so lands in whatever window a test counts proj's kicks.
-        return [k for k in machine.succeed("cat /tmp/kicks").split() if k not in ("/kick/watchdog", "/kick/units")]
+        # proj's own. The watchdog's and proj-prune's are checked apart in
+        # proj.nix: proj kicks the watchdog at every change and proj-prune
+        # at every turn's end. /kick/units is burrow-units-watch's, never
+        # proj's: it asks for a pass each time pid 1 says a unit started or
+        # finished (burrow-settings-reconcile's, say, on each settings
+        # change), and so lands in whatever window a test counts proj's kicks.
+        return [
+            k
+            for k in machine.succeed("cat /tmp/kicks").split()
+            if k not in ("/kick/watchdog", "/kick/units", "/kick/proj-prune")
+        ]
 
     def waits(until=None, timeout=30):
         # What proj last told the watchdog; with `until`, once that holds of

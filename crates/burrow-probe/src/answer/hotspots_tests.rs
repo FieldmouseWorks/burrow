@@ -83,22 +83,15 @@ fn set_origin_main(repo: &Path) {
     );
 }
 
-#[test]
-fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let repo = root.join("projects/tool");
-    init_repo(&repo, "https://github.com/sam/tool.git");
-
-    let now = 1_800_000_000i64;
+fn seed_hotspots_base_and_churn(repo: &Path, now: i64) {
     let day = 86_400i64;
 
     // 1. Old commit outside the 60-day window: untouched giant file + base files.
-    write_file(&repo, "src/untouched_giant.rs", &lines(500));
-    write_file(&repo, "src/big_rare.rs", &lines(200));
-    write_file(&repo, "src/hot_medium.nix", &lines(80));
+    write_file(repo, "src/untouched_giant.rs", &lines(500));
+    write_file(repo, "src/big_rare.rs", &lines(200));
+    write_file(repo, "src/hot_medium.nix", &lines(80));
     write_file(
-        &repo,
+        repo,
         "src/inline_test.rs",
         &format!(
             "{}\n#[cfg(test)]\nmod tests {{\n{}\n}}\n",
@@ -106,64 +99,60 @@ fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
             lines(300),
         ),
     );
-    write_file(&repo, "bin/helper", &format!("#!/bin/sh\n{}", lines(49)));
-    write_file(&repo, "bin/data", &lines(400));
-    write_file(&repo, "tests/huge.rs", &lines(400));
-    write_file(&repo, "src/foo_tests.rs", &lines(400));
-    write_file(&repo, "src/app.test.ts", &lines(400));
-    write_file(&repo, "docs/guide.md", &lines(400));
-    write_file(&repo, "src/generated/api.ts", &lines(400));
-    write_file(&repo, "src/schema.gen.go", &lines(400));
-    write_file(&repo, "src/deleted.rs", &lines(300));
+    write_file(repo, "bin/helper", &format!("#!/bin/sh\n{}", lines(49)));
+    write_file(repo, "bin/data", &lines(400));
+    write_file(repo, "tests/huge.rs", &lines(400));
+    write_file(repo, "src/foo_tests.rs", &lines(400));
+    write_file(repo, "src/app.test.ts", &lines(400));
+    write_file(repo, "docs/guide.md", &lines(400));
+    write_file(repo, "src/generated/api.ts", &lines(400));
+    write_file(repo, "src/schema.gen.go", &lines(400));
+    write_file(repo, "src/deleted.rs", &lines(300));
     symlink("src/untouched_giant.rs", repo.join("src/link.rs")).unwrap();
-    git(&repo, &["add", "."], None);
-    git(&repo, &["commit", "-qm", "old base"], Some(now - 90 * day));
+    git(repo, &["add", "."], None);
+    git(repo, &["commit", "-qm", "old base"], Some(now - 90 * day));
 
     // 2. Five commits inside the 60-day window touching hot_medium.nix (5 * 80 = 400),
     //    plus test/doc/generated/data files that must be excluded.
     for i in 1..=5 {
         write_file(
-            &repo,
+            repo,
             "src/hot_medium.nix",
             &format!("# rev {i}\n{}", lines(79)),
         );
-        write_file(&repo, "tests/huge.rs", &format!("// {i}\n{}", lines(400)));
+        write_file(repo, "tests/huge.rs", &format!("// {i}\n{}", lines(400)));
+        write_file(repo, "src/foo_tests.rs", &format!("// {i}\n{}", lines(400)));
+        write_file(repo, "src/app.test.ts", &format!("// {i}\n{}", lines(400)));
+        write_file(repo, "docs/guide.md", &format!("# {i}\n{}", lines(400)));
         write_file(
-            &repo,
-            "src/foo_tests.rs",
-            &format!("// {i}\n{}", lines(400)),
-        );
-        write_file(&repo, "src/app.test.ts", &format!("// {i}\n{}", lines(400)));
-        write_file(&repo, "docs/guide.md", &format!("# {i}\n{}", lines(400)));
-        write_file(
-            &repo,
+            repo,
             "src/generated/api.ts",
             &format!("// {i}\n{}", lines(400)),
         );
         write_file(
-            &repo,
+            repo,
             "src/schema.gen.go",
             &format!("// {i}\n{}", lines(400)),
         );
-        write_file(&repo, "bin/data", &format!("row {i}\n{}", lines(400)));
-        git(&repo, &["add", "."], None);
+        write_file(repo, "bin/data", &format!("row {i}\n{}", lines(400)));
+        git(repo, &["add", "."], None);
         git(
-            &repo,
+            repo,
             &["commit", "-qm", &format!("churn {i}")],
             Some(now - (40 - i) * day),
         );
     }
+}
+
+fn seed_hotspots_recent_and_feature(repo: &Path, now: i64) {
+    let day = 86_400i64;
 
     // 3. One commit touching big_rare.rs (1 * 200 = 200) and deleting deleted.rs.
-    write_file(
-        &repo,
-        "src/big_rare.rs",
-        &format!("// edit\n{}", lines(199)),
-    );
+    write_file(repo, "src/big_rare.rs", &format!("// edit\n{}", lines(199)));
     fs::remove_file(repo.join("src/deleted.rs")).unwrap();
-    git(&repo, &["add", "-A"], None);
+    git(repo, &["add", "-A"], None);
     git(
-        &repo,
+        repo,
         &["commit", "-qm", "touch big and delete"],
         Some(now - 20 * day),
     );
@@ -172,7 +161,7 @@ fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
     //    and two commits touching inline_test.rs (21 prod lines, 300+ cfg(test) lines -> 2 * 21 = 42).
     for i in 1..=3 {
         write_file(
-            &repo,
+            repo,
             "bin/helper",
             &format!("#!/bin/sh\n# v{i}\n{}", lines(48)),
         );
@@ -180,7 +169,7 @@ fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
             // 20 lines of prod code + 1 blank line before #[cfg(test)] = 21 prod lines;
             // the 300-line #[cfg(test)] mod must not be counted.
             write_file(
-                &repo,
+                repo,
                 "src/inline_test.rs",
                 &format!(
                     "// v{i}\n{}\n#[cfg(test)]\nmod tests {{\n{}\n}}\n",
@@ -189,9 +178,9 @@ fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
                 ),
             );
         }
-        git(&repo, &["add", "."], None);
+        git(repo, &["add", "."], None);
         git(
-            &repo,
+            repo,
             &["commit", "-qm", &format!("helper {i}")],
             Some(now - (10 - i) * day),
         );
@@ -200,22 +189,34 @@ fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
     // 5. Touch the symlink on main (must be ignored because mode is 120000).
     fs::remove_file(repo.join("src/link.rs")).unwrap();
     symlink("src/big_rare.rs", repo.join("src/link.rs")).unwrap();
-    git(&repo, &["add", "src/link.rs"], None);
+    git(repo, &["add", "src/link.rs"], None);
     git(
-        &repo,
+        repo,
         &["commit", "-qm", "retarget symlink"],
         Some(now - 5 * day),
     );
 
     // Update origin/main and origin/HEAD, then check out a feature branch with
     // extra commits and dirty files to prove hotspots reads origin/main, not HEAD/worktree.
-    set_origin_main(&repo);
-    git(&repo, &["checkout", "-qb", "feature/wip"], None);
-    write_file(&repo, "src/feature_only.rs", &lines(900));
-    write_file(&repo, "src/hot_medium.nix", &lines(5));
-    git(&repo, &["add", "."], None);
-    git(&repo, &["commit", "-qm", "feature commit"], Some(now - day));
-    write_file(&repo, "src/hot_medium.nix", "dirty\n");
+    set_origin_main(repo);
+    git(repo, &["checkout", "-qb", "feature/wip"], None);
+    write_file(repo, "src/feature_only.rs", &lines(900));
+    write_file(repo, "src/hot_medium.nix", &lines(5));
+    git(repo, &["add", "."], None);
+    git(repo, &["commit", "-qm", "feature commit"], Some(now - day));
+    write_file(repo, "src/hot_medium.nix", "dirty\n");
+}
+
+#[test]
+fn ranks_by_commits_times_code_lines_and_uses_house_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("projects/tool");
+    init_repo(&repo, "https://github.com/sam/tool.git");
+
+    let now = 1_800_000_000i64;
+    seed_hotspots_base_and_churn(&repo, now);
+    seed_hotspots_recent_and_feature(&repo, now);
 
     let cfg = probe_config(root);
     let m = Machine {

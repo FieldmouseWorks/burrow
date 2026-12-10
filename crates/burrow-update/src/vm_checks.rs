@@ -12,9 +12,14 @@
 //! health check as everything else.
 //!
 //! A VM test that main moves on under (follow.rs) counts for nothing: the
-//! run starts over from the new main.
+//! run starts over from the new main, with the bump it was testing
+//! (kept.rs). A test whose derivation the memo has a result for isn't built
+//! again, whichever tree asks (memo.rs): a remembered failure isn't tried
+//! again blindly, nor counted as flaky. One that was killed, or lost
+//! `nix-daemon`, ends the run with nothing kept of it, and the next run
+//! tests it again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,7 +30,6 @@ use crate::check::{Check, run_check};
 use crate::dispatch::{age, open, settled};
 use crate::memo::{Verdict, clean};
 use crate::run::{End, Run, Step};
-use crate::status::Outcome;
 use crate::{Broke, Config};
 
 /// How serious a known vulnerability is before taking it away lets an
@@ -44,16 +48,10 @@ impl Run<'_> {
         let cfg = self.cfg;
         let logs = cfg.state.join("logs");
         let head = self.git(&["rev-parse", "HEAD"])?;
+        let covered = self.covered_by_train(&head);
         for c in self.checks.clone() {
             let log = logs.join(format!("check-{c}.log"));
-            let r = match self.memo.result_of(&c, &head) {
-                Some(r) => r,
-                None => {
-                    let r = self.twice(&c, &head, &log)?;
-                    self.memo.record(&c, &head, r)?;
-                    r
-                }
-            };
+            let r = self.run_one_check(&c, &head, &log, &covered)?;
             let key = format!("check-{c}");
             if r == Verdict::Pass {
                 settled(cfg, &key, &format!("The VM test {c} passes again."));
@@ -67,7 +65,9 @@ impl Run<'_> {
                 base
             } else {
                 let on_main = logs.join(format!("check-{c}-main.log"));
-                let base = verdict(self.test(&c, &self.main, &on_main)?);
+                let said = self.test(&c, &self.main, &on_main)?;
+                let base = verdict(said.passed);
+                self.remember(&c, &said, base, &on_main)?;
                 self.memo.record(&c, &self.main, base)?;
                 base
             };
@@ -130,6 +130,54 @@ impl Run<'_> {
         if self.untested.is_empty() {
             return Ok(());
         }
+        self.check_untested_vulns()
+    }
+
+    /// Ask `cn gate-reuse covers` which un-memoized checks are already
+    /// attested on `head`'s exact tree by the merge train. Skipped on
+    /// `--force`, on local uncommitted-to-main bumps (`self.changed`), and
+    /// whenever `covers` is unconfigured.
+    fn covered_by_train(&self, head: &str) -> BTreeMap<String, String> {
+        if self.memo.force || self.changed || self.cfg.covers.is_none() {
+            return BTreeMap::new();
+        }
+        let pending: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|c| self.memo.result_of(c, head).is_none())
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return BTreeMap::new();
+        }
+        let Some(tree) = self.memo.tree(head) else {
+            return BTreeMap::new();
+        };
+        crate::covers::covered(self.cfg, head, &tree, &pending)
+    }
+
+    fn run_one_check(
+        &self,
+        c: &str,
+        head: &str,
+        log: &Path,
+        covered: &BTreeMap<String, String>,
+    ) -> Result<Verdict, End> {
+        if let Some(run) = covered.get(c) {
+            println!("{c}: covered by train's attested gate ({run}); skipping VM test");
+            self.memo.record(c, head, Verdict::Pass)?;
+            return Ok(Verdict::Pass);
+        }
+        if let Some(r) = self.memo.result_of(c, head) {
+            return Ok(r);
+        }
+        let r = self.twice(c, head, log)?;
+        self.memo.record(c, head, r)?;
+        Ok(r)
+    }
+
+    fn check_untested_vulns(&mut self) -> Step {
+        let cfg = self.cfg;
         let scanned = vulns(cfg, &self.running.current)
             .and_then(|before| Some((before, vulns(cfg, &self.new)?)));
         self.fixes = match scanned {
@@ -167,31 +215,60 @@ impl Run<'_> {
     /// it looks before it waits for a slot, once it has one (`run_check`),
     /// and again when the test fails. A test that failed while main moved,
     /// before it started or as it ran, is no failure: the run starts over.
-    /// A `nix-daemon` disconnect ends the run without blaming the tree or
-    /// filing a flaky test.
-    fn test(&self, c: &str, commit: &str, log: &Path) -> Result<bool, End> {
+    /// A `nix-daemon` disconnect or a kill ends the run without blaming the
+    /// tree or filing a flaky test, and nothing is kept of it.
+    fn test(&self, c: &str, commit: &str, log: &Path) -> Result<Said, End> {
         self.still_main()?;
-        match run_check(self.cfg, self.limit, c, commit, &self.main, log) {
-            Check::Pass => Ok(true),
+        let tested = run_check(self.cfg, self.limit, &self.memo, c, commit, &self.main, log);
+        let (passed, remembered) = match tested.check {
+            Check::Pass => (true, false),
+            Check::Remembered(v) => (v == Verdict::Pass, true),
             Check::Fail => {
                 self.still_main()?;
-                Ok(false)
+                (false, false)
             }
             Check::DaemonLost => {
                 self.still_main()?;
-                Err(self.end(Outcome::Failed, "nix-daemon disconnected"))
+                return Err(self.interrupted("nix-daemon disconnected"));
             }
+            Check::Killed => {
+                self.still_main()?;
+                return Err(self.interrupted(&format!(
+                    "the VM test {c} was killed; nothing is kept of it, and the next run tests it again"
+                )));
+            }
+        };
+        Ok(Said {
+            passed,
+            remembered,
+            drv: tested.drv,
+        })
+    }
+
+    /// That the VM test `c` went `result` for the derivation it `said`,
+    /// with what it said in `log`, when it ran rather than came from the
+    /// memo.
+    fn remember(&self, c: &str, said: &Said, result: Verdict, log: &Path) -> Result<(), Broke> {
+        match &said.drv {
+            Some(drv) if !said.remembered => self.memo.record_drv(c, drv, result, log),
+            _ => Ok(()),
         }
     }
 
     /// The VM test `c` on `head`'s tree, and once more when it fails: a
     /// pass the second time is a flaky test, and a job's to make reliable.
-    /// `log` is what the run that counts said.
+    /// A result the memo has for its derivation is that result, run neither
+    /// once nor twice. `log` is what the run that counts said.
     fn twice(&self, c: &str, head: &str, log: &Path) -> Result<Verdict, End> {
         let cfg = self.cfg;
         let logs = cfg.state.join("logs");
         let flaky = format!("flaky-{c}");
-        if self.test(c, head, log)? {
+        let first = self.test(c, head, log)?;
+        if first.remembered {
+            return Ok(verdict(first.passed));
+        }
+        if first.passed {
+            self.remember(c, &first, Verdict::Pass, log)?;
             if clean(cfg, c, true)? >= STEADY {
                 settled(
                     cfg,
@@ -202,12 +279,15 @@ impl Run<'_> {
             return Ok(Verdict::Pass);
         }
         let again = logs.join(format!("check-{c}.log.again"));
-        if !self.test(c, head, &again)? {
+        let second = self.test(c, head, &again)?;
+        if !second.passed {
             moved(&again, log)?;
+            self.remember(c, &first, Verdict::Fail, log)?;
             return Ok(Verdict::Fail);
         }
-        let first = logs.join(format!("{flaky}.log"));
-        moved(log, &first)?;
+        self.remember(c, &first, Verdict::Pass, log)?;
+        let first_log = logs.join(format!("{flaky}.log"));
+        moved(log, &first_log)?;
         moved(&again, log)?;
         clean(cfg, c, false)?;
         self.dispatch(
@@ -215,7 +295,7 @@ impl Run<'_> {
             &format!(
                 "{}: the VM test {c} is flaky: on {head} it failed once (log: {}) and passed when run again ({}). A flaky test holds back security updates, so find the cause and fix it, in the test or in what it tests; a retry or a longer timeout isn't a fix unless the cause really is time. {}",
                 cfg.update,
-                first.display(),
+                first_log.display(),
                 log.display(),
                 self.rules
             ),
@@ -230,6 +310,15 @@ impl Run<'_> {
         );
         Ok(Verdict::Pass)
     }
+}
+
+/// What a VM test said: whether it passed, whether that was the memo's
+/// result for its derivation (nothing built), and its derivation, when it
+/// got that far.
+struct Said {
+    passed: bool,
+    remembered: bool,
+    drv: Option<String>,
 }
 
 fn verdict(passed: bool) -> Verdict {

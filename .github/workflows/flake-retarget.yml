@@ -8,7 +8,7 @@
 # workflow's concurrency group takes the two as one workflow, as autoland does by
 # these files' names), and its
 # calls match flake.yml's, each only on a new base
-# (crates/burrow-workflows/tests/workflows/lane.rs).
+# (crates/burrow-flake-check/tests/workflows/lane.rs).
 name: flake
 on:
   pull_request:
@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
-    if: github.event.changes.base && (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/conary/train/'))
+    if: github.event.changes.base && (needs.train-route.outputs.train != 'true' || needs.train-route.outputs.pr-gate == 'true')
     # One negative run a head: on a PR to main, `train`'s from main's copy,
     # the one the train counts, so not this call's. The router's exact
     # comparison decides, not an expression's `==`, which ignores case.
@@ -41,40 +41,66 @@ jobs:
       legs: 12
       docs-paths: >-
         README.md AGENTS.md CLAUDE.md docs/**
-        !docs/repo-baseline.md !docs/house-style.md !docs/settings.md
-        !docs/settings-reference.md !docs/front-door.md !docs/landing.md
+        !docs/CANON.md !docs/house-style.md !docs/settings.md
+        !docs/settings-reference.md !docs/front-door.md
       docs-checks: guidance
       negative: ${{ needs.train-route.outputs.train != 'true' }}
+      pr-gate: ${{ needs.train-route.outputs.pr-gate == 'true' }}
       # A check that fails gets one more try, and one that then passes is
-      # filed as a `flaky:` issue (docs/flaky-tests.md), with issues: write.
+      # filed as a `flaky:` issue (docs/CANON.md#flaky-tests), with issues: write.
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
   # GitHub expression equality ignores case; git branch names do not.
   # Route using the event's exact refs, without checking out PR code.
   train-route:
     if: github.event.changes.base
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       train: ${{ steps.route.outputs.train }}
+      pr-gate: ${{ steps.route.outputs.pr-gate }}
     steps:
       - id: route
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           BASE: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
           train=false
-          if [[ "$EVENT" == push && "$REF" == refs/heads/conary/train/* ||
-                "$EVENT" == pull_request && "$BASE" == "$DEFAULT" ]]; then
+          pr_gate=false
+          if [[ "$EVENT" == push && ("$REF" == refs/heads/conary/train/* || "$REF" == "refs/heads/$DEFAULT") ]]; then
             train=true
+          elif [[ "$EVENT" == pull_request && "$BASE" == "$DEFAULT" ]]; then
+            train=true
+            if [ -z "$REPO" ] || [ -z "$PR_NUMBER" ] || ! files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)'); then
+              pr_gate=true
+            else
+              while IFS= read -r path; do
+                case "$path" in
+                  .github/workflows/flake-check.yml | .github/flake-check/* | .github/actions/flaky/*)
+                    pr_gate=true
+                    break
+                    ;;
+                esac
+              done <<< "$files"
+            fi
+          elif [[ "$EVENT" == pull_request ]]; then
+            pr_gate=true
           fi
           echo "train=$train" >> "$GITHUB_OUTPUT"
+          echo "pr-gate=$pr_gate" >> "$GITHUB_OUTPUT"
   train:
     needs: train-route
     if: github.event.changes.base && (needs.train-route.outputs.train == 'true')
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@cf0941431c1b8e29318498a9e74a77980f11ca6f # main
     permissions:
       contents: read
       id-token: write
@@ -85,8 +111,10 @@ jobs:
       legs: 12
       docs-paths: >-
         README.md AGENTS.md CLAUDE.md docs/**
-        !docs/repo-baseline.md !docs/house-style.md !docs/settings.md
-        !docs/settings-reference.md !docs/front-door.md !docs/landing.md
+        !docs/CANON.md !docs/house-style.md !docs/settings.md
+        !docs/settings-reference.md !docs/front-door.md
       docs-checks: guidance
       flaky: true
+      gate-reuse: true
+      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
       pr-gate: false

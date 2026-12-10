@@ -11,26 +11,77 @@ let
     // lib.optionalAttrs (s.env != { }) { inherit (s) env; }) servers);
   register = pkgs.writeShellApplication {
     name = "burrow-claude-mcp";
-    runtimeInputs = [ config.burrow.claude.package pkgs.jq pkgs.systemd ];
+    runtimeInputs = [ config.burrow.claude.package pkgs.coreutils pkgs.jq pkgs.systemd ];
     text = ''
       servers=${lib.escapeShellArg json}
+      config_file="$HOME/.claude.json"
+      state_file="$HOME/.local/state/burrow/claude-mcp.json"
+      state_dir=$(dirname "$state_file")
       mapfile -t names < <(jq -r 'keys[]' <<<"$servers")
+      prev='[]'
+      if [ -f "$state_file" ]; then
+        prev=$(jq -sc 'if length == 1 and (.[0] | type == "array") then .[0] | map(select(type == "string")) | unique else [] end' "$state_file" 2>/dev/null || printf '[]')
+        [ -n "$prev" ] || prev='[]'
+      fi
+      remove_state() {
+        if [ -e "$state_file" ] || [ -L "$state_file" ]; then
+          rm -f "$state_file"
+          sync "$state_dir"
+        fi
+      }
+      write_state() {
+        local content=$1
+        if [ "$content" = "[]" ]; then
+          remove_state
+          return 0
+        fi
+        mkdir -p "$state_dir"
+        local tmp
+        tmp=$(mktemp "$state_dir/.claude-mcp.XXXXXX")
+        if ! { printf '%s\n' "$content" >"$tmp" && sync "$tmp" && mv -fT "$tmp" "$state_file"; }; then
+          rm -f "$tmp"
+          return 1
+        fi
+        sync "$state_dir"
+      }
       case ''${1:?add or remove} in
         add)
+          [ -f "$config_file" ] || exit 0
+          want_state=$(jq -c 'keys' <<<"$servers")
+          union_state=$(jq -c --argjson cur "$servers" '($cur | keys) + . | unique' <<<"$prev")
+          if [ "$union_state" != "$prev" ]; then
+            write_state "$union_state"
+          fi
+          mapfile -t dropped < <(jq -r --argjson cur "$servers" '.[] as $k | select(($cur | has($k)) | not) | $k' <<<"$prev")
+          for n in "''${dropped[@]}"; do
+            jq -e --arg n "$n" '(.mcpServers // {}) | has($n)' "$config_file" >/dev/null || continue
+            claude mcp remove -s user "$n"
+          done
           for n in "''${names[@]}"; do
             want=$(jq -c --arg n "$n" '.[$n]' <<<"$servers")
-            jq -e --arg n "$n" --argjson w "$want" '.mcpServers[$n] == $w' ~/.claude.json >/dev/null && continue
+            jq -e --arg n "$n" --argjson w "$want" '(.mcpServers // {})[$n] == $w' "$config_file" >/dev/null && continue
             claude mcp remove -s user "$n" >/dev/null 2>&1 || true
             claude mcp add-json -s user "$n" "$want"
-          done ;;
+          done
+          if [ "$want_state" = "[]" ]; then
+            remove_state
+          elif [ ! -f "$state_file" ] || [ "$union_state" != "$want_state" ]; then
+            write_state "$want_state"
+          fi ;;
         remove)
           # Shutting down isn't turning them off.
           [ "$(systemctl is-system-running || true)" = stopping ] && exit 0
-          for n in "''${names[@]}"; do
+          if [ ! -f "$config_file" ]; then
+            remove_state
+            exit 0
+          fi
+          mapfile -t to_remove < <(jq -r --argjson cur "$servers" '($cur | keys) + . | unique[]' <<<"$prev")
+          for n in "''${to_remove[@]}"; do
             # One already gone by hand is as good as removed.
-            jq -e --arg n "$n" '.mcpServers | has($n)' ~/.claude.json >/dev/null || continue
+            jq -e --arg n "$n" '(.mcpServers // {}) | has($n)' "$config_file" >/dev/null || continue
             claude mcp remove -s user "$n"
-          done ;;
+          done
+          remove_state ;;
       esac
     '';
   };
@@ -91,13 +142,22 @@ in
     '';
   };
 
-  # Waits for Claude to have a config: making one would read as logged in. A
-  # change stops the old unit, which removes the old servers, and starts the
-  # new one, which adds the new.
-  config = lib.mkIf (servers != { }) {
+  # Waits for Claude to have a config: making one would read as logged in.
+  # Burrow-managed server names are persisted in
+  # ~/.local/state/burrow/claude-mcp.json so the service can restart atomically
+  # after daemon-reload (stopIfChanged = false) without its path unit re-firing
+  # the old unit mid-switch, while still removing dropped or renamed servers.
+  # Keeping the service present (without the path unit) when burrow.mcpServers
+  # is empty lets switches and HOST-switch reverts that remove the last server
+  # stop the path unit before reload and reconcile the empty set atomically.
+  config = lib.mkIf (config.burrow.claude.enable or false) {
     systemd.services.burrow-claude-mcp = {
+      burrow.pipeline.layer = "essential";
       description = "Give Claude Code burrow's MCP servers";
       wantedBy = [ "multi-user.target" ];
+      # Restart atomically after daemon-reload rather than stopping before
+      # reload while its path unit's PathExists= would immediately re-start it.
+      stopIfChanged = false;
       unitConfig.ConditionPathExists = "${home}/.claude.json";
       serviceConfig = {
         Type = "oneshot";
@@ -107,7 +167,8 @@ in
         ExecStop = "${lib.getExe register} remove";
       };
     };
-    systemd.paths.burrow-claude-mcp = {
+    systemd.paths.burrow-claude-mcp = lib.mkIf (servers != { }) {
+      burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${home}/.claude.json";
     };

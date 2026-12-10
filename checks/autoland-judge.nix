@@ -101,13 +101,23 @@ let
       look.serviceConfig.DynamicUser
       && look.serviceConfig.User == "judge-%i"
       && look.serviceConfig.LoadCredential == [ "judge-login-claude:/run/secrets/judge-claude-token" ]
+      && lib.hasInfix "burrow-look-root-autoland-judge" (plain look.serviceConfig.RootDirectory)
+      && look.serviceConfig.MountAPIVFS
       && look.serviceConfig.PrivateNetwork
       && look.serviceConfig.ProtectHome
+      && look.serviceConfig.PrivateDevices
       && look.serviceConfig.SupplementaryGroups == [ "autoland-judge" ]
-      && lib.elem "${on.burrow.stateDir}:ro" look.serviceConfig.TemporaryFileSystem
-      && lib.elem "/etc/claude-code:ro" look.serviceConfig.TemporaryFileSystem
+      && look.serviceConfig.TemporaryFileSystem == [ "${state}/looks:ro" ]
+      && lib.elem "/nix/store" look.serviceConfig.BindReadOnlyPaths
+      && !(lib.any (
+        p:
+        lib.hasInfix "/etc/claude-code" p
+        || lib.hasInfix on.burrow.stateDir p
+        || lib.hasInfix on.burrow.projectsDir p
+      ) look.serviceConfig.BindReadOnlyPaths)
       && look.serviceConfig.BindPaths == [ "${state}/looks/%i" ]
-      && look.bindsTo == [ "autoland-judge.service" ];
+      && look.bindsTo == [ ]
+      && lib.elem "pipeline-review.target" look.partOf;
     # A build is a user of its own too, with no credential, seeing its run's
     # folder alone, with no network and no Nix daemon: nothing it runs gets
     # past the look's gate.
@@ -123,7 +133,8 @@ let
       && build.serviceConfig.BindPaths == [ "${state}/runs/%i" ]
       && build.serviceConfig.Delegate
       && build.serviceConfig.SuccessExitStatus == "1 2"
-      && build.bindsTo == [ "autoland-judge.service" ]
+      && build.bindsTo == [ ]
+      && lib.elem "pipeline-review.target" build.partOf
       && lib.hasSuffix "/bin/burrow-judge build ${configFile} %i" (plain build.serviceConfig.ExecStart);
     # The producer alone starts and stops looks and builds.
     polkit =
@@ -160,6 +171,21 @@ let
       && lib.hasInfix "burrow-engine-anthropic" (plain read.engines.claude.plugin)
       && read.build == "autoland-judge-build"
       && read.trees == "/var/tmp"
+      && on.burrow.cpu.enable
+      &&
+        read.heavy == [
+          "${on.burrow.tools.heavy}/bin/heavy"
+          "--"
+        ]
+      && read.parallel == 2
+      && read.max_jobs == (if on.burrow.proj.enable then on.burrow.proj.maxJobs else 2)
+      && (
+        !on.burrow.proj.enable
+        || (
+          lib.elem "d ${on.burrow.proj.jobsDir}/.slots 0755 ${on.burrow.user} ${on.users.users.${on.burrow.user}.group} -" on.systemd.tmpfiles.rules
+          && lib.elem "f ${on.burrow.proj.jobsDir}/.slots/1 0644 ${on.burrow.user} ${on.users.users.${on.burrow.user}.group} -" on.systemd.tmpfiles.rules
+        )
+      )
       && read.settings == on.burrow.settings.effective
       && read.state == state
       && read.token != null;
@@ -202,8 +228,15 @@ pkgs.runCommand "autoland-judge-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
   ' "$agCfg" >/dev/null || fail "antigravity judge config is wrong: $(cat "$agCfg")"
   agSettings=$(jq -r '.settings_file' "$agCfg")
   jq -e '
-    .toolPermission == "always-proceed"
-    and (.permissions.deny | index("command(systemctl)") != null)
+    .toolPermission == "request-review"
+    and (.permissions.deny | index("command(*)") != null)
+    and (.permissions.deny | index("write_file(*)") != null)
+    and (.permissions.deny | index("read_url(*)") != null)
+    and (.permissions.deny | index("execute_url(*)") != null)
+    and (.permissions.deny | index("mcp(*)") != null)
+    and (.permissions.deny | index("read_file(/tmp)") != null)
+    and (.permissions.deny | index("read_file(/var/tmp)") != null)
+    and (.permissions.deny | index("read_file(/run)") != null)
   ' "$agSettings" >/dev/null || fail "antigravity judge settings are wrong: $(cat "$agSettings")"
   touch $out
 ''

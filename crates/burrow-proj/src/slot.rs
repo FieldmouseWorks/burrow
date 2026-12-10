@@ -179,9 +179,9 @@ fn unstick_slot(cfg: &Config, id: &str, n: &str) -> io::Result<Option<File>> {
         return Ok(None);
     }
     let slot = held(slot)?;
-    fs::write(
+    crate::state_reads::write_public(
         slots.join("unstick.who"),
-        format!("unstick\t{}\n", project(&job.dir)),
+        format!("unstick\t{}\n", project(&job)),
     )?;
     took_slot(&job, n, "unstick", "unstick")?;
     Ok(Some(slot))
@@ -194,8 +194,8 @@ fn unstick_slot(cfg: &Config, id: &str, n: &str) -> io::Result<Option<File>> {
 /// here is stopped with no slot.
 fn took_slot(job: &Job, n: &str, s: &str, class: &str) -> io::Result<()> {
     let _held = job.lock()?;
-    if automation_paused(job.cfg, job) {
-        crate::policy::mark(job, "queued", false, Some(crate::policy::DENIED))
+    if let Some(rule) = crate::policy::denial(job) {
+        crate::policy::mark(job, "queued", false, crate::wait::Wait::Policy(rule))
             .map_err(io::Error::other)?;
         crate::record::noted(job, &format!("turn {n} parked by the policy"));
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -270,7 +270,7 @@ fn note_next(slots: &Path, names: &[String]) -> io::Result<()> {
         note.push_str(name);
     }
     note.push('\n');
-    fs::write(slots.join(".next"), note)
+    crate::state_reads::write_public(slots.join(".next"), note)
 }
 
 /// What a look sees: every slot, whether any is taken, and the line.
@@ -280,10 +280,10 @@ struct Look {
     line: Vec<Waiter>,
 }
 
-/// A look, for the waiter named `me`, of job `dir`, class `own`, under the
+/// A look, for the waiter named `me`, of `job`, class `own`, under the
 /// lock: the slots, then the line, once the places of turns that are gone are
 /// cleared.
-fn look(cfg: &Config, me: &str, dir: &Path, own: Class) -> io::Result<Look> {
+fn look(cfg: &Config, me: &str, job: &Job, own: Class) -> io::Result<Look> {
     let queue = cfg.jobs.join(".queue");
     let dirs = cfg.jobs.join(".slots");
     let mut classes = Classes::default();
@@ -360,13 +360,21 @@ fn look(cfg: &Config, me: &str, dir: &Path, own: Class) -> io::Result<Look> {
             line.push(Waiter {
                 name,
                 class: own,
-                project: project(dir),
+                project: project(job),
             });
         } else {
-            let dir = cfg.jobs.join(fid);
+            let class = match classes.place(&name, &other) {
+                Ok((class, _)) => class,
+                Err(_) if name.starts_with("0-") => Class::Pipeline,
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "couldn't read job {fid}'s schedule: {e}"
+                    )));
+                }
+            };
             line.push(Waiter {
-                class: classes.place(cfg, &name, &dir).0,
-                project: project(&dir),
+                class,
+                project: project(&other),
                 name,
             });
         }
@@ -381,18 +389,44 @@ fn automation_paused(_cfg: &Config, job: &Job) -> bool {
     crate::policy::denied(job)
 }
 
+fn refresh_unstick(job: &Job, unstuck: &mut bool) -> io::Result<bool> {
+    match crate::record::unstuck_checked(job) {
+        Ok(true) => {
+            *unstuck = true;
+            Ok(true)
+        }
+        Ok(false) => Ok(*unstuck),
+        Err(_) if *unstuck => Ok(true),
+        Err(e) => Err(io::Error::other(format!(
+            "couldn't read the job's schedule: {e}"
+        ))),
+    }
+}
+
 pub fn take_engine(
     cfg: &Config,
     id: &str,
     n: &str,
     given: Class,
     may_hand_over: bool,
+    engine: &str,
+) -> io::Result<File> {
+    take_engine_with_unstick(cfg, id, n, given, may_hand_over, engine, false)
+}
+
+pub(crate) fn take_engine_with_unstick(
+    cfg: &Config,
+    id: &str,
+    n: &str,
+    given: Class,
+    may_hand_over: bool,
     _engine: &str,
+    known_unstick: bool,
 ) -> io::Result<File> {
     crate::waits::rewatch_later(cfg, id);
     // One shared line across engine plugins: per-engine holds gate each run
     // independently via `usage::login::run_of`.
-    take(cfg, id, n, given, may_hand_over)
+    take_with_unstick(cfg, id, n, given, may_hand_over, known_unstick)
 }
 
 /// Wait in line for a slot, then hold it: the slot is this process's until
@@ -405,11 +439,24 @@ pub fn take(
     given: Class,
     may_hand_over: bool,
 ) -> io::Result<File> {
+    take_with_unstick(cfg, id, n, given, may_hand_over, false)
+}
+
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+pub fn take_with_unstick(
+    cfg: &Config,
+    id: &str,
+    n: &str,
+    given: Class,
+    may_hand_over: bool,
+    known_unstick: bool,
+) -> io::Result<File> {
     let queue = cfg.jobs.join(".queue");
     let slots = cfg.jobs.join(".slots");
     fs::create_dir_all(&queue)?;
     fs::create_dir_all(&slots)?;
     let job = Job::new(cfg, id);
+    let mut unstuck = known_unstick;
     // This turn says it has its slot only under its job's lock ([`took_slot`]),
     // so proj withdraw may stop it while it waits. On a proj from before that,
     // it can't be, never having said so: until it hands over to this one, or
@@ -443,7 +490,7 @@ pub fn take(
         usage::metered(cfg);
         let spent = usage::login::out_for(cfg, &run).is_some();
         // Made --unstick while it waits (proj unstick): it goes now, look or not.
-        if !paused && crate::record::unstuck(&job) {
+        if !paused && refresh_unstick(&job, &mut unstuck)? {
             // Leaving the line needs no census lock: stale looks retain the
             // cap conservatively, and the emergency path must never wait on it.
             if fs::remove_file(queue.join(&me)).is_ok() {
@@ -505,7 +552,7 @@ pub fn take(
             me = to;
         }
         if spent {
-            if !crate::record::unstuck(&job) && !publish(cfg, &queue, &me, original)? {
+            if !refresh_unstick(&job, &mut unstuck)? && !publish(cfg, &queue, &me, original)? {
                 drop(lk);
                 sleep(Duration::from_secs(2));
                 continue;
@@ -522,7 +569,9 @@ pub fn take(
         }
         // Where it stands now, and in the journal if that changed while it
         // waits.
-        let (class, new) = Classes::default().place(cfg, &me, &job.dir);
+        let (class, new) = Classes::default()
+            .place(&me, &job)
+            .map_err(|e| io::Error::other(format!("couldn't read the job's schedule: {e}")))?;
         if new != me {
             if fs::rename(queue.join(&me), queue.join(&new)).is_ok() {
                 eprintln!("proj: it goes as {} now", class.name());
@@ -556,7 +605,7 @@ pub fn take(
             sleep(Duration::from_secs(2));
             continue;
         }
-        let mut seen = look(cfg, &me, &job.dir, class)?;
+        let mut seen = look(cfg, &me, &job, class)?;
         // Only the turns whose engine isn't held take what's free.
         seen.line
             .retain(|w| !store.holds_run(&usage::login::run_of(cfg, job_of(&w.name)), at));
@@ -600,16 +649,16 @@ pub fn take(
             let slot = File::create(slots.join(n_slot.to_string()))?;
             if slot.try_lock().is_ok() {
                 let slot = held(slot)?;
-                fs::write(
+                crate::state_reads::write_public(
                     slots.join(format!("{n_slot}.who")),
-                    format!("{}\t{}\n", class.name(), project(&job.dir)),
+                    format!("{}\t{}\n", class.name(), project(&job)),
                 )?;
                 // The note named this one: the next to go needn't wait it
                 // out, and any others it named find theirs in the next look.
-                fs::write(slots.join(".next"), "")?;
+                crate::state_reads::write_public(slots.join(".next"), "")?;
                 let _ = fs::remove_file(queue.join(&me));
                 drop(lk);
-                fs::write(job.turn_file(n, TurnFile::QueueOrder), &me)?;
+                crate::state_reads::write(job.turn_file(n, TurnFile::QueueOrder), &me)?;
                 took_slot(&job, n, &n_slot.to_string(), class.name())?;
                 return Ok(slot);
             }
@@ -641,13 +690,13 @@ fn publish(cfg: &Config, queue: &Path, me: &str, original: Option<i64>) -> io::R
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         };
-        let tmp = queue.join(format!(".{me}.new"));
-        fs::write(&tmp, format!("{}\n", process::id()))?;
         let arrived = original.unwrap_or_else(now_nanos);
-        File::open(&tmp)?.set_times(
-            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_nanos(arrived.max(0) as u64)),
+        let modified = UNIX_EPOCH + Duration::from_nanos(arrived.max(0) as u64);
+        crate::state_reads::write_public_at(
+            queue.join(me),
+            format!("{}\n", process::id()),
+            modified,
         )?;
-        fs::rename(&tmp, queue.join(me))?;
     }
     crate::policy::accepted(&Job::new(cfg, job_of(me))).map_err(io::Error::other)?;
     // Only a new place is news: a poll that finds it there changes nothing.
@@ -664,7 +713,6 @@ fn publish(cfg: &Config, queue: &Path, me: &str, original: Option<i64>) -> io::R
 /// --since is when its work began.
 pub fn line(cfg: &Config) -> Vec<Waiting> {
     let queue = cfg.jobs.join(".queue");
-    let pending = crate::retry::admission(cfg).unwrap_or_default();
     let mut names: Vec<String> = fs::read_dir(&queue)
         .map(|d| {
             d.filter_map(|e| e.ok())
@@ -673,27 +721,42 @@ pub fn line(cfg: &Config) -> Vec<Waiting> {
                 .collect()
         })
         .unwrap_or_default();
+    if names.is_empty() {
+        return Vec::new();
+    }
     names.sort();
+    let policy = crate::policy::View::load(cfg);
+    let mut pending = None;
     let mut classes = Classes::default();
     let at = now();
     let mut rows: Vec<Waiting> = Vec::new();
     for name in &names {
         let fid = job_of(name);
-        if automation_paused(cfg, &Job::new(cfg, fid)) {
+        let job = Job::new(cfg, fid);
+        if policy.denied_read(&job) {
             continue;
         }
-        if !waiter_alive(&queue.join(name), fid) && !pending.iter().any(|(id, _, _)| id == fid) {
-            continue;
+        if !waiter_alive(&queue.join(name), fid) {
+            let pending = pending.get_or_insert_with(|| {
+                crate::retry::admission_read(cfg, &policy).unwrap_or_default()
+            });
+            if !pending.iter().any(|(id, _, _)| id == fid) {
+                continue;
+            }
         }
         let Some(made) = mtime(&queue.join(name)) else {
             continue;
         };
-        let dir = cfg.jobs.join(fid);
-        let (class, _) = classes.place(cfg, name, &dir);
+        let class = match classes.place(name, &job) {
+            Ok((class, _)) => class,
+            Err(_) if name.starts_with("0-") => Class::Pipeline,
+            Err(_) if name.starts_with("2-") => Class::Normal,
+            Err(_) => Class::First,
+        };
         rows.push(Waiting {
             job: fid.to_owned(),
             class: class.name().to_owned(),
-            project: project(&dir),
+            project: project(&job),
             since: made,
             wait: at - made,
         });
