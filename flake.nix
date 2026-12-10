@@ -110,6 +110,11 @@
           # finds every test file, and burrow-test's that tests find the
           # repo and run programs through it.
           readsTests = [ "burrow-flake-check" "burrow-test" ];
+          # The workflows' gate tests run the real heavy, burrow-heavy's
+          # program, from beside their own executables, which `cargo test
+          # -p burrow-flake-check` doesn't build: its check builds it first,
+          # in the same target directory, on the shared dependency build.
+          testBins = { burrow-flake-check = [ "burrow-heavy" ]; };
         };
       };
       # A workspace below its repo's root whose test reads a file outside

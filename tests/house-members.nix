@@ -136,4 +136,33 @@ in
         [ -x ${built}/bin/members-other ] && [ -e ${tested} ] && [ -e ${withRustc.rust-test-members-shared} ] && touch $out
       ''
     );
+  # rust.testBins: a package whose tests run another's program has its check
+  # build that program first, beside its tests as `cargo test --workspace`
+  # would have, and nothing else changes; a name it can't build is refused.
+  # Code without it fails the build, not the evaluation
+  # (house-members-include-apart).
+  house-members-test-bins =
+    let
+      withBins = bins: projectWith (_: true) { testBins = bins; };
+      bins = withBins { members-shared = [ "members-other" ]; };
+      # The checks of each package's tests, and the packages, it changes.
+      moved = builtins.filter (n: (bins.checks.${system}.${n}.drvPath or null) != checks.${n}.drvPath) (lib.attrNames (tests checks))
+        ++ builtins.filter (n: (bins.packages.${system}.${n}.drvPath or null) != all.${n}.drvPath) (lib.attrNames all);
+      # What it takes that it should refuse: a name no tested package has,
+      # a library, and a name not in a list.
+      taken = builtins.filter (b: (builtins.tryEval ((withBins b).checks.${system}.rust-test-members-shared.drvPath or null)).success)
+        [ { members-shard = [ "members-other" ]; } { members-shared = [ "members-shared" ]; } { members-shared = "members-other"; } ];
+      # members-shared's tests, then members-other's program where they ran.
+      tested = bins.checks.${system}.rust-test-members-shared.overrideAttrs (o: {
+        postCheck = ''
+          [ "$("''${CARGO_TARGET_DIR:-target}"/debug/members-other)" = 7 ] \
+            || { echo "members-shared's check didn't build members-other's program beside its tests"; exit 1; }
+        '' + (o.postCheck or "");
+      });
+    in
+    pkgs.runCommand "house-members-test-bins-check" { } (
+      if moved != [ "rust-test-members-shared" ] then "echo 'rust.testBins changes ${if moved == [ ] then "nothing" else toString moved}, where it should change rust-test-members-shared alone'; exit 1"
+      else if taken != [ ] then "echo ${lib.escapeShellArg "rust.testBins takes ${builtins.toJSON taken}"}; exit 1"
+      else "[ -e ${tested} ] && touch $out"
+    );
 }

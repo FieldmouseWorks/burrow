@@ -41,7 +41,11 @@
   # its own, rust-test-PACKAGE, built without the other packages' tests, so
   # a change to one package's tests reruns only its own; `readsTests =
   # [ "lints" ]` names the packages whose tests read every package's tests
-  # (a lint over them), whose checks build with them all.
+  # (a lint over them), whose checks build with them all. `testBins =
+  # { cli-tests = [ "cli" ]; }` names, for a package whose tests run other
+  # packages' programs, those packages: its check builds their programs
+  # first (`cargo build --bins -p`), beside its tests where `cargo test
+  # --workspace` would have (its testBinaries holds only the tests).
   rust ? null,
   # Python: ruff's error rules (syntax errors, undefined names) over DIRS.
   # `format = true` also holds them to `ruff format`.
@@ -75,6 +79,7 @@ let
     include = [ ];
     members = false;
     readsTests = [ ];
+    testBins = { };
     nativeBuildInputs = _: [ ];
     buildInputs = _: [ ];
   } // (if rust == null then { } else rust);
@@ -601,10 +606,12 @@ let
   # so each is built every way the checks and packages build it: the whole
   # workspace (clippy, rust-package-sources, a workspace's package) and each
   # package alone (its rust-test-PACKAGE, and its package under
-  # rust.members). No change to code rebuilds them, and every check and
-  # package compiles only the workspace's own crates. Their targets go to
-  # the store as crane packs them, compressed: the build store takes each
-  # in one upload, which must end within its token's few minutes.
+  # rust.members), and a check that builds programs for its tests
+  # (rust.testBins) has a layer of its own on the dev one (rustChecks). No
+  # change to code rebuilds them, and every check and package compiles only
+  # the workspace's own crates. Their targets go to the store as crane
+  # packs them, compressed: the build store takes each in one upload, which
+  # must end within its token's few minutes.
   rustShared = pkgs:
     let
       craneLib = craneFor pkgs;
@@ -672,6 +679,8 @@ let
         let
           name = nameOf d;
           whole = builtins.elem name rustCfg.readsTests;
+          extraBins = rustCfg.testBins.${name} or [ ];
+          programs = lib.concatMapStrings (p: "cargoWithProfile build --locked --bins -p ${lib.escapeShellArg p}\n") extraBins;
           # untestedSrc with its own files over it, or all of it.
           view = common // {
             src = if whole then rustSrc.src else untestedSrc;
@@ -723,13 +732,43 @@ let
               [ -n "$(ls $out/bin)" ]
             '';
           });
+        } // lib.optionalAttrs (extraBins != [ ]) {
+          # The programs its tests run (rust.testBins), built first into the
+          # target directory its tests run from. `cargo build --bins -p`
+          # gives a dependency the features of the program alone, without
+          # the dev-dependencies `cargo test` adds, so the dev build may hold
+          # it built another way: this check's own layer on it builds that,
+          # from the dev build's stand-in source, and crane stores only what
+          # the layer adds. No other check changes.
+          cargoArtifacts = craneLib.mkCargoDerivation (common // {
+            src = dev.src;
+            pname = name;
+            pnameSuffix = "-test-programs-deps";
+            cargoArtifacts = dev;
+            doCheck = false;
+            buildPhaseCargoCommand = programs;
+          });
+          preCheck = programs;
         });
       # A name that isn't a tested package's would leave the lint it means
       # without the tests it reads.
       unknown = lib.subtractLists (map nameOf testedDirs) rustCfg.readsTests;
+      # rust.testBins: a tested package's name to a list of names, each a
+      # workspace package with a program for `cargo build --bins -p`.
+      binsShaped = builtins.isAttrs rustCfg.testBins
+        && lib.all (v: builtins.isList v && lib.all builtins.isString v) (lib.attrValues rustCfg.testBins);
+      binsUnknown = lib.subtractLists (map nameOf testedDirs) (lib.attrNames rustCfg.testBins);
+      binsWithout = builtins.filter (p: !(lib.any (d: nameOf d == p && hasBinary (fromRust d)) testedDirs))
+        (lib.concatLists (lib.attrValues rustCfg.testBins));
     in
     assert lib.assertMsg (unknown == [ ])
       "rust.readsTests names no package whose tests the checks run: ${toString unknown}";
+    assert lib.assertMsg binsShaped
+      "rust.testBins takes, for a tested package's name, a list of the packages whose programs its tests run";
+    assert lib.assertMsg (binsUnknown == [ ])
+      "rust.testBins names no package whose tests the checks run: ${toString binsUnknown}";
+    assert lib.assertMsg (binsWithout == [ ])
+      "rust.testBins names no package of the workspace with a program: ${toString binsWithout}";
     {
       # They read the tests, and clippy compiles them, but neither runs one.
       rust-fmt = craneLib.cargoFmt (rustSrc // { cargoExtraArgs = "--all"; passthru.testFiles = [ ]; });
