@@ -168,6 +168,9 @@ fn records_written_under_a_context_ceiling_still_read() {
     assert_eq!(warning.dimensions, [BudgetDimension::SessionContext]);
     // It no longer holds the job: the ceiling it names is gone.
     assert!(!is_capped(&job) && admit(&job).is_ok());
+    let section = probe::render_jobs_section(&cfg, crate::now() - 3600, crate::now() + 60);
+    let row = section.lines().find(|l| l.contains(job.id)).unwrap();
+    assert!(!row.contains("BUDGET"), "probe flags no stale cap: {row}");
 
     let comment = report::render_cap_comment_body(job.id, &cap, None);
     assert!(

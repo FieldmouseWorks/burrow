@@ -180,6 +180,15 @@ pub struct BudgetCap {
     pub usage: UsageSummary,
     pub ceilings: CeilingsSnapshot,
     pub preserved: PreservedContext,
+    /// 0 for a job's first cap; one more than the record a cap replaced when
+    /// that record no longer held, so its reports are told apart from the
+    /// stale record's (see [`DeliveryState::track_cap`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl BudgetCap {
@@ -215,6 +224,25 @@ pub struct DeliveryState {
     pub standalone_warning_delivered: bool,
     #[serde(default)]
     pub standalone_cap_delivered: bool,
+    /// The [`BudgetCap::generation`] the cap fields above describe.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cap_generation: u32,
+}
+
+impl DeliveryState {
+    /// Point the cap fields at `cap`: a cap that replaced a stale record
+    /// starts its delivery afresh, warning fields kept.
+    pub fn track_cap(&mut self, cap: &BudgetCap) {
+        if self.cap_generation != cap.generation {
+            *self = Self {
+                warning_attempted: self.warning_attempted,
+                warning_delivered: self.warning_delivered,
+                standalone_warning_delivered: self.standalone_warning_delivered,
+                cap_generation: cap.generation,
+                ..Self::default()
+            };
+        }
+    }
 }
 
 /// Evaluate which dimensions strictly passed half their configured ceiling.
@@ -424,7 +452,12 @@ pub fn record_warning_if_needed(job: &Job, turn: &str, snap: &JobSnapshot) -> Re
 /// preserved context. A record that no longer holds is replaced, not merged
 /// into.
 pub fn build_cap(job: &Job, turn: &str, snap: &JobSnapshot, breach: BudgetBreach) -> BudgetCap {
-    match load_cap(job).filter(BudgetCap::holds) {
+    let (live, generation) = match load_cap(job) {
+        Some(cap) if cap.holds() => (Some(cap), 0),
+        Some(stale) => (None, stale.generation + 1),
+        None => (None, 0),
+    };
+    match live {
         Some(mut existing) => {
             existing.usage = UsageSummary::from(snap);
             for d in breach.dimensions {
@@ -456,6 +489,7 @@ pub fn build_cap(job: &Job, turn: &str, snap: &JobSnapshot, breach: BudgetBreach
             usage: UsageSummary::from(snap),
             ceilings: CeilingsSnapshot::from(&job.cfg.budgets),
             preserved: capture_preserved_context(job, turn),
+            generation,
         },
     }
 }
