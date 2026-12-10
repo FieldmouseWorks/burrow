@@ -268,7 +268,7 @@ fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
 
 fn probe_default_socket(socket_path: &Path) -> Option<(Backend, bool)> {
     match fs::symlink_metadata(socket_path) {
-        Ok(_) => Some(match super::daemon::validate_socket_path(socket_path) {
+        Ok(_) => Some(match super::server::validate_socket_path(socket_path) {
             Ok(()) => (Backend::Socket(socket_path.to_path_buf()), true),
             Err(why) => (
                 Backend::Unavailable(format!("{}: {why}", socket_path.display())),
