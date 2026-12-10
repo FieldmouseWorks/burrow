@@ -5,7 +5,7 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Admit, LOCK_TIMEOUT, LeaseFile, LeaseGuard, Pool, RESERVE, acquire_lock_timeout,
+    Admit, LOCK_TIMEOUT, LeaseFile, LeaseGuard, Pool, RESERVE, Viewer, acquire_lock_timeout,
     admit_decision, current_creds, daemon, dir::Backend, guarded_admit_decision, now_ms,
     peaks::PeakFile, process_start_ticks, server,
 };
@@ -124,6 +124,7 @@ pub(super) fn handle_try_acquire_splittable(
         max_wait,
         true,
         min_reserve,
+        state.viewer(peer),
     ) {
         Ok(Some(expected)) => state.insert_lease(peer, &req.key, expected, now),
         Ok(None) => daemon::Response::Wait,
@@ -224,6 +225,7 @@ impl Pool {
                     req.max_wait,
                     self.shared,
                     RESERVE,
+                    Viewer::All,
                 )? {
                     Some(expected) => expected,
                     None => return Ok(LocalSplittableOutcome::Wait),
@@ -416,8 +418,8 @@ fn daemon_reply_err(resp: daemon::Response) -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "splittable_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "splittable_peer_tests.rs"]
 mod peer_tests;
+#[cfg(test)]
+#[path = "splittable_tests.rs"]
+mod tests;

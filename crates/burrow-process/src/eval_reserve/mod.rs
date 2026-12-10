@@ -35,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use admit::{admit_decision, guarded_admit_decision, other_unspent, retry_admit_decision};
+use admit::{Viewer, admit_decision, guarded_admit_decision, other_unspent, retry_admit_decision};
 use dir::{Backend, acquire_flock, current_creds, proc_hides_other_users, read_json_file};
 use peaks::PeakFile;
 
@@ -503,6 +503,7 @@ impl Pool {
                 req.max_wait,
                 self.shared,
                 RESERVE,
+                Viewer::All,
             )?
             else {
                 return Ok(None);
@@ -551,6 +552,7 @@ impl Pool {
                 req.max_wait,
                 self.shared,
                 RESERVE,
+                Viewer::All,
             )?
             else {
                 return Ok(None);
@@ -577,25 +579,30 @@ impl Pool {
             if stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
+            let asked_at = wait_started.elapsed();
             let req = Admit {
                 room: &room_fn,
                 headroom,
                 busy_local: 0,
                 side_cap: 1,
-                wait_elapsed: wait_started.elapsed(),
+                wait_elapsed: asked_at,
                 max_wait,
             };
             match self.try_acquire_retry(&req) {
                 Ok(Some(lease)) => return Ok(Some(lease)),
-                Ok(None) => {
-                    if wait_started.elapsed() >= max_wait {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out waiting for machine-wide evaluation memory capacity",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
+                // Asked at max_wait, the decision itself times out, saying
+                // why ([`retry_admit_decision`]): a wait there is a
+                // coordinator that never will.
+                Ok(None) if asked_at >= max_wait => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for machine-wide evaluation memory capacity: the coordinator still answered wait at max_wait",
+                    ));
                 }
+                // Past max_wait since it was asked: ask once more at it, for
+                // the decision's own timeout and why.
+                Ok(None) if wait_started.elapsed() >= max_wait => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(200)),
                 Err(e)
                     if e.kind() == io::ErrorKind::TimedOut && wait_started.elapsed() < max_wait =>
                 {

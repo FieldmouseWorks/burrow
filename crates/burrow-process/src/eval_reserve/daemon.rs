@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LeaseFile, LeaseRecord, NEXT_SEQ, RESERVE,
-    admit_decision, cgroup,
+    Viewer, admit_decision, cgroup,
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
     durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms, other_unspent,
     peaks::{DynamicPeakLimiter, DynamicPeakPlan, PeakFile},
@@ -134,6 +134,8 @@ pub(super) struct DaemonState {
     pub(super) peaks: PeakFile,
     config: DaemonConfig,
     dynamic_peaks: DynamicPeakLimiter,
+    /// The coordinator's own user, which like root sees every lease by name.
+    own_uid: Option<u32>,
 }
 
 impl DaemonState {
@@ -157,7 +159,18 @@ impl DaemonState {
             peaks,
             config,
             dynamic_peaks: DynamicPeakLimiter::default(),
+            own_uid: my_uid,
         })
+    }
+
+    /// What `peer` may see of other owners' leases: all of them for root
+    /// and the coordinator's own user, else only its own uid's by name.
+    pub(super) fn viewer(&self, peer: PeerCred) -> Viewer {
+        if peer.uid == 0 || Some(peer.uid) == self.own_uid {
+            Viewer::All
+        } else {
+            Viewer::Uid(peer.uid)
+        }
     }
 
     pub(super) fn handle(&mut self, peer: PeerCred, req: Request) -> Response {
@@ -412,6 +425,7 @@ impl DaemonState {
             max_wait,
             true,
             min_reserve,
+            self.viewer(peer),
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
@@ -445,6 +459,7 @@ impl DaemonState {
             max_wait,
             true,
             min_reserve,
+            self.viewer(peer),
         ) {
             Ok(Some(expected)) => self.insert_lease(peer, key, expected, now),
             Ok(None) => Response::Wait,
