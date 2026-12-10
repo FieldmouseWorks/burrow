@@ -423,7 +423,7 @@ fn a_budget_capped_job_is_not_watched() {
     fs::write(job.turn("1", "started"), "1000\n").unwrap();
     fs::write(
         job.turn("1", "outcome"),
-        "budget cap exceeded: session context 212405 tokens >= ceiling 200000 tokens\n",
+        "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
     )
     .unwrap();
 
@@ -449,7 +449,7 @@ fn a_budget_capped_job_with_quota_question_and_policy_has_no_waits() {
     fs::write(job.turn("1", "started"), "1000\n").unwrap();
     fs::write(
         job.turn("1", "outcome"),
-        "budget cap exceeded: session context 212405 tokens >= ceiling 200000 tokens\n",
+        "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
     )
     .unwrap();
     fs::write(job.turn("1", "end"), "ask\n").unwrap();

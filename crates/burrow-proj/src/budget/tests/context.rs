@@ -2,7 +2,8 @@
 //! telemetry, so however full a session gets it never warns or stops a job
 //! while spend stays under the USD ceilings, even under a `proj.json` that
 //! still names the dropped `sessionContextTokens`. Warning and cap records
-//! written while that ceiling was enforced still read.
+//! written while that ceiling was enforced still read, but one that breached
+//! only that ceiling no longer holds its job.
 
 use super::*;
 
@@ -165,8 +166,8 @@ fn records_written_under_a_context_ceiling_still_read() {
     assert_eq!(cap.ceilings.session_context_tokens, Some(200_000));
     let warning = load_warning(&job).expect("an old warning record still reads");
     assert_eq!(warning.dimensions, [BudgetDimension::SessionContext]);
-    // A job stopped then stays stopped: its record is what holds it.
-    assert!(is_capped(&job) && admit(&job).is_err());
+    // It no longer holds the job: the ceiling it names is gone.
+    assert!(!is_capped(&job) && admit(&job).is_ok());
 
     let comment = report::render_cap_comment_body(job.id, &cap, None);
     assert!(
@@ -206,4 +207,84 @@ fn reports_show_occupancy_as_telemetry_only() {
         assert!(!body.contains("-token ceiling"), "{body}");
         assert!(!body.contains("endless summaries"), "{body}");
     }
+}
+
+/// Writes a `budget-cap` record as a version that still enforced a context
+/// ceiling wrote it, breaching `dimensions` with `summary`.
+fn write_legacy_cap(job: &Job, dimensions: Value, summary: &str) {
+    let snap = snapshot_job(job);
+    let mut cap = serde_json::to_value(state::build_cap(
+        job,
+        "1",
+        &snap,
+        BudgetBreach {
+            dimensions: vec![BudgetDimension::JobCost],
+            summary: String::new(),
+        },
+    ))
+    .unwrap();
+    cap["breach"] = json!({"dimensions": dimensions, "summary": summary});
+    cap["ceilings"]["session_context_tokens"] = 200_000.into();
+    crate::ask::ensure(job).unwrap();
+    fs::write(crate::ask::host_path(job, state::CAP_FILE), cap.to_string()).unwrap();
+}
+
+#[test]
+fn a_stale_session_context_cap_no_longer_holds_a_job() {
+    const CONTEXT: &str = "session context 203344 tokens >= ceiling 200000 tokens";
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_cfg(tmp.path());
+    let job = Job::new(&cfg, "stale-context-cap");
+    seed_finished_turn(&job, 203_344);
+    // The outcome the turn refused under the old ceiling ended with, alone and
+    // then with the cap record it was written from.
+    fs::write(
+        job.turn("1", "outcome"),
+        format!("budget cap exceeded: {CONTEXT}\n"),
+    )
+    .unwrap();
+    for phase in ["outcome only", "outcome and record"] {
+        if phase == "outcome and record" {
+            write_legacy_cap(&job, json!(["session-context"]), CONTEXT);
+            assert!(load_cap(&job).is_some(), "{phase}: the record still reads");
+        }
+        assert_eq!(cap_checked(&job), Ok(None), "{phase}: turns refuse on this");
+        assert_eq!(state::cap_record_checked(&job), Ok(false), "{phase}");
+        assert!(!is_capped(&job), "{phase}");
+        assert!(admit(&job).is_ok(), "{phase}: a reply must be admitted");
+        assert!(
+            matches!(
+                check_before_run(&cfg, &job, "2", "claude", None),
+                Ok(Some(_))
+            ),
+            "{phase}: the next run must start"
+        );
+        assert!(
+            evaluate_after_run(&cfg, &job, "1", false).is_none(),
+            "{phase}"
+        );
+    }
+
+    // A spend breach still holds, from its outcome and from a record that
+    // also names session context.
+    let usd = "turn cost $3.1000 (measured) >= ceiling $3.00";
+    let spent = Job::new(&cfg, "stale-context-and-usd-cap");
+    seed_finished_turn(&spent, 203_344);
+    fs::write(
+        spent.turn("1", "outcome"),
+        format!("budget cap exceeded: {CONTEXT}; {usd}\n"),
+    )
+    .unwrap();
+    assert!(is_capped(&spent) && admit(&spent).is_err(), "outcome only");
+    write_legacy_cap(
+        &spent,
+        json!(["session-context", "turn-cost"]),
+        &format!("{CONTEXT}; {usd}"),
+    );
+    assert!(matches!(cap_checked(&spent), Ok(Some(_))));
+    assert!(
+        is_capped(&spent) && admit(&spent).is_err(),
+        "with its record"
+    );
+    assert!(check_before_run(&cfg, &spent, "2", "claude", None).is_err());
 }
