@@ -84,12 +84,24 @@ fn a_stand_in_takes_the_machines_coordinator_place_in_and_out_of_a_heavy_slot() 
             (socket.clone(), true),
             "{slot:?}"
         );
+        // With one, it's shared only in a heavy slot, as a machine without
+        // a coordinator would have it, though this one has a coordinator.
         assert_eq!(
             resolve(&m, &user, &env(&m, slot, false, false, true)),
-            (stand_in.clone(), true),
+            (stand_in.clone(), slot.is_some()),
             "{slot:?}"
         );
     }
+    // Where the machine has no coordinator either, out of a slot: its
+    // private directory, unshared, so a stand-in admits as CI's machine does.
+    let gone = Machine {
+        socket: m.socket.with_file_name("absent.sock"),
+        ..machine()
+    };
+    assert_eq!(
+        resolve(&gone, &user, &env(&gone, None, false, false, false)),
+        (format!("dir {}", gone.private.display()), false)
+    );
     // In a heavy slot, where an explicit state directory or mocked memory
     // never escape the coordinator, the stand-in is the coordinator.
     assert_eq!(
@@ -157,7 +169,6 @@ fn a_stand_in_machine_pool_reserves_and_learns_in_the_stand_in() {
     // The first word holds for the process: a second leaves it be.
     assert_eq!(stand_in_machine(tmp.path().join("other")), at);
     let pool = super::super::Pool::machine_for_key("repo:acme/widget:apart".into());
-    assert!(pool.is_shared());
     pool.record_peak(6 << 30);
     assert_eq!(pool.expected(), Some(6 << 30));
     let peaks = fs::read_to_string(at.join("peaks.json")).unwrap();

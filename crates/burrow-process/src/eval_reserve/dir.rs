@@ -342,8 +342,11 @@ static STAND_IN: OnceLock<PathBuf> = OnceLock::new();
 /// learns in `dir`, a reservation directory standing in for the machine's
 /// coordinator wherever the machine's own reservations would be used (its
 /// socket, in a heavy slot or on a self-hosted runner too, or a private
-/// per-user directory), and shared as the coordinator's are; so no test
-/// reserves or learns peaks on the machine it runs on. A state the test
+/// per-user directory); so no test reserves or learns peaks on the machine
+/// it runs on. Its pools are shared in a heavy slot or on a self-hosted
+/// runner and unshared outside them, as a machine without a coordinator
+/// (CI's) gives them, whether or not the machine running the test has one,
+/// so a test admits the same wherever it runs. A state the test
 /// sets itself outside those contexts (`BURROW_EVAL_SOCKET`,
 /// `BURROW_EVAL_STATE_DIR`, or mocked memory) still wins, and a dynamic
 /// user never gets a stand-in. The first call's `dir` holds for the
@@ -423,7 +426,7 @@ pub(super) fn resolve_backend_with(
         return isolated_mock_backend(env.runner_temp, false);
     }
     if let Some(dir) = stand_in {
-        return (Backend::Dir(dir.to_path_buf()), true);
+        return (Backend::Dir(dir.to_path_buf()), false);
     }
     resolve_machine_backend(
         default_socket,
