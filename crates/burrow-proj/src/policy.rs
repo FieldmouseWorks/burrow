@@ -4,6 +4,7 @@ use crate::record::{JobFile, TurnFile};
 use crate::wait::{Facts, Rule, Wait};
 use crate::{config::Config, job::Job, now, read, swap, systemd};
 use burrow_settings::pipeline::{Layer, Level};
+use burrow_settings::registry::{self, Class};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -14,7 +15,7 @@ pub enum Identity {
     Local,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Manual,
     Sorting,
@@ -60,7 +61,7 @@ pub fn bind_in(job: &Job, identity: Identity, kind: Kind, layer: Layer) -> Resul
 }
 pub fn kind(role: Option<&str>, inbox: bool) -> Kind {
     match role {
-        Some("triage" | "planner") => Kind::Sorting,
+        Some(name) if registry::find(name).is_some_and(|e| e.class == Class::Sort) => Kind::Sorting,
         Some(_) => Kind::Automated,
         None if inbox => Kind::Automated,
         None => Kind::Manual,
@@ -650,7 +651,7 @@ fn reconcile_job(
         }
         let result = if rec.state == "queued" {
             if job.retry_pending(&rec.turn) {
-                crate::retry::Identity::restore(&job, &rec.turn)?;
+                crate::turn::identity::Identity::restore(&job, &rec.turn)?;
             }
             crate::turn::launch(cfg, &job, rec.first)
                 .then_some(())
@@ -861,5 +862,39 @@ mod parent_tests {
         assert!(automated_parent(&cfg, "auto"));
         // Unknown parents fail closed.
         assert!(automated_parent(&cfg, "gone"));
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn kind_reads_registry_sort_class_without_hardcoding_role_names() {
+        for e in registry::REGISTRY {
+            let want = if e.class == Class::Sort {
+                Kind::Sorting
+            } else {
+                Kind::Automated
+            };
+            assert_eq!(kind(Some(e.name), false), want, "{}", e.name);
+            assert_eq!(kind(Some(e.name), true), want, "{}", e.name);
+        }
+        assert_eq!(kind(Some("unregistered-role"), false), Kind::Automated);
+        assert_eq!(kind(None, true), Kind::Automated);
+        assert_eq!(kind(None, false), Kind::Manual);
+
+        let src = fs::read_to_string(burrow_test::manifest_dir!().join("src/policy.rs")).unwrap();
+        let non_test = src.split("#[cfg(test)]").next().unwrap();
+        for sort_role in registry::REGISTRY
+            .iter()
+            .filter(|e| e.class == Class::Sort)
+            .map(|e| e.name)
+        {
+            assert!(
+                !non_test.contains(&format!("\"{sort_role}\"")),
+                "policy.rs must read Class::Sort from registry rather than hardcoding {sort_role:?}"
+            );
+        }
     }
 }

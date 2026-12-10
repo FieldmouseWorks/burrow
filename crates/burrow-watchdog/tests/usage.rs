@@ -26,8 +26,8 @@ fn on_claude(since: f64, due: f64) -> Value {
 fn opened(m: &Machine) -> Vec<String> {
     m.notices()
         .iter()
-        .filter(|n| n[0] == "open")
-        .map(|n| n[3].clone())
+        .filter(|n| n[..2] == ["open", "--handled"])
+        .map(|n| n[4].clone())
         .collect()
 }
 

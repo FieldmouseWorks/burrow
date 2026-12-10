@@ -17,7 +17,6 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde::{Deserialize, Serialize};
 
 mod authority;
-pub(crate) use authority::Identity;
 
 use crate::held::Held;
 use crate::record::{TurnFile, TurnMarker};
@@ -139,7 +138,7 @@ impl Checkpoint {
                     "retry was cancelled or superseded",
                 ));
             }
-            Identity::capture(job, n).map_err(io::Error::other)?;
+            crate::turn::identity::Identity::capture(job, n).map_err(io::Error::other)?;
             match census(job) {
                 Ok(_census) => {
                     return crate::record::mark_turn(job, n, TurnMarker::RetryMigration)
@@ -379,7 +378,7 @@ fn look(cfg: &Config) -> io::Result<Later> {
         crate::ask::ensure(&job).map_err(io::Error::other)?;
         if Checkpoint::load(&job, &n)?.is_none() {
             let state = checkpoint(cfg, &job, &n, pid, first)?;
-            Identity::capture_legacy(&job, &n).map_err(io::Error::other)?;
+            authority::capture_legacy(&job, &n).map_err(io::Error::other)?;
             let _census = match census(&job) {
                 Ok(held) => held,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -486,7 +485,7 @@ fn look(cfg: &Config) -> io::Result<Later> {
         // cannot write an outcome. A crash cannot bypass the next delay.
         let prepare = || -> io::Result<()> {
             swap(&attempt, &now_nanos().to_string())?;
-            Identity::restore(&job, &n).map_err(io::Error::other)?;
+            crate::turn::identity::Identity::restore(&job, &n).map_err(io::Error::other)?;
             if crate::record::has_outcome(&job, &n) {
                 crate::record::mark_turn(&job, &n, TurnMarker::Outcome).remove()?;
             }

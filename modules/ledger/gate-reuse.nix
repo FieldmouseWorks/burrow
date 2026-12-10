@@ -157,8 +157,12 @@ in
       burrow.pipeline.layer = "train";
       description = "ledger: answer gate-reuse lookups on ${reuse.listen}";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" "burrow-ledger-access.service" ];
+      wants = [ "network-online.target" "burrow-ledger-access.service" ];
+      # Restart atomically after daemon-reload rather than stopping before
+      # reload while conary-gate-reuse.path's PathExists= would immediately
+      # re-start it.
+      stopIfChanged = false;
       unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
       environment = {
         CONARY_LEDGER = cfg.dir;

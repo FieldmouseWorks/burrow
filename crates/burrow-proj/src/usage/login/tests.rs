@@ -247,6 +247,6 @@ fn no_plan_hold_holds_an_api_run() {
         engine: "claude-api".into(),
         ..Choice::default()
     };
-    crate::retry::Identity::capture_choice(&job, "1", &choice).unwrap();
+    crate::turn::identity::Identity::capture_choice(&job, "1", &choice).unwrap();
     assert_eq!(run_of(&cfg, "api-1"), api);
 }
