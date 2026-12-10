@@ -988,7 +988,7 @@ in
         User = flowUser;
         LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
         ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig}" + lib.optionalString (name == "conary-flow-kick@") " %I";
-        TimeoutStartSec = "15min";
+        TimeoutStartSec = if name == "conary-flow-kick" then "30min" else "15min";
       };
     });
   };

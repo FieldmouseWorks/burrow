@@ -77,6 +77,9 @@ let
         || (sc.RestartSteps or null) == null
         || (sc.RestartMaxDelaySec or null) == null
       then "conary-flow-watch must force-restart only on exit 75 with backoff" else null)
+    (if on.systemd.services.conary-flow-kick.serviceConfig.TimeoutStartSec != "30min"
+        || on.systemd.services."conary-flow-kick@".serviceConfig.TimeoutStartSec != "15min"
+      then "conary-flow-kick must allow 30min for full-pass kicks across all held repos" else null)
   ];
 in
 pkgs.runCommand "ledger-flow-watch-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
