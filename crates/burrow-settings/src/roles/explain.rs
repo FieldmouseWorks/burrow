@@ -7,7 +7,10 @@
 //! them: no issue door takes them ([`crate::valid_command`]).
 
 use super::store::Document;
-use super::{InForce, Key, Roles, merge_offers_with_plugins, plugin_models_for, ranked};
+use super::{
+    InForce, Key, Roles, check_removed_fallback, merge_offers_with_plugins, plugin_models_for,
+    ranked,
+};
 use crate::Config;
 use crate::registry::{self, UNREGISTERED};
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,6 +179,52 @@ fn plural(n: usize, what: &str) -> String {
     }
 }
 
+fn check_entries(
+    doc: &Document,
+    engines: &[String],
+    errors: &mut Vec<String>,
+    notices: &mut Vec<String>,
+) {
+    let offered = match merge_offers_with_plugins(&doc.offers, engines, &doc.plugins) {
+        Ok(offered) => offered,
+        Err(e) => {
+            errors.push(format!("offers: {e}"));
+            return;
+        }
+    };
+    // Each key alone, so every one that's wrong is said.
+    let pm = plugin_models_for(&doc.offers, &doc.plugins);
+    let one = |roles: BTreeMap<_, _>, models: BTreeMap<_, _>| {
+        Roles { roles, models }.check_with_plugins(&offered, &pm)
+    };
+    for (key, route) in &doc.routing.roles {
+        let alone = BTreeMap::from([(key.clone(), route.clone())]);
+        errors.extend(one(alone, BTreeMap::new()).err());
+    }
+    for (key, tuning) in &doc.routing.models {
+        let alone = BTreeMap::from([(key.clone(), tuning.clone())]);
+        errors.extend(one(BTreeMap::new(), alone).err());
+    }
+    for (removed, fallback) in &doc.removed_fallbacks {
+        errors.extend(check_removed_fallback(removed, fallback, &offered).err());
+    }
+    for (name, setup) in &doc.setups.saved {
+        if let Err(e) = setup.check_with_plugins(&offered, &pm) {
+            notices.push(format!("setup {name} can't be put in force now: {e}"));
+        }
+    }
+    if let Some(Err(e)) = doc
+        .setups
+        .previous
+        .as_ref()
+        .map(|p| p.check_with_plugins(&offered, &pm))
+    {
+        notices.push(format!(
+            "what engines use back would put in force can't be now: {e}"
+        ));
+    }
+}
+
 impl Config {
     /// `roles`: every registered role, then every other name the role
     /// settings key, each with its class, the engines its turns take, its
@@ -314,39 +363,7 @@ impl Config {
         if let Err(e) = self.ready_doc(&doc, false) {
             errors.push(e);
         }
-        match merge_offers_with_plugins(&doc.offers, &self.engines, &doc.plugins) {
-            Err(e) => errors.push(format!("offers: {e}")),
-            Ok(offered) => {
-                // Each key alone, so every one that's wrong is said.
-                let pm = plugin_models_for(&doc.offers, &doc.plugins);
-                let one = |roles: BTreeMap<_, _>, models: BTreeMap<_, _>| {
-                    Roles { roles, models }.check_with_plugins(&offered, &pm)
-                };
-                for (key, route) in &doc.routing.roles {
-                    let alone = BTreeMap::from([(key.clone(), route.clone())]);
-                    errors.extend(one(alone, BTreeMap::new()).err());
-                }
-                for (key, tuning) in &doc.routing.models {
-                    let alone = BTreeMap::from([(key.clone(), tuning.clone())]);
-                    errors.extend(one(BTreeMap::new(), alone).err());
-                }
-                for (name, setup) in &doc.setups.saved {
-                    if let Err(e) = setup.check_with_plugins(&offered, &pm) {
-                        notices.push(format!("setup {name} can't be put in force now: {e}"));
-                    }
-                }
-                if let Some(Err(e)) = doc
-                    .setups
-                    .previous
-                    .as_ref()
-                    .map(|p| p.check_with_plugins(&offered, &pm))
-                {
-                    notices.push(format!(
-                        "what engines use back would put in force can't be now: {e}"
-                    ));
-                }
-            }
-        }
+        check_entries(&doc, &self.engines, &mut errors, &mut notices);
         match doc.routing.in_force_with_plugins(
             &doc.offers,
             &self.engines,

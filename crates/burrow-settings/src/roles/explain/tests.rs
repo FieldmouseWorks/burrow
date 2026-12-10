@@ -358,6 +358,103 @@ fn check_fails_when_a_turn_would_and_a_document_that_does_not_read_fails_it_too(
 }
 
 #[test]
+fn check_reports_every_invalid_removed_fallback_even_with_other_errors() {
+    let (d, mut cfg) = rig();
+    let legacy = d.path().join("old");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("roles"), "triage claude\n").unwrap();
+    cfg.legacy_roles = Some(legacy);
+    cfg.engines = vec!["claude".into(), "claude-api".into()];
+    hand_edit(
+        &cfg,
+        json!({
+            "routing": {
+                "roles": {"fix": {"engine": "antigravity"}},
+                "models": {"triage claude": {"model": "huge", "effort": null}}
+            },
+            "removedFallbacks": {
+                "BadName": "claude",
+                "gone-a": "antigravity",
+                "gone-b": "nowhere"
+            }
+        }),
+    );
+    let err = run(&cfg, "check").unwrap_err();
+    assert!(
+        err.contains("error: proj's old role settings aren't moved"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: role fix: unknown engine antigravity"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: model triage claude: claude doesn't offer that model"),
+        "{err}"
+    );
+    assert!(err.contains("error: unknown engine BadName"), "{err}");
+    assert!(
+        err.contains("error: removed fallback gone-a -> antigravity: unknown engine antigravity"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: removed fallback gone-b -> nowhere: unknown engine nowhere"),
+        "{err}"
+    );
+    assert!(err.ends_with("6 errors, 0 notices"), "{err}");
+}
+
+#[test]
+fn check_reports_multiple_removed_fallbacks_when_an_engine_is_removed_or_alone() {
+    let (_d, mut cfg) = rig();
+    cfg.engines = vec!["claude".into(), "claude-api".into(), "antigravity".into()];
+    run(&cfg, "role fix antigravity").unwrap();
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.roles_file()).unwrap()).unwrap();
+    doc["removedFallbacks"] = json!({
+        "gone-a": "antigravity",
+        "gone-b": "nowhere"
+    });
+    hand_edit(&cfg, doc);
+    cfg.engines = vec!["claude".into(), "claude-api".into()];
+
+    let err = run(&cfg, "check").unwrap_err();
+    assert!(
+        err.contains("error: role fix: unknown engine antigravity"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: removed fallback gone-a -> antigravity: unknown engine antigravity"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: removed fallback gone-b -> nowhere: unknown engine nowhere"),
+        "{err}"
+    );
+    assert!(err.ends_with("3 errors, 0 notices"), "{err}");
+
+    hand_edit(
+        &cfg,
+        json!({
+            "removedFallbacks": {
+                "gone-a": "nowhere-a",
+                "gone-b": "nowhere-b"
+            }
+        }),
+    );
+    let err = run(&cfg, "check").unwrap_err();
+    assert!(
+        err.contains("error: removed fallback gone-a -> nowhere-a: unknown engine nowhere-a"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: removed fallback gone-b -> nowhere-b: unknown engine nowhere-b"),
+        "{err}"
+    );
+    assert!(err.contains("2 errors,"), "{err}");
+}
+
+#[test]
 fn a_route_to_an_engine_not_offered_is_a_problem_for_each_role_it_reaches() {
     let force = InForce {
         roles: BTreeMap::from([(

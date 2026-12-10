@@ -479,6 +479,17 @@ pub(crate) fn default_models_for(
     models
 }
 
+/// Validate one `removedFallbacks` entry against the offered engines.
+pub(crate) fn check_removed_fallback(
+    removed: &str,
+    fallback: &str,
+    offers: &BTreeMap<String, Offer>,
+) -> Result<(), String> {
+    engine_syntax(removed)?;
+    known_engine(fallback, offers)
+        .map_err(|e| format!("removed fallback {removed} -> {fallback}: {e}"))
+}
+
 /// Merge persisted offers over the machine's default offers and any live
 /// installed engine plugins. Every persisted entry is checked for valid syntax
 /// and plain words; when `configured` is non-empty, only engines present in
@@ -538,9 +549,7 @@ impl Roles {
         let plugin_models = plugin_models_for(offers, plugins);
         self.check_with_plugins(&offered, &plugin_models)?;
         for (removed, fallback) in removed_fallbacks {
-            engine_syntax(removed)?;
-            known_engine(fallback, &offered)
-                .map_err(|e| format!("removed fallback {removed} -> {fallback}: {e}"))?;
+            check_removed_fallback(removed, fallback, &offered)?;
         }
         let mut roles = default_routes_for(configured, plugins);
         roles.extend(self.roles.clone());
