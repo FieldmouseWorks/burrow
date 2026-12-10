@@ -11,7 +11,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-type LegacyHook = Arc<dyn Fn(&daemon::Request, &mut daemon::DaemonState) + Send + Sync>;
+pub(super) type LegacyHook = Arc<dyn Fn(&daemon::Request, &mut daemon::DaemonState) + Send + Sync>;
 
 fn start_legacy_daemon(socket: PathBuf, state_dir: PathBuf, hook: LegacyHook) -> RunningDaemon {
     let stop = Arc::new(AtomicBool::new(false));
@@ -100,7 +100,7 @@ fn start_legacy_daemon(socket: PathBuf, state_dir: PathBuf, hook: LegacyHook) ->
     }
 }
 
-fn legacy_socket_backend(key: &str, hook: LegacyHook) -> TestBackend {
+pub(super) fn legacy_socket_backend(key: &str, hook: LegacyHook) -> TestBackend {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("run/reserve.sock");
     let state = tmp.path().join("state");
@@ -113,9 +113,9 @@ fn legacy_socket_backend(key: &str, hook: LegacyHook) -> TestBackend {
     }
 }
 
-const G: i128 = 1 << 30;
+pub(super) const G: i128 = 1 << 30;
 
-struct RunningDaemon {
+pub(super) struct RunningDaemon {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -161,7 +161,7 @@ fn start_daemon(socket: PathBuf, state_dir: PathBuf) -> RunningDaemon {
     }
 }
 
-enum TestBackend {
+pub(super) enum TestBackend {
     MemoryShared(Pool),
     MemoryEphemeral(Pool),
     Dir {
@@ -176,7 +176,7 @@ enum TestBackend {
 }
 
 impl TestBackend {
-    fn pool(&self) -> &Pool {
+    pub(super) fn pool(&self) -> &Pool {
         match self {
             Self::MemoryShared(p)
             | Self::MemoryEphemeral(p)
@@ -194,7 +194,7 @@ fn memory_shared(key: &str) -> TestBackend {
     })
 }
 
-fn memory_ephemeral(key: &str) -> TestBackend {
+pub(super) fn memory_ephemeral(key: &str) -> TestBackend {
     TestBackend::MemoryEphemeral(Pool::ephemeral(key.to_owned()))
 }
 
@@ -204,7 +204,7 @@ fn dir_backend(key: &str) -> TestBackend {
     TestBackend::Dir { _tmp: tmp, pool }
 }
 
-fn socket_backend(key: &str) -> TestBackend {
+pub(super) fn socket_backend(key: &str) -> TestBackend {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("run/reserve.sock");
     let state = tmp.path().join("state");
@@ -226,7 +226,7 @@ fn all_backends(key: &str) -> Vec<(&'static str, TestBackend)> {
     ]
 }
 
-fn shared_backends(key: &str) -> Vec<(&'static str, TestBackend)> {
+pub(super) fn shared_backends(key: &str) -> Vec<(&'static str, TestBackend)> {
     vec![
         ("memory_shared", memory_shared(key)),
         ("dir", dir_backend(key)),
@@ -234,7 +234,7 @@ fn shared_backends(key: &str) -> Vec<(&'static str, TestBackend)> {
     ]
 }
 
-fn admit(room: &dyn Fn() -> Result<i128, String>, max_wait: Duration) -> Admit<'_> {
+pub(super) fn admit(room: &dyn Fn() -> Result<i128, String>, max_wait: Duration) -> Admit<'_> {
     Admit {
         room,
         headroom: 2 * G,
@@ -273,16 +273,23 @@ fn with_key_shares_leases_and_isolates_peaks_across_backends() {
             .expect(name);
         assert!(!held_8.has_other_active_leases(), "{name}");
 
+        // Beside batch_8's 6G out of 10G, batch_4 can't fit: a shared pool
+        // refuses it at once, to be split; an unshared one waits.
         let tight = || Ok(10 * G);
-        assert!(
-            matches!(
-                batch_4
-                    .try_acquire_splittable(&admit(&tight, Duration::from_secs(5)), "batch")
-                    .unwrap(),
-                SplittableAdmit::Wait
-            ),
-            "{name}: expected Wait when batch_8 holds 6G out of 10G"
-        );
+        let beside = batch_4
+            .try_acquire_splittable(&admit(&tight, Duration::from_secs(5)), "batch")
+            .unwrap();
+        if base.is_shared() {
+            assert!(
+                matches!(&beside, SplittableAdmit::Refused(m) if m.contains("batch")),
+                "{name}: expected Refused when batch_8 holds 6G out of 10G, got {beside:?}"
+            );
+        } else {
+            assert!(
+                matches!(beside, SplittableAdmit::Wait),
+                "{name}: expected Wait when batch_8 holds 6G out of 10G, got {beside:?}"
+            );
+        }
 
         // When room fits both 6G (batch_8) + 4G (batch_4) + 2G headroom, both coexist.
         let SplittableAdmit::Acquired(held_4) = batch_4
@@ -297,7 +304,7 @@ fn with_key_shares_leases_and_isolates_peaks_across_backends() {
 }
 
 #[test]
-fn try_acquire_splittable_waits_while_another_lease_or_local_work_is_active() {
+fn try_acquire_splittable_refuses_beside_a_peer_lease_and_waits_beside_local_work() {
     for (name, backend) in all_backends("repo:apart") {
         let base = backend.pool();
         let batch = base.with_key("repo:batch:8".into());
@@ -305,37 +312,32 @@ fn try_acquire_splittable_waits_while_another_lease_or_local_work_is_active() {
         let tight = || Ok(3 * G);
         let unreadable = || Err("meminfo missing".to_owned());
 
-        // 1. Another active machine lease forces Wait even when room is tight or unreadable.
+        // 1. Beside another machine lease, a batch that can't fit (tight or
+        // unreadable room) is refused at once on a shared pool, whatever
+        // max_wait is left, and never times out; an unshared pool waits,
+        // failing closed with TimedOut at max_wait.
         let holder = base
             .try_acquire(&admit(&roomy, Duration::from_secs(5)))
             .unwrap()
             .expect(name);
-        assert!(
-            matches!(
-                batch
-                    .try_acquire_splittable(&admit(&tight, Duration::from_secs(5)), "batch")
-                    .unwrap(),
-                SplittableAdmit::Wait
-            ),
-            "{name}: active lease + tight room must Wait"
-        );
-        assert!(
-            matches!(
-                batch
-                    .try_acquire_splittable(&admit(&unreadable, Duration::from_secs(5)), "batch")
-                    .unwrap(),
-                SplittableAdmit::Wait
-            ),
-            "{name}: active lease + unreadable room must Wait"
-        );
-        let timed_out = batch
-            .try_acquire_splittable(&admit(&tight, Duration::ZERO), "batch")
-            .unwrap_err();
-        assert_eq!(
-            timed_out.kind(),
-            io::ErrorKind::TimedOut,
-            "{name}: active lease at max_wait must fail closed with TimedOut"
-        );
+        for (room, why) in [
+            (&tight as &dyn Fn() -> Result<i128, String>, "tight"),
+            (&unreadable, "unreadable"),
+        ] {
+            for wait in [Duration::from_secs(30 * 60), Duration::ZERO] {
+                let got = batch.try_acquire_splittable(&admit(room, wait), "batch");
+                match (base.is_shared(), got) {
+                    (true, Ok(SplittableAdmit::Refused(msg))) => {
+                        assert!(msg.contains("batch"), "{name} {why}: {msg}");
+                    }
+                    (false, Ok(SplittableAdmit::Wait)) if !wait.is_zero() => {}
+                    (false, Err(e)) if wait.is_zero() => {
+                        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{name} {why}");
+                    }
+                    (_, other) => panic!("{name} {why} at {wait:?}: {other:?}"),
+                }
+            }
+        }
         drop(holder);
 
         // 2. Local busy work (busy_local > 0) forces Wait on an empty pool when room is tight.
@@ -474,21 +476,25 @@ fn try_acquire_splittable_socket_serializes_concurrent_cold_key_clients() {
             .collect();
         let mut acquired = Vec::new();
         let mut waited = 0;
-        let mut timed_out = 0;
+        let mut refused = 0;
         for h in handles {
             match h.join().unwrap() {
                 Ok(SplittableAdmit::Acquired(g)) => acquired.push(g),
                 Ok(SplittableAdmit::Wait) => waited += 1,
-                Ok(SplittableAdmit::Refused(msg)) => {
-                    panic!("unexpected Refused during concurrent cold race: {msg}")
+                // At max_wait the second cold probe is split, never failed.
+                Ok(SplittableAdmit::Refused(msg)) if wait.is_zero() => {
+                    assert!(msg.contains("unseen"), "{msg}");
+                    refused += 1;
                 }
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => timed_out += 1,
+                Ok(SplittableAdmit::Refused(msg)) => {
+                    panic!("unexpected Refused before max_wait in a cold race: {msg}")
+                }
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
         assert_eq!(acquired.len(), 1, "exactly one cold probe may run");
         if wait.is_zero() {
-            assert_eq!(timed_out, 1);
+            assert_eq!(refused, 1);
         } else {
             assert_eq!(waited, 1);
         }
@@ -513,7 +519,7 @@ fn try_acquire_splittable_socket_serializes_concurrent_cold_key_clients() {
 }
 
 #[test]
-fn try_acquire_splittable_socket_never_refuses_under_concurrent_tight_room_race() {
+fn try_acquire_splittable_socket_refuses_the_batch_that_cannot_fit_beside_a_concurrent_one() {
     let backend = socket_backend("repo:apart");
     let warm = backend.pool().with_key("repo:tight-race:8".into());
     let roomy = || Ok(32 * G);
@@ -540,26 +546,22 @@ fn try_acquire_splittable_socket_never_refuses_under_concurrent_tight_room_race(
                 })
             })
             .collect();
+        // One is admitted; the other, which can't fit beside it, is refused
+        // at once to be split, never left to wait out max_wait.
         let mut acquired = Vec::new();
-        let mut waited = 0;
-        let mut timed_out = 0;
+        let mut refused = 0;
         for h in handles {
             match h.join().unwrap() {
                 Ok(SplittableAdmit::Acquired(g)) => acquired.push(g),
-                Ok(SplittableAdmit::Wait) => waited += 1,
                 Ok(SplittableAdmit::Refused(msg)) => {
-                    panic!("concurrent lease must not emit Refused: {msg}")
+                    assert!(msg.contains("tight race"), "{msg}");
+                    refused += 1;
                 }
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => timed_out += 1,
-                Err(e) => panic!("unexpected error: {e}"),
+                other => panic!("expected Acquired or Refused, got {other:?}"),
             }
         }
         assert_eq!(acquired.len(), 1);
-        if wait.is_zero() {
-            assert_eq!(timed_out, 1);
-        } else {
-            assert_eq!(waited, 1);
-        }
+        assert_eq!(refused, 1);
         drop(acquired);
     }
 }
@@ -633,28 +635,24 @@ fn handle_try_acquire_splittable_non_trusting_covers_tight_cold_and_unreadable()
         handle_try_acquire_splittable(&mut daemon, bob, req("cold:1", 5000, Some(32 * G)), 3),
         daemon::Response::Wait
     ));
+    // At max_wait it is refused, to be split, rather than timing out.
     assert!(matches!(
         handle_try_acquire_splittable(&mut daemon, bob, req("cold:1", 0, Some(32 * G)), 3),
-        daemon::Response::Error { ref kind, .. } if kind == "timed_out"
+        daemon::Response::Refused { ref message } if message.contains("unseen")
     ));
 
-    // 4. While holder is active, unreadable room and tight room wait / time out (never Refused).
-    assert!(matches!(
-        handle_try_acquire_splittable(&mut daemon, bob, req("other:1", 5000, None), 3),
-        daemon::Response::Wait
-    ));
-    assert!(matches!(
-        handle_try_acquire_splittable(&mut daemon, bob, req("other:1", 0, None), 3),
-        daemon::Response::Error { ref kind, .. } if kind == "timed_out"
-    ));
-    assert!(matches!(
-        handle_try_acquire_splittable(&mut daemon, bob, req("other:1", 5000, Some(4 * G)), 3),
-        daemon::Response::Wait
-    ));
-    assert!(matches!(
-        handle_try_acquire_splittable(&mut daemon, bob, req("other:1", 0, Some(4 * G)), 3),
-        daemon::Response::Error { ref kind, .. } if kind == "timed_out"
-    ));
+    // 4. Beside the holder, unreadable room and tight room are refused at
+    // once, whatever max_wait is left (never Wait, never timed_out).
+    for max_wait_ms in [5000, 0] {
+        assert!(matches!(
+            handle_try_acquire_splittable(&mut daemon, bob, req("other:1", max_wait_ms, None), 3),
+            daemon::Response::Refused { ref message } if message.contains("memory limit is unknown")
+        ));
+        assert!(matches!(
+            handle_try_acquire_splittable(&mut daemon, bob, req("other:1", max_wait_ms, Some(4 * G)), 3),
+            daemon::Response::Refused { ref message } if message.contains("under 4G reserve")
+        ));
+    }
 
     let _ = daemon.handle(alice, daemon::Request::Release { id: holder });
 }
@@ -703,8 +701,10 @@ fn try_acquire_splittable_legacy_blocks_toctou_cold_key_double_admission() {
 
         let res = pool.try_acquire_splittable(&admit(&room, wait), "cold toctou");
         if wait.is_zero() {
-            let err = res.expect_err("expected TimedOut when Bob holds same unseen key");
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                matches!(res.unwrap(), SplittableAdmit::Refused(_)),
+                "expected Refused at max_wait when Bob holds same unseen key"
+            );
         } else {
             assert!(
                 matches!(res.unwrap(), SplittableAdmit::Wait),
@@ -762,7 +762,7 @@ fn try_acquire_splittable_legacy_admits_different_key_after_toctou_race() {
 }
 
 #[test]
-fn try_acquire_splittable_legacy_converts_toctou_refused_to_wait_or_timed_out() {
+fn try_acquire_splittable_legacy_refuses_when_a_peer_lease_appears_before_the_guarded_check() {
     for wait in [Duration::from_secs(5), Duration::ZERO] {
         let phase = Arc::new(AtomicUsize::new(0));
         let phase_hook = phase.clone();
@@ -807,8 +807,8 @@ fn try_acquire_splittable_legacy_converts_toctou_refused_to_wait_or_timed_out() 
         let calls = AtomicUsize::new(0);
         let room = || {
             // 1st call (TryAcquire): 5G -> Wait (or TimedOut when max_wait == 0).
-            // UnspentCommitments sees 0 -> 2nd call (TryAcquireGuarded): 16G ->
-            // Bob's 8G race causes 16G - 8G - 8G < 2G -> Refused -> converted to Wait/TimedOut!
+            // 2nd call (TryAcquireGuarded): 16G -> Bob's 8G race leaves
+            // 16G - 8G - 8G < 2G -> Refused: it can't fit beside Bob, so split it.
             if calls.fetch_add(1, Ordering::AcqRel) == 0 {
                 Ok(5 * G)
             } else {
@@ -816,21 +816,16 @@ fn try_acquire_splittable_legacy_converts_toctou_refused_to_wait_or_timed_out() 
             }
         };
         let res = warm.try_acquire_splittable(&admit(&room, wait), "warm toctou");
-        if wait.is_zero() {
-            let err = res.expect_err("expected TimedOut when Bob holds 8G out of 16G");
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        } else {
-            assert!(
-                matches!(res.unwrap(), SplittableAdmit::Wait),
-                "expected Wait instead of spurious Refused when Bob holds 8G"
-            );
-        }
+        assert!(
+            matches!(res.unwrap(), SplittableAdmit::Refused(ref m) if m.contains("warm toctou")),
+            "expected Refused when Bob holds 8G out of 16G"
+        );
         assert_eq!(phase.load(Ordering::Acquire), 1);
     }
 }
 
 #[test]
-fn try_acquire_splittable_legacy_unreadable_room_waits_when_concurrent_lease_appears() {
+fn try_acquire_splittable_legacy_unreadable_room_is_refused_when_a_peer_lease_appears() {
     for wait in [Duration::from_secs(5), Duration::ZERO] {
         let backend = legacy_socket_backend("repo:apart", Arc::new(|_, _| {}));
         let pool = backend.pool().with_key("repo:unreadable-toctou".into());
@@ -850,15 +845,10 @@ fn try_acquire_splittable_legacy_unreadable_room_waits_when_concurrent_lease_app
             Err("meminfo missing".to_owned())
         };
         let res = pool.try_acquire_splittable(&admit(&room, wait), "unreadable toctou");
-        if wait.is_zero() {
-            let err = res.expect_err("expected TimedOut when peer lease appeared");
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        } else {
-            assert!(
-                matches!(res.unwrap(), SplittableAdmit::Wait),
-                "expected Wait when peer lease appeared"
-            );
-        }
+        assert!(
+            matches!(res.unwrap(), SplittableAdmit::Refused(ref m) if m.contains("memory limit is unknown")),
+            "expected Refused when room is unknown beside a peer lease"
+        );
         drop(held_guard);
     }
 }
