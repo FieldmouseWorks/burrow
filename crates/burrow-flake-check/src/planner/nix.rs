@@ -539,7 +539,7 @@ fn evaluate_outputs(
         batches.len()
     );
     let results = batch::bisect(entries.len(), batches, |round| {
-        memory::parallel(round, &side, |range, slot| {
+        memory::parallel_batches(round, &side, |range, slot| {
             evaluate_batch((flake, system, entries, roots), range.clone(), slot)
         })
     })?;

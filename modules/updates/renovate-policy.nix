@@ -81,8 +81,12 @@ lib.recursiveUpdate ({
   schedule = window;
   internalChecksFilter = "strict";
   osvVulnerabilityAlerts = true;
+  # Leave `enabled` unset here: Renovate enables vulnerability alerts whenever
+  # `enabled` is not `false`, whereas setting `enabled = true` causes both
+  # GitHub security alerts and OSV alerts to inject `force: { enabled: true }`
+  # after all `packageRules`, overriding `enabled = false` in `followOnly`
+  # repos and opening duplicate security PRs alongside Dependabot.
   vulnerabilityAlerts = {
-    enabled = true;
     labels = [ "security" ];
     minimumReleaseAge = null;
     automerge = true;

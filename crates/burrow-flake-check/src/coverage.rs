@@ -186,7 +186,7 @@ pub(super) fn coverage(
             .flat_map(|j| planner::batch::chunks(j * u..(j + 1) * u, size))
             .collect();
         let evals = planner::batch::bisect(added.len() * u, batches, |round| {
-            memory::parallel(round, side, |range, slot| {
+            memory::parallel_batches(round, side, |range, slot| {
                 let ks: Vec<usize> = range.clone().map(|t| undeclared[t % u]).collect();
                 n.without(slot, &work, range.start / u, &ks, targets)
             })

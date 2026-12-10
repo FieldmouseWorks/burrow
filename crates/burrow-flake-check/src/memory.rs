@@ -43,6 +43,12 @@ fn room() -> Result<i128> {
     room_and_capacity().map(|(free, _)| free)
 }
 
+/// Effective memory ceiling (min of `MemTotal` and any finite cgroup limit)
+/// for this job, or `None` when unknown.
+pub(crate) fn capacity() -> Option<i128> {
+    room_and_capacity().ok().and_then(|(_, cap)| cap)
+}
+
 /// How often the watch reads the room left. An evaluation grows by tens of
 /// megabytes a second, well inside the watch floor between two reads.
 const POLL: Duration = Duration::from_millis(200);
@@ -187,6 +193,7 @@ struct Running {
     child: Arc<Mutex<std::process::Child>>,
     what: String,
     stopped: bool,
+    splittable: bool,
     peak: i128,
     lease: Option<Arc<LeaseGuard>>,
 }
@@ -225,17 +232,17 @@ impl Watch {
             return;
         }
         let (idx, other_active, retry_alone) = if let Some(i) = victim(&held) {
-            (i, false, true)
+            (i, false, !running[i].splittable)
         } else if let Some(r) = running.first() {
             let other = r
                 .lease
                 .as_ref()
                 .is_some_and(|l| l.has_other_active_leases());
             let shared = r.lease.as_ref().is_some_and(|l| l.is_shared());
-            if !other && !shared {
+            if !other && !shared && !r.splittable {
                 return;
             }
-            (0, other, other)
+            (0, other, other && !r.splittable)
         } else {
             return;
         };
@@ -252,11 +259,16 @@ impl Watch {
             }
             if other_active {
                 note(format_args!(
-                    "{}G free, under {}G while another evaluation is active: stopped {} ({}G), to run again alone once the rest have",
+                    "{}G free, under {}G while another evaluation is active: stopped {} ({}G){}",
                     room >> 30,
                     gauge.floor >> 30,
                     r.what,
-                    held[idx] >> 30
+                    held[idx] >> 30,
+                    if r.splittable {
+                        " to split"
+                    } else {
+                        ", to run again alone once the rest have"
+                    }
                 ));
                 if let Some(n) = side.fewer() {
                     note(format_args!("{n} side by side from here on"));
@@ -273,6 +285,14 @@ impl Watch {
                 if let Some(n) = side.fewer() {
                     note(format_args!("{n} side by side from here on"));
                 }
+            } else if r.splittable {
+                note(format_args!(
+                    "{}G free, under {}G: stopped {} ({}G) to split",
+                    room >> 30,
+                    gauge.floor >> 30,
+                    r.what,
+                    held[idx] >> 30
+                ));
             } else {
                 note(format_args!(
                     "{}G free, under {}G on a shared host: stopped {} ({}G)",
@@ -337,6 +357,7 @@ pub struct Slot<'a> {
     lease: Arc<LeaseGuard>,
     peak: Mutex<i128>,
     gauge: &'a Gauge,
+    splittable: bool,
     stopped: std::sync::atomic::AtomicBool,
 }
 impl<'a> Slot<'a> {
@@ -345,6 +366,7 @@ impl<'a> Slot<'a> {
         watch: &'a Watch,
         lease: Arc<LeaseGuard>,
         gauge: &'a Gauge,
+        splittable: bool,
     ) -> Slot<'a> {
         Slot {
             task,
@@ -352,6 +374,7 @@ impl<'a> Slot<'a> {
             lease,
             peak: Mutex::new(0),
             gauge,
+            splittable,
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -362,6 +385,7 @@ impl<'a> Slot<'a> {
             lease,
             peak: Mutex::new(0),
             gauge,
+            splittable: false,
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -393,6 +417,7 @@ impl<'a> Slot<'a> {
                 child: child.clone(),
                 what: what.to_string(),
                 stopped: false,
+                splittable: self.splittable,
                 peak: initial,
                 lease: Some(self.lease.clone()),
             });
@@ -472,6 +497,55 @@ pub fn parallel<T: Sync, R: Send>(
     let pool = Pool::machine("apart");
     within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
 }
+/// Like [`parallel`], for `batch::bisect` rounds of output ranges.
+/// Multi-item batches (`range.len() > 1`) reserve under a batch-size pool
+/// (`batch-<len>`) rather than `"apart"`, are stopped below `gauge.floor`
+/// even when alone on an unshared host, and return the memory stop directly
+/// to `batch::bisect` instead of retrying the un-split batch whole.
+/// Single-item ranges (`range.len() <= 1`) share `"apart"` and retry
+/// semantics with [`parallel`].
+pub fn parallel_batches<R: Send>(
+    ranges: &[std::ops::Range<usize>],
+    side: &Side,
+    f: impl Fn(&std::ops::Range<usize>, &Slot) -> R + Sync,
+) -> Result<Vec<R>> {
+    let gauge = Gauge::machine();
+    let pools: Vec<Pool> = ranges
+        .iter()
+        .map(|r| {
+            if r.len() > 1 {
+                Pool::machine(&format!("batch-{}", r.len()))
+            } else {
+                Pool::machine("apart")
+            }
+        })
+        .collect();
+    within_batches_with_pools(&gauge, &pools, ranges, side, reserve::max_wait(), f)
+}
+fn within_batches_with_pools<R: Send>(
+    gauge: &Gauge,
+    pools: &[Pool],
+    ranges: &[std::ops::Range<usize>],
+    side: &Side,
+    max_wait: Duration,
+    f: impl Fn(&std::ops::Range<usize>, &Slot) -> R + Sync,
+) -> Result<Vec<R>> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    Ok(within_until_with(
+        gauge,
+        Pools::PerItem(pools),
+        ranges,
+        side,
+        &stop,
+        &|| true,
+        max_wait,
+        &|r| r.len() > 1,
+        f,
+    )?
+    .into_iter()
+    .map(|r| r.expect("unstoppable run produces every item"))
+    .collect())
+}
 /// Like [`parallel`], but stops admitting or retrying remaining items once
 /// `stop` becomes `true`, and calls `ready` before admitting each new item
 /// (returning `false` stops claiming further items). Unstarted items return
@@ -487,12 +561,13 @@ pub fn parallel_until<T: Sync, R: Send>(
     let pool = Pool::machine("apart");
     within_until_with(
         &gauge,
-        &pool,
+        Pools::Single(&pool),
         items,
         side,
         stop,
         &ready,
         reserve::max_wait(),
+        &|_| false,
         f,
     )
 }
@@ -505,12 +580,20 @@ fn within_with_pool<T: Sync, R: Send>(
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<R>> {
     let stop = std::sync::atomic::AtomicBool::new(false);
-    Ok(
-        within_until_with(gauge, pool, items, side, &stop, &|| true, max_wait, f)?
-            .into_iter()
-            .map(|r| r.expect("unstoppable run produces every item"))
-            .collect(),
-    )
+    Ok(within_until_with(
+        gauge,
+        Pools::Single(pool),
+        items,
+        side,
+        &stop,
+        &|| true,
+        max_wait,
+        &|_| false,
+        f,
+    )?
+    .into_iter()
+    .map(|r| r.expect("unstoppable run produces every item"))
+    .collect())
 }
 #[cfg(test)]
 pub(crate) fn test_side(n: usize) -> Side {
@@ -544,12 +627,13 @@ pub(crate) fn parallel_until_test<T: Sync, R: Send>(
     }
     within_until_with(
         &gauge,
-        &pool,
+        Pools::Single(&pool),
         items,
         side,
         stop,
         &ready,
         Duration::from_secs(60),
+        &|_| false,
         f,
     )
 }
@@ -563,10 +647,23 @@ fn within<T: Sync, R: Send>(
     let pool = Pool::ephemeral("test:apart".into());
     within_with_pool(gauge, &pool, items, side, Duration::from_secs(60), f)
 }
+#[derive(Clone, Copy)]
+enum Pools<'a> {
+    Single(&'a Pool),
+    PerItem(&'a [Pool]),
+}
+impl Pools<'_> {
+    fn get(&self, i: usize) -> &Pool {
+        match self {
+            Self::Single(p) => p,
+            Self::PerItem(ps) => &ps[i],
+        }
+    }
+}
 struct AdmitQueue<'a> {
     turn: Mutex<()>,
     gauge: &'a Gauge,
-    pool: &'a Pool,
+    pools: Pools<'a>,
     next: &'a std::sync::atomic::AtomicUsize,
     total: usize,
     busy: &'a std::sync::atomic::AtomicUsize,
@@ -590,9 +687,10 @@ impl AdmitQueue<'_> {
         let _turn = self.turn.lock().unwrap();
         let mut idle_wait_started: Option<Instant> = None;
         loop {
+            let i = self.next.load(Ordering::SeqCst);
             if self.stop.load(Ordering::Acquire)
                 || self.abort.load(Ordering::Acquire)
-                || self.next.load(Ordering::SeqCst) >= self.total
+                || i >= self.total
                 || !(self.ready)()
             {
                 return Ok(None);
@@ -613,15 +711,15 @@ impl AdmitQueue<'_> {
                 wait_elapsed,
                 max_wait: self.max_wait,
             };
-            match self.pool.try_acquire(&req) {
+            match self.pools.get(i).try_acquire(&req) {
                 Ok(Some(lease)) => {
-                    let i = self.next.fetch_add(1, Ordering::SeqCst);
-                    if i >= self.total {
+                    let claimed = self.next.fetch_add(1, Ordering::SeqCst);
+                    if claimed >= self.total {
                         drop(lease);
                         return Ok(None);
                     }
                     self.busy.fetch_add(1, Ordering::SeqCst);
-                    return Ok(Some((i, Arc::new(lease))));
+                    return Ok(Some((claimed, Arc::new(lease))));
                 }
                 Ok(None) => std::thread::sleep(POLL),
                 Err(e)
@@ -639,12 +737,13 @@ impl AdmitQueue<'_> {
 #[allow(clippy::too_many_arguments)]
 fn within_until_with<T: Sync, R: Send>(
     gauge: &Gauge,
-    pool: &Pool,
+    pools: Pools<'_>,
     items: &[T],
     side: &Side,
     stop: &std::sync::atomic::AtomicBool,
     ready: &(dyn Fn() -> bool + Sync),
     max_wait: Duration,
+    splittable: &(dyn Fn(&T) -> bool + Sync),
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<Option<R>>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -656,7 +755,7 @@ fn within_until_with<T: Sync, R: Send>(
     let queue = AdmitQueue {
         turn: Mutex::new(()),
         gauge,
-        pool,
+        pools,
         next: &next,
         total: items.len(),
         busy: &busy,
@@ -692,7 +791,8 @@ fn within_until_with<T: Sync, R: Send>(
                                 break;
                             }
                         };
-                        let slot = Slot::parallel(i, &watch, lease.clone(), gauge);
+                        let slot =
+                            Slot::parallel(i, &watch, lease.clone(), gauge, splittable(&items[i]));
                         let r = f(&items[i], &slot);
                         busy.fetch_sub(1, Ordering::SeqCst);
                         let queued_retry =
@@ -724,7 +824,7 @@ fn within_until_with<T: Sync, R: Send>(
     }
     retry_stopped(
         gauge,
-        pool,
+        pools,
         items,
         stop,
         max_wait,
@@ -741,7 +841,7 @@ fn within_until_with<T: Sync, R: Send>(
 #[allow(clippy::too_many_arguments)]
 fn retry_stopped<T: Sync, R: Send>(
     gauge: &Gauge,
-    pool: &Pool,
+    pools: Pools<'_>,
     items: &[T],
     stop: &std::sync::atomic::AtomicBool,
     max_wait: Duration,
@@ -754,7 +854,8 @@ fn retry_stopped<T: Sync, R: Send>(
             break;
         }
         note(format_args!("running {what} again, alone"));
-        let Some(lease) = pool
+        let Some(lease) = pools
+            .get(i)
             .acquire_blocking(
                 || (gauge.room)().map_err(|e| e.to_string()),
                 gauge.floor,
@@ -808,10 +909,11 @@ fn solo_with_pool<R>(
 }
 /// Run a single memory-heavy command under reservation admission and a runtime
 /// watch (`room() < floor` stops it), so a bulk evaluation never starves the
-/// machine before falling back.
-pub fn guarded(c: Command, what: &str) -> Result<Output> {
+/// machine before falling back. `key` isolates learned peaks per batch size
+/// (e.g. `whole-16`, `whole-8`, `whole-4`, `whole-2`).
+pub fn guarded_with_key(c: Command, what: &str, key: &str) -> Result<Output> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine("whole");
+    let pool = Pool::machine(key);
     guarded_within_pool(&gauge, &pool, c, what)
 }
 #[cfg(test)]
@@ -898,12 +1000,16 @@ fn guarded_within_pool(gauge: &Gauge, pool: &Pool, mut c: Command, what: &str) -
         };
         Ok((stdout, stderr, status))
     })?;
+    let observed_peak = *peak.lock().unwrap();
     if stopped.load(Ordering::SeqCst) {
+        if observed_peak > RESERVE {
+            lease.record_peak(observed_peak);
+        }
         return Err(err(format!(
             "{what} was stopped: the job ran short of memory"
         )));
     }
-    lease.record_peak(*peak.lock().unwrap());
+    lease.record_peak(observed_peak);
     Ok(Output {
         status,
         stdout: stdout?,
@@ -1883,5 +1989,188 @@ mod tests {
             "5th 6G eval must not be admitted on 30G while 4 active leases hold 24G"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn guarded_with_distinct_batch_keys_isolates_learned_peaks() {
+        let state = tempfile::tempdir().unwrap();
+        let pool_16 = Pool::in_dir(state.path().to_path_buf(), "repo:whole-16".into());
+        let pool_8 = Pool::in_dir(state.path().to_path_buf(), "repo:whole-8".into());
+        pool_16.record_peak(12 * G);
+
+        // 10G free is below whole-16's 12G learned peak, so whole-16 refuses
+        // admission, while whole-8 has its own key (4G default reserve) and runs.
+        let gauge = Gauge {
+            room: Box::new(|| Ok(10 * G)),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let err = guarded_within_pool(&gauge, &pool_16, cmd("true", &[]), "batch 16").unwrap_err();
+        assert!(err.to_string().contains("reserve"), "{err}");
+
+        let ok =
+            guarded_within_pool(&gauge, &pool_8, cmd("sh", &["-c", "echo ok"]), "batch 8").unwrap();
+        assert_eq!(ok.stdout, b"ok\n");
+        assert_eq!(pool_8.expected(), Some(5 * G));
+        assert_eq!(pool_16.expected(), Some(12 * G));
+    }
+
+    #[test]
+    fn guarded_records_peak_when_stopped_below_floor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let pool = Pool::in_dir(state.path().to_path_buf(), "repo:whole-16".into());
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(14 * G)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 11 * G),
+            floor: FLOOR,
+        };
+        let err =
+            guarded_within_pool(&gauge, &pool, cmd("sleep", &["10"]), "batch 16").unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
+        assert_eq!(pool.expected(), Some(11 * G));
+    }
+
+    #[test]
+    fn parallel_batches_stops_lone_multi_item_batch_below_floor_on_unshared_host_without_retrying()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = Pool::ephemeral("unshared:batch-4".into());
+        let calls = AtomicUsize::new(0);
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(14 * G)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let runs = AtomicUsize::new(0);
+        let res = within_batches_with_pools(
+            &gauge,
+            &[pool],
+            &[0..4],
+            &Side::new(1),
+            Duration::from_secs(5),
+            |_range, slot| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                slot.output(cmd("sleep", &["10"]), "batch 0..4")
+            },
+        )
+        .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let err = res[0].as_ref().unwrap_err();
+        assert!(err.to_string().contains("ran short of memory"), "{err}");
+    }
+
+    #[test]
+    fn parallel_batches_returns_stopped_concurrent_multi_item_batch_without_retrying() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let pool_a = Pool::ephemeral("unshared:batch-4".into());
+        let pool_b = Pool::ephemeral("unshared:batch-4".into());
+        let pressure = Arc::new(AtomicBool::new(false));
+        let pressure_r = pressure.clone();
+        let gauge = Gauge {
+            room: Box::new(move || {
+                if pressure_r.load(Ordering::SeqCst) {
+                    Ok(FLOOR - G / 2)
+                } else {
+                    Ok(14 * G)
+                }
+            }),
+            held: Box::new(|_| 5 * G),
+            floor: FLOOR,
+        };
+        let runs = AtomicUsize::new(0);
+        let res = within_batches_with_pools(
+            &gauge,
+            &[pool_a, pool_b],
+            &[0..4, 4..8],
+            &Side::new(2),
+            Duration::from_secs(5),
+            |range, slot| {
+                if runs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    pressure.store(true, Ordering::SeqCst);
+                }
+                let out = slot.output(
+                    cmd("sh", &["-c", "sleep 0.6; echo ok"]),
+                    &format!("{range:?}"),
+                )?;
+                pressure.store(false, Ordering::SeqCst);
+                Result::Ok(out)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "must not retry stopped batch whole"
+        );
+        assert!(
+            res.iter().any(|r| r.is_err()),
+            "one batch must report stop to bisect"
+        );
+    }
+
+    #[test]
+    fn parallel_batches_isolates_multi_item_peaks_from_apart_and_smaller_halves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = tempfile::tempdir().unwrap();
+        let batch4 = Pool::in_dir(state.path().to_path_buf(), "repo:batch-4".into());
+        let batch2 = Pool::in_dir(state.path().to_path_buf(), "repo:batch-2".into());
+        let apart = Pool::in_dir(state.path().to_path_buf(), "repo:apart".into());
+        let calls = AtomicUsize::new(0);
+        let stop_gauge = Gauge {
+            room: Box::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(14 * G)
+                } else {
+                    Ok(FLOOR - G / 2)
+                }
+            }),
+            held: Box::new(|_| 11 * G),
+            floor: FLOOR,
+        };
+        let res = within_batches_with_pools(
+            &stop_gauge,
+            &[batch4.clone()],
+            &[0..4],
+            &Side::new(1),
+            Duration::from_secs(5),
+            |_range, slot| slot.output(cmd("sleep", &["10"]), "batch 0..4"),
+        )
+        .unwrap();
+        assert!(res[0].is_err());
+        assert_eq!(batch4.expected(), Some(11 * G));
+        assert_eq!(batch2.expected(), None);
+        assert_eq!(apart.expected(), None);
+
+        // At 10G free, batch-4 (11G expected) would block/timeout, while batch-2
+        // and apart (default 4G reserve) admit immediately.
+        let ok_gauge = Gauge {
+            room: Box::new(|| Ok(10 * G)),
+            held: Box::new(|_| 3 * G),
+            floor: FLOOR,
+        };
+        let split_res = within_batches_with_pools(
+            &ok_gauge,
+            &[batch2.clone(), apart.clone()],
+            &[0..2, 2..3],
+            &Side::new(2),
+            Duration::from_millis(200),
+            |_range, slot| slot.output(cmd("sh", &["-c", "echo ok"]), "split"),
+        )
+        .unwrap();
+        assert!(split_res.iter().all(|r| r.is_ok()), "{split_res:?}");
     }
 }

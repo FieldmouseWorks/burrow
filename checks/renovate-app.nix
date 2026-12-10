@@ -86,8 +86,11 @@ in pkgs.runCommand "renovate-app-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
     '.app.env == $env and .app.owners == ["sam"] and .tools.gh == $gh' "$brun" >/dev/null \
     || fail "unset, renovate-run isn't the machinery's: $(jq -c '{app, gh: .tools.gh}' "$brun")"
   jq -e --arg a '${workersBot}' '.gitAuthor == $a' ${b.settings} >/dev/null || fail "unset, Renovate's gitAuthor isn't the machinery's bot"
-  jq -e '.app == {name: "workers", bot: "sam-workers"} and .renovate == "sam-workers[bot]"' "$bsweep" >/dev/null \
+  jq -e '.app == {name: "workers", bot: "sam-workers"} and .renovate == "sam-workers[bot]" and .owners == ["sam"]' "$bsweep" >/dev/null \
     || fail "unset, renovate-sweep: $(jq -c '{app, renovate}' "$bsweep")"
+  # The sweep reads each repo's allow and pause from the settings' own file.
+  jq -e --arg s '${base.burrow.settings.file}' '.settings == $s' "$bsweep" >/dev/null \
+    || fail "renovate-sweep doesn't read the settings: $(jq -c .settings "$bsweep")"
   jq -e '.settings.renovate_login == {"login": "sam-workers[bot]", "id": 3} and .settings.renovate_email == "3+sam-workers[bot]@users.noreply.github.com"
     and .trusted_authors == [{"login": "sam", "id": 1}, {"login": "dependabot[bot]", "id": 49699333}, {"login": "renovate[bot]", "id": 29139614}, {"login": "sam-workers[bot]", "id": 3}]' ${b.flow} >/dev/null \
     || fail "unset, the flow's Renovate: $(jq -c '{settings: (.settings | {renovate_login, renovate_email}), trusted_authors}' ${b.flow})"
