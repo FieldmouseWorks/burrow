@@ -567,6 +567,9 @@ impl Run<'_> {
             running::Build::DaemonLost => {
                 return Err(End::Interrupted("nix-daemon disconnected".into()));
             }
+            running::Build::Stopped => {
+                return Err(End::Interrupted(running::STOPPED.into()));
+            }
             running::Build::Failed if self.bumping => self.input_by_input()?,
             // Main alone: nothing to fall back to.
             running::Build::Failed => return Err(self.main_broke()),
@@ -642,6 +645,9 @@ impl Run<'_> {
                 running::Build::DaemonLost => {
                     return Err(End::Interrupted("nix-daemon disconnected".into()));
                 }
+                running::Build::Stopped => {
+                    return Err(End::Interrupted(running::STOPPED.into()));
+                }
                 running::Build::Failed => {
                     if !self.memo.failed_before("build") {
                         copy(
@@ -667,6 +673,7 @@ impl Run<'_> {
                 Ok(())
             }
             running::Build::DaemonLost => Err(End::Interrupted("nix-daemon disconnected".into())),
+            running::Build::Stopped => Err(End::Interrupted(running::STOPPED.into())),
             running::Build::Failed => Err(self.main_broke()),
         }
     }

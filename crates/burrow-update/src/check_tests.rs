@@ -171,6 +171,21 @@ fn a_vm_test_distinguishes_nix_daemon_disconnect_from_failure() {
 }
 
 #[test]
+fn a_vm_test_heavy_stopped_at_its_ceiling_is_killed_not_failed() {
+    // heavy stopped it at its slot's ceiling (124, burrow_heavy::TIMED_OUT):
+    // nothing of the test, so no failure, no flaky test and no memo.
+    let mut m = Machine::new();
+    let main = m.main();
+    let log = m.path("check-agents.log");
+    m.cfg.heavy = Some(bin().join("heavy"));
+    fs::write(m.home("heavy-times-out"), "").unwrap();
+    let t = tested(&m.cfg, false, "agents", &main, &main, &log);
+    assert_eq!(t.check, Check::Killed);
+    assert_eq!(t.drv, None);
+    assert_eq!(builds(&m), 0);
+}
+
+#[test]
 fn a_vm_test_killed_is_no_failure() {
     let mut m = Machine::new();
     let main = m.main();

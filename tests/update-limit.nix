@@ -40,7 +40,8 @@ let
     configuration = "box";
     system = "x86_64-linux";
     heavy = stand "heavy" ''
-      shift 2
+      [ "$1 $2 $3 $4" = "--first --timeout 0 --" ] || exit 9
+      shift 4
       touch /t/waiting
       while [ ! -e /t/release ]; do sleep 0.2; done
       exec "$@"

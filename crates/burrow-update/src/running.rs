@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use crate::Config;
 use crate::follow::IN_SLOT;
@@ -17,6 +17,32 @@ use crate::limit::Limit;
 /// The word `heavy` runs a toplevel build through when the run has a work
 /// limit: announces [`IN_SLOT`] on stdout, then execs `nix` with the rest.
 pub const IN_SLOT_RUN: &str = "in-slot";
+
+/// heavy's words ahead of what it runs: a slot ahead of other work
+/// (`--first`), held with no ceiling of heavy's own (`--timeout 0`). The
+/// run's work limit (limit.rs) bounds a build or a VM test as it bounds the
+/// run, and the machine's default ceiling, shorter than that, would stop
+/// one the run has the time for.
+pub(crate) const HEAVY: [&str; 4] = ["--first", "--timeout", "0", "--"];
+
+/// Whether heavy stopped what it ran at its slot's ceiling
+/// ([`burrow_heavy::TIMED_OUT`]), which says nothing of what it ran.
+pub(crate) fn timed_out(status: ExitStatus) -> bool {
+    status.code() == Some(i32::from(burrow_heavy::TIMED_OUT))
+}
+
+/// How a `nix` run through [`run_nix_stdout`] went, when it didn't.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
+    /// It failed, or couldn't start: what nix said is in its log.
+    Failed,
+    /// heavy stopped it at its slot's ceiling ([`timed_out`]): nothing of
+    /// the tree.
+    Stopped,
+}
+
+/// What a run says when heavy stopped its build ([`Build::Stopped`]).
+pub(crate) const STOPPED: &str = "heavy stopped the build at its slot's time limit";
 
 /// Announces that the heavy slot has been acquired, then execs `nix` with
 /// `args`.
@@ -78,11 +104,14 @@ pub enum Already {
 }
 
 /// How a `nix build` went: its store path, a flake/build failure, or a
-/// `nix-daemon` disconnect that says nothing about the tree.
+/// `nix-daemon` disconnect or heavy's stop that says nothing about the
+/// tree.
 pub enum Build {
     Ok(String),
     Failed,
     DaemonLost,
+    /// heavy stopped it at its slot's ceiling ([`timed_out`]).
+    Stopped,
 }
 
 /// HEAD's system, built: its store path, or nothing when it doesn't build.
@@ -104,7 +133,7 @@ pub fn build(cfg: &Config) -> Option<String> {
 pub(crate) fn build_in(cfg: &Config, limit: Option<&Limit>) -> Option<String> {
     match build_checked_in(cfg, limit) {
         Build::Ok(path) => Some(path),
-        Build::Failed | Build::DaemonLost => None,
+        Build::Failed | Build::DaemonLost | Build::Stopped => None,
     }
 }
 
@@ -141,9 +170,10 @@ pub(crate) fn build_checked_in(cfg: &Config, limit: Option<&Limit>) -> Build {
             &toplevel,
         ],
     ) {
-        Some(path) => Build::Ok(path),
-        None if daemon_lost(&log_path) => Build::DaemonLost,
-        None => Build::Failed,
+        Ok(path) => Build::Ok(path),
+        Err(Ran::Stopped) => Build::Stopped,
+        Err(Ran::Failed) if daemon_lost(&log_path) => Build::DaemonLost,
+        Err(Ran::Failed) => Build::Failed,
     }
 }
 
@@ -223,7 +253,7 @@ pub(crate) fn same_as_running_in(cfg: &Config, limit: Option<&Limit>, run: &Runn
             &expr,
         ],
     );
-    out.is_some_and(|out| out == run.current)
+    out.is_ok_and(|out| out == run.current)
 }
 
 /// Whether main, `main` and checked out, is what runs: the system stamped
@@ -322,12 +352,21 @@ pub fn was_main(cfg: &Config, run: &Running, main: &str) -> bool {
 }
 
 /// Runs `nix` with `args` as the user, its stderr to `log`, taking a `heavy`
-/// slot (`--first`, matching `check.rs`) when the machine has them (#1607).
+/// slot ([`HEAVY`], matching `check.rs`) when the machine has them (#1607).
 /// When `limit` is given, waiting for the slot is handed back to the work
 /// limit via [`IN_SLOT_RUN`].
-fn run_nix_build(cfg: &Config, limit: Option<&Limit>, log: File, args: &[&str]) -> Option<String> {
+fn run_nix_build(
+    cfg: &Config,
+    limit: Option<&Limit>,
+    log: File,
+    args: &[&str],
+) -> Result<String, Ran> {
     let out = run_nix_stdout(cfg, limit, log, args)?;
-    out.lines().rev().find(|l| !l.is_empty()).map(String::from)
+    out.lines()
+        .rev()
+        .find(|l| !l.is_empty())
+        .map(String::from)
+        .ok_or(Ran::Failed)
 }
 
 /// Runs `nix` with `args` as the user, its stderr to `log`, taking a `heavy`
@@ -337,12 +376,20 @@ pub(crate) fn run_nix_stdout(
     limit: Option<&Limit>,
     log: File,
     args: &[&str],
-) -> Option<String> {
+) -> Result<String, Ran> {
+    // What heavy's exit says, when nix didn't pass.
+    let ran = |status: ExitStatus| {
+        if cfg.heavy.is_some() && timed_out(status) {
+            Ran::Stopped
+        } else {
+            Ran::Failed
+        }
+    };
     let bytes = match (&cfg.heavy, limit) {
         (Some(heavy), Some(limit)) => {
             let mut c = cfg.run_as_user(heavy);
             let mut child = c
-                .args(["--first", "--"])
+                .args(HEAVY)
                 .arg(&cfg.program)
                 .arg(IN_SLOT_RUN)
                 .args(args)
@@ -350,30 +397,43 @@ pub(crate) fn run_nix_stdout(
                 .stdout(Stdio::piped())
                 .stderr(log)
                 .spawn()
-                .ok()?;
-            let mut said = child.stdout.take().and_then(|s| limit.wait(s))?;
+                .map_err(|_| Ran::Failed)?;
+            let said = child.stdout.take().and_then(|s| limit.wait(s));
             let mut buf = Vec::new();
-            let read_ok = said.read_to_end(&mut buf).is_ok();
-            let status = child.wait().ok()?;
-            (read_ok && status.success()).then_some(buf)?
+            let read_ok = said.is_some_and(|mut said| said.read_to_end(&mut buf).is_ok());
+            let status = child.wait().map_err(|_| Ran::Failed)?;
+            if !status.success() {
+                return Err(ran(status));
+            }
+            if !read_ok {
+                return Err(Ran::Failed);
+            }
+            buf
         }
         (Some(heavy), None) => {
             let mut c = cfg.run_as_user(heavy);
-            c.args(["--first", "--", "nix"])
+            c.args(HEAVY)
+                .arg("nix")
                 .args(args)
                 .stdin(Stdio::null())
                 .stderr(log);
-            let out = c.output().ok().filter(|o| o.status.success())?;
+            let out = c.output().map_err(|_| Ran::Failed)?;
+            if !out.status.success() {
+                return Err(ran(out.status));
+            }
             out.stdout
         }
         (None, _) => {
             let mut c = cfg.run_as_user("nix");
             c.args(args).stdin(Stdio::null()).stderr(log);
-            let out = c.output().ok().filter(|o| o.status.success())?;
+            let out = c.output().map_err(|_| Ran::Failed)?;
+            if !out.status.success() {
+                return Err(Ran::Failed);
+            }
             out.stdout
         }
     };
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

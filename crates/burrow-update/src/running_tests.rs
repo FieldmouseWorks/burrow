@@ -342,6 +342,35 @@ fn what_a_run_found_live_is_written_whole() {
 }
 
 #[test]
+fn a_toplevel_build_heavy_stopped_at_its_ceiling_is_stopped_not_failed() {
+    // heavy stopped it at its slot's ceiling (124, burrow_heavy::TIMED_OUT):
+    // nothing is said of the tree, with a work limit or without.
+    let mut m = machine();
+    m.cfg.heavy = Some(crate::testing::bin().join("heavy"));
+    fs::write(m.home("heavy-times-out"), "").unwrap();
+    assert!(matches!(build_checked(&m.cfg), Build::Stopped));
+    let limit = Limit::begin(&m.cfg).ok().unwrap();
+    assert!(matches!(
+        build_checked_in(&m.cfg, Some(&limit)),
+        Build::Stopped
+    ));
+    assert_eq!(
+        run_nix_stdout(
+            &m.cfg,
+            Some(&limit),
+            File::create(m.path("eval.log")).unwrap(),
+            &["eval", "--raw", "x"]
+        ),
+        Err(Ran::Stopped)
+    );
+    // A build that heavy let run and that failed is still a failure.
+    fs::remove_file(m.home("heavy-times-out")).unwrap();
+    let lock = m.work(&["show", "HEAD:flake.lock"]);
+    fs::write(m.home("build-breaks"), lock.trim()).unwrap();
+    assert!(matches!(build_checked(&m.cfg), Build::Failed));
+}
+
+#[test]
 fn toplevel_build_takes_a_heavy_slot_when_configured() {
     let mut m = machine();
     m.cfg.heavy = Some(crate::testing::bin().join("heavy"));
