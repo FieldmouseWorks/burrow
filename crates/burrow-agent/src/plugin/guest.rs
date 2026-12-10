@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
 use super::{Frame, MOST_TEXT, PORT, SERVICE_IP, SERVICE_PORT, Spec, receive, send};
 
 const LOOK: Duration = Duration::from_millis(50);
@@ -198,6 +202,10 @@ fn log(from: impl Read + Send + 'static, to: Arc<Mutex<File>>) -> thread::JoinHa
     })
 }
 
+/// How long a command the guest's heavy stops has to end, after TERM,
+/// before its group gets KILL, as burrow-heavy gives one.
+const GRACE: Duration = Duration::from_secs(10);
+
 /// What `heavy` does in a plugin's VM.
 #[derive(Debug, PartialEq, Eq)]
 enum Heavy<'a> {
@@ -210,11 +218,12 @@ enum Heavy<'a> {
         args: &'a [OsString],
     },
     /// The host takes a slot and holds it while the connection to `socket`
-    /// is open.
+    /// is open, the command for at most `timeout` seconds (`--timeout`).
     Slot {
         socket: OsString,
         program: &'a OsString,
         args: &'a [OsString],
+        timeout: Option<u64>,
     },
 }
 
@@ -223,16 +232,27 @@ enum Heavy<'a> {
 /// host takes a slot for every connection, its heavy started with an
 /// environment of its own (vm.rs), and the plugin starts in none (render.rs
 /// gives it no `HEAVY_SLOT`). A plugin that sets it skips only a wait it
-/// could skip by not calling heavy.
+/// could skip by not calling heavy. Its words are burrow-heavy's, read as
+/// it reads them, so a caller's words work here as on the host; of its
+/// options only `--timeout` is this heavy's to keep, as the host's slot is
+/// the connection's whatever class, wait or Nix jobs they ask for.
 fn plan<'a>(
     args: &'a [OsString],
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Heavy<'a>, String> {
-    let command = match args {
-        [dashes, rest @ ..] if dashes == "--" => rest,
-        _ => args,
+    let usage = || "usage: heavy -- COMMAND...".to_owned();
+    let run = match burrow_heavy::parse(args, burrow_heavy::Class::Ordinary) {
+        Some(burrow_heavy::Call::Run(run)) => run,
+        Some(burrow_heavy::Call::Status) => {
+            return Err(
+                "heavy status: the host's slots can't be seen from a plugin's VM".to_owned(),
+            );
+        }
+        None => return Err(usage()),
     };
-    let (program, args) = command.split_first().ok_or("usage: heavy -- COMMAND...")?;
+    // The command is what's left of the words after heavy's own.
+    let command = &args[args.len() - run.command.len()..];
+    let (program, args) = command.split_first().ok_or_else(usage)?;
     if burrow_heavy::in_slot(var(burrow_heavy::SLOT).as_deref()) {
         return Ok(Heavy::Inside { program, args });
     }
@@ -241,6 +261,7 @@ fn plan<'a>(
         socket,
         program,
         args,
+        timeout: run.timeout.filter(|&secs| secs > 0),
     })
 }
 
@@ -254,13 +275,24 @@ pub fn heavy(args: &[OsString]) -> Result<u8, String> {
             socket,
             program,
             args,
-        } => held(&socket, program, args),
+            timeout,
+        } => held(&socket, program, args, timeout),
     }
 }
 
 /// `program` in the slot the host holds while the connection to `at` is
-/// open.
-fn held(at: &OsStr, program: &OsStr, args: &[OsString]) -> Result<u8, String> {
+/// open, in a process group of its own, which is all of it: stopped when
+/// this heavy is (TERM, INT, HUP), at `timeout` seconds, or when the host
+/// lets go of the slot (its `_hold` stopped, or gone), since the slot is
+/// another run's then. Stopped, it gets TERM, and KILL [`GRACE`] later;
+/// the connection stays open until all of it has gone, and a run stopped
+/// for its slot or its time exits [`burrow_heavy::TIMED_OUT`].
+fn held(
+    at: &OsStr,
+    program: &OsStr,
+    args: &[OsString],
+    timeout: Option<u64>,
+) -> Result<u8, String> {
     let slot = UnixStream::connect(at).map_err(|e| format!("{}: {e}", Path::new(at).display()))?;
     let mut share = String::new();
     BufReader::new(&slot)
@@ -270,16 +302,122 @@ fn held(at: &OsStr, program: &OsStr, args: &[OsString]) -> Result<u8, String> {
     if share.is_empty() {
         return Err("the host gave no slot".to_owned());
     }
-    let status = Command::new(program)
+    // Listening before the start: a signal that comes in between is the
+    // command's to answer as soon as it has a group.
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP]).map_err(|e| e.to_string())?;
+    let child = Command::new(program)
         .args(args)
         .env(burrow_heavy::SLOT, "host")
         .env("HEAVY_JOBS", share)
         .env("CARGO_BUILD_JOBS", share)
         .env("RUST_TEST_THREADS", share)
-        .status()
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("{}: {e}", Path::new(program).display()))?;
+    slot.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let deadline = timeout.and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
+    let code = watch(child, &slot, &mut signals, deadline);
     drop(slot);
-    Ok(crate::exit_code(status).clamp(0, 255) as u8)
+    code
+}
+
+/// Why a command in the host's slot is being stopped.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// This heavy was signalled: the command's own status, as it ends.
+    Cancelled,
+    /// The host let go of the slot, or the command reached its `--timeout`.
+    TimedOut,
+}
+
+/// Waits for `child` to end, and for all of its group once it's stopped:
+/// for a signal to this heavy, at `deadline`, or once `slot` has closed.
+fn watch(
+    mut child: Child,
+    slot: &UnixStream,
+    signals: &mut Signals,
+    deadline: Option<Instant>,
+) -> Result<u8, String> {
+    let group = Pid::from_child(&child);
+    let mut stopped: Option<(Stop, Instant)> = None;
+    let mut killed: Option<Instant> = None;
+    loop {
+        // Reaped first: a command that ends as it's stopped keeps its own
+        // status, and its group's id stays its own while any of it is left.
+        let exit = child.try_wait().map_err(|e| e.to_string())?;
+        if stopped.is_none()
+            && let Some((why, said)) = stop_for(exit.is_none(), slot, signals, deadline)
+        {
+            eprintln!("heavy: {said}, stopping command");
+            let _ = kill_process_group(group, Signal::TERM);
+            stopped = Some((why, Instant::now() + GRACE));
+        }
+        match (stopped, exit) {
+            (None, Some(status)) => return Ok(exit_code(status)),
+            (None, None) => {}
+            (Some((why, _)), Some(status)) if !group_left(group, killed) => {
+                return Ok(match why {
+                    Stop::Cancelled => exit_code(status),
+                    Stop::TimedOut => burrow_heavy::TIMED_OUT,
+                });
+            }
+            (Some((_, kill_at)), _) => {
+                if killed.is_none() && Instant::now() >= kill_at {
+                    let _ = kill_process_group(group, Signal::KILL);
+                    killed = Some(Instant::now());
+                }
+            }
+        }
+        thread::sleep(LOOK);
+    }
+}
+
+/// Whether a command that isn't stopped yet is to be, and what to say: this
+/// heavy got a signal, or the command, still `going`, lost its slot or
+/// reached `deadline`.
+fn stop_for(
+    going: bool,
+    slot: &UnixStream,
+    signals: &mut Signals,
+    deadline: Option<Instant>,
+) -> Option<(Stop, &'static str)> {
+    if signals.pending().next().is_some() {
+        Some((Stop::Cancelled, "cancelled"))
+    } else if !going {
+        None
+    } else if let_go(slot) {
+        Some((Stop::TimedOut, "the host let go of its slot"))
+    } else if deadline.is_some_and(|d| Instant::now() >= d) {
+        Some((Stop::TimedOut, "timed out"))
+    } else {
+        None
+    }
+}
+
+/// Whether anything of a stopped command's group is still running. What's
+/// left [`GRACE`] after KILL (`killed`) is only waiting to be reaped by
+/// whoever it was handed to.
+fn group_left(group: Pid, killed: Option<Instant>) -> bool {
+    test_kill_process_group(group).is_ok() && killed.is_none_or(|at| at.elapsed() < GRACE)
+}
+
+/// Whether the host has let go of the slot: its end of the connection
+/// closed. It never says more than the share, already read.
+fn let_go(slot: &UnixStream) -> bool {
+    let mut buf = [0u8; 64];
+    match (&*slot).read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+/// An exit status as a shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> u8 {
+    crate::exit_code(status).clamp(0, 255) as u8
 }
 
 #[cfg(test)]

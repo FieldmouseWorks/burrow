@@ -370,7 +370,7 @@ fn host_service(agent: &Agent, does: &Does, listener: UnixListener) -> Result<()
                         .arg(name);
                 }
                 Does::Heavy(heavy) => {
-                    c.arg(heavy).arg("--").args(&agent_itself).arg("_hold");
+                    c.args(hold_words(heavy, &agent_itself));
                 }
                 Does::Server { command, args, env } => {
                     c.current_dir("/").arg(command).args(args).envs(env);
@@ -402,6 +402,19 @@ fn host_service(agent: &Agent, does: &Does, listener: UnixListener) -> Result<()
         }
     });
     Ok(())
+}
+
+/// What the host runs for a plugin's heavy connection: `_hold` in a slot
+/// with no ceiling of heavy's own (`--timeout 0`). The call bounds it, as
+/// the VM ends with the call and the connection with the VM; heavy stopping
+/// `_hold` sooner would hand the slot on while the guest's command still
+/// runs (guest.rs `held` stops it then, as a second guard).
+fn hold_words(heavy: &Path, agent_itself: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut words: Vec<std::ffi::OsString> =
+        vec![heavy.into(), "--timeout".into(), "0".into(), "--".into()];
+    words.extend(agent_itself.iter().map(Into::into));
+    words.push("_hold".into());
+    words
 }
 
 /// The per-VM QEMU arguments, on one line. A plugin's VM has no vsock (the

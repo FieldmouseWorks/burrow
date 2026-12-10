@@ -4,12 +4,12 @@
 //! held until it closes, while the next connection waits.
 
 use std::io::{self, Write as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use burrow_test::Within;
 
@@ -26,6 +26,24 @@ struct Vm {
 
 impl Vm {
     fn new() -> Vm {
+        Vm::hosted(|mut stream| {
+            // Held until the guest lets go; the next one waits.
+            let _ = io::copy(&mut stream, &mut io::sink());
+        })
+    }
+
+    /// A host that lets go of each slot `after` it gave it, as one whose
+    /// `_hold` heavy stopped does.
+    fn letting_go(after: Duration) -> Vm {
+        Vm::hosted(move |stream| {
+            thread::sleep(after);
+            drop(stream);
+        })
+    }
+
+    /// A VM whose host gives a slot for each connection, then does `hold`
+    /// with it.
+    fn hosted(hold: impl Fn(UnixStream) + Send + 'static) -> Vm {
         let dir = tempfile::tempdir().unwrap();
         let guest = burrow_test::program!("burrow-agent-guest");
         burrow_test::executable(
@@ -41,8 +59,7 @@ impl Vm {
                 let Ok(mut stream) = stream else { return };
                 taken.fetch_add(1, Ordering::SeqCst);
                 if writeln!(stream, "{SHARE}").is_ok() {
-                    // Held until the guest lets go; the next one waits.
-                    let _ = io::copy(&mut stream, &mut io::sink());
+                    hold(stream);
                 }
             }
         });
@@ -145,4 +162,129 @@ fn outside_a_slot_heavy_takes_one_of_the_hosts() {
         );
         assert_eq!(vm.slots(), 1, "{slot:?}");
     }
+}
+
+/// Whether process `pid` has gone (or is only a zombie, waiting for whoever
+/// it was handed to).
+fn gone(pid: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat.rsplit_once(") ").map(|(_, rest)| &rest[..1]);
+        if matches!(state, None | Some("Z")) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_slot_the_host_lets_go_of_stops_the_command_and_all_it_started() {
+    // heavy on the host stopped its `_hold` (a ceiling, a restart): the
+    // slot is another run's now, so the command mustn't go on unslotted.
+    let vm = Vm::letting_go(Duration::from_millis(500));
+    let pid = vm.dir.path().join("pid");
+    let script = format!("sleep 60 & echo $! > {}; wait", pid.display());
+    let started = Instant::now();
+    let run = vm.heavy(None, &["--", "sh", "-c", &script]);
+    assert!(
+        !run.killed,
+        "still running after 30s, unslotted: {}",
+        text(&run.output.stderr)
+    );
+    assert_eq!(
+        run.output.status.code(),
+        Some(124),
+        "{}",
+        text(&run.output.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        text(&run.output.stderr).contains("the host let go of its slot"),
+        "{}",
+        text(&run.output.stderr)
+    );
+    let child = std::fs::read_to_string(&pid).unwrap();
+    assert!(
+        gone(child.trim()),
+        "the command's own child {} went on",
+        child.trim()
+    );
+    assert_eq!(vm.slots(), 1);
+}
+
+#[test]
+fn a_command_past_its_timeout_is_stopped_and_its_slot_let_go() {
+    let vm = Vm::new();
+    let pid = vm.dir.path().join("pid");
+    let script = format!("sleep 60 & echo $! > {}; wait", pid.display());
+    let started = Instant::now();
+    let run = vm.heavy(None, &["--timeout", "1", "--", "sh", "-c", &script]);
+    assert!(
+        !run.killed,
+        "still running after 30s: {}",
+        text(&run.output.stderr)
+    );
+    assert_eq!(
+        run.output.status.code(),
+        Some(124),
+        "{}",
+        text(&run.output.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    let child = std::fs::read_to_string(&pid).unwrap();
+    assert!(
+        gone(child.trim()),
+        "the command's own child {} went on",
+        child.trim()
+    );
+    // The host saw the connection close: the next run gets a slot.
+    let next = vm.heavy(None, &["--", "true"]);
+    assert!(
+        !next.killed && next.output.status.success(),
+        "{}",
+        text(&next.output.stderr)
+    );
+    assert_eq!(vm.slots(), 2);
+}
+
+#[test]
+fn a_cancelled_heavy_stops_its_command_and_keeps_its_status() {
+    // The command is in a group of its own: heavy's TERM reaches it.
+    let vm = Vm::new();
+    let pid = vm.dir.path().join("pid");
+    let script = format!(
+        "sleep 60 & echo $! > {}; kill -TERM $PPID; wait",
+        pid.display()
+    );
+    let run = vm.heavy(None, &["--", "sh", "-c", &script]);
+    assert!(
+        !run.killed,
+        "still running after 30s: {}",
+        text(&run.output.stderr)
+    );
+    // sh, stopped by TERM: 128 and its number, as a shell says it.
+    assert_eq!(
+        run.output.status.code(),
+        Some(143),
+        "{}",
+        text(&run.output.stderr)
+    );
+    let child = std::fs::read_to_string(&pid).unwrap();
+    assert!(
+        gone(child.trim()),
+        "the command's own child {} went on",
+        child.trim()
+    );
 }
