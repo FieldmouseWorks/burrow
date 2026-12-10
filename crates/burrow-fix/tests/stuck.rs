@@ -123,6 +123,7 @@ fn record(stage: &str) -> Record {
             effort: Some("high".into()),
             session: Some("s-1".into()),
         }),
+        pruned: None,
     }
 }
 

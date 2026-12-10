@@ -52,6 +52,10 @@ pub struct Record {
     pub ends: Vec<String>,
     /// Its latest turn, once it has one.
     pub turn: Option<Turn>,
+    /// Present when `proj _prune` has deleted the job's directory: its
+    /// `answers.json` is gone and it is already stopped.
+    #[serde(default)]
+    pub pruned: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -63,15 +67,20 @@ pub struct Turn {
 }
 
 impl Record {
+    /// Whether `proj _prune` has deleted the job's directory.
+    pub fn pruned(&self) -> bool {
+        self.pruned.is_some()
+    }
+
     /// Whether its turn is still to end: parked, queued or running.
     pub fn live(&self) -> bool {
-        matches!(self.stage.as_str(), "parked" | "queued" | "running")
+        !self.pruned() && matches!(self.stage.as_str(), "parked" | "queued" | "running")
     }
 
     /// Whether its turn ended done, and holds nothing open: no await, no
     /// question. A producer's job is one turn.
     pub fn done(&self) -> bool {
-        self.stage == "done" && self.ends.iter().all(|l| l == "done")
+        !self.pruned() && self.stage == "done" && self.ends.iter().all(|l| l == "done")
     }
 }
 
@@ -424,5 +433,24 @@ mod tests {
         );
         // What it names for a key is all it started the job with.
         assert_eq!(proj.flags(), words[1..words.len() - 5]);
+    }
+
+    #[test]
+    fn record_surfaces_pruned_and_treats_it_as_not_live_or_done() {
+        let normal: super::Record = serde_json::from_str(
+            r#"{"stage":"done","overdue_at":null,"ends":["done"],"turn":null}"#,
+        )
+        .unwrap();
+        assert!(!normal.pruned());
+        assert!(!normal.live());
+        assert!(normal.done());
+
+        let pruned: super::Record = serde_json::from_str(
+            r#"{"stage":"done","overdue_at":null,"ends":[],"turn":null,"pruned":{"id":"j-1","outcome":"done"}}"#,
+        )
+        .unwrap();
+        assert!(pruned.pruned());
+        assert!(!pruned.live());
+        assert!(!pruned.done());
     }
 }

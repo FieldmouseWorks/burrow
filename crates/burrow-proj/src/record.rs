@@ -254,6 +254,18 @@ impl Record {
 /// reads.
 pub fn derive(job: &Job) -> Record {
     let stage = stage(job);
+    derive_with_stage(job, stage)
+}
+
+/// Like [`derive`], but fails when the job has no recorded outcome and its
+/// systemd unit cannot be queried (so callers such as `proj why` never report a
+/// live job whose user bus was unreachable as `failed`).
+pub(crate) fn derive_checked(job: &Job) -> Result<Record, String> {
+    let stage = stage_checked(job)?;
+    Ok(derive_with_stage(job, stage))
+}
+
+fn derive_with_stage(job: &Job, stage: Stage) -> Record {
     let state = stage.to_string();
     let awaited = awaited(job);
     let facts = facts(job, &state, &awaited);
@@ -454,28 +466,61 @@ pub(crate) fn result_file(job: &Job, n: &str) -> PathBuf {
 }
 
 /// Where it stands: parked while the policy keeps it; queued while a
-/// transfer is pending, otherwise queued or running while its unit is up
-/// (as its latest turn has a slot or not); then how that turn ended, as it
-/// wrote it, or failed when it wrote nothing.
+/// transfer or policy restoration is pending, otherwise queued or running while
+/// its unit is up (as its latest turn has a slot or not); then how that turn
+/// ended, as it wrote it, or failed when it wrote nothing.
 pub(crate) fn stage(job: &Job) -> Stage {
+    stage_checked(job).unwrap_or_else(|_| {
+        let n = job.turns().unwrap_or_default();
+        let outcome = kept(job, &n, Kept::Outcome);
+        if filled(&outcome) {
+            Stage::Ended(read(&outcome).unwrap_or_default())
+        } else {
+            Stage::Ended("failed".into())
+        }
+    })
+}
+
+/// Like [`stage`], but returns an error when systemd cannot be queried and no
+/// outcome file exists.
+pub(crate) fn stage_checked(job: &Job) -> Result<Stage, String> {
+    let restoring = crate::policy::path(job, "restoring").exists();
     if crate::policy::parked(job) {
-        return Stage::Parked;
+        return Ok(Stage::Parked);
     }
     let n = job.turns().unwrap_or_default();
     if job.retry_pending(&n) {
-        return Stage::Queued;
+        return Ok(Stage::Queued);
     }
-    let outcome = kept(job, &n, Kept::Outcome);
-    if systemd::active(job.cfg, &job.unit()) {
-        if kept(job, &n, Kept::Slot).exists() {
+    if restoring {
+        return Ok(if kept(job, &n, Kept::Slot).exists() {
             Stage::Running
         } else {
             Stage::Queued
+        });
+    }
+    let outcome = kept(job, &n, Kept::Outcome);
+    match systemd::observe_unit(job.cfg, &job.unit()) {
+        systemd::UnitState::Up => Ok(if kept(job, &n, Kept::Slot).exists() {
+            Stage::Running
+        } else {
+            Stage::Queued
+        }),
+        systemd::UnitState::Gone => Ok(if filled(&outcome) {
+            Stage::Ended(read(&outcome).unwrap_or_default())
+        } else {
+            Stage::Ended("failed".into())
+        }),
+        systemd::UnitState::Unknown(why) => {
+            if filled(&outcome) {
+                Ok(Stage::Ended(read(&outcome).unwrap_or_default()))
+            } else {
+                Err(format!(
+                    "can't tell whether {} is still running: {why}",
+                    job.id
+                ))
+            }
         }
-    } else if filled(&outcome) {
-        Stage::Ended(read(&outcome).unwrap_or_default())
-    } else {
-        Stage::Ended("failed".into())
     }
 }
 

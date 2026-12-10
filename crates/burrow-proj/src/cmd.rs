@@ -145,7 +145,11 @@ pub(crate) fn dispatch_as(cfg: &Config, args: &[String], view: View) -> Result<(
                     if !job.dir.is_dir() {
                         return Err(Fail::new(1, format!("no job {id}")));
                     }
-                    let record = crate::record::derive(&job);
+                    let _held = job
+                        .read_lock()
+                        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+                    let record =
+                        crate::record::derive_checked(&job).map_err(|e| Fail::new(1, e))?;
                     Ok(if json {
                         format!("{}\n", record.json(id))
                     } else {
@@ -528,13 +532,18 @@ fn left_be(job: &Job, n: &str, active: &str) -> Result<Option<&'static str>, Fai
 pub fn stop(cfg: &Config, id: &str, withdraw: bool) -> Result<(), Fail> {
     let job = Job::new(cfg, id);
     if !job.dir.is_dir() {
+        if !withdraw && crate::prune::gone(cfg, id).is_some() {
+            return Ok(());
+        }
         return Err(Fail::new(1, format!("no job {id}")));
     }
     // Under the lock turns start under, so none starts between looking and
     // stopping. A stopped job is over: nothing it waited on resumes it.
-    let _held = job
-        .lock()
-        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+    let _held = match job.lock() {
+        Ok(held) => held,
+        Err(_) if !withdraw && crate::prune::gone(cfg, id).is_some() => return Ok(()),
+        Err(e) => return Err(io_fail(&job.file(JobFile::Lock), e)),
+    };
     halt(cfg, &job, withdraw)
 }
 

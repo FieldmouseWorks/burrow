@@ -48,6 +48,7 @@ let
     onLayerUnits = on.burrow.proj.layerUnits == { "burrow-fix.service" = "proofs"; };
     refusedWithoutController = lib.any (lib.hasInfix "plugins.fix: only the flow's controller may ask") failed;
     user = broker.serviceConfig.User == on.burrow.user;
+    afterLingerUsers = lib.elem "linger-users.service" broker.after;
     socketDir = broker.serviceConfig.RuntimeDirectory == "conary-producers/fix"
       && broker.serviceConfig.SupplementaryGroups == [ "conary-flow" ];
     broker = lib.hasSuffix "/bin/burrow-fix broker ${configFile}" (plain broker.serviceConfig.ExecStart);
