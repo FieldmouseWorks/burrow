@@ -63,10 +63,7 @@ pub fn note(
         status["offMain"] = at.into();
     }
     let path = cfg.state.join("status.json");
-    let new = cfg.state.join("status.json.new");
-    if let Err(e) =
-        fs::write(&new, status.to_string() + "\n").and_then(|()| fs::rename(&new, &path))
-    {
+    if let Err(e) = burrow_process::durable::write_public(&path, status.to_string() + "\n") {
         eprintln!("{}: {}: {e}", cfg.update, path.display());
     }
 }

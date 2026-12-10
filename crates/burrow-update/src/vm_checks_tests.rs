@@ -7,6 +7,7 @@ use std::fs;
 use burrow_github::fake::Fake;
 
 use super::*;
+use crate::limit::Limit;
 use crate::run::once;
 use crate::testing::{Machine, sha};
 
@@ -146,4 +147,52 @@ fn vm_tests_run_two_at_once_and_never_more() {
         .collect();
     tested.sort_unstable();
     assert_eq!(tested, ["agents", "boot", "vm"]);
+}
+
+#[test]
+fn a_lane_that_saw_main_move_ends_the_first_goes_whatever_came_before_it() {
+    // The first test failed, and main moved under the second: the run
+    // starts over, never working out the first's verdict on the old main.
+    let came = vec![
+        Some(Ok(Verdict::Fail)),
+        Some(Err(End::Moved(sha('d')))),
+        None,
+    ];
+    assert!(matches!(moved_first(came), Err(End::Moved(to)) if to == sha('d')));
+    let came = vec![Some(Ok(Verdict::Pass)), Some(Ok(Verdict::Fail)), None];
+    let came = moved_first(came).ok().unwrap();
+    assert!(matches!(
+        came[..],
+        [Some(Ok(Verdict::Pass)), Some(Ok(Verdict::Fail)), None]
+    ));
+}
+
+#[test]
+fn a_vm_test_killed_on_a_lane_says_nothing_of_the_run_till_it_ends() {
+    // Another lane's test, or main moving, may yet end the run otherwise:
+    // only the run, as it ends, says how (status.json).
+    let m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    let main = m.at_main();
+    fs::write(m.home("check-killed"), "").unwrap();
+    let memo = Memo {
+        cfg: &m.cfg,
+        force: false,
+    };
+    let tests = Tests {
+        cfg: &m.cfg,
+        memo: &memo,
+        main: &main,
+        rules: "",
+    };
+    let limit = Limit::begin(&m.cfg).unwrap();
+    let log = m.cfg.state.join("logs/check-vm.log");
+    let r = limit.keeping(|clock| {
+        let _lane = clock.lane();
+        tests.test(clock, "vm", &main, &log).map(|_| ())
+    });
+    assert!(
+        matches!(&r, Err(End::Interrupted(why)) if why.starts_with("the VM test vm was killed")),
+        "said as the run ends"
+    );
+    assert!(!m.cfg.state.join("status.json").exists(), "{}", m.status());
 }

@@ -40,7 +40,7 @@ use crate::dispatch::{age, open, settled};
 use crate::follow::still_main;
 use crate::limit::Clock;
 use crate::memo::{Memo, Verdict, clean};
-use crate::run::{End, Run, Step, dispatched, interrupted};
+use crate::run::{End, Run, Step, dispatched};
 use crate::{Broke, Config};
 
 /// How many VM tests a run has going at once: one a heavy slot, as many as
@@ -185,8 +185,6 @@ impl Run<'_> {
             cfg: self.cfg,
             memo: &self.memo,
             main: &self.main,
-            behind: self.behind,
-            off_main: self.off_main,
             rules: &self.rules,
         }
     }
@@ -203,13 +201,10 @@ impl Run<'_> {
     /// Each VM test's first go on `head`, [`AT_ONCE`] at a time, in the
     /// order they're named, until one doesn't pass or ends the run: what
     /// each came to, and nothing for those it didn't start. Main moving
-    /// while they ran starts the run over, as it would have before the next
-    /// one started had they run one at a time.
-    fn first_goes(
-        &self,
-        head: &str,
-        covered: &BTreeMap<String, String>,
-    ) -> Result<Vec<Option<Result<Verdict, End>>>, End> {
+    /// while they ran, as a lane saw it or as it looks once they're done,
+    /// starts the run over ahead of anything else they came to, as it would
+    /// have before the next one started had they run one at a time.
+    fn first_goes(&self, head: &str, covered: &BTreeMap<String, String>) -> Result<Came, End> {
         let tests = self.tests();
         let checks = &self.checks;
         let logs = self.cfg.state.join("logs");
@@ -241,10 +236,11 @@ impl Run<'_> {
                 }
             });
         });
+        let came = moved_first(came.into_inner().unwrap_or_else(|e| e.into_inner()))?;
         if checks.len() > 1 {
             tests.still_main()?;
         }
-        Ok(came.into_inner().unwrap_or_else(|e| e.into_inner()))
+        Ok(came)
     }
 
     fn check_untested_vulns(&mut self) -> Step {
@@ -289,8 +285,6 @@ struct Tests<'r> {
     cfg: &'r Config,
     memo: &'r Memo<'r>,
     main: &'r str,
-    behind: Option<u64>,
-    off_main: Option<i64>,
     rules: &'r str,
 }
 
@@ -321,7 +315,8 @@ impl Tests<'_> {
     /// and again when the test fails. A test that failed while main moved,
     /// before it started or as it ran, is no failure: the run starts over.
     /// A `nix-daemon` disconnect or a kill ends the run without blaming the
-    /// tree or filing a flaky test, and nothing is kept of it.
+    /// tree or filing a flaky test, and nothing is kept of it: the run says
+    /// so as it ends, not the lane it ran on.
     fn test(&self, clock: &Clock, c: &str, commit: &str, log: &Path) -> Result<Said, End> {
         self.still_main()?;
         let tested = run_check(self.cfg, clock, self.memo, c, commit, self.main, log);
@@ -334,11 +329,11 @@ impl Tests<'_> {
             }
             Check::DaemonLost => {
                 self.still_main()?;
-                return Err(self.interrupted("nix-daemon disconnected"));
+                return Err(End::Interrupted("nix-daemon disconnected".into()));
             }
             Check::Killed => {
                 self.still_main()?;
-                return Err(self.interrupted(&format!(
+                return Err(End::Interrupted(format!(
                     "the VM test {c} was killed; nothing is kept of it, and the next run tests it again"
                 )));
             }
@@ -420,10 +415,6 @@ impl Tests<'_> {
         still_main(self.cfg, self.main)
     }
 
-    fn interrupted(&self, message: &str) -> End {
-        interrupted(self.cfg, self.behind, self.off_main, message)
-    }
-
     fn dispatch(&self, key: &str, prompt: &str) {
         dispatched(self.cfg, key, &[], prompt);
     }
@@ -436,6 +427,22 @@ struct Said {
     passed: bool,
     remembered: bool,
     drv: Option<String>,
+}
+
+/// What each VM test's first go came to ([`Run::first_goes`]).
+type Came = Vec<Option<Result<Verdict, End>>>;
+
+/// `came`, unless a lane saw main move: then that, whatever the lanes
+/// before it came to, since none of it counts on a main that's gone.
+fn moved_first(mut came: Came) -> Result<Came, End> {
+    if let Some(r) = came
+        .iter_mut()
+        .find(|r| matches!(r, Some(Err(End::Moved(_)))))
+        && let Some(Err(moved)) = r.take()
+    {
+        return Err(moved);
+    }
+    Ok(came)
 }
 
 fn verdict(passed: bool) -> Verdict {

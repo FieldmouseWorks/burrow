@@ -230,7 +230,7 @@ impl Run<'_> {
         let Some(stdout) = running::run_nix_stdout(cfg, Some(self.limit), log, &args) else {
             self.still_main()?;
             if running::daemon_lost(&log_path) {
-                return Err(self.interrupted("nix-daemon disconnected"));
+                return Err(End::Interrupted("nix-daemon disconnected".into()));
             }
             return Err(self.pins_failed(head, &log_path, "nix build failed")?);
         };
@@ -272,7 +272,7 @@ impl Run<'_> {
             match running::build_checked_in(cfg, Some(self.limit)) {
                 Build::Ok(new) => self.new = new,
                 Build::DaemonLost => {
-                    return Err(self.interrupted("nix-daemon disconnected"));
+                    return Err(End::Interrupted("nix-daemon disconnected".into()));
                 }
                 Build::Failed => {
                     self.still_main()?;

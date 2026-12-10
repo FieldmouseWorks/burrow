@@ -308,7 +308,8 @@ fi
 [ "$1" = vm-test ] && [ $# = 4 ] || exit 9
 work=$2 main=$3 ref=$4
 echo "in a slot"
-if git -C "$work" fetch -q origin main && now=$(git -C "$work" rev-parse refs/remotes/origin/main); then
+flock "$work" git -C "$work" fetch -q origin main
+if now=$(git -C "$work" rev-parse refs/remotes/origin/main); then
   [ "$now" = "$main" ] || { echo "main moved to $now" >&2; exit 1; }
 fi
 drv=$(nix eval --raw "$ref.drvPath")
