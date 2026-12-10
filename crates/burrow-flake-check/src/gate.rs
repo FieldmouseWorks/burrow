@@ -38,18 +38,14 @@ pub(crate) fn evaluate(flake: &Path, system: &str, indices: Option<&[usize]>) ->
         let list: Vec<String> = is.iter().map(usize::to_string).collect();
         format!("indices = [ {} ];", list.join(" "))
     });
-    cmd(
-        "nix",
-        &[
-            "eval",
-            "--no-update-lock-file",
-            "--option",
-            "eval-cache",
-            "false",
-            "--apply",
-            &format!("({PLAN}) {{ system = \"{system}\"; {indices} }}"),
-            "--json",
-            &format!("{}#.", s(flake)),
-        ],
-    )
+    evaluator::nix_eval(&[
+        "--no-update-lock-file",
+        "--option",
+        "eval-cache",
+        "false",
+        "--apply",
+        &format!("({PLAN}) {{ system = \"{system}\"; {indices} }}"),
+        "--json",
+        &format!("{}#.", s(flake)),
+    ])
 }

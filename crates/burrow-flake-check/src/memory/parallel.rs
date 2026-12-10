@@ -2,7 +2,7 @@
 //! reservation-admitted execution under the memory watch.
 use super::watch::Watch;
 use super::{Gauge, POLL, Side, Slot, note};
-use crate::reserve::{self, Admit, LeaseGuard, Pool, SplittableAdmit};
+use crate::reserve::{self, Admit, LeaseGuard, Pool, SplittableAdmit, machine_pool};
 #[cfg(test)]
 use crate::reserve::{FLOOR, RESERVE};
 use crate::{Result, err, io};
@@ -19,7 +19,7 @@ pub fn parallel<T: Sync, R: Send>(
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<R>> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine("apart");
+    let pool = machine_pool("apart");
     within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
 }
 /// Like [`parallel`], but stops admitting or retrying remaining items once
@@ -34,7 +34,7 @@ pub fn parallel_until<T: Sync, R: Send>(
     f: impl Fn(&T, &Slot) -> R + Sync,
 ) -> Result<Vec<Option<R>>> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine("apart");
+    let pool = machine_pool("apart");
     within_until_with(
         &gauge,
         Pools::Single(&pool),
@@ -388,7 +388,7 @@ fn retry_stopped<T: Sync, R: Send>(
 /// lease and runtime memory watch, recording its peak on normal completion.
 pub fn solo<R>(f: impl FnOnce(&Slot) -> Result<R>) -> Result<R> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine("apart");
+    let pool = machine_pool("apart");
     solo_with_pool(&gauge, &pool, reserve::max_wait(), f)
 }
 pub(super) fn solo_with_pool<R>(

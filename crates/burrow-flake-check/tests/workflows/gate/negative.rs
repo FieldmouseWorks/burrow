@@ -202,7 +202,10 @@ impl Repo {
         self.run_with(head, skip, &[("BUILD_FAIL_TEXT", fail)])
     }
 
-    /// The same, with more of the stand-ins' settings.
+    /// The same, with more of the stand-ins' settings. Each run evaluates
+    /// its base: no run keeps the base's derivations for the next
+    /// (`src/base_drvs.rs`) unless `more` says where
+    /// (`BURROW_NEGATIVE_BASE_CACHE_DIR`).
     fn run_with(&self, head: &str, skip: &str, more: &[(&str, &str)]) -> Ran {
         let g = &self.g;
         for suffix in LOGS {
@@ -222,6 +225,7 @@ impl Repo {
             vec![
                 ("NIX_CONFIG".into(), g.nix_config.clone()),
                 ("XDG_CACHE_HOME".into(), path(&g.s.join("cache"))),
+                ("BURROW_NEGATIVE_BASE_CACHE_DIR".into(), String::new()),
                 ("NIX_LOG".into(), path(&g.log())),
                 ("RUNNER_TEMP".into(), path(&temp)),
                 ("TOOLS".into(), path(&repo_file(".github/flake-check"))),

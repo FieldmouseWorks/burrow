@@ -3,7 +3,7 @@
 //! stopped, goes back to be split rather than waiting or running whole again.
 use super::parallel::{Pools, within_until_with};
 use super::{Gauge, Side, Slot};
-use crate::reserve::{self, Pool, eval_key};
+use crate::reserve::{self, Pool, eval_key, machine_pool};
 use crate::{Result, err};
 use std::ops::Range;
 use std::time::Duration;
@@ -23,7 +23,7 @@ pub fn parallel_batches<R: Send>(
     f: impl Fn(&Range<usize>, &Slot) -> Result<R> + Sync,
 ) -> Result<Vec<Result<R>>> {
     let gauge = Gauge::machine();
-    let pools = batch_pools(&Pool::machine("apart"), eval_key, ranges);
+    let pools = batch_pools(&machine_pool("apart"), eval_key, ranges);
     within_batches_with_pools(&gauge, &pools, ranges, side, reserve::max_wait(), f)
 }
 /// Each range's pool: `apart` for one alone, and for a batch of several its

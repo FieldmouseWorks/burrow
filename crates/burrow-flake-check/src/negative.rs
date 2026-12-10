@@ -1,5 +1,7 @@
 //! Old code with new tests. No uncertain failure becomes negative evidence.
 use super::*;
+#[path = "base_drvs.rs"]
+mod base_drvs;
 #[path = "classify.rs"]
 pub(crate) mod classify;
 #[path = "coverage.rs"]
@@ -100,7 +102,7 @@ impl Negative {
         Ok(result != "pass")
     }
     fn eval(&self, tree: &Path, name: Option<&str>, apart: bool) -> Command {
-        let mut c = cmd("nix", &["eval"]);
+        let mut c = evaluator::nix_eval(&[]);
         if apart {
             c.args([
                 "--store",
@@ -500,8 +502,9 @@ impl Negative {
             CHECK_SECONDS / 60
         );
         // Check builds run after eval; start with a fresh memory limit instead
-        // of inheriting any concurrency throttling from eval-apart.
-        let build_side = memory::side();
+        // of inheriting any concurrency throttling from eval-apart, and with
+        // what a shared machine allows builds rather than evaluations.
+        let build_side = memory::build_side();
         let siblings = Siblings::default();
         schedule::run(
             targets,
@@ -627,7 +630,7 @@ pub fn negative() -> Result<bool> {
     names.dedup();
     fs::create_dir(work.join("roots"))?;
     let side = memory::side();
-    let evals = whole::evaluations(&n, &names, &side)?;
+    let evals = base_drvs::evaluations(&n, &fork, &base_names, &names, &side)?;
     let mut targets = Vec::new();
     let mut caught = false;
     // Without the names nothing passed there, so only a catch counts.
