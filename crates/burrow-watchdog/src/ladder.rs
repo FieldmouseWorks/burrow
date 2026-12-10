@@ -5,14 +5,16 @@
 
 use std::collections::BTreeSet;
 
+use burrow_process::lifecycle::Lifecycle;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::hold::{Standing, standing};
+use crate::preflight::{Shown, gather, settle};
 use crate::state::{Stall, State, load, published, save};
 use crate::watch::{overdue, settings_pause, watched};
-use crate::words::{clock, day, entry, kind, line, notice as notice_words, task};
+use crate::words::{clock, day, entry, kind, line, notice as notice_words, task, with_preflight};
 use crate::world::World;
 use crate::{GRACE, HOLD_LOOK, PROJ, RENOTIFY, RETRY, START, STEWARD};
 
@@ -308,11 +310,23 @@ pub fn run(cfg: &Config, world: &dyn World, now: f64) -> Result<(), String> {
         crate::say!("{waiting} held, not stalls: {said}");
     }
 
+    // A failed unit systemd shows recovered is its source's kick, not a job.
+    let shown = settle(
+        cfg,
+        world,
+        &mut stalls,
+        &mut ready,
+        &mut kicked,
+        &mut wakes,
+        now,
+    );
     if !ready.is_empty() {
         let jid = start_job(
             cfg,
             world,
             &ready.iter().map(|s| &stalls[s]).collect::<Vec<_>>(),
+            &shown,
+            now,
         );
         for s in &ready {
             let st = stalls.get_mut(s).expect("a stall it has");
@@ -445,9 +459,11 @@ fn start(cfg: &Config, stalls: &[&Stall]) -> Vec<String> {
 /// What the job handed `stalls` is held under (`proj run --key KEY
 /// --join`): its whole start ([`start`]: every flag, the project, and the
 /// task, which names each stall by source and key), whichever pass hands
-/// them. A pass that started it and lost it (its state unsaved) joins it
-/// while it's at work, as it tells it the same; one that tells it
-/// otherwise is another job, and once it has ended, they go to a fresh one.
+/// them, but not the preflight its task ends with, which is read anew each
+/// time. A pass that started it and lost it (its state unsaved) takes it
+/// back while it's at work ([`at_work`]), whatever it read; one that tells
+/// it otherwise is another job, and once it has ended, they go to a fresh
+/// one.
 pub fn job_key(cfg: &Config, stalls: &[&Stall]) -> String {
     key_of(&start(cfg, stalls))
 }
@@ -457,9 +473,18 @@ fn key_of(start: &[String]) -> String {
     burrow_process::job_key::of_start("watchdog", start)
 }
 
-/// The job's id, when one could start. Its end kicks the next pass, which
-/// acts on what the job did (--owned).
-fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<String> {
+/// The job's id, when one could start or was already at work under its key.
+/// Its end kicks the next pass, which acts on what the job did (--owned).
+/// Its task ends with what the machine says of its stalls now ([`gather`],
+/// SHOWN what the pass already read), which is no part of its key
+/// ([`job_key`]).
+fn start_job(
+    cfg: &Config,
+    world: &dyn World,
+    stalls: &[&Stall],
+    shown: &Shown,
+    now: f64,
+) -> Option<String> {
     // A job is the `jobs` layer's (docs/CANON.md, The pipeline switch):
     // below it none starts, and the owner hears in its place once
     // escalateAfter has passed, as when none could.
@@ -473,13 +498,36 @@ fn start_job(cfg: &Config, world: &dyn World, stalls: &[&Stall]) -> Option<Strin
     }
     let start = start(cfg, stalls);
     let key = key_of(&start);
+    if let Some(job) = at_work(world, &key) {
+        crate::say!("proj job {job} is still at work under {key}: taken back");
+        return Some(job);
+    }
     let (flags, job) = start.split_at(start.len() - 2);
+    let [project, task] = job else {
+        unreachable!("a start ends with its project and task")
+    };
+    let told = with_preflight(task, &gather(world, stalls, shown, now));
     let mut args = vec!["run"];
     args.extend(flags.iter().map(String::as_str));
-    args.extend(["--key", &key, "--join"]);
-    args.extend(job.iter().map(String::as_str));
+    args.extend(["--key", &key, "--join", project, &told]);
     let (ok, out) = world.proj(&args);
     (ok && !out.is_empty()).then_some(out)
+}
+
+/// The job at work under KEY (`proj find`, then `proj lifecycle`, read as
+/// every door that hands work to a job reads it): one a pass started and
+/// lost, its state unsaved. Taken back as it is: proj would refuse a start
+/// told otherwise while it's at work, and the preflight a start is told is
+/// read anew each time. None when no job has the key, it has ended, or proj
+/// can't say, which `proj run --join` then settles itself.
+fn at_work(world: &dyn World, key: &str) -> Option<String> {
+    let (ok, job) = world.proj(&["find", key]);
+    if !ok || job.is_empty() {
+        return None;
+    }
+    let (ok, said) = world.proj(&["lifecycle", &job]);
+    let life = Lifecycle::parse(&said);
+    (ok && life.state.is_some() && life.at_work(None)).then_some(job)
 }
 
 /// Its own job ended if its turn still waits for a slot (proj withdraw, which

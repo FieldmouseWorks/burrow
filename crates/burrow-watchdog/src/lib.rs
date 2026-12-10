@@ -36,6 +36,12 @@
 //!      each named with its wait and which of the three it is, to find why
 //!      and get it moving. Not a turn only waiting for a slot (`line`), which
 //!      that job would only queue ahead of: that goes straight to step 3.
+//!      Before it starts, a preflight ([`preflight`]) reads what the machine
+//!      says of each, read-only and bounded, with no model: a failed unit
+//!      systemd shows recovered gets its source's kick in place of a job
+//!      (its kick step, once, looked at again GRACE later), and the job's
+//!      task ends with what was read of the rest, capped. A pass that lost
+//!      its state takes back the job at work under the same stalls.
 //!   3. Still stuck GRACE after that job has ended, escalateAfter after it was
 //!      handed, or START after it was handed if it hasn't started (what's
 //!      stuck may be the slot it waits for): it goes to the steward's "Stuck
@@ -80,6 +86,7 @@ pub mod degradations;
 pub mod hold;
 pub mod ladder;
 pub mod owner;
+pub mod preflight;
 pub mod rule;
 pub mod state;
 pub mod units;
@@ -109,6 +116,9 @@ pub const HOLD_LOOK: f64 = 5.0 * MIN;
 pub const STEWARD: &str = "autoland";
 /// The source whose items are proj jobs.
 pub const PROJ: &str = "proj";
+/// The source whose items are the machine's failed units and crashes
+/// (burrow-units).
+pub const UNITS: &str = "units";
 /// What the stuck issue says of each stall on it.
 pub const ESCALATED: &str = "Stalled, and an agent job couldn't move it";
 /// What it says of a turn waiting for a slot past its deadline, which no

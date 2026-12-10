@@ -103,13 +103,23 @@ fn command() {
     assert!(pass.status.success(), "{}", text(&pass.stderr));
     assert_eq!(*kicks.lock().unwrap(), ["/kick/autoland/sam/r"]);
     let log = fs::read_to_string(d.join("proj.log")).unwrap();
+    // Whether the machine is out of usage, which would hold it; whether a
+    // job is still at work under its key, which it would take back; proj's
+    // status for its preflight (nothing printed, so none); then its start.
+    let calls: Vec<&str> = log.lines().collect();
+    let [usage, find, status, run, ..] = &calls[..] else {
+        panic!("{log}")
+    };
+    let key = find.strip_prefix("find ").expect("a find by its key");
+    assert!(key.starts_with("watchdog/"), "{log}");
+    assert_eq!((*usage, *status), ("usage", "status 10"), "{log}");
     assert!(
-        // Whether the machine is out of Claude usage, which would hold it.
-        log.starts_with(
-            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key watchdog/"
-        ) && log.contains(" --join homelab "),
+        run.starts_with(&format!(
+            "run --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key {key} --join homelab "
+        )),
         "{log}"
     );
+    assert!(!log.contains("Preflight snapshot"), "{log}");
     assert!(log.contains("PR #2") && !log.contains("PR #7"), "{log}");
     let wake: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();

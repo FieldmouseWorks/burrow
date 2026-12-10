@@ -1,5 +1,6 @@
-//! What a pass acts through: proj, burrow-events' kick port and notify, and
-//! what it reads of a held stall's condition.
+//! What a pass acts through: proj, burrow-events' kick port and notify, what
+//! it reads of a held stall's condition, and the read-only looks a stall's
+//! preflight takes ([`crate::preflight`]).
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -7,7 +8,12 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::hold::Condition;
+use crate::preflight::{Look, Reader};
 use crate::rule::github;
+
+/// The most a look may print: past it, it's unread rather than cut, and
+/// the preflight caps what it shows of the rest far below this.
+const LOOK_MAX: usize = 1 << 20;
 
 pub trait World {
     /// proj with these arguments: whether it succeeded, and what it printed.
@@ -20,6 +26,13 @@ pub trait World {
     /// What a held stall's condition reads now, as [`Condition::holds`]
     /// takes it; None when it can't be read, which holds.
     fn reading(&self, on: &Condition) -> Option<String>;
+    /// What a read-only look prints ([`Look`]): None when it can't be read
+    /// in its time, fails, or there's nothing to look with, which leaves
+    /// the stall to its job as it was and the job's task without it.
+    fn look(&self, at: &Look) -> Option<String> {
+        let _ = at;
+        None
+    }
 }
 
 /// What reads a held stall's condition, and how long that may take. A read
@@ -30,6 +43,8 @@ pub trait World {
 pub struct Readers {
     pub gh: PathBuf,
     pub systemctl: PathBuf,
+    /// What reads a unit's journal, for a stall's preflight.
+    pub journalctl: PathBuf,
     /// What says the revision the machine runs.
     pub nixos_version: PathBuf,
     /// The most one read may take, retries and all.
@@ -39,12 +54,13 @@ pub struct Readers {
 }
 
 impl Default for Readers {
-    /// The machine's own, gh and systemctl on its PATH: 20 seconds a read,
-    /// a minute a run, well inside the service's five.
+    /// The machine's own, gh, systemctl and journalctl on its PATH: 20
+    /// seconds a read, a minute a run, well inside the service's five.
     fn default() -> Self {
         Readers {
             gh: "gh".into(),
             systemctl: "systemctl".into(),
+            journalctl: "journalctl".into(),
             nixos_version: "/run/current-system/sw/bin/nixos-version".into(),
             read_for: Duration::from_secs(20),
             reads_for: Duration::from_secs(60),
@@ -210,6 +226,31 @@ impl World for Real<'_> {
             }
             Condition::Deployed { .. } => {
                 out(Command::new(&self.readers.nixos_version).arg("--configuration-revision"))
+            }
+        }
+    }
+
+    // Within the run's time for reads, as a condition's are: a reader that
+    // hangs or prints past LOOK_MAX is unread, never a pass held up.
+    fn look(&self, at: &Look) -> Option<String> {
+        let Some(until) = self.until() else {
+            crate::say!("no time left to look: {}", at.says());
+            return None;
+        };
+        let program = match at.reader() {
+            Reader::Systemctl => &self.readers.systemctl,
+            Reader::Journalctl => &self.readers.journalctl,
+            Reader::Proj => &self.cfg.proj,
+        };
+        match burrow_process::output(Command::new(program).args(at.args()), None, until, LOOK_MAX) {
+            Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+            Ok(o) => {
+                crate::say!("couldn't look ({}): {}", at.says(), o.status);
+                None
+            }
+            Err(e) => {
+                crate::say!("couldn't look ({}): {e}", at.says());
+                None
             }
         }
     }
