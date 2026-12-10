@@ -97,7 +97,8 @@ fn status_shows_root_and_its_own_user_every_lease_memory_and_learned_peak() {
         assert_eq!(lease.id.as_deref(), Some(id.as_str()));
         assert_eq!(lease.key.as_deref(), Some("repo:acme/widget:apart"));
         assert_eq!(lease.owner_pid, Some(pid));
-        assert_eq!(lease.owner_uid, Some(61_300));
+        assert_eq!(lease.owner, Some(61_300));
+        assert_eq!(serde_json::to_value(lease).unwrap()["owner_uid"], 61_300);
         assert_eq!(lease.expected, 4 * G);
         assert_eq!(status.unspent_bytes, 4 * G);
         assert_eq!(status.room_bytes, Some(40 * G));
@@ -127,25 +128,20 @@ fn status_names_only_the_callers_own_leases_to_any_other_user_and_no_peak_keys()
 
     let status = status_of(&mut daemon, bob);
     assert_eq!(status.leases.len(), 2);
-    let (mine, theirs): (Vec<_>, Vec<_>) = status
-        .leases
-        .iter()
-        .partition(|l| l.owner_uid == Some(61_301));
+    let (mine, theirs): (Vec<_>, Vec<_>) =
+        status.leases.iter().partition(|l| l.owner == Some(61_301));
     assert_eq!(mine[0].id.as_deref(), Some(bobs.as_str()));
     assert_eq!(mine[0].key.as_deref(), Some("repo:acme/bob:apart"));
     assert_eq!(theirs[0].id, None);
     assert_eq!(theirs[0].key, None);
     assert_eq!(theirs[0].owner_pid, None);
-    assert_eq!(theirs[0].owner_uid, Some(61_300));
+    assert_eq!(theirs[0].owner, Some(61_300));
     assert_eq!(theirs[0].expected, 4 * G);
     assert_eq!(status.unspent_bytes, 8 * G);
     assert_eq!(status.peaks.entries, None);
     let shown = render_status(&status, 0);
-    assert!(!shown.contains("repo:acme/alice:apart"), "{shown}");
-    assert!(
-        shown.contains("another user's lease (uid 61300)"),
-        "{shown}"
-    );
+    assert!(!shown.contains("repo:acme/alice:apart"));
+    assert!(shown.contains("another user's lease (uid 61300)"));
 }
 
 #[test]

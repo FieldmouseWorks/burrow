@@ -23,7 +23,8 @@ pub struct LeaseStatus {
     pub id: Option<String>,
     pub key: Option<String>,
     pub owner_pid: Option<u32>,
-    pub owner_uid: Option<u32>,
+    #[serde(rename = "owner_uid")]
+    pub owner: Option<u32>,
     /// Bytes reserved: the learned peak (or reserve floor) it was admitted
     /// at, raised to what it has used since.
     pub expected: i128,
@@ -84,7 +85,7 @@ impl DaemonState {
                     id: seen.then(|| l.id.clone()),
                     key: seen.then(|| l.key.clone()),
                     owner_pid: seen.then_some(l.owner_pid),
-                    owner_uid: l.owner_uid,
+                    owner: l.owner_uid,
                     expected: l.expected,
                     actual: l.actual,
                     observed_peak: l.observed_peak,
@@ -182,9 +183,10 @@ pub fn render_status(status: &EvalStatus, now_ms: u64) -> String {
         }
     }
     for l in &status.leases {
-        let owner = l
-            .owner_uid
-            .map_or_else(|| "uid unknown".to_owned(), |u| format!("uid {u}"));
+        let owner = match l.owner {
+            Some(n) => format!("uid {n}"),
+            None => "uid unknown".to_owned(),
+        };
         let who = match (&l.key, l.owner_pid) {
             (Some(key), Some(pid)) => format!("{key} (pid {pid}, {owner})"),
             _ => format!("another user's lease ({owner})"),
