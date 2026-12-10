@@ -592,6 +592,14 @@ pub fn classify_output(
         };
     };
 
+    if let Some(refusal) = classify_session_lost(context, &last) {
+        return JobOutcome::Refused {
+            session: None,
+            refusal,
+            usage,
+        };
+    }
+
     if let Some(refusal) = classify_refusal(mode, &last, &records, now) {
         return JobOutcome::Refused {
             session,
@@ -650,6 +658,22 @@ pub fn classify_output(
         answer,
         usage,
     }
+}
+
+/// The CLI can't resume the conversation it was asked for: it names that id
+/// and runs nothing. Refused as `session_lost` without the id, so the id is
+/// never kept as this conversation's.
+fn classify_session_lost(context: &Context, last: &Value) -> Option<Refusal> {
+    if !matches!(context, Context::Continue { .. })
+        || last["startup_failure_reason"] != "resume_target_not_found"
+    {
+        return None;
+    }
+    Some(Refusal {
+        kind: RefusalKind::SessionLost,
+        reason: "claude has no conversation to resume".to_owned(),
+        resets_at: None,
+    })
 }
 
 fn classify_refusal(mode: Mode, last: &Value, records: &[Value], now: i64) -> Option<Refusal> {

@@ -278,6 +278,32 @@ fn extract_usage_reads_result_and_falls_back_to_assistant() {
     assert_eq!(partial.total_cost_usd, None);
 }
 
+/// A resumed conversation the CLI no longer has: it names the id it was asked
+/// for and runs nothing. The outcome must be a `session_lost` refusal that
+/// records no session, so proj starts the turn fresh with a handoff instead
+/// of retrying the same id and keeping it as the conversation's.
+#[test]
+fn classify_output_refuses_a_resume_the_cli_cannot_find_as_session_lost() {
+    let stream = concat!(
+        r#"{"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"num_turns":0,"session_id":"c9d0287a-6c68-425f-b004-4993e74298bb","errors":["No conversation found with session ID: c9d0287a-6c68-425f-b004-4993e74298bb"],"startup_failure_reason":"resume_target_not_found"}"#,
+        "\n"
+    );
+    let out = run::classify_output(
+        Mode::Claude,
+        &Context::Continue {
+            session: "c9d0287a-6c68-425f-b004-4993e74298bb".to_owned(),
+        },
+        stream.as_bytes(),
+        b"",
+        ExitStatus::from_raw(1 << 8),
+        0,
+    );
+    let wire = serde_json::to_value(&out).unwrap();
+    assert_eq!(wire["status"], "refused", "{wire}");
+    assert_eq!(wire["refusal"]["kind"], "session_lost", "{wire}");
+    assert!(wire["session"].is_null(), "must not record the lost id: {wire}");
+}
+
 #[test]
 fn classify_output_maps_refusals_and_failures() {
     let ok_status = ExitStatus::from_raw(0);
