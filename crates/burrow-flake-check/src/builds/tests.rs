@@ -331,11 +331,19 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
 #[test]
 fn heavy_holds_its_slot_with_no_ceiling_of_its_own() {
     // The run's own limit (main.rs's RUN_SECONDS, a leg's --run-timeout)
-    // bounds a build; heavy's default ceiling would stop one inside it.
+    // bounds a build; heavy's default ceiling would stop one inside it,
+    // passed via HEAVY_TIMEOUT rather than `--timeout` so older host heavy
+    // binaries still accept the words.
     let args = ["build".to_owned(), "-L".to_owned()];
-    assert_eq!(
-        slotted(&args),
-        ["--timeout", "0", "--", "nix", "build", "-L"]
+    assert_eq!(slotted(&args), ["--", "nix", "build", "-L"]);
+    let cmd = slotted_command(&args);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    assert!(
+        envs.contains(&(
+            std::ffi::OsStr::new(burrow_heavy::TIMEOUT),
+            Some(std::ffi::OsStr::new("0"))
+        )),
+        "expected HEAVY_TIMEOUT=0 in env: {envs:?}"
     );
 }
 
@@ -360,18 +368,28 @@ fn heavy_stopping_a_build_at_its_ceiling_is_the_gates_break_not_a_failure() {
         .unwrap();
         (ok, attempts, crate::verdict::worker(Ok(ok)))
     };
-    // heavy's TIMED_OUT: stopped, so the gate broke.
-    assert_eq!(
-        run("heavy", i32::from(burrow_heavy::TIMED_OUT)),
-        (false, 1, crate::verdict::BROKEN)
-    );
+    // heavy's TIMED_OUT, USAGE, and BUSY: stopped/refused by heavy, so the gate broke.
+    for code in [
+        burrow_heavy::TIMED_OUT,
+        burrow_heavy::USAGE,
+        burrow_heavy::BUSY,
+    ] {
+        assert_eq!(
+            run("heavy", i32::from(code)),
+            (false, 1, crate::verdict::BROKEN),
+            "heavy exit {code}"
+        );
+    }
     // Killed under heavy, as before.
     assert_eq!(run("heavy", 137), (false, 1, crate::verdict::BROKEN));
-    // nix's own 124 (it has none, but timeout(1) does) is nix's failure.
-    assert_eq!(
-        run("nix", i32::from(burrow_heavy::TIMED_OUT)),
-        (false, 1, 1)
-    );
+    // nix's own 124 / 2 (not heavy's own) is nix's failure.
+    for code in [burrow_heavy::TIMED_OUT, burrow_heavy::USAGE] {
+        assert_eq!(
+            run("nix", i32::from(code)),
+            (false, 1, 1),
+            "nix exit {code}"
+        );
+    }
     assert_eq!(run("heavy", 1), (false, 1, 1));
 }
 

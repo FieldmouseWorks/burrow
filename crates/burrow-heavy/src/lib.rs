@@ -11,9 +11,9 @@
 //! (HOST-update's VM tests), then `--gate`'s, for CI that someone waits on
 //! to merge. A run that asks for no class takes [`DEFAULT_CLASS`]'s if it's
 //! `gate` (a CI runner sets it), and is ordinary otherwise. A run holds its
-//! slot for at most `--timeout` seconds, or the config's `timeout` (0 or
-//! none: no limit), and is then stopped as a cancelled one is and exits
-//! [`TIMED_OUT`]. It gets the slot's share of
+//! slot for at most `--timeout` seconds, [`TIMEOUT`]'s seconds, or the
+//! config's `timeout` (0 or none: no limit), and is then stopped as a
+//! cancelled one is and exits [`TIMED_OUT`]. It gets the slot's share of
 //! the threads in HEAVY_JOBS, and CARGO_BUILD_JOBS and RUST_TEST_THREADS from
 //! it unless they're set already. NIX_CONFIG defaults to max-jobs = 1 and
 //! cores = the share, before any caller settings so those win; with
@@ -56,7 +56,7 @@ pub mod config;
 pub mod cpus;
 mod holder;
 mod line;
-mod run;
+pub mod run;
 mod wait;
 
 pub use config::Config;
@@ -74,6 +74,18 @@ pub const TIMED_OUT: u8 = 124;
 /// The variable that gives a run its class when it asks for none: only
 /// `gate` counts ([`default_class`]).
 pub const DEFAULT_CLASS: &str = "HEAVY_DEFAULT_CLASS";
+
+/// The variable that sets a run's default hold ceiling in seconds (`0` for
+/// no limit) when `--timeout` wasn't passed ([`default_timeout`]).
+pub const TIMEOUT: &str = "HEAVY_TIMEOUT";
+
+/// Default seconds a stopped run gets after TERM before what's left of its
+/// group gets KILL.
+pub const DEFAULT_GRACE: u64 = 10;
+
+/// The variable `heavy` passes to its slot's command: the configured grace
+/// period in seconds, so a plugin host's `_hold` hands it to the guest.
+pub const GRACE: &str = "HEAVY_GRACE";
 
 /// The variable heavy gives the command it runs: which slot that is (its
 /// number, `all`, or `host` for the one a plugin VM's host holds for it).
@@ -148,10 +160,31 @@ fn class_flag(flag: &OsStr) -> Option<Class> {
     }
 }
 
-/// The most seconds a run holds its slots: `--timeout`'s if it gave one,
-/// the config's otherwise; 0 or none is no limit.
+/// The most seconds a run holds its slots: `--timeout`'s (or [`TIMEOUT`]'s)
+/// if given, the config's otherwise; 0 or none is no limit.
 pub fn ceiling(asked: Option<u64>, config: Option<u64>) -> Option<u64> {
     asked.or(config).filter(|&secs| secs > 0)
+}
+
+fn parse_u64(value: &OsStr) -> Option<u64> {
+    let value = value.to_str()?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Reads a default hold ceiling from [`TIMEOUT`]'s value: a non-negative
+/// integer (`0` for no limit); anything else is ignored so a bad value
+/// falls back to the config's `timeout`.
+pub fn default_timeout(value: Option<&OsStr>) -> Option<u64> {
+    value.and_then(parse_u64)
+}
+
+/// Reads a grace period in seconds from `value`, falling back to
+/// [`DEFAULT_GRACE`] when unset or unreadable.
+pub fn grace_or_default(value: Option<&OsStr>) -> u64 {
+    value.and_then(parse_u64).unwrap_or(DEFAULT_GRACE)
 }
 
 /// Reads a call's arguments: `status` first, or options up to `--` or the
@@ -161,13 +194,6 @@ pub fn parse(args: &[OsString], default: Class) -> Option<Call> {
     if args.first().is_some_and(|a| a == "status") {
         return Some(Call::Status);
     }
-    let number = |value: &OsString| -> Option<u64> {
-        let value = value.to_str()?;
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok()
-    };
     let mut wait = None;
     let mut timeout = None;
     let mut nix_jobs = 1;
@@ -176,15 +202,15 @@ pub fn parse(args: &[OsString], default: Class) -> Option<Call> {
     loop {
         match rest {
             [flag, value, more @ ..] if flag == "--wait" => {
-                wait = Some(number(value)?);
+                wait = Some(parse_u64(value)?);
                 rest = more;
             }
             [flag, value, more @ ..] if flag == "--timeout" => {
-                timeout = Some(number(value)?);
+                timeout = Some(parse_u64(value)?);
                 rest = more;
             }
             [flag, value, more @ ..] if flag == "--nix-jobs" => {
-                nix_jobs = number(value).filter(|&n| n >= 1)?;
+                nix_jobs = parse_u64(value).filter(|&n| n >= 1)?;
                 rest = more;
             }
             [flag] if flag == "--wait" || flag == "--timeout" || flag == "--nix-jobs" => {
@@ -252,8 +278,16 @@ pub fn main(config: &Config, args: &[OsString]) -> u8 {
         Call::Run(run) if in_slot(std::env::var_os(SLOT).as_deref()) => {
             exec(&run.command[0], &run.command[1..])
         }
-        Call::Run(run) if run.class == Class::All => take_all(config, threads, &run),
-        Call::Run(run) => take(config, share, &run),
+        Call::Run(mut run) => {
+            if run.timeout.is_none() {
+                run.timeout = default_timeout(std::env::var_os(TIMEOUT).as_deref());
+            }
+            if run.class == Class::All {
+                take_all(config, threads, &run)
+            } else {
+                take(config, share, &run)
+            }
+        }
     }
 }
 
@@ -639,6 +673,22 @@ mod tests {
         assert_eq!(ceiling(Some(90), Some(3600)), Some(90));
         assert_eq!(ceiling(Some(0), Some(3600)), None);
         assert_eq!(ceiling(Some(90), None), Some(90));
+
+        assert_eq!(default_timeout(Some(OsStr::new("0"))), Some(0));
+        assert_eq!(default_timeout(Some(OsStr::new("90"))), Some(90));
+        for bad in [None, Some(""), Some("-1"), Some("1m"), Some("+5")] {
+            assert_eq!(default_timeout(bad.map(OsStr::new)), None, "{bad:?}");
+        }
+
+        assert_eq!(grace_or_default(Some(OsStr::new("3"))), 3);
+        assert_eq!(grace_or_default(Some(OsStr::new("0"))), 0);
+        for bad in [None, Some(""), Some("bad"), Some("-1")] {
+            assert_eq!(
+                grace_or_default(bad.map(OsStr::new)),
+                DEFAULT_GRACE,
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

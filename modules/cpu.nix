@@ -101,11 +101,14 @@ in
           `--all`). Past it the run is stopped as a cancelled one is, TERM
           then KILL, and exits 124, so a hung test can't hold a slot for
           hours while gates wait. A run may set its own with `heavy
-          --timeout SECONDS` (0: no limit). Null is no limit. burrow's own
-          long runs pass `--timeout 0`, as a limit of their own bounds each:
-          proof and judge builds (their units' timeoutMinutes), HOST-update's
-          builds and VM tests (its work limit), the flake gate's VM tests
-          (its run's limit) and a plugin VM's slot (its call).
+          --timeout SECONDS` or `HEAVY_TIMEOUT=SECONDS` (0: no limit). Null
+          is no limit. burrow's own long runs opt out because a limit of
+          their own bounds each: proof and judge builds (`--timeout 0`,
+          bounded by their units' timeoutMinutes), HOST-update's builds and
+          VM tests (`--timeout 0`, bounded by its work limit), the flake
+          gate's VM tests (`HEAVY_TIMEOUT=0`, so hosts with an older heavy
+          still accept it; bounded by its run's limit) and a plugin VM's
+          slot (`--timeout 0`, bounded by its call).
         '';
       };
       dir = lib.mkOption {
@@ -148,7 +151,7 @@ in
 
               heavy -- COMMAND...               run it in one of ${toString cfg.heavy.slots} machine-wide slots
               heavy --wait 600 -- COMMAND...    give up (exit 75) after 10 minutes
-              heavy --timeout 7200 -- CMD...    hold the slot up to 2 hours (0: no limit)
+              heavy --timeout 7200 -- CMD...    hold the slot up to 2 hours (0: no limit; or HEAVY_TIMEOUT)
               heavy --gate -- COMMAND...        CI: in line ahead of ordinary runs
               heavy --all -- COMMAND...         take every slot: the machine to itself
               heavy status                      which slots are busy, who holds them
@@ -162,7 +165,7 @@ in
           before any caller settings so those win (per-client build limits, not a CPU quota):
           size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
           Calls inside a slot don't take another. A run still going after ${
-            if cfg.heavy.timeout == null then "its `--timeout`" else "${toString cfg.heavy.timeout}s (or its `--timeout`)"
+            if cfg.heavy.timeout == null then "its `--timeout` (or `HEAVY_TIMEOUT`)" else "${toString cfg.heavy.timeout}s (or its `--timeout` / `HEAVY_TIMEOUT`)"
           } is stopped and exits 124. `--all` is for a run that
           has a deadline and must not share the machine (a nightly gate), and
           holds every other heavy run off until it ends, so keep it to those.

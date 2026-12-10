@@ -54,6 +54,7 @@ impl Slots {
             .env_remove("HEAVY_SLOT")
             // A CI runner sets it: these runs are ordinary unless a test says.
             .env_remove("HEAVY_DEFAULT_CLASS")
+            .env_remove(burrow_heavy::TIMEOUT)
             .env_remove("CARGO_BUILD_JOBS")
             .env_remove("RUST_TEST_THREADS")
             .env_remove("NIX_CONFIG");
@@ -294,10 +295,10 @@ fn the_command_gets_its_share_and_its_status_passes_through() {
         "--",
         "sh",
         "-c",
-        "echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS; exit 7",
+        "echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS $HEAVY_GRACE; exit 7",
     ]);
     assert_eq!(out.status.code(), Some(7));
-    assert_eq!(text(&out.stdout), format!("1 {share} {share} {share}\n"));
+    assert_eq!(text(&out.stdout), format!("1 {share} {share} {share} 3\n"));
     // The second slot when the first is held; a job count already set is kept.
     let _held = s.hold(1);
     let out = s
@@ -1021,4 +1022,48 @@ fn the_configs_timeout_holds_unless_the_run_asks_for_its_own() {
     s.configure("timeout", serde_json::Value::Null);
     let out = s.run(&["--", "sh", "-c", "sleep 1.5; exit 7"]);
     assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn heavy_timeout_env_sets_default_ceiling_and_flag_wins() {
+    let s = Slots::new(1, 3);
+    s.configure("timeout", 1.into());
+    // HEAVY_TIMEOUT=0 overrides config.timeout=1.
+    let out = s
+        .heavy(&["--", "sh", "-c", "sleep 1.5; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    // Explicit --timeout 1 overrides HEAVY_TIMEOUT=0.
+    let out = s
+        .heavy(&["--timeout", "1", "--", "sh", "-c", "sleep 20; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    // Explicit --timeout 0 overrides HEAVY_TIMEOUT=1.
+    let out = s
+        .heavy(&["--timeout", "0", "--", "sh", "-c", "sleep 1.5; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    // Invalid HEAVY_TIMEOUT is ignored and config.timeout=1 applies.
+    for bad in ["", "bad", "-1"] {
+        let out = s
+            .heavy(&["--", "sh", "-c", "sleep 20; exit 7"])
+            .env(burrow_heavy::TIMEOUT, bad)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(124), "{bad:?}");
+    }
+    // Without config.timeout, HEAVY_TIMEOUT=1 caps the run.
+    s.configure("timeout", serde_json::Value::Null);
+    let out = s
+        .heavy(&["--", "sh", "-c", "sleep 20; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
 }

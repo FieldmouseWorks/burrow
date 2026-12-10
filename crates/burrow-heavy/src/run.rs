@@ -27,7 +27,7 @@ const LOOK: Duration = Duration::from_millis(100);
 /// Runs `asked`'s command in slot `slot` (its number, or `all`) with
 /// `share` threads, and returns its exit status once the whole of it has
 /// stopped.
-pub fn run(config: &Config, slot: &str, share: u64, asked: &Run) -> u8 {
+pub(crate) fn run(config: &Config, slot: &str, share: u64, asked: &Run) -> u8 {
     // Listening before the start: a signal that comes in between is the
     // command's to answer as soon as it has a pid. SIGCHLD wakes the wait
     // when the command exits.
@@ -43,7 +43,7 @@ pub fn run(config: &Config, slot: &str, share: u64, asked: &Run) -> u8 {
         Err(code) => return code,
     };
     let limit = ceiling(asked.timeout, config.timeout);
-    watch(Running::new(child), &signals, config.grace, limit)
+    supervise(child, &signals, config.grace, limit, None)
 }
 
 /// Starts the command through setsid, with the slot's share of the threads.
@@ -51,6 +51,7 @@ fn spawn(config: &Config, slot: &str, share: u64, asked: &Run) -> Result<Child, 
     let mut cmd = Command::new(&config.setsid);
     cmd.args(&asked.command)
         .env(crate::SLOT, slot)
+        .env(crate::GRACE, config.grace.to_string())
         .env("HEAVY_JOBS", share.to_string());
     for var in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
         if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
@@ -81,29 +82,54 @@ enum Stop {
     TimedOut,
 }
 
-/// Waits for the command to end, and for all of it once it's stopped:
-/// when heavy is signalled, or at `limit` seconds. Returns the run's status.
-fn watch(mut run: Running, signals: &Listener, grace: u64, limit: Option<u64>) -> u8 {
+/// Waits for `child` to end, and for all of its process group once it's
+/// stopped: when cancelled by a signal, at `limit` seconds, or when
+/// `extra_stop` returns a reason while the command is still running.
+/// Returns the command's exit status (when it finished normally, cancelled,
+/// or finished right as the stop arrived), or [`TIMED_OUT`] when stopped for
+/// its time or `extra_stop`.
+pub fn supervise(
+    child: Child,
+    signals: &Listener,
+    grace: u64,
+    limit: Option<u64>,
+    mut extra_stop: Option<&mut dyn FnMut() -> Option<&'static str>>,
+) -> u8 {
+    let mut run = Running::new(child);
     let deadline = limit.and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
     let grace = Duration::from_secs(grace);
     let mut stopped: Option<(Stop, Instant)> = None;
     let mut killed = false;
     loop {
-        // Until it's stopped, the next signal or the deadline is the next
-        // thing to look at; once stopped, what's left of the command is
-        // looked for on a clock, so the KILL comes on time even if nothing
-        // signals.
-        let got = match stopped {
-            None => signals.next(deadline),
-            Some(_) => signals.next(Instant::now().checked_add(LOOK)),
+        // Without an extra stop condition, wait directly for the next signal
+        // or the deadline; with one, or once stopped, wake on LOOK as well so
+        // the condition is checked and KILL fires on time even with no signals.
+        let until = match (stopped, extra_stop.as_ref()) {
+            (None, None) => deadline,
+            (Some(_), _) | (None, Some(_)) => {
+                let look = Instant::now().checked_add(LOOK);
+                match (deadline.filter(|_| stopped.is_none()), look) {
+                    (Some(d), Some(l)) => Some(d.min(l)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
         };
-        // Reaped first: a command that ends as the deadline comes keeps its
-        // own status.
+        let got = signals.next(until);
+        // Reaped first: a command that ends as the stop comes keeps its own
+        // status, and its group's id stays its own while any of it is left.
         run.reap();
+        let extra = if stopped.is_none() && run.exit.is_none() {
+            extra_stop.as_deref_mut().and_then(|f| f())
+        } else {
+            None
+        };
         if stopped.is_none()
-            && let Some(why) = stop_for(&got, run.exit.is_none(), deadline)
+            && let Some((why, said)) = stop_for(&got, run.exit.is_none(), deadline, extra)
         {
-            if let (Stop::TimedOut, Some(secs)) = (why, limit) {
+            if let Some(said) = said {
+                note!("heavy: {said}, stopping command");
+            } else if let (Stop::TimedOut, Some(secs)) = (why, limit) {
                 note!("heavy: timed out after {secs}s, stopping command");
             }
             stopped = Some((why, Instant::now() + grace));
@@ -130,13 +156,23 @@ fn watch(mut run: Running, signals: &Listener, grace: u64, limit: Option<u64>) -
     }
 }
 
-/// Whether a run that isn't stopped yet is to be: heavy got a signal other
-/// than SIGCHLD in `got`, or the command is still `going` at `deadline`.
-fn stop_for(got: &[i32], going: bool, deadline: Option<Instant>) -> Option<Stop> {
+/// Whether a run that isn't stopped yet is to be, and why to print if `extra`
+/// caused it: cancelled by a signal in `got`, or still `going` when `extra`
+/// triggered or `deadline` arrived.
+fn stop_for(
+    got: &[i32],
+    going: bool,
+    deadline: Option<Instant>,
+    extra: Option<&'static str>,
+) -> Option<(Stop, Option<&'static str>)> {
     if got.iter().any(|&s| s != SIGCHLD) {
-        Some(Stop::Cancelled)
-    } else if going && deadline.is_some_and(|d| Instant::now() >= d) {
-        Some(Stop::TimedOut)
+        Some((Stop::Cancelled, None))
+    } else if !going {
+        None
+    } else if extra.is_some() {
+        Some((Stop::TimedOut, extra))
+    } else if deadline.is_some_and(|d| Instant::now() >= d) {
+        Some((Stop::TimedOut, None))
     } else {
         None
     }
@@ -145,14 +181,16 @@ fn stop_for(got: &[i32], going: bool, deadline: Option<Instant>) -> Option<Stop>
 /// heavy's signals, handed on from a thread of their own, so a wait for the
 /// next one can end at a deadline as well. The thread ends when this is
 /// dropped.
-struct Listener {
+pub struct Listener {
     got: Receiver<i32>,
     handle: Handle,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Listener {
-    fn new() -> io::Result<Listener> {
+    /// Starts listening for cancel and child-exit signals before spawning a
+    /// command under [`supervise`].
+    pub fn new() -> io::Result<Listener> {
         let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP, SIGCHLD])?;
         let handle = signals.handle();
         let (send, got) = mpsc::channel();
@@ -293,21 +331,33 @@ mod tests {
         let past = Some(Instant::now());
         let ahead = Instant::now().checked_add(Duration::from_secs(60));
         assert!(matches!(
-            stop_for(&[SIGTERM], true, None),
-            Some(Stop::Cancelled)
+            stop_for(&[SIGTERM], true, None, None),
+            Some((Stop::Cancelled, None))
         ));
         assert!(matches!(
-            stop_for(&[SIGCHLD, SIGHUP], true, ahead),
-            Some(Stop::Cancelled)
+            stop_for(
+                &[SIGCHLD, SIGHUP],
+                true,
+                ahead,
+                Some("the host let go of its slot")
+            ),
+            Some((Stop::Cancelled, None))
         ));
-        assert!(matches!(stop_for(&[], true, past), Some(Stop::TimedOut)));
         assert!(matches!(
-            stop_for(&[SIGCHLD], true, past),
-            Some(Stop::TimedOut)
+            stop_for(&[], true, past, None),
+            Some((Stop::TimedOut, None))
+        ));
+        assert!(matches!(
+            stop_for(&[SIGCHLD], true, past, None),
+            Some((Stop::TimedOut, None))
+        ));
+        assert!(matches!(
+            stop_for(&[], true, ahead, Some("the host let go of its slot")),
+            Some((Stop::TimedOut, Some("the host let go of its slot")))
         ));
         // A command that has ended by then isn't stopped: its own status.
-        assert!(stop_for(&[SIGCHLD], false, past).is_none());
-        assert!(stop_for(&[SIGCHLD], true, ahead).is_none());
-        assert!(stop_for(&[], true, None).is_none());
+        assert!(stop_for(&[SIGCHLD], false, past, Some("the host let go of its slot")).is_none());
+        assert!(stop_for(&[SIGCHLD], true, ahead, None).is_none());
+        assert!(stop_for(&[], true, None, None).is_none());
     }
 }

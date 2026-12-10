@@ -133,3 +133,56 @@ fn heavys_options_are_read_as_the_hosts_heavy_reads_them() {
         );
     }
 }
+
+#[test]
+fn heavy_timeout_env_sets_default_and_parses_slot_grant() {
+    let args = words(&["--", "nix", "build"]);
+    let command = &args[1..];
+    for (vars, expected) in [
+        (
+            &[("HEAVY_SOCKET", SOCKET), ("HEAVY_TIMEOUT", "0")][..],
+            None,
+        ),
+        (
+            &[("HEAVY_SOCKET", SOCKET), ("HEAVY_TIMEOUT", "7200")],
+            Some(7200),
+        ),
+        (&[("HEAVY_SOCKET", SOCKET), ("HEAVY_TIMEOUT", "bad")], None),
+    ] {
+        assert_eq!(
+            plan(&args, env(vars)),
+            Ok(Heavy::Slot {
+                socket: SOCKET.into(),
+                program: &command[0],
+                args: &command[1..],
+                timeout: expected,
+            }),
+            "{vars:?}"
+        );
+    }
+    let flagged = words(&["--timeout", "30", "--", "nix", "build"]);
+    assert_eq!(
+        plan(
+            &flagged,
+            env(&[("HEAVY_SOCKET", SOCKET), ("HEAVY_TIMEOUT", "0")])
+        ),
+        Ok(Heavy::Slot {
+            socket: SOCKET.into(),
+            program: &flagged[3],
+            args: &flagged[4..],
+            timeout: Some(30),
+        })
+    );
+
+    assert_eq!(
+        parse_slot_grant("3\n"),
+        Some(("3", burrow_heavy::DEFAULT_GRACE))
+    );
+    assert_eq!(parse_slot_grant("3 2\n"), Some(("3", 2)));
+    assert_eq!(
+        parse_slot_grant("3 bad\n"),
+        Some(("3", burrow_heavy::DEFAULT_GRACE))
+    );
+    assert_eq!(parse_slot_grant(""), None);
+    assert_eq!(parse_slot_grant("   \n"), None);
+}

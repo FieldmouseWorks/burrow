@@ -44,6 +44,10 @@ impl Vm {
     /// A VM whose host gives a slot for each connection, then does `hold`
     /// with it.
     fn hosted(hold: impl Fn(UnixStream) + Send + 'static) -> Vm {
+        Vm::hosted_grant(SHARE, hold)
+    }
+
+    fn hosted_grant(grant: &'static str, hold: impl Fn(UnixStream) + Send + 'static) -> Vm {
         let dir = tempfile::tempdir().unwrap();
         let guest = burrow_test::program!("burrow-agent-guest");
         burrow_test::executable(
@@ -58,7 +62,7 @@ impl Vm {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
                 taken.fetch_add(1, Ordering::SeqCst);
-                if writeln!(stream, "{SHARE}").is_ok() {
+                if writeln!(stream, "{grant}").is_ok() {
                     hold(stream);
                 }
             }
@@ -80,6 +84,7 @@ impl Vm {
         c.args(args)
             .env("PATH", path)
             .env("HEAVY_SOCKET", &self.socket)
+            .env_remove(burrow_heavy::TIMEOUT)
             .env_remove("HEAVY_SLOT");
         if let Some(slot) = slot {
             c.env("HEAVY_SLOT", slot);
@@ -280,6 +285,43 @@ fn a_cancelled_heavy_stops_its_command_and_keeps_its_status() {
         Some(143),
         "{}",
         text(&run.output.stderr)
+    );
+    let child = std::fs::read_to_string(&pid).unwrap();
+    assert!(
+        gone(child.trim()),
+        "the command's own child {} went on",
+        child.trim()
+    );
+}
+
+#[test]
+fn a_command_that_ignores_term_is_killed_after_the_hosts_grace() {
+    let vm = Vm::hosted_grant("3 1", |stream| {
+        thread::sleep(Duration::from_millis(300));
+        drop(stream);
+    });
+    let pid = vm.dir.path().join("pid");
+    let script = format!(
+        "trap '' TERM INT HUP; sleep 60 & echo $! > {}; wait",
+        pid.display()
+    );
+    let started = Instant::now();
+    let run = vm.heavy(None, &["--", "sh", "-c", &script]);
+    let elapsed = started.elapsed();
+    assert!(
+        !run.killed,
+        "still running after 30s: {}",
+        text(&run.output.stderr)
+    );
+    assert_eq!(
+        run.output.status.code(),
+        Some(124),
+        "{}",
+        text(&run.output.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected host 1s grace before KILL, took {elapsed:?}"
     );
     let child = std::fs::read_to_string(&pid).unwrap();
     assert!(

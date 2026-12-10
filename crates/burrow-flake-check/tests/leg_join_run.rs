@@ -721,9 +721,9 @@ fn single_job_mode_runs_end_to_end_and_second_run_plans_zero_builds() {
 }
 
 /// A heavy on PATH that runs what's after its words, as the gate gives
-/// them (a slot with no ceiling of heavy's own: `--timeout 0 --`), and
-/// refuses any others; with `stops_once`, its first run is stopped at its
-/// ceiling, as heavy does (exit 124, running nothing).
+/// them (a slot with `HEAVY_TIMEOUT=0` and `--`), and refuses any others;
+/// with `stops_once`, its first run is stopped at its ceiling, as heavy
+/// does (exit 124, running nothing).
 fn setup_heavy_shim(out_dir: &Path, sh: &str) -> (PathBuf, PathBuf) {
     heavy_shim(out_dir, sh, false)
 }
@@ -744,11 +744,76 @@ fn heavy_shim(out_dir: &Path, sh: &str, stops_once: bool) -> (PathBuf, PathBuf) 
     burrow_test::executable(
         &heavy_shim,
         format!(
-            "#!{sh}\n[ \"$1 $2 $3\" = \"--timeout 0 --\" ] || {{ echo \"heavy shim: $*\" >&2; exit 9; }}\necho called > \"{}\"\n{stop}shift 3\nexec \"$@\"\n",
+            "#!{sh}\n[ \"$1\" = \"--\" ] && [ \"${{HEAVY_TIMEOUT:-}}\" = \"0\" ] || {{ echo \"heavy shim: args=[$*] HEAVY_TIMEOUT=${{HEAVY_TIMEOUT:-unset}}\" >&2; exit 9; }}\necho called > \"{}\"\n{stop}shift 1\nexec \"$@\"\n",
             heavy_marker.display()
         ),
     );
     (fake_bin, heavy_marker)
+}
+
+fn path_prepended(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+fn single_vm_flake(env: &RealEnv, name: &str, sh: &str, body: &str) -> (PathBuf, NixState) {
+    let flake_nix = format!(
+        r#"{{
+  outputs = {{ self }}: {{
+    checks."{sys}".vm_check = derivation {{
+      name = "check-{name}";
+      system = "{sys}";
+      builder = "{sh}";
+      args = [ "-c" "{body}" ];
+      requiredSystemFeatures = [ "kvm" ];
+    }};
+  }};
+}}"#,
+        sys = env.system,
+    );
+    (env.make_flake(name, &flake_nix), env.fresh_state())
+}
+
+fn run_leg_with_heavy(
+    env: &RealEnv,
+    out_dir: &Path,
+    ns: &NixState,
+    extra_cfg: &str,
+    path_with_heavy: &str,
+    plan_p: &Path,
+    digest: &str,
+) -> (Output, PathBuf, PathBuf) {
+    let expired = out_dir.join("expired");
+    fs::write(&expired, "").unwrap();
+    let report = out_dir.join("report.jsonl");
+    let leg_out_p = out_dir.join("leg.json");
+    let leg = env.bin(
+        out_dir,
+        ns,
+        extra_cfg,
+        &[("PATH", path_with_heavy)],
+        &[
+            "leg",
+            "--plan",
+            plan_p.to_str().unwrap(),
+            "--plan-digest",
+            digest,
+            "--leg",
+            "1",
+            "--flaky-expired",
+            expired.to_str().unwrap(),
+            "--flaky-report",
+            report.to_str().unwrap(),
+            "--out",
+            leg_out_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("leg.log").to_str().unwrap(),
+        ],
+    );
+    (leg, leg_out_p, report)
 }
 
 fn plan_single_leg(
@@ -956,6 +1021,152 @@ fn leg_with_a_vm_check_heavy_stopped_is_an_error_and_no_flake() {
         fs::read_to_string(&report).unwrap_or_default(),
         "",
         "a stopped build is no flake"
+    );
+}
+
+#[test]
+fn leg_and_build_child_work_with_pre_timeout_heavy() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let setsid = which("setsid");
+    let extra_cfg = "system-features = kvm nixos-test";
+
+    // Pre-`--timeout` host `heavy` ignores HEAVY_TIMEOUT and, when handed an
+    // unknown flag like `--timeout`, passes it straight to setsid (exiting 1).
+    // Both `leg` (with a flaky VM retry) and `--build` must pass.
+    let part_a = env.root.join("part-a");
+    fs::create_dir_all(&part_a).unwrap();
+    let bin_a = part_a.join("bin");
+    fs::create_dir_all(&bin_a).unwrap();
+    let timeout_seen = part_a.join("heavy-timeout.seen");
+    burrow_test::executable(
+        bin_a.join("heavy"),
+        format!(
+            "#!{sh}\necho \"${{HEAVY_TIMEOUT:-unset}}\" >> \"{}\"\ncase \"${{1:-}}\" in\n  --) shift 1; exec \"$@\" ;;\n  *) exec \"{}\" \"$@\" ;;\nesac\n",
+            timeout_seen.display(),
+            setsid.display(),
+        ),
+    );
+    let path_a = path_prepended(&bin_a);
+
+    let flaky_marker = part_a.join("retry.marker");
+    let (repo_retry, ns_retry) = single_vm_flake(
+        &env,
+        "pre-timeout-retry",
+        &sh,
+        &format!(
+            "if [ ! -f '{m}' ]; then echo first > '{m}'; exit 1; fi; echo retry-ok > \\\"$out\\\"",
+            m = flaky_marker.display()
+        ),
+    );
+    let (plan_retry, digest_retry) =
+        plan_single_leg(&env, &repo_retry, &ns_retry, extra_cfg, &part_a);
+    let (leg_a, leg_a_json, report_a) = run_leg_with_heavy(
+        &env,
+        &part_a,
+        &ns_retry,
+        extra_cfg,
+        &path_a,
+        &plan_retry,
+        &digest_retry,
+    );
+    assert_ok("leg against pre-timeout heavy", &leg_a);
+    let lr_a = read_json(&leg_a_json);
+    assert_eq!(lr_a["status"], "pass", "{lr_a}");
+    assert_eq!(lr_a["checks"][0]["outcome"], "flaked", "{lr_a}");
+    assert!(
+        fs::read_to_string(&report_a)
+            .unwrap()
+            .contains("\"test\":\"vm_check\"")
+    );
+
+    let alone_dir = part_a.join("alone");
+    fs::create_dir_all(&alone_dir).unwrap();
+    let (repo_alone, ns_alone) = single_vm_flake(
+        &env,
+        "pre-timeout-alone",
+        &sh,
+        r#"echo alone-ok > \"$out\""#,
+    );
+    let (plan_alone_p, _) = plan_single_leg(&env, &repo_alone, &ns_alone, extra_cfg, &alone_dir);
+    let alone_drv = read_json(&plan_alone_p)["checks"][0]["drv"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let build_a = env.bin(
+        &alone_dir,
+        &ns_alone,
+        extra_cfg,
+        &[("PATH", &path_a)],
+        &[
+            "--build",
+            part_a.join("roots").to_str().unwrap(),
+            &alone_drv,
+        ],
+    );
+    assert_ok("--build against pre-timeout heavy", &build_a);
+    let seen = fs::read_to_string(&timeout_seen).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert!(
+        lines.len() >= 3 && lines.iter().all(|l| *l == "0"),
+        "all heavy calls must set HEAVY_TIMEOUT=0: {seen:?}"
+    );
+}
+
+#[test]
+fn leg_and_build_child_treat_heavy_usage_refusal_as_broken() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let extra_cfg = "system-features = kvm nixos-test";
+
+    // A `heavy` that exits USAGE (2) must break the gate cleanly across
+    // `leg` (no flaky retry) and `--build` (exit BROKEN=3, not 1).
+    let part_b = env.root.join("part-b");
+    fs::create_dir_all(&part_b).unwrap();
+    let bin_b = part_b.join("bin");
+    fs::create_dir_all(&bin_b).unwrap();
+    burrow_test::executable(
+        bin_b.join("heavy"),
+        format!("#!{sh}\necho 'usage: heavy -- COMMAND...' >&2\nexit 2\n"),
+    );
+    let path_b = path_prepended(&bin_b);
+    let (repo_b, ns_b) = single_vm_flake(&env, "usage-heavy", &sh, r#"echo ok > \"$out\""#);
+    let (plan_b_p, digest_b) = plan_single_leg(&env, &repo_b, &ns_b, extra_cfg, &part_b);
+    let (leg_b, leg_b_json, report_b) = run_leg_with_heavy(
+        &env, &part_b, &ns_b, extra_cfg, &path_b, &plan_b_p, &digest_b,
+    );
+    assert!(!leg_b.status.success(), "USAGE heavy must fail leg");
+    let lr_b = read_json(&leg_b_json);
+    assert_eq!(lr_b["status"], "error", "{lr_b}");
+    assert!(
+        lr_b["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("heavy couldn't read its arguments"),
+        "{lr_b}"
+    );
+    assert_eq!(fs::read_to_string(&report_b).unwrap_or_default(), "");
+
+    let usage_drv = read_json(&plan_b_p)["checks"][0]["drv"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let build_b = env.bin(
+        &part_b,
+        &ns_b,
+        extra_cfg,
+        &[("PATH", &path_b)],
+        &[
+            "--build",
+            part_b.join("roots").to_str().unwrap(),
+            &usage_drv,
+        ],
+    );
+    assert_eq!(
+        build_b.status.code(),
+        Some(3),
+        "--build must exit BROKEN (3) on heavy USAGE: {}",
+        String::from_utf8_lossy(&build_b.stderr)
     );
 }
 

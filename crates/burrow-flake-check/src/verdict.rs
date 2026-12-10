@@ -10,16 +10,26 @@ pub const BROKEN: i32 = 3;
 pub const STOPPED: i32 = 126;
 /// Why a command that judges the flake said nothing of it, from its exit:
 /// killed or never run (from [`STOPPED`] up), or, as heavy, stopped at its
-/// slot's ceiling ([`burrow_heavy::TIMED_OUT`]); none when it said.
+/// slot's ceiling ([`burrow_heavy::TIMED_OUT`]), couldn't read its arguments
+/// ([`burrow_heavy::USAGE`]), or couldn't get a slot ([`burrow_heavy::BUSY`]);
+/// none when it said.
 pub fn stopped(program: &str, code: i32) -> Option<String> {
     if code >= STOPPED {
         Some(format!(
             "{program} was killed or couldn't run (exit {code})"
         ))
-    } else if program == "heavy" && code == i32::from(burrow_heavy::TIMED_OUT) {
-        Some(format!(
-            "heavy stopped it at its slot's time limit (exit {code})"
-        ))
+    } else if program == "heavy" {
+        if code == i32::from(burrow_heavy::TIMED_OUT) {
+            Some(format!(
+                "heavy stopped it at its slot's time limit (exit {code})"
+            ))
+        } else if code == i32::from(burrow_heavy::USAGE) {
+            Some(format!("heavy couldn't read its arguments (exit {code})"))
+        } else if code == i32::from(burrow_heavy::BUSY) {
+            Some(format!("heavy couldn't get a slot (exit {code})"))
+        } else {
+            None
+        }
     } else {
         None
     }
