@@ -26,6 +26,7 @@ tempfile.workspace = true
 base64.workspace = true
 burrow-github = { path = "../burrow-github", features = ["fake"] }
 burrow-producer = { path = "../burrow-producer", features = ["test-key"] }
+burrow-settings = { path = "../burrow-settings", features = ["parity"] }
 burrow-test = { path = "../burrow-test" }
 ed25519-dalek = "3.0.0"
 rustix = { version = "1.1.6", features = ["process"] }

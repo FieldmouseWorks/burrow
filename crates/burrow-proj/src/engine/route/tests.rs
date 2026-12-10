@@ -1,130 +1,14 @@
-//! A route against stand-in meters (every selection, a third engine
-//! included), then against the machine's own: Claude's reading and hold,
-//! the credit's meter and key, and where the turn runs.
+//! A route against the machine's own meters and holds: the subscription's
+//! reading and hold, the credit's meter and key, and where the turn runs. The order the
+//! resolver takes a route in is `burrow_settings::resolve`'s tests'.
 use super::*;
 use crate::config::tests::{example, set};
+use burrow_settings::resolve::{ResolveInput, resolve};
+use burrow_settings::roles::{InForce, Offer, Route};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-
-/// Stand-in meters: each engine's use in percent (None: no fit reading),
-/// and whether it's out of usage by a hold.
-#[derive(Default)]
-struct Stand(BTreeMap<&'static str, (Option<f64>, bool)>);
-
-impl Stand {
-    fn with(mut self, engine: &'static str, used: Option<f64>, out: bool) -> Self {
-        self.0.insert(engine, (used, out));
-        self
-    }
-}
-
-impl Meters<&'static str> for Stand {
-    fn short(&self, e: &'static str, pct: f64) -> bool {
-        let (used, out) = self.0.get(e).copied().unwrap_or_default();
-        out || used.is_some_and(|u| u >= pct)
-    }
-    fn room(&self, e: &'static str) -> bool {
-        let (used, out) = self.0.get(e).copied().unwrap_or_default();
-        !out && used.is_some_and(|u| u < 100.0)
-    }
-}
-
-const CHAIN: [(f64, &str); 2] = [(95.0, "claude-api"), (100.0, "codex")];
-
-fn three(m: &Stand) -> &'static str {
-    pick("claude", &CHAIN, m)
-}
-
-#[test]
-fn each_engine_along_the_route_is_taken_in_order() {
-    // The subscription with room under its threshold.
-    let m = Stand::default()
-        .with("claude", Some(50.0), false)
-        .with("claude-api", Some(0.0), false)
-        .with("codex", Some(0.0), false);
-    assert_eq!(three(&m), "claude");
-    // Past it: the credit.
-    let m = m.with("claude", Some(96.0), false);
-    assert_eq!(three(&m), "claude-api");
-    // The credit spent or paced out: Codex, which has room.
-    let m = m.with("claude-api", Some(100.0), false);
-    assert_eq!(three(&m), "codex");
-    // Codex without room: back to the subscription, whose turn waits for it.
-    let m = m.with("codex", Some(100.0), false);
-    assert_eq!(three(&m), "claude");
-    // Codex's meter unreadable: never moved onto.
-    let m = m.with("codex", None, false);
-    assert_eq!(three(&m), "claude");
-}
-
-#[test]
-fn the_subscription_takes_its_place_back_as_soon_as_it_has_room() {
-    let out =
-        Stand::default()
-            .with("claude", Some(10.0), true)
-            .with("claude-api", Some(0.0), false);
-    assert_eq!(three(&out), "claude-api");
-    // The hold gone and a fresh reading under the threshold: nothing
-    // remembered the move.
-    let back = out.with("claude", Some(10.0), false);
-    assert_eq!(three(&back), "claude");
-}
-
-#[test]
-fn a_stale_reading_moves_nothing_but_a_refusal_does() {
-    // No fit reading of the subscription: it runs as it stands.
-    let stale = Stand::default()
-        .with("claude", None, false)
-        .with("claude-api", Some(0.0), false);
-    assert_eq!(three(&stale), "claude");
-    // Out of usage by its refusal's hold, whatever its reading.
-    let refused = stale.with("claude", None, true);
-    assert_eq!(three(&refused), "claude-api");
-}
-
-#[test]
-fn past_every_threshold_the_first_that_can_run_takes_it() {
-    // The subscription past its threshold but not out, the credit past
-    // its own, Codex without room: the subscription, first.
-    let m = Stand::default()
-        .with("claude", Some(97.0), false)
-        .with("claude-api", Some(40.0), false)
-        .with("codex", Some(100.0), false);
-    let at_30 = [(95.0, "claude-api"), (30.0, "codex")];
-    assert_eq!(pick("claude", &at_30, &m), "claude");
-    // The subscription out: the credit, past its threshold, still runs.
-    let m = m.with("claude", Some(97.0), true);
-    assert_eq!(pick("claude", &at_30, &m), "claude-api");
-    // Codex with room: past the credit's threshold, Codex.
-    let m = m.with("codex", Some(5.0), false);
-    assert_eq!(pick("claude", &at_30, &m), "codex");
-}
-
-#[test]
-fn a_single_hop_route_moves_as_it_always_did() {
-    let hop = [(80.0, "claude-api")];
-    let m = Stand::default().with("claude-api", Some(0.0), false);
-    // No reading of the first: no move.
-    assert_eq!(pick("claude", &hop, &m), "claude");
-    for (used, expected) in [
-        (79.0, "claude"),
-        (80.0, "claude-api"),
-        (100.0, "claude-api"),
-    ] {
-        let m =
-            Stand::default()
-                .with("claude", Some(used), false)
-                .with("claude-api", Some(0.0), false);
-        assert_eq!(pick("claude", &hop, &m), expected, "{used}");
-    }
-    // Nowhere to go: the first engine.
-    let m = Stand::default().with("claude", Some(100.0), false);
-    assert_eq!(pick("claude", &hop, &m), "claude");
-    // A route of one engine is that engine.
-    assert_eq!(pick("claude", &[], &m), "claude");
-}
 
 /// The machine: a meters folder, a $20 credit expiring in two days with $5
 /// in reserve ($10 a day may go), a key, and jobs.
@@ -482,6 +366,21 @@ fn ordered_failover_across_arbitrary_engines_and_cross_engine_handoff() {
             },
         ],
     };
+    let in_force = InForce {
+        offers: route
+            .engines()
+            .map(|e| (e.to_owned(), Offer::default()))
+            .collect(),
+        roles: BTreeMap::from([("*".into(), route)]),
+        models: BTreeMap::new(),
+        plugin_models: BTreeMap::new(),
+        removed_fallbacks: BTreeMap::new(),
+    };
+    let on = |live: &Live| {
+        resolve(&in_force, &ResolveInput::default(), live)
+            .unwrap()
+            .engine
+    };
     let live = || Live {
         cfg: &cfg,
         sandboxed: false,
@@ -489,20 +388,20 @@ fn ordered_failover_across_arbitrary_engines_and_cross_engine_handoff() {
     };
 
     // Under threshold: stays on engine-a.
-    assert_eq!(pick_names(&route, None, &live()), "engine-a");
+    assert_eq!(on(&live()), "engine-a");
 
     // Threshold reached on engine-a: fails over to engine-b.
     write_meter("engine-a", 85.0);
-    assert_eq!(pick_names(&route, None, &live()), "engine-b");
+    assert_eq!(on(&live()), "engine-b");
 
     // Login expiry on engine-a fails over to engine-b even when engine-a's meter is low.
     write_meter("engine-a", 10.0);
     crate::usage::record_login(&cfg, "engine-a", "job-1", "token expired", now).unwrap();
-    assert_eq!(pick_names(&route, None, &live()), "engine-b");
+    assert_eq!(on(&live()), "engine-b");
 
     // Usage hold on engine-b as well: continues along the chain to engine-c.
     crate::usage::record_for(&cfg, "engine-b", "job-1", Some(now + 3600), "quota b", now).unwrap();
-    assert_eq!(pick_names(&route, None, &live()), "engine-c");
+    assert_eq!(on(&live()), "engine-c");
 
     // Cross-engine handoff: Turn 1 ran on engine-a; Turn 2 routes to engine-c
     // and receives a handoff prompt carrying Turn 1's brief and answer.
@@ -515,9 +414,9 @@ fn ordered_failover_across_arbitrary_engines_and_cross_engine_handoff() {
     fs::write(job.path("session.engine-a"), "sess-a\n").unwrap();
     fs::write(job.path("prompt.2"), "finish tests and open PR\n").unwrap();
 
-    let next_engine = pick_names(&route, None, &live());
+    let next_engine = on(&live());
     assert_eq!(next_engine, "engine-c");
-    let prompt_path = crate::engine::first_prompt_for(&job, "2", next_engine).unwrap();
+    let prompt_path = crate::engine::first_prompt_for(&job, "2", &next_engine).unwrap();
     assert_eq!(prompt_path, job.turn("2", "handoff"));
     let handoff = fs::read_to_string(prompt_path).unwrap();
     assert!(handoff.contains("## Turn 1 (engine-a), asked"), "{handoff}");
@@ -533,7 +432,7 @@ fn ordered_failover_across_arbitrary_engines_and_cross_engine_handoff() {
 
     // Release engine-a: next turn routes straight back to engine-a.
     crate::usage::back_for(&cfg, Some("engine-a"), None);
-    assert_eq!(pick_names(&route, None, &live()), "engine-a");
+    assert_eq!(on(&live()), "engine-a");
 }
 
 /// A job whose protected request names no role or engine (or a sandbox),

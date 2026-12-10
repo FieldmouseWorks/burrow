@@ -16,6 +16,11 @@ serde_json.workspace = true
 jiff.workspace = true
 sha2.workspace = true
 
+[features]
+# The resolver's shared parity table (`resolve::parity`), for the tests of
+# the crates that resolve through it. Never in a build that runs.
+parity = []
+
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }
 burrow-github = { path = "../burrow-github", features = ["fake"] }

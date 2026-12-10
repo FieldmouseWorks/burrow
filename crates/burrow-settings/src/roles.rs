@@ -313,7 +313,7 @@ pub(crate) fn plugin_models_for(
 
 /// Validate `(model, effort)` for `engine` against `offers` and any per-model
 /// effort catalog in `plugin_models`, matching `conary-plugin`'s
-/// `Offers::allows` and `burrow-proj`'s `resolve_model_effort`.
+/// `Offers::allows` as [`crate::resolve::settle`] holds a choice to it.
 pub(crate) fn validate_choice_against(
     engine: &str,
     model: Option<&str>,

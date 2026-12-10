@@ -284,7 +284,11 @@ more, and carries on in the same conversation when the engine it goes to
 shares it (both Claude engines do). A pinned engine (an issue's label)
 starts the chain where the route names it, or runs alone when it doesn't.
 A sandbox never goes on to the credit: it's given no key. An engine is
-named once per route.
+named once per route. One resolver decides all of this, and the model and
+effort, for proj's turns, the reviewer's looks and the judge's looks
+([resolve.rs](../crates/burrow-settings/src/resolve.rs)): a judge's look
+runs on its role's engine as it stands, and a reviewer's look refused for
+usage moves on in an order of its own (burrow#2025).
 
 Nothing is an implicit fallback: the schema declares each default and
 `proj settings show` shows it as one. Every role runs on Claude (`*`); a
