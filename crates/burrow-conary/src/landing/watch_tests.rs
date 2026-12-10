@@ -1283,7 +1283,7 @@ fn kick_waits_for_held_repo_flow_lock_before_invoking_cn() {
     assert_eq!(outcome, Outcome::Kicked);
     assert_eq!(called, 1);
 
-    // If the lock stays held past the bound, fail without invoking `cn`.
+    // If the lock stays held past the bound, skip without invoking `cn`.
     let held = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1291,7 +1291,7 @@ fn kick_waits_for_held_repo_flow_lock_before_invoking_cn() {
         .unwrap();
     held.lock().unwrap();
     let mut called_when_held = 0usize;
-    let err = crate::landing::kick::run_with_wait(
+    let outcome = crate::landing::kick::run_with_wait(
         &kick_cfg,
         "sam/app",
         std::time::Duration::from_millis(50),
@@ -1300,9 +1300,12 @@ fn kick_waits_for_held_repo_flow_lock_before_invoking_cn() {
             Ok(())
         },
     )
-    .expect_err("held lock past deadline must fail");
+    .expect("held lock past deadline must skip cleanly rather than fail the unit");
     let _ = held.unlock();
-    assert!(err.contains("flow lock"), "{err}");
+    match outcome {
+        Outcome::Skipped(why) => assert!(why.contains("flow lock"), "{why}"),
+        other => panic!("expected Outcome::Skipped, got {other:?}"),
+    }
     assert_eq!(called_when_held, 0);
 }
 
@@ -1720,4 +1723,77 @@ fn kick_run_retries_on_specific_lock_busy_and_handles_non_utf8_stderr() {
         .expect_err("unrelated would-block stderr must fail immediately");
     assert!(err.contains("exited with 1"), "{err}");
     assert_eq!(fs::read_to_string(&count_file2).unwrap().trim(), "1");
+}
+
+#[test]
+fn kick_all_skips_held_repos_without_advancing_watch_and_kicks_free_repos() {
+    let stale_at = 1_000_000_000.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/a", "sam/b"], stale_at);
+
+    let a_dir = fx.repo_dir("sam/a");
+    fs::create_dir_all(&a_dir).unwrap();
+    let a_lock = a_dir.join("lock");
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&a_lock)
+        .unwrap();
+    held.lock().unwrap();
+
+    let mut called = Vec::new();
+    let outcome = crate::landing::kick::run_all_with_wait(
+        &kick_cfg,
+        std::time::Duration::from_millis(50),
+        |_, args| {
+            called.push(args[2].to_string_lossy().into_owned());
+            Ok(())
+        },
+    )
+    .expect("held repo lock must not fail conary-flow-kick.service");
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, vec!["sam/b"]);
+
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "watch.at must stay stale when any repo was skipped due to a held flow lock"
+    );
+
+    // When every active repo is lock-busy, return Outcome::Skipped and keep watch.at stale.
+    let b_dir = fx.repo_dir("sam/b");
+    fs::create_dir_all(&b_dir).unwrap();
+    let b_lock = b_dir.join("lock");
+    let held_b = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&b_lock)
+        .unwrap();
+    held_b.lock().unwrap();
+
+    let mut called_all_busy = 0usize;
+    let outcome_all_busy = crate::landing::kick::run_all_with_wait(
+        &kick_cfg,
+        std::time::Duration::from_millis(50),
+        |_, _| {
+            called_all_busy += 1;
+            Ok(())
+        },
+    )
+    .expect("all-busy run_all must skip cleanly");
+    match outcome_all_busy {
+        Outcome::Skipped(why) => assert!(why.contains("flow lock"), "{why}"),
+        other => panic!("expected Outcome::Skipped, got {other:?}"),
+    }
+    assert_eq!(called_all_busy, 0);
+    let after_all_busy: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(after_all_busy.at, stale_at);
+
+    let _ = held.unlock();
+    let _ = held_b.unlock();
 }
