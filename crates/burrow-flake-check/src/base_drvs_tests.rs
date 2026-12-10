@@ -385,3 +385,45 @@ fn a_derivation_is_a_drv_in_the_store() {
         assert!(!is_drv(not), "{not:?}");
     }
 }
+
+#[test]
+fn kept_file_matches_only_finished_entries_and_put_leaves_no_staging() {
+    let valid = key(&["a"]).file();
+    assert!(kept_file(OsStr::new(&valid)));
+    for bad in [
+        format!(".{valid}.123.0.tmp"),
+        format!("{}abc123", burrow_process::durable::STAGING_PREFIX),
+        valid.to_ascii_uppercase(),
+        "a.json".to_owned(),
+    ] {
+        assert!(!kept_file(OsStr::new(&bad)), "{bad:?}");
+    }
+
+    let (_d, k) = kept();
+    let k1 = key(&["a"]);
+    k.put(&k1, &drvs(&["a"]));
+    let entries: Vec<_> = fs::read_dir(&k.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, [k1.file()]);
+    let mode = fs::metadata(k.dir.join(k1.file())).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{mode:o}");
+
+    let staging = format!("{}inflight", burrow_process::durable::STAGING_PREFIX);
+    fs::write(k.dir.join(&staging), "in-flight").unwrap();
+    for i in 0..KEPT + 2 {
+        let ki = Key::new(
+            &format!("k{i}"),
+            "7ree",
+            "x86_64-linux",
+            "nix",
+            &names(&["a"]),
+        );
+        k.put(&ki, &drvs(&["a"]));
+    }
+    assert!(
+        k.dir.join(&staging).is_file(),
+        "durable staging files must not be pruned"
+    );
+}

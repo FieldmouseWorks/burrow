@@ -40,8 +40,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::time::SystemTime;
 
 /// The entries' format: a change to it is a new version, and no entry of
@@ -118,32 +117,17 @@ fn whole_for(key: &Key, drvs: &BTreeMap<String, String>) -> bool {
     !key.checks.is_empty() && drvs.keys().eq(key.checks.iter()) && drvs.values().all(|d| is_drv(d))
 }
 
-/// Whether a file's name is one an entry, or an entry being written, has:
-/// nothing else in the directory is ever dropped.
+/// Whether a file's name is a finished entry (`<sha256>.json`): nothing
+/// else in the directory (including in-flight durable staging files) is
+/// ever dropped.
 fn kept_file(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
+    let Some(digest) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
         return false;
     };
-    let digest = |d: &str| {
-        d.len() == 64
-            && d.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    };
-    if let Some(d) = name.strip_suffix(".json") {
-        return digest(d);
-    }
-    let writing = name
-        .strip_prefix('.')
-        .and_then(|n| n.strip_suffix(".tmp"))
-        .and_then(|n| n.split_once(".json."));
-    writing.is_some_and(|(d, n)| {
-        digest(d)
-            && n.split_once('.').is_some_and(|(a, b)| {
-                [a, b]
-                    .iter()
-                    .all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))
-            })
-    })
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// A directory of entries, this user's alone.
@@ -183,28 +167,13 @@ impl Kept {
     /// Keeps `drvs` for `key`, if they're a derivation for each of its
     /// checks, then drops the least recently taken beyond [`KEPT`].
     pub(super) fn put(&self, key: &Key, drvs: &BTreeMap<String, String>) {
-        static WRITES: AtomicU64 = AtomicU64::new(0);
         if !whole_for(key, drvs) {
             return;
         }
-        let file = key.file();
-        let n = WRITES.fetch_add(1, Ordering::Relaxed);
-        let writing = self
-            .dir
-            .join(format!(".{file}.{}.{n}.tmp", std::process::id()));
         let entry = serde_json::json!({ "key": key, "drvs": drvs });
-        let written = (|| -> io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&writing)?;
-            f.write_all(entry.to_string().as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&writing, self.dir.join(&file))
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&writing);
+        if burrow_process::durable::write_private(self.dir.join(key.file()), entry.to_string())
+            .is_err()
+        {
             return;
         }
         self.prune();
