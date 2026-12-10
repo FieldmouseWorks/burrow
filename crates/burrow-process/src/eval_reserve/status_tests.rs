@@ -222,7 +222,7 @@ fn status_over_the_socket_carries_a_full_peak_table() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
     fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    burrow_test::permissions(&state, 0o700);
     let mut table = PeakFile::default();
     for i in 0..super::super::peaks::MAX_PEAK_KEYS {
         table.peaks.insert(
@@ -293,5 +293,3 @@ fn status_from_a_coordinator_that_isnt_there_says_where_it_looked() {
     let err = socket_status(&tmp.path().join("run/reserve.sock")).unwrap_err();
     assert!(err.contains("run/reserve.sock"), "{err}");
 }
-
-use std::os::unix::fs::PermissionsExt;
