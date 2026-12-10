@@ -42,14 +42,17 @@ let
       then "conary-flow-kick.service must run burrow-landing kick (not watch) for stale-source recovery" else null)
     (if on.systemd."timers" ? conary-flow-watch || on.systemd."timers" ? conary-flow-kick
       then "conary-flow-watch and conary-flow-kick must be event-driven with no polling timer" else null)
-    (let p = on.systemd.paths.conary-flow-watch.pathConfig.PathChanged or [ ]; in
-      if !(lib.elem "${flowData}/flow.db" p)
-        || !(lib.elem "${flowData}/flow.db-wal" p)
-        || !(lib.elem "${flowData}/flow/machine.pause" p)
-        || !(lib.elem "${flowData}/flow/sam/homelab/pause" p)
-        || !(lib.elem "${on.burrow.autoland.flowConfigs}/sam/homelab.json" p)
-        || !(lib.elem on.burrow.settings.effective.overlay p)
-        || !(lib.elem on.burrow.landing.record p)
+    (let
+      pc = on.systemd.paths.conary-flow-watch.pathConfig.PathChanged or [ ];
+      pm = on.systemd.paths.conary-flow-watch.pathConfig.PathModified or [ ];
+    in
+      if !(lib.elem "${flowData}/flow.db" pm)
+        || !(lib.elem "${flowData}/flow.db-wal" pm)
+        || !(lib.elem "${flowData}/flow/machine.pause" pc)
+        || !(lib.elem "${flowData}/flow/sam/homelab/pause" pc)
+        || !(lib.elem "${on.burrow.autoland.flowConfigs}/sam/homelab.json" pc)
+        || !(lib.elem on.burrow.settings.effective.overlay pc)
+        || !(lib.elem on.burrow.landing.record pc)
       then "conary-flow-watch.path misses required event-driven inputs" else null)
     (if controlled.systemd.services.conary-flow-watch.serviceConfig.User != "conary-flow"
         || controlled.systemd.services.conary-flow-watch.environment.CONARY_DATA or null != "${controlled.burrow.stateDir}/flow"

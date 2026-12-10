@@ -790,14 +790,18 @@ in
     systemd.paths.conary-flow-watch = lib.mkIf hasFlow {
       burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
-      pathConfig.PathChanged = [
-        "${data}/flow.db"
-        "${data}/flow.db-wal"
-        "${data}/flow/machine.pause"
-        config.burrow.settings.effective.overlay
-        landing.record
-      ] ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
-        ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
+      pathConfig = {
+        PathModified = [
+          "${data}/flow.db"
+          "${data}/flow.db-wal"
+        ];
+        PathChanged = [
+          "${data}/flow/machine.pause"
+          config.burrow.settings.effective.overlay
+          landing.record
+        ] ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
+          ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
+      };
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
       burrow.pipeline.layer = "train";
@@ -908,8 +912,8 @@ in
         # A switch leaves a running projection pass be; PathChanged picks up
         # the next run on the new config.
         restartIfChanged = false;
-        # PathChanged can fire in bursts as conaryd updates events.json and
-        # open; it writes nothing it watches, so it cannot loop.
+        # PathModified/PathChanged can fire in bursts as conaryd updates flow.db
+        # and flow.db-wal; it writes nothing it watches, so it cannot loop.
         startLimitIntervalSec = 0;
         environment = cfg.flow.env;
         serviceConfig = {
