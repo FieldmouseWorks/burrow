@@ -3490,3 +3490,133 @@ fn handle_accepts_dot_prefixed_repo_names_and_rejects_invalid_repo_names() {
         );
     }
 }
+
+fn assert_adopted_prepare_hands_nothing(
+    idx: usize,
+    unit_state: UnitState,
+    exited: Ended,
+    expected_slot: bool,
+) {
+    use std::sync::atomic::AtomicBool;
+    let forged = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-forged.drv";
+    let recipe = Recipe::Build("legacyPackages.x86_64-linux.proofs.agents".into());
+    let r = rig();
+    let id = format!("adopted-prep-{idx}");
+    let dir = r.cfg.run(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = Spec {
+        mode: Mode::Prepare,
+        repo: REPO.into(),
+        head: r.head.clone(),
+        tree: r.tree.clone(),
+        check: "agents".into(),
+        recipe,
+    };
+    std::fs::write(dir.join(SPEC), serde_json::to_vec(&spec).unwrap()).unwrap();
+    std::fs::write(dir.join("event"), "100").unwrap();
+    std::fs::write(
+        dir.join("log"),
+        format!("PR input builder stderr\nburrow-proof: derivation {forged}\n"),
+    )
+    .unwrap();
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.loaded.push(id.clone());
+        let is_running = matches!(unit_state, UnitState::Running);
+        s.inspected.insert(id.clone(), unit_state);
+        if is_running {
+            s.ends.push_back(exited);
+        }
+        s.ends.push_back(Ended::Exited(PASSED));
+    }
+
+    let github_clone = r.github.clone();
+    let restarted = Producer::new(
+        r.cfg.clone(),
+        Box::new(move || Box::new(github_clone.clone())),
+        Box::new(r.units.clone()),
+        Signer::for_tests(PRODUCER, SECRET),
+    )
+    .unwrap();
+    assert_eq!(restarted.reconcile().unwrap(), 0);
+    assert_eq!(restarted.adopted_len(), 1);
+
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let prep_req: Request =
+        serde_json::from_value(request("prepare", &r.head, &r.tree, &["agents"])).unwrap();
+    let prep_resp = restarted.handle(prep_req, &work).unwrap();
+    let Answer::Prepare { ready, slot, why } = prep_resp.answer else {
+        panic!("case {idx}: unexpected answer: {:?}", prep_resp.answer);
+    };
+    let expected_why = if expected_slot {
+        "agents's inputs are built"
+    } else {
+        "agents is built already"
+    };
+    assert_eq!(
+        (ready, slot, why.as_str()),
+        (true, expected_slot, expected_why),
+        "case {idx}"
+    );
+    assert!(
+        r.units.0.lock().unwrap().started_ids.is_empty(),
+        "case {idx}: prepare must join adopted unit rather than starting a fresh one"
+    );
+    assert_eq!(r.units.0.lock().unwrap().waited_ids, vec![id], "case {idx}");
+
+    let proof_req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["agents"])).unwrap();
+    restarted.handle(proof_req, &work).unwrap();
+    let handed = r.units.0.lock().unwrap().handed.clone();
+    assert_eq!(
+        handed,
+        vec![None],
+        "case {idx}: proof after adopted prepare must evaluate rather than trusting adopted log drv"
+    );
+}
+
+#[test]
+fn adopted_prepare_never_hands_forged_derivation_to_proof() {
+    use std::sync::atomic::AtomicBool;
+    let real_drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-agents.drv";
+    for (idx, (unit_state, exited, expected_slot)) in [
+        (UnitState::Running, Ended::Exited(PASSED), false),
+        (UnitState::Running, Ended::Exited(FAILED), true),
+        (
+            UnitState::Finished(Ended::Exited(PASSED)),
+            Ended::Exited(PASSED),
+            false,
+        ),
+        (
+            UnitState::Finished(Ended::Exited(FAILED)),
+            Ended::Exited(FAILED),
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_adopted_prepare_hands_nothing(idx, unit_state, exited, expected_slot);
+    }
+
+    // Contrast: a prepare started by this producer still hands its derivation
+    // to the subsequent proof.
+    let r = rig();
+    {
+        let mut s = r.units.0.lock().unwrap();
+        s.printed = format!("built\nburrow-proof: derivation {real_drv}\n");
+        s.ends.push_back(Ended::Exited(FAILED));
+        s.ends.push_back(Ended::Exited(PASSED));
+    }
+    let work = Work::with_flag(Arc::new(AtomicBool::new(false)));
+    let prep_req: Request =
+        serde_json::from_value(request("prepare", &r.head, &r.tree, &["agents"])).unwrap();
+    r.producer.handle(prep_req, &work).unwrap();
+    let proof_req: Request =
+        serde_json::from_value(request("proof", &r.head, &r.tree, &["agents"])).unwrap();
+    r.producer.handle(proof_req, &work).unwrap();
+    assert_eq!(
+        r.units.0.lock().unwrap().handed,
+        vec![None, Some(real_drv.into())]
+    );
+}

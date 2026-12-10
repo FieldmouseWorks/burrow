@@ -721,10 +721,10 @@ impl Producer {
                 recipe: recipe.clone(),
             };
             let run_key = RunKey::from_spec(&spec);
-            let (id, ran) = match self.live.take_target(&run_key) {
+            let (id, ran, started) = match self.live.take_target(&run_key) {
                 LiveMatch::Join(adopted) => {
                     let ran = self.wait_adopted(&adopted.id, work);
-                    (adopted.id, ran)
+                    (adopted.id, ran, false)
                 }
                 other => {
                     if let LiveMatch::Conflict(stale) = other {
@@ -732,16 +732,21 @@ impl Producer {
                     }
                     let new_id = run_id();
                     let ran = self.run(&new_id, &spec, None, None, work);
-                    (new_id, ran)
+                    (new_id, ran, true)
                 }
             };
             match ran {
                 // Ready is no verdict: only a proof's clears the count.
+                // Adopted prepares may have been started by a pre-marker worker whose
+                // log ends in PR output, so keep a derivation only when this producer
+                // started the prepare.
                 Ok(Ran {
                     ended: Ended::Exited(PASSED),
                     ..
                 }) => {
-                    self.keep_prepared(&key, &id);
+                    if started {
+                        self.keep_prepared(&key, &id);
+                    }
                     self.remove_run(&id);
                     why.push(format!("{name} is built already"));
                 }
@@ -749,7 +754,9 @@ impl Producer {
                     ended: Ended::Exited(FAILED),
                     ..
                 }) => {
-                    self.keep_prepared(&key, &id);
+                    if started {
+                        self.keep_prepared(&key, &id);
+                    }
                     self.remove_run(&id);
                     slot = true;
                     why.push(format!("{name}'s inputs are built"));
