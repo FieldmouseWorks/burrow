@@ -43,8 +43,6 @@ pub trait World {
 pub struct Readers {
     pub gh: PathBuf,
     pub systemctl: PathBuf,
-    /// What reads a unit's journal, for a stall's preflight.
-    pub journalctl: PathBuf,
     /// What says the revision the machine runs.
     pub nixos_version: PathBuf,
     /// The most one read may take, retries and all.
@@ -54,13 +52,12 @@ pub struct Readers {
 }
 
 impl Default for Readers {
-    /// The machine's own, gh, systemctl and journalctl on its PATH: 20
-    /// seconds a read, a minute a run, well inside the service's five.
+    /// The machine's own, gh and systemctl on its PATH: 20 seconds a read, a
+    /// minute a run, well inside the service's five.
     fn default() -> Self {
         Readers {
             gh: "gh".into(),
             systemctl: "systemctl".into(),
-            journalctl: "journalctl".into(),
             nixos_version: "/run/current-system/sw/bin/nixos-version".into(),
             read_for: Duration::from_secs(20),
             reads_for: Duration::from_secs(60),
@@ -239,7 +236,6 @@ impl World for Real<'_> {
         };
         let program = match at.reader() {
             Reader::Systemctl => &self.readers.systemctl,
-            Reader::Journalctl => &self.readers.journalctl,
             Reader::Proj => &self.cfg.proj,
         };
         match burrow_process::output(Command::new(program).args(at.args()), None, until, LOOK_MAX) {

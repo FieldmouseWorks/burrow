@@ -57,7 +57,6 @@ const NOTE_ROOM: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reader {
     Systemctl,
-    Journalctl,
     Proj,
 }
 
@@ -66,13 +65,13 @@ pub enum Reader {
 pub enum Look<'a> {
     /// How a unit stands ([`UNIT_PROPERTIES`]).
     Unit(&'a str),
-    /// A unit's journal, its last [`LINES`].
+    /// A unit's journal via `proj probe journal` (allowlist-gated).
     Journal(&'a str),
-    /// How a proj job stands (`proj state ID`).
+    /// How a proj job stands (`proj _host-view state ID`).
     JobState(&'a str),
-    /// A proj job's latest turn, its answer and how it ended (`proj log ID`).
+    /// A proj job's latest turn, its answer and how it ended (`proj _host-view log ID`).
     JobLog(&'a str),
-    /// proj's most recently changed jobs (`proj status N`).
+    /// proj's most recently changed jobs (`proj _host-view status N`).
     Status,
 }
 
@@ -80,13 +79,12 @@ impl Look<'_> {
     pub fn reader(&self) -> Reader {
         match self {
             Look::Unit(_) => Reader::Systemctl,
-            Look::Journal(_) => Reader::Journalctl,
-            Look::JobState(_) | Look::JobLog(_) | Look::Status => Reader::Proj,
+            Look::Journal(_) | Look::JobState(_) | Look::JobLog(_) | Look::Status => Reader::Proj,
         }
     }
 
-    /// Its reader's arguments. A unit's name comes after `--` or as an
-    /// option's value, so none is ever read as an option.
+    /// Its reader's arguments. A unit's name comes after `--` or through
+    /// `proj probe`'s parser, and proj job/status reads go through `_host-view`.
     pub fn args(&self) -> Vec<String> {
         match self {
             Look::Unit(unit) => ["show".to_owned()]
@@ -95,15 +93,23 @@ impl Look<'_> {
                 .chain(["--".to_owned(), (*unit).to_owned()])
                 .collect(),
             Look::Journal(unit) => vec![
-                format!("--unit={unit}"),
-                format!("--lines={LINES}"),
-                "--no-pager".to_owned(),
-                "--output=short-iso".to_owned(),
-                "--quiet".to_owned(),
+                "probe".to_owned(),
+                "journal".to_owned(),
+                (*unit).to_owned(),
+                "-1h".to_owned(),
+                "now".to_owned(),
             ],
-            Look::JobState(id) => vec!["state".to_owned(), (*id).to_owned()],
-            Look::JobLog(id) => vec!["log".to_owned(), (*id).to_owned()],
-            Look::Status => vec!["status".to_owned(), STATUS_JOBS.to_string()],
+            Look::JobState(id) => vec![
+                "_host-view".to_owned(),
+                "state".to_owned(),
+                (*id).to_owned(),
+            ],
+            Look::JobLog(id) => vec!["_host-view".to_owned(), "log".to_owned(), (*id).to_owned()],
+            Look::Status => vec![
+                "_host-view".to_owned(),
+                "status".to_owned(),
+                STATUS_JOBS.to_string(),
+            ],
         }
     }
 
@@ -111,10 +117,10 @@ impl Look<'_> {
     pub fn says(&self) -> String {
         match self {
             Look::Unit(unit) => format!("systemctl show {unit}"),
-            Look::Journal(unit) => format!("journalctl -u {unit} (its last {LINES} lines)"),
-            Look::JobState(id) => format!("proj state {id}"),
-            Look::JobLog(id) => format!("proj log {id} (its last {LINES} lines)"),
-            Look::Status => format!("proj status {STATUS_JOBS}"),
+            Look::Journal(unit) => format!("proj probe journal {unit} (its last {LINES} lines)"),
+            Look::JobState(id) => format!("proj _host-view state {id}"),
+            Look::JobLog(id) => format!("proj _host-view log {id} (its last {LINES} lines)"),
+            Look::Status => format!("proj _host-view status {STATUS_JOBS}"),
         }
     }
 }
@@ -305,8 +311,9 @@ struct Part {
 
 impl Part {
     fn new(title: &str) -> Part {
+        let scrubbed = burrow_probe::scrub::scrub(title);
         Part {
-            text: format!("{}\n", head(&clean(title), TITLE_MAX)),
+            text: format!("{}\n", head(&clean(scrubbed.as_str()), TITLE_MAX)),
             max: STALL_MAX,
             looks: 0,
         }
@@ -321,14 +328,16 @@ impl Part {
         }
     }
 
-    /// What a look printed, if anything, under its words, at most MAX of it
-    /// and what's left of the part's cap.
+    /// What a look printed, scrubbed for secrets before any truncation, if
+    /// anything, under its words, at most MAX of it and what's left of the
+    /// part's cap.
     fn add(&mut self, what: &str, said: Option<String>, end: End, max: usize) {
         let Some(said) = said else { return };
+        let scrubbed = burrow_probe::scrub::scrub(&said);
         let indent = if self.text.is_empty() { "" } else { "  " };
         let label = format!("{indent}{what}:\n");
         let room = self.max.saturating_sub(self.text.len() + label.len());
-        let shown = excerpt(&said, room.min(max), end);
+        let shown = excerpt(scrubbed.as_str(), room.min(max), end);
         if !shown.is_empty() {
             self.text.push_str(&label);
             self.text.push_str(&shown);

@@ -182,8 +182,8 @@ fn nothing_read_is_no_section() {
         world.looked.borrow().clone(),
         [
             "systemctl show foo.service",
-            "journalctl -u foo.service (its last 30 lines)",
-            "proj status 10",
+            "proj probe journal foo.service (its last 30 lines)",
+            "proj _host-view status 10",
         ]
     );
 }
@@ -222,9 +222,9 @@ fn a_section_shows_what_each_look_printed() {
          Result=exit-code ExecMainCode=1 ExecMainStatus=3 NRestarts=2\n",
         "    | 12:01 box foo[1]: boom\n",
         "proj homelab-9: proj job homelab-9",
-        "  proj state homelab-9:\n    | running\n",
+        "  proj _host-view state homelab-9:\n    | running\n",
         "    | turn 2 ended: done\n",
-        "proj status 10:\n    | pipeline: jobs\n    | homelab-9 running\n",
+        "proj _host-view status 10:\n    | pipeline: jobs\n    | homelab-9 running\n",
     ] {
         assert!(said.contains(want), "{want:?}\n{said}");
     }
@@ -277,13 +277,14 @@ fn a_section_keeps_to_its_caps() {
     assert!(said.len() <= SECTION_MAX, "{}", said.len());
     assert!(said.contains("more not shown"), "{said}");
     let one = gather(&world, &[&stalls[0]], &Shown::new(), 0.0);
-    let part = &one[one.find("- units unit:u0.service").unwrap()..one.find("proj status").unwrap()];
+    let part = &one
+        [one.find("- units unit:u0.service").unwrap()..one.find("proj _host-view status").unwrap()];
     assert!(part.len() <= STALL_MAX, "{}", part.len());
     assert!(
         part.contains(TRUNCATED) && part.contains(&format!("{} x", LINES - 1)),
         "{part}"
     );
-    let status = &one[one.find("proj status").unwrap()..];
+    let status = &one[one.find("proj _host-view status").unwrap()..];
     assert!(status.len() <= STATUS_MAX, "{}", status.len());
 }
 
@@ -296,12 +297,76 @@ fn only_units_and_proj_jobs_are_looked_at() {
     let crash = stall("units", "core:/bin/worker", "/bin/worker crashed");
     let said = gather(&world, &[&st, &crash], &BTreeMap::new(), 0.0);
     assert!(
-        said.contains("proj status 10:\n    | pipeline: jobs\n"),
+        said.contains("proj _host-view status 10:\n    | pipeline: jobs\n"),
         "{said}"
     );
     assert!(
         !said.contains("sam/r#7") && !said.contains("worker"),
         "{said}"
     );
-    assert_eq!(world.looked.borrow().clone(), ["proj status 10"]);
+    assert_eq!(world.looked.borrow().clone(), ["proj _host-view status 10"]);
+}
+
+// Every look and stall title passes through the secret scrubber before any
+// head or tail cut, so no token, credential or private key reaches the job's
+// task even past a truncation edge.
+#[test]
+fn gather_scrubs_secrets_before_truncation_for_every_look_and_title() {
+    let journal_secret = "ghp_1234567890abcdefghij123456";
+    let key_secret = "SECRET_PRIVATE_KEY_MATERIAL_LINE";
+    let state_secret = "supersecret999";
+    let log_secret = "ghp_abcdef0123456789abcdef0123";
+    let status_secret = "ghp_9876543210fedcba9876543210";
+    let unit_secret = "xyzsecret12345678";
+    let title_secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+
+    let mut journal = String::new();
+    for i in 1..=25 {
+        journal.push_str(&format!("12:{i:02} box foo[1]: padding line {i}\n"));
+    }
+    journal.push_str(&format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{key_secret}\n-----END RSA PRIVATE KEY-----\n\
+         Authorization: Bearer {journal_secret}\n"
+    ));
+
+    let unit_stall = stall(
+        "units",
+        "unit:foo.service",
+        &format!("The unit foo.service failed token={title_secret}"),
+    );
+    let proj_stall = stall("proj", "homelab-9", "proj job homelab-9");
+    let world = Looks::with(&[
+        (
+            Look::Unit("foo.service"),
+            &format!("cookie: session={unit_secret}\n"),
+        ),
+        (Look::Journal("foo.service"), &journal),
+        (
+            Look::JobState("homelab-9"),
+            &format!("https://user:{state_secret}@example.com/repo\n"),
+        ),
+        (
+            Look::JobLog("homelab-9"),
+            &format!("password=\"{log_secret}\"\n"),
+        ),
+        (
+            Look::Status,
+            &format!("Authorization: Bearer {status_secret}\nhomelab-9 running\n"),
+        ),
+    ]);
+
+    let said = gather(&world, &[&unit_stall, &proj_stall], &Shown::new(), 0.0);
+    for secret in [
+        journal_secret,
+        key_secret,
+        state_secret,
+        log_secret,
+        status_secret,
+        unit_secret,
+        title_secret,
+    ] {
+        assert!(!said.contains(secret), "secret {secret:?} leaked:\n{said}");
+    }
+    assert!(said.contains("[redacted]"), "{said}");
+    assert!(said.contains("[redacted private key]"), "{said}");
 }

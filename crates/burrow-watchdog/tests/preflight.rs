@@ -177,7 +177,7 @@ fn a_failed_unit_s_job_is_told_what_systemd_and_its_journal_say() {
     for want in [
         "ActiveState=failed SubState=failed Result=exit-code ExecMainCode=1 ExecMainStatus=3 NRestarts=2",
         "    | 2026-12-10T10:00:00-0800 box foo[7]: can't open /etc/foo.conf\n",
-        "proj status 10:\n    | pipeline: jobs\n    | homelab-3 running\n",
+        "proj _host-view status 10:\n    | pipeline: jobs\n    | homelab-3 running\n",
     ] {
         assert!(task[at..].contains(want), "{want:?}\n{task}");
     }
@@ -187,8 +187,8 @@ fn a_failed_unit_s_job_is_told_what_systemd_and_its_journal_say() {
         m.looked(),
         [
             "systemctl show foo.service",
-            "journalctl -u foo.service (its last 30 lines)",
-            "proj status 10",
+            "proj probe journal foo.service (its last 30 lines)",
+            "proj _host-view status 10",
         ]
     );
 }
@@ -233,12 +233,12 @@ fn a_proj_stall_s_job_is_told_its_state_and_log() {
     let section = &task[task.find(HEADING).expect("a preflight section")..];
     for want in [
         "- proj homelab-9: proj job homelab-9\n",
-        "  proj state homelab-9:\n    | running\n",
-        "  proj log homelab-9 (its last 30 lines):\n",
+        "  proj _host-view state homelab-9:\n    | running\n",
+        "  proj _host-view log homelab-9 (its last 30 lines):\n",
         "    | step 50\n",
         "    | step 21\n",
         TRUNCATED,
-        "proj status 10:\n    | pipeline: jobs\n",
+        "proj _host-view status 10:\n    | pipeline: jobs\n",
     ] {
         assert!(section.contains(want), "{want:?}\n{section}");
     }
@@ -287,7 +287,6 @@ fn readers(program: &Path, read_for: Duration, reads_for: Duration) -> Readers {
     Readers {
         gh: program.into(),
         systemctl: program.into(),
-        journalctl: program.into(),
         nixos_version: program.into(),
         read_for,
         reads_for,
@@ -347,8 +346,10 @@ fn the_machine_s_looks_are_bounded_and_degrade_to_none() {
     // A reader that answers: what it was asked, and what it printed.
     let echo = m._dir.path().join("echo");
     burrow_test::executable(&echo, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    let mut cfg = m.cfg.clone();
+    cfg.proj = echo.clone();
     let real = Real::with(
-        &m.cfg,
+        &cfg,
         readers(&echo, Duration::from_secs(3), Duration::from_secs(3)),
     );
     let said = real.look(&Look::Unit("foo.service")).unwrap();
@@ -370,20 +371,78 @@ fn the_machine_s_looks_are_bounded_and_degrade_to_none() {
     let said = real.look(&Look::Journal("foo.service")).unwrap();
     assert_eq!(
         said.lines().collect::<Vec<_>>(),
-        [
-            "--unit=foo.service",
-            "--lines=30",
-            "--no-pager",
-            "--output=short-iso",
-            "--quiet",
-        ]
+        ["probe", "journal", "foo.service", "-1h", "now"]
     );
-    // A reader that fails is unread.
+    let said = real.look(&Look::JobState("homelab-9")).unwrap();
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        ["_host-view", "state", "homelab-9"]
+    );
+    let said = real.look(&Look::JobLog("homelab-9")).unwrap();
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        ["_host-view", "log", "homelab-9"]
+    );
+    let said = real.look(&Look::Status).unwrap();
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        ["_host-view", "status", "10"]
+    );
+    // A reader that fails (such as proj probe rejecting an un-allowlisted unit) is unread.
     let no = m._dir.path().join("no");
     burrow_test::executable(&no, "#!/bin/sh\necho nope\nexit 1\n");
+    cfg.proj = no.clone();
     let real = Real::with(
-        &m.cfg,
+        &cfg,
         readers(&no, Duration::from_secs(3), Duration::from_secs(3)),
     );
     assert_eq!(real.look(&Look::Unit("foo.service")), None);
+    assert_eq!(real.look(&Look::Journal("unallowed.service")), None);
+}
+
+// Secrets returned by any preflight look (including status on autoland-only
+// batches) are redacted before reaching `proj run`'s argv or stored start.
+#[test]
+fn secrets_never_reach_proj_run_argv_or_start() {
+    let journal_secret = "ghp_1234567890abcdefghij123456";
+    let status_secret = "ghp_9876543210fedcba9876543210";
+
+    // Case A: failed unit + journal + status secrets.
+    let mut m = Machine::new();
+    let units = with_units(&mut m);
+    m.write(&units, failed("foo.service"), T);
+    m.looks(
+        &Look::Unit("foo.service"),
+        &shows("failed", "failed", "exit-code"),
+    );
+    m.looks(
+        &Look::Journal("foo.service"),
+        &format!("12:01 box foo[7]: Authorization: Bearer {journal_secret}\n"),
+    );
+    m.looks(
+        &Look::Status,
+        &format!("token={status_secret}\nhomelab-3 running\n"),
+    );
+    m.run(T);
+    let [task] = &tasks(&m)[..] else {
+        panic!("{:?}", m.runs())
+    };
+    assert!(!task.contains(journal_secret), "{task}");
+    assert!(!task.contains(status_secret), "{task}");
+    assert!(task.contains("[redacted]"), "{task}");
+
+    // Case B: autoland-only stall batch still carries Status through redaction.
+    let auto = Machine::new();
+    let items = json!({"sam/r#7": named("PR #7", "waiting for CI", T - 3.0 * H, T - MIN)});
+    auto.write(&auto.steward, items, T);
+    auto.looks(
+        &Look::Status,
+        &format!("Authorization: Bearer {status_secret}\nsam-1 running\n"),
+    );
+    auto.run(T);
+    let [auto_task] = &tasks(&auto)[..] else {
+        panic!("{:?}", auto.runs())
+    };
+    assert!(!auto_task.contains(status_secret), "{auto_task}");
+    assert!(auto_task.contains("[redacted]"), "{auto_task}");
 }

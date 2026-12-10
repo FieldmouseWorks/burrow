@@ -25,7 +25,6 @@ fn readers(program: &Path, read_for: Duration, reads_for: Duration) -> Readers {
     Readers {
         gh: program.into(),
         systemctl: program.into(),
-        journalctl: program.into(),
         nixos_version: program.into(),
         read_for,
         reads_for,
