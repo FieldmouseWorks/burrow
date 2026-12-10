@@ -27,6 +27,33 @@ const LOCK_RACE_BACKOFF_BASE: Duration = Duration::from_millis(200);
 const MAX_LOCK_RACE_RETRIES: usize = 5;
 const MAX_STDERR_CAPTURE: usize = 16 * 1024;
 const SPECIFIC_LOCK_BUSY_MSG: &str = "lock acquisition failed because the operation would block";
+/// `cn`'s exit for "GitHub couldn't be asked just now" (its rate limit, its own
+/// errors, the network): run it again later.
+const CN_UNAVAILABLE_EXIT: i32 = 75;
+/// How long one kick keeps asking `cn` again while GitHub is unavailable, shared
+/// by every repository it kicks, and the wait between two asks. Past it the kick
+/// fails, and burrow-events books it again with its backoff.
+const UNAVAILABLE_RETRY_WAIT: Duration = Duration::from_secs(6 * 60);
+const UNAVAILABLE_RETRY_STEP: Duration = Duration::from_secs(60);
+
+/// How a kick waits: for a held repository's flow lock, and while GitHub is
+/// unavailable (`unavailable_wait` in all, asked again every `unavailable_step`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Retry {
+    pub(crate) lock_wait: Duration,
+    pub(crate) unavailable_wait: Duration,
+    pub(crate) unavailable_step: Duration,
+}
+
+impl Retry {
+    fn standard(lock_wait: Duration) -> Self {
+        Self {
+            lock_wait,
+            unavailable_wait: UNAVAILABLE_RETRY_WAIT,
+            unavailable_step: UNAVAILABLE_RETRY_STEP,
+        }
+    }
+}
 
 /// Configuration for `burrow-landing kick`.
 #[derive(Clone, Debug, Deserialize)]
@@ -73,19 +100,34 @@ enum Gate {
 
 enum CnError {
     LockBusy(Option<i32>),
+    Unavailable,
     Other(String),
 }
 
 /// Kick `repo` via `cn flow kick`, then refresh watch projections on success.
 pub fn run(cfg: &KickConfig, repo_str: &str) -> Result<Outcome, String> {
-    run_repo_inner(cfg, repo_str, DEFAULT_LOCK_WAIT, run_cn)
+    run_repo_inner(cfg, repo_str, Retry::standard(DEFAULT_LOCK_WAIT), run_cn)
+}
+
+/// [`run`] with explicit waits, for tests.
+pub(crate) fn run_with_retry(
+    cfg: &KickConfig,
+    repo_str: &str,
+    retry: Retry,
+) -> Result<Outcome, String> {
+    run_repo_inner(cfg, repo_str, retry, run_cn)
+}
+
+/// [`run_all`] with explicit waits, for tests.
+pub(crate) fn run_all_with_retry(cfg: &KickConfig, retry: Retry) -> Result<Outcome, String> {
+    run_all_inner(cfg, retry, run_cn)
 }
 
 /// Kick every active, unpaused `conaryd`-held repository via `cn flow kick`
 /// (used for stale-source recovery), refreshing watch projections only when
 /// every invoked flow pass succeeds.
 pub fn run_all(cfg: &KickConfig) -> Result<Outcome, String> {
-    run_all_inner(cfg, DEFAULT_LOCK_WAIT, run_cn)
+    run_all_inner(cfg, Retry::standard(DEFAULT_LOCK_WAIT), run_cn)
 }
 
 /// [`run`] with an injected command runner for deterministic tests.
@@ -105,12 +147,17 @@ pub fn run_with_wait(
     invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
 ) -> Result<Outcome, String> {
     let mut once = Some(invoke);
-    run_repo_inner(cfg, repo_str, lock_wait, move |program, args| {
-        let f = once
-            .take()
-            .ok_or_else(|| CnError::Other("invoke called more than once".into()))?;
-        f(program, args).map_err(CnError::Other)
-    })
+    run_repo_inner(
+        cfg,
+        repo_str,
+        Retry::standard(lock_wait),
+        move |program, args| {
+            let f = once
+                .take()
+                .ok_or_else(|| CnError::Other("invoke called more than once".into()))?;
+            f(program, args).map_err(CnError::Other)
+        },
+    )
 }
 
 /// [`run_all`] with an injected command runner for deterministic tests.
@@ -127,7 +174,7 @@ pub fn run_all_with_wait(
     lock_wait: Duration,
     mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    run_all_inner(cfg, lock_wait, move |program, args| {
+    run_all_inner(cfg, Retry::standard(lock_wait), move |program, args| {
         invoke(program, args).map_err(CnError::Other)
     })
 }
@@ -180,7 +227,7 @@ fn check_repo_gates(cfg: &KickConfig, repo: &Repo) -> Result<Gate, String> {
 fn run_repo_inner(
     cfg: &KickConfig,
     repo_str: &str,
-    lock_wait: Duration,
+    retry: Retry,
     mut runner: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
@@ -198,8 +245,16 @@ fn run_repo_inner(
         Gate::RepoSkipped(reason) => return Ok(Outcome::Skipped(reason)),
     }
 
-    let mut remaining_wait = lock_wait;
-    match kick_repo_with_retry(cfg, &repo, &mut remaining_wait, &mut runner)? {
+    let mut remaining_wait = retry.lock_wait;
+    let mut unavailable_wait = retry.unavailable_wait;
+    match kick_repo_with_retry(
+        cfg,
+        &repo,
+        &mut remaining_wait,
+        &mut unavailable_wait,
+        retry.unavailable_step,
+        &mut runner,
+    )? {
         Gate::Open => {}
         Gate::BelowLayer => return Ok(Outcome::BelowLayer),
         Gate::MachinePaused(reason) => {
@@ -218,7 +273,7 @@ fn run_repo_inner(
 
 fn run_all_inner(
     cfg: &KickConfig,
-    lock_wait: Duration,
+    retry: Retry,
     mut runner: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
@@ -240,7 +295,8 @@ fn run_all_inner(
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let record = Record::read(&record_path)?;
 
-    let mut remaining_wait = lock_wait;
+    let mut remaining_wait = retry.lock_wait;
+    let mut unavailable_wait = retry.unavailable_wait;
     let mut kicked = 0usize;
     let mut errors = Vec::new();
     let mut global_stop = None;
@@ -269,7 +325,14 @@ fn run_all_inner(
             }
         }
 
-        match kick_repo_with_retry(cfg, &repo, &mut remaining_wait, &mut runner) {
+        match kick_repo_with_retry(
+            cfg,
+            &repo,
+            &mut remaining_wait,
+            &mut unavailable_wait,
+            retry.unavailable_step,
+            &mut runner,
+        ) {
             Ok(Gate::Open) => kicked += 1,
             Ok(gate @ (Gate::BelowLayer | Gate::MachinePaused(_))) => {
                 global_stop = Some(gate);
@@ -307,6 +370,8 @@ fn kick_repo_with_retry(
     cfg: &KickConfig,
     repo: &Repo,
     remaining_wait: &mut Duration,
+    unavailable_wait: &mut Duration,
+    unavailable_step: Duration,
     runner: &mut impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
 ) -> Result<Gate, String> {
     let mut retries = 0usize;
@@ -320,6 +385,17 @@ fn kick_repo_with_retry(
         match runner(&cfg.cn, &args) {
             Ok(()) => return Ok(Gate::Open),
             Err(CnError::Other(e)) => return Err(e),
+            Err(CnError::Unavailable) => {
+                if unavailable_wait.is_zero() {
+                    return Err(format!(
+                        "{}: GitHub couldn't be asked (cn flow kick exited with {CN_UNAVAILABLE_EXIT})",
+                        repo.canonical()
+                    ));
+                }
+                let step = unavailable_step.min(*unavailable_wait);
+                *unavailable_wait = unavailable_wait.saturating_sub(step);
+                std::thread::sleep(step);
+            }
             Err(CnError::LockBusy(code)) => {
                 if retries >= MAX_LOCK_RACE_RETRIES || remaining_wait.is_zero() {
                     return Err(format!(
@@ -405,6 +481,8 @@ fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CnError> {
         .map_err(|e| CnError::Other(format!("{}: {e}", program.display())))?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(CN_UNAVAILABLE_EXIT) {
+        Err(CnError::Unavailable)
     } else if status.code().is_some_and(|c| c != 0)
         && String::from_utf8_lossy(&captured).contains(SPECIFIC_LOCK_BUSY_MSG)
     {

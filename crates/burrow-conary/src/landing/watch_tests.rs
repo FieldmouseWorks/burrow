@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use burrow_settings::landing::{Holding, Owner, Record};
 use burrow_settings::pipeline::{Level, seed};
@@ -1720,4 +1721,89 @@ fn kick_run_retries_on_specific_lock_busy_and_handles_non_utf8_stderr() {
         .expect_err("unrelated would-block stderr must fail immediately");
     assert!(err.contains("exited with 1"), "{err}");
     assert_eq!(fs::read_to_string(&count_file2).unwrap().trim(), "1");
+}
+
+/// A fake `cn` that exits 75 (GitHub couldn't be asked) for its first
+/// `outage` calls and then succeeds, and exits 1 with its own error for any
+/// call about `fail_for`.
+fn fake_cn_github_outage(program: &Path, count: &Path, outage: u32, fail_for: Option<&str>) {
+    let real_failure = fail_for.map_or(String::new(), |repo| {
+        format!("case \"$*\" in *{repo}*) echo 'cn: boom' >&2; exit 1;; esac\n")
+    });
+    burrow_test::executable(
+        program,
+        format!(
+            "#!/bin/sh\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n + 1))\necho \"$n\" > \"{c}\"\n{real_failure}if [ \"$n\" -le {outage} ]; then exit 75; fi\nexit 0\n",
+            c = count.display()
+        ),
+    );
+}
+
+fn outage_retry(wait: Duration) -> crate::landing::kick::Retry {
+    crate::landing::kick::Retry {
+        lock_wait: Duration::from_secs(1),
+        unavailable_wait: wait,
+        unavailable_step: Duration::from_millis(1),
+    }
+}
+
+#[test]
+fn kick_asks_again_through_a_github_outage_and_kicks_when_it_clears() {
+    let stale_at = 1.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/app"], stale_at);
+    let count = fx.dir.path().join("count");
+    fake_cn_github_outage(&kick_cfg.cn, &count, 2, None);
+
+    let outcome = crate::landing::kick::run_with_retry(
+        &kick_cfg,
+        "sam/app",
+        outage_retry(Duration::from_secs(10)),
+    )
+    .expect("the outage clears inside the retry window");
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "3");
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert!(after.at > stale_at, "a kick that landed refreshes watch.at");
+}
+
+#[test]
+fn kick_fails_once_a_github_outage_outlasts_its_retry_window() {
+    let stale_at = 1.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/app"], stale_at);
+    let count = fx.dir.path().join("count");
+    fake_cn_github_outage(&kick_cfg.cn, &count, u32::MAX, None);
+
+    let err = crate::landing::kick::run_with_retry(
+        &kick_cfg,
+        "sam/app",
+        outage_retry(Duration::from_millis(5)),
+    )
+    .expect_err("an outage past the window fails the unit, so burrow-events books it again");
+    assert!(err.contains("sam/app") && err.contains("75"), "{err}");
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "a failed kick must not refresh watch.at"
+    );
+}
+
+#[test]
+fn kick_all_keeps_real_failures_and_outage_failures_both_visible() {
+    let stale_at = 1.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/app", "sam/lib"], stale_at);
+    let count = fx.dir.path().join("count");
+    fake_cn_github_outage(&kick_cfg.cn, &count, u32::MAX, Some("sam/lib"));
+
+    let err =
+        crate::landing::kick::run_all_with_retry(&kick_cfg, outage_retry(Duration::from_millis(5)))
+            .expect_err("a pass with failing repos fails");
+    assert!(err.contains("sam/app") && err.contains("sam/lib"), "{err}");
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "a failed pass must not refresh watch.at"
+    );
 }
