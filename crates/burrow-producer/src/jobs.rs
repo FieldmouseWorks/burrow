@@ -176,7 +176,8 @@ impl Jobs for Proj {
 /// Job `id`'s record once its turn has ended done, read every `look`, or
 /// why it won't be: the request ended first, the job went past its own
 /// deadline (the record's `overdue_at`), or its turn ended any other way.
-/// The caller stops the job when this is an error.
+/// The caller stops the job when this is an error. While the job is
+/// queued, so is `work`, so its plugin's deadline pauses.
 pub fn wait(jobs: &dyn Jobs, id: &str, work: &Work, look: Duration) -> Result<Record, String> {
     let mut next = Instant::now();
     loop {
@@ -185,6 +186,11 @@ pub fn wait(jobs: &dyn Jobs, id: &str, work: &Work, look: Duration) -> Result<Re
         }
         if Instant::now() >= next {
             let record = jobs.why(id)?;
+            if record.stage == "queued" {
+                work.queued();
+            } else {
+                work.running();
+            }
             if !record.live() {
                 return if record.done() {
                     Ok(record)

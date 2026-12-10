@@ -2,13 +2,16 @@
 //! (Conary's `docs/m6-plugins.md`, "The plugin"): it reads the flow's one
 //! request, answers `describe` and the reserved conformance fixtures
 //! itself with no network, forwards any other work to its producer and
-//! writes the producer's answer. Any producer error is an error here, which
+//! writes the producer's answer. While the producer says the work is queued,
+//! the plugin keeps Conary's waiting marker (`CONARY_PLUGIN_WAITING`), so
+//! the flow pauses its deadline, and removes it once the work runs. Any
+//! producer error is an error here, which
 //! the plugin's `main` turns into a nonzero exit: Conary takes that as the
 //! plugin failing, never as a verdict.
 use crate::serve::Work;
-use crate::wire::{self, Reply};
+use crate::wire::{self, Hello, Reply};
 use conary_core::plugin::{
-    Answer, Executed, Execution, Identity, Request, Response, Task, fixtures, version,
+    Answer, Executed, Execution, Identity, Request, Response, Task, WAITING_ENV, fixtures, version,
 };
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -38,6 +41,17 @@ impl Plugin {
     /// Read one request from `input` and write one answer to `output`, or
     /// say why there's none.
     pub fn answer(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), String> {
+        let marker = std::env::var_os(WAITING_ENV).map(PathBuf::from);
+        self.answer_marked(input, output, marker.as_deref())
+    }
+
+    /// [`Plugin::answer`], keeping `marker` while its work is queued.
+    pub(crate) fn answer_marked(
+        &self,
+        input: &mut dyn Read,
+        output: &mut dyn Write,
+        marker: Option<&Path>,
+    ) -> Result<(), String> {
         let mut bytes = Vec::new();
         input
             .take(wire::MOST)
@@ -58,7 +72,7 @@ impl Plugin {
                 execution: request.execution.as_ref().map(|e| self.executed(e)),
                 answer,
             },
-            None => self.forward(&request)?,
+            None => self.forward(&request, marker)?,
         };
         serde_json::to_writer(&mut *output, &response)
             .map_err(|e| format!("couldn't write the answer: {e}"))?;
@@ -102,24 +116,57 @@ impl Plugin {
             .ok_or_else(|| "it serves no fixture of this kind".into())
     }
 
-    /// The producer's answer to `request`.
-    fn forward(&self, request: &Request) -> Result<Response, String> {
-        exchange(&self.socket, request, None)
+    /// The producer's answer to `request`, with `marker` there only while
+    /// the producer says the work is queued.
+    fn forward(&self, request: &Request, marker: Option<&Path>) -> Result<Response, String> {
+        let mark = |queued: bool| {
+            let Some(marker) = marker else { return };
+            let marked = if queued {
+                std::fs::File::create(marker).map(drop)
+            } else {
+                std::fs::remove_file(marker)
+            };
+            match marked {
+                Err(e) if !(e.kind() == std::io::ErrorKind::NotFound && !queued) => {
+                    eprintln!("the waiting marker {}: {e}", marker.display());
+                }
+                _ => {}
+            }
+        };
+        let answered = exchange(&self.socket, request, None, &mark);
+        mark(false);
+        answered
     }
 }
 
 /// The answer of the server at `socket` (a producer's, or a producer's own
 /// helper's) to `request`, on behalf of `work`: the connection is shut as
 /// soon as `work` is abandoned, so the server stops what it does for it.
+/// While the server says it's queued, so is `work`.
 pub fn forward(socket: &Path, request: &Request, work: &Work) -> Result<Response, String> {
-    exchange(socket, request, Some(work))
+    let queue = |queued: bool| {
+        if queued {
+            work.queued()
+        } else {
+            work.running()
+        }
+    };
+    let answered = exchange(socket, request, Some(work), &queue);
+    work.running();
+    answered
 }
 
 /// `request`'s answer from `socket`. The connection stays open until the
 /// answer comes, and it ending first is the server's error: the server
 /// reads it ending as its asker gone, and stops the work. With `work`, it's
-/// shut once that's abandoned.
-fn exchange(socket: &Path, request: &Request, work: Option<&Work>) -> Result<Response, String> {
+/// shut once that's abandoned. `queue` hears whether the server says the
+/// work is queued (true) or running (false).
+fn exchange(
+    socket: &Path,
+    request: &Request,
+    work: Option<&Work>,
+    queue: &dyn Fn(bool),
+) -> Result<Response, String> {
     let stream = UnixStream::connect(socket)
         .map_err(|e| format!("couldn't reach the producer at {}: {e}", socket.display()))?;
     let done = Arc::new(AtomicBool::new(false));
@@ -144,7 +191,7 @@ fn exchange(socket: &Path, request: &Request, work: Option<&Work>) -> Result<Res
         }
         None => None,
     };
-    let answered = answer_on(&stream, request);
+    let answered = answer_on(&stream, request, queue);
     done.store(true, Ordering::SeqCst);
     if let Some(watch) = watch {
         let _ = watch.join();
@@ -155,27 +202,45 @@ fn exchange(socket: &Path, request: &Request, work: Option<&Work>) -> Result<Res
     answered
 }
 
-fn answer_on(mut stream: &UnixStream, request: &Request) -> Result<Response, String> {
+fn answer_on(
+    mut stream: &UnixStream,
+    request: &Request,
+    queue: &dyn Fn(bool),
+) -> Result<Response, String> {
     // A producer that refuses may close before the whole request is
     // sent: its reason is still there to read, and says more.
-    let sent = wire::send(&mut stream, request);
-    let line = match (wire::line(&mut BufReader::new(stream)), sent) {
-        (Ok(Some(line)), _) => line,
-        (_, Err(e)) => return Err(format!("couldn't ask the producer: {e}")),
-        (Err(e), Ok(())) => return Err(format!("couldn't read the producer's answer: {e}")),
-        (Ok(None), Ok(())) => {
-            return Err("the producer closed the connection without answering".into());
-        }
-    };
-    let reply: Reply = serde_json::from_str(&line)
-        .map_err(|e| format!("the producer's answer doesn't read: {e}"))?;
-    match reply {
-        Reply::Answer(response) if response.contract == request.contract => Ok(*response),
-        Reply::Answer(response) => Err(format!(
-            "the producer answered in {:?}, not {:?}",
-            response.contract, request.contract
-        )),
-        Reply::Refused(why) => Err(format!("the producer refused: {why}")),
+    let sent = wire::send(&mut stream, request)
+        .and_then(|()| wire::send(&mut stream, &Hello { wire: wire::WIRE }));
+    let mut lines = BufReader::new(stream);
+    loop {
+        let line = match (wire::line(&mut lines), &sent) {
+            (Ok(Some(line)), _) => line,
+            (_, Err(e)) => return Err(format!("couldn't ask the producer: {e}")),
+            (Err(e), Ok(())) => {
+                return Err(format!("couldn't read the producer's answer: {e}"));
+            }
+            (Ok(None), Ok(())) => {
+                return Err("the producer closed the connection without answering".into());
+            }
+        };
+        let reply: Reply = serde_json::from_str(&line)
+            .map_err(|e| format!("the producer's answer doesn't read: {e}"))?;
+        return match reply {
+            Reply::Queued => {
+                queue(true);
+                continue;
+            }
+            Reply::Running => {
+                queue(false);
+                continue;
+            }
+            Reply::Answer(response) if response.contract == request.contract => Ok(*response),
+            Reply::Answer(response) => Err(format!(
+                "the producer answered in {:?}, not {:?}",
+                response.contract, request.contract
+            )),
+            Reply::Refused(why) => Err(format!("the producer refused: {why}")),
+        };
     }
 }
 

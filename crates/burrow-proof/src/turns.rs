@@ -42,8 +42,15 @@ impl Drop for Turn<'_> {
 
 impl Turns {
     /// `key`'s turn, once every waiter asked before has had theirs, or
-    /// none once `gave_up` says so.
-    pub fn take(&self, key: &str, gave_up: impl Fn() -> bool) -> Option<Turn<'_>> {
+    /// none once `gave_up` says so. `queued` is called once, before it
+    /// first waits, and not at all when the turn is free at once.
+    pub fn take(
+        &self,
+        key: &str,
+        gave_up: impl Fn() -> bool,
+        queued: impl FnOnce(),
+    ) -> Option<Turn<'_>> {
+        let mut queued = Some(queued);
         let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         let ticket = lines.0;
         lines.0 += 1;
@@ -67,6 +74,9 @@ impl Turns {
                     turns: self,
                     key: key.into(),
                 });
+            }
+            if let Some(queued) = queued.take() {
+                queued();
             }
             lines = self
                 .changed
@@ -103,14 +113,14 @@ mod tests {
     fn turns_come_in_the_order_they_were_asked_for() {
         let turns = Arc::new(Turns::default());
         let order = Arc::new(Mutex::new(Vec::new()));
-        let first = turns.take("r", || false).unwrap();
+        let first = turns.take("r", || false, || ()).unwrap();
         let mut waiters = Vec::new();
         // Each asks only once the one before is in line, so the order they
         // asked in is known.
         for n in 0..5 {
             let (mine, order) = (turns.clone(), order.clone());
             waiters.push(thread::spawn(move || {
-                let _turn = mine.take("r", || false).unwrap();
+                let _turn = mine.take("r", || false, || ()).unwrap();
                 order.lock().unwrap().push(n);
                 thread::sleep(Duration::from_millis(5));
             }));
@@ -126,16 +136,21 @@ mod tests {
     #[test]
     fn a_waiter_that_gives_up_leaves_the_line_and_the_next_goes() {
         let turns = Arc::new(Turns::default());
-        let first = turns.take("r", || false).unwrap();
+        let first = turns
+            .take("r", || false, || panic!("the turn was free"))
+            .unwrap();
         let gave_up = Arc::new(AtomicBool::new(false));
         let quitter = {
             let (mine, gave_up) = (turns.clone(), gave_up.clone());
-            thread::spawn(move || mine.take("r", || gave_up.load(Ordering::SeqCst)).is_none())
+            thread::spawn(move || {
+                mine.take("r", || gave_up.load(Ordering::SeqCst), || ())
+                    .is_none()
+            })
         };
         until(|| turns.waiting("r") == 1);
         let next = {
             let mine = turns.clone();
-            thread::spawn(move || mine.take("r", || false).is_some())
+            thread::spawn(move || mine.take("r", || false, || ()).is_some())
         };
         until(|| turns.waiting("r") == 2);
         gave_up.store(true, Ordering::SeqCst);
@@ -144,6 +159,6 @@ mod tests {
         drop(first);
         assert!(next.join().unwrap());
         // Another key's line is its own.
-        assert!(turns.take("s", || false).is_some());
+        assert!(turns.take("s", || false, || ()).is_some());
     }
 }
