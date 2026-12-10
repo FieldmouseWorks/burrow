@@ -1227,3 +1227,101 @@ fn egress_gate_replaces_stale_socket_file() {
     drop(gate);
     assert!(!sock.exists());
 }
+
+/// Waits for `what`, or fails the test after ten seconds.
+fn until(what: impl Fn() -> bool, why: &str) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !what() {
+        assert!(Instant::now() < end, "timed out waiting: {why}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The plugin asks `p` for a job with `marker` as Conary's waiting marker,
+/// on a thread of its own.
+fn ask_marked(p: Plugin, marker: &Path) -> thread::JoinHandle<Result<Value, String>> {
+    let marker = marker.to_owned();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        p.answer_marked(
+            &mut job(REPO).to_string().as_bytes(),
+            &mut out,
+            Some(&marker),
+        )?;
+        Ok(serde_json::from_slice(&out).unwrap())
+    })
+}
+
+// A producer that queues the request says so on the connection, and the
+// plugin keeps Conary's waiting marker exactly as long: there while queued,
+// gone once it runs, so the flow's deadline pauses only for the queue.
+#[test]
+fn the_waiting_marker_is_there_only_while_the_work_is_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let marker = dir.path().join("waiting");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let producer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        line.clear();
+        lines.read_line(&mut line).unwrap();
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["wire"], 2);
+        let say = |v: Value| writeln!(&stream, "{v}").unwrap();
+        say(json!("queued"));
+        gate.recv().unwrap();
+        say(json!("running"));
+        gate.recv().unwrap();
+        say(json!({"answer": answer("ran".into())}));
+    });
+    let asked = ask_marked(plugin(&socket), &marker);
+    until(|| marker.exists(), "the marker while queued");
+    go.send(()).unwrap();
+    until(|| !marker.exists(), "the marker gone once running");
+    thread::sleep(Duration::from_millis(50));
+    assert!(!marker.exists(), "running isn't waiting");
+    go.send(()).unwrap();
+    assert_eq!(asked.join().unwrap().unwrap()["summary"], "ran");
+    assert!(!marker.exists());
+    producer.join().unwrap();
+}
+
+// The same through the kit's own server: a handler that queues its work is
+// heard by the plugin, and one that answers at once never marks it waiting.
+#[test]
+fn a_handler_that_queues_its_work_pauses_its_plugins_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("p.sock");
+    let marker = dir.path().join("waiting");
+    let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let t = thread::spawn(move || {
+        server
+            .once(&|_: Request, work: &Work| {
+                work.queued();
+                gate.lock().unwrap().recv().unwrap();
+                work.running();
+                gate.lock().unwrap().recv().unwrap();
+                Ok(answer("ran".into()))
+            })
+            .unwrap();
+        server
+            .once(&|_: Request, _: &Work| Ok(answer("at once".into())))
+            .unwrap();
+    });
+    let asked = ask_marked(plugin(&socket), &marker);
+    until(|| marker.exists(), "the marker while queued");
+    go.send(()).unwrap();
+    until(|| !marker.exists(), "the marker gone once running");
+    go.send(()).unwrap();
+    assert_eq!(asked.join().unwrap().unwrap()["summary"], "ran");
+    let asked = ask_marked(plugin(&socket), &marker);
+    assert_eq!(asked.join().unwrap().unwrap()["summary"], "at once");
+    assert!(!marker.exists());
+    t.join().unwrap();
+}

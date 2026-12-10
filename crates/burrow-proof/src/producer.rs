@@ -112,11 +112,14 @@ impl Producer {
     }
 
     /// The repo's turn to prepare a build: one at a time, in the order
-    /// they're asked for, or none once the request is abandoned.
+    /// they're asked for, or none once the request is abandoned. The work
+    /// is queued while it waits, so its plugin's deadline pauses.
     fn prepare_slot(&self, repo: &str, work: &Work) -> Result<Turn<'_>, String> {
-        self.prepares
-            .take(&repo.to_lowercase(), || work.abandoned())
-            .ok_or_else(|| "the request was abandoned".into())
+        let turn = self
+            .prepares
+            .take(&repo.to_lowercase(), || work.abandoned(), || work.queued());
+        work.running();
+        turn.ok_or_else(|| "the request was abandoned".into())
     }
 
     /// At startup: re-adopt live surviving worker units in `runs/` whose

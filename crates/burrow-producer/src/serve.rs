@@ -6,6 +6,8 @@
 //! deadline, cancelled), and its work is stopped and answers nothing.
 //! Nor below the producer's pipeline layer: each request reads the level
 //! first, and one below the layer is refused ([`Gate`]).
+//! While a request's work waits in a queue it says so ([`Work::queued`]),
+//! and its plugin pauses its deadline for as long ([`crate::wire`]).
 use crate::wire::{self, Reply};
 use burrow_settings::pipeline::{Layer, admit};
 use conary_core::plugin::{Request, Response};
@@ -74,28 +76,94 @@ impl Controller {
 pub struct Work {
     gone: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    report: Arc<Mutex<Report>>,
+}
+
+/// What a request's connection is told of its queue: nothing until the
+/// plugin's hello says it hears it, then the latest state, and nothing
+/// once its final reply is sent.
+#[derive(Default)]
+struct Report {
+    to: Option<UnixStream>,
+    hears: bool,
+    queued: bool,
+    done: bool,
+}
+
+impl Report {
+    fn send(&self) {
+        if let (Some(to), true, false) = (&self.to, self.hears, self.done) {
+            let state = if self.queued {
+                Reply::Queued
+            } else {
+                Reply::Running
+            };
+            let _ = wire::send(&mut &*to, &state);
+        }
+    }
 }
 
 impl Work {
-    fn new(draining: Arc<AtomicBool>) -> Self {
+    fn new(draining: Arc<AtomicBool>, to: Option<UnixStream>) -> Self {
         Self {
             gone: Arc::new(AtomicBool::new(false)),
             draining,
+            report: Arc::new(Mutex::new(Report {
+                to,
+                ..Report::default()
+            })),
         }
     }
 
     /// A handle backed by a caller-owned cancellation flag, for services
     /// that manage their own request lifecycle outside [`Server`].
     pub fn with_flag(gone: Arc<AtomicBool>) -> Self {
-        Self {
-            gone,
-            draining: Arc::new(AtomicBool::new(false)),
-        }
+        Self::with_flags(gone, Arc::new(AtomicBool::new(false)))
     }
 
     /// A handle with explicit abandonment and producer-drain flags.
     pub fn with_flags(gone: Arc<AtomicBool>, draining: Arc<AtomicBool>) -> Self {
-        Self { gone, draining }
+        Self {
+            gone,
+            draining,
+            report: Arc::default(),
+        }
+    }
+
+    /// The work waits in a queue (a turn, a slot) and isn't running: its
+    /// plugin's deadline pauses until [`Work::running`].
+    pub fn queued(&self) {
+        self.set(true);
+    }
+
+    /// The work left its queue, or never was in one: its plugin's deadline
+    /// runs.
+    pub fn running(&self) {
+        self.set(false);
+    }
+
+    fn set(&self, queued: bool) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        if report.queued != queued {
+            report.queued = queued;
+            report.send();
+        }
+    }
+
+    /// The plugin said it hears the queue's state: it's told where the
+    /// work is now if that's queued, and every change after.
+    fn heard(&self) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        report.hears = true;
+        if report.queued {
+            report.send();
+        }
+    }
+
+    /// Nothing more of the queue is said: the final reply comes next.
+    fn finish(&self) {
+        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+        report.done = true;
     }
 
     /// Whether its connection has ended: the work stops, and publishes
@@ -333,11 +401,16 @@ fn connection(
         Ok(None) => return,
         Err(e) => return refuse(&stream, format!("the request can't be read: {e}")),
     };
-    let work = Work::new(draining);
-    // The plugin sends nothing after its request: anything that ends this
-    // read, its end or an error, is the plugin gone.
+    let work = Work::new(draining, stream.try_clone().ok());
+    // The plugin sends nothing after its request but its hello: anything
+    // that ends this read, its end or an error, is the plugin gone.
     let watched = work.clone();
     let watch = thread::spawn(move || {
+        if let Ok(Some(line)) = wire::line(&mut read)
+            && serde_json::from_str::<wire::Hello>(&line).is_ok_and(|h| h.wire >= wire::WIRE)
+        {
+            watched.heard();
+        }
         let mut byte = [0];
         loop {
             match read.read(&mut byte) {
@@ -352,6 +425,7 @@ fn connection(
     // panicking handler included.
     let closing = Closing(&stream);
     let answer = handler(request, &work);
+    work.finish();
     if !work.cancelled() {
         let reply = match answer {
             Ok(response) => Reply::Answer(Box::new(response)),
