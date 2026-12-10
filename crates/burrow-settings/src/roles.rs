@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod explain;
 pub(crate) mod store;
 pub use store::{Migration, View, legacy_file};
 
@@ -183,16 +184,37 @@ pub fn best<'v, V: 'v>(
     role: &str,
     repo: Option<&str>,
 ) -> Option<&'v V> {
-    entries
+    best_entry(entries, role, repo).map(|(_, v)| v)
+}
+
+/// [`best`], with the key that matched.
+pub fn best_entry<'v, V: 'v>(
+    entries: impl IntoIterator<Item = (&'v str, &'v V)>,
+    role: &str,
+    repo: Option<&str>,
+) -> Option<(&'v str, &'v V)> {
+    ranked(entries, role, repo).into_iter().next()
+}
+
+/// Every role key that matches ROLE in REPO, closest first: the first is
+/// [`best_entry`]'s (of keys equally close, the last given).
+pub fn ranked<'v, V: 'v>(
+    entries: impl IntoIterator<Item = (&'v str, &'v V)>,
+    role: &str,
+    repo: Option<&str>,
+) -> Vec<(&'v str, &'v V)> {
+    let mut matched: Vec<_> = entries
         .into_iter()
-        .filter_map(|(k, v)| {
+        .enumerate()
+        .filter_map(|(at, (k, v))| {
             Key::parse(k)
                 .ok()?
                 .specificity(role, repo)
-                .map(|rank| (rank, v))
+                .map(|rank| (rank, at, k, v))
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, v)| v)
+        .collect();
+    matched.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
+    matched.into_iter().map(|(_, _, k, v)| (k, v)).collect()
 }
 
 /// The settings in force: the schema's defaults with the overlay's values
@@ -213,23 +235,46 @@ pub struct InForce {
 impl InForce {
     /// The route ROLE in REPO takes. The schema's `*` always matches.
     pub fn route(&self, role: &str, repo: Option<&str>) -> &Route {
-        best(self.roles.iter().map(|(k, v)| (k.as_str(), v)), role, repo)
+        self.route_entry(role, repo)
             .expect("the schema's default routes every role")
+            .1
+    }
+
+    /// [`Self::route`], with the role key it came from.
+    pub fn route_entry(&self, role: &str, repo: Option<&str>) -> Option<(&str, &Route)> {
+        best_entry(self.route_keys(), role, repo)
+    }
+
+    /// Every route key, as [`best`] takes them.
+    pub fn route_keys(&self) -> impl Iterator<Item = (&str, &Route)> {
+        self.roles.iter().map(|(k, v)| (k.as_str(), v))
     }
 
     /// ROLE's model and effort on ENGINE in REPO.
     pub fn tuning(&self, role: &str, repo: Option<&str>, engine: &str) -> Tuning {
-        best(
-            self.models.iter().filter_map(|(k, v)| {
-                k.split_once(' ')
-                    .filter(|(_, on)| *on == engine)
-                    .map(|(key, _)| (key, v))
-            }),
-            role,
-            repo,
-        )
-        .cloned()
-        .unwrap_or_default()
+        self.tuning_entry(role, repo, engine)
+            .map(|(_, tuning)| tuning.clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::tuning`], with the role key it came from; none when no key
+    /// names ENGINE, the engine's own model and effort.
+    pub fn tuning_entry(
+        &self,
+        role: &str,
+        repo: Option<&str>,
+        engine: &str,
+    ) -> Option<(&str, &Tuning)> {
+        best_entry(self.tuning_keys(engine), role, repo)
+    }
+
+    /// Every tuning on ENGINE by its role key, as [`best`] takes them.
+    pub fn tuning_keys<'s>(&'s self, engine: &str) -> impl Iterator<Item = (&'s str, &'s Tuning)> {
+        self.models.iter().filter_map(move |(k, v)| {
+            k.split_once(' ')
+                .filter(|(_, on)| *on == engine)
+                .map(|(key, _)| (key, v))
+        })
     }
 
     /// Validate `(model, effort)` for `engine`, preserving per-model effort
@@ -726,6 +771,7 @@ pub(crate) fn apply(
                 .then(|| (*name).to_owned())
                 .or_else(|| active(roles, setups));
         }
+        ["engines", "delete", name] => delete_setup(setups, name)?,
         _ => return Err(USAGE.into()),
     }
     if args[0] != "engines" && active(roles, setups).is_none() {
@@ -738,6 +784,23 @@ pub(crate) fn apply(
         configured_engines,
         plugins,
     ))
+}
+
+/// `engines delete NAME`: the setup goes, and whatever named it; the
+/// settings in force stay. What `use back` restores is named by a saved
+/// setup equal to it ([`status`]), so it goes only when no other one is.
+fn delete_setup(setups: &mut Setups, name: &str) -> Result<(), String> {
+    let gone = setups
+        .saved
+        .remove(name)
+        .ok_or_else(|| format!("unknown setup: {name}"))?;
+    if setups.active.as_deref() == Some(name) {
+        setups.active = None;
+    }
+    if setups.previous.as_ref() == Some(&gone) && !setups.saved.values().any(|s| *s == gone) {
+        setups.previous = None;
+    }
+    Ok(())
 }
 
 fn apply_offer(
@@ -775,7 +838,7 @@ fn apply_offer(
     Ok(())
 }
 
-pub(crate) const USAGE: &str = "usage: settings role ROLE ENGINE [over PCT ENGINE]... | role ROLE unset | model ROLE ENGINE MODEL|- [EFFORT|-] | model ROLE ENGINE unset | offer ENGINE models|efforts WORD... | engines [save NAME [--replace] | use NAME | use back]";
+pub(crate) const USAGE: &str = "usage: settings role ROLE ENGINE [over PCT ENGINE]... | role ROLE unset | model ROLE ENGINE MODEL|- [EFFORT|-] | model ROLE ENGINE unset | offer ENGINE models|efforts WORD... | engines [save NAME [--replace] | use NAME | use back | delete NAME] | roles | why ROLE [OWNER/REPO] | check";
 
 /// The setup whose values are the ones in force: the last one put in force
 /// while it still is, else any equal one.
