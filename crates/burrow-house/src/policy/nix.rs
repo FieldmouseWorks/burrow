@@ -278,6 +278,7 @@ fn check_binding<'a>(
         }
     } else if !scope.is_mk_option()
         && in_ai_context(&full_path)
+        && !(leaf.is_str("roles") && declares_role_names(&full_path[..full_path.len() - 1]))
         && is_attrset_builder_call(unwrapped)
     {
         out.push(Finding {
@@ -320,6 +321,16 @@ fn is_role_map_target(scope: &Scope, full_path: &[AttrSegment], leaf: &AttrSegme
         && leaf.is_str("roles")
         && full_path.len() >= 2
         && in_ai_context(&full_path[..full_path.len() - 1])
+        && !declares_role_names(&full_path[..full_path.len() - 1])
+}
+
+/// Whether the `roles` attribute under PARENT maps names to the roles a
+/// machine's flake declares, not roles to engines: the inbox's labels to
+/// the roles their issues run as (`burrow.proj.inbox.roles`). Such a map
+/// names roles, literally or computed; an engine, model or effort set
+/// beneath one of its entries is still a pin.
+fn declares_role_names(parent: &[AttrSegment]) -> bool {
+    parent.last().is_some_and(|s| s.is_str("inbox"))
 }
 
 fn is_non_policy_root(path: &[AttrSegment]) -> bool {
@@ -641,7 +652,7 @@ fn is_role_engine_path(full_path: &[AttrSegment]) -> bool {
             return false;
         }
         let tail = &full_path[roles_pos + 1..];
-        return tail.len() == 1
+        return (tail.len() == 1 && !declares_role_names(&full_path[..roles_pos]))
             || (tail.len() >= 2
                 && tail
                     .last()

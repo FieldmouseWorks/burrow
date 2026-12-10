@@ -23,18 +23,25 @@ fn machine_unit() -> bool {
 }
 
 /// A machine unit's `proj run` names the kind of work it is, which routes
-/// it, and is work the machine starts ([`keyed`]).
+/// it, and is work the machine starts ([`keyed`]): never the manual role,
+/// which is work someone started by hand.
 pub(super) fn check(new: &New) -> Result<(), Fail> {
     if !machine_unit() {
         return Ok(());
     }
-    if new.role.is_none() {
-        return Err(Fail::new(
+    match new.role.as_deref() {
+        None => Err(Fail::new(
             2,
             "proj run from a machine unit needs --role NAME",
-        ));
+        )),
+        Some(role) if burrow_settings::registry::manual(role) => Err(Fail::new(
+            2,
+            format!(
+                "proj run from a machine unit can't be --role {role}: a unit's work is the machine's"
+            ),
+        )),
+        Some(_) => keyed(new),
     }
-    keyed(new)
 }
 
 /// Work the machine starts is named before it starts, from what it's

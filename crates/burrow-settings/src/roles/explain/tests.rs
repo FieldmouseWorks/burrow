@@ -290,6 +290,51 @@ fn check_notes_what_deserves_a_look_and_still_passes() {
 }
 
 #[test]
+fn the_flakes_own_roles_are_known_listed_and_never_unregistered() {
+    let (_d, mut cfg) = rig();
+    cfg.host_roles = vec!["inbox".into(), "career-drift".into(), "fix".into()];
+    for line in ["role career-drift claude", "role ghost claude"] {
+        run(&cfg, line).unwrap();
+    }
+    let said = run(&cfg, "roles").unwrap();
+    let labels: Vec<_> = said
+        .lines()
+        .skip(1)
+        .map(|l| l.split("  ").next().unwrap())
+        .collect();
+    // The registry's, then the flake's own in name order, then any other
+    // name a key gives, then `*`: each once.
+    let mut want: Vec<_> = registry::REGISTRY.iter().map(|e| e.name).collect();
+    want.extend(["career-drift", "inbox", "ghost", "*"]);
+    assert_eq!(labels, want, "{said}");
+    assert_eq!(row(&said, "career-drift")[1], "host");
+    assert_eq!(row(&said, "inbox")[1], "host");
+    assert_eq!(row(&said, "ghost")[1], "unregistered");
+    assert_eq!(row(&said, "fix")[1], "code");
+
+    let said = run(&cfg, "why inbox").unwrap();
+    assert!(
+        said.contains("1. registry: inbox is this machine's own: "),
+        "{said}"
+    );
+    let said = run(&cfg, "check").unwrap();
+    assert!(
+        said.contains("notice: role ghost is unregistered"),
+        "{said}"
+    );
+    assert!(!said.contains("career-drift is unregistered"), "{said}");
+    assert!(!said.contains("inbox is unregistered"), "{said}");
+    // A declared role whose route falls through is noted as a registered
+    // one's is; one with its own key isn't.
+    let fall = said
+        .lines()
+        .find(|l| l.starts_with("notice: no key names"))
+        .unwrap();
+    assert!(fall.contains("inbox"), "{fall}");
+    assert!(!fall.contains("career-drift"), "{fall}");
+}
+
+#[test]
 fn check_fails_on_what_would_stop_a_turn_and_says_every_one() {
     let (_d, cfg) = rig();
     hand_edit(

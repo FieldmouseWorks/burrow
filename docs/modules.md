@@ -197,6 +197,10 @@ see [README.md](../README.md).
   Machine starters always name a role
   ([crates/burrow-settings/src/registry.rs](../crates/burrow-settings/src/registry.rs));
   the flow plugins default theirs (`plugins.fix.role`, `plugins.judge.role`).
+  A job starts only as a known role, registered or declared by the machine's
+  flake (`burrow.settings.extraRoles`, and the inbox's roles below); a run
+  someone starts with no `--role` is `manual`
+  ([settings](settings.md#engines-models-and-efforts-per-role)).
   Inbox issues use `stuck` when they
   have `inbox.unstickLabel`; other bot issues use `machine-inbox`. Machines map
   their own labels to roles with `burrow.proj.inbox.roles` (for example
@@ -224,7 +228,7 @@ see [README.md](../README.md).
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing
-  proj jobs retain the roleless form for work an agent hands on.
+  proj jobs may still leave out `--role` for work an agent hands on; it runs as `manual`.
   Jobs consume the
   [job capability contract](../crates/burrow-proj/src/engine/capabilities.rs): writable
   project and scratch, job state (`proj await`, `ask`, `done`), host facts (`proj probe`),

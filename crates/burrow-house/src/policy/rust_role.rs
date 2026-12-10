@@ -32,6 +32,11 @@ pub(crate) fn is_known_role_literal(s: &str) -> bool {
     matches!(
         s,
         "judge"
+            | "advisory"
+            | "machine-inbox"
+            | "manual"
+            | "renovate-sweep"
+            | "watchdog"
             | "planner"
             | "plan"
             | "review"
@@ -58,6 +63,11 @@ fn is_known_role_variant(name: &str) -> bool {
     matches!(
         name,
         "Judge"
+            | "Advisory"
+            | "MachineInbox"
+            | "Manual"
+            | "RenovateSweep"
+            | "Watchdog"
             | "Planner"
             | "Plan"
             | "Review"

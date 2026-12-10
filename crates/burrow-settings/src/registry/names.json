@@ -1,0 +1,21 @@
+{
+  "registered": [
+    "advisory",
+    "backup",
+    "firmware",
+    "fix",
+    "judge",
+    "machine-inbox",
+    "manual",
+    "planner",
+    "renovate-sweep",
+    "review",
+    "stuck",
+    "triage",
+    "update",
+    "watchdog"
+  ],
+  "manual": [
+    "manual"
+  ]
+}

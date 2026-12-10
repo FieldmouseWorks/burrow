@@ -1258,6 +1258,7 @@ fn admitted_cfg(tmp: &std::path::Path) -> (crate::config::Config, std::path::Pat
         overlay: tmp.join("overlay.json"),
         pipeline: pipeline.clone(),
         allowed: vec!["sam/box".into()],
+        host_roles: crate::config::tests::HOST_ROLES.map(String::from).into(),
         ..Default::default()
     });
     std::fs::create_dir_all(tmp.join("projects/p")).unwrap();
@@ -1397,3 +1398,6 @@ fn if_admitted_launches_when_admitted_and_refuses_to_park_on_turn_start() {
 
 #[path = "tests/admitted.rs"]
 mod admitted;
+
+#[path = "tests/roles.rs"]
+mod roles;

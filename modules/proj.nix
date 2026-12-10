@@ -810,7 +810,7 @@ in
                                             work on the pipeline itself: first of all, in its own slot;
                                             KEY names the work, and a run under one at work, started the same way, joins its job
           proj run --app NAME web "task"    acting on GitHub as the App NAME
-          proj run --role NAME web "task"   on the engine the settings give the role NAME
+          proj run --role NAME web "task"   on the engine the settings give the role NAME (with no --role, manual)
           proj status                       what's running, what finished
           proj status --line                every turn in line, next first, and its wait
           proj state --json                 the live snapshot: queue, every slot and its holder, meters, holds
@@ -834,7 +834,8 @@ in
       `model ROLE ENGINE MODEL|- [EFFORT]` and `offer ENGINE models|efforts ...`
       change them, and `proj engines save|use NAME|use back` keeps named sets of
       them. A model or effort must be one its engine offers. `ROLE@OWNER/REPO`
-      beats the bare role in that repo, a named role beats `*`.
+      beats the bare role in that repo, a named role beats `*`. A role is one
+      `proj settings roles` lists: burrow's own, or one this machine's flake declares.
       A job can't ask ${config.burrow.owner} anything: R2 commands get refused, so bring those to
       them. ${config.burrow.owner} can also open any project's own session directly from their phone.
       A Claude job has the machine's MCP servers but not the claude.ai connectors

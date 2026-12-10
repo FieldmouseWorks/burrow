@@ -38,6 +38,26 @@ let
   }).config;
   sys = fixture.config.systemd;
   overlayDir = dirOf fixture.config.burrow.settings.effective.overlay;
+  # The roles a machine's flake declares (settings.nix's hostRoles): its
+  # inbox labels' and ownerRole while the inbox runs, and extraRoles.
+  roled = mods: fixture.extendModules { modules = mods; };
+  declaring = (roled [ {
+    burrow.proj.inbox = { enable = true; roles = { drift = "career-drift"; stuck-ish = "stuck"; }; ownerRole = "inbox"; };
+    burrow.settings.extraRoles = [ "front-doors" "career-drift" ];
+  } ]).config;
+  inboxOff = (roled [ { burrow.proj.inbox = { enable = false; roles.drift = "career-drift"; ownerRole = "inbox"; }; } ]).config;
+  # A module's role option naming no known role fails its assertion, which
+  # says what is known; one the flake declares, or a plugin that's off,
+  # doesn't.
+  refused = mods: map (a: a.message) (builtins.filter (a: !a.assertion) (roled mods).config.assertions);
+  roleRefusal = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "fxi"; }; } ];
+  manualRefusal = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "manual"; }; } ];
+  hostFix = refused [ { burrow.autoland.plugins.fix = { enable = true; role = "front-fix"; }; burrow.settings.extraRoles = [ "front-fix" ]; } ];
+  mixedFixMod = { burrow.autoland.plugins.fix = { enable = true; role = "Fix-Custom"; }; burrow.settings.extraRoles = [ "Fix-Custom" ]; };
+  mixedHostFix = refused [ mixedFixMod ];
+  mixedDeclaring = (roled [ mixedFixMod ]).config;
+  offFix = refused [ { burrow.autoland.plugins.fix = { enable = false; role = "fxi"; }; } ];
+  mentionsRole = builtins.any (m: nixpkgs.lib.hasInfix "isn't a role a unit can start" m);
 in
 # No clock runs the policy (burrow#1693): a settings change's own wake, the
 # overlay's and the level's paths, a job's wake, boot and each switch.
@@ -65,6 +85,15 @@ assert !(unhooked.burrow.events.handlers ? settings-door);
 assert builtins.all (a: a.assertion) (hooked.assertions ++ unhooked.assertions);
 assert builtins.elem "d ${dirOf hooked.systemd.services.burrow-settings-door.environment.BURROW_DOOR_WAKE} 0755 ${hooked.burrow.user} - -" hooked.systemd.tmpfiles.rules;
 assert unhooked.systemd.timers.burrow-settings-door.timerConfig.OnUnitInactiveSec == "30s";
+assert declaring.burrow.settings.effective.hostRoles == [ "career-drift" "inbox" "front-doors" ];
+assert inboxOff.burrow.settings.effective.hostRoles == [ ];
+assert fixture.config.burrow.settings.effective.hostRoles == [ ];
+assert builtins.any (m: nixpkgs.lib.hasPrefix ''burrow.autoland.plugins.fix.role = "fxi" isn't a role a unit can start: burrow registers advisory, '' m && nixpkgs.lib.hasInfix "machine-inbox, planner" m) roleRefusal;
+assert builtins.any (m: nixpkgs.lib.hasPrefix ''burrow.autoland.plugins.fix.role = "manual" isn't a role a unit can start'' m) manualRefusal;
+assert !(mentionsRole hostFix);
+assert !(mentionsRole mixedHostFix);
+assert builtins.elem "Fix-Custom" mixedDeclaring.burrow.settings.effective.hostRoles;
+assert !(mentionsRole offFix);
 assert fixture.config.systemd.services.proj-settings-migrate.serviceConfig.Type == "notify";
 assert !fixture.config.systemd.services.proj-settings-migrate.restartIfChanged;
 assert builtins.elem "proj-role-migration" fixture.config.burrow.updates.requiredHealth;
