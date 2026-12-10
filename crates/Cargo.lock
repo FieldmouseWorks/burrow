@@ -855,6 +855,7 @@ version = "0.0.0"
 dependencies = [
  "burrow-events",
  "burrow-github",
+ "burrow-probe",
  "burrow-process",
  "burrow-settings",
  "burrow-test",

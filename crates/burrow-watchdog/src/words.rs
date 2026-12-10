@@ -127,6 +127,17 @@ pub fn task(cfg: &Config, stalls: &[&Stall]) -> String {
     )
 }
 
+/// The task its job is started with: TASK ([`task`]), then its preflight
+/// ([`crate::preflight::gather`]) when one was read; TASK word for word
+/// when none was.
+pub fn with_preflight(task: &str, preflight: &str) -> String {
+    if preflight.is_empty() {
+        task.to_owned()
+    } else {
+        format!("{task}\n\n{preflight}")
+    }
+}
+
 /// Its line on the stuck issue: why, what, and since when, with which of
 /// the rule's three it is.
 pub fn entry(st: &Stall) -> [String; 3] {

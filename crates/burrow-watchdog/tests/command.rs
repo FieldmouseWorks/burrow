@@ -103,13 +103,27 @@ fn command() {
     assert!(pass.status.success(), "{}", text(&pass.stderr));
     assert_eq!(*kicks.lock().unwrap(), ["/kick/autoland/sam/r"]);
     let log = fs::read_to_string(d.join("proj.log")).unwrap();
-    assert!(
-        // Whether the machine is out of Claude usage, which would hold it.
-        log.starts_with(
-            "usage\nrun --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key watchdog/"
-        ) && log.contains(" --join homelab "),
+    // Whether the machine is out of usage, which would hold it; whether a
+    // job is still at work under its key, which it would take back; proj's
+    // status for its preflight (nothing printed, so none); then its start.
+    let calls: Vec<&str> = log.lines().collect();
+    let [usage, find, status, run, ..] = &calls[..] else {
+        panic!("{log}")
+    };
+    let key = find.strip_prefix("find ").expect("a find by its key");
+    assert!(key.starts_with("watchdog/"), "{log}");
+    assert_eq!(
+        (*usage, *status),
+        ("usage", "_host-view status 10"),
         "{log}"
     );
+    assert!(
+        run.starts_with(&format!(
+            "run --pipeline --timeout 60m --idle 20m --kick watchdog --role watchdog --owned --key {key} --join homelab "
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("Preflight snapshot"), "{log}");
     assert!(log.contains("PR #2") && !log.contains("PR #7"), "{log}");
     let wake: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("wake.json")).unwrap()).unwrap();
@@ -405,4 +419,54 @@ fn status_and_pass_exit_cleanly_on_closed_stdout_pipe() {
         d.join("state").join("state.json").exists(),
         "pass with closed stdout did not save state.json"
     );
+}
+
+#[test]
+fn command_reads_status_through_host_view_and_scrubs_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (state, watch) = (d.join("state"), d.join("steward.json"));
+    fs::create_dir(&state).unwrap();
+    let secret = "ghp_5555555555abcdefghij555555";
+    script(
+        &d.join("proj"),
+        &format!(
+            "echo \"$*\" >>'{log}'\ncase \"$1 $2 $3\" in\n  '_host-view status 10') printf 'Authorization: Bearer {secret}\\nsam-1 running\\n' ;;\n  run*) echo job-1 ;;\nesac\n",
+            log = d.join("proj.log").display()
+        ),
+    );
+    let level = burrow_settings::pipeline::Level::Jobs;
+    burrow_settings::pipeline::seed(&d.join("pipeline.json"), level).unwrap();
+    let config = d.join("config.json");
+    fs::write(
+        &config,
+        json!({
+            "settings": {"overlay": d.join("overlay.json"), "allowed": ["sam/r"], "pipelineRepos": [],
+                         "pipeline": d.join("pipeline.json")},
+            "stateDir": state, "proj": d.join("proj"), "project": "homelab", "jobTimeout": 60, "jobIdle": 20,
+            "sources": {"autoland": {"file": watch, "about": "the PR steward", "look": "look",
+                                     "kick": null, "stale": null}},
+            "kick": "http://127.0.0.1:0/kick", "escalateAfter": 7200, "releasedGrace": 300,
+            "stewardKick": null, "labels": null, "notify": "", "owner": "Sam", "host": "box",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let now = burrow_watchdog::now();
+    fs::write(
+        &watch,
+        json!({"at": now, "items": {"sam/r#7": {"what": "PR #7", "link": null, "phase": "waiting", "since": now - 3.0 * 3600.0, "due": now - 60.0, "kick": null}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let out = watchdog(&config, &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = fs::read_to_string(d.join("proj.log")).unwrap();
+    assert!(log.contains("_host-view status 10\n"), "{log}");
+    assert!(
+        !log.contains(secret),
+        "secret reached proj run argv:\n{log}"
+    );
+    assert!(log.contains("[redacted]"), "{log}");
 }

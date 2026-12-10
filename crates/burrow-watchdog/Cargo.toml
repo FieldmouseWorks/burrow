@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 burrow-github = { path = "../burrow-github" }
 burrow-events = { path = "../burrow-events" }
+burrow-probe = { path = "../burrow-probe" }
 burrow-process = { path = "../burrow-process" }
 burrow-settings = { path = "../burrow-settings" }
 jiff.workspace = true

@@ -44,9 +44,18 @@ pub struct Found<'a> {
     pub cleared: &'a BTreeMap<String, f64>,
 }
 
+/// What a failed unit's key starts with, its name after.
+const UNIT: &str = "unit:";
+
 /// The watch file's key for the failed unit NAME.
 pub fn unit_key(name: &str) -> String {
-    format!("unit:{name}")
+    format!("{UNIT}{name}")
+}
+
+/// The failed unit a watch file's KEY names ([`unit_key`]): None for a key
+/// that names none (a crash's, say).
+pub fn unit_named(key: &str) -> Option<&str> {
+    key.strip_prefix(UNIT).filter(|name| !name.is_empty())
 }
 
 /// The watch file's items for what was FOUND: one a failed unit

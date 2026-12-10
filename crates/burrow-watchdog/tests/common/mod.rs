@@ -4,6 +4,12 @@
 //! whether a notice it was asked to open may still be open, and nothing gets
 //! through while GitHub is down. proj's `usage` says what `usage` holds: ""
 //! for a machine with Claude usage to spare.
+//!
+//! proj's keys are held as its contract has them (`proj run --key KEY
+//! --join`): a start joins the job at work under its key only when it's told
+//! the same, and is refused while that job is at work if it's told
+//! otherwise. The machine's read-only looks (a stall's preflight) say only
+//! what a test gives them.
 
 #![allow(dead_code)]
 
@@ -15,6 +21,7 @@ use std::path::PathBuf;
 use burrow_watchdog::config::{Config, Labels, Source};
 use burrow_watchdog::hold::Condition;
 use burrow_watchdog::ladder::run;
+use burrow_watchdog::preflight::Look;
 use burrow_watchdog::state::{Stall, State, load};
 use burrow_watchdog::world::World;
 use burrow_watchdog::{GRACE, MIN};
@@ -48,6 +55,56 @@ pub struct Fake {
     pub readings: RefCell<HashMap<String, String>>,
     /// Every condition read, by its words.
     pub read: RefCell<Vec<String>>,
+    /// The job each key is held by, and the task it was started with.
+    pub held: RefCell<HashMap<String, (String, String)>>,
+    /// What each read-only look prints, by its words; one not here can't
+    /// be read.
+    pub looks: RefCell<HashMap<String, String>>,
+    /// Every look taken, by its words.
+    pub looked: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    /// What proj says job `id` is: "done" for one a test doesn't name.
+    fn state(&self, id: &str) -> String {
+        self.states
+            .borrow()
+            .get(id)
+            .cloned()
+            .unwrap_or("done".into())
+    }
+
+    /// Whether proj has job `id` at work: queued, running or parked.
+    fn at_work(&self, id: &str) -> bool {
+        matches!(self.state(id).as_str(), "queued" | "running" | "parked")
+    }
+
+    /// `proj run`: under a key, the job at work that holds it if it's told
+    /// the same, refused if it's told otherwise, and a new job otherwise.
+    fn start(&self, args: &[&str], n: usize) -> (bool, String) {
+        let key = args
+            .iter()
+            .position(|a| *a == "--key")
+            .map(|at| args[at + 1].to_owned());
+        let join = args.contains(&"--join");
+        let task = args.last().map(|t| (*t).to_owned()).unwrap_or_default();
+        let mut held = self.held.borrow_mut();
+        if let Some(key) = &key
+            && let Some((job, told)) = held.get(key)
+            && self.at_work(job)
+        {
+            return if join && *told == task {
+                (true, job.clone())
+            } else {
+                (false, String::new())
+            };
+        }
+        let job = format!("job-{n}");
+        if let Some(key) = key {
+            held.insert(key, (job.clone(), task));
+        }
+        (true, job)
+    }
 }
 
 impl World for Fake {
@@ -71,8 +128,17 @@ impl World for Fake {
             "run" if self.refuse.get() => (false, String::new()),
             "run" => {
                 let n = log.iter().filter(|a| a[0] == "run").count();
-                (true, format!("job-{n}"))
+                self.start(args, n)
             }
+            "find" => (
+                true,
+                self.held
+                    .borrow()
+                    .get(args[1])
+                    .map(|(job, _)| job.clone())
+                    .unwrap_or_default(),
+            ),
+            "lifecycle" => (true, self.state(args[1])),
             "withdraw" if self.stuck.get() => (false, String::new()),
             "withdraw" => {
                 let mut states = self.states.borrow_mut();
@@ -86,14 +152,7 @@ impl World for Fake {
                 }
                 (true, said.into())
             }
-            _ => (
-                true,
-                self.states
-                    .borrow()
-                    .get(args[1])
-                    .cloned()
-                    .unwrap_or("done".into()),
-            ),
+            _ => (true, self.state(args[1])),
         }
     }
 
@@ -132,6 +191,11 @@ impl World for Fake {
     fn reading(&self, on: &Condition) -> Option<String> {
         self.read.borrow_mut().push(on.says());
         self.readings.borrow().get(&on.says()).cloned()
+    }
+
+    fn look(&self, at: &Look) -> Option<String> {
+        self.looked.borrow_mut().push(at.says());
+        self.looks.borrow().get(&at.says()).cloned()
     }
 }
 
@@ -288,6 +352,19 @@ impl Machine {
             .readings
             .borrow_mut()
             .insert(on.into(), reading.into());
+    }
+
+    /// What a read-only look, by its words, prints from now on.
+    pub fn looks(&self, at: &Look, prints: &str) {
+        self.world
+            .looks
+            .borrow_mut()
+            .insert(at.says(), prints.into());
+    }
+
+    /// Every look taken, by its words.
+    pub fn looked(&self) -> Vec<String> {
+        self.world.looked.borrow().clone()
     }
 
     pub fn state_of(&self, job: &str, state: &str) {
