@@ -382,3 +382,64 @@ fn pipeline_and_owned_machinery_jobs_never_write_to_repo() {
         );
     }
 }
+
+/// A job a stale session-context cap once stopped, its reports delivered,
+/// is released, then stopped by a real spend cap: that cap's reports go out
+/// afresh, never mistaken for the stale record's.
+#[test]
+fn a_spend_cap_replacing_a_delivered_stale_context_cap_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    let log = logging_notify(&mut cfg, tmp.path());
+    let (gh, gh_state) = write_fake_gh_server(tmp.path());
+    cfg.tools.gh = gh;
+    let to_notifier = cfg.clone();
+    cfg.budgets.report_repo = Some("sam/web".into());
+    for (cfg, id) in [(&to_notifier, "stale-notify"), (&cfg, "stale-repo")] {
+        let (job, snap) = warned(cfg, id, JobSpec::default());
+        record_cap(
+            &job,
+            "1",
+            &snap,
+            BudgetBreach {
+                dimensions: vec![BudgetDimension::SessionContext],
+                summary: "session context 203344 tokens >= ceiling 200000 tokens".into(),
+            },
+        )
+        .unwrap();
+        assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+        assert!(!report::has_pending_reports(&job), "{id}");
+        assert!(!is_capped(&job), "{id}: the stale record no longer holds");
+        let (lines, issues) = (logged(&log).len(), gh_count(&gh_state, "issues.json"));
+
+        cap_job(&job, &snap);
+        let cap = cap_checked(&job).unwrap().expect("the spend cap holds");
+        assert_eq!(cap.breach.dimensions, [BudgetDimension::JobCost], "{id}");
+        assert_eq!(cap.generation, 1, "{id}");
+        let tag = report::cap_tag(id, &cap);
+        assert!(
+            !report::planning_bug_marker(id).contains(&report::planning_bug_marker(&tag))
+                && !report::cap_comment_marker(id).contains(&report::cap_comment_marker(&tag)),
+            "{id}: the stale record's markers must not match the new cap's"
+        );
+        assert!(
+            report::has_pending_reports(&job),
+            "{id}: the new cap is pending"
+        );
+        assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+        assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+        assert!(!report::has_pending_reports(&job), "{id}");
+        if cfg.budgets.report_repo.is_some() {
+            assert_eq!(gh_count(&gh_state, "issues.json"), issues + 1, "{id}");
+            assert_eq!(logged(&log).len(), lines, "{id}");
+        } else {
+            assert_eq!(
+                logged(&log)[lines..],
+                [format!(
+                    "open|--handled|proj-budget-cap-{id}-cap-1|planning: split oversized task from {id} (budget cap)"
+                )],
+                "{id}"
+            );
+        }
+    }
+}
