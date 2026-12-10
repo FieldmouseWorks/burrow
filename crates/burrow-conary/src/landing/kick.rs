@@ -69,10 +69,11 @@ enum Gate {
     BelowLayer,
     MachinePaused(String),
     RepoSkipped(String),
+    RepoBusy(String),
 }
 
 enum CnError {
-    LockBusy(Option<i32>),
+    LockBusy,
     Other(String),
 }
 
@@ -195,7 +196,7 @@ fn run_repo_inner(
                 "conary-flow machine is paused ({reason})"
             )));
         }
-        Gate::RepoSkipped(reason) => return Ok(Outcome::Skipped(reason)),
+        Gate::RepoSkipped(reason) | Gate::RepoBusy(reason) => return Ok(Outcome::Skipped(reason)),
     }
 
     let mut remaining_wait = lock_wait;
@@ -207,7 +208,7 @@ fn run_repo_inner(
                 "conary-flow machine is paused ({reason})"
             )));
         }
-        Gate::RepoSkipped(reason) => return Ok(Outcome::Skipped(reason)),
+        Gate::RepoSkipped(reason) | Gate::RepoBusy(reason) => return Ok(Outcome::Skipped(reason)),
     }
 
     // Refresh watch projections only after `cn flow kick` succeeds so a failed
@@ -230,7 +231,7 @@ fn run_all_inner(
                 "conary-flow machine is paused ({reason})"
             )));
         }
-        Some(Gate::Open | Gate::RepoSkipped(_)) | None => {}
+        Some(Gate::Open | Gate::RepoSkipped(_) | Gate::RepoBusy(_)) | None => {}
     }
 
     let settings: burrow_settings::Config = crate::landing::read_json(&cfg.watch.settings)?;
@@ -242,6 +243,7 @@ fn run_all_inner(
 
     let mut remaining_wait = lock_wait;
     let mut kicked = 0usize;
+    let mut busy_reasons = Vec::new();
     let mut errors = Vec::new();
     let mut global_stop = None;
     for (repo_key, holding) in &record.repos {
@@ -262,7 +264,7 @@ fn run_all_inner(
                 global_stop = Some(gate);
                 break;
             }
-            Ok(Gate::RepoSkipped(_)) => continue,
+            Ok(Gate::RepoSkipped(_) | Gate::RepoBusy(_)) => continue,
             Err(e) => {
                 errors.push(e);
                 return Err(errors.join("; "));
@@ -276,6 +278,10 @@ fn run_all_inner(
                 break;
             }
             Ok(Gate::RepoSkipped(_)) => continue,
+            Ok(Gate::RepoBusy(reason)) => {
+                busy_reasons.push(reason);
+                continue;
+            }
             Err(e) => errors.push(format!("{repo_canon}: {e}")),
         }
     }
@@ -286,21 +292,34 @@ fn run_all_inner(
     match global_stop {
         Some(Gate::BelowLayer) => return Ok(Outcome::BelowLayer),
         Some(Gate::MachinePaused(reason)) => {
-            watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+            if busy_reasons.is_empty() {
+                watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+            }
             return Ok(Outcome::Skipped(format!(
                 "conary-flow machine is paused ({reason})"
             )));
         }
-        Some(Gate::Open | Gate::RepoSkipped(_)) | None => {}
+        Some(Gate::Open | Gate::RepoSkipped(_) | Gate::RepoBusy(_)) | None => {}
     }
-    watch::run(&cfg.watch).map_err(|e| e.to_string())?;
-    if kicked == 0 {
+    // Never advance `watch.at` when any repo's flow lock was held past the
+    // wait bound, so a wedged pass cannot mask stale-source monitoring.
+    if busy_reasons.is_empty() {
+        watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+    }
+    if kicked > 0 {
+        Ok(Outcome::Kicked)
+    } else if !busy_reasons.is_empty() {
+        Ok(Outcome::Skipped(busy_reasons.join("; ")))
+    } else {
         Ok(Outcome::Skipped(
             "no active unpaused conaryd-held repos to kick".into(),
         ))
-    } else {
-        Ok(Outcome::Kicked)
     }
+}
+
+enum LockWait {
+    Acquired,
+    Busy(String),
 }
 
 fn kick_repo_with_retry(
@@ -311,7 +330,9 @@ fn kick_repo_with_retry(
 ) -> Result<Gate, String> {
     let mut retries = 0usize;
     loop {
-        wait_for_repo_lock(&cfg.watch.data, repo, remaining_wait)?;
+        if let LockWait::Busy(reason) = wait_for_repo_lock(&cfg.watch.data, repo, remaining_wait)? {
+            return Ok(Gate::RepoBusy(reason));
+        }
         match check_repo_gates(cfg, repo)? {
             Gate::Open => {}
             closed => return Ok(closed),
@@ -320,13 +341,12 @@ fn kick_repo_with_retry(
         match runner(&cfg.cn, &args) {
             Ok(()) => return Ok(Gate::Open),
             Err(CnError::Other(e)) => return Err(e),
-            Err(CnError::LockBusy(code)) => {
+            Err(CnError::LockBusy) => {
                 if retries >= MAX_LOCK_RACE_RETRIES || remaining_wait.is_zero() {
-                    return Err(format!(
-                        "{}: cn flow kick exited with {} ({SPECIFIC_LOCK_BUSY_MSG})",
+                    return Ok(Gate::RepoBusy(format!(
+                        "{}: flow lock is still held by an active pass",
                         repo.canonical(),
-                        code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
-                    ));
+                    )));
                 }
                 let backoff = LOCK_RACE_BACKOFF_BASE
                     .saturating_mul(1u32 << retries)
@@ -344,7 +364,7 @@ fn wait_for_repo_lock(
     data: &Path,
     repo: &Repo,
     remaining_wait: &mut Duration,
-) -> Result<(), String> {
+) -> Result<LockWait, String> {
     let lock_path = data.join("flow").join(repo.canonical()).join("lock");
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -352,7 +372,7 @@ fn wait_for_repo_lock(
         .open(&lock_path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LockWait::Acquired),
         Err(e) => return Err(format!("{}: {e}", lock_path.display())),
     };
 
@@ -362,13 +382,13 @@ fn wait_for_repo_lock(
     match res {
         Ok(()) => {
             let _ = file.unlock();
-            Ok(())
+            Ok(LockWait::Acquired)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(format!(
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(LockWait::Busy(format!(
             "{}: flow lock {} is still held",
             repo.canonical(),
             lock_path.display()
-        )),
+        ))),
         Err(e) => Err(format!("{}: {e}", lock_path.display())),
     }
 }
@@ -408,7 +428,7 @@ fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CnError> {
     } else if status.code().is_some_and(|c| c != 0)
         && String::from_utf8_lossy(&captured).contains(SPECIFIC_LOCK_BUSY_MSG)
     {
-        Err(CnError::LockBusy(status.code()))
+        Err(CnError::LockBusy)
     } else {
         Err(CnError::Other(format!(
             "cn flow kick exited with {}",
