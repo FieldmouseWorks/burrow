@@ -73,6 +73,8 @@ impl Machine {
             "notify": stand_ins().join("notify"),
             "wake": dir.path().join("wake.json"),
             "dryRun": dry_run,
+            "labels": [],
+            "retiredLabels": [],
         });
         fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         Machine { dir }

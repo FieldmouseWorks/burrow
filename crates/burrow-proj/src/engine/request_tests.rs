@@ -123,7 +123,7 @@ fn a_jobs_own_writes_never_change_what_it_runs_as() {
         Some("claude")
     );
     assert_eq!(
-        crate::retry::Identity::load(&job, "2")
+        crate::turn::identity::Identity::load(&job, "2")
             .unwrap()
             .unwrap()
             .choice

@@ -27,6 +27,8 @@ pub const PRIOR_AWAIT_FILE: &str = "budget-prior-await";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BudgetDimension {
+    /// Never tripped now: no engine's context window is cut off. Kept so
+    /// warning and cap records written before that still read.
     SessionContext,
     TurnCost,
     JobCost,
@@ -34,6 +36,12 @@ pub enum BudgetDimension {
 }
 
 impl BudgetDimension {
+    /// Whether a recorded breach of this dimension still stops a job. Only
+    /// the dropped session-context ceiling no longer does.
+    pub fn holds(self) -> bool {
+        self != Self::SessionContext
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SessionContext => "session context",
@@ -47,7 +55,9 @@ impl BudgetDimension {
 /// Snapshot of configured ceilings at the moment a warning or cap fired.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CeilingsSnapshot {
-    pub session_context_tokens: u64,
+    /// Only in records written while a context ceiling was still enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_context_tokens: Option<u64>,
     pub turn_cost_usd: f64,
     pub job_cost_usd: f64,
     pub unavailable_telemetry: UnavailableTelemetry,
@@ -56,7 +66,7 @@ pub struct CeilingsSnapshot {
 impl From<&Budgets> for CeilingsSnapshot {
     fn from(b: &Budgets) -> Self {
         Self {
-            session_context_tokens: b.session_context_tokens,
+            session_context_tokens: None,
             turn_cost_usd: b.turn_cost_usd,
             job_cost_usd: b.job_cost_usd,
             unavailable_telemetry: b.unavailable_telemetry,
@@ -170,6 +180,23 @@ pub struct BudgetCap {
     pub usage: UsageSummary,
     pub ceilings: CeilingsSnapshot,
     pub preserved: PreservedContext,
+    /// 0 for a job's first cap; one more than the record a cap replaced when
+    /// that record no longer held, so its reports are told apart from the
+    /// stale record's (see [`DeliveryState::track_cap`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl BudgetCap {
+    /// Whether this record still caps its job: a record whose only breach is
+    /// the dropped session-context ceiling stays history, not a cap.
+    pub fn holds(&self) -> bool {
+        self.breach.dimensions.iter().any(|d| d.holds())
+    }
 }
 
 /// Durable notification delivery state for warnings and cap reports.
@@ -197,15 +224,31 @@ pub struct DeliveryState {
     pub standalone_warning_delivered: bool,
     #[serde(default)]
     pub standalone_cap_delivered: bool,
+    /// The [`BudgetCap::generation`] the cap fields above describe.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cap_generation: u32,
+}
+
+impl DeliveryState {
+    /// Point the cap fields at `cap`: a cap that replaced a stale record
+    /// starts its delivery afresh, warning fields kept.
+    pub fn track_cap(&mut self, cap: &BudgetCap) {
+        if self.cap_generation != cap.generation {
+            *self = Self {
+                warning_attempted: self.warning_attempted,
+                warning_delivered: self.warning_delivered,
+                standalone_warning_delivered: self.standalone_warning_delivered,
+                cap_generation: cap.generation,
+                ..Self::default()
+            };
+        }
+    }
 }
 
 /// Evaluate which dimensions strictly passed half their configured ceiling.
+/// Session context occupancy is telemetry only, never a ceiling.
 pub fn half_crossed_dimensions(snap: &JobSnapshot, budgets: &Budgets) -> Vec<BudgetDimension> {
     let mut dims = Vec::new();
-    let ctx = snap.current_session_context.max(snap.peak_session_context);
-    if ctx > budgets.session_context_tokens / 2 {
-        dims.push(BudgetDimension::SessionContext);
-    }
     if snap.last_turn_cost.effective_usd() > budgets.turn_cost_usd / 2.0 {
         dims.push(BudgetDimension::TurnCost);
     }
@@ -216,19 +259,11 @@ pub fn half_crossed_dimensions(snap: &JobSnapshot, budgets: &Budgets) -> Vec<Bud
 }
 
 /// Evaluate whether `snap` crossed any configured budget ceiling (or triggered
-/// fail-closed unavailable telemetry policy).
+/// fail-closed unavailable telemetry policy). Session context occupancy never
+/// stops a job: each engine compacts and continues within its own window.
 pub fn evaluate_breach(snap: &JobSnapshot, budgets: &Budgets) -> Option<BudgetBreach> {
     let mut dims = Vec::new();
     let mut parts = Vec::new();
-
-    let ctx = snap.current_session_context.max(snap.peak_session_context);
-    if ctx >= budgets.session_context_tokens {
-        dims.push(BudgetDimension::SessionContext);
-        parts.push(format!(
-            "session context {ctx} tokens >= ceiling {} tokens",
-            budgets.session_context_tokens
-        ));
-    }
 
     let turn_usd = snap.last_turn_cost.effective_usd();
     if turn_usd >= budgets.turn_cost_usd {
@@ -266,8 +301,14 @@ pub fn evaluate_breach(snap: &JobSnapshot, budgets: &Budgets) -> Option<BudgetBr
     })
 }
 
-/// Check whether `job` has a durable budget cap record (fail-closed if unreadable).
+/// Check whether `job` has a durable budget cap record that still holds
+/// (fail-closed if unreadable). See [`BudgetCap::holds`].
 pub fn cap_checked(job: &Job) -> Result<Option<BudgetCap>, String> {
+    Ok(read_cap(job)?.filter(BudgetCap::holds))
+}
+
+/// Read `job`'s `budget-cap` record as written, whether or not it still holds.
+fn read_cap(job: &Job) -> Result<Option<BudgetCap>, String> {
     let path = crate::ask::host_path(job, CAP_FILE);
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<BudgetCap>(&bytes)
@@ -278,9 +319,12 @@ pub fn cap_checked(job: &Job) -> Result<Option<BudgetCap>, String> {
     }
 }
 
-/// True if `outcome` text records a budget-cap stop.
+/// True if `outcome` text records a budget-cap stop that still holds: it
+/// starts with `"budget cap exceeded"` and names more than the dropped
+/// session-context ceiling.
 pub fn is_capped_outcome(outcome: &str) -> bool {
     outcome.starts_with("budget cap exceeded")
+        && !outcome_names_only_session_context(outcome.as_bytes())
 }
 
 pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
@@ -293,23 +337,47 @@ pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     )
 }
 
-/// O(1) check whether `job` is stopped by a budget cap: true when host-owned
-/// `budget-cap` is present or cannot be read (fail-closed), or when the latest
-/// turn's outcome records a budget-cap stop. Unlike [`is_capped`], does not
-/// replay JSONL transcripts via [`snapshot_job`].
-pub fn is_capped_record(job: &Job) -> bool {
-    !matches!(cap_checked(job), Ok(None)) || outcome_says_budget_capped(job)
+/// True for an outcome `budget cap exceeded: SUMMARY` whose every breach is
+/// the dropped session-context ceiling, as [`evaluate_breach`] once wrote
+/// them. Any other cap outcome, an unreadable or unpersisted cap included,
+/// still holds.
+fn outcome_names_only_session_context(outcome: &[u8]) -> bool {
+    let Some(summary) = std::str::from_utf8(outcome)
+        .ok()
+        .and_then(|o| o.trim_end().strip_prefix("budget cap exceeded: "))
+    else {
+        return false;
+    };
+    summary
+        .split("; ")
+        .all(|part| part.starts_with("session context ") && part.ends_with(" tokens"))
+}
+
+/// Checked version of [`has_cap_record`]: propagates read/parse errors on
+/// `budget-cap` so strict `Result`-returning readers fail closed.
+pub(crate) fn cap_record_checked(job: &Job) -> Result<bool, String> {
+    Ok(cap_checked(job)?.is_some() || outcome_says_budget_capped(job))
+}
+
+/// True if `job` has a durable cap record that still holds (see
+/// [`BudgetCap::holds`]) or unreadable cap state, or its latest turn outcome
+/// starts with `"budget cap exceeded"` and names more than the dropped
+/// session-context ceiling. Does not replay `<N>.jsonl` transcripts.
+pub(crate) fn has_cap_record(job: &Job) -> bool {
+    cap_record_checked(job).unwrap_or(true)
 }
 
 /// True if `job` is capped, its cap file cannot be read, or its recorded
 /// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
 /// could not be persisted).
 pub fn is_capped(job: &Job) -> bool {
-    is_capped_record(job) || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
+    has_cap_record(job) || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
 }
 
+/// `job`'s cap record as written, for reports; [`cap_checked`] says whether
+/// it still holds.
 pub fn load_cap(job: &Job) -> Option<BudgetCap> {
-    cap_checked(job).ok().flatten()
+    read_cap(job).ok().flatten()
 }
 
 pub fn load_warning(job: &Job) -> Option<BudgetWarning> {
@@ -389,9 +457,15 @@ pub fn record_warning_if_needed(job: &Job, turn: &str, snap: &JobSnapshot) -> Re
 
 /// Construct the latest [`BudgetCap`] record by merging `snap` and `breach`
 /// into any previously recorded cap without discarding prior breaches or
-/// preserved context.
+/// preserved context. A record that no longer holds is replaced, not merged
+/// into.
 pub fn build_cap(job: &Job, turn: &str, snap: &JobSnapshot, breach: BudgetBreach) -> BudgetCap {
-    match load_cap(job) {
+    let (live, generation) = match load_cap(job) {
+        Some(cap) if cap.holds() => (Some(cap), 0),
+        Some(stale) => (None, stale.generation + 1),
+        None => (None, 0),
+    };
+    match live {
         Some(mut existing) => {
             existing.usage = UsageSummary::from(snap);
             for d in breach.dimensions {
@@ -423,6 +497,7 @@ pub fn build_cap(job: &Job, turn: &str, snap: &JobSnapshot, breach: BudgetBreach
             usage: UsageSummary::from(snap),
             ceilings: CeilingsSnapshot::from(&job.cfg.budgets),
             preserved: capture_preserved_context(job, turn),
+            generation,
         },
     }
 }

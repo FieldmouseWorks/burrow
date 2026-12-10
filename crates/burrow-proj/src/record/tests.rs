@@ -526,7 +526,7 @@ fn a_queued_api_turn_waits_on_no_plan_hold() {
         engine: "claude-api".into(),
         ..crate::engine::Choice::default()
     };
-    crate::retry::Identity::capture_choice(&api, "1", &choice).unwrap();
+    crate::turn::identity::Identity::capture_choice(&api, "1", &choice).unwrap();
     let usage_wait = |job: &Job| {
         let r = derive(job);
         assert_eq!(r.stage.to_string(), "queued");
@@ -543,7 +543,7 @@ fn budget_capped_turn_is_not_left_open_or_watched() {
     let j = job(&cfg, "capped");
     fs::write(
         j.turn("1", "outcome"),
-        "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+        "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
     )
     .unwrap();
     let r = derive(&j);
@@ -559,8 +559,8 @@ fn write_budget_cap(j: &Job) {
         "1",
         &snap,
         crate::budget::BudgetBreach {
-            dimensions: vec![crate::budget::BudgetDimension::SessionContext],
-            summary: "session context 200438 tokens >= ceiling 200000 tokens".into(),
+            dimensions: vec![crate::budget::BudgetDimension::JobCost],
+            summary: "lifetime job cost $25.1000 (measured) >= ceiling $25.00".into(),
         },
     );
     crate::budget::state::save_cap(j, &cap).unwrap();
@@ -606,21 +606,31 @@ fn budget_cap_record_and_corrupt_cap_suppress_watching_and_open_classification()
             "outcome-only-undeclared" => {
                 fs::write(
                     j.turn("1", "outcome"),
-                    "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+                    "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
                 )
                 .unwrap();
                 fs::write(j.turn("1", "end"), "undeclared\n").unwrap();
             }
             _ => unreachable!(),
         }
-        assert!(!left_open(&j).unwrap(), "{mode}: left_open must be false");
+        // An unreadable cap fails strict readers closed with its error.
+        let corrupt = mode.starts_with("corrupt-");
+        if corrupt {
+            assert!(left_open(&j).is_err(), "{mode}: left_open must fail");
+        } else {
+            assert!(!left_open(&j).unwrap(), "{mode}: left_open must be false");
+        }
         let r = derive(&j);
         assert_eq!(r.overdue_at, None, "{mode}: overdue_at must be None");
         assert_eq!(
             r.next, "nothing: budget cap stopped it",
             "{mode}: unexpected next"
         );
-        assert_eq!(r.at_work(), Ok(false), "{mode}: at_work must be false");
+        if corrupt {
+            assert!(r.at_work().is_err(), "{mode}: at_work must fail");
+        } else {
+            assert_eq!(r.at_work(), Ok(false), "{mode}: at_work must be false");
+        }
         assert_eq!(
             crate::waits::project(&cfg, &j, None),
             None,
@@ -642,7 +652,7 @@ fn seed_capped_quota_mode(cfg: &Config, j: &Job, mode: &str, reset_at: i64) {
             crate::budget::save_delivery(j, &ds).unwrap();
             fs::write(
                 j.turn("1", "outcome"),
-                "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+                "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
             )
             .unwrap();
             let dir = j.turn_file("1", TurnFile::GithubRefusals);
@@ -666,7 +676,7 @@ fn seed_capped_quota_mode(cfg: &Config, j: &Job, mode: &str, reset_at: i64) {
         "limit-and-pending" => {
             fs::write(
                 j.turn("1", "outcome"),
-                "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+                "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
             )
             .unwrap();
             fs::write(
@@ -726,16 +736,24 @@ fn budget_capped_job_with_github_quota_state_never_becomes_quota_wait() {
             r.wait
         );
         assert_eq!(r.facts.as_ref().and_then(|f| f.quota_reset), None, "{mode}");
-        assert_eq!(r.at_work(), Ok(false), "{mode}");
+        if mode.starts_with("corrupt-") {
+            // An unreadable cap fails strict readers closed with its error.
+            assert!(r.at_work().is_err(), "{mode}");
+        } else {
+            assert_eq!(r.at_work(), Ok(false), "{mode}");
+        }
         assert_eq!(r.next, "nothing: budget cap stopped it", "{mode}");
         assert_eq!(crate::waits::project(&cfg, &j, None), None, "{mode}");
         assert!(!crate::waits::may_wait(&j), "{mode}");
 
         crate::live::track(&cfg, "capped-gh");
         crate::live::settle(&cfg, "capped-gh", &std::collections::HashSet::new());
-        assert!(
-            !cfg.jobs.join(".live/capped-gh").exists(),
-            "{mode}: job remained in .live"
+        // An unreadable cap is a hold that can't be read: it stays indexed
+        // so a later pass looks again.
+        assert_eq!(
+            cfg.jobs.join(".live/capped-gh").exists(),
+            mode.starts_with("corrupt-"),
+            "{mode}: .live membership"
         );
     }
 }
@@ -851,7 +869,7 @@ fn budget_capped_job_with_resumption_holds_reports_no_holds_and_not_at_work() {
         write_budget_cap(&j);
         fs::write(
             j.turn("1", "outcome"),
-            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+            "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
         )
         .unwrap();
         // Also deliver report so prune doesn't keep it for pending reports.

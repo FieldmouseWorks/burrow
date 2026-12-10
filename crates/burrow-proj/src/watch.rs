@@ -476,7 +476,7 @@ fn book(cfg: &Config, only: &str, retry: &[(String, i64)]) -> Result<(), Fail> {
             continue;
         }
         let turn = job.turns().unwrap_or_default();
-        if crate::record::stopped(&job, &turn) || crate::budget::is_capped_record(&job) {
+        if crate::record::stopped(&job, &turn) || crate::budget::has_cap_record(&job) {
             continue;
         }
         let text = crate::record::await_text(&job).unwrap_or_default();
@@ -568,7 +568,7 @@ mod tests {
         job.set_turns(1).unwrap();
         fs::write(
             job.turn("1", "outcome"),
-            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+            "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
         )
         .unwrap();
         let due = now() + 3600;

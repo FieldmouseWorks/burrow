@@ -29,7 +29,7 @@ impl Facts {
         // quota's or a usage hold's reset), when the next turn couldn't
         // start with it: nothing for a job that awaits nothing, or once
         // another turn has started.
-        f.news = if crate::budget::is_capped_record(job) {
+        f.news = if crate::budget::has_cap_record(job) {
             None
         } else {
             crate::record::await_news(job)

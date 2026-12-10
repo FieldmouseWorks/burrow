@@ -194,10 +194,14 @@ see [README.md](../README.md).
   once no pre-reset turn remains queued.
   Each role's model and effort are live settings
   ([settings](settings.md#engines-models-and-efforts-per-role)).
-  Machine starters always name a role: `flaky`, `dependency-dashboard`,
-  `baseline`, `stuck`, `advisory`, `backup`, `firmware`, `update`,
-  `red-main`, `renovate-sweep`, `watchdog`, `triage`, `planner`, and the
-  flow plugins' own (`plugins.fix.role`, `plugins.judge.role`). Inbox issues use `stuck` when they
+  Machine starters always name a role
+  ([crates/burrow-settings/src/registry.rs](../crates/burrow-settings/src/registry.rs));
+  the flow plugins default theirs (`plugins.fix.role`, `plugins.judge.role`).
+  A job starts only as a known role, registered or declared by the machine's
+  flake (`burrow.settings.extraRoles`, and the inbox's roles below); a run
+  someone starts with no `--role` is `manual`
+  ([settings](settings.md#engines-models-and-efforts-per-role)).
+  Inbox issues use `stuck` when they
   have `inbox.unstickLabel`; other bot issues use `machine-inbox`. Machines map
   their own labels to roles with `burrow.proj.inbox.roles` (for example
   career drift), including machines without an App; the unstick label
@@ -224,7 +228,7 @@ see [README.md](../README.md).
   `jobs` level unless a configured system unit (`burrow.proj.layerUnits`,
   such as `burrow-fix.service`) names a lower layer (`--layer train|proofs|review`,
   never below its own layer): below its layer it parks. Interactive shells and existing
-  proj jobs retain the roleless form for work an agent hands on.
+  proj jobs may still leave out `--role` for work an agent hands on; it runs as `manual`.
   Jobs consume the
   [job capability contract](../crates/burrow-proj/src/engine/capabilities.rs): writable
   project and scratch, job state (`proj await`, `ask`, `done`), host facts (`proj probe`),
@@ -729,7 +733,11 @@ see [README.md](../README.md).
   requests section, [house/prs.md](../house/prs.md), and the shared review
   rules, [house/review.md](../house/review.md), each between its markers in
   AGENTS.md) kept the same as burrow's, as one PR per repo when a block
-  changes. Broken markers, and repos it couldn't get through, go to the owner
+  changes. The same pass keeps each repo's copies of the pipeline's labels
+  (`burrow.house.labels`, from `burrow.autoland.labels`): one that's missing
+  is made and a colour or description that drifted is put back, the repo's
+  own labels are left alone, and `retiredLabels` go once nothing open carries
+  them. Broken markers, and repos it couldn't get through, go to the owner
   through `notify`; a pass GitHub's rate limit holds off is booked again for
   when it lifts, not a failure. See [docs/house-style.md](house-style.md).
 - **`notify`** (`burrow.notify`): `HOST-notify`: what the owner must know, as

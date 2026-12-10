@@ -13,10 +13,12 @@ mod cgroup;
 mod daemon;
 mod dir;
 mod peaks;
+mod splittable;
 
 pub use cgroup::room_and_capacity_from;
 pub use daemon::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use dir::durable_write;
+pub use splittable::SplittableAdmit;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,7 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use dir::{Backend, acquire_flock, current_creds, proc_hides_other_users, read_json_file};
@@ -191,10 +193,7 @@ fn lease_alive(record: &LeaseRecord, my_uid: Option<u32>, hidepid: bool, now: u6
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis() as u64
+    crate::stamp().as_millis() as u64
 }
 
 /// Stable identifier for learned peak lookup, shared across worktrees of the
@@ -493,6 +492,14 @@ pub struct Admit<'a> {
     pub max_wait: Duration,
 }
 
+pub(super) fn acquire_lock_timeout(req: &Admit<'_>) -> Duration {
+    LOCK_TIMEOUT.min(
+        req.max_wait
+            .saturating_sub(req.wait_elapsed)
+            .max(Duration::from_millis(50)),
+    )
+}
+
 impl Pool {
     pub fn machine(kind: &str) -> Self {
         Self::machine_for_key(eval_key(kind))
@@ -598,11 +605,7 @@ impl Pool {
         let start = process_start_ticks(pid).unwrap_or(0);
         let owner_uid = current_creds().map(|c| c.euid);
         let now = now_ms();
-        let lock_timeout = LOCK_TIMEOUT.min(
-            req.max_wait
-                .saturating_sub(req.wait_elapsed)
-                .max(Duration::from_millis(50)),
-        );
+        let lock_timeout = acquire_lock_timeout(req);
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
             let room = (req.room)();
             let Some(expected) = admit_decision(
@@ -620,20 +623,9 @@ impl Pool {
             else {
                 return Ok(None);
             };
-            let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
-            leases.leases.push(LeaseRecord {
-                id: id.clone(),
-                owner_pid: pid,
-                owner_start: start,
-                owner_uid,
-                key: self.key.clone(),
-                expected,
-                actual: 0,
-                created_ms: now,
-                observed_peak: 0,
-                peak_recorded: false,
-            });
-            Ok(Some(id))
+            Ok(Some(
+                self.push_lease(leases, expected, pid, start, owner_uid, now),
+            ))
         })?;
         Ok(acquired.map(|id| LeaseGuard::new(self.clone(), id)))
     }
@@ -662,11 +654,7 @@ impl Pool {
         let start = process_start_ticks(pid).unwrap_or(0);
         let owner_uid = current_creds().map(|c| c.euid);
         let now = now_ms();
-        let lock_timeout = LOCK_TIMEOUT.min(
-            req.max_wait
-                .saturating_sub(req.wait_elapsed)
-                .max(Duration::from_millis(50)),
-        );
+        let lock_timeout = acquire_lock_timeout(req);
         let acquired = self.with_state_timeout(true, lock_timeout, |leases, peaks| {
             let room = (req.room)();
             let Some(expected) = retry_admit_decision(
@@ -683,20 +671,9 @@ impl Pool {
             else {
                 return Ok(None);
             };
-            let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
-            leases.leases.push(LeaseRecord {
-                id: id.clone(),
-                owner_pid: pid,
-                owner_start: start,
-                owner_uid,
-                key: self.key.clone(),
-                expected,
-                actual: 0,
-                created_ms: now,
-                observed_peak: 0,
-                peak_recorded: false,
-            });
-            Ok(Some(id))
+            Ok(Some(
+                self.push_lease(leases, expected, pid, start, owner_uid, now),
+            ))
         })?;
         Ok(acquired.map(|id| LeaseGuard::new(self.clone(), id)))
     }
@@ -799,20 +776,9 @@ impl Pool {
                 Ok(expected) => expected,
                 Err(msg) => return Ok(Err(msg)),
             };
-            let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
-            leases.leases.push(LeaseRecord {
-                id: id.clone(),
-                owner_pid: pid,
-                owner_start: start,
-                owner_uid,
-                key: self.key.clone(),
-                expected,
-                actual: 0,
-                created_ms: now,
-                observed_peak: 0,
-                peak_recorded: false,
-            });
-            Ok(Ok(id))
+            Ok(Ok(
+                self.push_lease(leases, expected, pid, start, owner_uid, now)
+            ))
         });
         match res {
             Ok(Ok(id)) => Ok(LeaseGuard::new(self.clone(), id)),
@@ -882,6 +848,31 @@ impl Pool {
             return;
         }
         self.record_peak(peak);
+    }
+
+    pub(super) fn push_lease(
+        &self,
+        leases: &mut LeaseFile,
+        expected: i128,
+        pid: u32,
+        start: u64,
+        owner_uid: Option<u32>,
+        now: u64,
+    ) -> String {
+        let id = format!("{pid}-{}-{now}", NEXT_SEQ.fetch_add(1, Ordering::Relaxed));
+        leases.leases.push(LeaseRecord {
+            id: id.clone(),
+            owner_pid: pid,
+            owner_start: start,
+            owner_uid,
+            key: self.key.clone(),
+            expected,
+            actual: 0,
+            created_ms: now,
+            observed_peak: 0,
+            peak_recorded: false,
+        });
+        id
     }
 
     fn release(&self, id: &str) {

@@ -22,7 +22,6 @@ pub mod web;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -89,10 +88,7 @@ impl Config {
 
 /// Seconds since the epoch.
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+    burrow_process::stamp().as_secs()
 }
 
 /// N random bytes, from the kernel.

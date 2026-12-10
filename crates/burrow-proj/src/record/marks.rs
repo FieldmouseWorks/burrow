@@ -155,7 +155,7 @@ impl Job<'_> {
     pub(crate) fn retry_pending(&self, n: &str) -> bool {
         transferring(self, n)
             && !stopped(self, n)
-            && !crate::budget::is_capped_record(self)
+            && !crate::budget::has_cap_record(self)
             && !self.retry_completed(n)
     }
 
@@ -394,7 +394,6 @@ pub(crate) fn left_open(job: &Job) -> io::Result<bool> {
     let outcome = text(outcome_checked(job, &n))?;
     let end = text(end_checked(job, &n))?;
     let open = outcome.as_deref() != Some("done") || end.as_deref() == Some("undeclared");
-    Ok(open
-        && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?
-        && !crate::budget::is_capped_record(job))
+    let capped = crate::budget::cap_record_checked(job).map_err(io::Error::other)?;
+    Ok(open && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()? && !capped)
 }

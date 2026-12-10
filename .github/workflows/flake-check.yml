@@ -547,6 +547,11 @@ jobs:
           BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
           CAN_SHARE_COLD: ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && inputs.install-nix && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
           TOOLS: ${{ github.workspace }}/.flake-check/.github/flake-check
           BUILDS: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
           BUILDS_SUBSTITUTER: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL || '' }}
@@ -566,7 +571,15 @@ jobs:
             --drvs-digest-out "$RUNNER_TEMP/drvs.digest"
             --status-out "$RUNNER_TEMP/plan.status"
           )
-          if [ "$CAN_SHARE_COLD" != true ]; then
+          can_share_cold=$CAN_SHARE_COLD
+          if [ "$can_share_cold" = true ] && [ "$EVENT" = pull_request ] && [ "${WORKFLOW_REPOSITORY,,}" = "${REPO,,}" ]; then
+            if [ -z "$WORKFLOW_SHA" ] || [ -z "$DEFAULT_BRANCH" ] \
+                || ! git merge-base --is-ancestor "$WORKFLOW_SHA" "refs/remotes/origin/$DEFAULT_BRANCH^{commit}" 2>/dev/null; then
+              echo "local workflow commit ${WORKFLOW_SHA:-unknown} is not on $DEFAULT_BRANCH: skipping shared cold prebuild"
+              can_share_cold=false
+            fi
+          fi
+          if [ "$can_share_cold" != true ]; then
             plan_args+=(--no-shared-cold)
           fi
           set +e
@@ -648,8 +661,19 @@ jobs:
           CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/keep-build
           BUILDS: ${{ vars.BURROW_BUILDS_URL }}
         run: &builds-write |
-          cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload
-          "$CARGO_TARGET_DIR/release/burrow-keep-upload" "$BUILDS"
+          work=$(mktemp -d "$RUNNER_TEMP/keep-upload.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          repo=$(cd .. && pwd)
+          if command -v nix >/dev/null 2>&1 \
+              && [ -f "$repo/flake.nix" ] \
+              && nix build --extra-experimental-features 'nix-command flakes' --no-update-lock-file --out-link "$work/builds" "$repo#burrow-builds" \
+              && [ -x "$work/builds/bin/burrow-keep-upload" ]; then
+            bin="$work/builds/bin/burrow-keep-upload"
+          else
+            cargo build --release --locked --quiet -p burrow-builds --bin burrow-keep-upload
+            bin="$CARGO_TARGET_DIR/release/burrow-keep-upload"
+          fi
+          "$bin" "$BUILDS"
       - &builds-write-degraded
         name: degraded/builds-write
         if: ${{ always() && steps.builds-write.outcome == 'failure' }}

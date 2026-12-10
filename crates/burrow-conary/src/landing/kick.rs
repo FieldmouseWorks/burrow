@@ -2,14 +2,17 @@
 //! by `burrow-watchdog` (via `burrow-events`), then refreshes the watch and
 //! owner-notice projections immediately.
 //!
-//! Enforces every safety gate before running `cn`:
+//! Enforces every safety gate before running `cn` (and re-checks them after
+//! any lock wait or retry):
 //! - pipeline switch must admit `train` (fail-closed if unreadable);
 //! - landing record must give the repository to `conaryd` (`h.lands(Owner::Conaryd)`);
 //! - settings must allow the repository (not paused);
 //! - `conary-flow` pause files (machine and repository) must be absent and readable.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use burrow_settings::landing::{Owner, Record};
 use burrow_settings::pipeline::{self, Layer};
@@ -18,6 +21,12 @@ use conary_github::events::Runtime;
 use serde::Deserialize;
 
 use crate::landing::watch::{self, WatchConfig};
+
+const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(300);
+const LOCK_RACE_BACKOFF_BASE: Duration = Duration::from_millis(200);
+const MAX_LOCK_RACE_RETRIES: usize = 5;
+const MAX_STDERR_CAPTURE: usize = 16 * 1024;
+const SPECIFIC_LOCK_BUSY_MSG: &str = "lock acquisition failed because the operation would block";
 
 /// Configuration for `burrow-landing kick`.
 #[derive(Clone, Debug, Deserialize)]
@@ -55,35 +64,28 @@ pub enum Outcome {
     Kicked,
 }
 
+enum Gate {
+    Open,
+    BelowLayer,
+    MachinePaused(String),
+    RepoSkipped(String),
+}
+
+enum CnError {
+    LockBusy(Option<i32>),
+    Other(String),
+}
+
 /// Kick `repo` via `cn flow kick`, then refresh watch projections on success.
 pub fn run(cfg: &KickConfig, repo_str: &str) -> Result<Outcome, String> {
-    run_with(cfg, repo_str, run_cn)
+    run_repo_inner(cfg, repo_str, DEFAULT_LOCK_WAIT, run_cn)
 }
 
 /// Kick every active, unpaused `conaryd`-held repository via `cn flow kick`
 /// (used for stale-source recovery), refreshing watch projections only when
 /// every invoked flow pass succeeds.
 pub fn run_all(cfg: &KickConfig) -> Result<Outcome, String> {
-    run_all_with(cfg, run_cn)
-}
-
-fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "cn flow kick exited with {}",
-            status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
-        ))
-    }
+    run_all_inner(cfg, DEFAULT_LOCK_WAIT, run_cn)
 }
 
 /// [`run`] with an injected command runner for deterministic tests.
@@ -92,16 +94,61 @@ pub fn run_with(
     repo_str: &str,
     invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    cfg.validate()?;
+    run_with_wait(cfg, repo_str, DEFAULT_LOCK_WAIT, invoke)
+}
+
+/// [`run_with`] with an explicit bound on waiting for a held repository lock.
+pub fn run_with_wait(
+    cfg: &KickConfig,
+    repo_str: &str,
+    lock_wait: Duration,
+    invoke: impl FnOnce(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    let mut once = Some(invoke);
+    run_repo_inner(cfg, repo_str, lock_wait, move |program, args| {
+        let f = once
+            .take()
+            .ok_or_else(|| CnError::Other("invoke called more than once".into()))?;
+        f(program, args).map_err(CnError::Other)
+    })
+}
+
+/// [`run_all`] with an injected command runner for deterministic tests.
+pub fn run_all_with(
+    cfg: &KickConfig,
+    invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    run_all_with_wait(cfg, DEFAULT_LOCK_WAIT, invoke)
+}
+
+/// [`run_all_with`] with an explicit bound on waiting for held repository locks.
+pub fn run_all_with_wait(
+    cfg: &KickConfig,
+    lock_wait: Duration,
+    mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+) -> Result<Outcome, String> {
+    run_all_inner(cfg, lock_wait, move |program, args| {
+        invoke(program, args).map_err(CnError::Other)
+    })
+}
+
+fn check_global_gates(cfg: &KickConfig) -> Result<Option<Gate>, String> {
     if pipeline::admit(&cfg.pipeline, Layer::Train).is_err() {
-        return Ok(Outcome::BelowLayer);
+        return Ok(Some(Gate::BelowLayer));
     }
+    if let Some(pause) = conary_github::flow::pause::read_machine(&cfg.watch.data)
+        .map_err(|e| format!("machine pause: {e}"))?
+    {
+        return Ok(Some(Gate::MachinePaused(pause.reason)));
+    }
+    Ok(None)
+}
 
-    let repo: Repo = repo_str
-        .parse()
-        .map_err(|e| format!("{repo_str}: not a repository: {e}"))?;
+fn check_repo_gates(cfg: &KickConfig, repo: &Repo) -> Result<Gate, String> {
+    if let Some(closed) = check_global_gates(cfg)? {
+        return Ok(closed);
+    }
     let repo_canon = repo.canonical();
-
     let settings: burrow_settings::Config = crate::landing::read_json(&cfg.watch.settings)?;
     let record_path = settings
         .landing_record
@@ -109,49 +156,81 @@ pub fn run_with(
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let record = Record::read(&record_path)?;
     if !record.holding(&repo_canon).lands(Owner::Conaryd) {
-        return Ok(Outcome::Skipped(format!(
+        return Ok(Gate::RepoSkipped(format!(
             "{repo_canon} is not held by conaryd"
         )));
     }
     let admission = settings.snapshot()?;
-    if let Some(pause) = conary_github::flow::pause::read_machine(&cfg.watch.data)
-        .map_err(|e| format!("machine pause: {e}"))?
-    {
-        return Ok(Outcome::Skipped(format!(
-            "conary-flow machine is paused ({})",
-            pause.reason
-        )));
-    }
     if !admission.repo_allowed(&repo_canon) {
-        return Ok(Outcome::Skipped(format!(
+        return Ok(Gate::RepoSkipped(format!(
             "{repo_canon} is paused in settings"
         )));
     }
-    if let Some(pause) = conary_github::flow::pause::read(&cfg.watch.data, &repo)
+    if let Some(pause) = conary_github::flow::pause::read(&cfg.watch.data, repo)
         .map_err(|e| format!("{repo_canon}: pause: {e}"))?
     {
-        return Ok(Outcome::Skipped(format!(
+        return Ok(Gate::RepoSkipped(format!(
             "{repo_canon} is paused in conary-flow ({})",
             pause.reason
         )));
     }
+    Ok(Gate::Open)
+}
 
-    let args = build_kick_args(cfg, &repo)?;
-    invoke(&cfg.cn, &args)?;
+fn run_repo_inner(
+    cfg: &KickConfig,
+    repo_str: &str,
+    lock_wait: Duration,
+    mut runner: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
+) -> Result<Outcome, String> {
+    cfg.validate()?;
+    let repo: Repo = repo_str
+        .parse()
+        .map_err(|e| format!("{repo_str}: not a repository: {e}"))?;
+    match check_repo_gates(cfg, &repo)? {
+        Gate::Open => {}
+        Gate::BelowLayer => return Ok(Outcome::BelowLayer),
+        Gate::MachinePaused(reason) => {
+            return Ok(Outcome::Skipped(format!(
+                "conary-flow machine is paused ({reason})"
+            )));
+        }
+        Gate::RepoSkipped(reason) => return Ok(Outcome::Skipped(reason)),
+    }
+
+    let mut remaining_wait = lock_wait;
+    match kick_repo_with_retry(cfg, &repo, &mut remaining_wait, &mut runner)? {
+        Gate::Open => {}
+        Gate::BelowLayer => return Ok(Outcome::BelowLayer),
+        Gate::MachinePaused(reason) => {
+            return Ok(Outcome::Skipped(format!(
+                "conary-flow machine is paused ({reason})"
+            )));
+        }
+        Gate::RepoSkipped(reason) => return Ok(Outcome::Skipped(reason)),
+    }
+
     // Refresh watch projections only after `cn flow kick` succeeds so a failed
     // flow pass never advances `watch.at` and masks a stale source.
     watch::run(&cfg.watch).map_err(|e| e.to_string())?;
     Ok(Outcome::Kicked)
 }
 
-/// [`run_all`] with an injected command runner for deterministic tests.
-pub fn run_all_with(
+fn run_all_inner(
     cfg: &KickConfig,
-    mut invoke: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), String>,
+    lock_wait: Duration,
+    mut runner: impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
 ) -> Result<Outcome, String> {
     cfg.validate()?;
-    if pipeline::admit(&cfg.pipeline, Layer::Train).is_err() {
-        return Ok(Outcome::BelowLayer);
+    match check_global_gates(cfg)? {
+        Some(Gate::BelowLayer) => return Ok(Outcome::BelowLayer),
+        Some(Gate::MachinePaused(reason)) => {
+            watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+            return Ok(Outcome::Skipped(format!(
+                "conary-flow machine is paused ({reason})"
+            )));
+        }
+        Some(Gate::Open | Gate::RepoSkipped(_)) | None => {}
     }
 
     let settings: burrow_settings::Config = crate::landing::read_json(&cfg.watch.settings)?;
@@ -160,44 +239,59 @@ pub fn run_all_with(
         .clone()
         .ok_or("burrow-settings keeps no landing record (landingRecord)")?;
     let record = Record::read(&record_path)?;
-    let admission = settings.snapshot()?;
-    if let Some(pause) = conary_github::flow::pause::read_machine(&cfg.watch.data)
-        .map_err(|e| format!("machine pause: {e}"))?
-    {
-        watch::run(&cfg.watch).map_err(|e| e.to_string())?;
-        return Ok(Outcome::Skipped(format!(
-            "conary-flow machine is paused ({})",
-            pause.reason
-        )));
-    }
 
+    let mut remaining_wait = lock_wait;
     let mut kicked = 0usize;
     let mut errors = Vec::new();
+    let mut global_stop = None;
     for (repo_key, holding) in &record.repos {
         if !holding.lands(Owner::Conaryd) {
             continue;
         }
-        let repo: Repo = repo_key
-            .parse()
-            .map_err(|e| format!("{repo_key}: not a repository: {e}"))?;
+        let repo: Repo = match repo_key.parse() {
+            Ok(repo) => repo,
+            Err(e) => {
+                errors.push(format!("{repo_key}: not a repository: {e}"));
+                return Err(errors.join("; "));
+            }
+        };
         let repo_canon = repo.canonical();
-        if !admission.repo_allowed(&repo_canon) {
-            continue;
+        match check_repo_gates(cfg, &repo) {
+            Ok(Gate::Open) => {}
+            Ok(gate @ (Gate::BelowLayer | Gate::MachinePaused(_))) => {
+                global_stop = Some(gate);
+                break;
+            }
+            Ok(Gate::RepoSkipped(_)) => continue,
+            Err(e) => {
+                errors.push(e);
+                return Err(errors.join("; "));
+            }
         }
-        if conary_github::flow::pause::read(&cfg.watch.data, &repo)
-            .map_err(|e| format!("{repo_canon}: pause: {e}"))?
-            .is_some()
-        {
-            continue;
-        }
-        match build_kick_args(cfg, &repo).and_then(|args| invoke(&cfg.cn, &args)) {
-            Ok(()) => kicked += 1,
+
+        match kick_repo_with_retry(cfg, &repo, &mut remaining_wait, &mut runner) {
+            Ok(Gate::Open) => kicked += 1,
+            Ok(gate @ (Gate::BelowLayer | Gate::MachinePaused(_))) => {
+                global_stop = Some(gate);
+                break;
+            }
+            Ok(Gate::RepoSkipped(_)) => continue,
             Err(e) => errors.push(format!("{repo_canon}: {e}")),
         }
     }
 
     if !errors.is_empty() {
         return Err(errors.join("; "));
+    }
+    match global_stop {
+        Some(Gate::BelowLayer) => return Ok(Outcome::BelowLayer),
+        Some(Gate::MachinePaused(reason)) => {
+            watch::run(&cfg.watch).map_err(|e| e.to_string())?;
+            return Ok(Outcome::Skipped(format!(
+                "conary-flow machine is paused ({reason})"
+            )));
+        }
+        Some(Gate::Open | Gate::RepoSkipped(_)) | None => {}
     }
     watch::run(&cfg.watch).map_err(|e| e.to_string())?;
     if kicked == 0 {
@@ -207,6 +301,135 @@ pub fn run_all_with(
     } else {
         Ok(Outcome::Kicked)
     }
+}
+
+fn kick_repo_with_retry(
+    cfg: &KickConfig,
+    repo: &Repo,
+    remaining_wait: &mut Duration,
+    runner: &mut impl FnMut(&Path, &[std::ffi::OsString]) -> Result<(), CnError>,
+) -> Result<Gate, String> {
+    let mut retries = 0usize;
+    loop {
+        wait_for_repo_lock(&cfg.watch.data, repo, remaining_wait)?;
+        match check_repo_gates(cfg, repo)? {
+            Gate::Open => {}
+            closed => return Ok(closed),
+        }
+        let args = build_kick_args(cfg, repo)?;
+        match runner(&cfg.cn, &args) {
+            Ok(()) => return Ok(Gate::Open),
+            Err(CnError::Other(e)) => return Err(e),
+            Err(CnError::LockBusy(code)) => {
+                if retries >= MAX_LOCK_RACE_RETRIES || remaining_wait.is_zero() {
+                    return Err(format!(
+                        "{}: cn flow kick exited with {} ({SPECIFIC_LOCK_BUSY_MSG})",
+                        repo.canonical(),
+                        code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                    ));
+                }
+                let backoff = LOCK_RACE_BACKOFF_BASE
+                    .saturating_mul(1u32 << retries)
+                    .min(*remaining_wait);
+                retries += 1;
+                let sleep_started = Instant::now();
+                std::thread::sleep(backoff);
+                *remaining_wait = remaining_wait.saturating_sub(sleep_started.elapsed());
+            }
+        }
+    }
+}
+
+fn wait_for_repo_lock(
+    data: &Path,
+    repo: &Repo,
+    remaining_wait: &mut Duration,
+) -> Result<(), String> {
+    let lock_path = data.join("flow").join(repo.canonical()).join("lock");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+    };
+
+    let wait_started = Instant::now();
+    let res = burrow_process::lock::lock_exclusive(&file, *remaining_wait);
+    *remaining_wait = remaining_wait.saturating_sub(wait_started.elapsed());
+    match res {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(format!(
+            "{}: flow lock {} is still held",
+            repo.canonical(),
+            lock_path.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", lock_path.display())),
+    }
+}
+
+fn run_cn(program: &Path, args: &[std::ffi::OsString]) -> Result<(), CnError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CnError::Other(format!("{}: {e}", program.display())))?;
+
+    let mut captured = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = [0u8; 4096];
+        let mut sink = std::io::stderr();
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    let _ = sink.write_all(chunk);
+                    let _ = sink.flush();
+                    append_tail(&mut captured, chunk, MAX_STDERR_CAPTURE);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| CnError::Other(format!("{}: {e}", program.display())))?;
+    if status.success() {
+        Ok(())
+    } else if status.code().is_some_and(|c| c != 0)
+        && String::from_utf8_lossy(&captured).contains(SPECIFIC_LOCK_BUSY_MSG)
+    {
+        Err(CnError::LockBusy(status.code()))
+    } else {
+        Err(CnError::Other(format!(
+            "cn flow kick exited with {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        )))
+    }
+}
+
+fn append_tail(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    if chunk.len() >= cap {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - cap..]);
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(cap);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(chunk);
 }
 
 fn build_kick_args(cfg: &KickConfig, repo: &Repo) -> Result<Vec<std::ffi::OsString>, String> {

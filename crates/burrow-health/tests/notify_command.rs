@@ -125,6 +125,7 @@ fn a_notice_opens_is_pending_and_closes() {
     assert_eq!(
         m.read("gh.log").lines().collect::<Vec<_>>(),
         [
+            "api -i -X GET repos/sam/homelab/issues?state=open&labels=updates&per_page=100",
             "api -i -X GET repos/sam/homelab/issues?state=open&per_page=100",
             "api -i -X POST repos/sam/homelab/labels --input -",
             "api -i -X POST repos/sam/homelab/issues --input -",
@@ -169,7 +170,7 @@ fn anyone_else_runs_it_as_the_user() {
         m.read("chown.log"),
         format!("sam: {}\n", m.path("notices").display())
     );
-    assert_eq!(m.read("gh.log").lines().count(), 3);
+    assert_eq!(m.read("gh.log").lines().count(), 4);
     // Asking whether one's pending needs neither.
     fs::remove_file(m.path("runuser.log")).unwrap();
     assert_eq!(
@@ -204,7 +205,7 @@ fn a_notice_github_doesnt_get_goes_to_the_journal_and_fails_nothing() {
     assert!(ran.status.success(), "{ran:?}");
     let journal = m.read("journal");
     assert!(
-        journal.starts_with("-t box-notify -p warning|box-notify open k1: couldn't reach GitHub (GET repos/sam/homelab/issues?state=open&per_page=100: gh: HTTP 401: Bad credentials)"),
+        journal.starts_with("-t box-notify -p warning|box-notify open k1: couldn't reach GitHub (GET repos/sam/homelab/issues?state=open&labels=updates&per_page=100: gh: HTTP 401: Bad credentials)"),
         "{journal}"
     );
     assert_eq!(

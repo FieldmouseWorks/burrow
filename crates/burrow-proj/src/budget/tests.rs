@@ -7,6 +7,8 @@
 //! - Live mid-run ceiling stops BEFORE a later sentinel action executes (both
 //!   Claude-style and Antigravity-style streaming plugins, including descendant
 //!   processes in separate process groups, and human-opened jobs).
+//! - Session context occupancy is telemetry only and never warns or stops a
+//!   job (`tests/context.rs`).
 //! - Half-budget warnings flagged immediately on the day a job starts, both in
 //!   `proj probe usage` and on its issue.
 //! - Capped jobs cannot revive via cutoff recovery, usage retries, retained
@@ -301,6 +303,20 @@ fn accounting_distinguishes_context_from_traffic_and_avoids_double_counting() {
     assert_eq!(incremental.total_tokens, complete.total_tokens);
 }
 
+/// Price `engine`'s unmetered input and cache-read tokens at $100 per million,
+/// so 10,000 of them estimate to $1.00 while a turn still streams.
+fn price_at_100_per_million(cfg: &mut Config, engine: &str) {
+    cfg.budgets.pricing.insert(
+        engine.into(),
+        TokenPricing {
+            input_per_million: 100.0,
+            output_per_million: 0.0,
+            cache_read_per_million: 100.0,
+            cache_write_per_million: 0.0,
+        },
+    );
+}
+
 fn seed_live_job<'a>(cfg: &'a Config, job_id: &'a str, engine: &str) -> (Job<'a>, PathBuf) {
     let job = Job::new(cfg, job_id);
     fs::create_dir_all(&job.dir).unwrap();
@@ -353,20 +369,12 @@ fn seed_live_job<'a>(cfg: &'a Config, job_id: &'a str, engine: &str) -> (Job<'a>
 fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 10_000;
     cfg.budgets.turn_cost_usd = 1.00;
     cfg.budgets.job_cost_usd = 2.00;
-    cfg.budgets.pricing.insert(
-        "antigravity".into(),
-        TokenPricing {
-            input_per_million: 100.0,
-            output_per_million: 0.0,
-            cache_read_per_million: 0.0,
-            cache_write_per_million: 0.0,
-        },
-    );
+    price_at_100_per_million(&mut cfg, "claude");
+    price_at_100_per_million(&mut cfg, "antigravity");
 
-    // 1. Claude-like plugin crosses session context ceiling mid-run BEFORE sentinel.
+    // 1. Claude-like plugin crosses the turn cost ceiling mid-run BEFORE sentinel.
     let claude_sentinel = tmp.path().join("claude-sentinel");
     let claude_plugin = write_streaming_plugin(
         tmp.path(),
@@ -374,7 +382,8 @@ fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
         "claude",
         &[
             json!({"type":"system","subtype":"init","session_id":"s-live-1"}).to_string(),
-            // Step 1: crosses 10k context ceiling (12k tokens) while turn is still running!
+            // Step 1: 12k input + cache-read tokens at $100/1M = $1.20 >= $1.00
+            // turn ceiling while the turn is still running!
             json!({"type":"assistant","session_id":"s-live-1","message":{"id":"m1","usage":{"input_tokens":7000,"output_tokens":50,"cache_read_input_tokens":5000,"cache_creation_input_tokens":0}}}).to_string(),
         ],
         &claude_sentinel,
@@ -391,7 +400,7 @@ fn live_enforcement_stops_both_engines_before_sentinel_and_blocks_revival() {
         "antigravity",
         &[
             json!({"event":"init","conversation_id":"conv-ag-live"}).to_string(),
-            // 15,000 input tokens at $100/1M = $1.50 >= $1.00 turn ceiling (and 15k >= 10k context)!
+            // 15,000 input tokens at $100/1M = $1.50 >= $1.00 turn ceiling!
             json!({"event":"step_update","step_update":{"conversation_id":"conv-ag-live","step_type":"agent_response","usage":{"input_tokens":15000,"output_tokens":100}}}).to_string(),
         ],
         &ag_sentinel,
@@ -493,7 +502,6 @@ fn genuine_uncapped_cutoff_recovery_still_works_while_capped_does_not() {
 fn probe_usage_exposes_per_job_totals_half_warnings_and_pricing_assumptions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 100_000;
     cfg.budgets.turn_cost_usd = 2.00;
     cfg.budgets.job_cost_usd = 10.00;
     cfg.budgets.pricing.insert(
@@ -512,7 +520,8 @@ fn probe_usage_exposes_per_job_totals_half_warnings_and_pricing_assumptions() {
     fs::write(job.path("link"), "https://github.com/sam/web/issues/99\n").unwrap();
     fs::write(job.turn("1", "started"), format!("{now}\n")).unwrap();
     fs::write(job.turn("1", "engine"), "claude").unwrap();
-    // 60k context (> 50% of 100k) and $1.20 turn cost (> 50% of $2.00) on turn 1!
+    // 60k context (telemetry, never a ceiling) and $1.20 turn cost (> 50% of
+    // $2.00) on turn 1!
     let lines = [
         json!({"type":"burrow.run","at":now,"engine":"claude"}).to_string(),
         json!({"type":"assistant","session_id":"s-w1","message":{"id":"m1","usage":{"input_tokens":10000,"output_tokens":50,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0}}}).to_string(),
@@ -541,7 +550,7 @@ fn probe_usage_exposes_per_job_totals_half_warnings_and_pricing_assumptions() {
     assert!(section.contains("context=60000tok"), "{section}");
     assert!(section.contains("measured=$1.2000"), "{section}");
     assert!(
-        section.contains("[BUDGET WARNING: >50% session context, turn cost]"),
+        section.contains("[BUDGET WARNING: >50% turn cost]"),
         "{section}"
     );
     assert!(section.contains("est-job"), "{section}");
@@ -759,7 +768,7 @@ fn standalone_job_without_source_issue_reports_to_configured_destination() {
     burrow_test::executable(
         &notify,
         format!(
-            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" >> '{}'\n",
+            "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> '{}'\n",
             notify_log.display()
         ),
     );
@@ -776,8 +785,8 @@ fn standalone_job_without_source_issue_reports_to_configured_destination() {
         "1",
         &snap,
         BudgetBreach {
-            dimensions: vec![BudgetDimension::SessionContext],
-            summary: "session context 250000 tokens >= ceiling 200000 tokens".into(),
+            dimensions: vec![BudgetDimension::JobCost],
+            summary: "lifetime job cost $25.1000 (measured) >= ceiling $25.00".into(),
         },
     )
     .unwrap();
@@ -787,14 +796,17 @@ fn standalone_job_without_source_issue_reports_to_configured_destination() {
     assert!(report::deliver_standalone(&cfg, &job).unwrap());
     let log = fs::read_to_string(&notify_log).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(log.contains("proj-budget-cap-standalone-local"), "{log}");
+    // --handled: proj has it in hand, so the inbox never sorts it into a job.
+    assert!(
+        log.starts_with("open|--handled|proj-budget-cap-standalone-local|planning: split"),
+        "{log}"
+    );
 }
 
 #[test]
 fn probe_usage_over_bridge_socket_exposes_per_job_totals_and_flags() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 100_000;
     cfg.budgets.turn_cost_usd = 2.00;
     cfg.budgets.job_cost_usd = 10.00;
 
@@ -825,9 +837,9 @@ fn probe_usage_over_bridge_socket_exposes_per_job_totals_and_flags() {
 fn live_monitor_reopens_stream_after_delayed_creation() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 10_000;
     cfg.budgets.turn_cost_usd = 1.00;
     cfg.budgets.job_cost_usd = 5.00;
+    price_at_100_per_million(&mut cfg, "claude-api");
 
     let job = Job::new(&cfg, "delayed-jsonl-job");
     fs::create_dir_all(&job.dir).unwrap();
@@ -842,8 +854,9 @@ fn live_monitor_reopens_stream_after_delayed_creation() {
     assert!(!monitor.capped);
     assert!(load_cap(&job).is_none());
 
-    // Once the engine creates `1.jsonl` and streams usage past a ceiling, a
-    // subsequent `poll()` must reopen the stream and persist the cap.
+    // Once the engine creates `1.jsonl` and streams usage past the turn cost
+    // ceiling (12k tokens at $100/1M = $1.20), a subsequent `poll()` must
+    // reopen the stream and persist the cap.
     let now = crate::now();
     let lines = [
         json!({"type":"burrow.run","at":now,"engine":"claude-api"}).to_string(),
@@ -858,9 +871,7 @@ fn live_monitor_reopens_stream_after_delayed_creation() {
     assert!(monitor.capped);
     let cap = load_cap(&job).expect("durable budget-cap persisted after delayed reopen");
     assert!(
-        cap.breach
-            .dimensions
-            .contains(&BudgetDimension::SessionContext),
+        cap.breach.dimensions == [BudgetDimension::TurnCost],
         "{:?}",
         cap.breach
     );
@@ -870,9 +881,9 @@ fn live_monitor_reopens_stream_after_delayed_creation() {
 fn cap_persist_failure_stops_live_surfaces_error_and_blocks_revival() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 10_000;
     cfg.budgets.turn_cost_usd = 1.00;
     cfg.budgets.job_cost_usd = 2.00;
+    price_at_100_per_million(&mut cfg, "claude");
 
     // Obstruct `budget-cap` with a directory right before emitting the breaching
     // line so `check_before_run` passes and the write failure hits `LiveMonitor::poll()`
@@ -953,7 +964,8 @@ fn cap_persist_failure_stops_live_surfaces_error_and_blocks_revival() {
 fn transient_cap_persist_error_in_live_monitor_recovers_on_finalize_retry() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 10_000;
+    cfg.budgets.turn_cost_usd = 1.00;
+    price_at_100_per_million(&mut cfg, "claude");
     let job = Job::new(&cfg, "persist-transient-job");
     fs::create_dir_all(&job.dir).unwrap();
     job.set_turns(1).unwrap();
@@ -993,17 +1005,18 @@ fn transient_cap_persist_error_in_live_monitor_recovers_on_finalize_retry() {
 }
 
 #[test]
-fn is_capped_record_checks_host_cap_and_outcome_without_jsonl_replay() {
+fn has_cap_record_checks_host_cap_and_outcome_without_jsonl_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
-    cfg.budgets.session_context_tokens = 10_000;
+    cfg.budgets.turn_cost_usd = 1.00;
+    price_at_100_per_million(&mut cfg, "claude");
     let job = Job::new(&cfg, "o1-cap-check");
     fs::create_dir_all(&job.dir).unwrap();
     job.set_turns(1).unwrap();
     fs::write(job.prompt("1"), "Check O(1) cap predicate.\n").unwrap();
 
     // JSONL breach alone without persisted `budget-cap` or capped outcome is NOT
-    // reported by `is_capped_record` (unlike `is_capped`, it does not replay JSONL).
+    // reported by `has_cap_record` (unlike `is_capped`, it does not replay JSONL).
     let now = crate::now();
     fs::write(
         job.turn("1", "jsonl"),
@@ -1014,34 +1027,44 @@ fn is_capped_record_checks_host_cap_and_outcome_without_jsonl_replay() {
         ),
     )
     .unwrap();
-    assert!(!is_capped_record(&job));
+    assert!(!has_cap_record(&job));
     assert!(is_capped(&job));
 
-    // Outcome prefix sets `is_capped_record`.
+    // A cap outcome that names a ceiling still in force sets `has_cap_record`;
+    // one naming only the dropped session-context ceiling does not.
     fs::write(
         job.turn("1", "outcome"),
         "budget cap exceeded: session context 12000 tokens >= ceiling 10000 tokens\n",
     )
     .unwrap();
-    assert!(is_capped_record(&job));
+    assert!(!has_cap_record(&job));
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: turn cost $1.2050 (estimated) >= ceiling $1.00\n",
+    )
+    .unwrap();
+    assert!(has_cap_record(&job));
 
-    // Absent outcome + persisted `budget-cap` sets `is_capped_record`.
+    // Absent outcome + persisted `budget-cap` sets `has_cap_record`.
     fs::remove_file(job.turn("1", "outcome")).unwrap();
-    assert!(!is_capped_record(&job));
+    assert!(!has_cap_record(&job));
     let snap = JobSnapshot::default();
     let cap = state::build_cap(
         &job,
         "1",
         &snap,
         BudgetBreach {
-            dimensions: vec![BudgetDimension::SessionContext],
-            summary: "session context 12000 tokens >= ceiling 10000 tokens".into(),
+            dimensions: vec![BudgetDimension::TurnCost],
+            summary: "turn cost $1.2050 (estimated) >= ceiling $1.00".into(),
         },
     );
     state::save_cap(&job, &cap).unwrap();
-    assert!(is_capped_record(&job));
+    assert!(has_cap_record(&job));
 
     // Corrupt `budget-cap` fails closed.
     fs::write(crate::ask::host_path(&job, state::CAP_FILE), "{corrupt").unwrap();
-    assert!(is_capped_record(&job));
+    assert!(has_cap_record(&job));
 }
+
+mod context;
+mod notices;

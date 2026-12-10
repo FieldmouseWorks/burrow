@@ -2,7 +2,6 @@ use super::{Api, Failed, MAX_RESPONSE_BYTES, Response};
 use serde_json::Value;
 use std::{
     ffi::OsString,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -93,15 +92,8 @@ pub(crate) fn gh_api_within(
     owner: Option<&str>,
     bounds: &Bounds,
 ) -> Result<Response, Failed> {
-    let mut cmd = match gh.via.split_first() {
-        Some((under, args)) => {
-            let mut c = Command::new(under);
-            c.args(args)
-                .arg(gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh")));
-            c
-        }
-        None => Command::new(gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh"))),
-    };
+    let program = gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh"));
+    let mut cmd = burrow_process::prefixed(&gh.via, program);
     cmd.envs(gh.env.iter().cloned());
     cmd.args(["api", "-i", "-X", method, path]);
     if let Some(t) = &gh.token {

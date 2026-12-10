@@ -683,6 +683,30 @@ fn mid_pass_input_mutation_re_reads_and_kicks_once_after_convergence() {
 }
 
 #[test]
+fn input_fingerprint_tracks_sqlite_flow_db_and_wal() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let db = fx.watch_cfg.data.join("flow.db");
+    let wal = fx.watch_cfg.data.join("flow.db-wal");
+
+    fs::write(&db, b"sqlite-v1").unwrap();
+    let base = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+
+    fs::write(&wal, b"wal-frame-1").unwrap();
+    let with_wal = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+    assert_ne!(
+        with_wal, base,
+        "writing flow.db-wal must change input_fingerprint"
+    );
+
+    fs::write(&db, b"sqlite-v2").unwrap();
+    let with_db = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+    assert_ne!(
+        with_db, with_wal,
+        "writing flow.db must change input_fingerprint"
+    );
+}
+
+#[test]
 fn unstabilized_inputs_past_max_passes_return_err_after_kicking_once() {
     let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
     let (port, kicks) = spawn_kick_listener();
@@ -1194,4 +1218,506 @@ fn per_repo_kick_honors_machine_pause_and_fails_closed_when_corrupt() {
     .unwrap();
     assert_eq!(outcome, Outcome::Kicked);
     assert_eq!(called, 1);
+}
+
+#[test]
+fn kick_waits_for_held_repo_flow_lock_before_invoking_cn() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    let repo_dir = fx.repo_dir("sam/app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let lock_path = repo_dir.join("lock");
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = held.unlock();
+        drop(held);
+    });
+
+    let mut called = 0usize;
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_program, _args| {
+        called += 1;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                Ok(())
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                Err("cn: lock acquisition failed because the operation would block".into())
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e.to_string()),
+        }
+    })
+    .unwrap();
+    releaser.join().unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, 1);
+
+    // If the lock stays held past the bound, fail without invoking `cn`.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+    let mut called_when_held = 0usize;
+    let err = crate::landing::kick::run_with_wait(
+        &kick_cfg,
+        "sam/app",
+        std::time::Duration::from_millis(50),
+        |_, _| {
+            called_when_held += 1;
+            Ok(())
+        },
+    )
+    .expect_err("held lock past deadline must fail");
+    let _ = held.unlock();
+    assert!(err.contains("flow lock"), "{err}");
+    assert_eq!(called_when_held, 0);
+}
+
+#[test]
+fn kick_rechecks_safety_gates_after_lock_wait() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    let repo_dir = fx.repo_dir("sam/app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let lock_path = repo_dir.join("lock");
+
+    // Case 1: repo is paused in settings while kick waits on the flow lock.
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+    let settings = fx.settings.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        settings
+            .command(&["pause".into(), "sam/app".into()], "test")
+            .unwrap();
+        let _ = held.unlock();
+        drop(held);
+    });
+    let mut called = 0usize;
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    releaser.join().unwrap();
+    assert!(matches!(outcome, Outcome::Skipped(ref s) if s.contains("paused")));
+    assert_eq!(called, 0);
+
+    // Case 2: pipeline drops below `train` while kick waits on the flow lock.
+    fx.settings
+        .command(&["allow".into(), "sam/app".into()], "test")
+        .unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.lock().unwrap();
+    let pipeline = kick_cfg.pipeline.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        seed(&pipeline, Level::Off).unwrap();
+        let _ = held.unlock();
+        drop(held);
+    });
+    let outcome = crate::landing::kick::run_with(&kick_cfg, "sam/app", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    releaser.join().unwrap();
+    assert_eq!(outcome, Outcome::BelowLayer);
+    assert_eq!(called, 0);
+}
+
+#[test]
+fn kick_all_does_not_starve_later_repos_after_cn_runtime() {
+    let fx = Fixture::new(&["sam/a", "sam/b"], &["sam/a", "sam/b"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/a.json"), "{}").unwrap();
+    fs::write(flow_configs.join("sam/b.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    let b_dir = fx.repo_dir("sam/b");
+    fs::create_dir_all(&b_dir).unwrap();
+    let b_lock = b_dir.join("lock");
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&b_lock)
+        .unwrap();
+    held.lock().unwrap();
+    let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_for_thread = Arc::clone(&released);
+    let releaser = std::thread::spawn(move || {
+        if a_done_rx.recv().is_ok() {
+            // Hold the lock long enough for `sam/b` to pass pre-wait gates and
+            // enter `wait_for_repo_lock`, leaving ample margin within 500ms.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        released_for_thread.store(true, std::sync::atomic::Ordering::Release);
+        let _ = held.unlock();
+        drop(held);
+    });
+
+    // `sam/a` takes 550ms (> lock_wait 500ms), yet `sam/b` still gets its lock wait.
+    let mut called = Vec::new();
+    let mut a_done_tx = Some(a_done_tx);
+    let outcome = crate::landing::kick::run_all_with_wait(
+        &kick_cfg,
+        std::time::Duration::from_millis(500),
+        |_, args| {
+            let repo = args[2].to_string_lossy().into_owned();
+            if repo == "sam/a" {
+                std::thread::sleep(std::time::Duration::from_millis(550));
+                assert!(
+                    !released.load(std::sync::atomic::Ordering::Acquire),
+                    "sam/b/lock must stay held until after sam/a finishes"
+                );
+                if let Some(tx) = a_done_tx.take() {
+                    let _ = tx.send(());
+                }
+            } else if repo == "sam/b" {
+                assert!(
+                    released.load(std::sync::atomic::Ordering::Acquire),
+                    "sam/b must wait for sam/b/lock to be released"
+                );
+            }
+            called.push(repo);
+            Ok(())
+        },
+    )
+    .unwrap();
+    releaser.join().unwrap();
+    assert_eq!(outcome, Outcome::Kicked);
+    assert_eq!(called, vec!["sam/a", "sam/b"]);
+}
+
+fn kick_fixture_with_stale_watch(repos: &[&str], stale_at: f64) -> (Fixture, KickConfig) {
+    let fx = Fixture::new(repos, repos);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    for repo in repos {
+        let path = flow_configs.join(format!("{repo}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{}").unwrap();
+    }
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    fs::create_dir_all(watch_cfg.watch.parent().unwrap()).unwrap();
+    fs::write(
+        &watch_cfg.watch,
+        serde_json::to_vec(&WatchFile {
+            at: stale_at,
+            items: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fx.dir.path().join("cn"),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+    (fx, kick_cfg)
+}
+
+#[test]
+fn kick_all_preserves_errors_when_machine_pauses_before_next_repo_wait() {
+    let stale_at = 1_000_000_000.0;
+    let (_fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/a", "sam/b", "sam/c"], stale_at);
+    let mut called = Vec::new();
+    let err = crate::landing::kick::run_all_with(&kick_cfg, |_, args| {
+        let repo = args[2].to_string_lossy().into_owned();
+        called.push(repo.clone());
+        if repo == "sam/a" {
+            conary_github::flow::pause::pause_machine(
+                &kick_cfg.watch.data,
+                &Pause {
+                    scope: Scope::Machine,
+                    reason: "maintenance".into(),
+                    at: NOW,
+                },
+            )
+            .unwrap();
+            return Err("sam/a failed".into());
+        }
+        Ok(())
+    })
+    .expect_err("prior repo error must not be dropped when machine pauses mid-loop");
+    assert_eq!(err, "sam/a: sam/a failed");
+    assert_eq!(called, vec!["sam/a"]);
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "watch.at must not advance after a failed repo when machine pauses mid-loop"
+    );
+}
+
+#[test]
+fn kick_all_preserves_errors_when_pipeline_drops_before_next_repo_wait() {
+    let stale_at = 1_000_000_000.0;
+    let (_fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/a", "sam/b", "sam/c"], stale_at);
+    let mut called = Vec::new();
+    let err = crate::landing::kick::run_all_with(&kick_cfg, |_, args| {
+        let repo = args[2].to_string_lossy().into_owned();
+        called.push(repo.clone());
+        if repo == "sam/a" {
+            seed(&kick_cfg.pipeline, Level::Off).unwrap();
+            return Err("sam/a failed".into());
+        }
+        Ok(())
+    })
+    .expect_err("prior repo error must not be dropped when pipeline drops mid-loop");
+    assert_eq!(err, "sam/a: sam/a failed");
+    assert_eq!(called, vec!["sam/a"]);
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "watch.at must not advance after a failed repo when pipeline drops mid-loop"
+    );
+}
+
+#[test]
+fn kick_all_preserves_errors_when_machine_pauses_during_next_repo_lock_wait() {
+    let stale_at = 1_000_000_000.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/a", "sam/b", "sam/c"], stale_at);
+    let b_dir = fx.repo_dir("sam/b");
+    fs::create_dir_all(&b_dir).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(b_dir.join("lock"))
+        .unwrap();
+    held.lock().unwrap();
+
+    let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+    let data = kick_cfg.watch.data.clone();
+    let releaser = std::thread::spawn(move || {
+        if a_done_rx.recv().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            conary_github::flow::pause::pause_machine(
+                &data,
+                &Pause {
+                    scope: Scope::Machine,
+                    reason: "maintenance".into(),
+                    at: NOW,
+                },
+            )
+            .unwrap();
+        }
+        let _ = held.unlock();
+        drop(held);
+    });
+
+    let mut called = Vec::new();
+    let mut a_done_tx = Some(a_done_tx);
+    let err = crate::landing::kick::run_all_with(&kick_cfg, |_, args| {
+        let repo = args[2].to_string_lossy().into_owned();
+        called.push(repo.clone());
+        if repo == "sam/a" {
+            if let Some(tx) = a_done_tx.take() {
+                let _ = tx.send(());
+            }
+            return Err("sam/a failed".into());
+        }
+        Ok(())
+    })
+    .expect_err("prior repo error must not be dropped when machine pauses during lock wait");
+    releaser.join().unwrap();
+    assert_eq!(err, "sam/a: sam/a failed");
+    assert_eq!(called, vec!["sam/a"]);
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "watch.at must not advance after a failed repo when machine pauses during lock wait"
+    );
+}
+
+#[test]
+fn kick_all_preserves_errors_when_pipeline_drops_during_next_repo_lock_wait() {
+    let stale_at = 1_000_000_000.0;
+    let (fx, kick_cfg) = kick_fixture_with_stale_watch(&["sam/a", "sam/b", "sam/c"], stale_at);
+    let b_dir = fx.repo_dir("sam/b");
+    fs::create_dir_all(&b_dir).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(b_dir.join("lock"))
+        .unwrap();
+    held.lock().unwrap();
+
+    let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+    let pipeline = kick_cfg.pipeline.clone();
+    let releaser = std::thread::spawn(move || {
+        if a_done_rx.recv().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            seed(&pipeline, Level::Off).unwrap();
+        }
+        let _ = held.unlock();
+        drop(held);
+    });
+
+    let mut called = Vec::new();
+    let mut a_done_tx = Some(a_done_tx);
+    let err = crate::landing::kick::run_all_with(&kick_cfg, |_, args| {
+        let repo = args[2].to_string_lossy().into_owned();
+        called.push(repo.clone());
+        if repo == "sam/a" {
+            if let Some(tx) = a_done_tx.take() {
+                let _ = tx.send(());
+            }
+            return Err("sam/a failed".into());
+        }
+        Ok(())
+    })
+    .expect_err("prior repo error must not be dropped when pipeline drops during lock wait");
+    releaser.join().unwrap();
+    assert_eq!(err, "sam/a: sam/a failed");
+    assert_eq!(called, vec!["sam/a"]);
+    let after: WatchFile =
+        serde_json::from_slice(&fs::read(&kick_cfg.watch.watch).unwrap()).unwrap();
+    assert_eq!(
+        after.at, stale_at,
+        "watch.at must not advance after a failed repo when pipeline drops during lock wait"
+    );
+}
+
+#[test]
+fn kick_run_retries_on_specific_lock_busy_and_handles_non_utf8_stderr() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let flow_configs = fx.dir.path().join("flow-configs");
+    fs::create_dir_all(flow_configs.join("sam")).unwrap();
+    fs::write(flow_configs.join("sam/app.json"), "{}").unwrap();
+    let policy = fx.dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+
+    let count_file = fx.dir.path().join("count");
+    let fake_cn = fx.dir.path().join("cn");
+    burrow_test::executable(
+        &fake_cn,
+        format!(
+            "#!/bin/sh\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n + 1))\necho \"$n\" > \"{c}\"\nif [ \"$n\" -eq 1 ]; then\n  printf '\\377\\376cn: lock acquisition failed because the operation would block\\n' >&2\n  exit 1\nfi\nexit 0\n",
+            c = count_file.display()
+        ),
+    );
+
+    let mut watch_cfg = fx.watch_cfg.clone();
+    watch_cfg.flow_configs = Some(flow_configs);
+    let kick_cfg = KickConfig {
+        watch: watch_cfg,
+        cn: fake_cn.clone(),
+        events: fx.dir.path().join("missing-events.json"),
+        policy,
+        anchor_repo: None,
+        pipeline: fx.settings.pipeline.clone(),
+    };
+    seed(&kick_cfg.pipeline, Level::Train).unwrap();
+
+    assert_eq!(
+        crate::landing::kick::run(&kick_cfg, "sam/app").unwrap(),
+        Outcome::Kicked
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // Unrelated stderr containing "operation would block" must not trigger retries.
+    let count_file2 = fx.dir.path().join("count2");
+    burrow_test::executable(
+        &fake_cn,
+        format!(
+            "#!/bin/sh\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n + 1))\necho \"$n\" > \"{c}\"\necho 'socket: operation would block' >&2\nexit 1\n",
+            c = count_file2.display()
+        ),
+    );
+    let err = crate::landing::kick::run(&kick_cfg, "sam/app")
+        .expect_err("unrelated would-block stderr must fail immediately");
+    assert!(err.contains("exited with 1"), "{err}");
+    assert_eq!(fs::read_to_string(&count_file2).unwrap().trim(), "1");
 }

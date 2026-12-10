@@ -19,6 +19,12 @@ pub struct Config {
     pub projects: PathBuf,
     /// Who decides a major that's held, as the task names them.
     pub owner: String,
+    /// The GitHub users and orgs the sweep covers (`burrow.updates.renovate.owners`),
+    /// when non-empty: clones in `projects` whose owner isn't in this list are
+    /// skipped (for example, upstream checkouts whose owner doesn't have the
+    /// machine's App installed).
+    #[serde(default)]
+    pub owners: Vec<String>,
     /// The autoland steward's own commit status, which isn't CI.
     pub settled: String,
     /// The autoland steward's list of its repos (its repos.json): who
@@ -35,6 +41,11 @@ pub struct Config {
     /// The pipeline switch (modules/pipeline.nix): below `jobs` no pass
     /// (its seal key, `--key`, is the flow's and made at any level).
     pub pipeline: PathBuf,
+    /// burrow-settings' tracked file (burrow.settings.file), read again at
+    /// each repo's pass (admit.rs): a repo whose own setting doesn't let
+    /// its work move (paused, or not on the allow list) gets nothing but
+    /// its security fixes handed over.
+    pub settings: PathBuf,
     /// The flow's configurations (burrow.autoland.flowConfigs), one a repo
     /// (`OWNER/NAME.json`, lowercased): where a repo the landing record
     /// gives conaryd takes its proofs from. None where there's no flow

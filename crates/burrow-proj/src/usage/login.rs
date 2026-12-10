@@ -82,7 +82,7 @@ pub(crate) fn run_of(cfg: &Config, id: &str) -> Run {
     let engine = job
         .turns()
         .and_then(|n| {
-            crate::retry::Identity::load(&job, &n)
+            crate::turn::identity::Identity::load(&job, &n)
                 .ok()
                 .flatten()
                 .map(|i| i.choice.engine)

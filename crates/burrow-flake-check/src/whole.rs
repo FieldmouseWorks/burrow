@@ -14,7 +14,7 @@
 //!   running out of memory, or memory admission / watch in [`memory::guarded`]),
 //!   or whose answer can't be read: every check.
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 /// The Nix function that gives each of `names`' derivation in `system`'s
 /// checks, in order, or null where it has none to give.
 fn apply(system: &str, names: &[String]) -> String {
@@ -33,17 +33,49 @@ fn read(stdout: &[u8], names: usize) -> Option<Vec<Option<String>>> {
     (got.len() == names).then_some(got)
 }
 const WHOLE_BATCH: usize = 16;
-/// Smallest batch size eligible to split in half after a memory-pressure stop:
-/// every resulting sub-batch evaluates at least 2 checks, while smaller chunks
-/// fall back directly to per-check evaluation (`apart`).
+/// Initial bulk batch size on machines with at most 16 GiB effective memory
+/// (such as hosted 16 GiB runners), avoiding repeated 16-check OOM kills
+/// before splitting down to 8 (#1685).
+const SMALL_WHOLE_BATCH: usize = 8;
+const SMALL_MEM_CAP: i128 = 16 << 30;
+/// Smallest batch size eligible to split in half after a memory-pressure stop
+/// or reserve refusal: every resulting sub-batch evaluates at least 2 checks,
+/// while smaller chunks fall back directly to per-check evaluation (`apart`)
+/// or abort remaining bulk batches on reserve refusal.
 const MIN_SPLIT_BATCH: usize = 4;
+/// Brief pause after a memory-pressure kill so kernel page reclaim settles
+/// before starting the smaller retry batch.
+const OOM_RECLAIM_PAUSE: Duration = Duration::from_secs(2);
+
+fn initial_batch_size(capacity: Option<i128>) -> usize {
+    match capacity {
+        Some(cap) if cap > SMALL_MEM_CAP => WHOLE_BATCH,
+        _ => SMALL_WHOLE_BATCH,
+    }
+}
+
+/// Per-batch-size reservation peak key (`whole-16`, `whole-8`, `whole-4`,
+/// `whole-2`) so a high peak from a larger batch never blocks smaller split
+/// batches from admission.
+fn batch_peak_key(len: usize) -> &'static str {
+    match len {
+        0..=2 => "whole-2",
+        3..=4 => "whole-4",
+        5..=8 => "whole-8",
+        _ => "whole-16",
+    }
+}
 
 fn is_memory_stop(msg: &str) -> bool {
     msg.contains("ran short of memory")
 }
 
-fn is_admission_abort(msg: &str) -> bool {
-    msg.contains("reserve") || msg.contains("memory limit is unknown")
+fn is_fatal_admission_abort(msg: &str) -> bool {
+    msg.contains("memory limit is unknown") || msg.contains("reservation state unavailable")
+}
+
+fn is_reserve_refusal(msg: &str) -> bool {
+    msg.contains("reserve") && !is_fatal_admission_abort(msg)
 }
 
 fn print_batch_fallback(total: usize, idx: usize, at: &str, count: usize, why: &str) {
@@ -57,15 +89,13 @@ fn print_batch_fallback(total: usize, idx: usize, at: &str, count: usize, why: &
     }
 }
 
-fn print_batch_split(total: usize, idx: usize, at: &str, left: usize, right: usize) {
+fn print_batch_split(total: usize, idx: usize, at: &str, left: usize, right: usize, why: &str) {
     let count = left + right;
     if total == 1 {
-        println!(
-            "the checks ran short of memory in {at} ({count} checks): splitting into {left} + {right}"
-        );
+        println!("the checks {why} in {at} ({count} checks): splitting into {left} + {right}");
     } else {
         println!(
-            "batch {}/{total} ran short of memory in {at} ({count} checks): splitting into {left} + {right}",
+            "batch {}/{total} {why} in {at} ({count} checks): splitting into {left} + {right}",
             idx + 1
         );
     }
@@ -96,24 +126,37 @@ impl Part {
 
 /// Each of `names`' derivation in the base, then in the negative tree, from
 /// evaluations in one go (`eval(tree, checks, label)`): in batches of at
-/// most [`WHOLE_BATCH`] checks so a single `nix eval` never accumulates all
-/// checks' NixOS evaluations before finishing, a batch stopped for memory
-/// pressure binary-split in half down to [`MIN_SPLIT_BATCH`] before falling
-/// back to `None` (evaluated apart). The negative tree is evaluated in the
-/// runs the base's took ([`Part`]), and not at all in one go if none of the
-/// base's went.
-fn whole_trees(
+/// most `initial_batch` checks (8 on <=16G machines, 16 above) so a single
+/// `nix eval` never accumulates all checks' NixOS evaluations before
+/// finishing, adapting downward after an OOM or reserve split and
+/// binary-splitting down to [`MIN_SPLIT_BATCH`] before falling back to
+/// `None` (evaluated apart). The negative tree is evaluated in the runs the
+/// base's took ([`Part`]), and not at all in one go if none of the base's
+/// went.
+fn whole_trees_with(
     names: &[String],
+    initial_batch: usize,
+    mut on_oom_reclaim: impl FnMut(),
     mut eval: impl FnMut(&str, &[String], &str) -> Result<Output>,
 ) -> [Vec<Option<String>>; 2] {
     let untried = [Part::Untried(names.len())];
-    let (base, base_ok, shape) = eval_chunks_with(names, &untried, WHOLE_BATCH, "base", |c, l| {
-        eval("base", c, l)
-    });
+    let (base, base_ok, shape, adapted_batch) = eval_chunks_with(
+        names,
+        &untried,
+        initial_batch,
+        "base",
+        &mut on_oom_reclaim,
+        |c, l| eval("base", c, l),
+    );
     let negative = if base_ok {
-        eval_chunks_with(names, &shape, WHOLE_BATCH, "negative", |c, l| {
-            eval("negative", c, l)
-        })
+        eval_chunks_with(
+            names,
+            &shape,
+            adapted_batch,
+            "negative",
+            &mut on_oom_reclaim,
+            |c, l| eval("negative", c, l),
+        )
         .0
     } else {
         vec![None; names.len()]
@@ -122,7 +165,7 @@ fn whole_trees(
 }
 
 /// `checks`' derivations in `tree`, in one evaluation under
-/// [`memory::guarded`].
+/// [`memory::guarded_with_key`] using the batch-size peak key.
 fn eval_whole(system: &str, tree: &Path, checks: &[String], label: &str) -> Result<Output> {
     let mut c = cmd(
         "nix",
@@ -138,7 +181,7 @@ fn eval_whole(system: &str, tree: &Path, checks: &[String], label: &str) -> Resu
         ],
     );
     c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, checks)]);
-    memory::guarded(c, label)
+    memory::guarded_with_key(c, label, batch_peak_key(checks.len()))
 }
 
 enum ChunkOutcome {
@@ -164,65 +207,104 @@ impl Got {
     }
     fn left(&mut self, part: Part) {
         self.drvs.extend(std::iter::repeat_n(None, part.len()));
-        self.shape.push(part);
+        if let (Some(Part::Untried(prev)), Part::Untried(n)) = (self.shape.last_mut(), &part) {
+            *prev += n;
+        } else {
+            self.shape.push(part);
+        }
     }
 }
 
-fn eval_chunk(
-    chunk: &[String],
-    (total, idx): (usize, usize),
-    at: &str,
-    got: &mut Got,
-    eval: &mut impl FnMut(&[String], &str) -> Result<Output>,
-) -> ChunkOutcome {
-    let label = if total == 1 {
-        format!("all {} checks' evaluation in {at}", chunk.len())
-    } else {
-        format!(
-            "batch {}/{total} ({} checks) evaluation in {at}",
-            idx + 1,
-            chunk.len()
-        )
-    };
-    match eval(chunk, &label) {
-        Ok(o) if o.status.success() => {
-            if let Some(drvs) = read(&o.stdout, chunk.len()) {
-                got.whole(drvs);
-                return ChunkOutcome::Continue;
-            }
-            print_batch_fallback(total, idx, at, chunk.len(), &o.status.to_string());
-            got.left(Part::Apart(chunk.len()));
-            ChunkOutcome::Continue
+struct ChunkRunner<'a, R, E> {
+    at: &'a str,
+    batch_cap: usize,
+    got: Got,
+    on_oom_reclaim: &'a mut R,
+    eval: E,
+}
+
+impl<R, E> ChunkRunner<'_, R, E>
+where
+    R: FnMut(),
+    E: FnMut(&[String], &str) -> Result<Output>,
+{
+    fn split_chunk(&mut self, chunk: &[String], pos: (usize, usize), why: &str) -> ChunkOutcome {
+        let mid = chunk.len() / 2;
+        self.batch_cap = self.batch_cap.min(mid.max(MIN_SPLIT_BATCH / 2));
+        print_batch_split(pos.0, pos.1, self.at, mid, chunk.len() - mid, why);
+        if matches!(self.eval_chunk(&chunk[..mid], pos), ChunkOutcome::AbortAll) {
+            return ChunkOutcome::AbortAll;
         }
-        Ok(o) => {
-            print_batch_fallback(total, idx, at, chunk.len(), &o.status.to_string());
-            classify::errors(&o.stderr);
-            got.left(Part::Apart(chunk.len()));
-            ChunkOutcome::Continue
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            if is_admission_abort(&msg) {
-                print_batch_fallback(total, idx, at, chunk.len(), &msg);
-                got.left(Part::Untried(chunk.len()));
-                return ChunkOutcome::AbortAll;
+        self.eval_chunk(&chunk[mid..], pos)
+    }
+
+    fn eval_chunk(&mut self, chunk: &[String], (total, idx): (usize, usize)) -> ChunkOutcome {
+        let label = if total == 1 {
+            format!("all {} checks' evaluation in {}", chunk.len(), self.at)
+        } else {
+            format!(
+                "batch {}/{total} ({} checks) evaluation in {}",
+                idx + 1,
+                chunk.len(),
+                self.at
+            )
+        };
+        match (self.eval)(chunk, &label) {
+            Ok(o) if o.status.success() => {
+                if let Some(drvs) = read(&o.stdout, chunk.len()) {
+                    self.got.whole(drvs);
+                    return ChunkOutcome::Continue;
+                }
+                print_batch_fallback(total, idx, self.at, chunk.len(), &o.status.to_string());
+                self.got.left(Part::Apart(chunk.len()));
+                ChunkOutcome::Continue
             }
-            if is_memory_stop(&msg) && chunk.len() >= MIN_SPLIT_BATCH {
-                let mid = chunk.len() / 2;
-                print_batch_split(total, idx, at, mid, chunk.len() - mid);
-                if matches!(
-                    eval_chunk(&chunk[..mid], (total, idx), at, got, eval),
-                    ChunkOutcome::AbortAll
-                ) {
+            Ok(o) => {
+                print_batch_fallback(total, idx, self.at, chunk.len(), &o.status.to_string());
+                classify::errors(&o.stderr);
+                self.got.left(Part::Apart(chunk.len()));
+                ChunkOutcome::Continue
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if is_fatal_admission_abort(&msg) {
+                    print_batch_fallback(total, idx, self.at, chunk.len(), &msg);
+                    self.got.left(Part::Untried(chunk.len()));
                     return ChunkOutcome::AbortAll;
                 }
-                return eval_chunk(&chunk[mid..], (total, idx), at, got, eval);
+                if is_reserve_refusal(&msg) {
+                    if chunk.len() >= MIN_SPLIT_BATCH {
+                        return self.split_chunk(chunk, (total, idx), &msg);
+                    }
+                    print_batch_fallback(total, idx, self.at, chunk.len(), &msg);
+                    self.got.left(Part::Untried(chunk.len()));
+                    return ChunkOutcome::AbortAll;
+                }
+                if is_memory_stop(&msg) {
+                    (self.on_oom_reclaim)();
+                    if chunk.len() >= MIN_SPLIT_BATCH {
+                        return self.split_chunk(chunk, (total, idx), "ran short of memory");
+                    }
+                }
+                print_batch_fallback(total, idx, self.at, chunk.len(), &msg);
+                self.got.left(Part::Apart(chunk.len()));
+                ChunkOutcome::Continue
             }
-            print_batch_fallback(total, idx, at, chunk.len(), &msg);
-            got.left(Part::Apart(chunk.len()));
-            ChunkOutcome::Continue
         }
     }
+}
+
+fn remaining_whole_runs(plan: &[Part], untried_left: usize, batch_size: usize) -> usize {
+    let b = batch_size.max(1);
+    let mut n = untried_left.div_ceil(b);
+    for part in plan {
+        match *part {
+            Part::Whole(_) => n += 1,
+            Part::Apart(_) => {}
+            Part::Untried(m) => n += m.div_ceil(b),
+        }
+    }
+    n
 }
 
 fn eval_chunks_with(
@@ -230,55 +312,73 @@ fn eval_chunks_with(
     plan: &[Part],
     batch_size: usize,
     at: &str,
-    mut eval: impl FnMut(&[String], &str) -> Result<Output>,
-) -> (Vec<Option<String>>, bool, Vec<Part>) {
+    on_oom_reclaim: &mut impl FnMut(),
+    eval: impl FnMut(&[String], &str) -> Result<Output>,
+) -> (Vec<Option<String>>, bool, Vec<Part>, usize) {
     if names.is_empty() {
-        return (Vec::new(), true, Vec::new());
+        return (Vec::new(), true, Vec::new(), batch_size.max(1));
     }
     let started = Instant::now();
     // The plan's runs, each in one go (`true`) or apart; what it hasn't
-    // tried, in batches. One that isn't of these names is none.
+    // tried, in batches sized by `runner.batch_cap` (which adapts downward on
+    // memory stops or reserve splits). One that isn't of these names is none.
     let untried = [Part::Untried(names.len())];
     let plan = if plan.iter().map(Part::len).sum::<usize>() == names.len() {
         plan
     } else {
         &untried
     };
-    let mut runs: Vec<(usize, bool)> = Vec::new();
-    for part in plan {
+    let mut runner = ChunkRunner {
+        at,
+        batch_cap: batch_size.max(1),
+        got: Got::default(),
+        on_oom_reclaim,
+        eval,
+    };
+    let mut idx = 0;
+    let mut aborted = false;
+    for (pi, part) in plan.iter().enumerate() {
+        let tail = &plan[pi + 1..];
         match *part {
-            Part::Whole(n) => runs.push((n, true)),
-            Part::Apart(n) => runs.push((n, false)),
-            Part::Untried(n) => {
-                let mut left = n;
+            Part::Apart(n) => runner.got.left(Part::Apart(n)),
+            Part::Whole(n) => {
+                let from = runner.got.drvs.len();
+                let chunk = &names[from..from + n];
+                let total = idx + 1 + remaining_whole_runs(tail, 0, runner.batch_cap);
+                let outcome = runner.eval_chunk(chunk, (total, idx));
+                idx += 1;
+                if matches!(outcome, ChunkOutcome::AbortAll) {
+                    aborted = true;
+                    break;
+                }
+            }
+            Part::Untried(mut left) => {
                 while left > 0 {
-                    let k = left.min(batch_size.max(1));
-                    runs.push((k, true));
+                    let from = runner.got.drvs.len();
+                    let k = left.min(runner.batch_cap.max(1));
+                    let chunk = &names[from..from + k];
                     left -= k;
+                    let total = idx + 1 + remaining_whole_runs(tail, left, runner.batch_cap);
+                    let outcome = runner.eval_chunk(chunk, (total, idx));
+                    idx += 1;
+                    if matches!(outcome, ChunkOutcome::AbortAll) {
+                        aborted = true;
+                        break;
+                    }
+                }
+                if aborted {
+                    break;
                 }
             }
         }
     }
-    let total = runs.iter().filter(|(_, whole)| *whole).count();
-    let mut got = Got::default();
-    let mut idx = 0;
-    for (n, whole) in runs {
-        let from = got.drvs.len();
-        if !whole {
-            got.left(Part::Apart(n));
-            continue;
-        }
-        let chunk = &names[from..from + n];
-        let outcome = eval_chunk(chunk, (total, idx), at, &mut got, &mut eval);
-        idx += 1;
-        if matches!(outcome, ChunkOutcome::AbortAll) {
-            let rest = names.len() - got.drvs.len();
-            if rest > 0 {
-                got.left(Part::Untried(rest));
-            }
-            break;
+    if aborted {
+        let rest = names.len() - runner.got.drvs.len();
+        if rest > 0 {
+            runner.got.left(Part::Untried(rest));
         }
     }
+    let ChunkRunner { got, batch_cap, .. } = runner;
     if got.any_bulk_ok {
         let apart = got.drvs.iter().filter(|d| d.is_none()).count();
         println!(
@@ -293,7 +393,7 @@ fn eval_chunks_with(
             }
         );
     }
-    (got.drvs, got.any_bulk_ok, got.shape)
+    (got.drvs, got.any_bulk_ok, got.shape, batch_cap)
 }
 /// Every check's evaluation on the base, then every check's on the
 /// negative tree, as the run compares them: each tree in one evaluation,
@@ -307,9 +407,13 @@ pub(super) fn evaluations(
 ) -> Result<Vec<Result<Output>>> {
     let work = &n.work.0;
     let trees = ["base", "negative"];
-    let whole = whole_trees(names, |at, checks, label| {
-        eval_whole(&n.system, &work.join(at), checks, label)
-    });
+    let initial = initial_batch_size(memory::capacity());
+    let whole = whole_trees_with(
+        names,
+        initial,
+        || std::thread::sleep(OOM_RECLAIM_PAUSE),
+        |at, checks, label| eval_whole(&n.system, &work.join(at), checks, label),
+    );
     let tasks: Vec<_> = trees
         .iter()
         .enumerate()
@@ -423,6 +527,13 @@ mod tests {
         }
     }
 
+    fn whole_trees(
+        names: &[String],
+        eval: impl FnMut(&str, &[String], &str) -> Result<Output>,
+    ) -> [Vec<Option<String>>; 2] {
+        whole_trees_with(names, WHOLE_BATCH, || {}, eval)
+    }
+
     /// A tree evaluated with nothing tried yet, as the base is; how it was
     /// evaluated always covers every check, once.
     fn base_with(
@@ -432,7 +543,9 @@ mod tests {
         eval: impl FnMut(&[String], &str) -> Result<Output>,
     ) -> (Vec<Option<String>>, bool) {
         let plan = [Part::Untried(names.len())];
-        let (out, any_ok, shape) = eval_chunks_with(names, &plan, batch_size, at, eval);
+        let mut noop = || {};
+        let (out, any_ok, shape, _) =
+            eval_chunks_with(names, &plan, batch_size, at, &mut noop, eval);
         assert_eq!(
             shape.iter().map(Part::len).sum::<usize>(),
             names.len(),
@@ -445,6 +558,30 @@ mod tests {
         Err(err(format!(
             "{label} was stopped: the job ran short of memory"
         )))
+    }
+
+    #[test]
+    fn initial_batch_size_uses_eight_on_16g_or_less_and_sixteen_above() {
+        const G: i128 = 1 << 30;
+        assert_eq!(initial_batch_size(None), SMALL_WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(8 * G)), SMALL_WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(15 * G + G / 2)), SMALL_WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(16 * G)), SMALL_WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(16 * G + 1)), WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(32 * G)), WHOLE_BATCH);
+        assert_eq!(initial_batch_size(Some(62 * G)), WHOLE_BATCH);
+    }
+
+    #[test]
+    fn batch_peak_key_buckets_into_per_batch_size_keys() {
+        assert_eq!(batch_peak_key(1), "whole-2");
+        assert_eq!(batch_peak_key(2), "whole-2");
+        assert_eq!(batch_peak_key(3), "whole-4");
+        assert_eq!(batch_peak_key(4), "whole-4");
+        assert_eq!(batch_peak_key(5), "whole-8");
+        assert_eq!(batch_peak_key(8), "whole-8");
+        assert_eq!(batch_peak_key(9), "whole-16");
+        assert_eq!(batch_peak_key(16), "whole-16");
     }
 
     /// The negative tree is evaluated in the runs the base took: the base's
@@ -476,8 +613,9 @@ mod tests {
         assert_eq!(base.iter().filter(|d| d.is_none()).count(), 2);
     }
 
-    /// What an admission refusal left untried is tried in one go in the
-    /// negative tree, in batches, as if the base had never got to it.
+    /// What a fatal admission refusal (unknown memory limit) left untried is
+    /// tried in one go in the negative tree, in batches, as if the base had
+    /// never got to it.
     #[test]
     fn what_a_refusal_left_untried_the_next_tree_tries_in_batches() {
         let names: Vec<String> = (0..WHOLE_BATCH * 2 + 8).map(|i| format!("c{i}")).collect();
@@ -485,7 +623,7 @@ mod tests {
         let [base, negative] = whole_trees(&names, |at, c, _| {
             calls.push((at.to_owned(), c.len()));
             if at == "base" && calls.len() > 1 {
-                Err(err("1G free, under 10G reserve"))
+                Err(err("memory limit is unknown (no cgroup)"))
             } else {
                 Ok(ok_drvs(c))
             }
@@ -503,21 +641,23 @@ mod tests {
         );
         assert_eq!(base.iter().filter(|d| d.is_some()).count(), 16);
         assert!(negative.iter().all(Option::is_some));
-        let (_, _, shape) = eval_chunks_with(
+        let mut noop = || {};
+        let (_, _, shape, _) = eval_chunks_with(
             &names,
             &[Part::Untried(names.len())],
             WHOLE_BATCH,
             "base",
+            &mut noop,
             |c, _| {
                 if c[0] == "c0" {
                     Ok(ok_drvs(c))
                 } else {
-                    Err(err("1G free, under 10G reserve"))
+                    Err(err("memory limit is unknown (no cgroup)"))
                 }
             },
         );
         use Part::{Untried, Whole};
-        assert_eq!(shape, [Whole(16), Untried(16), Untried(8)]);
+        assert_eq!(shape, [Whole(16), Untried(24)]);
     }
 
     /// A plan that isn't of these names, as one from another set would be,
@@ -527,10 +667,12 @@ mod tests {
         let names: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
         let mut calls = Vec::new();
         let plan = [Part::Apart(3)];
-        let (out, any_ok, shape) = eval_chunks_with(&names, &plan, 16, "base", |c, _| {
-            calls.push(c.len());
-            Ok(ok_drvs(c))
-        });
+        let mut noop = || {};
+        let (out, any_ok, shape, _) =
+            eval_chunks_with(&names, &plan, 16, "base", &mut noop, |c, _| {
+                calls.push(c.len());
+                Ok(ok_drvs(c))
+            });
         assert!(any_ok && out.iter().all(Option::is_some));
         assert_eq!((calls, shape), (vec![8], vec![Part::Whole(8)]));
     }
@@ -555,6 +697,69 @@ mod tests {
             .map(|i| Some(format!("/nix/store/c{i}.drv")))
             .collect();
         assert_eq!(out, expected);
+    }
+
+    /// After an OOM forces a batch to split, subsequent untried batches start
+    /// at the smaller size rather than repeating OOM thrash on every batch.
+    #[test]
+    fn oom_adapts_subsequent_batch_size_downward() {
+        let names: Vec<String> = (0..24).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let mut pauses = 0usize;
+        let (out, any_ok, shape, adapted) = eval_chunks_with(
+            &names,
+            &[Part::Untried(names.len())],
+            8,
+            "base",
+            &mut || pauses += 1,
+            |chunk, label| {
+                calls.push(chunk.len());
+                if chunk.len() > 4 {
+                    short_of_memory(label)
+                } else {
+                    Ok(ok_drvs(chunk))
+                }
+            },
+        );
+        assert!(any_ok);
+        assert_eq!(adapted, 4);
+        assert_eq!(pauses, 1);
+        // Batch 1 (8) OOMs once -> 4 + 4; remaining 16 checks run directly as 4x4.
+        assert_eq!(calls, [8, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(shape, vec![Part::Whole(4); 6]);
+        assert!(out.iter().all(Option::is_some));
+    }
+
+    /// A reserve refusal on a large chunk (>= MIN_SPLIT_BATCH) splits to a
+    /// smaller batch size rather than aborting all remaining batches in 3ms
+    /// (#1685), without triggering an OOM reclaim pause.
+    #[test]
+    fn reserve_refusal_on_large_chunk_splits_instead_of_aborting_all() {
+        let names: Vec<String> = (0..32).map(|i| format!("c{i}")).collect();
+        let mut calls: Vec<usize> = Vec::new();
+        let mut pauses = 0usize;
+        let (out, any_ok, _, adapted) = eval_chunks_with(
+            &names,
+            &[Part::Untried(names.len())],
+            16,
+            "base",
+            &mut || pauses += 1,
+            |chunk, _| {
+                calls.push(chunk.len());
+                if chunk.len() > 8 {
+                    Err(err("10G free, under 12G reserve"))
+                } else {
+                    Ok(ok_drvs(chunk))
+                }
+            },
+        );
+        assert!(any_ok);
+        assert_eq!(adapted, 8);
+        assert_eq!(pauses, 0, "reserve refusal did not kill a child");
+        // Batch 1 (16) refused -> splits to 8 + 8 and adapts batch size to 8;
+        // remaining 16 checks run directly as 8 + 8.
+        assert_eq!(calls, [16, 8, 8, 8, 8]);
+        assert!(out.iter().all(Option::is_some));
     }
 
     #[test]
@@ -597,8 +802,11 @@ mod tests {
         );
     }
 
+    /// Persistent reserve refusal splits down to < MIN_SPLIT_BATCH and then
+    /// aborts remaining batches cleanly, while fatal admission errors abort
+    /// immediately without splitting.
     #[test]
-    fn reserve_error_aborts_remaining_batches_without_splitting() {
+    fn persistent_reserve_refusal_splits_then_aborts_and_fatal_aborts_immediately() {
         let names: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
         let mut calls: Vec<usize> = Vec::new();
         let (out, any_ok) = base_with(&names, 8, "base", |chunk, _| {
@@ -606,8 +814,22 @@ mod tests {
             Err(err("2G free, under 4G reserve: skipping bulk eval"))
         });
         assert!(!any_ok);
-        assert_eq!(calls, [8]);
+        assert_eq!(calls, [8, 4, 2]);
         assert_eq!(out, vec![None; 16]);
+
+        for fatal in [
+            "batch 1/2: memory limit is unknown (no cgroup)",
+            "batch 1/2: evaluation reservation state unavailable (timeout); cannot verify reserve",
+        ] {
+            let mut fatal_calls: Vec<usize> = Vec::new();
+            let (out, any_ok) = base_with(&names, 8, "base", |chunk, _| {
+                fatal_calls.push(chunk.len());
+                Err(err(fatal))
+            });
+            assert!(!any_ok, "{fatal}");
+            assert_eq!(fatal_calls, [8], "{fatal}");
+            assert_eq!(out, vec![None; 16], "{fatal}");
+        }
     }
 
     #[test]
@@ -655,7 +877,8 @@ mod tests {
             }
         });
         assert!(any_ok);
-        assert_eq!(calls, [8, 4, 4]);
+        // 8 OOM -> 4 (c0..c3 ok), 4 (reserve -> splits to 2 -> reserve -> AbortAll).
+        assert_eq!(calls, [8, 4, 4, 2]);
         assert_eq!(out.len(), 12);
         for (i, slot) in out.iter().enumerate() {
             if i < 4 {
@@ -667,5 +890,11 @@ mod tests {
                 assert!(slot.is_none(), "slot {i} should be None: {slot:?}");
             }
         }
+    }
+
+    #[test]
+    fn oom_reclaim_pause_is_brief_and_non_zero() {
+        assert!(OOM_RECLAIM_PAUSE >= Duration::from_secs(1));
+        assert!(OOM_RECLAIM_PAUSE <= Duration::from_secs(5));
     }
 }

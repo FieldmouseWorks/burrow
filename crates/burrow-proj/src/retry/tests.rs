@@ -1,5 +1,5 @@
 use super::*;
-use crate::{config::tests::example, pick::Class, slot, usage};
+use crate::{config::tests::example, pick::Class, slot, turn::identity::Identity, usage};
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::process::{Child, Command, Stdio};

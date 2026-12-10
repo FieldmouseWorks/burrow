@@ -1013,7 +1013,7 @@ mod tests {
         fs::write(job.prompt("1"), "go").unwrap();
         fs::write(
             job.turn("1", "outcome"),
-            "budget cap exceeded: session context 200438 tokens >= ceiling 200000 tokens\n",
+            "budget cap exceeded: lifetime job cost $25.1000 (measured) >= ceiling $25.00\n",
         )
         .unwrap();
         fs::write(job.turn("1", "end"), "ask\n").unwrap();

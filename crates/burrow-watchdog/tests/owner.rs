@@ -60,11 +60,13 @@ fn owner_notices_emit_once_update_in_place_and_close_on_clear() {
     m.run(T);
     let sent = m.notices();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0][0], "ensure");
-    assert_eq!(sent[0][1], notify_key("conary-flow", key));
-    assert!(sent[0][2].contains("PR #42 in sam/r"), "{:?}", sent[0]);
-    assert!(sent[0][3].contains("Touches CODEOWNERS"), "{:?}", sent[0]);
-    assert!(sent[0][3].contains(marker_v1), "{:?}", sent[0]);
+    // --handled: the watchdog closes it when it clears, so the inbox never
+    // sorts it into a job of its own.
+    assert_eq!(sent[0][..2], ["ensure", "--handled"]);
+    assert_eq!(sent[0][2], notify_key("conary-flow", key));
+    assert!(sent[0][3].contains("PR #42 in sam/r"), "{:?}", sent[0]);
+    assert!(sent[0][4].contains("Touches CODEOWNERS"), "{:?}", sent[0]);
+    assert!(sent[0][4].contains(marker_v1), "{:?}", sent[0]);
     assert_eq!(m.opened(), 1);
     let digest = m.owner_digest();
     assert_eq!(digest.len(), 1, "{digest:?}");
@@ -90,9 +92,9 @@ fn owner_notices_emit_once_update_in_place_and_close_on_clear() {
     m.run(T + 3.0 * RENOTIFY);
     let sent = m.notices();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[1][0], "ensure");
-    assert_eq!(sent[1][1], sent[0][1], "same notify key for same subject");
-    assert!(sent[1][3].contains(marker_v2), "{:?}", sent[1]);
+    assert_eq!(sent[1][..2], ["ensure", "--handled"]);
+    assert_eq!(sent[1][2], sent[0][2], "same notify key for same subject");
+    assert!(sent[1][4].contains(marker_v2), "{:?}", sent[1]);
     assert_eq!(m.opened(), 1);
 
     // Unchanged after update: still idempotent.
@@ -105,7 +107,7 @@ fn owner_notices_emit_once_update_in_place_and_close_on_clear() {
     let sent = m.notices();
     assert_eq!(sent.len(), 3, "{sent:?}");
     assert_eq!(sent[2][0], "close");
-    assert_eq!(sent[2][1], sent[0][1]);
+    assert_eq!(sent[2][1], sent[0][2]);
     assert_eq!(m.opened(), 0);
     assert!(m.owner_digest().is_empty());
     assert!(m.state().owner_notices.is_empty());
@@ -336,8 +338,8 @@ fn notice_recorded_with_notify_disabled_delivers_once_when_notifier_enabled() {
     assert_eq!(wake, None);
     let sent = m.notices();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0][0], "ensure");
-    assert_eq!(sent[0][1], notify_key("conary-flow", key));
+    assert_eq!(sent[0][..2], ["ensure", "--handled"]);
+    assert_eq!(sent[0][2], notify_key("conary-flow", key));
     assert_eq!(m.opened(), 1);
     let tr = &m.state().owner_notices[&id];
     assert_eq!(tr.told, Some(T + 60.0));

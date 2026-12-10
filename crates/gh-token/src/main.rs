@@ -19,7 +19,6 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gh_token::error::Error;
 use gh_token::target::Target;
@@ -250,7 +249,5 @@ fn answer_config(args: &[String]) -> Result<answer::Config, Error> {
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    i64::try_from(burrow_process::stamp().as_secs()).unwrap_or(i64::MAX)
 }

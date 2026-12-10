@@ -76,8 +76,7 @@ pub fn render_jobs_section(cfg: &Config, since: i64, now: i64) -> String {
     }
 
     let mut out = format!(
-        "Per-job totals (ceilings: context={} tokens, turn=${:.2}, job=${:.2}; unavailable-telemetry={}):\n",
-        cfg.budgets.session_context_tokens,
+        "Per-job totals (ceilings: turn=${:.2}, job=${:.2}; unavailable-telemetry={}):\n",
         cfg.budgets.turn_cost_usd,
         cfg.budgets.job_cost_usd,
         cfg.budgets.unavailable_telemetry.as_str(),
@@ -136,7 +135,8 @@ fn format_job_row(
     };
     let ctx = snap.current_session_context.max(snap.peak_session_context);
 
-    let flag = if let Some(c) = cap {
+    // A record that no longer holds is history, not a cap or a warning.
+    let flag = if let Some(c) = cap.filter(|c| c.holds()) {
         format!(" [BUDGET CAPPED: {}]", c.breach.summary)
     } else if let Some(b) = evaluate_breach(snap, &cfg.budgets) {
         format!(" [BUDGET CAPPED: {}]", b.summary)
@@ -144,7 +144,7 @@ fn format_job_row(
         let mut dims = half_crossed_dimensions(snap, &cfg.budgets);
         if let Some(w) = warning {
             for d in &w.dimensions {
-                if !dims.contains(d) {
+                if d.holds() && !dims.contains(d) {
                     dims.push(*d);
                 }
             }

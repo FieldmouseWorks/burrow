@@ -6,19 +6,25 @@
 #
 # - root: the workspace's directory, as a path;
 # - prefix: that directory from the repo's root ("" for the root itself);
-# - packages: the directories of the packages it tests, from root ("" for a
-#   root package);
-# - include: the paths from the repo's root its tests read beside it.
+# - packages: the directories of the packages in the workspace, from root
+#   ("" for a root package);
+# - include: the paths from the repo's root its tests read beside it;
+# - tested: the subset of packages whose tests this check runs (defaults to
+#   packages).
 #
-# A package is all its own (`a/**`, a first tests/ directory included). Any
-# other directory there is the tests' fixtures (`fixtures/**`), but one
-# that holds a package has only its own files (`crates/*`) and its
-# packages, so a new crate beside them isn't run. Neither is anything else
-# new there: the base can't tell a new directory of fixtures from a crate.
-# A root package, or one holding others, has Cargo's own target
-# directories too.
+# A leaf package in `tested` is all its own (`a/**`, a first tests/ directory
+# included). Any directory that holds a package avoids `**`, so a new sibling
+# or nested crate added on a PR stays unclaimed on the base. A tested root
+# package, or a tested package holding nested packages, emits its own direct
+# files (`*`) and Cargo's target directories (`src`, `tests`, `benches`,
+# `examples`), recursing into any target directory that holds a package
+# rather than swallowing it with `**`. Non-target fixture directories (`*` and
+# `fixtures/**`) are emitted only at workspace level (outside any untested
+# package) or inside a package in `tested`, never while walking through an
+# untested enclosing package to reach a nested one. When `tested` selects no
+# package in `packages`, nothing is claimed (`[ ]`).
 # Only builtins: the negative run's tests (crates/burrow-flake-check/tests/workflows) import it.
-{ root, prefix, packages, include }:
+{ root, prefix, packages, include, tested ? packages }:
 let
   inherit (builtins) any attrNames concatMap elem readDir stringLength substring;
   hasPrefix = p: s: substring 0 (stringLength p) s == p;
@@ -26,19 +32,31 @@ let
   escape = builtins.replaceStrings [ "\\" "*" "?" "[" ] [ "\\\\" "\\*" "\\?" "\\[" ];
   join = a: b: if a == "" then b else if b == "" then a else "${a}/${b}";
   at = rel: glob: join (escape (join prefix rel)) glob;
-  holds = rel: rel == "" || any (p: hasPrefix "${rel}/" p) packages;
-  # Cargo's own target directories, a package's whatever they hold.
-  targets = rel: if elem rel packages then [ "src" "tests" "benches" "examples" ] else [ ];
-  walk = rel:
+  holds = rel: any (p: hasPrefix "${rel}/" p) packages;
+  # Cargo's own target directories.
+  targets = [ "src" "tests" "benches" "examples" ];
+  walk = owner: rel:
     let
+      isPkg = elem rel packages;
+      isTested = elem rel tested;
+      thisOwner =
+        if isPkg then (if isTested then "tested" else "untested")
+        else owner;
+      claimed = thisOwner != "untested";
       entries = readDir (if rel == "" then root else root + "/${rel}");
-      own = targets rel;
+      own = if isPkg && isTested then targets else [ ];
+      step = sub:
+        if holds sub then walk thisOwner sub
+        else if elem sub packages then (if elem sub tested then [ (at sub "**") ] else [ ])
+        else if claimed then [ (at sub "**") ]
+        else [ ];
     in
-    [ (at rel "*") ] ++ map (d: at (join rel d) "**") own
+    (if claimed then [ (at rel "*") ] else [ ])
+    ++ concatMap (d: step (join rel d)) own
     ++ concatMap (name:
       let sub = join rel name; in
       if entries.${name} != "directory" || elem name own then [ ]
-      else if holds sub then walk sub
-      else [ (at sub "**") ]) (attrNames entries);
+      else step sub) (attrNames entries);
 in
-walk "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include
+if !(any (p: elem p packages) tested) then [ ]
+else walk null "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include

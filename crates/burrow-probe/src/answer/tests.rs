@@ -851,3 +851,48 @@ fn settings_prints_settings_show() {
     assert_eq!(asked[0].1, ["/etc/tracked.json", "show"].map(String::from));
     assert!(!asked[0].2, "settings runs outside the user manager");
 }
+
+#[test]
+fn usage_keeps_starter_for_manual_role_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jobs = tmp.path().join("jobs");
+    for (name, starter) in [
+        ("hand", Some("operator-session")),
+        ("child", Some("job:parent-1")),
+        ("missing", None),
+    ] {
+        let dir = jobs.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("role"), "manual").unwrap();
+        if let Some(starter) = starter {
+            fs::write(dir.join("starter"), starter).unwrap();
+        }
+        fs::write(dir.join("1.engine"), "codex").unwrap();
+        fs::write(dir.join("1.jsonl"), "{}\n").unwrap();
+        fs::write(dir.join("1.started"), "275").unwrap();
+    }
+    let state = tmp.path().join("state");
+    let mut cfg = config(&state);
+    cfg.jobs = Some(jobs);
+    let fake = Fake::default();
+    let m = Machine {
+        cfg: &cfg,
+        root: "/".into(),
+        now: 400,
+        uid: 1,
+        run: &fake,
+    };
+    let answer = m.answer(&Query::parse("usage @150").unwrap()).unwrap();
+    assert!(
+        answer.contains("role manual; starter=operator-session"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("role manual; starter=job:parent-1"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("role manual; starter=unknown (not recorded)"),
+        "{answer}"
+    );
+}

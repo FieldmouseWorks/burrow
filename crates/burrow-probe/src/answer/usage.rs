@@ -110,16 +110,18 @@ fn job_metadata(dir: &Dir) -> (String, String, String, String) {
     };
     if !inbox.is_empty() {
         kind += &inbox;
-    } else if role.is_empty() {
+    } else if role.is_empty() || burrow_settings::registry::manual(&role) {
         let starter = read(dir, "starter");
-        kind += &format!(
-            "no role; starter={}",
-            if !starter.is_empty() {
-                starter
-            } else {
-                "unknown (not recorded)".into()
-            }
-        );
+        let starter = if !starter.is_empty() {
+            starter
+        } else {
+            "unknown (not recorded)".into()
+        };
+        if role.is_empty() {
+            kind += &format!("no role; starter={starter}");
+        } else {
+            kind += &format!("starter={starter}");
+        }
     }
     (reference, role_key, project, kind)
 }

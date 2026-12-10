@@ -1,20 +1,16 @@
-//! Configurable per-session context, per-turn cost, and lifetime job cost
-//! ceilings, plus host-configured pricing assumptions for unpriced telemetry.
+//! Configurable per-turn and lifetime job USD cost ceilings, plus
+//! host-configured pricing assumptions for unpriced telemetry. No engine's
+//! context window is capped: every model keeps its native window and compacts
+//! and continues on its own; spend bounds runaway work instead.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Default maximum single-request session context occupancy (tokens).
-pub const DEFAULT_SESSION_CONTEXT_TOKENS: u64 = 200_000;
 /// Default maximum USD cost per turn.
 pub const DEFAULT_TURN_COST_USD: f64 = 3.0;
 /// Default maximum lifetime USD cost per job across turns, retries and engines.
 pub const DEFAULT_JOB_COST_USD: f64 = 25.0;
-
-fn default_session_context_tokens() -> u64 {
-    DEFAULT_SESSION_CONTEXT_TOKENS
-}
 
 fn default_turn_cost_usd() -> f64 {
     DEFAULT_TURN_COST_USD
@@ -30,14 +26,14 @@ fn default_job_cost_usd() -> f64 {
 pub enum UnavailableTelemetry {
     /// Apply host-configured `pricing` assumptions to estimate cost (explicitly
     /// labelled as an estimate, never measured money); if no pricing matches,
-    /// record telemetry as unavailable while continuing to enforce token caps.
+    /// record telemetry as unavailable.
     #[default]
     Estimate,
     /// Fail closed: stop the job if a run reports usage without measured cost
     /// (and, when pricing is configured, without a matching estimate).
     Stop,
-    /// Enforce context-token ceilings and flag unavailable cost telemetry in
-    /// reports without applying estimates or stopping on missing USD.
+    /// Flag unavailable cost telemetry in reports without applying estimates
+    /// or stopping on missing USD.
     TokenOnly,
 }
 
@@ -105,13 +101,15 @@ impl TokenPricing {
     }
 }
 
-/// Configurable per-session context, per-turn cost, and lifetime job cost
-/// ceilings enforced for every job (human-opened included).
+/// Configurable per-turn and lifetime job USD cost ceilings enforced for every
+/// job (human-opened included).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Budgets {
-    #[serde(default = "default_session_context_tokens")]
-    pub session_context_tokens: u64,
+    /// Read and never enforced: a `proj.json` written before context-window
+    /// cutoffs were dropped still names one, and must still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_context_tokens: Option<u64>,
     #[serde(default = "default_turn_cost_usd")]
     pub turn_cost_usd: f64,
     #[serde(default = "default_job_cost_usd")]
@@ -131,7 +129,7 @@ pub struct Budgets {
 impl Default for Budgets {
     fn default() -> Self {
         Self {
-            session_context_tokens: DEFAULT_SESSION_CONTEXT_TOKENS,
+            session_context_tokens: None,
             turn_cost_usd: DEFAULT_TURN_COST_USD,
             job_cost_usd: DEFAULT_JOB_COST_USD,
             unavailable_telemetry: UnavailableTelemetry::Estimate,
@@ -143,9 +141,6 @@ impl Default for Budgets {
 
 impl Budgets {
     pub fn validate(&self) -> Result<(), String> {
-        if self.session_context_tokens == 0 {
-            return Err("budgets.sessionContextTokens must be positive".into());
-        }
         if !self.turn_cost_usd.is_finite() || self.turn_cost_usd <= 0.0 {
             return Err("budgets.turnCostUsd must be positive and finite".into());
         }

@@ -26,7 +26,16 @@ let
 in pkgs.testers.runNixOSTest {
   name = "settings-vacate";
   nodes.machine = { config, lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; }) ];
+    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.proj self.nixosModules.cpu ((import ../examples/machine.nix { inherit lib; }) // { nixpkgs={}; boot={}; fileSystems={}; })
+      # The roles its starts run as, which no burrow code does: the machine's
+      # flake declares them, where the option is (the negative tree's base
+      # has none).
+      ({ options, ... }: {
+        config = lib.optionalAttrs (options.burrow.settings ? extraRoles) {
+          burrow.settings.extraRoles = [ "testing" "coding" ];
+        };
+      })
+    ];
     burrow = {
       authors = [ { login = "sam"; id = 1; } ];
       claude.package = engine "claude";

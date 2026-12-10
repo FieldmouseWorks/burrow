@@ -496,5 +496,7 @@ where
     }
 }
 
+pub(crate) mod flags;
+
 #[cfg(test)]
 mod tests;

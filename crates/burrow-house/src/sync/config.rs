@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::exclude::Exclude;
+use super::labels::Label;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -28,6 +29,10 @@ pub struct Config {
     pub wake: PathBuf,
     /// Only say what a pass would do, as `status` does.
     pub dry_run: bool,
+    /// The labels every repo it keeps has as burrow sets them (labels.rs).
+    pub labels: Vec<Label>,
+    /// Labels deleted from each repo once no open issue or PR carries one.
+    pub retired_labels: Vec<String>,
 }
 
 impl Config {
@@ -48,6 +53,8 @@ mod tests {
         let mut config = serde_json::json!({
             "house": "/h", "current": "/c", "lock": "/l", "owners": ["sam"],
             "exclude": ["sam/*"], "notify": "/n", "wake": "/w", "dryRun": false,
+            "labels": [{"name": "hold", "color": "fbca04", "description": "Paused"}],
+            "retiredLabels": ["waiting: reviewer"],
         });
         std::fs::write(&path, config.to_string()).unwrap();
         let read = Config::read(&path).unwrap();
@@ -55,6 +62,19 @@ mod tests {
             (read.owners, read.dry_run),
             (vec!["sam".to_string()], false)
         );
+        assert_eq!(
+            (read.labels[0].name.as_str(), read.retired_labels),
+            ("hold", vec!["waiting: reviewer".to_string()])
+        );
+        // A label with a field it doesn't know is refused, as the config is.
+        config["labels"][0]["colour"] = "fbca04".into();
+        std::fs::write(&path, config.to_string()).unwrap();
+        let e = Config::read(&path).unwrap_err();
+        assert!(e.contains("unknown field `colour`"), "{e}");
+        config["labels"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("colour");
         config["dry_run"] = true.into();
         std::fs::write(&path, config.to_string()).unwrap();
         let e = Config::read(&path).unwrap_err();

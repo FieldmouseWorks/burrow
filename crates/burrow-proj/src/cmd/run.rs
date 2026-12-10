@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::job::Job;
 use crate::pick::demoted;
 use crate::record::JobFile;
-use crate::turn::start;
+use crate::turn::{NotStarted, start, start_if_admitted};
 use crate::{Fail, filled, io_fail, now};
 
 /// A new job's settings: `proj run`'s flags.
@@ -56,6 +56,10 @@ pub struct New {
     /// ended hands the key to the new job. Without it, a key a started job
     /// has is refused, however that job stands.
     pub join: bool,
+    /// Refuse to start or park a new job when policy denies admission: for
+    /// automated sweepers that should leave no parked job or held key behind
+    /// while a repository or pipeline layer is paused or disallowed.
+    pub if_admitted: bool,
     /// Inbox label or explicit per-job engine choice, kept for every turn.
     pub engine: Option<String>,
     /// Explicit per-job model choice, validated against the engine's declared
@@ -64,7 +68,9 @@ pub struct New {
     /// Explicit per-job effort choice, validated against the engine's declared
     /// offers at launch.
     pub effort: Option<String>,
-    /// The kind of work it is, which picks its engine (Config::roles).
+    /// The kind of work it is, which picks its engine (Config::roles): a
+    /// registered role or one this machine's flake declares. The CLI's run
+    /// with no `--role` is `manual`.
     pub role: Option<String>,
     /// The pipeline layer its automated work is in (`--layer`): `jobs`
     /// unless its starter says.
@@ -99,6 +105,7 @@ impl New {
             since,
             key: _,
             join: _,
+            if_admitted: _,
             engine,
             model,
             effort,
@@ -150,6 +157,7 @@ impl New {
 }
 
 mod held_keys;
+mod refused;
 pub use held_keys::find;
 #[cfg(test)]
 use held_keys::key_lock;
@@ -265,6 +273,10 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
                 only_run("--join: the job's own key is kept")?;
                 new.join = true;
             }
+            Some("--if-admitted") => {
+                only_run("--if-admitted")?;
+                new.if_admitted = true;
+            }
             Some("--app") => {
                 only_run("--app: the job's own is kept")?;
                 let a = value
@@ -371,7 +383,7 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
         }
         id.to_owned()
     } else {
-        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--role NAME] [--layer LAYER] PROJECT \"task\"";
+        let usage = "usage: proj run [--vm] [--first] [--pipeline] [--unstick] [--timeout DUR] [--idle DUR] [--kick NAME]... [--owned] [--link URL] [--app NAME] [--since TIME] [--key KEY [--join]] [--if-admitted] [--role NAME] [--layer LAYER] PROJECT \"task\"";
         let p = arg(args, i, usage)?;
         arg(args, i + 1, usage)?;
         if new.join && new.key.is_none() {
@@ -382,6 +394,9 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
         }
         super::starter::check(&new)?;
         super::starter::check_layer(cfg, new.layer)?;
+        // Started by hand with no --role: the registry's manual role.
+        new.role
+            .get_or_insert_with(|| burrow_settings::registry::MANUAL.to_owned());
         start_job(cfg, &new, p, &args[i + 1])?
     };
     put(&format!("{id}\n"));
@@ -389,8 +404,20 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 }
 
 /// A new job in the project, its first turn started with the task: its id.
-#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
+    start_job_with(cfg, new, p, task, "agent")
+}
+
+/// [`start_job`], its sandboxes made and removed with `agent` (the
+/// controller), which a test gives as its own.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+fn start_job_with(
+    cfg: &Config,
+    new: &New,
+    p: &str,
+    task: &str,
+    agent: &str,
+) -> Result<String, Fail> {
     // What a start under a key joins by, as its starter asked it.
     let fingerprint = new.fingerprint(p, task);
     // Work the machine starts carries the key it joins by, before anything.
@@ -423,6 +450,13 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     }
     if !new.since.as_deref().is_none_or(|t| since_time(t, now())) {
         return Err(Fail::new(2, SINCE));
+    }
+    // A job starts only as a known role: a registered one, or one this
+    // machine's flake declares (burrow-settings' registry).
+    if let Some(role) = new.role.as_deref() {
+        let host = cfg.settings.as_ref().map_or(&[][..], |s| &s.host_roles[..]);
+        burrow_settings::registry::check(role, host)
+            .map_err(|e| Fail::new(2, format!("proj run --role: {e}")))?;
     }
     for d in [&new.limit, &new.idle].into_iter().flatten() {
         if !duration(d) {
@@ -492,11 +526,50 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
             override_engine = Some(effective.engine);
         }
     }
+    if new.join
+        && let Some(k) = &new.key
+        && let Some(had) = held_keys::join_existing(cfg, k, &fingerprint)?
+    {
+        eprintln!("proj run: joined {had}, which has the key {k} and is still at work");
+        return Ok(had);
+    }
+    let parent = std::env::var("PROJ_JOB").ok().filter(|s| !s.is_empty());
+    // A launch from inside a job inherits that job's automation: only a
+    // parent bound as manual can start manual work.
+    let automated = new
+        .role
+        .as_deref()
+        .is_some_and(|r| !burrow_settings::registry::manual(r))
+        || new.usage_kind.is_some()
+        || parent
+            .as_deref()
+            .is_some_and(|p| crate::policy::automated_parent(cfg, p));
+    let kind = crate::policy::kind(new.role.as_deref(), new.usage_kind.is_some() || automated);
+    let layer = new.layer.unwrap_or(burrow_settings::pipeline::Layer::Jobs);
+    let prechecked_identity = if new.if_admitted {
+        let identity = match &new.admission {
+            Some(identity) => identity.clone(),
+            None => crate::policy::identify(cfg, &project, automated, new.local_work)
+                .map_err(|e| Fail::new(1, e))?,
+        };
+        if let Some(rule) = crate::policy::would_deny(cfg, &identity, &kind, layer) {
+            return Err(Fail::new(
+                1,
+                format!(
+                    "proj run: admission denied ({})",
+                    crate::wait::Wait::Policy(rule).says()
+                ),
+            ));
+        }
+        Some(identity)
+    } else {
+        None
+    };
     let id = new_job(cfg, p)?;
     let job = Job::new(cfg, &id);
     // Held until its first turn has started or failed to, so what finds it
     // by its key never judges it halfway (find).
-    let _held = job
+    let held = job
         .lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
     if let Some(k) = &new.key {
@@ -540,18 +613,13 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     if new.inbox_issue {
         write(JobFile::InboxIssue, "true\n")?;
     }
-    let parent = std::env::var("PROJ_JOB").ok().filter(|s| !s.is_empty());
-    // A launch from inside a job inherits that job's automation: only a
-    // parent bound as manual can start manual work.
-    let automated = new.role.is_some()
-        || new.usage_kind.is_some()
-        || parent
-            .as_deref()
-            .is_some_and(|p| crate::policy::automated_parent(cfg, p));
-    let identity = match &new.admission {
-        Some(identity) => identity.clone(),
-        None => crate::policy::identify(cfg, &project, automated, new.local_work)
-            .map_err(|e| Fail::new(1, e))?,
+    let identity = match prechecked_identity {
+        Some(identity) => identity,
+        None => match &new.admission {
+            Some(identity) => identity.clone(),
+            None => crate::policy::identify(cfg, &project, automated, new.local_work)
+                .map_err(|e| Fail::new(1, e))?,
+        },
     };
     if let Some(kind) = &new.usage_kind {
         write(JobFile::UsageKind, kind)?;
@@ -581,7 +649,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         write(JobFile::Since, &format!("{t}\n"))?;
     }
     if new.vm {
-        sandbox(cfg, "agent", &job, p, &mut request, &identity)?;
+        sandbox(cfg, agent, &job, p, &mut request, &identity)?;
     }
     let given = if let Some(source) = &new.task_source {
         write(JobFile::TaskSource, source)?;
@@ -592,15 +660,26 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     } else {
         task.to_owned()
     };
-    crate::policy::bind_in(
-        &job,
-        identity,
-        crate::policy::kind(new.role.as_deref(), new.usage_kind.is_some() || automated),
-        new.layer.unwrap_or(burrow_settings::pipeline::Layer::Jobs),
-    )
-    .map_err(|e| Fail::new(1, e))?;
-    start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;
-    Ok(id)
+    crate::policy::bind_in(&job, identity, kind, layer).map_err(|e| Fail::new(1, e))?;
+    if !new.if_admitted {
+        start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;
+        return Ok(id);
+    }
+    match start_if_admitted(cfg, &id, &given, new.first) {
+        Ok(()) => Ok(id),
+        Err(NotStarted::Failed(e)) => Err(Fail::new(1, e)),
+        // Refused since the precheck (the policy turned, or no slot is
+        // free), with nothing launched: it leaves nothing behind.
+        Err(NotStarted::Refused(why)) => Err(refused::take_back(
+            cfg,
+            &job,
+            held,
+            new.key.as_deref(),
+            request.agent.as_deref(),
+            agent,
+            why,
+        )),
+    }
 }
 
 /// Make `job`'s sandbox with `agent` (the controller) for the engine the

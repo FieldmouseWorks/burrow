@@ -14,7 +14,7 @@
 //! awaiting GitHub, for awaitHours and GRACE (proj-watch resumes it by then,
 //! told nothing changed). Not watched:
 //! a turn that asks a person (their reply resumes it) or is done, one proj
-//! stop ended, and any ended turn of an --owned job.
+//! stop ended, a budget-capped turn, and any ended turn of an --owned job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -46,7 +46,7 @@ pub struct Facts {
     pub unstick: bool,
     /// proj stop ended it.
     pub stopped: bool,
-    /// A budget cap stopped it (`budget-cap` persisted/unreadable or capped outcome).
+    /// A budget ceiling stopped it; nothing resumes it.
     pub capped: bool,
     /// How it said it ends: await, ask, done, or undeclared when it wouldn't.
     pub end: Option<String>,
@@ -370,7 +370,7 @@ fn live(cfg: &Config, id: &str, up: Option<&std::collections::HashSet<String>>) 
 /// its turn waits on a retry or a GitHub quota reset. The live jobs' index
 /// keeps every such job (crate::live), and [`rewatch_all`] looks for it there.
 pub(crate) fn may_wait(job: &Job) -> bool {
-    !crate::budget::is_capped_record(job)
+    !crate::budget::has_cap_record(job)
         && (crate::record::awaiting(job)
             || job.turns().is_some_and(|n| {
                 job.retry_pending(&n) || crate::github_quota::reset(job, &n).is_some()
