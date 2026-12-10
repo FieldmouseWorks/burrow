@@ -271,6 +271,9 @@ fn assert_transient_upstream_retries_without_dropping(active: &[String], builds:
 
 #[test]
 fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
+    let _broke = crate::verdict::BROKE_HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let active = vec![
         "https://cache.nixos.org/".to_owned(),
         "https://builds.example/builds".to_owned(),
@@ -323,6 +326,53 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
     .unwrap();
     assert!(!ok);
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn heavy_holds_its_slot_with_no_ceiling_of_its_own() {
+    // The run's own limit (main.rs's RUN_SECONDS, a leg's --run-timeout)
+    // bounds a build; heavy's default ceiling would stop one inside it.
+    let args = ["build".to_owned(), "-L".to_owned()];
+    assert_eq!(
+        slotted(&args),
+        ["--timeout", "0", "--", "nix", "build", "-L"]
+    );
+}
+
+#[test]
+fn heavy_stopping_a_build_at_its_ceiling_is_the_gates_break_not_a_failure() {
+    let _broke = crate::verdict::BROKE_HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let run = |prog: &str, code: i32| {
+        let mut attempts = 0usize;
+        let ok = run_nix_with(
+            prog,
+            "",
+            &[3, 10, 25],
+            |_| panic!("must not sleep on a stop"),
+            || {
+                attempts += 1;
+                Ok((code, Vec::new(), FailureScan::default()))
+            },
+            |_, _| panic!("must not drop a substituter on a stop"),
+        )
+        .unwrap();
+        (ok, attempts, crate::verdict::worker(Ok(ok)))
+    };
+    // heavy's TIMED_OUT: stopped, so the gate broke.
+    assert_eq!(
+        run("heavy", i32::from(burrow_heavy::TIMED_OUT)),
+        (false, 1, crate::verdict::BROKEN)
+    );
+    // Killed under heavy, as before.
+    assert_eq!(run("heavy", 137), (false, 1, crate::verdict::BROKEN));
+    // nix's own 124 (it has none, but timeout(1) does) is nix's failure.
+    assert_eq!(
+        run("nix", i32::from(burrow_heavy::TIMED_OUT)),
+        (false, 1, 1)
+    );
+    assert_eq!(run("heavy", 1), (false, 1, 1));
 }
 
 #[test]

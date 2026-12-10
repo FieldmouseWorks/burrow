@@ -720,15 +720,31 @@ fn single_job_mode_runs_end_to_end_and_second_run_plans_zero_builds() {
     run_single_build_store_reuse(&env, &repo, &ns1, &plan1, &out_dir);
 }
 
+/// A heavy on PATH that runs what's after its words, as the gate gives
+/// them (a slot with no ceiling of heavy's own: `--timeout 0 --`), and
+/// refuses any others; with `stops_once`, its first run is stopped at its
+/// ceiling, as heavy does (exit 124, running nothing).
 fn setup_heavy_shim(out_dir: &Path, sh: &str) -> (PathBuf, PathBuf) {
+    heavy_shim(out_dir, sh, false)
+}
+
+fn heavy_shim(out_dir: &Path, sh: &str, stops_once: bool) -> (PathBuf, PathBuf) {
     let heavy_marker = out_dir.join("heavy-called.marker");
     let fake_bin = out_dir.join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let heavy_shim = fake_bin.join("heavy");
+    let stop = if stops_once {
+        format!(
+            "if [ ! -e \"{m}.stopped\" ]; then echo stopped > \"{m}.stopped\"; echo 'heavy: timed out after 3600s, stopping command' >&2; exit 124; fi\n",
+            m = heavy_marker.display()
+        )
+    } else {
+        String::new()
+    };
     burrow_test::executable(
         &heavy_shim,
         format!(
-            "#!{sh}\necho called > \"{}\"\nshift\nexec \"$@\"\n",
+            "#!{sh}\n[ \"$1 $2 $3\" = \"--timeout 0 --\" ] || {{ echo \"heavy shim: $*\" >&2; exit 9; }}\necho called > \"{}\"\n{stop}shift 3\nexec \"$@\"\n",
             heavy_marker.display()
         ),
     );
@@ -859,6 +875,87 @@ fn leg_preserves_flaky_retry_and_heavy_slots() {
         fs::read_to_string(&report)
             .unwrap()
             .contains("\"test\":\"flaky_one\"")
+    );
+}
+
+#[test]
+fn leg_with_a_vm_check_heavy_stopped_is_an_error_and_no_flake() {
+    let env = RealEnv::new();
+    let sh = sh_path();
+    let out_dir = env.root.join("leg-heavy-stopped");
+    fs::create_dir_all(&out_dir).unwrap();
+    // heavy stops the VM check's first build at its slot's ceiling; built
+    // again it would pass, and be reported as a flake that never was.
+    let (fake_bin, heavy_marker) = heavy_shim(&out_dir, &sh, true);
+    let flake_nix = format!(
+        r#"{{
+  outputs = {{ self }}: {{
+    checks."{sys}".vm_check = derivation {{
+      name = "check-vm";
+      system = "{sys}";
+      builder = "{sh}";
+      args = [ "-c" "echo vm-ok > \"$out\"" ];
+      requiredSystemFeatures = [ "kvm" ];
+    }};
+  }};
+}}"#,
+        sys = env.system,
+    );
+    let repo = env.make_flake("heavy-stopped", &flake_nix);
+    let ns = env.fresh_state();
+    let extra_cfg = "system-features = kvm nixos-test";
+    let (plan_p, digest) = plan_single_leg(&env, &repo, &ns, extra_cfg, &out_dir);
+
+    let expired = out_dir.join("expired");
+    fs::write(&expired, "").unwrap();
+    let report = out_dir.join("report.jsonl");
+    let leg_out_p = out_dir.join("leg.json");
+    let path_with_heavy = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let leg = env.bin(
+        &out_dir,
+        &ns,
+        extra_cfg,
+        &[("PATH", &path_with_heavy)],
+        &[
+            "leg",
+            "--plan",
+            plan_p.to_str().unwrap(),
+            "--plan-digest",
+            &digest,
+            "--leg",
+            "1",
+            "--flaky-expired",
+            expired.to_str().unwrap(),
+            "--flaky-report",
+            report.to_str().unwrap(),
+            "--out",
+            leg_out_p.to_str().unwrap(),
+            "--log",
+            out_dir.join("leg.log").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        heavy_marker.is_file(),
+        "the VM check must take a heavy slot"
+    );
+    assert!(!leg.status.success(), "a stopped leg must not pass");
+    let lr = read_json(&leg_out_p);
+    assert_eq!(lr["status"], "error", "{lr}");
+    assert!(
+        lr["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("heavy stopped it at its slot's time limit"),
+        "{lr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&report).unwrap_or_default(),
+        "",
+        "a stopped build is no flake"
     );
 }
 

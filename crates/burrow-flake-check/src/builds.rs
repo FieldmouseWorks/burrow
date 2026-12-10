@@ -392,6 +392,17 @@ impl Write for FailureScan {
     }
 }
 
+/// heavy's words for `nix ARGS`: a slot held with no ceiling of heavy's own
+/// (`--timeout 0`). The run's own limit bounds the build (main.rs's
+/// `RUN_SECONDS`, a leg's `--run-timeout`), and the machine's default
+/// ceiling, shorter than that, would stop a VM test the run has time for.
+pub(crate) fn slotted(args: &[String]) -> Vec<String> {
+    let mut full = Vec::with_capacity(args.len() + 4);
+    full.extend(["--timeout", "0", "--", "nix"].map(str::to_owned));
+    full.extend_from_slice(args);
+    full
+}
+
 /// Run a Nix build/check command with per-substituter failure handling:
 /// drop `BUILDS_SUBSTITUTER` on mid-run failure and retry cold, or retry
 /// briefly on transient upstream substituter failures without global fallback.
@@ -406,10 +417,7 @@ pub fn run_nix(with_heavy: bool, args: &[String]) -> Result<bool> {
             let cfg = nix_config();
             let active = active_substituters(&cfg);
             let mut c = if with_heavy {
-                let mut full = Vec::with_capacity(args.len() + 2);
-                full.push("--".to_owned());
-                full.push("nix".to_owned());
-                full.extend_from_slice(args);
+                let full = slotted(args);
                 let refs: Vec<&str> = full.iter().map(String::as_str).collect();
                 merged("heavy", &refs)
             } else {
@@ -448,10 +456,8 @@ where
         if code == 0 {
             return Ok(true);
         }
-        if code >= verdict::STOPPED {
-            verdict::broke(&*err(format!(
-                "{prog} was killed or couldn't run (exit {code})"
-            )));
+        if let Some(why) = verdict::stopped(prog, code) {
+            verdict::broke(&*err(why));
             return Ok(false);
         }
         if !scan.fatal {

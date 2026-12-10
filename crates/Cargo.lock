@@ -577,6 +577,7 @@ name = "burrow-flake-check"
 version = "0.0.0"
 dependencies = [
  "burrow-github",
+ "burrow-heavy",
  "burrow-process",
  "burrow-test",
  "proc-macro2",

@@ -172,6 +172,7 @@ fn run_build(
 ) -> Result<(bool, Vec<CheckBuildRecord>)> {
     let batch_started = std::time::Instant::now();
     let all: Vec<String> = checks.iter().map(|c| c.target.clone()).collect();
+    let breaks = verdict::breaks();
     let first_ok = nix.build(&all)?;
     let batch_ms = u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let initial_duration_ms = (all.len() == 1).then_some(batch_ms);
@@ -189,6 +190,16 @@ fn run_build(
     if first_ok {
         return Ok((true, records));
     }
+    // A build that was stopped (killed, or at heavy's ceiling) says nothing
+    // of its checks, and the gate broke: a second try that passed would
+    // report a flake that never was.
+    let flaky = match flaky {
+        Some(_) if verdict::breaks() != breaks => {
+            println!("the build was stopped before it could say, so no check gets a second try");
+            None
+        }
+        flaky => flaky,
+    };
     if flaky.is_none() && !inspect_without_flaky {
         return Ok((false, records));
     }
@@ -271,6 +282,9 @@ mod tests {
         broken_dep: HashSet<String>,
         built: HashSet<String>,
         builds: Vec<Vec<String>>,
+        /// Its first build is stopped (builds.rs: killed, or heavy's
+        /// ceiling), saying nothing of the checks it had going.
+        stops: bool,
     }
     fn target(name: &str) -> String {
         format!("/nix/store/{name}.drv^*")
@@ -278,6 +292,12 @@ mod tests {
     impl Nix for Fake {
         fn build(&mut self, targets: &[String]) -> Result<bool> {
             self.builds.push(targets.to_vec());
+            if self.stops && self.builds.len() == 1 {
+                crate::verdict::broke(&*err(
+                    "heavy stopped it at its slot's time limit (exit 124)",
+                ));
+                return Ok(false);
+            }
             let mut ok = true;
             for t in targets {
                 let left = self.fails.entry(t.clone()).or_default();
@@ -403,6 +423,27 @@ mod tests {
             assert_eq!(nix.builds, [vec![target("browser")]]);
         }
         assert!(!r.exists());
+    }
+
+    #[test]
+    fn a_build_that_was_stopped_gives_no_check_a_second_try() {
+        let _broke = crate::verdict::BROKE_HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = Dir::new("a_build_that_was_stopped_gives_no_check_a_second_try");
+        let f = flaky(dir.path(), &[]);
+        let mut nix = Fake {
+            stops: true,
+            ..Fake::default()
+        };
+        // Its build was stopped, not failed: a second try that passes
+        // would report a flake that never was.
+        let result = build(Some(&f), &checks(&["vm"]), &mut nix);
+        assert!(!result.as_ref().is_ok_and(|ok| *ok));
+        assert_eq!(nix.builds, [vec![target("vm")]]);
+        assert_eq!(reported(dir.path()), "");
+        // The gate signs that it broke, not that a check failed.
+        assert_eq!(crate::verdict::worker(result), crate::verdict::BROKEN);
     }
 
     #[test]
