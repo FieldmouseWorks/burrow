@@ -663,8 +663,9 @@ fn invalid(cfg: &Worker, paths: &[String], log: &File) -> Result<Vec<String>, St
 /// already, so proving it needs no slot; else what prepare builds ahead of
 /// it ([`ahead`]: no VM test) built, and [`FAILED`], ready for a proof that
 /// needs one; ready, its log ends with its derivation, for its proof
-/// ([`crate::prepared`]). Anything failing is [`BROKE`], which the producer
-/// answers as ready all the same: the proof decides.
+/// ([`crate::prepared`]). Anything failing is [`BROKE`], saying its
+/// derivation included, which the producer answers as ready all the same:
+/// the proof decides.
 fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
     let ready = || -> Result<u8, String> {
         let outs = outputs(cfg, &[drv.to_owned()], log)?;
@@ -685,7 +686,11 @@ fn prepare(cfg: &Worker, drv: &str, log: &File) -> u8 {
             .map(|_| FAILED)
             .map_err(|f| format!("its inputs didn't build: {}", f.why))
     };
-    let ready = ready().inspect(|_| crate::prepared::say(log, drv));
+    let ready = ready().and_then(|code| {
+        crate::prepared::say(log, drv)
+            .map(|()| code)
+            .map_err(|e| format!("its derivation can't be said in its log: {e}"))
+    });
     ready.unwrap_or_else(|why| {
         let _ = writeln!(&mut &*log, "burrow-proof: not ready: {why}");
         BROKE

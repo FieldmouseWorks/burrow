@@ -279,6 +279,48 @@ fn a_ready_prepare_ends_its_log_with_the_derivation_it_evaluated() {
     assert_eq!(crate::prepared::said(&b.cfg.log(&b.id)), None, "{log}");
 }
 
+/// nix as an evaluation of `TOP` whose `derivation show` is the fixture's.
+fn evaluating_top() -> String {
+    let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
+    format!(
+        "case \"$*\" in\n*' eval '*) echo {TOP} ;;\n*'derivation show'*) cat '{}' ;;\nesac",
+        fixtures.join("derivation-show.json").display()
+    )
+}
+
+#[test]
+fn a_ready_prepares_derivation_starts_a_line_of_its_own() {
+    // Its last command's output ends with no line's end: the derivation's
+    // line is still the log's own last line.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), 0).replace(
+        "else shift;",
+        "else printf 'copying path, cut short' >&2; shift;",
+    );
+    let b = Rigged::new(Mode::Prepare, &evaluating_top(), &store);
+    let (code, log) = b.work();
+    assert_eq!(code, FAILED, "{log}");
+    assert!(log.contains("copying path, cut short\n"), "{log}");
+    assert_eq!(
+        crate::prepared::said(&b.cfg.log(&b.id)).as_deref(),
+        Some(TOP),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_prepare_whose_derivation_cant_be_written_broke() {
+    // A log that takes nothing (the filesystem's full, or a file size limit
+    // reached): whatever the PR's output left last in it is never taken
+    // for its derivation, so the prepare isn't ready.
+    let dir = tempfile::tempdir().unwrap();
+    let b = Rigged::new(Mode::Prepare, &evaluating_top(), &store(dir.path(), 0));
+    let log = b.cfg.log(&b.id);
+    std::fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+    assert_eq!(work::work(b.cfg.bench(), &b.id, &mut Bare), BROKE);
+}
+
 #[test]
 fn a_proof_handed_its_prepares_derivation_realises_it_with_no_evaluation() {
     let dir = tempfile::tempdir().unwrap();

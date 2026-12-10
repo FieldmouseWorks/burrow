@@ -7,7 +7,8 @@
 //! where the flake's own traces and its builders' output go too. So a ready
 //! prepare says its derivation as its log's very last line ([`say`]), once
 //! every command it ran has ended, and the producer takes it from there
-//! alone ([`said`]): no line written before it is the last. The producer
+//! alone ([`said`]): no line written before it is the last. A prepare that
+//! can't write it whole broke, and nothing is taken from its log. The producer
 //! keeps it ([`Prepared`]) and hands it to the check's proof as a file of
 //! that run's folder ([`hand`]), which only the producer writes. The proof's
 //! worker realises it while the store still has it (work.rs), and evaluates
@@ -33,9 +34,14 @@ const KEPT: usize = 256;
 /// The longest last line [`said`] reads.
 const TAIL: u64 = 4096;
 
-/// `drv` as a ready prepare's last word in its log.
-pub fn say(log: &File, drv: &str) {
-    let _ = writeln!(&mut &*log, "{SAID}{drv}");
+/// `drv` as a ready prepare's last word in its log: a line of its own,
+/// whatever the command before it left unended, written whole in one write
+/// and synced, or an error. A prepare that can't say it isn't ready, since
+/// what ends its log then is whatever the PR's own output left there.
+pub fn say(log: &File, drv: &str) -> std::io::Result<()> {
+    let mut log = log;
+    log.write_all(format!("\n{SAID}{drv}\n").as_bytes())?;
+    log.sync_data()
 }
 
 /// The derivation the log at `path` ends with, when its last line is a
