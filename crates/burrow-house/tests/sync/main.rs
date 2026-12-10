@@ -4,6 +4,7 @@
 //! own, house/.
 
 mod github;
+mod labels;
 mod limited;
 mod race;
 
@@ -18,6 +19,7 @@ use base64::engine::general_purpose::STANDARD;
 use burrow_house::sync::blocks::House;
 use burrow_house::sync::config::Config;
 use burrow_house::sync::exclude::Exclude;
+use burrow_house::sync::labels::Label;
 use burrow_house::sync::pass::{self, Ask};
 use github::{Asked, Fails, GitHub, Notices, Repo, repo};
 use serde_json::json;
@@ -32,6 +34,8 @@ fn block(name: &str) -> String {
 
 struct Ran {
     ok: Result<bool, String>,
+    /// The stand-in's repos as the pass left them.
+    repos: Vec<Repo>,
     asked: Vec<Asked>,
     listed: Vec<String>,
     told: Vec<Vec<String>>,
@@ -116,6 +120,8 @@ struct Setup<'a> {
     exclude: &'a [&'a str],
     owners: &'a [&'a str],
     dry_run: bool,
+    labels: Vec<Label>,
+    retired: Vec<String>,
     lock: PathBuf,
     wake: PathBuf,
     fails: bool,
@@ -127,6 +133,8 @@ fn setup() -> Setup<'static> {
         exclude: &[],
         owners: &["Sam"],
         dry_run: false,
+        labels: vec![],
+        retired: vec![],
         lock: std::env::temp_dir().join(format!("house-sync-test-{}.lock", std::process::id())),
         wake: std::env::temp_dir()
             .join(format!("house-sync-test-{}-wake.json", std::process::id())),
@@ -148,6 +156,8 @@ fn config(s: &Setup) -> Config {
         notify: "/nonexistent/notify".into(),
         wake: s.wake.clone(),
         dry_run: s.dry_run,
+        labels: s.labels.clone(),
+        retired_labels: s.retired.clone(),
     }
 }
 
@@ -166,6 +176,7 @@ fn run_with(repos: &[Repo], ask: &Ask, s: &Setup, asked: Arc<Mutex<Vec<Asked>>>)
     let asked = asked.lock().unwrap().clone();
     Ran {
         ok,
+        repos: gh.repos,
         asked,
         listed: gh.listed,
         told: notices.told,

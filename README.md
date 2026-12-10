@@ -128,7 +128,7 @@ operational notes, see [docs/modules.md](docs/modules.md).
 | Module | Option | What it does |
 | --- | --- | --- |
 | [`updates`](modules/updates.nix) | `burrow.updates` | Unattended `HOST-update` deploys, Renovate across owned repos, Cargo pin following, CVE scanning (`advisory-watch`), firmware notices, and daily `rustup update`. |
-| [`house`](modules/house.nix) | `burrow.house` | Keeps shared `AGENTS.md` house rule blocks synced across owned repositories via PRs ([house-style](docs/house-style.md)). |
+| [`house`](modules/house.nix) | `burrow.house` | Keeps shared `AGENTS.md` house rule blocks synced across owned repositories via PRs ([house-style](docs/house-style.md)), and the pipeline's labels as burrow sets them. |
 | [`notify`](modules/notify.nix) | `burrow.notify` | Owner alerts as one GitHub issue per active problem, rate-limited daily and auto-closed when resolved. |
 
 ## Quick start
