@@ -66,6 +66,20 @@ in
     [ "$got" = "$want" ] || { printf "members-hello's source has:\n%s\n" "$got"; exit 1; }
     touch $out
   '';
+  # The packages, and rust-package-sources, which builds as they do, build
+  # from the directory alone, never what the tests read beside it
+  # (rust.include, a .cargo there): they're the same without reading it,
+  # so they evaluate where only the directory is checked out
+  # (flake-check.yml builds burrow-flake-check from a sparse checkout of
+  # crates and lib).
+  house-members-include-apart =
+    let alone = projectWith (_: true) { include = throw "the packages read rust.include"; }; in
+    pkgs.runCommand "house-members-include-apart-check" { } (
+      if lib.all (n: alone.packages.${system}.${n}.drvPath == all.${n}.drvPath) (lib.attrNames all)
+        && alone.checks.${system}.rust-package-sources.drvPath == checks.rust-package-sources.drvPath
+      then "touch $out"
+      else "echo 'rust.include changes the packages or rust-package-sources'; exit 1"
+    );
   house-members-apart = pkgs.runCommand "house-members-apart-check" { } (
     if hello.drvPath == less.members-hello.drvPath then "touch $out"
     else "echo '${fixture}/other/src/seven.rs, which members-hello never reaches, changes its package'; exit 1"

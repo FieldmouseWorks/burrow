@@ -1,0 +1,12 @@
+# One package and no [workspace]: Cargo's workspace is the package alone,
+# so `cargo test --workspace` tests it and not the library it depends on by
+# path, which `cargo test -p` refuses (a dependency with dev-dependencies
+# that isn't a member): lib/project.nix's testedDirs
+# (checks/house-tested-packages.nix).
+[package]
+name = "house-single"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+house-single-helper = { path = "helper" }

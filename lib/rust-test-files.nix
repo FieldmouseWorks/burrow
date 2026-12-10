@@ -12,13 +12,14 @@
 #   it says);
 # - include: the paths from the repo's root its tests read beside it.
 #
-# A tested package is all its own (`a/**`, a first tests/ directory
-# included), and one it doesn't test is none of it. Any other directory
-# there is the tests' fixtures (`fixtures/**`), but one that holds a package
-# has only its own files (`crates/*`) and its packages, so a new crate
-# beside them isn't run. Neither is anything else new there: the base can't
-# tell a new directory of fixtures from a crate. A root package, or one
-# holding others, has Cargo's own target directories too.
+# A file is its nearest package's, and a tested package's are all the
+# check's (`a/**`, Cargo's own target directories included), and none of
+# one it doesn't test. A file in no package is the tests' fixtures
+# (`fixtures/**`). But a directory that holds a package, a package's
+# tests/ among them, has only its own files (`crates/*`) and its packages',
+# each as its own package's, so a new crate beside them isn't run. Neither
+# is anything else new there: the base can't tell a new directory of
+# fixtures from a crate.
 # Only builtins: the negative run's tests (crates/burrow-flake-check/tests/workflows) import it.
 { root, prefix, packages, tested ? packages, include }:
 let
@@ -29,20 +30,27 @@ let
   join = a: b: if a == "" then b else if b == "" then a else "${a}/${b}";
   at = rel: glob: join (escape (join prefix rel)) glob;
   holds = rel: rel == "" || any (p: hasPrefix "${rel}/" p) packages;
-  # Cargo's own target directories, a package's whatever they hold.
-  targets = rel: if elem rel packages then [ "src" "tests" "benches" "examples" ] else [ ];
-  walk = rel:
+  # Cargo's own target directories: a tested package's are the check's
+  # whole, even where the base has none yet, unless one holds a package,
+  # which is walked like any other.
+  targets = [ "src" "tests" "benches" "examples" ];
+  # REL, a directory that holds a package (or the root), whose files are
+  # the check's when MINE: its nearest package's tested, or it in none.
+  walk = mine: rel:
     let
       entries = readDir (if rel == "" then root else root + "/${rel}");
-      own = targets rel;
-      runs = elem rel tested;
+      runs = if elem rel packages then elem rel tested else mine;
+      own = if elem rel packages && runs then targets else [ ];
     in
-    [ (at rel "*") ] ++ (if runs then map (d: at (join rel d) "**") own else [ ])
+    (if runs then [ (at rel "*") ] else [ ])
+    ++ concatMap (d: if holds (join rel d) then [ ] else [ (at (join rel d) "**") ]) own
     ++ concatMap (name:
       let sub = join rel name; in
-      if entries.${name} != "directory" || elem name own then [ ]
-      else if holds sub then walk sub
-      else if elem sub packages && !(elem sub tested) then [ ]
-      else [ (at sub "**") ]) (attrNames entries);
+      if entries.${name} != "directory" then [ ]
+      else if holds sub then walk runs sub
+      else if elem name own then [ ]
+      else if elem sub packages then (if elem sub tested then [ (at sub "**") ] else [ ])
+      else if runs then [ (at sub "**") ]
+      else [ ]) (attrNames entries);
 in
-walk "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include
+walk true "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include
