@@ -13,6 +13,7 @@ pub use accounting::{CostBreakdown, JobSnapshot, LiveJobTracker, TurnSnapshot, s
 pub use config::{
     Budgets, DEFAULT_JOB_COST_USD, DEFAULT_TURN_COST_USD, TokenPricing, UnavailableTelemetry,
 };
+pub(crate) use state::has_cap_record;
 pub use state::{
     BudgetBreach, BudgetCap, BudgetDimension, BudgetWarning, DeliveryState, PreservedContext,
     cap_checked, clear_prior_awaits, evaluate_breach, half_crossed_dimensions, is_capped, load_cap,

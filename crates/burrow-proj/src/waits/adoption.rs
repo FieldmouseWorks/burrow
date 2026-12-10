@@ -265,7 +265,7 @@ fn unheld(
         })
         && job
             .facts()
-            .is_some_and(|f| !f.stopped && !f.capped && job_wait(cfg, &f).is_some()))
+            .is_some_and(|f| !f.stopped && job_wait(cfg, &f).is_some()))
 }
 
 #[cfg(test)]

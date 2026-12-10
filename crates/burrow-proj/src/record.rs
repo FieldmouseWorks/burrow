@@ -491,6 +491,9 @@ pub(crate) fn stage(job: &Job) -> Stage {
 /// An error when a record that would say can't be read: only one that
 /// isn't there holds nothing.
 pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
+    if crate::budget::has_cap_record(job) {
+        return Ok(Vec::new());
+    }
     let text = |path: &Path| match crate::state_reads::bytes(path) {
         Ok(b) => Ok(Some(
             String::from_utf8_lossy(&b)
@@ -597,7 +600,7 @@ fn facts(job: &Job, state: &str, awaited: &[Await]) -> Option<Facts> {
         owned: Request::peek(job).is_ok_and(|r| r.owned),
         unstick: unstuck(job),
         stopped: job.turn_marker(&n, TurnMarker::Stopped).exists(),
-        capped: crate::budget::is_capped(job),
+        capped: crate::budget::has_cap_record(job),
         end: opt(job.turn_marker(&n, TurnMarker::End)),
         link: Schedule::peek(job)
             .ok()
