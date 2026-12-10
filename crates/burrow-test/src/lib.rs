@@ -7,7 +7,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod checkout;
 mod port;
@@ -64,6 +65,10 @@ pub fn executable(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
 /// talks to the job's host and config instead of the test's fixture. Spawn
 /// proj's programs, and test binaries re-running themselves, through this, and
 /// set the `PROJ_*` variables the test means on the returned command.
+///
+/// It also reserves evaluation memory in this test process's stand-in for
+/// the machine's evaluation coordinator ([`eval_machine`]), never in the
+/// coordinator of the machine the test runs on.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     for (key, _) in std::env::vars_os() {
@@ -71,7 +76,40 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
             command.env_remove(key);
         }
     }
+    command.env(EVAL_MACHINE_ENV, eval_machine());
     command
+}
+
+/// The variable a debug build of a burrow program reads its stand-in for
+/// the machine's evaluation coordinator from: burrow-process's
+/// `eval_reserve::TEST_MACHINE_DIR_ENV`, whose tests hold the two equal.
+pub const EVAL_MACHINE_ENV: &str = "BURROW_EVAL_TEST_MACHINE_DIR";
+
+/// This test process's stand-in for the machine's evaluation coordinator:
+/// the one it was handed ([`EVAL_MACHINE_ENV`]) when a test runs it, else a
+/// directory of its own in the temporary directory, made private by
+/// whatever first reserves in it. [`command`] hands it to every program a
+/// test runs, and a test that reserves in its own process makes it the
+/// process's with `burrow_process::eval_reserve::stand_in_machine`; so no
+/// test reserves memory or learns peaks on the coordinator of the machine
+/// it runs on, and no run sees what an earlier one learned. A program run
+/// as another user can't reserve in it, and says so.
+pub fn eval_machine() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os(EVAL_MACHINE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                std::env::temp_dir().join(format!(
+                    "burrow-test-eval-machine-{}-{at:x}",
+                    std::process::id()
+                ))
+            })
+    })
 }
 
 /// What a command run to a deadline said, and whether it was killed there.

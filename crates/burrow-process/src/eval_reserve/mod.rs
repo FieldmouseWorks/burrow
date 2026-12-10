@@ -8,6 +8,18 @@
 //! overshoot host RAM. Dead owners are pruned via `/proc/<pid>/stat` liveness
 //! and start-time checks, and every wait is bounded so an unreadable or
 //! locked state directory fails closed.
+//!
+//! On a machine with `burrow.evalReserve.enable`, one coordinator
+//! (`burrow-eval-reserve`, [`DEFAULT_SOCKET`]) holds every reservation.
+//! `burrow-eval-reserve status [--json]` says what it holds: each lease's
+//! key, owner, reserved and used memory and age, the room left after
+//! reservations, and how many peaks it has learned (each key to root or the
+//! coordinator's own user; anyone else sees their own leases by name). A
+//! reservation that times out says why in the same terms. The learned-peak
+//! table is bounded: `tree:` keys (a checkout with no repository name) are
+//! capped and evict each other oldest first, and never displace a repo's,
+//! proof's or VM test's key. Tests never reserve on the machine
+//! they run on: each reserves in a stand-in ([`stand_in_machine`]).
 
 mod admit;
 mod cgroup;

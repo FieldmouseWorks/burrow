@@ -250,6 +250,9 @@ fn settings(d: &Path, recipes: Value) {
 }
 
 fn rig() -> Rig {
+    // A worker evaluates in this process: it reserves in the test binary's
+    // stand-in for the machine's coordinator, never in this machine's own.
+    burrow_process::eval_reserve::stand_in_machine(burrow_test::eval_machine().to_path_buf());
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     // GitHub's copy of the repo, with two commits of one tree.

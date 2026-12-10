@@ -164,13 +164,29 @@ fn only_a_debug_build_reads_a_stand_in_from_its_environment() {
 
 #[test]
 fn a_stand_in_machine_pool_reserves_and_learns_in_the_stand_in() {
-    let tmp = tempfile::tempdir().unwrap();
-    let at = stand_in_machine(tmp.path().join("stand-in"));
+    // The process's own, which outlives this test as the process's word
+    // does: every machine pool this test binary makes from here on is in it.
+    let at = stand_in_machine(burrow_test::eval_machine().to_path_buf());
+    assert_eq!(at, burrow_test::eval_machine());
     // The first word holds for the process: a second leaves it be.
+    let tmp = tempfile::tempdir().unwrap();
     assert_eq!(stand_in_machine(tmp.path().join("other")), at);
     let pool = super::super::Pool::machine_for_key("repo:acme/widget:apart".into());
     pool.record_peak(6 << 30);
     assert_eq!(pool.expected(), Some(6 << 30));
     let peaks = fs::read_to_string(at.join("peaks.json")).unwrap();
     assert!(peaks.contains("repo:acme/widget:apart"), "{peaks}");
+}
+
+/// burrow-test hands every program a test runs this process's stand-in
+/// under its own name for the variable, kept equal to the one read here.
+#[test]
+fn the_test_fixtures_name_the_variable_a_debug_build_reads() {
+    assert_eq!(burrow_test::EVAL_MACHINE_ENV, TEST_MACHINE_DIR_ENV);
+    let given = burrow_test::command("true");
+    let set = given
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new(TEST_MACHINE_DIR_ENV))
+        .and_then(|(_, v)| v);
+    assert_eq!(set, Some(burrow_test::eval_machine().as_os_str()));
 }
