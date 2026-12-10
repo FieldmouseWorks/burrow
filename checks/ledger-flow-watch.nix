@@ -67,6 +67,9 @@ let
         || on.systemd.services."conary-flow-kick@".burrow.pipeline.layer != "train"
         || on.systemd.paths.conary-flow-watch.burrow.pipeline.layer != "train"
       then "conary-flow-watch and conary-flow-kick units are not in train pipeline layer" else null)
+    (if on.systemd.services.conary-flow-kick.serviceConfig.KillMode or null != "process"
+        || on.systemd.services."conary-flow-kick@".serviceConfig.KillMode or null != "process"
+      then "conary-flow-kick units would kill the flow workers they started at their timeout (KillMode must be process)" else null)
     (let sc = on.systemd.services.conary-flow-watch.serviceConfig; in
       if (sc.Restart or null) != "no"
         || (sc.RestartForceExitStatus or null) != [ 75 ]

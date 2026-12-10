@@ -984,6 +984,11 @@ in
         LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
         ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig}" + lib.optionalString (name == "conary-flow-kick@") " %I";
         TimeoutStartSec = "15min";
+        # The kick runs a flow pass that waits on the workers it starts, and a
+        # proof worker runs far longer than 15 minutes. At the timeout, the default
+        # control-group kill took the worker (and its proof slot) down with the kick;
+        # a timeout must only end the kick and leave its workers to write their answers.
+        KillMode = "process";
       };
     });
   };
