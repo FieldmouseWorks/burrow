@@ -145,7 +145,9 @@ fn word(s: &str) -> bool {
     !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('@')
 }
 
-fn engine_syntax(name: &str) -> Result<(), String> {
+/// An engine name's one rule: plugin syntax, and not retired. The door's
+/// and read path's route checks and the runtime resolver all ask it.
+pub(crate) fn engine_syntax(name: &str) -> Result<(), String> {
     if valid_engine_name(name) && !retired_engine(name) {
         Ok(())
     } else {

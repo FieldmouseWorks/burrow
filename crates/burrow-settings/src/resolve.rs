@@ -12,7 +12,7 @@
 //! A reviewer's look moving on after a refusal ([`ResolveInput::refused`])
 //! keeps an order of its own (burrow#2025).
 
-use crate::roles::{InForce, Route, retired_engine, valid_engine_name};
+use crate::roles::{InForce, Route, engine_syntax};
 use conary_core::plugin::Offers;
 
 #[cfg(any(test, feature = "parity"))]
@@ -89,12 +89,10 @@ pub fn resolve(
     holds: &impl HoldState,
 ) -> Result<Resolved, String> {
     let route = in_force.route(input.role, input.repo);
-    for name in route.engines() {
-        engine_name(name)?;
-    }
+    route.check()?;
     let (pin, fell_back) = match input.pin {
         Some(pin) => {
-            engine_name(pin)?;
+            engine_syntax(pin)?;
             match in_force.fallback_for(pin) {
                 Some(fallback) => (Some(fallback), true),
                 None => (Some(pin), false),
@@ -169,14 +167,6 @@ fn pick<'r, H: HoldState>(
             .map(|(e, _)| *e)
     };
     found.map_or((first, true), |e| (e, false))
-}
-
-fn engine_name(name: &str) -> Result<(), String> {
-    if valid_engine_name(name) && !retired_engine(name) {
-        Ok(())
-    } else {
-        Err(format!("unknown engine {name}"))
-    }
 }
 
 /// What models, each with the efforts it takes, work may ask of an engine.

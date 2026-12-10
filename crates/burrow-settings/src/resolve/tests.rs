@@ -324,6 +324,63 @@ fn a_retired_or_malformed_pin_is_refused() {
     }
 }
 
+/// The resolver refuses a route by the route's own check, the one the
+/// door and read path apply: a retired or malformed engine anywhere on it,
+/// an engine named twice, or a percent out of range (burrow#2035).
+#[test]
+fn a_route_its_own_check_refuses_is_refused() {
+    let hop = |pct: f64, engine: &str| crate::roles::Hop {
+        pct,
+        engine: engine.into(),
+    };
+    let routes = [
+        Route {
+            engine: "codex".into(),
+            over: vec![],
+        },
+        Route {
+            engine: "engine-a".into(),
+            over: vec![hop(90.0, "Engine B")],
+        },
+        Route {
+            engine: "engine-a".into(),
+            over: vec![hop(90.0, "engine-b"), hop(80.0, "engine-a")],
+        },
+        Route {
+            engine: "engine-a".into(),
+            over: vec![hop(120.0, "engine-b")],
+        },
+    ];
+    for route in routes {
+        let mut in_force = routed("engine-a");
+        in_force.roles.insert("*".into(), route.clone());
+        let want = route.check().unwrap_err();
+        let err = resolve(&in_force, &ResolveInput::default(), &Unmetered).unwrap_err();
+        assert_eq!(err, want, "{}", route.text());
+    }
+}
+
+/// A pin is held to the same engine-name rule as the route's engines.
+#[test]
+fn a_pin_is_held_to_the_route_engine_rule() {
+    let in_force = routed("engine-a");
+    for name in ["codex", "Engine A", "", "engine-z", "-a"] {
+        let got = resolve(
+            &in_force,
+            &ResolveInput {
+                pin: Some(name),
+                ..Default::default()
+            },
+            &Unmetered,
+        );
+        assert_eq!(
+            got.err(),
+            crate::roles::engine_syntax(name).err(),
+            "{name:?}"
+        );
+    }
+}
+
 /// A reviewer's look moving on after a usage refusal: the engines it
 /// already tried are never taken again, and an engine with no reading may
 /// be (burrow#2025 holds this against `docs/settings.md`).
