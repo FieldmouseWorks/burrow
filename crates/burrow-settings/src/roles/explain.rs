@@ -1,5 +1,6 @@
 //! What the role settings resolve to, read against the role registry
-//! ([`crate::registry`]) and changing nothing: `roles` lists each role's
+//! ([`crate::registry`]) and the roles this machine's flake declares
+//! ([`Config::host_roles`]), changing nothing: `roles` lists each role's
 //! engine, model and effort and the key each came from, `why ROLE
 //! [OWNER/REPO]` walks one resolution step by step, and `check` tells what
 //! would stop a turn (an error, and a failing exit) from what only deserves
@@ -27,8 +28,9 @@ fn name_of(key: &str) -> &str {
     key.split_once('@').map_or(key, |(name, _)| name)
 }
 
-/// The role names ROUTING's keys give that the registry doesn't, `*` aside.
-fn unregistered(routing: &Roles) -> BTreeSet<&str> {
+/// The role names ROUTING's keys give that neither the registry nor HOST,
+/// the roles this machine's flake declares, does, `*` aside.
+fn unregistered<'a>(routing: &'a Roles, host: &[String]) -> BTreeSet<&'a str> {
     routing
         .roles
         .keys()
@@ -40,7 +42,7 @@ fn unregistered(routing: &Roles) -> BTreeSet<&str> {
                 .filter_map(|k| k.split_once(' ').map(|(key, _)| key)),
         )
         .map(name_of)
-        .filter(|name| *name != "*" && registry::find(name).is_none())
+        .filter(|name| *name != "*" && registry::check(name, host).is_err())
         .collect()
 }
 
@@ -73,10 +75,17 @@ struct Row {
 }
 
 impl Row {
-    fn of(doc: &Document, force: &InForce, label: String, role: &str, repo: Option<&str>) -> Self {
+    fn of(
+        cfg: &Config,
+        (doc, force): (&Document, &InForce),
+        label: String,
+        role: &str,
+        repo: Option<&str>,
+    ) -> Self {
         let class = match registry::find(role) {
             Some(entry) => entry.class.name(),
             None if role == "*" => "every role",
+            None if cfg.host_role(role) => "host",
             None => "unregistered",
         };
         let Some((key, route)) = force.route_entry(role, repo) else {
@@ -226,8 +235,9 @@ fn check_entries(
 }
 
 impl Config {
-    /// `roles`: every registered role, then every other name the role
-    /// settings key, each with its class, the engines its turns take, its
+    /// `roles`: every registered role, then every one this machine's flake
+    /// declares, then every other name the role settings key, each with its
+    /// class, the engines its turns take, its
     /// model and effort on the first, and the keys they came from. A role
     /// set for one repo has a line of its own there.
     pub fn role_list(&self) -> Result<String, String> {
@@ -255,14 +265,15 @@ impl Config {
         let names = registry::REGISTRY
             .iter()
             .map(|e| e.name)
-            .chain(unregistered(&doc.routing))
+            .chain(self.host_role_names())
+            .chain(unregistered(&doc.routing, &self.host_roles))
             .chain(["*"]);
         for name in names {
-            rows.push(Row::of(&doc, &force, name.to_owned(), name, None));
+            rows.push(Row::of(self, (&doc, &force), name.to_owned(), name, None));
             for repo in scoped(name) {
                 rows.push(Row::of(
-                    &doc,
-                    &force,
+                    self,
+                    (&doc, &force),
                     format!("{name}@{repo}"),
                     name,
                     Some(repo),
@@ -273,7 +284,8 @@ impl Config {
     }
 
     /// `why ROLE [OWNER/REPO]`: how ROLE's turn in REPO is routed and tuned
-    /// now, step by step: what the registry says of it, each key that
+    /// now, step by step: what the registry, or this machine's flake, says
+    /// of it, each key that
     /// matches it closest first, and on each engine of its route the
     /// tuning that matches and whether the engine offers it.
     pub fn role_why(&self, role: &str, repo: Option<&str>) -> Result<String, String> {
@@ -294,7 +306,7 @@ impl Config {
             Some(r) => format!("why {role} in {r}\n"),
             None => format!("why {role}, in a repo with nothing of its own\n"),
         };
-        out += &format!("1. registry: {}\n", registry::describe(role));
+        out += &format!("1. registry: {}\n", self.describe_role(role));
         let routes = ranked(force.route_keys(), role, repo);
         out += "2. route: the keys that match, closest first:\n";
         for (i, (key, route)) in routes.iter().enumerate() {
@@ -353,7 +365,7 @@ impl Config {
     /// (what would stop a turn: settings that don't read or resolve, an
     /// engine not offered, a model or effort its engine doesn't offer) and
     /// notices (unregistered role names, setups that can't be put in force
-    /// now, registered roles whose route falls through to `*`). It fails
+    /// now, known roles whose route falls through to `*`). It fails
     /// with the report when there's an error, and answers it when there are
     /// only notices.
     pub fn role_check(&self) -> Result<String, String> {
@@ -379,12 +391,13 @@ impl Config {
                 let names = registry::REGISTRY
                     .iter()
                     .map(|e| e.name)
-                    .chain(unregistered(&doc.routing));
+                    .chain(self.host_role_names())
+                    .chain(unregistered(&doc.routing, &self.host_roles));
                 for name in names {
                     for problem in resolution_problems(&force, name) {
                         problems.entry(problem).or_default().push(name);
                     }
-                    if registry::find(name).is_some()
+                    if self.known_role(name)
                         && force.route_entry(name, None).is_some_and(|(k, _)| k == "*")
                     {
                         fall.push(name);
@@ -401,11 +414,11 @@ impl Config {
                 }
             }
         }
-        for name in unregistered(&doc.routing) {
+        for name in unregistered(&doc.routing, &self.host_roles) {
             notices.push(format!("role {name} is {UNREGISTERED}"));
         }
         for (setup, saved) in &doc.setups.saved {
-            for name in unregistered(saved) {
+            for name in unregistered(saved, &self.host_roles) {
                 notices.push(format!("setup {setup} names role {name}, unregistered"));
             }
         }

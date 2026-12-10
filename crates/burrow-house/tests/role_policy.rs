@@ -1960,3 +1960,198 @@ fn check() -> Result<(), Fail> {
 "#;
     assert_eq!(policy::check_rust("src/usage.rs", rust_usage_ok), vec![]);
 }
+
+/// The registry's role names past the original set: each one a branch
+/// compares to, outside any role-named binding, pins engine policy as the
+/// older names do. Without them in the known-role literals and variants
+/// these went through: neither the scrutinee nor the binding says "role".
+#[test]
+fn rejects_engine_and_model_rules_keyed_on_every_registered_role_name() {
+    for (name, variant) in [
+        ("advisory", "Advisory"),
+        ("machine-inbox", "MachineInbox"),
+        ("renovate-sweep", "RenovateSweep"),
+        ("watchdog", "Watchdog"),
+        ("manual", "Manual"),
+    ] {
+        let by_literal = format!(
+            r#"
+pub(crate) fn pick(cfg: &Config, task: &Task) -> Choice {{
+    let mut choice = cfg.choice(task);
+    if task.kind == "{name}" {{
+        choice.engine = cheaper(cfg);
+    }}
+    choice
+}}
+"#
+        );
+        let found = policy::check_rust("crates/burrow-proj/src/pick.rs", &by_literal);
+        assert!(
+            kinds(&found).contains(&Kind::RoleEngineOverride),
+            "{name}: expected RoleEngineOverride, got {found:#?}"
+        );
+
+        let by_match = format!(
+            r#"
+pub(crate) fn tune(cfg: &Config, task: &Task) -> Tuning {{
+    match task.kind.as_str() {{
+        "{name}" => Tuning {{ model: cfg.small.clone(), ..Tuning::default() }},
+        _ => Tuning::default(),
+    }}
+}}
+"#
+        );
+        let found = policy::check_rust("crates/burrow-proj/src/tune.rs", &by_match);
+        assert!(
+            kinds(&found).contains(&Kind::RoleModelOrEffortRule),
+            "{name}: expected RoleModelOrEffortRule, got {found:#?}"
+        );
+
+        let by_variant = format!(
+            r#"
+pub(crate) fn pick(cfg: &Config, task: &Task) -> Choice {{
+    let mut choice = cfg.choice(task);
+    if task.kind == Role::{variant} {{
+        choice.engine = cheaper(cfg);
+    }}
+    choice
+}}
+"#
+        );
+        let found = policy::check_rust("crates/burrow-proj/src/pick.rs", &by_variant);
+        assert!(
+            kinds(&found).contains(&Kind::RoleEngineOverride),
+            "{variant}: expected RoleEngineOverride, got {found:#?}"
+        );
+    }
+}
+
+/// The role registry says what each role is (its class, its surface, its
+/// layer, the flow it answers), never what runs it: its declarations, and
+/// code reading them, pass, with the new names among them.
+#[test]
+fn allows_role_registry_declarations_of_class_and_surface() {
+    let registry = r#"
+pub const REGISTRY: &[Entry] = &[
+    entry("advisory", Class::Upkeep, Surface::Job),
+    Entry {
+        admission: None,
+        ..entry("manual", Class::Manual, Surface::Job)
+    },
+    entry("machine-inbox", Class::Code, Surface::Job),
+    Entry {
+        admission: Some(Layer::Review),
+        flow: Some(Flow::Judge),
+        ..entry("judge", Class::Judge, Surface::JudgeLook)
+    },
+    entry("renovate-sweep", Class::Upkeep, Surface::Job),
+    entry("watchdog", Class::Upkeep, Surface::Job),
+];
+
+pub const MANUAL: &str = "manual";
+
+pub fn manual(name: &str) -> bool {
+    find(name).is_some_and(|e| e.class == Class::Manual)
+}
+
+pub fn kind(role: Option<&str>, inbox: bool) -> Kind {
+    match role.filter(|name| !manual(name)) {
+        Some(name) if find(name).is_some_and(|e| e.class == Class::Sort) => Kind::Sorting,
+        Some(_) => Kind::Automated,
+        None if inbox => Kind::Automated,
+        None => Kind::Manual,
+    }
+}
+
+fn class_of(name: &str) -> Class {
+    match name {
+        "watchdog" | "advisory" | "renovate-sweep" => Class::Upkeep,
+        "machine-inbox" => Class::Code,
+        "manual" => Class::Manual,
+        _ => Class::Code,
+    }
+}
+
+fn surface_of(role: &str) -> Surface {
+    if role == "judge" {
+        Surface::JudgeLook
+    } else if role == "manual" || role == "watchdog" {
+        Surface::Job
+    } else {
+        Surface::Job
+    }
+}
+
+pub fn check(name: &str, host: &[String]) -> Result<(), String> {
+    if find(name).is_some() || host.iter().any(|r| r == name) {
+        return Ok(());
+    }
+    Err(format!("unknown role {name:?}"))
+}
+"#;
+    assert_eq!(
+        policy::check_rust("crates/burrow-settings/src/registry.rs", registry),
+        vec![]
+    );
+}
+
+/// A role a machine's flake declares (an inbox label's role, the inbox's
+/// ownerRole, extraRoles, a module's role option) names a role, never an
+/// engine: allowed, set literally or computed. Pinning an engine, model or
+/// effort beside them is refused as anywhere else.
+#[test]
+fn allows_host_declared_roles_in_nix_and_still_refuses_pins_beside_them() {
+    let declared = r#"
+{ config, lib, ... }:
+let
+  labels = { drift = "career-drift"; };
+in {
+  burrow.proj.inbox.roles.career-drift = "career-drift";
+  burrow.proj.inbox.roles."game-report" = "games";
+  burrow.proj.inbox = {
+    enable = true;
+    roles = { agent-drift = "career-drift"; };
+    ownerRole = "inbox";
+  };
+  burrow.proj.inbox.roles = lib.mapAttrs (_: role: role) labels;
+  burrow.proj.inbox.roles = lib.genAttrs [ "drift" ] (_: "career-drift");
+  burrow.settings.extraRoles = [ "career-drift" "front-doors" ];
+  burrow.autoland.plugins.fix.role = "fix";
+  burrow.autoland.reviewer.role = "review";
+  options.burrow.proj.inbox.roles = lib.mkOption {
+    type = lib.types.attrsOf (lib.types.strMatching "[a-zA-Z0-9-]+");
+    default = { };
+  };
+  options.burrow.settings.extraRoles = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ "career-drift" ];
+  };
+}
+"#;
+    assert_eq!(
+        policy::check_nix("modules/machine.nix", declared),
+        vec![],
+        "host-declared roles are declarations, not pins"
+    );
+
+    let pinned = r#"
+{ config, lib, ... }: {
+  burrow.proj.inbox.roles.career-drift.engine = "local-provider";
+  burrow.proj.inbox.roles.career-drift.model = "big";
+  burrow.proj.inbox.roles.career-drift.effort = "high";
+  burrow.proj.roles.career-drift = "local-provider";
+  burrow.proj.roles = lib.genAttrs [ "career-drift" ] (_: "local-provider");
+}
+"#;
+    let found = policy::check_nix("modules/machine.nix", pinned);
+    let lines = |kind: Kind| -> Vec<usize> {
+        found
+            .iter()
+            .filter(|f| f.kind == kind)
+            .map(|f| f.line)
+            .collect()
+    };
+    assert_eq!(lines(Kind::RoleEngineOverride), [3, 6, 7], "{found:#?}");
+    assert_eq!(lines(Kind::HardcodedModelPin), [4], "{found:#?}");
+    assert_eq!(lines(Kind::HardcodedEffortPin), [5], "{found:#?}");
+}

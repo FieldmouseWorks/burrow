@@ -48,6 +48,7 @@ impl Race {
         cfg.settings = Some(burrow_settings::Config {
             overlay: t.join("overlay.json"),
             pipeline,
+            host_roles: crate::config::tests::HOST_ROLES.map(String::from).into(),
             ..Default::default()
         });
         crate::config::tests::set(&mut cfg, t, &["role sweeper claude-api"]);

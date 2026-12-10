@@ -10,6 +10,34 @@ let
   # from the door's own 0700 state, which burrow-events can't read.
   doorWake = "${stateDir}/settings-door-wake/wake.json";
   package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
+  # The roles burrow's code starts (crates/burrow-settings/src/registry.rs,
+  # whose tests hold this list to it), and the ones this machine's flake
+  # starts on its own: its inbox labels' roles and the inbox's ownerRole,
+  # when the inbox runs, and any it names in extraRoles.
+  registryData = builtins.fromJSON (builtins.readFile ../crates/burrow-settings/src/registry/names.json);
+  registeredRoles = registryData.registered;
+  manualRoles = registryData.manual;
+  registeredUnitRoles = lib.subtractLists manualRoles registeredRoles;
+  inbox = lib.attrByPath [ "burrow" "proj" "inbox" ] { } config;
+  inboxRuns = (config.burrow.proj.enable or false) && (inbox.enable or false);
+  hostRoles = lib.subtractLists registeredRoles (lib.unique (
+    lib.optionals inboxRuns (lib.attrValues (inbox.roles or { }) ++ lib.optional ((inbox.ownerRole or null) != null) inbox.ownerRole)
+    ++ cfg.extraRoles
+  ));
+  # What a module's own work, its units' `proj run --role`, may start as:
+  # any registered role outside Class::Manual (held to the registry in
+  # names.json), plus this machine's flake-declared roles.
+  unitRoles = registeredUnitRoles ++ hostRoles;
+  # Each role a module's own work starts as, by the option naming it, while
+  # that work is on.
+  moduleRoles = lib.filterAttrs (_: role: role != null) (lib.mapAttrs (_: path:
+    if lib.attrByPath (path ++ [ "enable" ]) false config then lib.attrByPath (path ++ [ "role" ]) null config else null
+  ) {
+    "burrow.autoland.plugins.fix.role" = [ "burrow" "autoland" "plugins" "fix" ];
+    "burrow.autoland.plugins.job.role" = [ "burrow" "autoland" "plugins" "job" ];
+    "burrow.autoland.plugins.judge.role" = [ "burrow" "autoland" "plugins" "judge" ];
+    "burrow.autoland.reviewer.role" = [ "burrow" "autoland" "reviewer" ];
+  });
   settings = {
     overlay = "${stateDir}/settings/overlay.json";
     pipeline = config.burrow.pipeline.file;
@@ -34,6 +62,7 @@ let
       ) "antigravity"
     );
     owners = cfg.owners;
+    inherit hostRoles;
     pluginsDir = cfg.plugins.dir;
     pluginFallback = cfg.plugins.fallback;
     pluginSandbox = "${cfg.plugins.sandbox}/bin/bwrap";
@@ -61,6 +90,12 @@ in {
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Repositories whose automated work may move. Unlisted and new repositories are off. Unlisted repositories can still be triaged; explicit runtime pauses vacate every role. Runtime changes use settings allow/pause.";
+    };
+    extraRoles = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9-]+");
+      default = [ ];
+      example = [ "career-drift" ];
+      description = "Roles this machine's flake starts jobs as on its own (its own units' `proj run --role NAME`), beside the ones burrow registers and the inbox's own (`burrow.proj.inbox.roles`' and `ownerRole`, collected without naming them here). `proj run` starts no role that isn't known, and `proj settings roles` lists these as the machine's own.";
     };
     owners = lib.mkOption {
       type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
@@ -112,6 +147,13 @@ in {
     };
   };
   config = lib.mkMerge [ {
+    # A module's role that's neither registered nor declared, or is in
+    # Class::Manual, would start no job: proj run refuses an unknown role,
+    # and a unit cannot start a manual role.
+    assertions = lib.mapAttrsToList (option: role: {
+      assertion = builtins.elem role unitRoles;
+      message = "${option} = \"${role}\" isn't a role a unit can start: burrow registers ${lib.concatStringsSep ", " registeredUnitRoles} (${lib.concatStringsSep ", " manualRoles} ${if builtins.length manualRoles == 1 then "is" else "are"} a start by hand's alone), and this machine's flake declares ${if hostRoles == [ ] then "none" else lib.concatStringsSep ", " hostRoles} (burrow.settings.extraRoles, burrow.proj.inbox.roles, burrow.proj.inbox.ownerRole).";
+    }) moduleRoles;
     burrow.settings = { effective = settings; file = tracked; command = "${package}/bin/burrow-settings"; };
     environment.systemPackages = [ command ];
     # The settings directory itself is the switch's (pipeline.nix).

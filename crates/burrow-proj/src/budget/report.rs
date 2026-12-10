@@ -24,14 +24,24 @@ pub fn warning_marker(job_id: &str) -> String {
     format!("<!-- proj-budget-warning {job_id} -->")
 }
 
+/// What a cap's reports are keyed by: the job id for its first cap, and the
+/// id with the cap's generation for one that replaced a stale record, so the
+/// stale record's issue, comment or notice never passes for it.
+pub fn cap_tag(job_id: &str, cap: &BudgetCap) -> String {
+    match cap.generation {
+        0 => job_id.to_owned(),
+        n => format!("{job_id} cap-{n}"),
+    }
+}
+
 /// Durable marker embedded in a job's budget-cap notice comment on its issue.
-pub fn cap_comment_marker(job_id: &str) -> String {
-    format!("<!-- proj-budget-cap-notice {job_id} -->")
+pub fn cap_comment_marker(tag: &str) -> String {
+    format!("<!-- proj-budget-cap-notice {tag} -->")
 }
 
 /// Durable marker embedded in the linked planning-bug report issue.
-pub fn planning_bug_marker(job_id: &str) -> String {
-    format!("<!-- proj-budget-planning-bug {job_id} -->")
+pub fn planning_bug_marker(tag: &str) -> String {
+    format!("<!-- proj-budget-planning-bug {tag} -->")
 }
 
 /// Whether a standalone (non-inbox) job belongs to the machine's own
@@ -404,6 +414,8 @@ pub fn deliver_for_issue(
     }
 
     if let Some(cap) = load_cap(job) {
+        delivery.track_cap(&cap);
+        let tag = cap_tag(job.id, &cap);
         if !delivery.planning_bug_delivered {
             let target_repo = planning_bug_repo(cfg, job, Some(source_repo))
                 .unwrap_or_else(|| source_repo.to_owned());
@@ -413,7 +425,7 @@ pub fn deliver_for_issue(
                 save_delivery(job, &delivery)?;
             }
             let (title, body) = render_planning_bug_issue(job.id, &cap);
-            let marker = planning_bug_marker(job.id);
+            let marker = planning_bug_marker(&tag);
             if let Some((num, url)) =
                 file_planning_bug_once(cfg, &target_repo, &marker, &title, &body)
             {
@@ -432,7 +444,7 @@ pub fn deliver_for_issue(
                 save_delivery(job, &delivery)?;
             }
             let body = render_cap_comment_body(job.id, &cap, delivery.planning_bug_url.as_deref());
-            let marker = cap_comment_marker(job.id);
+            let marker = cap_comment_marker(&tag);
             if post_marked_comment_once(cfg, source_repo, source_n, &marker, &body) {
                 delivery.cap_comment_delivered = true;
                 save_delivery(job, &delivery)?;
@@ -476,6 +488,9 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     }
 
     let mut delivery = load_delivery(job)?;
+    if let Some(c) = &cap {
+        delivery.track_cap(c);
+    }
     let mut all_ok = true;
 
     if let Some(w) = warning
@@ -505,6 +520,7 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
     if let Some(c) = cap
         && !delivery.planning_bug_delivered
     {
+        let tag = cap_tag(job.id, &c);
         if !machinery && let Some(target_repo) = planning_bug_repo(cfg, job, None) {
             if !delivery.planning_bug_attempted {
                 delivery.planning_bug_attempted = true;
@@ -512,7 +528,7 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
                 save_delivery(job, &delivery)?;
             }
             let (title, body) = render_planning_bug_issue(job.id, &c);
-            let marker = planning_bug_marker(job.id);
+            let marker = planning_bug_marker(&tag);
             if let Some((num, url)) =
                 file_planning_bug_once(cfg, &target_repo, &marker, &title, &body)
             {
@@ -531,7 +547,7 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
             };
             if notify_handled(
                 notify,
-                &format!("proj-budget-cap-{}", job.id),
+                &format!("proj-budget-cap-{}", tag.replace(' ', "-")),
                 &title,
                 &body,
             ) {
@@ -565,11 +581,15 @@ fn notify_handled(notify: &Path, key: &str, title: &str, body: &str) -> bool {
 /// True while a job has a recorded warning or cap whose durable delivery is not
 /// yet complete (used by `prune.rs` and `watch.rs`).
 pub fn has_pending_reports(job: &Job) -> bool {
-    let Ok(delivery) = load_delivery(job) else {
+    let Ok(mut delivery) = load_delivery(job) else {
         return true;
     };
     let warn_pending = load_warning(job).is_some() && !delivery.warning_delivered;
-    let cap_pending = load_cap(job).is_some()
+    let cap = load_cap(job);
+    if let Some(c) = &cap {
+        delivery.track_cap(c);
+    }
+    let cap_pending = cap.is_some()
         && (!delivery.planning_bug_delivered
             || (job.file(crate::record::JobFile::InboxIssue).exists()
                 && !delivery.cap_comment_delivered));

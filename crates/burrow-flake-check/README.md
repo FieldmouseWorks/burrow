@@ -20,7 +20,7 @@ apart at once. Either way, what fails keeps its own error, as it had
 evaluated apart. Each batch says when it's done, and in how long.
 Evaluations finish and derivations are rooted before
 builds start. They run side by side, a core and 4G each, as long as the
-job's memory lasts: what one holds isn't known before it runs (`memory.rs`
+job's memory lasts: what one holds isn't known before it runs (`memory/`
 says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
 evaluate again alone once the rest have (#1484), or to split if it's a
@@ -331,7 +331,7 @@ it on with the workflow's two inputs.
 and the store (the local store and an optional configured build store), usable
 without GitHub or workflow YAML:
 
-- Evaluates every flake output once, in batches, under `memory.rs` memory
+- Evaluates every flake output once, in batches, under `memory/` memory
   budgeting, recording per-output (`outputs[].eval_ms`, `checks[].eval_ms`:
   each output's even share of its batch's time) and total `plan` evaluation
   time (`timing.eval_ms`, `timing.discovery_ms`, `timing.store_query_ms`)

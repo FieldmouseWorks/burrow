@@ -68,7 +68,9 @@ pub struct New {
     /// Explicit per-job effort choice, validated against the engine's declared
     /// offers at launch.
     pub effort: Option<String>,
-    /// The kind of work it is, which picks its engine (Config::roles).
+    /// The kind of work it is, which picks its engine (Config::roles): a
+    /// registered role or one this machine's flake declares. The CLI's run
+    /// with no `--role` is `manual`.
     pub role: Option<String>,
     /// The pipeline layer its automated work is in (`--layer`): `jobs`
     /// unless its starter says.
@@ -392,6 +394,9 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
         }
         super::starter::check(&new)?;
         super::starter::check_layer(cfg, new.layer)?;
+        // Started by hand with no --role: the registry's manual role.
+        new.role
+            .get_or_insert_with(|| burrow_settings::registry::MANUAL.to_owned());
         start_job(cfg, &new, p, &args[i + 1])?
     };
     put(&format!("{id}\n"));
@@ -445,6 +450,13 @@ fn start_job_with(
     }
     if !new.since.as_deref().is_none_or(|t| since_time(t, now())) {
         return Err(Fail::new(2, SINCE));
+    }
+    // A job starts only as a known role: a registered one, or one this
+    // machine's flake declares (burrow-settings' registry).
+    if let Some(role) = new.role.as_deref() {
+        let host = cfg.settings.as_ref().map_or(&[][..], |s| &s.host_roles[..]);
+        burrow_settings::registry::check(role, host)
+            .map_err(|e| Fail::new(2, format!("proj run --role: {e}")))?;
     }
     for d in [&new.limit, &new.idle].into_iter().flatten() {
         if !duration(d) {
@@ -524,7 +536,10 @@ fn start_job_with(
     let parent = std::env::var("PROJ_JOB").ok().filter(|s| !s.is_empty());
     // A launch from inside a job inherits that job's automation: only a
     // parent bound as manual can start manual work.
-    let automated = new.role.is_some()
+    let automated = new
+        .role
+        .as_deref()
+        .is_some_and(|r| !burrow_settings::registry::manual(r))
         || new.usage_kind.is_some()
         || parent
             .as_deref()

@@ -135,7 +135,8 @@ fn format_job_row(
     };
     let ctx = snap.current_session_context.max(snap.peak_session_context);
 
-    let flag = if let Some(c) = cap {
+    // A record that no longer holds is history, not a cap or a warning.
+    let flag = if let Some(c) = cap.filter(|c| c.holds()) {
         format!(" [BUDGET CAPPED: {}]", c.breach.summary)
     } else if let Some(b) = evaluate_breach(snap, &cfg.budgets) {
         format!(" [BUDGET CAPPED: {}]", b.summary)
@@ -143,7 +144,7 @@ fn format_job_row(
         let mut dims = half_crossed_dimensions(snap, &cfg.budgets);
         if let Some(w) = warning {
             for d in &w.dimensions {
-                if !dims.contains(d) {
+                if d.holds() && !dims.contains(d) {
                     dims.push(*d);
                 }
             }
