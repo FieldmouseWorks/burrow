@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod classify;
 #[path = "coverage.rs"]
 mod coverage;
+#[path = "red_base.rs"]
+mod red_base;
 #[path = "removal.rs"]
 mod removal;
 #[path = "schedule.rs"]
@@ -339,25 +341,42 @@ impl Negative {
         if self.removal_breaks(Some(t), Some(slot))? {
             return self.fails_restored(t, log, Some(slot));
         }
-        self.tests_own(t, timed_out, Some(slot))
+        self.tests_own(t, log, timed_out, Some(slot))
     }
-    /// Whether a check that failed itself is the new tests catching the
-    /// base: the same check on the base passes, and, where it timed out, on
-    /// the head.
+    /// Whether a check that failed itself, with `log`, is the new tests
+    /// catching the base: the same check on the base passes, and, where it
+    /// timed out, on the head. Where the base fails too, as every base of a
+    /// red branch does, only a test libtest shows failing on the new tests
+    /// alone counts ([`red_base`]).
     pub(super) fn tests_own(
         &self,
         t: &Target,
+        log: &[u8],
         timed_out: bool,
         slot: Option<&memory::Slot>,
     ) -> Result<bool> {
         let work = &self.work.0;
-        if !t.base.is_empty() && !matches!(self.alone(&t.base, &work.join("roots"))?, Alone::Passed)
-        {
-            println!(
-                "{}, the same check on the base, fails too, so it can't tell",
-                t.base
-            );
-            return Ok(false);
+        if !t.base.is_empty() {
+            let own = match self.alone(&t.base, &work.join("roots"))? {
+                Alone::Passed => None,
+                Alone::Failed(base) if !timed_out => Some(red_base::own_failures(log, &base)),
+                Alone::Failed(_) | Alone::Unsure | Alone::Stopped => Some(Vec::new()),
+            };
+            if let Some(own) = own {
+                if own.is_empty() {
+                    println!(
+                        "{}, the same check on the base, fails too, so it can't tell",
+                        t.base
+                    );
+                    return Ok(false);
+                }
+                println!(
+                    "{}, the same check on the base, fails too, but each of these fails with the new tests in a test binary the base ran to its end without it failing: {}",
+                    t.base,
+                    own.join(", ")
+                );
+                return Ok(true);
+            }
         }
         if timed_out {
             return self.passes_on_head(t, work, slot);
