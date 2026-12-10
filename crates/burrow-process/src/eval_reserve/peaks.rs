@@ -4,12 +4,19 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use super::TREE_KEY_PREFIX;
+
 /// Recent peak samples kept per evaluation key.
 pub(super) const PEAK_WINDOW: usize = 16;
 /// Distinct evaluation keys a single dynamic UID may introduce per coalescing window.
 pub(super) const MAX_PEAK_KEYS_PER_DYNAMIC_UID: usize = 12;
 /// Coalescing window for dynamic-UID peak updates on the same key (10 minutes).
 pub(super) const DYNAMIC_PEAK_COALESCE_MS: u64 = 10 * 60 * 1000;
+/// Most evaluation keys `peaks.json` keeps learned.
+pub(super) const MAX_PEAK_KEYS: usize = 256;
+/// Most of those that may be one work tree's own (`tree:`, [`super::eval_key`]
+/// without a repository name).
+pub(super) const MAX_TREE_PEAK_KEYS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct PeakEntry {
@@ -65,16 +72,75 @@ impl PeakFile {
         }
     }
 
-    pub(super) fn evict_oldest(&mut self) {
-        if let Some(oldest) = self
-            .peaks
-            .iter()
-            .min_by_key(|(_, entry)| entry.updated_ms)
-            .map(|(k, _)| k.clone())
-        {
-            self.peaks.remove(&oldest);
+    /// Learns `peak` for `key` as [`Self::record`] does, first evicting
+    /// what the table's bounds say must go for a new key: [`MAX_PEAK_KEYS`]
+    /// in all, and no more than [`MAX_TREE_PEAK_KEYS`] of them `tree:` keys.
+    /// A `tree:` key is learned by any local run in any checkout or
+    /// temporary repository, so tree keys only ever displace each other,
+    /// oldest first; a persistent key (a repo's, a proof's, a VM test's:
+    /// any other) displaces the oldest tree key first, and the oldest
+    /// persistent one only when persistent keys alone fill the table.
+    /// `may_evict` false (a dynamic user) learns only what needs no
+    /// eviction. Nothing changes when it errs.
+    pub(super) fn learn(
+        &mut self,
+        key: &str,
+        peak: i128,
+        floor: i128,
+        now: u64,
+        may_evict: bool,
+    ) -> Result<(), &'static str> {
+        let evict = self.evictions_for(key)?;
+        if !evict.is_empty() && !may_evict {
+            return Err("dynamic user cannot evict existing evaluation peak keys");
         }
+        for old in &evict {
+            self.peaks.remove(old);
+        }
+        self.record(key, peak, floor, now);
+        Ok(())
     }
+
+    /// The keys to evict, oldest first, before `key` may be learned.
+    fn evictions_for(&self, key: &str) -> Result<Vec<String>, &'static str> {
+        if self.peaks.contains_key(key) {
+            return Ok(Vec::new());
+        }
+        let oldest_first = |tree: bool| {
+            let mut keys: Vec<(&String, u64)> = self
+                .peaks
+                .iter()
+                .filter(|(k, _)| is_tree_key(k) == tree)
+                .map(|(k, e)| (k, e.updated_ms))
+                .collect();
+            keys.sort_by_key(|&(k, at)| (at, k));
+            keys.into_iter().map(|(k, _)| k.clone())
+        };
+        let trees = oldest_first(true).collect::<Vec<_>>();
+        let over_total = (self.peaks.len() + 1).saturating_sub(MAX_PEAK_KEYS);
+        if is_tree_key(key) {
+            let over_trees = (trees.len() + 1).saturating_sub(MAX_TREE_PEAK_KEYS);
+            let need = over_total.max(over_trees);
+            if need > trees.len() {
+                return Err(
+                    "persistent evaluation peak keys fill the table; a tree: key never displaces one",
+                );
+            }
+            return Ok(trees.into_iter().take(need).collect());
+        }
+        Ok(trees
+            .into_iter()
+            .chain(oldest_first(false))
+            .take(over_total)
+            .collect())
+    }
+}
+
+/// Whether `key` is one work tree's own ([`super::eval_key`] with neither
+/// `BURROW_EVAL_KEY` nor `GITHUB_REPOSITORY`): a local run's, in whichever
+/// checkout or temporary repository it ran.
+pub(super) fn is_tree_key(key: &str) -> bool {
+    key.starts_with(TREE_KEY_PREFIX)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,3 +237,7 @@ impl DynamicPeakLimiter {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "peaks_tests.rs"]
+mod tests;

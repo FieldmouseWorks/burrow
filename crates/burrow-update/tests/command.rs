@@ -116,7 +116,7 @@ impl Machine {
     /// through sudo wherever the tests run: as nobody, when they run as
     /// root.
     fn command(&self, words: &[&str]) -> Command {
-        let mut c = Command::new(program());
+        let mut c = burrow_test::command(program());
         c.arg(self.path("config.json"))
             .args(words)
             .env("FAKE", self.path("fake"));
@@ -166,7 +166,7 @@ fn a_work_limit_it_cant_read_exits_2_rather_than_running_with_none() {
 #[test]
 fn a_usage_or_a_config_it_cant_take_exits_2_having_run_nothing() {
     let m = Machine::new();
-    let out = Command::new(program()).output().unwrap();
+    let out = burrow_test::command(program()).output().unwrap();
     assert_eq!(
         said(&out),
         (
@@ -175,7 +175,7 @@ fn a_usage_or_a_config_it_cant_take_exits_2_having_run_nothing() {
             "usage: burrow-update CONFIG [--force | status]\n".into()
         )
     );
-    let out = Command::new(program())
+    let out = burrow_test::command(program())
         .arg(m.path("none.json"))
         .arg("status")
         .output()
@@ -340,7 +340,7 @@ fn vm_test_builds_its_derivation_only_while_main_is_where_it_was_and_when_told()
     fs::write(&drv, "").unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let word = |main: &str, answer: &str| {
-        let mut c = Command::new(program())
+        let mut c = burrow_test::command(program())
             .args(["vm-test"])
             .arg(&work)
             .args([main, "REF"])
@@ -423,7 +423,7 @@ fn vm_test_builds_its_derivation_only_while_main_is_where_it_was_and_when_told()
 
     // Not a commit, or not its three words: a usage, and nothing run.
     for words in [&["HEAD", "REF"][..], &[&now], &[&now, "REF", "more"]] {
-        let out = Command::new(program())
+        let out = burrow_test::command(program())
             .arg("vm-test")
             .arg(&work)
             .args(words)

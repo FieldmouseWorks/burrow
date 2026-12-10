@@ -212,14 +212,18 @@ impl Scratch {
     }
 
     /// A command with nothing of this process's environment but PATH: HOME
-    /// and TMPDIR are the scratch directory, and git reads no system config.
+    /// and TMPDIR are the scratch directory, git reads no system config,
+    /// and evaluations reserve memory in the scratch's stand-in for the
+    /// machine's coordinator, never in the coordinator of the machine the
+    /// test runs on.
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("PATH", self.path_var())
             .env("HOME", self.path())
             .env("TMPDIR", self.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(burrow_test::EVAL_MACHINE_ENV, self.join("eval-machine"));
         cmd
     }
 

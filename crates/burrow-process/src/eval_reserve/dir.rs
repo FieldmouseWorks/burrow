@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -268,7 +268,7 @@ fn try_private_dir(dir: &Path, creds: &ProcessCreds) -> Option<PathBuf> {
 
 fn probe_default_socket(socket_path: &Path) -> Option<(Backend, bool)> {
     match fs::symlink_metadata(socket_path) {
-        Ok(_) => Some(match super::daemon::validate_socket_path(socket_path) {
+        Ok(_) => Some(match super::server::validate_socket_path(socket_path) {
             Ok(()) => (Backend::Socket(socket_path.to_path_buf()), true),
             Err(why) => (
                 Backend::Unavailable(format!("{}: {why}", socket_path.display())),
@@ -326,6 +326,48 @@ pub(super) struct ResolveEnv<'a> {
     pub(super) allow_test_mock: bool,
     pub(super) mock_mem: bool,
     pub(super) runner_temp: Option<&'a OsStr>,
+    /// A test's stand-in for the machine's coordinator ([`stand_in_machine`]).
+    pub(super) stand_in: Option<&'a Path>,
+}
+
+/// The variable a debug build's program reads a stand-in for the machine's
+/// coordinator from ([`stand_in_machine`]): a test sets it on each program
+/// it runs. A release build never reads it.
+pub const TEST_MACHINE_DIR_ENV: &str = "BURROW_EVAL_TEST_MACHINE_DIR";
+
+static STAND_IN: OnceLock<PathBuf> = OnceLock::new();
+
+/// For tests: every machine pool this process makes from now on
+/// ([`super::Pool::machine`], [`super::Pool::machine_for_key`]) reserves and
+/// learns in `dir`, a reservation directory standing in for the machine's
+/// coordinator wherever the machine's own reservations would be used (its
+/// socket, in a heavy slot or on a self-hosted runner too, or a private
+/// per-user directory); so no test reserves or learns peaks on the machine
+/// it runs on. Its pools are shared in a heavy slot or on a self-hosted
+/// runner and unshared outside them, as a machine without a coordinator
+/// (CI's) gives them, whether or not the machine running the test has one,
+/// so a test admits the same wherever it runs. A state the test
+/// sets itself outside those contexts (`BURROW_EVAL_SOCKET`,
+/// `BURROW_EVAL_STATE_DIR`, or mocked memory) still wins, and a dynamic
+/// user never gets a stand-in. The first call's `dir` holds for the
+/// process, and each call returns it. A debug build's program reads the
+/// same from [`TEST_MACHINE_DIR_ENV`], which a test sets on what it runs.
+pub fn stand_in_machine(dir: PathBuf) -> &'static Path {
+    STAND_IN.get_or_init(|| dir)
+}
+
+/// The stand-in: the process's own ([`stand_in_machine`]), else its
+/// environment's where test mocks are allowed (debug builds).
+pub(super) fn stand_in_dir(
+    set: Option<&Path>,
+    from_env: Option<&OsStr>,
+    allow_test_mock: bool,
+) -> Option<PathBuf> {
+    set.map(Path::to_path_buf).or_else(|| {
+        from_env
+            .filter(|v| allow_test_mock && !v.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 fn isolated_mock_backend(runner_temp: Option<&OsStr>, shared: bool) -> (Backend, bool) {
@@ -352,7 +394,11 @@ pub(super) fn resolve_backend_with(
     fn non_empty(v: Option<&OsStr>) -> Option<&OsStr> {
         v.filter(|s| !s.is_empty())
     }
+    let stand_in = env.stand_in.filter(|_| !is_dynamic_uid(creds.euid));
     if requires_shared_machine_dir(creds.euid, env.heavy_slot, env.runner_env) {
+        if let Some(dir) = stand_in {
+            return (Backend::Dir(dir.to_path_buf()), true);
+        }
         if let Some(socket_backend) = probe_default_socket(default_socket) {
             return socket_backend;
         }
@@ -379,6 +425,9 @@ pub(super) fn resolve_backend_with(
     if env.allow_test_mock && env.mock_mem {
         return isolated_mock_backend(env.runner_temp, false);
     }
+    if let Some(dir) = stand_in {
+        return (Backend::Dir(dir.to_path_buf()), false);
+    }
     resolve_machine_backend(
         default_socket,
         creds,
@@ -397,7 +446,9 @@ pub(super) fn resolve_backend_with(
 /// honors `BURROW_EVAL_SOCKET` or `BURROW_EVAL_STATE_DIR` when set, uses
 /// isolated test state in debug/test builds (`cfg!(debug_assertions)`) when
 /// `MEMINFO`/`CGROUP_PROC` are set, and otherwise falls back to the coordinator
-/// socket or a private per-user directory.
+/// socket or a private per-user directory. A test's stand-in for the machine
+/// ([`stand_in_machine`]) takes the place of the machine's own reservations
+/// in either context.
 pub(super) fn resolve_backend() -> (Backend, bool) {
     let creds = current_creds();
     let heavy_slot = env::var_os("HEAVY_SLOT");
@@ -408,6 +459,11 @@ pub(super) fn resolve_backend() -> (Backend, bool) {
     let mock_mem = allow_test_mock
         && (env::var_os("MEMINFO").is_some() || env::var_os("CGROUP_PROC").is_some());
     let runner_temp = env::var_os("RUNNER_TEMP");
+    let stand_in = stand_in_dir(
+        STAND_IN.get().map(PathBuf::as_path),
+        env::var_os(TEST_MACHINE_DIR_ENV).as_deref(),
+        allow_test_mock,
+    );
     let resolve_env = ResolveEnv {
         heavy_slot: heavy_slot.as_deref(),
         runner_env: runner_env.as_deref(),
@@ -416,6 +472,7 @@ pub(super) fn resolve_backend() -> (Backend, bool) {
         allow_test_mock,
         mock_mem,
         runner_temp: runner_temp.as_deref(),
+        stand_in: stand_in.as_deref(),
     };
     let mut fallbacks = Vec::new();
     if let Some(d) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
@@ -560,3 +617,11 @@ pub(super) fn acquire_flock(dir: &Path, timeout: Duration) -> io::Result<File> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dir_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod resolve_tests;
