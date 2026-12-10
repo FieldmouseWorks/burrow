@@ -1,3 +1,9 @@
+/// Its doctest links the library as the toolchain's rustc built it
+/// (tests/house-members.nix's house-members-shared-deps).
+///
+/// ```
+/// assert_eq!(members_shared::answer(), 42);
+/// ```
 pub fn answer() -> u32 {
     42
 }

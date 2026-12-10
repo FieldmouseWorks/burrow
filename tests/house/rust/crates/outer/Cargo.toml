@@ -8,3 +8,6 @@ edition = "2024"
 
 [dependencies]
 house-fixture-inner = { path = "tests/inner" }
+
+[dev-dependencies]
+house-fixture-outer-benches = { path = "benches" }

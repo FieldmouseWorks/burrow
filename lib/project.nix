@@ -34,9 +34,18 @@
   # scripts run, `buildInputs = pkgs: [ pkgs.alsa-lib ]` for the libraries.
   # `members = true` (a workspace with no root package) makes each member
   # with a binary a package of its own, named as its crate and built from
-  # only the members it reaches by path, with the lockfile cut down to what
-  # they use: what runs one program rebuilds only for a change that reaches
-  # it. packages.default then joins them.
+  # only the code of the members it reaches by path: what runs one program
+  # rebuilds for a change to code that reaches it, or to a manifest or the
+  # lockfile, which the shared dependency build (deps) is made from.
+  # packages.default then joins them. Each package's tests are a check of
+  # its own, rust-test-PACKAGE, built without the other packages' tests, so
+  # a change to one package's tests reruns only its own; `readsTests =
+  # [ "lints" ]` names the packages whose tests read every package's tests
+  # (a lint over them), whose checks build with them all. `testBins =
+  # { cli-tests = [ "cli" ]; }` names, for a package whose tests run other
+  # packages' programs, those packages: its check builds their programs
+  # first (`cargo build --bins -p`), beside its tests where `cargo test
+  # --workspace` would have (its testBinaries holds only the tests).
   rust ? null,
   # Python: ruff's error rules (syntax errors, undefined names) over DIRS.
   # `format = true` also holds them to `ruff format`.
@@ -69,6 +78,8 @@ let
     runtimeInputs = _: [ ];
     include = [ ];
     members = false;
+    readsTests = [ ];
+    testBins = { };
     nativeBuildInputs = _: [ ];
     buildInputs = _: [ ];
   } // (if rust == null then { } else rust);
@@ -119,11 +130,13 @@ let
 
   # The workspace's binaries, built for release: packages.default, what a
   # machine installs.
-  rustPackage = pkgs: (craneFor pkgs).buildPackage ({
+  rustPackage = pkgs: let shared = rustShared pkgs; in (craneFor pkgs).buildPackage ({
     src = packageSource pkgs;
     strictDeps = true;
     nativeBuildInputs = rustCfg.nativeBuildInputs pkgs;
     buildInputs = rustCfg.buildInputs pkgs;
+    cargoArtifacts = shared.release;
+    inherit (shared.settings) cargoVendorDir RUSTC;
     cargoExtraArgs = "--locked --workspace";
     # The gate runs the tests.
     doCheck = false;
@@ -131,16 +144,13 @@ let
     passthru = { inherit rev; };
   } // runtime pkgs);
 
-  # rust.members: each member with a binary, built alone. Its workspace is
-  # the member and those it reaches by path (dev and build dependencies
-  # too, since cargo loads them), the root manifest kept but for the other
-  # members and the shared dependencies none of these use; its lockfile is
-  # what those members reach through Cargo.lock's own dependency lists. Both
-  # are written from what evaluation reads, never paths into the repo, so
-  # only the member's sources and what it uses are its inputs.
+  # rust.members: each member with a binary, built alone (`cargo build -p`)
+  # from the code of the packages it reaches (coneOf) and, of every other,
+  # only what Cargo reads to load the workspace: its manifest and the
+  # stand-in for each of its targets that the shared dependency build's
+  # source has. Its dependencies are built there already (deps).
   readToml = path: builtins.fromTOML (builtins.readFile path);
   rootToml = readToml (rustDir + "/Cargo.toml");
-  lockToml = readToml (rustDir + "/Cargo.lock");
   memberDirs =
     let dirs = rootToml.workspace.members or [ ]; in
     if rootToml ? package then throw "rust.members: the workspace in ${rustCfg.dir} has a root package; members wants one without"
@@ -151,62 +161,6 @@ let
   depTables = toml:
     lib.concatMap (t: map (kind: t.${kind} or { }) [ "dependencies" "dev-dependencies" "build-dependencies" ])
       ([ toml ] ++ lib.attrValues (toml.target or { }));
-  # PATH, as DIR's manifest gives it, from the workspace's root.
-  fromRoot = dir: path: lib.concatStringsSep "/" (lib.foldl'
-    (parts: part:
-      if part == "." || part == "" then parts
-      else if part != ".." then parts ++ [ part ]
-      else if parts == [ ] then throw "rust.members: ${dir} depends on ${path}, outside the workspace"
-      else lib.init parts)
-    [ ] (lib.splitString "/" "${dir}/${path}"));
-  # The members DIR depends on: by a path of its own, or by the workspace's
-  # for a dependency it inherits.
-  memberDeps = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
-    let inherited = rootToml.workspace.dependencies.${name} or { }; in
-    if !builtins.isAttrs d then [ ]
-    else if d ? path then [ (fromRoot dir d.path) ]
-    else if (d.workspace or false) && builtins.isAttrs inherited && inherited ? path then [ (fromRoot "." inherited.path) ]
-    else [ ]) t)) (depTables (memberToml dir));
-  closureOf = dir: map (x: x.key) (builtins.genericClosure {
-    startSet = [ { key = dir; } ];
-    operator = x: map (key: { inherit key; }) (memberDeps x.key);
-  });
-  manifestFor = dirs:
-    let
-      shared = lib.concatMap (d: lib.concatMap
-        (t: lib.attrNames (lib.filterAttrs (_: v: builtins.isAttrs v && (v.workspace or false)) t))
-        (depTables (memberToml d))) dirs;
-      ws = rootToml.workspace;
-    in
-    rootToml // {
-      workspace = builtins.removeAttrs ws [ "default-members" "exclude" ] // { members = dirs; }
-        // lib.optionalAttrs (ws ? dependencies) { dependencies = lib.getAttrs (lib.unique shared) ws.dependencies; };
-    };
-  # A lock entry's dependency ("NAME", "NAME VERSION" or "NAME VERSION
-  # (SOURCE)", whatever tells it apart) as its entry.
-  lockByName = lib.groupBy (p: p.name) lockToml.package;
-  lockKey = p: "${p.name} ${p.version} ${p.source or ""}";
-  lockDep = spec:
-    let
-      parts = lib.splitString " " spec;
-      at = n: builtins.elemAt parts n;
-      found = builtins.filter
-        (p: (builtins.length parts < 2 || p.version == at 1) && (builtins.length parts < 3 || "(${p.source or ""})" == at 2))
-        (lockByName.${at 0} or [ ]);
-    in
-    if builtins.length found == 1 then builtins.head found
-    else throw "rust.members: Cargo.lock has ${toString (builtins.length found)} entries for ${spec}";
-  lockFor = dirs:
-    let
-      names = map (d: (memberToml d).package.name) dirs;
-      reached = builtins.genericClosure {
-        startSet = map (p: { key = lockKey p; inherit p; })
-          (builtins.filter (p: !(p ? source) && builtins.elem p.name names) lockToml.package);
-        operator = x: map (p: { key = lockKey p; inherit p; }) (map lockDep (x.p.dependencies or [ ]));
-      };
-      kept = lib.genAttrs (map (x: x.key) reached) (_: true);
-    in
-    lockToml // { package = builtins.filter (p: kept ? ${lockKey p}) lockToml.package; };
   # What the packages are built from: the workspace's Cargo sources, less
   # its tests (cargoTests). A member's package takes its own part of it.
   packageSource = pkgs: lib.cleanSourceWith {
@@ -252,13 +206,7 @@ let
       name = baseNameOf path;
       dir = dirOf path;
       at = pathOf;
-      # The package it's in: the nearest directory, its own included, whose
-      # manifest has a [package].
-      owner = d:
-        if cargoPackages ? ${d} then cargoPackages.${d}
-        else if d == rustRoot || !(lib.hasPrefix "${rustRoot}/" d) then null
-        else owner (dirOf d);
-      pkg = owner (builtins.unsafeDiscardStringContext dir);
+      pkg = packageOf (builtins.unsafeDiscardStringContext dir);
       integration = name == "tests" && type == "directory" && dir == pkg.dir;
       module = (type == "directory" || lib.hasSuffix ".rs" name) && pkg.modules.${path} or false;
     in
@@ -278,7 +226,9 @@ let
   resolvePath = dir: rel: "/" + lib.concatStringsSep "/" (lib.foldl'
     (acc: part: if part == "" || part == "." then acc else if part == ".." then lib.init acc else acc ++ [ part ])
     [ ] (lib.splitString "/" "${dir}/${rel}"));
-  cargoDirs =
+  # The workspace's members its manifest names: those its globs match, less
+  # its exclude.
+  cargoMembers =
     let
       ws = rootToml.workspace or { };
       # Cargo's member globs as regexes over a directory's path from the
@@ -311,25 +261,55 @@ let
         lib.concatStrings (map part parts);
       manifestDirs = map (f: builtins.unsafeDiscardStringContext (toString (dirOf f)))
         (builtins.filter (f: baseNameOf f == "Cargo.toml") (lib.filesystem.listFilesRecursive rustDir));
-      relOf = d: lib.removePrefix "${rustRoot}/" d + "/";
-      excluded = map (e: relOf (resolvePath rustRoot e)) (ws.exclude or [ ]);
-      members = builtins.filter
-        (d: d != rustRoot && lib.any (g: builtins.match (globRegex g) (relOf d) != null) (ws.members or [ ])
-          && !(lib.any (e: lib.hasPrefix e (relOf d)) excluded))
-        manifestDirs;
-      # The directories DIR's manifest depends on by path.
-      pathDeps = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
-        let inherited = ws.dependencies.${name} or { }; in
-        if !builtins.isAttrs d then [ ]
-        else if d ? path then [ (resolvePath dir d.path) ]
-        else if (d.workspace or false) && builtins.isAttrs inherited && inherited ? path then [ (resolvePath rustRoot inherited.path) ]
-        else [ ]) t)) (depTables (readToml (pathOf "${dir}/Cargo.toml")));
     in
-    map (x: x.key) (builtins.genericClosure {
-      startSet = map (key: { inherit key; }) ([ rustRoot ] ++ members);
-      # One outside the directory isn't built from it.
-      operator = x: map (key: { inherit key; }) (builtins.filter (d: lib.hasPrefix "${rustRoot}/" d) (pathDeps x.key));
-    });
+    builtins.filter
+      (d: d != rustRoot && lib.any (g: builtins.match (globRegex g) (relOf d) != null) (ws.members or [ ])
+        && !(cargoExcluded d))
+      manifestDirs;
+  # The root and the members, and what they reach by path through the
+  # directories THROUGH takes.
+  cargoReach = through: map (x: x.key) (builtins.genericClosure {
+    startSet = map (key: { inherit key; }) ([ rustRoot ] ++ cargoMembers);
+    # One outside the directory isn't built from it.
+    operator = x: map (key: { inherit key; })
+      (builtins.filter (d: lib.hasPrefix "${rustRoot}/" d && through d) (pathDepsOf x.key));
+  });
+  cargoDirs = cargoReach (_: true);
+  # A directory under rustRoot from it, with a trailing slash.
+  relOf = d: lib.removePrefix "${rustRoot}/" d + "/";
+  # Whether the workspace's exclude leaves DIR out of its members.
+  cargoExcluded = d: lib.any (e: lib.hasPrefix (relOf (resolvePath rustRoot e)) (relOf d)) (rootToml.workspace.exclude or [ ]);
+  # The directories DIR's manifest depends on by path.
+  pathDepsOf = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
+    let inherited = rootToml.workspace.dependencies.${name} or { }; in
+    if !builtins.isAttrs d then [ ]
+    else if d ? path then [ (resolvePath dir d.path) ]
+    else if (d.workspace or false) && builtins.isAttrs inherited && inherited ? path then [ (resolvePath rustRoot inherited.path) ]
+    else [ ]) t)) (depTables (readToml (pathOf "${dir}/Cargo.toml")));
+  # The package a directory under rustRoot is in: the nearest one, itself
+  # included, whose manifest has a [package], or null.
+  packageOf = d:
+    if cargoPackages ? ${d} then cargoPackages.${d}
+    else if d == rustRoot || !(lib.hasPrefix "${rustRoot}/" d) then null
+    else packageOf (dirOf d);
+  # The packages DIR builds on: itself and those it depends on by path, dev
+  # and build dependencies too, as Cargo loads them.
+  coneOf = dir: map (x: x.key) (builtins.genericClosure {
+    startSet = [ { key = dir; } ];
+    operator = x: map (key: { inherit key; }) (builtins.filter (d: cargoPackages ? ${d}) (pathDepsOf x.key));
+  });
+  # The packages `cargo test --workspace` tests, by directory: with no
+  # [workspace], the root package alone; with one, the members, a root
+  # package among them, and what they depend on by path in the directory,
+  # as Cargo finds them, so never through a package the exclude leaves out
+  # or one that is a workspace of its own. Each with its name and its
+  # directory from the workspace's root ("" for a root package).
+  testedDirs =
+    if !(rootToml ? workspace) then [ rustRoot ]
+    else builtins.filter (d: cargoPackages ? ${d})
+      (cargoReach (d: !(cargoExcluded d) && !(readToml (pathOf "${d}/Cargo.toml") ? workspace)));
+  nameOf = d: cargoPackages.${d}.toml.package.name;
+  fromRust = d: if d == rustRoot then "" else lib.removePrefix "${rustRoot}/" d;
   cargoPackages =
     let
       info = dir:
@@ -493,7 +473,7 @@ let
           crossing = lib.concatMap (d: lib.optionals (!(out d.file))
             (builtins.filter (p: !(own p && lib.hasPrefix "${dir}/" p)) d.reads)) declarations;
         in
-        lib.nameValuePair dir { inherit dir modules kept crossing; prunable = !build && !unclear && crossing == [ ]; };
+        lib.nameValuePair dir { inherit dir toml build modules kept crossing; prunable = !build && !unclear && crossing == [ ]; };
       infos = map info (builtins.filter (d: (readToml (pathOf "${d}/Cargo.toml")) ? package) cargoDirs);
       crossed = lib.concatMap (x: x.value.crossing) infos;
       reached = d: lib.any (p: p == d || lib.hasPrefix "${d}/" p || lib.hasPrefix "${p}/" d) crossed;
@@ -503,50 +483,64 @@ let
     (memberToml dir).bin or [ ] != [ ]
     || builtins.pathExists (rustDir + "/${dir}/src/main.rs")
     || builtins.pathExists (rustDir + "/${dir}/src/bin");
-  memberPackage = pkgs: dir:
+  memberPackage = pkgs: shared: dir:
     let
       craneLib = craneFor pkgs;
       toml = memberToml dir;
-      dirs = closureOf dir;
+      name = toml.package.name;
       version = toml.package.version or "0.0.0";
-      cargoToml = craneLib.writeTOML "Cargo.toml" (manifestFor dirs);
+      cone = coneOf (resolvePath rustRoot dir);
+      others = builtins.filter (d: !(builtins.elem d cone)) (lib.attrNames cargoPackages);
+      # Another package's stand-in, beside its own manifest: crane's empty
+      # target files, and an empty build script where it has one (one that
+      # links a library must), wherever its manifest puts it.
+      standIn = d:
+        let
+          at = lib.escapeShellArg (fromRust d);
+          b = cargoPackages.${d}.toml.package.build or true;
+          script = lib.escapeShellArg (fromRust (resolvePath d (if builtins.isString b then b else "build.rs")));
+        in
+        ''
+          mkdir -p ${at}
+          cp -rn --no-preserve=mode ${shared.standIn}/${at}/. ${at}/
+        '' + lib.optionalString cargoPackages.${d}.build ''
+          mkdir -p "$(dirname ${script})"
+          touch ${script}
+        '';
     in
     craneLib.buildPackage ({
-      pname = toml.package.name;
+      pname = name;
       version = if builtins.isAttrs version then rootToml.workspace.package.version else version;
       src = lib.cleanSourceWith {
         src = craneLib.cleanCargoSource rustDir;
-        name = "${toml.package.name}-source";
+        name = "${name}-source";
         filter = path: type:
-          let rel = lib.removePrefix "${toString rustDir}/" (toString path); in
-          lib.any (d: rel == d || lib.hasPrefix "${d}/" rel || (type == "directory" && lib.hasPrefix "${rel}/" d)) dirs
-          && !(cargoTests (toString path) type);
+          let p = toString path; in
+          (lib.any (d: p == d || lib.hasPrefix "${d}/" p) cone
+            || type == "directory" && lib.any (d: lib.hasPrefix "${p}/" "${d}/") (lib.attrNames cargoPackages)
+            || builtins.elem p [ "${rustRoot}/Cargo.toml" "${rustRoot}/Cargo.lock" ]
+            || baseNameOf p == "Cargo.toml" && cargoPackages ? ${dirOf p})
+          && !(cargoTests p type);
       };
-      cargoLockParsed = lockFor dirs;
-      postPatch = "cp ${cargoToml} Cargo.toml";
-      # What it's built from, for the checks to read, and the commit, for
-      # what holds a package to one (burrow.ledger.package).
-      passthru = { inherit cargoToml rev; };
+      postPatch = lib.concatMapStrings standIn others;
+      # The commit, for what holds a package to one (burrow.ledger.package).
+      passthru = { inherit rev; };
       strictDeps = true;
       nativeBuildInputs = rustCfg.nativeBuildInputs pkgs;
       buildInputs = rustCfg.buildInputs pkgs;
-      # One build: its dependencies built apart would be a target directory
-      # kept for each member, where a member's build is seconds.
-      cargoArtifacts = null;
-      # Not --locked: the lockfile is the workspace's, cut down, and cargo
-      # may cut it further (a dependency's optional one that only another
-      # member's features turn on). The versions are still the lockfile's,
-      # the only ones vendored, and the checks hold the whole workspace's
-      # lockfile to its manifests with --locked.
-      cargoExtraArgs = "--offline -p ${toml.package.name}";
+      cargoArtifacts = shared.release;
+      inherit (shared.settings) cargoVendorDir RUSTC;
+      cargoExtraArgs = "--locked -p ${name}";
       doCheck = false;
       meta = lib.optionalAttrs ((toml.bin or [ ]) == [ ] && builtins.pathExists (rustDir + "/${dir}/src/main.rs")) {
-        mainProgram = toml.package.name;
+        mainProgram = name;
       };
     } // runtime pkgs);
   memberPackages = pkgs:
-    let members = lib.listToAttrs (map (dir: lib.nameValuePair (memberToml dir).package.name (memberPackage pkgs dir))
-      (builtins.filter hasBinary memberDirs));
+    let
+      shared = rustShared pkgs;
+      members = lib.listToAttrs (map (dir: lib.nameValuePair (memberToml dir).package.name (memberPackage pkgs shared dir))
+        (builtins.filter hasBinary memberDirs));
     in
     members // {
       default = pkgs.symlinkJoin {
@@ -580,22 +574,77 @@ let
       '';
     };
 
-  rustChecks = pkgs:
+  # Where rustSrc has the workspace, from its root.
+  srcPrefix = lib.optionalString (rustCfg.include != [ ]) "${rustCfg.dir}/";
+  # rustSrc less every package's tests (cargoTests), and a package's own
+  # files (not those of a package inside it): a check of one package's tests
+  # builds from the first with the second over it, so a change to another
+  # package's tests leaves it as it was, and the other packages' code is
+  # still there for a test that reads it.
+  untestedSrc = lib.cleanSourceWith {
+    inherit (rustSrc) src;
+    name = "source";
+    filter = path: type: !(cargoTests (builtins.unsafeDiscardStringContext (toString path)) type);
+  };
+  ownSource = d: lib.cleanSourceWith {
+    src = lib.cleanSource (pathOf d);
+    name = "source";
+    filter = path: type:
+      let
+        p = builtins.unsafeDiscardStringContext (toString path);
+        o = packageOf (if type == "directory" then p else dirOf p);
+      in
+      o != null && o.dir == d;
+  };
+
+  # What every Rust check and package builds on, per package set: the
+  # settings they share (every member, as `cargo test` builds them, where
+  # crane's default is release, which drops debug assertions and overflow
+  # checks), crane's stand-in source (the manifests and lockfile, each
+  # target an empty file) and on it the dependencies' builds, one a profile.
+  # Cargo gives a dependency the features of the packages a command builds,
+  # so each is built every way the checks and packages build it: the whole
+  # workspace (clippy, rust-package-sources, a workspace's package) and each
+  # package alone (its rust-test-PACKAGE, and its package under
+  # rust.members), and a check that builds programs for its tests
+  # (rust.testBins) has a layer of its own on the dev one (rustChecks). No
+  # change to code rebuilds them, and every check and package compiles only
+  # the workspace's own crates. Their targets go to the store as crane
+  # packs them, compressed: the build store takes each in one upload, which
+  # must end within its token's few minutes.
+  rustShared = pkgs:
     let
       craneLib = craneFor pkgs;
-      # Every member of the workspace, not only a root package or its
-      # default-members, built as `cargo test` builds them (crane's default is
-      # release, which drops debug assertions and overflow checks).
-      common = rustSrc // {
+      settings = {
         strictDeps = true;
         cargoExtraArgs = "--locked --workspace";
         CARGO_PROFILE = "dev";
         nativeBuildInputs = rustCfg.nativeBuildInputs pkgs;
         buildInputs = rustCfg.buildInputs pkgs;
-        # The dependencies' build runs on crane's stand-in source, which
-        # keeps a .cargo/config.toml but nothing beside it, where a config
-        # names files (a workspace wrapper). An included .cargo goes in
-        # whole, each on its own so the stand-in changes only with it.
+        # One set of vendored crates for all of them: Cargo knows a built
+        # dependency by its source's path. From the lockfile alone, which
+        # is all that names them.
+        cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = builtins.path { path = rustDir + "/Cargo.lock"; name = "Cargo.lock"; }; };
+        # And one compiler, the toolchain's, whatever else puts a rustc on
+        # PATH first (a testInputs one, for tests that run rustc): Cargo
+        # knows a built dependency by its compiler too, so built with
+        # another it builds them all again. Its rustdoc too, which builds
+        # the doctests against what that compiler built.
+        RUSTC = lib.getExe' craneLib.rustc "rustc";
+        RUSTDOC = lib.getExe' craneLib.rustc "rustdoc";
+      };
+      # The packages' side (release, the stand-in, rust-package-sources):
+      # the directory alone, as the packages build from it. rust.include is
+      # what the tests read, so no package waits on it, and a package
+      # evaluates where only the directory is there (flake-check.yml builds
+      # burrow-flake-check from a sparse checkout of crates and lib).
+      packaged = settings // { src = lib.cleanSource rustDir; };
+      # The checks' side (dev): rustSrc, with what the tests read beside
+      # the directory. The stand-in keeps a .cargo/config.toml but nothing
+      # beside it, where a config names files (a workspace wrapper). An
+      # included .cargo goes in whole, each on its own so the stand-in
+      # changes only with it.
+      common = settings // rustSrc // {
         extraDummyScript = lib.concatMapStrings (p: ''
           mkdir -p $out/${p}
           chmod -R u+w $out/${p}
@@ -603,13 +652,128 @@ let
           chmod -R u+w $out/${p}
         '') (builtins.filter (p: baseNameOf p == ".cargo") rustCfg.include);
       };
-      cargoArtifacts = craneLib.buildDepsOnly common;
+      deps = side: profile: commands: craneLib.buildDepsOnly (side // {
+        # Named as crane names the workspace, or else as a workspace.
+        pname = rootToml.package.metadata.crane.name or rootToml.package.name or rootToml.workspace.metadata.crane.name or "workspace";
+        CARGO_PROFILE = profile;
+        doCheck = false;
+        buildPhaseCargoCommand = lib.concatMapStringsSep "\n" (c: "cargoWithProfile ${c}") commands;
+      });
+      alone = command: names: map (n: "${command} -p ${lib.escapeShellArg n}") names;
     in
+    {
+      inherit settings packaged common;
+      standIn = craneLib.mkDummySrc packaged;
+      dev = deps common "dev" ([ "check --locked --workspace --all-targets" ]
+        ++ lib.optionals rustCfg.test (alone "test --locked --no-run" (map nameOf testedDirs)));
+      release = deps packaged "release" ([ "build --locked --workspace" ]
+        ++ lib.optionals rustCfg.members (alone "build --locked" (map (d: (memberToml d).package.name) (builtins.filter hasBinary memberDirs))));
+    };
+
+  rustChecks = pkgs:
+    let
+      craneLib = craneFor pkgs;
+      inherit (rustShared pkgs) packaged common dev release;
+      # PACKAGE's tests, `cargo test -p PACKAGE`, and their test executables.
+      tests = d:
+        let
+          name = nameOf d;
+          whole = builtins.elem name rustCfg.readsTests;
+          extraBins = rustCfg.testBins.${name} or [ ];
+          programs = lib.concatMapStrings (p: "cargoWithProfile build --locked --bins -p ${lib.escapeShellArg p}\n") extraBins;
+          # untestedSrc with its own files over it, or all of it.
+          view = common // {
+            src = if whole then rustSrc.src else untestedSrc;
+            pname = name;
+            cargoArtifacts = dev;
+            cargoExtraArgs = "--locked -p ${lib.escapeShellArg name}";
+            postUnpack = lib.optionalString (!whole) ''
+              cp -rT --no-preserve=ownership ${ownSource d} "$sourceRoot"/${lib.escapeShellArg (srcPrefix + fromRust d)}
+              chmod -R u+w "$sourceRoot"
+            '' + (rustSrc.postUnpack or "");
+            # Nor on these. A test target packs to GiBs, more than the build
+            # store takes in one upload: the base's pass never got there, and
+            # each negative run built and ran it again to tell that the base
+            # passes (#1730).
+            doInstallCargoArtifacts = false;
+          };
+        in
+        craneLib.cargoTest (view // {
+          nativeBuildInputs = rustCfg.nativeBuildInputs pkgs ++ rustCfg.testInputs pkgs;
+          # It reads the whole directory, but runs only its package's tests
+          # and the fixtures beside them (lib/rust-test-files.nix).
+          passthru.testFiles = import ./rust-test-files.nix {
+            root = rustDir;
+            prefix = if rustCfg.dir == "." then "" else rustCfg.dir;
+            packages = map fromRust (lib.attrNames cargoPackages);
+            tested = [ (fromRust d) ];
+            inherit (rustCfg) include;
+          };
+          # Its test executables, built as it builds them but not run, each
+          # in bin/, for a check that runs the tests a Nix build can't
+          # (#[ignore]d, with --include-ignored) where they can, a VM test:
+          # the sandbox's seccomp filter refuses every setxattr, so no ACL,
+          # say. Only a change to its tests or to code changes them, and the
+          # negative run builds a check that runs them only for those; such
+          # a check says so in its testFiles. Its cargo arguments are written
+          # into the command, as cargoTest writes them, so the shell unquotes
+          # whatever escapeShellArg quotes; expanded from a variable, it
+          # wouldn't.
+          passthru.testBinaries = craneLib.mkCargoDerivation (builtins.removeAttrs view [ "cargoExtraArgs" ] // {
+            pnameSuffix = "-test-binaries";
+            nativeBuildInputs = rustCfg.nativeBuildInputs pkgs ++ [ pkgs.jq ];
+            buildPhaseCargoCommand = ''
+              cargoWithProfile test --locked -p ${lib.escapeShellArg name} --no-run --message-format json-render-diagnostics >"$TMPDIR/built.json"
+            '';
+            installPhaseCommand = ''
+              mkdir -p $out/bin
+              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+                "$TMPDIR/built.json" | while read -r f; do cp "$f" $out/bin/; done
+              [ -n "$(ls $out/bin)" ]
+            '';
+          });
+        } // lib.optionalAttrs (extraBins != [ ]) {
+          # The programs its tests run (rust.testBins), built first into the
+          # target directory its tests run from. `cargo build --bins -p`
+          # gives a dependency the features of the program alone, without
+          # the dev-dependencies `cargo test` adds, so the dev build may hold
+          # it built another way: this check's own layer on it builds that,
+          # from the dev build's stand-in source, and crane stores only what
+          # the layer adds. No other check changes.
+          cargoArtifacts = craneLib.mkCargoDerivation (common // {
+            src = dev.src;
+            pname = name;
+            pnameSuffix = "-test-programs-deps";
+            cargoArtifacts = dev;
+            doCheck = false;
+            buildPhaseCargoCommand = programs;
+          });
+          preCheck = programs;
+        });
+      # A name that isn't a tested package's would leave the lint it means
+      # without the tests it reads.
+      unknown = lib.subtractLists (map nameOf testedDirs) rustCfg.readsTests;
+      # rust.testBins: a tested package's name to a list of names, each a
+      # workspace package with a program for `cargo build --bins -p`.
+      binsShaped = builtins.isAttrs rustCfg.testBins
+        && lib.all (v: builtins.isList v && lib.all builtins.isString v) (lib.attrValues rustCfg.testBins);
+      binsUnknown = lib.subtractLists (map nameOf testedDirs) (lib.attrNames rustCfg.testBins);
+      binsWithout = builtins.filter (p: !(lib.any (d: nameOf d == p && hasBinary (fromRust d)) testedDirs))
+        (lib.concatLists (lib.attrValues rustCfg.testBins));
+    in
+    assert lib.assertMsg (unknown == [ ])
+      "rust.readsTests names no package whose tests the checks run: ${toString unknown}";
+    assert lib.assertMsg binsShaped
+      "rust.testBins takes, for a tested package's name, a list of the packages whose programs its tests run";
+    assert lib.assertMsg (binsUnknown == [ ])
+      "rust.testBins names no package whose tests the checks run: ${toString binsUnknown}";
+    assert lib.assertMsg (binsWithout == [ ])
+      "rust.testBins names no package of the workspace with a program: ${toString binsWithout}";
     {
       # They read the tests, and clippy compiles them, but neither runs one.
       rust-fmt = craneLib.cargoFmt (rustSrc // { cargoExtraArgs = "--all"; passthru.testFiles = [ ]; });
       rust-clippy = craneLib.cargoClippy (common // {
-        inherit cargoArtifacts;
+        cargoArtifacts = dev;
         cargoClippyExtraArgs = "--all-targets -- -D warnings";
         # A check's output says only that it passed: nothing builds on its
         # target (checks/house-check-outputs.nix).
@@ -623,10 +787,11 @@ let
       # rustc's dep-info names every file a crate read: its modules, any
       # file include!d however its path was made, through whichever crate's
       # macro, and what a proc macro tracks. Built for release, as the
-      # packages are, so code only release compiles is read too.
-      rust-package-sources = craneLib.mkCargoDerivation (common // rec {
+      # packages are, so code only release compiles is read too, and from
+      # the directory alone, as they are.
+      rust-package-sources = craneLib.mkCargoDerivation (packaged // {
         CARGO_PROFILE = "release";
-        cargoArtifacts = craneLib.buildDepsOnly (common // { inherit CARGO_PROFILE; });
+        cargoArtifacts = release;
         pnameSuffix = "-package-sources";
         buildPhaseCargoCommand = "cargoWithProfile build --locked --workspace";
         doInstallCargoArtifacts = false;
@@ -654,63 +819,7 @@ let
         '';
         passthru.testFiles = [ ];
       });
-    } // lib.optionalAttrs rustCfg.test {
-      rust-test = craneLib.cargoTest (common // {
-        inherit cargoArtifacts;
-        # Nor on this one's. Its target, every test program the workspace
-        # has, packs to GiBs, more than the build store takes in one
-        # upload: the base's pass never got there, and each negative run
-        # built and ran it again to tell that the base passes (#1730).
-        doInstallCargoArtifacts = false;
-        nativeBuildInputs = rustCfg.nativeBuildInputs pkgs ++ rustCfg.testInputs pkgs;
-        # It reads the whole directory, but runs only its packages' tests
-        # and the fixtures beside them (lib/rust-test-files.nix).
-        passthru.testFiles = import ./rust-test-files.nix {
-          root = rustDir;
-          prefix = if rustCfg.dir == "." then "" else rustCfg.dir;
-          packages = map (d: if d == rustRoot then "" else lib.removePrefix "${rustRoot}/" d)
-            (builtins.filter (d: d != rustRoot || rootToml ? package) cargoDirs);
-          inherit (rustCfg) include;
-        };
-        # A crate's test executables, built as rust-test builds them but not
-        # run: `rust-test.testBinaries "CRATE"`, each in bin/, for a check
-        # that runs the tests a Nix build can't (#[ignore]d, with
-        # --include-ignored) where they can, a VM test: the sandbox's
-        # seccomp filter refuses every setxattr, so no ACL, say. Built from
-        # the workspace less the other packages' tests (cargoTests), so only
-        # a change to CRATE's tests or to code changes it, and the negative
-        # run builds a check that runs it only for those; such a check says
-        # so in its testFiles.
-        passthru.testBinaries = package: craneLib.mkCargoDerivation (common // {
-          inherit cargoArtifacts;
-          src =
-            let
-              own = lib.findFirst (d: (readToml (pathOf "${d}/Cargo.toml")).package.name == package)
-                (throw "testBinaries: no package ${package} in ${rustCfg.dir}") (lib.attrNames cargoPackages);
-            in
-            lib.cleanSourceWith {
-              inherit (rustSrc) src;
-              name = "source";
-              filter = path: type:
-                let p = builtins.unsafeDiscardStringContext (toString path); in
-                p == own || lib.hasPrefix "${own}/" p || !(cargoTests p type);
-            };
-          pnameSuffix = "-test-binaries-${package}";
-          cargoExtraArgs = "--locked -p ${package}";
-          doInstallCargoArtifacts = false;
-          nativeBuildInputs = rustCfg.nativeBuildInputs pkgs ++ [ pkgs.jq ];
-          buildPhaseCargoCommand = ''
-            cargoWithProfile test $cargoExtraArgs --no-run --message-format json-render-diagnostics >"$TMPDIR/built.json"
-          '';
-          installPhaseCommand = ''
-            mkdir -p $out/bin
-            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
-              "$TMPDIR/built.json" | while read -r f; do cp "$f" $out/bin/; done
-            [ -n "$(ls $out/bin)" ]
-          '';
-        });
-      });
-    };
+    } // lib.optionalAttrs rustCfg.test (lib.listToAttrs (map (d: lib.nameValuePair "rust-test-${nameOf d}" (tests d)) testedDirs));
 
   # The house rules' "never commit secrets": gitleaks over every tracked
   # file (a flake's source is the repo's tracked tree), with its own rules for

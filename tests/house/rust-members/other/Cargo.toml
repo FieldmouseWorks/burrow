@@ -2,6 +2,10 @@
 name = "members-other"
 version.workspace = true
 edition.workspace = true
+# A build script at a path of its own, through src/.., in a directory
+# nothing else is in: members-hello, which never reaches it, still builds
+# with an empty one there (lib/project.nix's memberPackage).
+build = "src/../scripts/build.rs"
 
 [dependencies]
 itoa.workspace = true

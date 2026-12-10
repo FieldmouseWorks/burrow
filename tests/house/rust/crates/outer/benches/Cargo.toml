@@ -1,0 +1,7 @@
+# A package whose directory is one of crates/outer's Cargo target
+# directories (benches/), as a criterion crate's often is: its files are
+# its own check's, not crates/outer's.
+[package]
+name = "house-fixture-outer-benches"
+version = "0.1.0"
+edition = "2024"
