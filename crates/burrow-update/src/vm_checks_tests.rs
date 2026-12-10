@@ -1,11 +1,13 @@
-//! What vulnix says a system has, through its stand-in (testing_tests.rs). The
-//! VM tests themselves are a run's, in run_tests.rs.
+//! What vulnix says a system has, through its stand-in (testing_tests.rs), and
+//! how many VM tests a run has going at once. The VM tests themselves are a
+//! run's, in run_tests.rs.
 
 use std::fs;
 
 use burrow_github::fake::Fake;
 
 use super::*;
+use crate::limit::Limit;
 use crate::run::once;
 use crate::testing::{Machine, sha};
 
@@ -121,4 +123,76 @@ fn a_daemon_disconnect_on_vm_retry_or_main_baseline_does_not_record_failure() {
     // Head's genuine double failure was recorded, but main's disconnected check was not.
     let results = fs::read_to_string(m.cfg.state.join("check-results")).unwrap();
     assert_eq!(results.lines().count(), 1, "{results}");
+}
+
+#[test]
+fn vm_tests_run_two_at_once_and_never_more() {
+    let mut m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    m.upstream("nixpkgs", &sha('c'));
+    m.cfg.checks = vec!["vm".into(), "boot".into(), "agents".into()];
+    m.waiting_for_company(5);
+    assert_eq!(once(&m.cfg, &mut Fake::default(), false), 0);
+    assert_eq!(m.status()["result"], "ok", "{}", m.status());
+    let at_once: Vec<usize> = fs::read_to_string(m.home("at-once"))
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    assert_eq!(at_once.len(), 3, "{at_once:?}");
+    assert_eq!(at_once.iter().max(), Some(&AT_ONCE), "{at_once:?}");
+    let mut tested: Vec<String> = m
+        .kept("vm-tests")
+        .lines()
+        .map(|l| l.split(' ').next().unwrap().to_owned())
+        .collect();
+    tested.sort_unstable();
+    assert_eq!(tested, ["agents", "boot", "vm"]);
+}
+
+#[test]
+fn a_lane_that_saw_main_move_ends_the_first_goes_whatever_came_before_it() {
+    // The first test failed, and main moved under the second: the run
+    // starts over, never working out the first's verdict on the old main.
+    let came = vec![
+        Some(Ok(Verdict::Fail)),
+        Some(Err(End::Moved(sha('d')))),
+        None,
+    ];
+    assert!(matches!(moved_first(came), Err(End::Moved(to)) if to == sha('d')));
+    let came = vec![Some(Ok(Verdict::Pass)), Some(Ok(Verdict::Fail)), None];
+    let came = moved_first(came).ok().unwrap();
+    assert!(matches!(
+        came[..],
+        [Some(Ok(Verdict::Pass)), Some(Ok(Verdict::Fail)), None]
+    ));
+}
+
+#[test]
+fn a_vm_test_killed_on_a_lane_says_nothing_of_the_run_till_it_ends() {
+    // Another lane's test, or main moving, may yet end the run otherwise:
+    // only the run, as it ends, says how (status.json).
+    let m = Machine::running_main(&[("nixpkgs", &sha('a')), ("burrow", &sha('b'))]);
+    let main = m.at_main();
+    fs::write(m.home("check-killed"), "").unwrap();
+    let memo = Memo {
+        cfg: &m.cfg,
+        force: false,
+    };
+    let tests = Tests {
+        cfg: &m.cfg,
+        memo: &memo,
+        main: &main,
+        rules: "",
+    };
+    let limit = Limit::begin(&m.cfg).unwrap();
+    let log = m.cfg.state.join("logs/check-vm.log");
+    let r = limit.keeping(|clock| {
+        let _lane = clock.lane();
+        tests.test(clock, "vm", &main, &log).map(|_| ())
+    });
+    assert!(
+        matches!(&r, Err(End::Interrupted(why)) if why.starts_with("the VM test vm was killed")),
+        "said as the run ends"
+    );
+    assert!(!m.cfg.state.join("status.json").exists(), "{}", m.status());
 }

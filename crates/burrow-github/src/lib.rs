@@ -178,10 +178,7 @@ pub trait Api {
     /// Wall time after a response arrives; test APIs can advance a clock
     /// during requests, earlier pass work and retry waits.
     fn now(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        burrow_process::stamp().as_secs()
     }
 
     /// A wait before asking again.

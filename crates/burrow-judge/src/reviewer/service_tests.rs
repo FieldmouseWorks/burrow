@@ -1540,10 +1540,7 @@ fn service_allows_engine_default_model_null() {
 
 fn write_fresh_meter(meters: &Path, engine: &str, used: f64) {
     use burrow_settings::meter::{Snapshot, Window};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = burrow_process::stamp().as_secs_f64();
     Snapshot {
         windows: BTreeMap::from([(
             "five_hour".into(),
@@ -1609,10 +1606,7 @@ fn service_honors_over_route_fallback_on_meter_hold_and_usage_refusal() {
     // 2. Proactive failover via .usage-holds.json holding antigravity -> runs claude.
     let _ = fs::remove_file(meters.join("antigravity.json"));
     write_fresh_meter(meters, "claude", 20.0);
-    let now_s = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    let now_s = burrow_process::stamp().as_secs() as i64;
     fs::write(
         holds.join(".usage-holds.json"),
         json!({

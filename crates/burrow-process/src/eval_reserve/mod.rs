@@ -30,7 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use dir::{Backend, acquire_flock, current_creds, proc_hides_other_users, read_json_file};
@@ -193,10 +193,7 @@ fn lease_alive(record: &LeaseRecord, my_uid: Option<u32>, hidepid: bool, now: u6
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis() as u64
+    crate::stamp().as_millis() as u64
 }
 
 /// Stable identifier for learned peak lookup, shared across worktrees of the

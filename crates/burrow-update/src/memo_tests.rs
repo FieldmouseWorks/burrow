@@ -131,3 +131,26 @@ fn a_tree_that_failed_activation_is_remembered_until_main_or_inputs_change() {
     };
     assert!(!forced.activation_failed(&main));
 }
+
+#[test]
+fn lines_appended_at_once_stay_whole() {
+    // A run's VM tests record their results from lanes of their own
+    // (vm_checks.rs), each line in one write so none splits another.
+    let m = Machine::new();
+    let lines: Vec<String> = (0..8)
+        .map(|t| format!("lane{t} {}", "x".repeat(200)))
+        .collect();
+    std::thread::scope(|s| {
+        for line in &lines {
+            let cfg = &m.cfg;
+            s.spawn(move || {
+                for _ in 0..500 {
+                    append(cfg, "at-once", line).unwrap();
+                }
+            });
+        }
+    });
+    let kept = fs::read_to_string(m.cfg.state.join("at-once")).unwrap();
+    assert_eq!(kept.lines().count(), 8 * 500);
+    assert!(kept.lines().all(|l| lines.contains(&l.to_owned())));
+}

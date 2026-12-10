@@ -10,7 +10,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A validated review ask persisted under `state/queue/<id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,20 +134,12 @@ pub(crate) fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Str
 
 /// Current UNIX timestamp in nanoseconds (saturated to `u64::MAX`).
 pub(crate) fn now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(u64::MAX as u128) as u64
+    burrow_process::stamp().as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Current UNIX timestamp in seconds (saturated to `i64::MAX`).
 pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
+    burrow_process::stamp().as_secs().min(i64::MAX as u64) as i64
 }
 
 /// Guard that recursively deletes its directory path on drop if still armed.

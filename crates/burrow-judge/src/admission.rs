@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const HOLDS_FILE: &str = ".usage-holds.json";
 const LEGACY_HOLDS_FILE: &str = ".usage.json";
@@ -35,10 +35,7 @@ const STORE_VERSION: u32 = 2;
 const SLOT_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// Check whether `repo` is admitted for `Layer::Review` under live settings:

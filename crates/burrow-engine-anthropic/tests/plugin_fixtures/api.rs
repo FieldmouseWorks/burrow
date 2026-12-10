@@ -545,7 +545,7 @@ fn metered_jobs_are_recorded_in_the_credits_ledger() {
         burrow_probe::credit::meter(
             &credit_file,
             Some(&jobs_dir),
-            jiff::Timestamp::now().as_second(),
+            burrow_process::stamp().as_secs() as i64,
         )
         .unwrap()
         .spent

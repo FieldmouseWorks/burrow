@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 burrow-github = { path = "../burrow-github" }
+burrow-process = { path = "../burrow-process" }
 rustix = { version = "1.1.6", features = ["fs", "process", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true
