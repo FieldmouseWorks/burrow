@@ -925,7 +925,8 @@ fn acquire_lock_rejects_non_private_or_symlinked_lock_paths() {
     );
 
     let private_dir = root.path().join("private-lock-dir");
-    DirBuilder::new().mode(0o700).create(&private_dir).unwrap();
+    std::fs::create_dir(&private_dir).unwrap();
+    burrow_test::permissions(&private_dir, 0o700);
     let wide_file = private_dir.join(lock_file_name(&st));
     std::fs::write(&wide_file, "").unwrap();
     burrow_test::permissions(&wide_file, 0o644);
@@ -946,7 +947,8 @@ fn acquire_lock_rejects_non_private_or_symlinked_lock_paths() {
 fn lock_dir_for_root_always_uses_run_and_ignores_env() {
     let tmp = tempfile::tempdir().unwrap();
     let fake_xdg = tmp.path().join("xdg");
-    DirBuilder::new().mode(0o700).create(&fake_xdg).unwrap();
+    std::fs::create_dir(&fake_xdg).unwrap();
+    burrow_test::permissions(&fake_xdg, 0o700);
 
     assert_eq!(
         lock_dir_for(0, Some(&fake_xdg), tmp.path()),
