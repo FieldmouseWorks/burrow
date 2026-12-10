@@ -1775,14 +1775,13 @@ mod tests {
         }
 
         fn start(legacy: bool, release_delay: Duration) -> Self {
-            use std::os::unix::fs::PermissionsExt;
             use std::os::unix::net::UnixListener;
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
             let dir = tempfile::tempdir().unwrap();
             let run_dir = dir.path().join("run");
             fs::create_dir(&run_dir).unwrap();
-            fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            burrow_test::permissions(&run_dir, 0o755);
             let sock = run_dir.join("reserve.sock");
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
