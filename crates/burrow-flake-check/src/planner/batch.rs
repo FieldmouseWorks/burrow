@@ -23,7 +23,7 @@ use std::ops::Range;
 /// a batch that runs out of it, the less is lost.
 pub(crate) const BATCH: usize = 4;
 
-/// The most heap one nix evaluating several may take: what `memory.rs`
+/// The most heap one nix evaluating several may take: what `memory/`
 /// admits one evaluation for ([`RESERVE`]), so a batch holds about what one
 /// output apart was assumed to (its heap, and some 600M besides). Without
 /// it a batch of NixOS tests grows past the job's memory, and alone (as the

@@ -1,10 +1,14 @@
-//! [`parallel`] for `batch::bisect`'s rounds of output ranges: a batch of
+//! [`parallel`](super::parallel) for `batch::bisect`'s rounds of output ranges: a batch of
 //! several reserves under its size's learned peak and, refused admission or
 //! stopped, goes back to be split rather than waiting or running whole again.
-use super::*;
+use super::parallel::{Pools, within_until_with};
+use super::{Gauge, Side, Slot};
+use crate::reserve::{self, Pool, eval_key};
+use crate::{Result, err};
 use std::ops::Range;
+use std::time::Duration;
 
-/// Like [`parallel`], for a `batch::bisect` round of output ranges: each
+/// Like [`parallel`](super::parallel), for a `batch::bisect` round of output ranges: each
 /// batch's result or failure, in order. A batch of several reserves under
 /// its size's learned peak (`batch-<len>`, on `"apart"`'s reservations), is
 /// stopped below `gauge.floor` even alone on an unshared host, and goes back
@@ -12,7 +16,7 @@ use std::ops::Range;
 /// machine has no room for while nothing holds a reservation fails at once,
 /// for `bisect` to split, rather than waiting out [`reserve::max_wait`] for
 /// room nothing would free; beside another it waits for that one to finish.
-/// One alone (`apart`) waits, and is retried, as in [`parallel`].
+/// One alone (`apart`) waits, and is retried, as in [`parallel`](super::parallel).
 pub fn parallel_batches<R: Send>(
     ranges: &[Range<usize>],
     side: &Side,
