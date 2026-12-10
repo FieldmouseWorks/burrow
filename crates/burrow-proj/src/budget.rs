@@ -13,13 +13,13 @@ pub use accounting::{CostBreakdown, JobSnapshot, LiveJobTracker, TurnSnapshot, s
 pub use config::{
     Budgets, DEFAULT_JOB_COST_USD, DEFAULT_TURN_COST_USD, TokenPricing, UnavailableTelemetry,
 };
-pub(crate) use state::has_cap_record;
 pub use state::{
     BudgetBreach, BudgetCap, BudgetDimension, BudgetWarning, DeliveryState, PreservedContext,
     cap_checked, clear_prior_awaits, evaluate_breach, half_crossed_dimensions, is_capped, load_cap,
     load_delivery, load_warning, record_cap, record_warning_if_needed, save_delivery,
     snapshot_prior_awaits,
 };
+pub(crate) use state::{cap_record_checked, has_cap_record};
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};

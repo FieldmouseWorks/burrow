@@ -106,7 +106,7 @@ fn refused_for(job: &Job, n: &str) -> Option<i64> {
 }
 
 pub(crate) fn finish(job: &Job, n: &str) -> Result<bool, String> {
-    if crate::record::stopped(job, n) || crate::budget::has_cap_record(job) {
+    if crate::record::stopped(job, n) || crate::budget::cap_record_checked(job)? {
         return Ok(false);
     }
     if crate::record::await_text(job).is_some_and(|text| registered(&text)) && !owner_question(job)?

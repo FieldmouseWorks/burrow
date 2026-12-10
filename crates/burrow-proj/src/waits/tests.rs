@@ -507,3 +507,24 @@ fn running_turn_under_unavailable_telemetry_stop_stays_watched() {
     f.capped = true;
     assert!(job_wait(&cfg, &f).is_some());
 }
+
+#[test]
+fn unreadable_budget_cap_propagates_errors_in_strict_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "corrupt-cap");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "outcome"), "failed\n").unwrap();
+    let host_dir = dir.path().join("host-state/corrupt-cap");
+    fs::create_dir_all(&host_dir).unwrap();
+    fs::write(host_dir.join("budget-cap"), "{not valid json").unwrap();
+
+    assert!(crate::record::holds(&job).is_err());
+    assert!(job.at_work().is_err());
+    assert!(crate::record::left_open(&job).is_err());
+    assert!(crate::github_quota::finish(&job, "1").is_err());
+}
