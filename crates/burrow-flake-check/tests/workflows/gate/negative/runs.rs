@@ -453,3 +453,178 @@ fn workspace(t_extra: &str) -> Repo {
         ],
     )
 }
+
+/// A workspace in tests/ with enclosing package `outer`, nested package
+/// `outer/tests/inner`, and unrelated package `other`, each shard declaring
+/// `testFiles` via `lib/rust-test-files.nix` with its own `tested` subset.
+fn sharded_nested_workspace(shards: &[(&str, &str)]) -> Repo {
+    let r = Repo::holding(
+        "{ }",
+        &[
+            (
+                "rust-test-files.nix",
+                &read(&repo_file("lib/rust-test-files.nix")),
+            ),
+            (
+                "tests/Cargo.toml",
+                "[workspace]\nmembers = [ \"outer\", \"outer/tests/inner\", \"other\" ]\n",
+            ),
+            (
+                "tests/outer/Cargo.toml",
+                "[package]\nname = \"outer\"\n\n[dependencies]\ninner = { path = \"tests/inner\" }\n",
+            ),
+            ("tests/outer/src/lib.rs", "// outer\n"),
+            ("tests/outer/tests/smoke.rs", "// smoke\n"),
+            ("tests/outer/tests/common/mod.rs", "// common\n"),
+            (
+                "tests/outer/tests/inner/Cargo.toml",
+                "[package]\nname = \"inner\"\n",
+            ),
+            ("tests/outer/tests/inner/src/lib.rs", "// inner\n"),
+            ("tests/other/Cargo.toml", "[package]\nname = \"other\"\n"),
+            ("tests/other/src/lib.rs", "// other\n"),
+        ],
+    );
+    let system = &r.g.system;
+    let check_defs = shards
+        .iter()
+        .map(|(name, tested)| {
+            format!(
+                r#"        {name} = drv "{name}" [ (copy ./tests) ] // {{
+          testFiles = import ./rust-test-files.nix {{
+            root = ./tests;
+            prefix = "tests";
+            packages = [ "outer" "outer/tests/inner" "other" ];
+            tested = [ "{tested}" ];
+            include = [ ];
+          }};
+        }};"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    write(
+        &r.origin.join("flake.nix"),
+        &format!(
+            r#"{{
+  outputs = {{ self }}:
+    let
+      system = "{system}";
+      drv = name: deps: derivation {{ inherit name system; builder = "/bin/sh"; args = [ "-c" "echo ${{toString deps}} > $out" ]; }};
+      copy = path: builtins.path {{ inherit path; name = baseNameOf path; }};
+    in
+    {{
+      checks.${{system}} = {{
+{check_defs}
+      }};
+    }};
+}}
+"#
+        ),
+    );
+    r.g.s
+        .git(&r.origin, &["commit", "-qam", "sharded nested workspace"]);
+    r.g.s
+        .git(&r.co, &["pull", "-q", "--ff-only", "origin", "main"]);
+    r
+}
+
+/// A vacuous test added under a nested package's `tests/` is claimed by that
+/// nested package's shard (red on base), and is not falsely claimed by its
+/// enclosing package's shard or an unrelated shard.
+#[test]
+fn nested_package_test_is_claimed_only_by_its_own_shard() {
+    let all_shards = sharded_nested_workspace(&[
+        ("shard_inner", "outer/tests/inner"),
+        ("shard_outer", "outer"),
+        ("shard_other", "other"),
+    ]);
+    let head = all_shards.pr(
+        "nested-vacuous",
+        &[
+            ("lib.txt", Some("2\n")),
+            (
+                "tests/outer/tests/inner/tests/vacuous.rs",
+                Some("// vacuous\n"),
+            ),
+        ],
+    );
+    let ran = all_shards.run(&head, "", "");
+    assert_eq!(ran.code, 1, "{}", ran.out);
+    assert_eq!(ran.result(), "pass", "{}", ran.out);
+    assert!(ran.list("unrun").is_empty(), "{}", ran.out);
+
+    let without_inner =
+        sharded_nested_workspace(&[("shard_outer", "outer"), ("shard_other", "other")]);
+    let head = without_inner.pr(
+        "nested-vacuous",
+        &[
+            ("lib.txt", Some("2\n")),
+            (
+                "tests/outer/tests/inner/tests/vacuous.rs",
+                Some("// vacuous\n"),
+            ),
+        ],
+    );
+    let ran = without_inner.run(&head, "", "");
+    assert_eq!(ran.code, 0, "{}", ran.out);
+    assert_eq!(ran.result(), "skipped", "{}", ran.out);
+    assert_eq!(
+        ran.list("unrun"),
+        ["tests/outer/tests/inner/tests/vacuous.rs"],
+        "{}",
+        ran.out
+    );
+    assert_eq!(
+        ran.list("checks"),
+        ["shard_other", "shard_outer"],
+        "{}",
+        ran.out
+    );
+}
+
+/// An enclosing package's shard still claims its own files and non-package
+/// subdirectories inside `tests/`, while a nested package's shard does not
+/// falsely claim them.
+#[test]
+fn enclosing_package_shard_claims_own_tests_without_nested_shard_claiming_them() {
+    let outer_and_other =
+        sharded_nested_workspace(&[("shard_outer", "outer"), ("shard_other", "other")]);
+    let head = outer_and_other.pr(
+        "enclosing-vacuous",
+        &[
+            ("lib.txt", Some("2\n")),
+            ("tests/outer/tests/more.rs", Some("// more\n")),
+            ("tests/outer/tests/common/helper.rs", Some("// helper\n")),
+        ],
+    );
+    let ran = outer_and_other.run(&head, "", "");
+    assert_eq!(ran.code, 1, "{}", ran.out);
+    assert_eq!(ran.result(), "pass", "{}", ran.out);
+    assert!(ran.list("unrun").is_empty(), "{}", ran.out);
+
+    let inner_and_other = sharded_nested_workspace(&[
+        ("shard_inner", "outer/tests/inner"),
+        ("shard_other", "other"),
+    ]);
+    let head = inner_and_other.pr(
+        "enclosing-vacuous",
+        &[
+            ("lib.txt", Some("2\n")),
+            ("tests/outer/tests/more.rs", Some("// more\n")),
+            ("tests/outer/tests/common/helper.rs", Some("// helper\n")),
+        ],
+    );
+    let ran = inner_and_other.run(&head, "", "");
+    assert_eq!(ran.code, 0, "{}", ran.out);
+    assert_eq!(ran.result(), "skipped", "{}", ran.out);
+    assert_eq!(
+        ran.list("unrun"),
+        [
+            "tests/outer/tests/common/helper.rs",
+            "tests/outer/tests/more.rs"
+        ],
+        "{}",
+        ran.out
+    );
+}
