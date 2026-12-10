@@ -628,3 +628,37 @@ fn enclosing_package_shard_claims_own_tests_without_nested_shard_claiming_them()
         ran.out
     );
 }
+
+/// When `tested` selects no package in `packages` (empty or unmatched),
+/// `lib/rust-test-files.nix` claims neither workspace-level paths nor
+/// `include` paths on either a virtual or root-package workspace.
+#[test]
+fn empty_or_unmatched_tested_subset_claims_nothing() {
+    for (label, packages, tested) in [
+        ("virtual-empty", r#"[ "a" ]"#, "[ ]"),
+        ("virtual-unmatched", r#"[ "a" ]"#, r#"[ "missing" ]"#),
+        ("root-empty", r#"[ "" "a" ]"#, "[ ]"),
+        ("root-unmatched", r#"[ "" "a" ]"#, r#"[ "missing" ]"#),
+    ] {
+        let r = workspace(&format!(
+            r#"{{ testFiles = import ./rust-test-files.nix {{ root = ./tests; prefix = "tests"; packages = {packages}; tested = {tested}; include = [ "tests/fixtures" ]; }}; }}"#
+        ));
+        let head = r.pr(
+            label,
+            &[
+                ("lib.txt", Some("2\n")),
+                ("tests/vacuous.txt", Some("// vacuous\n")),
+                ("tests/fixtures/vacuous.txt", Some("// vacuous\n")),
+            ],
+        );
+        let ran = r.run(&head, "", "");
+        assert_eq!(ran.code, 0, "{label}: {}", ran.out);
+        assert_eq!(ran.result(), "skipped", "{label}: {}", ran.out);
+        assert_eq!(
+            ran.list("unrun"),
+            ["tests/fixtures/vacuous.txt", "tests/vacuous.txt"],
+            "{label}: {}",
+            ran.out
+        );
+    }
+}

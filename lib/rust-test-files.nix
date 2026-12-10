@@ -21,7 +21,8 @@
 # rather than swallowing it with `**`. Non-target fixture directories (`*` and
 # `fixtures/**`) are emitted only at workspace level (outside any untested
 # package) or inside a package in `tested`, never while walking through an
-# untested enclosing package to reach a nested one.
+# untested enclosing package to reach a nested one. When `tested` selects no
+# package in `packages`, nothing is claimed (`[ ]`).
 # Only builtins: the negative run's tests (crates/burrow-flake-check/tests/workflows) import it.
 { root, prefix, packages, include, tested ? packages }:
 let
@@ -57,4 +58,5 @@ let
       if entries.${name} != "directory" || elem name own then [ ]
       else step sub) (attrNames entries);
 in
-walk null "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include
+if !(any (p: elem p packages) tested) then [ ]
+else walk null "" ++ concatMap (p: [ (escape p) "${escape p}/**" ]) include

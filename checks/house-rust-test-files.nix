@@ -32,11 +32,19 @@ let
       "${name}: unexpected pathspecs present: ${builtins.toJSON (builtins.filter (p: builtins.elem p got) excl)}";
     true;
 
+  virtualPackages = builtins.filter (p: p != "") packages;
   supportOnly = run { tested = [ "tests/support" ]; };
   innerOnly = run { tested = [ "crates/outer/tests/inner" ]; };
   rootOnly = run { tested = [ "" ]; };
   outerOnly = run { tested = [ "crates/outer" ]; };
   memberOnly = run { tested = [ "member" ]; };
+  memberWithInclude = run { tested = [ "member" ]; include = [ "tests/house/rust/groups/b" ]; };
+  emptyRoot = run { tested = [ ]; };
+  emptyRootWithInclude = run { tested = [ ]; include = [ "tests/house/rust/groups/b" ]; };
+  unmatchedRootWithInclude = run { tested = [ "nonexistent" ]; include = [ "tests/house/rust/groups/b" ]; };
+  emptyVirtual = run { packages = virtualPackages; tested = [ ]; };
+  emptyVirtualWithInclude = run { packages = virtualPackages; tested = [ ]; include = [ "tests/house/rust/groups/b" ]; };
+  unmatchedVirtualWithInclude = run { packages = virtualPackages; tested = [ "nonexistent" ]; include = [ "tests/house/rust/groups/b" ]; };
   allDefault = run { };
   houseTestFiles = self.checks.${system}.house-rust-test.testFiles;
 in
@@ -68,6 +76,17 @@ assert checkEq "tested = [ \"crates/outer\" ]" outerOnly [
 assert checkEq "tested = [ \"member\" ]" memberOnly [
   "tests/house/rust/member/**"
 ];
+assert checkEq "tested = [ \"member\" ] with include" memberWithInclude [
+  "tests/house/rust/member/**"
+  "tests/house/rust/groups/b"
+  "tests/house/rust/groups/b/**"
+];
+assert checkEq "root workspace tested = [ ]" emptyRoot [ ];
+assert checkEq "root workspace tested = [ ] with include" emptyRootWithInclude [ ];
+assert checkEq "root workspace unmatched tested with include" unmatchedRootWithInclude [ ];
+assert checkEq "virtual workspace tested = [ ]" emptyVirtual [ ];
+assert checkEq "virtual workspace tested = [ ] with include" emptyVirtualWithInclude [ ];
+assert checkEq "virtual workspace unmatched tested with include" unmatchedVirtualWithInclude [ ];
 assert checkEq "default tested = packages matches house-rust-test.testFiles" allDefault houseTestFiles;
 assert checkHas "default tested = packages invariants" allDefault [
   "tests/house/rust/*"
