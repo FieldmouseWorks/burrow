@@ -178,7 +178,8 @@ impl Pool {
     /// evaluations running (`busy_local > 0`), or on an unshared pool, it
     /// waits as [`Self::try_acquire`] does ([`SplittableAdmit::Wait`],
     /// failing closed with [`io::ErrorKind::TimedOut`] at `req.max_wait`
-    /// when `busy_local == 0`).
+    /// when `busy_local == 0`). Callers must keep every live lease they hold
+    /// counted in `busy_local` until that lease is dropped.
     pub fn try_acquire_splittable(
         &self,
         req: &Admit<'_>,

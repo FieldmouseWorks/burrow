@@ -1649,4 +1649,363 @@ mod tests {
             ]
         );
     }
+
+    struct FakeState {
+        legacy: bool,
+        release_delay: Duration,
+        active: Mutex<usize>,
+        next_id: std::sync::atomic::AtomicUsize,
+        report_other_active: std::sync::atomic::AtomicBool,
+        saw_zero_busy_beside_live_lease: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeState {
+        fn try_admit(&self) -> serde_json::Value {
+            let mut leases = self.active.lock().unwrap();
+            if *leases > 0 {
+                return serde_json::json!("wait");
+            }
+            *leases += 1;
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({ "acquired": { "id": format!("l-{id}") } })
+        }
+
+        fn reply(&self, req: &serde_json::Value) -> serde_json::Value {
+            use std::sync::atomic::Ordering::SeqCst;
+            if let Some(body) = req.get("try_acquire_splittable") {
+                if self.legacy {
+                    return serde_json::json!({
+                        "error": { "kind": "invalid_data", "message": "unknown variant" }
+                    });
+                }
+                let mut leases = self.active.lock().unwrap();
+                if *leases > 0 {
+                    if body["busy_local"].as_u64().unwrap_or(0) == 0 {
+                        self.saw_zero_busy_beside_live_lease.store(true, SeqCst);
+                        return serde_json::json!({
+                            "refused": {
+                                "message": "batch eval: 1G free after reservations, under 5G reserve"
+                            }
+                        });
+                    }
+                    return serde_json::json!("wait");
+                }
+                *leases += 1;
+                let id = self.next_id.fetch_add(1, SeqCst);
+                return serde_json::json!({ "acquired": { "id": format!("l-{id}") } });
+            }
+            if let Some(body) = req.get("try_acquire") {
+                if body["busy_local"].as_u64().unwrap_or(0) == 0 && *self.active.lock().unwrap() > 0
+                {
+                    self.saw_zero_busy_beside_live_lease.store(true, SeqCst);
+                }
+                return self.try_admit();
+            }
+            if req.get("try_acquire_guarded").is_some() {
+                let mut leases = self.active.lock().unwrap();
+                if *leases > 0 {
+                    self.saw_zero_busy_beside_live_lease.store(true, SeqCst);
+                    return serde_json::json!({
+                        "refused": {
+                            "message": "batch eval: 1G free after reservations, under 5G reserve"
+                        }
+                    });
+                }
+                *leases += 1;
+                let id = self.next_id.fetch_add(1, SeqCst);
+                return serde_json::json!({ "acquired": { "id": format!("l-{id}") } });
+            }
+            if req.get("try_acquire_retry").is_some() {
+                return self.try_admit();
+            }
+            if req.get("expected").is_some() {
+                return serde_json::json!({ "expected": { "expected": 5 * G } });
+            }
+            if *req == serde_json::json!("unspent_commitments") {
+                let live = *self.active.lock().unwrap();
+                return serde_json::json!({
+                    "commitments": { "unspent_bytes": (live as i128) * 5 * G, "active_leases": live }
+                });
+            }
+            if req.get("has_other_active").is_some() {
+                return serde_json::json!({
+                    "bool": { "value": self.report_other_active.load(SeqCst) }
+                });
+            }
+            if req.get("release").is_some() {
+                // Delay before freeing the lease without holding the mutex so polling
+                // workers observe the live lease concurrently.
+                std::thread::sleep(self.release_delay);
+                let mut leases = self.active.lock().unwrap();
+                *leases = leases.saturating_sub(1);
+            }
+            serde_json::json!("ok")
+        }
+    }
+
+    struct FakeCoordinator {
+        _dir: tempfile::TempDir,
+        sock: PathBuf,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        accept: Option<std::thread::JoinHandle<()>>,
+        state: Arc<FakeState>,
+    }
+
+    impl FakeCoordinator {
+        fn handle_client(mut stream: std::os::unix::net::UnixStream, state: Arc<FakeState>) {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok(reader_stream) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(reader_stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return;
+            };
+            if let Ok(mut buf) = serde_json::to_vec(&state.reply(&req)) {
+                buf.push(b'\n');
+                let _ = stream.write_all(&buf);
+                let _ = stream.flush();
+            }
+        }
+
+        fn start(legacy: bool, release_delay: Duration) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let dir = tempfile::tempdir().unwrap();
+            let run_dir = dir.path().join("run");
+            fs::create_dir(&run_dir).unwrap();
+            fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let sock = run_dir.join("reserve.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(FakeState {
+                legacy,
+                release_delay,
+                active: Mutex::new(0),
+                next_id: AtomicUsize::new(1),
+                report_other_active: AtomicBool::new(false),
+                saw_zero_busy_beside_live_lease: AtomicBool::new(false),
+            });
+            let (stop_t, state_t) = (Arc::clone(&stop), Arc::clone(&state));
+            let accept = std::thread::spawn(move || {
+                let mut handlers = Vec::new();
+                while !stop_t.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let s = Arc::clone(&state_t);
+                            handlers
+                                .push(std::thread::spawn(move || Self::handle_client(stream, s)));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for h in handlers {
+                    let _ = h.join();
+                }
+            });
+
+            Self {
+                _dir: dir,
+                sock,
+                stop,
+                accept: Some(accept),
+                state,
+            }
+        }
+    }
+
+    impl Drop for FakeCoordinator {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(h) = self.accept.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn short_room_gauge(short: &Arc<std::sync::atomic::AtomicBool>) -> Gauge {
+        let short_r = Arc::clone(short);
+        Gauge {
+            room: Box::new(move || {
+                Ok(if short_r.load(std::sync::atomic::Ordering::SeqCst) {
+                    FLOOR - G / 2
+                } else {
+                    10 * G
+                })
+            }),
+            held: Box::new(|_| G),
+            floor: FLOOR,
+        }
+    }
+
+    fn assert_normal_release_keeps_busy(legacy: bool) {
+        use super::parallel::{Pools, within_until_with};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let label = if legacy { "legacy" } else { "current" };
+        let coord = FakeCoordinator::start(legacy, Duration::from_millis(350));
+        let pool = Pool::at_socket(coord.sock.clone(), "repo:norm:batch-4".into());
+        let pools = [pool.clone(), pool];
+        let gauge = short_room_gauge(&Arc::new(AtomicBool::new(false)));
+        let stop = AtomicBool::new(false);
+        let (ran, refused) = within_until_with(
+            &gauge,
+            Pools::PerItem(&pools),
+            &[0..4, 4..8],
+            &Side::new(2),
+            &stop,
+            &|| true,
+            Duration::from_secs(10),
+            &|r| Some(format!("batch {r:?}")),
+            |r, _| -> Result<usize> {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(r.start)
+            },
+        )
+        .unwrap();
+        assert!(refused.is_empty(), "{label} normal refused: {refused:?}");
+        assert!(
+            ran.iter().all(|r| matches!(r, Some(Ok(_)))),
+            "{label} normal ran"
+        );
+        assert!(
+            !coord
+                .state
+                .saw_zero_busy_beside_live_lease
+                .load(Ordering::SeqCst),
+            "{label} normal saw busy_local == 0 beside live lease"
+        );
+    }
+
+    fn assert_watch_stop_release_keeps_busy(legacy: bool) {
+        use super::parallel::{Pools, within_until_with};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let label = if legacy { "legacy" } else { "current" };
+        let coord = FakeCoordinator::start(legacy, Duration::from_millis(350));
+        let pool = Pool::at_socket(coord.sock.clone(), "repo:stop:batch-4".into());
+        let pools = [pool.clone(), pool];
+        let short = Arc::new(AtomicBool::new(false));
+        let gauge = short_room_gauge(&short);
+        let (stop, first) = (AtomicBool::new(false), AtomicBool::new(true));
+        let (ran, refused) = within_until_with(
+            &gauge,
+            Pools::PerItem(&pools),
+            &[0..4, 4..8],
+            &Side::new(2),
+            &stop,
+            &|| true,
+            Duration::from_secs(10),
+            &|r| Some(format!("batch {r:?}")),
+            |r, slot| -> Result<usize> {
+                if first.swap(false, Ordering::SeqCst) {
+                    short.store(true, Ordering::SeqCst);
+                    let out = slot.output(cmd("sleep", &["10"]), &format!("batch {r:?}"));
+                    short.store(false, Ordering::SeqCst);
+                    out.map(|_| r.start)
+                } else {
+                    std::thread::sleep(Duration::from_millis(30));
+                    slot.output(cmd("true", &[]), &format!("batch {r:?}"))
+                        .map(|_| r.start)
+                }
+            },
+        )
+        .unwrap();
+        assert!(refused.is_empty(), "{label} stop refused: {refused:?}");
+        assert!(
+            matches!(ran[0], Some(Err(ref e)) if e.to_string().contains("ran short of memory")),
+            "{label} stop item 0"
+        );
+        assert!(matches!(ran[1], Some(Ok(4))), "{label} stop item 1");
+        assert!(
+            !coord
+                .state
+                .saw_zero_busy_beside_live_lease
+                .load(Ordering::SeqCst),
+            "{label} stop saw busy_local == 0 beside live lease"
+        );
+    }
+
+    fn assert_queued_retry_release_keeps_busy(legacy: bool) {
+        use super::parallel::{Pools, within_until_with};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let label = if legacy { "legacy" } else { "current" };
+        let coord = FakeCoordinator::start(legacy, Duration::from_millis(350));
+        let apart = Pool::at_socket(coord.sock.clone(), "repo:retry:apart".into());
+        let pools = [apart.clone(), apart.with_key("repo:retry:batch-4".into())];
+        let short = Arc::new(AtomicBool::new(false));
+        let gauge = short_room_gauge(&short);
+        let (stop, attempt) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (ran, refused) = within_until_with(
+            &gauge,
+            Pools::PerItem(&pools),
+            &[0usize, 1],
+            &Side::new(2),
+            &stop,
+            &|| true,
+            Duration::from_secs(10),
+            &|i| (*i == 1).then(|| "batch 4..8".to_owned()),
+            |i, slot| -> Result<usize> {
+                if *i == 0 {
+                    if attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                        coord
+                            .state
+                            .report_other_active
+                            .store(true, Ordering::SeqCst);
+                        short.store(true, Ordering::SeqCst);
+                        let out = slot.output(cmd("sleep", &["10"]), "item 0");
+                        coord
+                            .state
+                            .report_other_active
+                            .store(false, Ordering::SeqCst);
+                        short.store(false, Ordering::SeqCst);
+                        out.map(|_| 10)
+                    } else {
+                        slot.output(cmd("true", &[]), "item 0").map(|_| 10)
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(30));
+                    slot.output(cmd("true", &[]), "batch 4..8").map(|_| 20)
+                }
+            },
+        )
+        .unwrap();
+        assert!(refused.is_empty(), "{label} retry refused: {refused:?}");
+        assert!(matches!(ran[0], Some(Ok(10))), "{label} retry item 0");
+        assert!(matches!(ran[1], Some(Ok(20))), "{label} retry item 1");
+        assert!(
+            !coord
+                .state
+                .saw_zero_busy_beside_live_lease
+                .load(Ordering::SeqCst),
+            "{label} retry saw busy_local == 0 beside live lease"
+        );
+    }
+
+    /// A waiting splittable batch must never see `busy_local == 0` while its
+    /// own process still holds an unreleased lease, across normal return, a
+    /// watch stop, and a queued solo retry, on both current and legacy
+    /// coordinator sockets.
+    #[test]
+    fn within_until_with_releases_lease_before_dropping_busy_across_exit_paths() {
+        for legacy in [false, true] {
+            assert_normal_release_keeps_busy(legacy);
+            assert_watch_stop_release_keeps_busy(legacy);
+            assert_queued_retry_release_keeps_busy(legacy);
+        }
+    }
 }

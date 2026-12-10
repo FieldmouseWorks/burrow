@@ -233,6 +233,23 @@ impl AdmitQueue<'_> {
 /// Each item's result, `None` for one not started, and each item refused
 /// admission to be split, with why.
 pub(super) type Ran<R> = (Vec<Option<R>>, Vec<(usize, String)>);
+
+struct Finish<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// `split` names an item that can be split: admitted with
 /// [`Pool::try_acquire_splittable`], refused rather than waited for, stopped
 /// alone on an unshared host, and never run again whole once stopped.
@@ -273,12 +290,6 @@ pub(super) fn within_until_with<T: Sync, R: Send>(
     let watch = Watch::default();
     let results: Vec<_> = items.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
-        struct Finish<'a>(&'a AtomicBool);
-        impl Drop for Finish<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
         let _finish = Finish(&done);
         let workers: Vec<_> = (0..side.get().min(items.len()))
             .map(|_| {
@@ -296,15 +307,19 @@ pub(super) fn within_until_with<T: Sync, R: Send>(
                                 break;
                             }
                         };
-                        let slot =
-                            Slot::parallel(i, &watch, lease.clone(), gauge, split[i].is_some());
-                        let r = f(&items[i], &slot);
-                        busy.fetch_sub(1, Ordering::SeqCst);
+                        let _busy = Busy(&busy);
+                        let lease = lease;
+                        let (r, was_stopped, peak) = {
+                            let slot =
+                                Slot::parallel(i, &watch, lease.clone(), gauge, split[i].is_some());
+                            let r = f(&items[i], &slot);
+                            (r, slot.was_stopped(), slot.peak())
+                        };
                         let queued_retry =
                             watch.stopped.lock().unwrap().iter().any(|(t, _)| *t == i);
                         if !queued_retry {
-                            if !slot.was_stopped() {
-                                lease.record_peak(slot.peak());
+                            if !was_stopped {
+                                lease.record_peak(peak);
                             }
                             *results[i].lock().unwrap() = Some(r);
                         }

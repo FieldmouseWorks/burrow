@@ -213,29 +213,43 @@ fn now_ms() -> u64 {
     crate::stamp().as_millis() as u64
 }
 
+/// Key prefix shared by fallback work-tree peak keys without a repository name.
+pub(super) const TREE_KEY_PREFIX: &str = "tree:";
+
 /// Stable identifier for learned peak lookup, shared across worktrees of the
 /// same repository and separated by evaluation kind (`apart` vs `whole`).
 pub fn eval_key(kind: &str) -> String {
-    if let Some(explicit) = env::var("BURROW_EVAL_KEY").ok().filter(|s| !s.is_empty()) {
+    let explicit = env::var("BURROW_EVAL_KEY").ok();
+    let repo = env::var("GITHUB_REPOSITORY").ok();
+    let cwd = env::current_dir().ok();
+    eval_key_from(kind, explicit.as_deref(), repo.as_deref(), cwd.as_deref())
+}
+
+pub(super) fn eval_key_from(
+    kind: &str,
+    explicit: Option<&str>,
+    repo: Option<&str>,
+    cwd: Option<&Path>,
+) -> String {
+    if let Some(explicit) = explicit.filter(|s| !s.is_empty()) {
         return if explicit.contains(':') {
-            explicit
+            explicit.to_owned()
         } else {
             format!("{explicit}:{kind}")
         };
     }
-    if let Some(repo) = env::var("GITHUB_REPOSITORY").ok().filter(|s| !s.is_empty()) {
+    if let Some(repo) = repo.filter(|s| !s.is_empty()) {
         return format!("repo:{repo}:{kind}");
     }
-    let anchor = env::current_dir()
-        .ok()
-        .and_then(|cwd| repo_common_root(&cwd).or(Some(cwd)))
+    let anchor = cwd
+        .and_then(|dir| repo_common_root(dir).or_else(|| Some(dir.to_path_buf())))
         .map_or_else(
             || "default".to_owned(),
             |p| p.to_string_lossy().into_owned(),
         );
     let digest = Sha256::digest(anchor.as_bytes());
     let short: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("tree:{short}:{kind}")
+    format!("{TREE_KEY_PREFIX}{short}:{kind}")
 }
 
 /// Walks upward from `start` to find the repository's common `.git` directory

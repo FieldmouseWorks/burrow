@@ -182,12 +182,12 @@ pub fn render_status(status: &EvalStatus, now_ms: u64) -> String {
         }
     }
     for l in &status.leases {
-        let uid = l
+        let owner = l
             .owner_uid
             .map_or_else(|| "uid unknown".to_owned(), |u| format!("uid {u}"));
         let who = match (&l.key, l.owner_pid) {
-            (Some(key), Some(pid)) => format!("{key} (pid {pid}, {uid})"),
-            _ => format!("another user's lease ({uid})"),
+            (Some(key), Some(pid)) => format!("{key} (pid {pid}, {owner})"),
+            _ => format!("another user's lease ({owner})"),
         };
         let _ = writeln!(
             out,

@@ -38,11 +38,7 @@ fn record(daemon: &mut DaemonState, peer: PeerCred, key: &str) -> Response {
 }
 
 fn tree_count(peaks: &PeakFile) -> usize {
-    peaks
-        .peaks
-        .keys()
-        .filter(|k| k.starts_with("tree:"))
-        .count()
+    peaks.peaks.keys().filter(|k| is_tree_key(k)).count()
 }
 
 /// The keys `peaks.json` on the machine had lost (#1847 follow-up): a
@@ -241,6 +237,44 @@ fn a_state_directory_bounds_tree_keys_and_keeps_persistent_ones() {
     );
     assert_eq!(tree_count(&on_disk), MAX_TREE_PEAK_KEYS);
     assert_eq!(repo.expected(), Some(6 * G));
+}
+
+#[test]
+fn eval_key_tree_keys_are_classified_and_bounded_by_is_tree_key() {
+    use super::super::eval_key_from;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_key = eval_key_from("apart", None, Some("acme/widget"), Some(tmp.path()));
+    let explicit_key = eval_key_from(
+        "apart",
+        Some("custom-key"),
+        Some("acme/widget"),
+        Some(tmp.path()),
+    );
+    assert!(!is_tree_key(&repo_key), "{repo_key}");
+    assert!(!is_tree_key(&explicit_key), "{explicit_key}");
+
+    let mut table = PeakFile::default();
+    table
+        .learn(&repo_key, 6 * G, RESERVE_FLOOR, 1, true)
+        .unwrap();
+    table
+        .learn(&explicit_key, 7 * G, RESERVE_FLOOR, 2, true)
+        .unwrap();
+
+    for i in 0..(MAX_TREE_PEAK_KEYS + 10) {
+        let worktree = tmp.path().join(format!("wt-{i}"));
+        fs::create_dir(&worktree).unwrap();
+        let tree_key = eval_key_from("apart", None, None, Some(&worktree));
+        assert!(is_tree_key(&tree_key), "{tree_key}");
+        table
+            .learn(&tree_key, 6 * G, RESERVE_FLOOR, (i + 10) as u64, true)
+            .unwrap();
+    }
+
+    assert!(table.peaks.contains_key(&repo_key));
+    assert!(table.peaks.contains_key(&explicit_key));
+    assert_eq!(tree_count(&table), MAX_TREE_PEAK_KEYS);
 }
 
 /// The floor the tests read learned peaks against.

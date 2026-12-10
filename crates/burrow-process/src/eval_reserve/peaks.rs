@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use super::TREE_KEY_PREFIX;
+
 /// Recent peak samples kept per evaluation key.
 pub(super) const PEAK_WINDOW: usize = 16;
 /// Distinct evaluation keys a single dynamic UID may introduce per coalescing window.
@@ -138,7 +140,7 @@ impl PeakFile {
 /// `BURROW_EVAL_KEY` nor `GITHUB_REPOSITORY`): a local run's, in whichever
 /// checkout or temporary repository it ran.
 pub(super) fn is_tree_key(key: &str) -> bool {
-    key.starts_with("tree:")
+    key.starts_with(TREE_KEY_PREFIX)
 }
 
 #[derive(Debug, Clone, Copy)]
