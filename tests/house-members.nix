@@ -71,14 +71,21 @@ in
   # (rust.include, a .cargo there): they're the same without reading it,
   # so they evaluate where only the directory is checked out
   # (flake-check.yml builds burrow-flake-check from a sparse checkout of
-  # crates and lib).
+  # crates and lib). Code that reads it fails the build, not the
+  # evaluation, as a check the base hasn't must for the negative run to
+  # tell.
   house-members-include-apart =
-    let alone = projectWith (_: true) { include = throw "the packages read rust.include"; }; in
-    pkgs.runCommand "house-members-include-apart-check" { } (
-      if lib.all (n: alone.packages.${system}.${n}.drvPath == all.${n}.drvPath) (lib.attrNames all)
+    let
+      alone = projectWith (_: true) { include = throw "the packages read rust.include"; };
+      same = builtins.tryEval (
+        lib.all (n: alone.packages.${system}.${n}.drvPath == all.${n}.drvPath) (lib.attrNames all)
         && alone.checks.${system}.rust-package-sources.drvPath == checks.rust-package-sources.drvPath
-      then "touch $out"
-      else "echo 'rust.include changes the packages or rust-package-sources'; exit 1"
+      );
+    in
+    pkgs.runCommand "house-members-include-apart-check" { } (
+      if !same.success then "echo 'the packages or rust-package-sources read rust.include'; exit 1"
+      else if !same.value then "echo 'rust.include changes the packages or rust-package-sources'; exit 1"
+      else "touch $out"
     );
   house-members-apart = pkgs.runCommand "house-members-apart-check" { } (
     if hello.drvPath == less.members-hello.drvPath then "touch $out"
@@ -97,10 +104,11 @@ in
   # members' packages and rust-package-sources take the release one,
   # clippy and each package's tests the dev one. And what a member's package
   # and a package's tests build of the dependencies is all there: they
-  # compile none of it.
+  # compile none of it. Code without them fails the build, not the
+  # evaluation (house-members-include-apart).
   house-members-shared-deps =
     let
-      on = d: d.cargoArtifacts.drvPath;
+      on = d: d.cargoArtifacts.drvPath or "none";
       release = lib.unique (map on [ hello all.members-other checks.rust-package-sources ]);
       dev = lib.unique (map on ([ checks.rust-clippy ] ++ lib.attrValues (tests checks)));
       built = all.members-other.overrideAttrs (o: {
@@ -119,9 +127,13 @@ in
         '' + (o.preCheck or "");
       });
     in
-    assert lib.assertMsg (builtins.length release == 1) "the members' packages and rust-package-sources build on different dependency builds: ${toString release}";
-    assert lib.assertMsg (builtins.length dev == 1) "clippy and the tests build on different dependency builds: ${toString dev}";
-    pkgs.runCommand "house-members-shared-deps-check" { } ''
-      [ -x ${built}/bin/members-other ] && [ -e ${tested} ] && [ -e ${withRustc.rust-test-members-shared} ] && touch $out
-    '';
+    pkgs.runCommand "house-members-shared-deps-check" { } (
+      if builtins.length release != 1 || lib.elem "none" release
+      then "echo 'the member packages and rust-package-sources build on different dependency builds: ${toString release}'; exit 1"
+      else if builtins.length dev != 1 || lib.elem "none" dev
+      then "echo 'clippy and the tests build on different dependency builds: ${toString dev}'; exit 1"
+      else ''
+        [ -x ${built}/bin/members-other ] && [ -e ${tested} ] && [ -e ${withRustc.rust-test-members-shared} ] && touch $out
+      ''
+    );
 }
