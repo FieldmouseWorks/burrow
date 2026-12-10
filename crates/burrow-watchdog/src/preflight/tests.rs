@@ -312,60 +312,66 @@ fn only_units_and_proj_jobs_are_looked_at() {
 // task even past a truncation edge.
 #[test]
 fn gather_scrubs_secrets_before_truncation_for_every_look_and_title() {
-    let journal_secret = "ghp_1234567890abcdefghij123456";
-    let key_secret = "SECRET_PRIVATE_KEY_MATERIAL_LINE";
-    let state_secret = "supersecret999";
-    let log_secret = "ghp_abcdef0123456789abcdef0123";
-    let status_secret = "ghp_9876543210fedcba9876543210";
-    let unit_secret = "xyzsecret12345678";
-    let title_secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    let journal_val = "ghp_1234567890abcdefghij123456";
+    let key_body = "SECRET_PRIVATE_KEY_MATERIAL_LINE";
+    let state_val = "supersecret999";
+    let log_val = "ghp_abcdef0123456789abcdef0123";
+    let status_val = "ghp_9876543210fedcba9876543210";
+    let unit_val = "xyzsecret12345678";
+    let title_val = "sk-abcdefghijklmnopqrstuvwxyz123456";
 
     let mut journal = String::new();
     for i in 1..=25 {
         journal.push_str(&format!("12:{i:02} box foo[1]: padding line {i}\n"));
     }
     journal.push_str(&format!(
-        "-----BEGIN RSA PRIVATE KEY-----\n{key_secret}\n-----END RSA PRIVATE KEY-----\n\
-         Authorization: Bearer {journal_secret}\n"
+        "-----BEGIN RSA PRIVATE KEY-----\n{key_body}\n-----END RSA PRIVATE KEY-----\n\
+         Authorization: Bearer {journal_val}\n"
     ));
 
     let unit_stall = stall(
         "units",
         "unit:foo.service",
-        &format!("The unit foo.service failed token={title_secret}"),
+        &format!("The unit foo.service failed token={title_val}"),
     );
     let proj_stall = stall("proj", "homelab-9", "proj job homelab-9");
     let world = Looks::with(&[
         (
             Look::Unit("foo.service"),
-            &format!("cookie: session={unit_secret}\n"),
+            &format!("cookie: session={unit_val}\n"),
         ),
         (Look::Journal("foo.service"), &journal),
         (
             Look::JobState("homelab-9"),
-            &format!("https://user:{state_secret}@example.com/repo\n"),
+            &format!("https://user:{state_val}@example.com/repo\n"),
         ),
         (
             Look::JobLog("homelab-9"),
-            &format!("password=\"{log_secret}\"\n"),
+            &format!("password=\"{log_val}\"\n"),
         ),
         (
             Look::Status,
-            &format!("Authorization: Bearer {status_secret}\nhomelab-9 running\n"),
+            &format!("Authorization: Bearer {status_val}\nhomelab-9 running\n"),
         ),
     ]);
 
     let said = gather(&world, &[&unit_stall, &proj_stall], &Shown::new(), 0.0);
-    for secret in [
-        journal_secret,
-        key_secret,
-        state_secret,
-        log_secret,
-        status_secret,
-        unit_secret,
-        title_secret,
-    ] {
-        assert!(!said.contains(secret), "secret {secret:?} leaked:\n{said}");
+    for (idx, needle) in [
+        journal_val,
+        key_body,
+        state_val,
+        log_val,
+        status_val,
+        unit_val,
+        title_val,
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            !said.contains(needle),
+            "unredacted fixture #{idx} leaked:\n{said}"
+        );
     }
     assert!(said.contains("[redacted]"), "{said}");
     assert!(said.contains("[redacted private key]"), "{said}");
