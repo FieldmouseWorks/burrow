@@ -34,14 +34,25 @@ pub fn planning_bug_marker(job_id: &str) -> String {
     format!("<!-- proj-budget-planning-bug {job_id} -->")
 }
 
-/// Roles of the machinery's own short-lived jobs (on a PR, a stall, an
-/// issue's sorting or repair). One stopped at its cap is the machinery's to
-/// run again, not a task to split, so it files no planning-bug issue.
-pub const MACHINERY_ROLES: [&str; 6] = ["fix", "watchdog", "review", "planner", "judge", "stuck"];
-
-/// Whether `role` is one of [`MACHINERY_ROLES`].
-pub fn machinery_role(role: Option<&str>) -> bool {
-    role.is_some_and(|r| MACHINERY_ROLES.contains(&r))
+/// Whether a standalone (non-inbox) job belongs to the machine's own
+/// short-lived machinery (`--pipeline`, `--owned`, or sorting via `planner` /
+/// `triage`), derived from host-owned `Schedule` and `Request` metadata
+/// (falling back to `cap.preserved.role` only if `Request` has no role).
+pub(crate) fn is_machinery_job(job: &Job, cap: Option<&BudgetCap>) -> bool {
+    let pipeline = crate::job::Schedule::peek(job)
+        .ok()
+        .is_some_and(|s| s.pipeline);
+    let request = crate::job::Request::peek(job).ok();
+    let owned = request.as_ref().is_some_and(|r| r.owned);
+    let role = request
+        .as_ref()
+        .and_then(|r| r.role.as_deref())
+        .or_else(|| cap.and_then(|c| c.preserved.role.as_deref()));
+    let sorting = matches!(
+        crate::policy::kind(role, false),
+        crate::policy::Kind::Sorting
+    );
+    pipeline || owned || sorting
 }
 
 /// Session context occupancy, which is telemetry: no engine's context window
@@ -171,7 +182,7 @@ pub fn render_planning_bug_issue(job_id: &str, cap: &BudgetCap) -> (String, Stri
 }
 
 /// Title and body of the owner's notice for a machinery job stopped at its
-/// cap ([`machinery_role`]), sent instead of a planning-bug issue.
+/// cap ([`is_machinery_job`]), sent instead of a planning-bug issue.
 pub fn render_machinery_cap_notice(job_id: &str, cap: &BudgetCap) -> (String, String) {
     let role = cap.preserved.role.as_deref().unwrap_or("unknown");
     (
@@ -437,7 +448,7 @@ pub fn deliver_for_issue(
 /// Deliver pending warnings and cap reports for a standalone (non-inbox) job
 /// without resuming it. Uses the job's `--link` issue if present, else
 /// `budgets.reportRepo`, else the project's GitHub repo, else `cfg.notify`.
-/// A machinery job's cap ([`machinery_role`]) only ever goes to `cfg.notify`.
+/// A machinery job's cap ([`is_machinery_job`]) only ever goes to `cfg.notify`.
 /// Every notice is `--handled`: proj has it in hand, so the inbox never sorts
 /// it. Returns `Ok(true)` if all pending deliveries completed, `Ok(false)` to
 /// retry.
@@ -459,9 +470,7 @@ pub fn deliver_standalone(cfg: &Config, job: &Job) -> Result<bool, String> {
         .filter(|l| l.contains("/issues/"))
         .and_then(|l| crate::github::target(&l));
 
-    let machinery = cap
-        .as_ref()
-        .is_some_and(|c| machinery_role(c.preserved.role.as_deref()));
+    let machinery = is_machinery_job(job, cap.as_ref());
     if !machinery && let Some((repo, n)) = linked_issue {
         return deliver_for_issue(cfg, job, &repo, &n);
     }

@@ -28,26 +28,35 @@ fn logged(log: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A standalone job in role `role` (linked to `link`, if given) stopped at
-/// its lifetime cost cap, after a turn past half its turn ceiling.
-fn capped<'a>(cfg: &'a Config, id: &'a str, role: Option<&str>, link: Option<&str>) -> Job<'a> {
+#[derive(Clone, Copy, Default)]
+struct JobSpec<'a> {
+    role: Option<&'a str>,
+    owned: bool,
+    pipeline: bool,
+    link: Option<&'a str>,
+}
+
+/// Start a standalone job with `spec` whose turn 1 crossed half its turn
+/// ceiling (`budget-warning` recorded, no `budget-cap` yet).
+fn warned<'a>(cfg: &'a Config, id: &'a str, spec: JobSpec<'a>) -> (Job<'a>, JobSnapshot) {
     let job = Job::new(cfg, id);
     fs::create_dir_all(&job.dir).unwrap();
     let project = cfg.projects.join("web");
     crate::job::Request {
         project: project.to_string_lossy().into_owned(),
-        role: role.map(str::to_owned),
+        role: spec.role.map(str::to_owned),
+        owned: spec.owned,
         ..Default::default()
     }
     .save(&job)
     .unwrap();
     crate::job::Schedule {
         unstick: false,
-        pipeline: false,
+        pipeline: spec.pipeline,
         timeout: None,
         idle: None,
         kick: vec![],
-        link: link.map(str::to_owned),
+        link: spec.link.map(str::to_owned),
     }
     .save(&job)
     .unwrap();
@@ -66,16 +75,27 @@ fn capped<'a>(cfg: &'a Config, id: &'a str, role: Option<&str>, link: Option<&st
     .unwrap();
     let snap = snapshot_job(&job);
     assert!(record_warning_if_needed(&job, "1", &snap).unwrap());
+    (job, snap)
+}
+
+fn cap_job(job: &Job, snap: &JobSnapshot) {
     record_cap(
-        &job,
+        job,
         "1",
-        &snap,
+        snap,
         BudgetBreach {
             dimensions: vec![BudgetDimension::JobCost],
             summary: "lifetime job cost $25.1000 (measured) >= ceiling $25.00".into(),
         },
     )
     .unwrap();
+}
+
+/// A standalone job with `spec` stopped at its lifetime cost cap, after a turn
+/// past half its turn ceiling.
+fn capped<'a>(cfg: &'a Config, id: &'a str, spec: JobSpec<'a>) -> Job<'a> {
+    let (job, snap) = warned(cfg, id, spec);
+    cap_job(&job, &snap);
     job
 }
 
@@ -85,13 +105,71 @@ fn gh_count(gh_state: &Path, file: &str) -> usize {
         .len()
 }
 
+fn assert_machinery_warning_and_cap(
+    cfg: &Config,
+    gh_state: &Path,
+    notify_log: &Path,
+    id: &str,
+    spec: JobSpec<'_>,
+) {
+    let expected_role = spec.role.unwrap_or("unknown");
+    let before_issues = gh_count(gh_state, "issues.json");
+    let before_comments = gh_count(gh_state, "comments.json");
+    let before_lines = logged(notify_log).len();
+
+    let (job, snap) = warned(cfg, id, spec);
+    assert!(load_cap(&job).is_none());
+    assert!(report::is_machinery_job(&job, None), "{id}");
+    assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+    assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+    assert_eq!(
+        (
+            gh_count(gh_state, "issues.json"),
+            gh_count(gh_state, "comments.json")
+        ),
+        (before_issues, before_comments),
+        "{id} warning before cap must not write to the repo"
+    );
+
+    cap_job(&job, &snap);
+    let cap = load_cap(&job).unwrap();
+    assert!(report::is_machinery_job(&job, Some(&cap)), "{id}");
+    assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+    assert!(report::deliver_standalone(cfg, &job).unwrap(), "{id}");
+    assert!(!report::has_pending_reports(&job), "{id}");
+    assert_eq!(
+        (
+            gh_count(gh_state, "issues.json"),
+            gh_count(gh_state, "comments.json")
+        ),
+        (before_issues, before_comments),
+        "{id} cap must not write to the repo"
+    );
+
+    let lines = logged(notify_log);
+    assert_eq!(lines.len(), before_lines + 2, "{id}: {lines:?}");
+    let new = &lines[before_lines..];
+    assert_eq!(
+        new,
+        [
+            format!(
+                "open|--handled|proj-budget-warn-{id}|proj job {id} crossed half its budget ceiling"
+            ),
+            format!(
+                "open|--handled|proj-budget-cap-{id}|proj job {id} ({expected_role}) stopped at its budget cap"
+            ),
+        ],
+        "{id}"
+    );
+}
+
 #[test]
 fn standalone_warning_and_cap_notices_are_handled() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
     let log = logging_notify(&mut cfg, tmp.path());
     // Nowhere to file a planning bug: the report goes to the notifier.
-    let job = capped(&cfg, "solo", None, None);
+    let job = capped(&cfg, "solo", JobSpec::default());
     assert!(report::planning_bug_repo(&cfg, &job, None).is_none());
 
     assert!(report::deliver_standalone(&cfg, &job).unwrap());
@@ -108,7 +186,7 @@ fn standalone_warning_and_cap_notices_are_handled() {
 }
 
 #[test]
-fn a_machinery_cap_files_no_planning_bug_but_a_standalone_task_still_does() {
+fn warning_before_cap_on_linked_sorting_job_never_writes_to_issue() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());
     let (gh, gh_state) = write_fake_gh_server(tmp.path());
@@ -116,8 +194,57 @@ fn a_machinery_cap_files_no_planning_bug_but_a_standalone_task_still_does() {
     cfg.budgets.report_repo = Some("sam/web".into());
     let log = logging_notify(&mut cfg, tmp.path());
 
-    // A real standalone task stopped at its cap: one planning bug, filed once.
-    let task = capped(&cfg, "task", None, None);
+    assert_machinery_warning_and_cap(
+        &cfg,
+        &gh_state,
+        &log,
+        "planner-sort",
+        JobSpec {
+            role: Some("planner"),
+            owned: true,
+            pipeline: false,
+            link: Some("https://github.com/sam/web/issues/42"),
+        },
+    );
+    assert_machinery_warning_and_cap(
+        &cfg,
+        &gh_state,
+        &log,
+        "triage-sort",
+        JobSpec {
+            role: Some("triage"),
+            owned: true,
+            pipeline: false,
+            link: Some("https://github.com/sam/web/issues/42"),
+        },
+    );
+    assert_machinery_warning_and_cap(
+        &cfg,
+        &gh_state,
+        &log,
+        "triage-unowned",
+        JobSpec {
+            role: Some("triage"),
+            owned: false,
+            pipeline: false,
+            link: Some("https://github.com/sam/web/issues/42"),
+        },
+    );
+}
+
+#[test]
+fn human_standalone_tasks_file_planning_bugs_and_preserve_cap_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    let (gh, gh_state) = write_fake_gh_server(tmp.path());
+    cfg.tools.gh = gh;
+    cfg.budgets.report_repo = Some("sam/web".into());
+    logging_notify(&mut cfg, tmp.path());
+    let issue_link = Some("https://github.com/sam/web/issues/42");
+
+    // 1. Unlinked human standalone task: still files one planning bug.
+    let task = capped(&cfg, "task", JobSpec::default());
+    assert!(!report::is_machinery_job(&task, load_cap(&task).as_ref()));
     assert!(report::deliver_standalone(&cfg, &task).unwrap());
     assert!(report::deliver_standalone(&cfg, &task).unwrap());
     let issues: Vec<Value> =
@@ -128,76 +255,130 @@ fn a_machinery_cap_files_no_planning_bug_but_a_standalone_task_still_does() {
         "planning: split oversized task from task (budget cap)"
     );
     assert!(!report::has_pending_reports(&task));
-    let before = logged(&log);
-    assert_eq!(
-        before,
-        ["open|--handled|proj-budget-warn-task|proj job task crossed half its budget ceiling"],
-    );
 
-    // Each machinery role, standalone or linked to an issue: a handled notice
-    // to the owner, never an issue or comment in the repo, delivered once.
-    let ids: Vec<String> = report::MACHINERY_ROLES
-        .iter()
-        .flat_map(|r| [format!("{r}-run"), format!("{r}-linked")])
-        .collect();
-    for (i, role) in report::MACHINERY_ROLES.iter().enumerate() {
-        for (id, link) in [
-            (&ids[2 * i], None),
-            (
-                &ids[2 * i + 1],
-                Some("https://github.com/sam/web/issues/42"),
-            ),
-        ] {
-            let job = capped(&cfg, id, Some(role), link);
-            assert!(report::machinery_role(
-                load_cap(&job).unwrap().preserved.role.as_deref()
-            ));
-            assert!(report::deliver_standalone(&cfg, &job).unwrap(), "{id}");
-            assert!(report::deliver_standalone(&cfg, &job).unwrap(), "{id}");
-            assert!(!report::has_pending_reports(&job), "{id}");
-            assert_eq!(
-                (
-                    gh_count(&gh_state, "issues.json"),
-                    gh_count(&gh_state, "comments.json")
-                ),
-                (1, 0),
-                "{id} must not write to the repo"
-            );
-            let lines = logged(&log);
-            let new = &lines[lines.len() - 2..];
-            assert_eq!(
-                new,
-                [
-                    format!(
-                        "open|--handled|proj-budget-warn-{id}|proj job {id} crossed half its budget ceiling"
-                    ),
-                    format!(
-                        "open|--handled|proj-budget-cap-{id}|proj job {id} ({role}) stopped at its budget cap"
-                    ),
-                ],
-            );
-        }
-    }
-    assert_eq!(
-        logged(&log).len(),
-        before.len() + 2 * ids.len(),
-        "each delivered once"
+    // 2. Linked human standalone task: still comments warning, files bug, comments cap.
+    let (linked_task, linked_snap) = warned(
+        &cfg,
+        "linked-task",
+        JobSpec {
+            link: issue_link,
+            ..Default::default()
+        },
     );
-}
+    assert!(!report::is_machinery_job(&linked_task, None));
+    assert!(report::deliver_standalone(&cfg, &linked_task).unwrap());
+    assert_eq!(gh_count(&gh_state, "comments.json"), 1);
+    assert_eq!(gh_count(&gh_state, "issues.json"), 1);
+    cap_job(&linked_task, &linked_snap);
+    assert!(report::deliver_standalone(&cfg, &linked_task).unwrap());
+    assert_eq!(gh_count(&gh_state, "issues.json"), 2);
+    assert_eq!(gh_count(&gh_state, "comments.json"), 2);
 
-#[test]
-fn only_the_machinery_roles_are_machinery() {
-    for role in report::MACHINERY_ROLES {
-        assert!(report::machinery_role(Some(role)));
-    }
-    for role in [
+    // 3. Fallback to cap.preserved.role when Request has role=None and owned=false
+    //    and Schedule has pipeline=false.
+    let fallback = capped(
+        &cfg,
+        "fallback-sorting",
+        JobSpec {
+            role: None,
+            owned: false,
+            pipeline: false,
+            link: issue_link,
+        },
+    );
+    let mut cap = load_cap(&fallback).unwrap();
+    cap.preserved.role = Some("triage".into());
+    crate::budget::state::save_cap(&fallback, &cap).unwrap();
+    assert!(!report::is_machinery_job(&fallback, None));
+    assert!(report::is_machinery_job(&fallback, Some(&cap)));
+    assert!(report::deliver_standalone(&cfg, &fallback).unwrap());
+    assert_eq!(gh_count(&gh_state, "issues.json"), 2);
+    assert_eq!(gh_count(&gh_state, "comments.json"), 2);
+
+    // 4. Unowned non-pipeline non-sorting roles stay non-machinery.
+    for (i, role) in [
         None,
         Some(""),
         Some("work"),
         Some("backup"),
         Some("Fix"),
-        Some("fixer"),
+        Some("fix"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("check-non-mach-{i}");
+        let non_mach = capped(
+            &cfg,
+            &id,
+            JobSpec {
+                role,
+                owned: false,
+                pipeline: false,
+                link: None,
+            },
+        );
+        let cap = load_cap(&non_mach);
+        assert!(
+            !report::is_machinery_job(&non_mach, cap.as_ref()),
+            "{role:?}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_and_owned_machinery_jobs_never_write_to_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    let (gh, gh_state) = write_fake_gh_server(tmp.path());
+    cfg.tools.gh = gh;
+    cfg.budgets.report_repo = Some("sam/web".into());
+    let log = logging_notify(&mut cfg, tmp.path());
+    let issue_link = Some("https://github.com/sam/web/issues/42");
+
+    // --pipeline machinery roles (built-in and custom-configured autoland roles).
+    for role in [
+        "watchdog",
+        "update",
+        "renovate-sweep",
+        "fix",
+        "stuck",
+        "custom-repair",
     ] {
-        assert!(!report::machinery_role(role), "{role:?}");
+        for (suffix, link) in [("run", None), ("linked", issue_link)] {
+            let id = format!("pipe-{role}-{suffix}");
+            assert_machinery_warning_and_cap(
+                &cfg,
+                &gh_state,
+                &log,
+                &id,
+                JobSpec {
+                    role: Some(role),
+                    owned: false,
+                    pipeline: true,
+                    link,
+                },
+            );
+        }
+    }
+
+    // --owned machinery jobs (including custom roles or no role).
+    for (id, role, link) in [
+        ("owned-custom", Some("custom-worker"), None),
+        ("owned-linked", Some("custom-worker"), issue_link),
+        ("owned-none", None, issue_link),
+    ] {
+        assert_machinery_warning_and_cap(
+            &cfg,
+            &gh_state,
+            &log,
+            id,
+            JobSpec {
+                role,
+                owned: true,
+                pipeline: false,
+                link,
+            },
+        );
     }
 }
