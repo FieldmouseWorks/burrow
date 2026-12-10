@@ -138,7 +138,7 @@ fn conary_flow_owner_notice_publishes_idempotently_alongside_watch_pass() {
     m.run(T + 300.0);
     let sent = m.notices();
     assert_eq!(sent.len(), 1, "idempotent across passes: {sent:?}");
-    assert_eq!(sent[0][0], "ensure");
-    assert_eq!(sent[0][1], notify_key("conary-flow", key));
+    assert_eq!(sent[0][..2], ["ensure", "--handled"]);
+    assert_eq!(sent[0][2], notify_key("conary-flow", key));
     assert_eq!(m.owner_digest().len(), 1);
 }

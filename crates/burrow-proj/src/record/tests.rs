@@ -540,7 +540,7 @@ fn a_queued_api_turn_waits_on_no_plan_hold() {
         engine: "claude-api".into(),
         ..crate::engine::Choice::default()
     };
-    crate::retry::Identity::capture_choice(&api, "1", &choice).unwrap();
+    crate::turn::identity::Identity::capture_choice(&api, "1", &choice).unwrap();
     let usage_wait = |job: &Job| {
         let r = derive(job);
         assert_eq!(r.stage.to_string(), "queued");

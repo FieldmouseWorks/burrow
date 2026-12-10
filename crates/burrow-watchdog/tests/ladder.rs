@@ -483,18 +483,19 @@ fn unstick_is_the_owners() {
     let [notice] = &notices[..] else {
         panic!("{notices:?}")
     };
-    assert_eq!(notice[0], "open");
+    // --handled: the watchdog closes it itself, so the inbox leaves it be.
+    assert_eq!(notice[..2], ["open", "--handled"]);
     assert!(
-        notice[1].starts_with("stalled-") && notice[1].len() == 20,
+        notice[2].starts_with("stalled-") && notice[2].len() == 20,
         "{notice:?}"
     );
-    assert_eq!(notice[2], "Stuck: proj job homelab-9");
+    assert_eq!(notice[3], "Stuck: proj job homelab-9");
     for want in [
         "waiting for the --unstick slot",
         "takes the pipeline's stuck issue",
         "on box show",
     ] {
-        assert!(notice[3].contains(want), "{want}: {notice:?}");
+        assert!(notice[4].contains(want), "{want}: {notice:?}");
     }
     assert_eq!(m.opened(), 1);
     m.run(told + RENOTIFY - 1.0);
@@ -504,7 +505,7 @@ fn unstick_is_the_owners() {
 
     m.write(&m.line, json!({}), T);
     assert_eq!(m.run(told + 2.0 * RENOTIFY).1, BTreeMap::new());
-    assert_eq!(m.notices()[2], ["close", &notice[1], "It's moving again."]);
+    assert_eq!(m.notices()[2], ["close", &notice[2], "It's moving again."]);
     assert_eq!((m.opened(), m.escalated().len()), (0, 0));
     assert!(m.state().closing.is_empty());
 
@@ -520,7 +521,8 @@ fn unstick_is_the_owners() {
         panic!("{notices:?}")
     };
     assert!(
-        notice[0] == "open" && notice[3].contains("takes the pipeline's stuck issue"),
+        notice[..2] == ["open", "--handled"]
+            && notice[4].contains("takes the pipeline's stuck issue"),
         "{notice:?}"
     );
     assert!(m.escalated().is_empty());
@@ -805,7 +807,7 @@ fn stale_source() {
     m.state_of("job-1", "running");
     m.pass(T + GRACE + 7200.0, false);
     assert!(m.escalated().is_empty());
-    assert_eq!(m.notices()[0][2], "Stuck: the PR steward");
+    assert_eq!(m.notices()[0][3], "Stuck: the PR steward");
 
     let mut m = Machine::new();
     m.cfg.sources.get_mut("autoland").unwrap().stale = Some(7200.0);

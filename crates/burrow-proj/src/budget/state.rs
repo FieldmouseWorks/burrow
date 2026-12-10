@@ -27,6 +27,8 @@ pub const PRIOR_AWAIT_FILE: &str = "budget-prior-await";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BudgetDimension {
+    /// Never tripped now: no engine's context window is cut off. Kept so
+    /// warning and cap records written before that still read.
     SessionContext,
     TurnCost,
     JobCost,
@@ -47,7 +49,9 @@ impl BudgetDimension {
 /// Snapshot of configured ceilings at the moment a warning or cap fired.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CeilingsSnapshot {
-    pub session_context_tokens: u64,
+    /// Only in records written while a context ceiling was still enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_context_tokens: Option<u64>,
     pub turn_cost_usd: f64,
     pub job_cost_usd: f64,
     pub unavailable_telemetry: UnavailableTelemetry,
@@ -56,7 +60,7 @@ pub struct CeilingsSnapshot {
 impl From<&Budgets> for CeilingsSnapshot {
     fn from(b: &Budgets) -> Self {
         Self {
-            session_context_tokens: b.session_context_tokens,
+            session_context_tokens: None,
             turn_cost_usd: b.turn_cost_usd,
             job_cost_usd: b.job_cost_usd,
             unavailable_telemetry: b.unavailable_telemetry,
@@ -200,12 +204,9 @@ pub struct DeliveryState {
 }
 
 /// Evaluate which dimensions strictly passed half their configured ceiling.
+/// Session context occupancy is telemetry only, never a ceiling.
 pub fn half_crossed_dimensions(snap: &JobSnapshot, budgets: &Budgets) -> Vec<BudgetDimension> {
     let mut dims = Vec::new();
-    let ctx = snap.current_session_context.max(snap.peak_session_context);
-    if ctx > budgets.session_context_tokens / 2 {
-        dims.push(BudgetDimension::SessionContext);
-    }
     if snap.last_turn_cost.effective_usd() > budgets.turn_cost_usd / 2.0 {
         dims.push(BudgetDimension::TurnCost);
     }
@@ -216,19 +217,11 @@ pub fn half_crossed_dimensions(snap: &JobSnapshot, budgets: &Budgets) -> Vec<Bud
 }
 
 /// Evaluate whether `snap` crossed any configured budget ceiling (or triggered
-/// fail-closed unavailable telemetry policy).
+/// fail-closed unavailable telemetry policy). Session context occupancy never
+/// stops a job: each engine compacts and continues within its own window.
 pub fn evaluate_breach(snap: &JobSnapshot, budgets: &Budgets) -> Option<BudgetBreach> {
     let mut dims = Vec::new();
     let mut parts = Vec::new();
-
-    let ctx = snap.current_session_context.max(snap.peak_session_context);
-    if ctx >= budgets.session_context_tokens {
-        dims.push(BudgetDimension::SessionContext);
-        parts.push(format!(
-            "session context {ctx} tokens >= ceiling {} tokens",
-            budgets.session_context_tokens
-        ));
-    }
 
     let turn_usd = snap.last_turn_cost.effective_usd();
     if turn_usd >= budgets.turn_cost_usd {

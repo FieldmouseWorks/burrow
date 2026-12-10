@@ -76,8 +76,7 @@ pub fn render_jobs_section(cfg: &Config, since: i64, now: i64) -> String {
     }
 
     let mut out = format!(
-        "Per-job totals (ceilings: context={} tokens, turn=${:.2}, job=${:.2}; unavailable-telemetry={}):\n",
-        cfg.budgets.session_context_tokens,
+        "Per-job totals (ceilings: turn=${:.2}, job=${:.2}; unavailable-telemetry={}):\n",
         cfg.budgets.turn_cost_usd,
         cfg.budgets.job_cost_usd,
         cfg.budgets.unavailable_telemetry.as_str(),

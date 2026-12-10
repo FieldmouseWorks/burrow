@@ -2,20 +2,10 @@
 //! job (`burrow-flake-check shared`) before any leg starts, and loading its
 //! outcome JSON in `burrow-flake-check join`.
 use super::*;
+use crate::builds::flags::CommonBuildFlags;
 use crate::leg::{SharedBuildOutcome, SharedColdOptions, run_shared_cold};
 use crate::result::{GateVerdict, write_file_creating_parents};
 use std::time::Duration;
-
-fn parse_u32_pos(raw: &str, name: &str) -> Result<u32> {
-    let v = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| err(format!("{name}: {raw:?} is not a positive integer")))?;
-    if v == 0 {
-        return Err(err(format!("{name} must be at least 1")));
-    }
-    Ok(v)
-}
 
 #[derive(Default)]
 struct SharedCliFlags {
@@ -24,11 +14,7 @@ struct SharedCliFlags {
     log: Option<PathBuf>,
     out: Option<PathBuf>,
     roots_dir: Option<PathBuf>,
-    build_store: Option<String>,
-    build_store_key: Option<String>,
-    max_silent_time: Option<u32>,
-    build_timeout: Option<u32>,
-    run_timeout: Option<u32>,
+    build: CommonBuildFlags,
 }
 
 fn parse_shared_flags(args: &[String]) -> Result<Option<SharedCliFlags>> {
@@ -42,6 +28,10 @@ fn parse_shared_flags(args: &[String]) -> Result<Option<SharedCliFlags>> {
                 .cloned()
                 .ok_or_else(|| err(format!("{flag} requires a value")))
         };
+        if f.build.take(flag, || next(&mut i))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(None),
             "--plan" => f.plan = Some(PathBuf::from(next(&mut i)?)),
@@ -49,23 +39,6 @@ fn parse_shared_flags(args: &[String]) -> Result<Option<SharedCliFlags>> {
             "--log" => f.log = Some(PathBuf::from(next(&mut i)?)),
             "--out" => f.out = Some(PathBuf::from(next(&mut i)?)),
             "--roots-dir" => f.roots_dir = Some(PathBuf::from(next(&mut i)?)),
-            "--build-store" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
-            }
-            "--build-store-key" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
-            }
-            "--max-silent-time" => {
-                f.max_silent_time = Some(parse_u32_pos(&next(&mut i)?, "--max-silent-time")?);
-            }
-            "--build-timeout" => {
-                f.build_timeout = Some(parse_u32_pos(&next(&mut i)?, "--build-timeout")?);
-            }
-            "--run-timeout" => {
-                f.run_timeout = Some(parse_u32_pos(&next(&mut i)?, "--run-timeout")?);
-            }
             other => return Err(err(format!("unknown flag {other:?}"))),
         }
         i += 1;
@@ -125,30 +98,18 @@ pub fn shared_cli(args: &[String]) -> Result<bool> {
             env::temp_dir().join("shared.log")
         }
     });
-    let build_store = f.build_store.or_else(|| {
-        non_empty("BUILDS_SUBSTITUTER")
-            .or_else(|| non_empty("BUILDS"))
-            .filter(|u| !builds::normalize_url(u).is_empty())
-    });
-    let build_store_key = f.build_store_key.or_else(|| {
-        non_empty("BURROW_BUILDS_PUBLIC_KEY").or_else(|| non_empty("BUILDS_PUBLIC_KEY"))
-    });
-    let build_timeout = match f.build_timeout {
-        Some(v) => Some(v),
-        None => match non_empty("BURROW_BUILD_TIMEOUT") {
-            Some(raw) => Some(parse_u32_pos(&raw, "BURROW_BUILD_TIMEOUT")?),
-            None => None,
-        },
-    };
-    let run_timeout = Duration::from_secs(u64::from(f.run_timeout.unwrap_or(RUN_SECONDS)));
+    let mut env_var = |k: &str| env::var(k).ok();
+    let build = f.build.store_from_env(&mut env_var);
+    let build_timeout = build.build_seconds(&mut env_var)?;
+    let run_timeout = Duration::from_secs(u64::from(build.run_seconds()));
     let outcome = run_shared_cold(&SharedColdOptions {
         plan_path: &plan_path,
         plan_digest: &plan_digest,
         log_path: &log_path,
         roots_dir: f.roots_dir.as_deref(),
-        build_store: build_store.as_deref(),
-        build_store_key: build_store_key.as_deref(),
-        max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
+        build_store: build.build_store.as_deref(),
+        build_store_key: build.build_store_key.as_deref(),
+        max_silent_time: build.silent_seconds(),
         build_timeout,
         run_timeout,
     })?;

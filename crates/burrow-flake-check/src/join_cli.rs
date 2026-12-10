@@ -266,9 +266,23 @@ pub(crate) fn select_leg_artifacts(legs_dir: &Path) -> Result<SelectedLegArtifac
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut by_leg: BTreeMap<usize, Vec<LegDirCandidate>> = BTreeMap::new();
-    for (dir_name, subdir) in dirs {
-        if let Some((leg, cand)) = load_leg_dir_candidate(dir_name, &subdir)? {
+    if dirs.is_empty()
+        && (legs_dir.join("leg-result.json").is_file() || legs_dir.join("flaky-failed").is_file())
+    {
+        // actions/download-artifact with `pattern:` extracts directly into `legs_dir`
+        // (without an artifact-name subdirectory) when exactly one artifact matches.
+        let flat_name = legs_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("legs"));
+        if let Some((leg, cand)) = load_leg_dir_candidate(flat_name, legs_dir)? {
             by_leg.entry(leg).or_default().push(cand);
+        }
+    } else {
+        for (dir_name, subdir) in dirs {
+            if let Some((leg, cand)) = load_leg_dir_candidate(dir_name, &subdir)? {
+                by_leg.entry(leg).or_default().push(cand);
+            }
         }
     }
 

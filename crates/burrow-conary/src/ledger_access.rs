@@ -36,8 +36,12 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat, XattrFlags};
 use rustix::io::Errno;
 use rustix::process::Uid;
 use std::ffi::{CStr, CString};
+use std::fs::{DirBuilder, File};
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The files Conary's writer opens in place (conary-core's `layout::WRITABLE_FILES`),
 /// which the controller reads and writes. `REPLACED_FILES` (`key.pub`, `verified`,
@@ -137,13 +141,44 @@ fn for_each_entry(
     for_each_pinned(&fs::openat(&dir.fd, c".", flags, Mode::empty())?, f)
 }
 
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const ROOT_LOCK_DIR: &str = "/run/burrow-ledger-access";
+
 /// Set the ledger's access in `dir`, saying what failed through `say`.
 /// Whether anything did: an entry that fails doesn't stop the rest.
+/// Serialized with a bounded exclusive `flock` via `burrow-process` on a
+/// private lock file outside `dir` (under `/run/burrow-ledger-access` when run
+/// as root) so neither `controllerUser` nor any other local user can block ACL
+/// enforcement and no files are added to `dir`.
 pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
+    set_with_lock(dir, access, &default_lock_dir(), LOCK_TIMEOUT, say)
+}
+
+fn set_with_lock(
+    dir: &Path,
+    access: &Access,
+    lock_dir: &Path,
+    timeout: Duration,
+    say: &mut dyn FnMut(String),
+) -> bool {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match fs::open(dir, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return false,
+        Err(e) => {
+            say(format!("{}: {e}", dir.display()));
+            return true;
+        }
+    };
+    let dir_stat = match fs::fstat(&fd) {
+        Ok(st) => st,
+        Err(e) => {
+            say(format!("{}: {e}", dir.display()));
+            return true;
+        }
+    };
+    let _lock = match acquire_lock(lock_dir, &dir_stat, timeout) {
+        Ok(lock) => lock,
         Err(e) => {
             say(format!("{}: {e}", dir.display()));
             return true;
@@ -163,6 +198,92 @@ pub fn set(dir: &Path, access: &Access, say: &mut dyn FnMut(String)) -> bool {
         failed = true;
     }
     failed
+}
+
+fn default_lock_dir() -> PathBuf {
+    let euid = rustix::process::geteuid().as_raw();
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    lock_dir_for(euid, xdg.as_deref(), &std::env::temp_dir())
+}
+
+fn lock_dir_for(euid: u32, xdg_runtime_dir: Option<&Path>, temp_dir: &Path) -> PathBuf {
+    if euid == 0 {
+        return PathBuf::from(ROOT_LOCK_DIR);
+    }
+    if let Some(runtime) = xdg_runtime_dir
+        && !runtime.as_os_str().is_empty()
+        && std::fs::symlink_metadata(runtime).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == euid && meta.permissions().mode() & 0o077 == 0
+        })
+    {
+        return runtime.join("burrow-ledger-access");
+    }
+    temp_dir.join(format!("burrow-ledger-access-{euid}"))
+}
+
+fn lock_file_name(dir_stat: &Stat) -> String {
+    format!("{:x}-{:x}.lock", dir_stat.st_dev, dir_stat.st_ino)
+}
+
+/// Acquire a bounded exclusive `flock` (via `burrow_process::lock`) on a
+/// caller-private `0600` lock file inside a `0700` directory outside `dir`.
+fn acquire_lock(lock_dir: &Path, dir_stat: &Stat, timeout: Duration) -> io::Result<File> {
+    let euid = rustix::process::geteuid().as_raw();
+    match DirBuilder::new().mode(0o700).create(lock_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_fd = fs::open(lock_dir, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let lock_dir_stat = fs::fstat(&dir_fd).map_err(io::Error::from)?;
+    if lock_dir_stat.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: lock directory owned by uid {}, expected {euid}",
+                lock_dir.display(),
+                lock_dir_stat.st_uid
+            ),
+        ));
+    }
+    if lock_dir_stat.st_mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: lock directory mode {:04o} is accessible to other users",
+                lock_dir.display(),
+                lock_dir_stat.st_mode & 0o7777
+            ),
+        ));
+    }
+
+    let name = lock_file_name(dir_stat);
+    let lock_name = CString::new(name.as_str()).expect("hex dev-ino lock name has no NUL");
+    let file_flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let lock_fd = fs::openat(
+        &dir_fd,
+        lock_name.as_c_str(),
+        file_flags,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let lock_stat = fs::fstat(&lock_fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(lock_stat.st_mode) != FileType::RegularFile
+        || lock_stat.st_uid != euid
+        || lock_stat.st_mode & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}/{name}: lock file must be a private 0600 regular file owned by uid {euid}",
+                lock_dir.display()
+            ),
+        ));
+    }
+    let file = File::from(lock_fd);
+    burrow_process::lock::lock_exclusive(&file, timeout)?;
+    Ok(file)
 }
 
 /// Where an entry is: in the ledger's directory (or that directory itself),
@@ -255,7 +376,7 @@ fn one(
         (Some(want), now) if now.as_ref() != Some(want) => {
             fs::setxattr(&path, DEFAULT, &want.encode(), XattrFlags::empty())?;
         }
-        (None, Some(_)) => fs::removexattr(&path, DEFAULT)?,
+        (None, Some(_)) => remove_xattr(&path, DEFAULT)?,
         _ => {}
     }
     match what {
@@ -292,7 +413,7 @@ fn one(
 fn unacl(p: &Pinned, read: Option<&Acl>, limit: u32) -> rustix::io::Result<()> {
     let path = p.proc();
     if read.is_some() {
-        fs::removexattr(&path, ACCESS)?;
+        remove_xattr(&path, ACCESS)?;
     }
     let mode = p.stat()?.st_mode;
     let narrowed = read.map_or(mode & 0o7777, |acl| stripped(mode, acl)) & (0o7000 | limit);
@@ -300,6 +421,19 @@ fn unacl(p: &Pinned, read: Option<&Acl>, limit: u32) -> rustix::io::Result<()> {
         fs::chmod(&path, Mode::from_raw_mode(narrowed))?;
     }
     Ok(())
+}
+
+/// Remove xattr `name` from `path`, tolerating `ENODATA` and `ENOENT` in case
+/// the attribute or entry was already cleared since it was read.
+fn remove_xattr(path: &str, name: &str) -> rustix::io::Result<()> {
+    ignore_missing_xattr(fs::removexattr(path, name))
+}
+
+fn ignore_missing_xattr(res: rustix::io::Result<()>) -> rustix::io::Result<()> {
+    match res {
+        Ok(()) | Err(Errno::NODATA | Errno::NOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The permission bits a file in a directory with `mode` may have: none

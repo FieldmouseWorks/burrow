@@ -102,12 +102,16 @@ let
     state = "${stateDir}/renovate-sweep";
     projects = config.burrow.projectsDir;
     owner = config.burrow.owner;
+    inherit (rcfg) owners;
     inherit settled;
     # Nothing writes the steward's repos.json now it's gone (burrow#1310):
     # a repo conaryd doesn't hold is landed by nobody. N3 drops the reader.
     steward = null;
     landing = landingRecord;
     pipeline = config.burrow.pipeline.file;
+    # Each repo's own allow and pause: where they don't let its work move,
+    # only its security fixes go to a job.
+    settings = config.burrow.settings.file;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.

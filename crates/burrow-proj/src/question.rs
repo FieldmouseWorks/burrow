@@ -590,14 +590,17 @@ impl NoticeBody {
     }
 }
 
-/// Durable per-question outbox. An open is replayed idempotently because the
-/// notifier's zero exit is not delivery acknowledgement. A close is forgotten
-/// only when `pending` explicitly returns 1. Keys belong to turns, never reused
-/// for a later question, even while an older close is still pending.
+/// Durable per-question outbox. An open is replayed idempotently, and asks
+/// for another pass, while it stays open: `ensure` exits 0 whatever GitHub
+/// does, and `pending` answers 0 for as long as the notice is kept, delivered
+/// or not, so neither says the current notice reached its issue. A close is
+/// forgotten, and stops asking, only when `pending` explicitly returns 1.
+/// Keys belong to turns, never reused for a later question, even while an
+/// older close is still pending.
 /// Caller holds the job lock, including during resume rollback.
 #[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, String> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     recover(job)?;
     let Some(notifier) = &cfg.notify else {
         return Ok(false);
@@ -753,23 +756,22 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
             if read(&hidden).as_deref() == Some("closed") {
                 continue;
             }
-            retry = true;
             let note = format!(
                 "The same question is asked in job {leader}'s notice, which one reply answers for all."
             );
             let sent = Command::new(notifier).args(["close", &key, &note]).status();
             if !sent.as_ref().is_ok_and(|s| s.success()) {
+                retry = true;
                 errors.push(format!("question notification: {sent:?}"));
                 continue;
             }
-            if Command::new(notifier)
-                .args(["pending", &key])
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.code() == Some(1))
-                && let Err(e) = crate::state_reads::write(&hidden, "closed\n")
-            {
-                errors.push(e.to_string());
+            if pending_confirmed_clear(notifier, &key) {
+                if let Err(e) = crate::state_reads::write(&hidden, "closed\n") {
+                    retry = true;
+                    errors.push(e.to_string());
+                }
+            } else {
+                retry = true;
             }
             continue;
         }
@@ -794,8 +796,12 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
                 continue;
             }
         }
-        retry = true;
-        let result = if closing.exists() {
+        let close = closing.exists();
+        if !close {
+            // An open is replayed until it closes: nothing confirms delivery.
+            retry = true;
+        }
+        let result = if close {
             let said = match read_state(&closing) {
                 Ok(Some(s)) if s.starts_with("Closed: ") => s.trim_end().to_owned(),
                 // An intent from before the cause was recorded.
@@ -855,18 +861,18 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
         match result {
             Ok(s) if s.success() => (),
             other => {
+                retry = true;
                 errors.push(format!("question notification: {other:?}"));
                 continue;
             }
         }
-        if closing.exists()
-            && Command::new(notifier)
-                .args(["pending", &key])
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.code() == Some(1))
-            && let Err(e) = crate::state_reads::write(&closed, "closed\n")
-        {
+        if !close {
+            continue;
+        }
+        if !pending_confirmed_clear(notifier, &key) {
+            retry = true;
+        } else if let Err(e) = crate::state_reads::write(&closed, "closed\n") {
+            retry = true;
             errors.push(e.to_string());
         }
     }
@@ -875,6 +881,17 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// Whether `notifier pending KEY` said explicitly (exit 1) that it keeps no
+/// notice under KEY: closed, or never opened. Anything else (0 while one is
+/// kept, an error, no answer) leaves a close to be asked again.
+fn pending_confirmed_clear(notifier: &Path, key: &str) -> bool {
+    std::process::Command::new(notifier)
+        .args(["pending", key])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(1))
 }
 
 #[cfg(test)]

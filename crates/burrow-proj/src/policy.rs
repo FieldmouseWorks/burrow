@@ -4,6 +4,7 @@ use crate::record::{JobFile, TurnFile};
 use crate::wait::{Facts, Rule, Wait};
 use crate::{config::Config, job::Job, now, read, swap, systemd};
 use burrow_settings::pipeline::{Layer, Level};
+use burrow_settings::registry::{self, Class};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -14,7 +15,7 @@ pub enum Identity {
     Local,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Manual,
     Sorting,
@@ -60,7 +61,7 @@ pub fn bind_in(job: &Job, identity: Identity, kind: Kind, layer: Layer) -> Resul
 }
 pub fn kind(role: Option<&str>, inbox: bool) -> Kind {
     match role {
-        Some("triage" | "planner") => Kind::Sorting,
+        Some(name) if registry::find(name).is_some_and(|e| e.class == Class::Sort) => Kind::Sorting,
         Some(_) => Kind::Automated,
         None if inbox => Kind::Automated,
         None => Kind::Manual,
@@ -91,28 +92,36 @@ pub fn identify(
     }
 }
 
-fn admission(job: &Job) -> Result<Admission, String> {
+fn read_admission(job: &Job) -> Result<Option<Admission>, String> {
     match fs::read(path(job, "admission")) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let source = read(&crate::ask::host_path(job, "source"))
-                .and_then(|s| s.split_once('#').map(|(repo, _)| repo.to_owned()));
-            let identity = match source {
-                Some(repo) => Identity::Repository(repo),
-                None => identify(
-                    job.cfg,
-                    &crate::job::Request::load(job)?.project,
-                    true,
-                    false,
-                )?,
-            };
-            // Legacy automation is never inferred to be local from a failed
-            // lookup. Modern launchers bind identity before exposing job state.
-            bind(job, identity, Kind::Automated)?;
-            admission(job)
-        }
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn admission(job: &Job) -> Result<Admission, String> {
+    if let Some(record) = read_admission(job)? {
+        return Ok(record);
+    }
+    let source = read(&crate::ask::host_path(job, "source"))
+        .and_then(|s| s.split_once('#').map(|(repo, _)| repo.to_owned()));
+    let identity = match source {
+        Some(repo) => Identity::Repository(repo),
+        None => identify(
+            job.cfg,
+            &crate::job::Request::load(job)?.project,
+            true,
+            false,
+        )?,
+    };
+    // Legacy automation is never inferred to be local from a failed
+    // lookup. Modern launchers bind identity before exposing job state.
+    bind(job, identity, Kind::Automated)?;
+    read_admission(job)?
+        .ok_or_else(|| "policy admission record disappeared after binding".to_owned())
 }
 pub fn denied(job: &Job) -> bool {
     denial(job).is_some()
@@ -147,28 +156,26 @@ pub fn denied_by(
     denial_by(job, level, decide).is_some()
 }
 
-/// [`denied_by`], saying by which rule: what a park on the policy waits on.
-pub(crate) fn denial_by(
-    job: &Job,
+fn judge_policy(
+    identity: &Identity,
+    kind: &Kind,
+    layer: Layer,
     level: Level,
     mut decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
 ) -> Option<Rule> {
-    let Ok(a) = admission(job) else {
-        return Some(Rule::Unreadable);
-    };
-    if !matches!(a.kind, Kind::Manual) && !a.layer.runs_at(level) {
+    if !matches!(kind, Kind::Manual) && !layer.runs_at(level) {
         return Some(Rule::Level);
     }
-    let Identity::Repository(repo) = a.identity else {
+    let Identity::Repository(repo) = identity else {
         return None;
     };
-    let Ok(d) = decide(&repo) else {
+    let Ok(d) = decide(repo) else {
         return Some(Rule::Unreadable);
     };
     if d.vacate {
         Some(Rule::Paused)
-    } else if matches!(a.kind, Kind::Automated) && !d.admits(a.layer) {
-        Some(if a.layer.runs_at(d.level) {
+    } else if matches!(kind, Kind::Automated) && !d.admits(layer) {
+        Some(if layer.runs_at(d.level) {
             Rule::Allowed
         } else {
             Rule::Level
@@ -178,13 +185,93 @@ pub(crate) fn denial_by(
     }
 }
 
+/// [`denied_by`], saying by which rule: what a park on the policy waits on.
+pub(crate) fn denial_by(
+    job: &Job,
+    level: Level,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
+    let Ok(a) = admission(job) else {
+        return Some(Rule::Unreadable);
+    };
+    judge_policy(&a.identity, &a.kind, a.layer, level, decide)
+}
+
+/// Read-only [`denial_by`]: never writes `policy-admission` or spawns `git`.
+/// None for a job with no admission bound yet, which the policy's pass binds
+/// before it judges; unreadable or malformed admission records fail closed.
+pub(crate) fn denial_read_by(
+    job: &Job,
+    level: Level,
+    decide: impl FnMut(&str) -> Result<burrow_settings::Decision, String>,
+) -> Option<Rule> {
+    match read_admission(job) {
+        Ok(Some(a)) => judge_policy(&a.identity, &a.kind, a.layer, level, decide),
+        Ok(None) => None,
+        Err(_) => Some(Rule::Unreadable),
+    }
+}
+
 /// [`denial`] for a reader that only reads: none for a job with no
 /// admission bound yet, which the policy's pass binds before it judges.
 pub(crate) fn denial_read(job: &Job) -> Option<Rule> {
-    path(job, "admission")
-        .exists()
-        .then(|| denial(job))
-        .flatten()
+    let settings = job.cfg.settings.as_ref();
+    denial_read_by(job, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
+    })
+}
+
+/// Whether a job with `(identity, kind, layer)` would be denied by the
+/// settings now, before creating its directory or parking it.
+pub(crate) fn would_deny(
+    cfg: &Config,
+    identity: &Identity,
+    kind: &Kind,
+    layer: Layer,
+) -> Option<Rule> {
+    let settings = cfg.settings.as_ref();
+    judge_policy(identity, kind, layer, level(settings), |repo| {
+        settings.map_or(Err(String::new()), |s| s.decision(repo))
+    })
+}
+
+/// One read of the pipeline's settings, so a scan judges every job against
+/// the same snapshot and level without reloading settings per job.
+pub(crate) struct View {
+    level: Level,
+    policy: Option<Result<burrow_settings::Snapshot, String>>,
+}
+
+impl View {
+    pub(crate) fn load(cfg: &Config) -> Self {
+        let settings = cfg.settings.as_ref();
+        let policy = settings.map(burrow_settings::Config::snapshot);
+        let level = match &policy {
+            Some(Ok(snapshot)) => snapshot.level(),
+            _ => level(settings),
+        };
+        Self { level, policy }
+    }
+
+    fn decide(&self, repo: &str) -> Result<burrow_settings::Decision, String> {
+        match &self.policy {
+            Some(Ok(snapshot)) => Ok(snapshot.decision(repo)),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(String::new()),
+        }
+    }
+
+    pub(crate) fn denial(&self, job: &Job) -> Option<Rule> {
+        denial_by(job, self.level, |repo| self.decide(repo))
+    }
+
+    pub(crate) fn denied(&self, job: &Job) -> bool {
+        self.denial(job).is_some()
+    }
+
+    pub(crate) fn denied_read(&self, job: &Job) -> bool {
+        denial_read_by(job, self.level, |repo| self.decide(repo)).is_some()
+    }
 }
 
 /// Bound identity for downstream runtime readers, never mutable job metadata.
@@ -447,25 +534,13 @@ fn reconcile_pass(cfg: &Config, release_generation: &Generation) -> Result<bool,
         .collect();
     ids.sort_by_key(|id| read(&path(&Job::new(cfg, id), "order")).unwrap_or_else(|| id.clone()));
     // The policy, read once for the pass: every job judged by the same one.
-    let level = level(cfg.settings.as_ref());
-    let policy = cfg.settings.as_ref().map(burrow_settings::Config::snapshot);
-    let decide = |repo: &str| match &policy {
-        Some(Ok(snapshot)) => Ok(snapshot.decision(repo)),
-        Some(Err(e)) => Err(e.clone()),
-        None => Err(String::new()),
-    };
+    let policy = View::load(cfg);
     let mut errors = Vec::new();
     let mut deferred = false;
     for id in ids {
         let job = Job::new(cfg, &id);
         let was = parked(&job);
-        match reconcile_job(
-            cfg,
-            &id,
-            release_generation,
-            &up,
-            denial_by(&job, level, decide),
-        ) {
+        match reconcile_job(cfg, &id, release_generation, &up, policy.denial(&job)) {
             Ok(left) => deferred |= left,
             Err(error) => errors.push(format!("{id}: {error}")),
         }
@@ -650,7 +725,7 @@ fn reconcile_job(
         }
         let result = if rec.state == "queued" {
             if job.retry_pending(&rec.turn) {
-                crate::retry::Identity::restore(&job, &rec.turn)?;
+                crate::turn::identity::Identity::restore(&job, &rec.turn)?;
             }
             crate::turn::launch(cfg, &job, rec.first)
                 .then_some(())
@@ -861,5 +936,39 @@ mod parent_tests {
         assert!(automated_parent(&cfg, "auto"));
         // Unknown parents fail closed.
         assert!(automated_parent(&cfg, "gone"));
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn kind_reads_registry_sort_class_without_hardcoding_role_names() {
+        for e in registry::REGISTRY {
+            let want = if e.class == Class::Sort {
+                Kind::Sorting
+            } else {
+                Kind::Automated
+            };
+            assert_eq!(kind(Some(e.name), false), want, "{}", e.name);
+            assert_eq!(kind(Some(e.name), true), want, "{}", e.name);
+        }
+        assert_eq!(kind(Some("unregistered-role"), false), Kind::Automated);
+        assert_eq!(kind(None, true), Kind::Automated);
+        assert_eq!(kind(None, false), Kind::Manual);
+
+        let src = fs::read_to_string(burrow_test::manifest_dir!().join("src/policy.rs")).unwrap();
+        let non_test = src.split("#[cfg(test)]").next().unwrap();
+        for sort_role in registry::REGISTRY
+            .iter()
+            .filter(|e| e.class == Class::Sort)
+            .map(|e| e.name)
+        {
+            assert!(
+                !non_test.contains(&format!("\"{sort_role}\"")),
+                "policy.rs must read Class::Sort from registry rather than hardcoding {sort_role:?}"
+            );
+        }
     }
 }

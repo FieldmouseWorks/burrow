@@ -43,6 +43,7 @@ let
   '';
 
   tailscale = lib.getExe config.services.tailscale.package;
+  timeout = lib.getExe' pkgs.coreutils "timeout";
   serveArgs = [ "--https=${toString cfg.serve.httpsPort}" ];
 in
 {
@@ -189,25 +190,34 @@ in
 
     # The tailnet's way in: HTTPS on the ts.net name, to localhost. tailscaled
     # keeps it, so this sets it at each start and takes it away at stop.
+    # Wait for tailscaled to reach Running (`tailscale wait`) under Type=exec
+    # so booting while logged out neither blocks multi-user.target nor exhausts
+    # systemd's start limit before `tailscale up` runs; keep retrying on
+    # transient serve failures or HTTPS-enable waits without a start-limit cutoff.
     systemd.services."${account}-serve" = lib.mkIf cfg.serve.enable {
       burrow.pipeline.layer = "essential";
       description = "The dashboard on the tailnet (tailscale serve)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "tailscaled.service" "${account}.service" ];
       after = [ "tailscaled.service" "${account}.service" ];
-      # tailscaled may not be logged in yet at boot.
-      startLimitIntervalSec = 600;
-      startLimitBurst = 10;
+      # Never give up if tailscaled restarts or serve fails transiently.
+      startLimitIntervalSec = 0;
       serviceConfig = {
-        Type = "oneshot";
+        Type = "exec";
         RemainAfterExit = true;
-        # It waits for HTTPS to be turned on for the tailnet rather than fail.
-        TimeoutStartSec = 60;
         Restart = "on-failure";
         RestartSec = 15;
-        ExecStart = lib.escapeShellArgs ([ tailscale "serve" "--bg" "--yes" ] ++ serveArgs ++ [ "http://127.0.0.1:${toString cfg.port}" ]);
-        ExecStop = lib.escapeShellArgs ([ tailscale "serve" ] ++ serveArgs ++ [ "off" ]);
+        # Stop may run while still waiting for login, when `serve off` exits 1.
+        ExecStop = "-${lib.escapeShellArgs ([ tailscale "serve" ] ++ serveArgs ++ [ "off" ])}";
       };
+      script = ''
+        ${tailscale} wait &
+        pid=$!
+        trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 0' TERM INT
+        wait "$pid"
+        trap - TERM INT
+        exec ${timeout} 60 ${lib.escapeShellArgs ([ tailscale "serve" "--bg" "--yes" ] ++ serveArgs ++ [ "http://127.0.0.1:${toString cfg.port}" ])}
+      '';
     };
 
     burrow.updates.health.dashboard = ''

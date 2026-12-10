@@ -275,7 +275,7 @@ impl Producer {
             } => (Mode::Prepare, repo, head, tree, checks),
             _ => return Err("the proof producer proves and prepares alone".into()),
         };
-        if !named(repo) {
+        if !burrow_github::repo_name(repo) {
             return Err(format!("{repo:?} isn't OWNER/REPO"));
         }
         if !id(head) || !id(tree) {
@@ -820,18 +820,6 @@ pub fn said(path: &Path, state: &Path) -> Option<String> {
     } else {
         line
     })
-}
-
-/// OWNER/REPO, as GitHub names them.
-fn named(repo: &str) -> bool {
-    let mut parts = repo.split('/');
-    let plain = |p: &str| {
-        !p.is_empty()
-            && !p.starts_with('.')
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(r), None) if plain(o) && plain(r))
 }
 
 /// A commit's or tree's full id, as git writes it.

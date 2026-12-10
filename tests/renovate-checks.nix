@@ -117,6 +117,8 @@
     pinned at noon 40 min: renovate/sam-homelab new: not-scheduled, open: update-not-scheduled: deps: update sam/homelab to 2222222 [upstream batch]: $sam, $nix
     someone else's, pinned at noon: nix homelab exact, $channels
     someone else's, pinned at noon 4400 min: renovate/dependencies new: not-scheduled, open: stability green: deps: update dependencies to 2222222 []: $kim, $nix
+    vuln sam/project: renovate/npm-lodash-vulnerability [security]
+    vuln sam/kept: none
     kept 40 min: renovate/sam-homelab: deps: update sam/homelab to 2222222: $sam, $nix"
     [ "$got" = "$(sed 's/^ *//' <<<"$want")" ] || { echo "got: $got"; exit 1; }
     touch $out

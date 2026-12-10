@@ -386,6 +386,32 @@ pkgs.testers.runNixOSTest {
             on.fail(f"{as_it} sh -c 'echo x >>{nested_file}'")
             on.fail(f"{as_it} touch {nested_dir}/new")
 
+    with subtest("an unprivileged flock on the ledger directory cannot block ACL enforcement or switches"):
+        # Hold exclusive and shared flocks directly on the world-readable ledger
+        # directory as the untrusted controllerUser and as nobody; root's
+        # burrow-ledger-access must serialize on /run/burrow-ledger-access instead
+        # and complete promptly without adding files to the ledger directory.
+        before_entries = sorted(on.succeed(f"ls -A {ledger}").splitlines())
+        on.succeed(f"runuser -u conary-flow -- sh -c 'exec 9<{ledger}; flock -x 9; echo $$ >/tmp/flow-flock.pid; exec sleep 300' </dev/null >/dev/null 2>&1 &")
+        on.wait_for_file("/tmp/flow-flock.pid")
+        try:
+            on.succeed("timeout 15 systemctl reset-failed burrow-ledger-access.service && timeout 15 systemctl restart burrow-ledger-access.service")
+        finally:
+            on.succeed("kill $(cat /tmp/flow-flock.pid) 2>/dev/null || true; rm -f /tmp/flow-flock.pid")
+        on.succeed(f"runuser -u nobody -- sh -c 'exec 9<{ledger}; flock -s 9; echo $$ >/tmp/nobody-flock.pid; exec sleep 300' </dev/null >/dev/null 2>&1 &")
+        on.wait_for_file("/tmp/nobody-flock.pid")
+        try:
+            on.succeed("timeout 15 systemctl reset-failed burrow-ledger-access.service && timeout 15 systemctl restart burrow-ledger-access.service")
+        finally:
+            on.succeed("kill $(cat /tmp/nobody-flock.pid) 2>/dev/null || true; rm -f /tmp/nobody-flock.pid")
+        assert sorted(on.succeed(f"ls -A {ledger}").splitlines()) == before_entries
+        assert on.succeed("stat -c '%U %G %a' /run/burrow-ledger-access").strip() == "root root 700"
+        locks = on.succeed("ls -A /run/burrow-ledger-access").splitlines()
+        assert len(locks) == 1 and locks[0].endswith(".lock"), locks
+        assert on.succeed(f"stat -c '%U %G %a' /run/burrow-ledger-access/{locks[0]}").strip() == "root root 600"
+        on.fail("runuser -u conary-flow -- ls /run/burrow-ledger-access")
+        on.fail("runuser -u nobody -- ls /run/burrow-ledger-access")
+
     with subtest("a controller changed or turned off keeps nothing"):
         old = on.succeed("id -u conary-flow").strip()
         # The flow renames the anchor in, creates a train lock, and makes

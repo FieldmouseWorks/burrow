@@ -952,7 +952,7 @@ fn budget_capped_update_turn_closes_prior_open_question_without_reopening() {
         crate::budget::clear_active_waits_after_cap(&job);
         assert!(!job.file(JobFile::OpenQuestion).exists());
 
-        assert!(notify(&f.cfg, &job).unwrap());
+        assert!(!notify(&f.cfg, &job).unwrap());
         let close_msg = fs::read_to_string(job.turn("1", "question-close")).unwrap();
         assert_eq!(close_msg.trim(), "Closed: the job hit its budget cap.");
         assert!(job.turn("1", "question-closed").exists());
@@ -968,6 +968,8 @@ fn budget_capped_update_turn_closes_prior_open_question_without_reopening() {
         );
     }
 }
+
+mod delivery;
 
 mod recovery;
 
