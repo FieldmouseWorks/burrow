@@ -167,19 +167,15 @@ fn whole_trees_with(
 /// `checks`' derivations in `tree`, in one evaluation under
 /// [`memory::guarded_with_key`] using the batch-size peak key.
 fn eval_whole(system: &str, tree: &Path, checks: &[String], label: &str) -> Result<Output> {
-    let mut c = cmd(
-        "nix",
-        &[
-            "eval",
-            "--no-update-lock-file",
-            "--option",
-            "eval-cache",
-            "false",
-            "--log-format",
-            "internal-json",
-            "--json",
-        ],
-    );
+    let mut c = evaluator::nix_eval(&[
+        "--no-update-lock-file",
+        "--option",
+        "eval-cache",
+        "false",
+        "--log-format",
+        "internal-json",
+        "--json",
+    ]);
     c.args([&format!("{}#.", s(tree)), "--apply", &apply(system, checks)]);
     memory::guarded_with_key(c, label, batch_peak_key(checks.len()))
 }

@@ -138,14 +138,14 @@ fn outputs_are_evaluated_side_by_side() {
 }
 
 /// In a heavy slot (HEAVY_SLOT set), as a job's local run is, or on a
-/// self-hosted runner (RUNNER_ENVIRONMENT), no more than two side by side,
-/// however much the machine has free: other runs grow into that room
-/// (#1681). On GitHub's own runners, or with neither, as many as memory and
+/// self-hosted runner (RUNNER_ENVIRONMENT), one at a time, however much the
+/// machine has free: other runs grow into that room (#1681), and two of
+/// burrow's NixOS checks side by side hold 40G and more. On GitHub's own runners, or with neither, as many as memory and
 /// cores give. Each run's machine has [`FREE_KB`] free and no cgroup limit,
 /// so the runs compare one figure, not what the machine or the job has free
 /// at each moment. Each output is a nix of its own (`BURROW_EVAL_BATCH=1`).
 #[test]
-fn a_gate_sharing_its_machine_runs_two_at_most() {
+fn a_gate_sharing_its_machine_runs_one_at_a_time() {
     let run = |env: &[(&str, &str)]| {
         let g = Gate::new();
         let meminfo = g.s.join("meminfo");
@@ -191,8 +191,8 @@ fn a_gate_sharing_its_machine_runs_two_at_most() {
         ("RUNNER_ENVIRONMENT", "self-hosted"),
     ] {
         let (side, most, out2) = run(&[env]);
-        assert_eq!(side, alone.min(2), "{env:?}: {out}\n{out2}");
-        assert!(most <= 2, "{env:?}: {most} at once: {out2}");
+        assert_eq!(side, alone.min(1), "{env:?}: {out}\n{out2}");
+        assert!(most <= 1, "{env:?}: {most} at once: {out2}");
     }
     // GitHub's own runners stay uncapped: as many as memory and cores give.
     let (hosted, _, out2) = run(&[("RUNNER_ENVIRONMENT", "github-hosted")]);

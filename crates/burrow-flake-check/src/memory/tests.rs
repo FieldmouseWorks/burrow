@@ -37,26 +37,60 @@ fn each_side_by_side_has_what_an_evaluation_holds() {
     // Hosted 16 GiB runner with 14 GiB free and 2 GiB headroom at 4 GiB: 3 fit.
     assert_eq!(fits_budget(14 * G, 2 * G, 4, 4 * G), 3);
 }
-/// In a heavy slot or on a self-hosted runner, no more side by side
-/// than [`SHARED`], however much is free: the 62G, 12-thread machine of
-/// #1681 started eight in a slot, and a runner's job there reached 48G.
-/// On GitHub's own runners, or with neither, what memory and cores give.
+/// In a heavy slot or on a self-hosted runner, one evaluation at a time,
+/// however much is free: the 62G, 12-thread machine of #1681 started eight
+/// in a slot, a runner's job there reached 48G, and two of burrow's NixOS
+/// checks side by side hold 40G and more. The negative's check builds,
+/// the nix daemon's, two at most. On GitHub's own runners, or with
+/// neither, what memory and cores give.
 #[test]
 fn a_run_sharing_its_machine_runs_no_more_than_its_share() {
     let os = |s: &'static str| Some(OsStr::new(s));
-    assert_eq!(shared(None, None), None);
-    assert_eq!(shared(os(""), None), None);
-    assert_eq!(shared(os("1"), None), Some(SHARED));
-    assert_eq!(shared(os("all"), None), Some(SHARED));
-    assert_eq!(shared(None, os("self-hosted")), Some(SHARED));
-    assert_eq!(shared(None, os("github-hosted")), None);
-    assert_eq!(shared(None, os("")), None);
-    assert_eq!(shared(os("1"), os("github-hosted")), Some(SHARED));
-    assert_eq!(sized(Ok(60 * G), 12, shared(None, os("self-hosted"))), 2);
-    assert_eq!(sized(Ok(60 * G), 12, shared(os("1"), None)), 2);
-    assert_eq!(sized(Ok(60 * G), 12, None), 12);
-    assert_eq!(sized(Ok(6 * G), 12, shared(os("1"), None)), 1);
-    assert_eq!(sized(Err(err("unknown")), 12, shared(os("1"), None)), 1);
+    assert!(!shares(None, None));
+    assert!(!shares(os(""), None));
+    assert!(shares(os("1"), None));
+    assert!(shares(os("all"), None));
+    assert!(shares(None, os("self-hosted")));
+    assert!(!shares(None, os("github-hosted")));
+    assert!(!shares(None, os("")));
+    assert!(shares(os("1"), os("github-hosted")));
+    let evals = |slot, runner| shares(slot, runner).then_some(SHARED);
+    let builds = |slot, runner| shares(slot, runner).then_some(SHARED_BUILDS);
+    assert_eq!(SHARED, 1);
+    assert_eq!(sized(Ok(60 * G), 12, evals(None, os("self-hosted"))), 1);
+    assert_eq!(sized(Ok(60 * G), 12, evals(os("1"), None)), 1);
+    assert_eq!(sized(Ok(60 * G), 12, evals(None, None)), 12);
+    assert_eq!(sized(Ok(6 * G), 12, evals(os("1"), None)), 1);
+    assert_eq!(sized(Err(err("unknown")), 12, evals(os("1"), None)), 1);
+    assert_eq!(sized(Ok(60 * G), 12, builds(None, os("self-hosted"))), 2);
+    assert_eq!(sized(Ok(60 * G), 12, builds(os("all"), None)), 2);
+    assert_eq!(sized(Ok(60 * G), 12, builds(None, None)), 12);
+    assert_eq!(sized(Ok(6 * G), 12, builds(os("1"), None)), 1);
+}
+/// #2019: a test's machine pools are its own: none sees a peak the
+/// machine's coordinator, or its state, has learned, none is shared, and
+/// what one learns no other sees. So no test reserves on the machine or
+/// teaches it a peak, as `parallel_until`'s test once did for its checkout.
+#[test]
+fn a_tests_machine_pool_is_its_own() {
+    use crate::reserve::machine_pool;
+    assert_eq!(machine_pool("apart").expected(), None);
+    let pool = machine_pool("apart");
+    assert!(!pool.is_shared());
+    let lease = pool
+        .try_acquire(&Admit {
+            room: &|| Ok(100 * G),
+            headroom: FLOOR,
+            busy_local: 0,
+            side_cap: 1,
+            wait_elapsed: Duration::ZERO,
+            max_wait: Duration::from_secs(1),
+        })
+        .unwrap()
+        .expect("an unseen key is admitted alone");
+    lease.record_peak(7 * G);
+    drop(lease);
+    assert_eq!(machine_pool("apart").expected(), None);
 }
 /// Each stop leaves one fewer side by side, down to one and no lower.
 #[test]

@@ -3,12 +3,12 @@
 //! An unreadable limit means one evaluation, never infinity.
 //! Each started evaluation reserves its expected peak (learned from recent
 //! runs with a [`RESERVE`] floor), an unseen key is probed alone first, a
-//! local run in a heavy slot or self-hosted runner is capped at [`SHARED`],
-//! and below the watch floor the biggest non-eldest evaluation—or a lone
+//! local run in a heavy slot or self-hosted runner is capped at [`SHARED`]
+//! evaluations (its negative's check builds at [`SHARED_BUILDS`]), and below the watch floor the biggest non-eldest evaluation—or a lone
 //! evaluation on a shared host or alongside another active lease—is stopped
 //! before the host's OOM guard acts.
 use super::*;
-use crate::reserve::{Pool, RESERVE, read_rss_bytes, room_and_capacity_from, watch_floor};
+use crate::reserve::{RESERVE, machine_pool, read_rss_bytes, room_and_capacity_from, watch_floor};
 use std::ffi::OsStr;
 use std::time::Duration;
 
@@ -112,21 +112,29 @@ pub(crate) fn test_side(n: usize) -> Side {
     Side::new(n)
 }
 /// How many evaluations a run that shares its machine has side by side at
-/// most, however much is free.
-const SHARED: usize = 2;
-/// What a run that shares its machine allows side by side: [`SHARED`] for a
-/// run in a heavy slot (`HEAVY_SLOT`, which heavy sets for what it runs, a
-/// number or `all`) or a self-hosted runner's job (`RUNNER_ENVIRONMENT`,
-/// which the Actions runner sets for each job: `self-hosted` on a machine's
-/// own runners). None for any other, such as a job on GitHub's own runners
-/// (`github-hosted`), which has its machine to itself.
-fn shared(slot: Option<&OsStr>, runner: Option<&OsStr>) -> Option<usize> {
+/// most, however much is free: one. Two of burrow's NixOS checks evaluated
+/// side by side hold 40G and more, past what a slot's share of the machine
+/// leaves, and the watch stopping one throws away all it had evaluated.
+const SHARED: usize = 1;
+/// How many of the negative's check builds a run that shares its machine
+/// has side by side at most ([`build_side`]). A build is the nix daemon's,
+/// not an evaluation of the run's own, and what a caught failure evaluates
+/// runs alone, in its verify turn (`schedule.rs`), so two builds side by
+/// side are never two evaluations.
+const SHARED_BUILDS: usize = 2;
+/// Whether a run shares its machine: a run in a heavy slot (`HEAVY_SLOT`,
+/// which heavy sets for what it runs, a number or `all`) or a self-hosted
+/// runner's job (`RUNNER_ENVIRONMENT`, which the Actions runner sets for
+/// each job: `self-hosted` on a machine's own runners). Not any other, such
+/// as a job on GitHub's own runners (`github-hosted`), which has its
+/// machine to itself.
+fn shares(slot: Option<&OsStr>, runner: Option<&OsStr>) -> bool {
     let slotted = slot.is_some_and(|s| !s.is_empty());
     let self_hosted = runner.is_some_and(|r| r == "self-hosted");
-    (slotted || self_hosted).then_some(SHARED)
+    slotted || self_hosted
 }
-fn current_shared() -> Option<usize> {
-    shared(
+fn shares_now() -> bool {
+    shares(
         env::var_os("HEAVY_SLOT").as_deref(),
         env::var_os("RUNNER_ENVIRONMENT").as_deref(),
     )
@@ -164,13 +172,24 @@ fn sized(free: Result<i128>, cores: usize, shared: Option<usize>) -> usize {
     };
     shared.map_or(fit, |n| fit.min(n))
 }
+/// How many evaluations run side by side: what the job's memory, the
+/// learned peak and its cores give, and on a machine it shares, no more
+/// than [`SHARED`].
 pub fn side() -> Side {
+    sized_now(SHARED)
+}
+/// How many of the negative's check builds run side by side: as [`side`],
+/// but no more than [`SHARED_BUILDS`] on a machine it shares.
+pub fn build_side() -> Side {
+    sized_now(SHARED_BUILDS)
+}
+fn sized_now(shared_cap: usize) -> Side {
     let cores = string(cmd("nproc", &[]))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1);
-    let shared = current_shared();
-    let pool = Pool::machine("apart");
+    let shared = shares_now().then_some(shared_cap);
+    let pool = machine_pool("apart");
     let expected = pool.expected().unwrap_or(RESERVE);
     let (free, cap) = match room_and_capacity() {
         Ok((free, cap)) => (Ok(free), cap),
@@ -189,7 +208,7 @@ pub struct Gauge {
 impl Gauge {
     pub(super) fn machine() -> Self {
         let cap = room_and_capacity().ok().and_then(|(_, cap)| cap);
-        let floor = watch_floor(cap, current_shared().is_some());
+        let floor = watch_floor(cap, shares_now());
         Gauge {
             room: Box::new(room),
             held: Box::new(read_rss_bytes),
