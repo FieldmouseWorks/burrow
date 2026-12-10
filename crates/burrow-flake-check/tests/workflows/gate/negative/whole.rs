@@ -23,6 +23,69 @@ fn found(ran: &Ran) -> (String, Vec<String>, Vec<String>, Vec<String>) {
 /// run evaluates each check apart, as it did before.
 const APART: (&str, &str) = ("EVAL_KILL", "builtins.tryEval");
 
+/// A run keeps the base's derivations, and the next run on that base takes
+/// them rather than evaluating the base again: it evaluates only the
+/// negative tree, and finds what the first found. A run on another base
+/// evaluates its own.
+#[test]
+fn a_base_kept_from_an_earlier_run_isnt_evaluated_again() {
+    let r = Repo::new();
+    let head = r.pr(
+        "real",
+        &[("lib.txt", Some("2\n")), ("tests/want.txt", Some("2\n"))],
+    );
+    let kept = r.g.s.mkdtemp();
+    let keep = ("BURROW_NEGATIVE_BASE_CACHE_DIR", kept.to_str().unwrap());
+    let run = || r.run_with(&head, "", &[("BUILD_FAIL_TEXT", WANTS_2), keep]);
+    let (first, second) = (run(), run());
+    let taken = "checks' derivations are kept from an earlier run";
+    assert!(
+        first
+            .out
+            .contains("3 of 3 checks evaluated in one go in base")
+            && !first.out.contains(taken),
+        "{}",
+        first.out
+    );
+    assert!(
+        second.out.contains(taken)
+            && !second.out.contains("in one go in base")
+            && second
+                .out
+                .contains("3 of 3 checks evaluated in one go in negative"),
+        "{}",
+        second.out
+    );
+    assert_eq!(
+        found(&first),
+        found(&second),
+        "{}\n{}",
+        first.out,
+        second.out
+    );
+    assert_eq!(found(&second).0, "fail", "{}", second.out);
+    // Another commit on main is another base: evaluated, and kept too.
+    r.g.s.git(
+        &r.origin,
+        &["commit", "-q", "--allow-empty", "-m", "another base"],
+    );
+    let moved = r.pr(
+        "moved",
+        &[("lib.txt", Some("2\n")), ("tests/want.txt", Some("2\n"))],
+    );
+    let third = r.run_with(&moved, "", &[("BUILD_FAIL_TEXT", WANTS_2), keep]);
+    assert!(
+        third
+            .out
+            .contains("3 of 3 checks evaluated in one go in base")
+            && !third.out.contains(taken),
+        "{}",
+        third.out
+    );
+    let entries = std::fs::read_dir(&kept).unwrap().count();
+    assert_eq!(entries, 2, "one entry a base");
+}
+
 #[test]
 fn one_evaluation_a_tree_finds_what_apart_does() {
     let r = Repo::new();

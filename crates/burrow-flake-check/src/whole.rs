@@ -132,14 +132,29 @@ impl Part {
 /// binary-splitting down to [`MIN_SPLIT_BATCH`] before falling back to
 /// `None` (evaluated apart). The negative tree is evaluated in the runs the
 /// base's took ([`Part`]), and not at all in one go if none of the base's
-/// went.
+/// went. A base `kept` from an earlier run (`base_drvs.rs`) isn't evaluated
+/// at all: nothing says where its batches ran short, so the negative tree
+/// is tried from `initial_batch`, as the base would have been, the
+/// machine's learned peaks for each batch size steering its admission.
 fn whole_trees_with(
     names: &[String],
     initial_batch: usize,
     mut on_oom_reclaim: impl FnMut(),
+    kept: Option<Vec<Option<String>>>,
     mut eval: impl FnMut(&str, &[String], &str) -> Result<Output>,
 ) -> [Vec<Option<String>>; 2] {
     let untried = [Part::Untried(names.len())];
+    if let Some(base) = kept.filter(|b| b.len() == names.len()) {
+        let (negative, ..) = eval_chunks_with(
+            names,
+            &untried,
+            initial_batch,
+            "negative",
+            &mut on_oom_reclaim,
+            |c, l| eval("negative", c, l),
+        );
+        return [base, negative];
+    }
     let (base, base_ok, shape, adapted_batch) = eval_chunks_with(
         names,
         &untried,
@@ -396,10 +411,13 @@ fn eval_chunks_with(
 /// one after the other, the negative's in the runs the base's took
 /// ([`Part`]); what that can't give, apart as before, side by side (a
 /// check's two weigh the same, so side by side a big one would be twice).
+/// Each of `names`' derivation in a base `kept` from an earlier run is
+/// taken rather than evaluated; one it hasn't got (`None`), apart.
 pub(super) fn evaluations(
     n: &Negative,
     names: &[String],
     side: &memory::Side,
+    kept: Option<Vec<Option<String>>>,
 ) -> Result<Vec<Result<Output>>> {
     let work = &n.work.0;
     let trees = ["base", "negative"];
@@ -408,6 +426,7 @@ pub(super) fn evaluations(
         names,
         initial,
         || std::thread::sleep(OOM_RECLAIM_PAUSE),
+        kept,
         |at, checks, label| eval_whole(&n.system, &work.join(at), checks, label),
     );
     let tasks: Vec<_> = trees
@@ -527,7 +546,7 @@ mod tests {
         names: &[String],
         eval: impl FnMut(&str, &[String], &str) -> Result<Output>,
     ) -> [Vec<Option<String>>; 2] {
-        whole_trees_with(names, WHOLE_BATCH, || {}, eval)
+        whole_trees_with(names, WHOLE_BATCH, || {}, None, eval)
     }
 
     /// A tree evaluated with nothing tried yet, as the base is; how it was
@@ -607,6 +626,54 @@ mod tests {
         assert_eq!(sizes("negative"), [8, 4, 2]);
         assert_eq!(negative, base);
         assert_eq!(base.iter().filter(|d| d.is_none()).count(), 2);
+    }
+
+    /// A base kept from an earlier run isn't evaluated again: its checks'
+    /// derivations are the kept ones, those it hasn't got evaluated apart,
+    /// and the negative tree's tried from the first batch size, as nothing
+    /// here says where the base's ran short. One kept for other names
+    /// (another length) isn't taken.
+    #[test]
+    fn a_kept_base_is_not_evaluated_again() {
+        let names: Vec<String> = (0..WHOLE_BATCH + 4).map(|i| format!("c{i}")).collect();
+        let mut kept: Vec<Option<String>> = names
+            .iter()
+            .map(|n| Some(format!("/nix/store/{n}.drv")))
+            .collect();
+        kept[2] = None;
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let [base, negative] = whole_trees_with(
+            &names,
+            WHOLE_BATCH,
+            || {},
+            Some(kept.clone()),
+            |at, c, _| {
+                calls.push((at.to_owned(), c.len()));
+                Ok(ok_drvs(c))
+            },
+        );
+        assert_eq!(base, kept);
+        assert_eq!(negative.iter().flatten().count(), names.len());
+        assert_eq!(
+            calls,
+            [
+                ("negative".to_owned(), WHOLE_BATCH),
+                ("negative".to_owned(), 4)
+            ]
+        );
+        calls.clear();
+        let other = Some(kept[1..].to_vec());
+        whole_trees_with(
+            &names,
+            WHOLE_BATCH,
+            || {},
+            other,
+            |at, c, _| {
+                calls.push((at.to_owned(), c.len()));
+                Ok(ok_drvs(c))
+            },
+        );
+        assert_eq!(calls.iter().filter(|(at, _)| at == "base").count(), 2);
     }
 
     /// What a fatal admission refusal (unknown memory limit) left untried is

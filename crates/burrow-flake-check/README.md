@@ -17,7 +17,11 @@ evaluation is admitted for (4G, `GC_MAXIMUM_HEAP_SIZE`); a batch that fails
 as a whole (an output that throws, a kill, a memory stop) is split in two
 until what fails is alone, and one that runs past its heap is evaluated
 apart at once. Either way, what fails keeps its own error, as it had
-evaluated apart. Each batch says when it's done, and in how long.
+evaluated apart. Each batch says when it's done, and in how long. Every
+`nix eval` the runner starts (`src/evaluator.rs`) has Boehm GC collect
+more often than it would (`GC_FREE_SPACE_DIVISOR=6`, Boehm's default
+being 3), so an evaluation's peak stays nearer what it keeps alive; a
+caller's own `GC_FREE_SPACE_DIVISOR`, even empty, is left as it is.
 Evaluations finish and derivations are rooted before
 builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory/`
@@ -25,6 +29,10 @@ says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
 evaluate again alone once the rest have (#1484), or to split if it's a
 batch, and runs one fewer side by side for the rest of the run. On a shared
+machine (a heavy slot, or a self-hosted runner's job) a run evaluates one
+at a time, however much is free (`SHARED`, `src/memory/mod.rs`): two of
+burrow's NixOS checks side by side hold 40G and more. The negative's check
+builds, the nix daemon's, still go two at a time there. On a shared
 machine, a batch there's no room for, with nothing else reserved to finish
 and make room, is split at once rather than waited for. The negative
 compares every check's
@@ -33,7 +41,16 @@ the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
 every check where that evaluation fails as a whole, is evaluated apart as
 above. A batch of that evaluation that runs short of memory is split in
 two, and the negative tree is evaluated in the batches the base's ended in,
-rather than running short again where the base did (#1730). To tell which
+rather than running short again where the base did (#1730). The base's
+derivations are kept for the next run on the same base
+(`src/base_drvs.rs`), which evaluates only the negative tree, from its
+first batch size: an entry is for the base's commit and tree, the system,
+nix's version and every one of the base's checks, is kept only when every
+one of them evaluated in the machine's store, and is taken only while that
+store still holds each derivation. Entries are kept in
+`BURROW_NEGATIVE_BASE_CACHE_DIR` (set empty, none are), or else in
+`burrow-flake-check/negative-base` under `$XDG_CACHE_HOME` or `~/.cache`,
+this user's alone, 32 at most. To tell which
 new tests a check with no `testFiles` reads, it's evaluated in the tree
 without each one, the checks of each such tree in batches as the planner's
 outputs are (`src/coverage.rs`).

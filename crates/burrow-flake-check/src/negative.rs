@@ -1,5 +1,7 @@
 //! Old code with new tests. No uncertain failure becomes negative evidence.
 use super::*;
+#[path = "base_drvs.rs"]
+mod base_drvs;
 #[path = "classify.rs"]
 pub(crate) mod classify;
 #[path = "coverage.rs"]
@@ -628,7 +630,7 @@ pub fn negative() -> Result<bool> {
     names.dedup();
     fs::create_dir(work.join("roots"))?;
     let side = memory::side();
-    let evals = whole::evaluations(&n, &names, &side)?;
+    let evals = base_drvs::evaluations(&n, &fork, &base_names, &names, &side)?;
     let mut targets = Vec::new();
     let mut caught = false;
     // Without the names nothing passed there, so only a catch counts.
