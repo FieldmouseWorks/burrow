@@ -352,9 +352,10 @@ pub(crate) fn cap_record_checked(job: &Job) -> Result<bool, String> {
     Ok(cap_checked(job)?.is_some() || outcome_says_budget_capped(job))
 }
 
-/// True if `job` has a durable cap record (`budget-cap` or unreadable cap
-/// state) or its latest turn outcome starts with `"budget cap exceeded"`.
-/// Does not replay `<N>.jsonl` transcripts.
+/// True if `job` has a durable cap record that still holds (see
+/// [`BudgetCap::holds`]) or unreadable cap state, or its latest turn outcome
+/// starts with `"budget cap exceeded"` and names more than the dropped
+/// session-context ceiling. Does not replay `<N>.jsonl` transcripts.
 pub(crate) fn has_cap_record(job: &Job) -> bool {
     cap_record_checked(job).unwrap_or(true)
 }
