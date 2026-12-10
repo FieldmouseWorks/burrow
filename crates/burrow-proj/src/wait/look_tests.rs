@@ -428,3 +428,37 @@ fn a_park_holds_only_a_wait_the_policy_can_read() {
         Some(Wait::Slot(Kind::Inbox))
     );
 }
+
+/// A look lists the job folders first, and a prune can take one of them
+/// before the look gets to its lock. That job is simply gone: the look goes
+/// on to the jobs after it, instead of failing on the lock file.
+#[test]
+fn a_look_passes_over_a_job_pruned_after_it_was_listed() {
+    let r = rig();
+    let wait = Wait::Changed(
+        "sam/box#5".into(),
+        r#"{"comments":0,"state":"open"}"#.into(),
+    );
+    let a = r.job("a", None);
+    fs::write(a.turn("1", "end"), "await\n").unwrap();
+    fs::write(a.path("await"), wait.await_line(now() - 5).unwrap()).unwrap();
+    let z = r.job("z", None);
+    // Asking GitHub about `a`, the look's work before it reaches `z`, takes
+    // `z`'s folder away: the prune that runs alongside it.
+    burrow_test::executable(
+        &r.cfg.tools.gh,
+        format!(
+            "#!/bin/sh\nrm -rf '{}'\ncase \"$*\" in\n*comments*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n*) printf 'HTTP/2.0 200 OK\\n\\n{{\"state\":\"open\"}}' ;;\nesac\n",
+            z.dir.display()
+        ),
+    );
+    crate::watch::look(&r.cfg, "").expect("a job pruned mid-look failed the whole look");
+    assert!(
+        !z.dir.exists(),
+        "GitHub was never asked, so z was never pruned under the look"
+    );
+    assert!(
+        read(&a.path("await")).is_some(),
+        "the look dropped a's await"
+    );
+}
