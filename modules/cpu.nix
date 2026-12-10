@@ -101,7 +101,11 @@ in
           `--all`). Past it the run is stopped as a cancelled one is, TERM
           then KILL, and exits 124, so a hung test can't hold a slot for
           hours while gates wait. A run may set its own with `heavy
-          --timeout SECONDS` (0: no limit). Null is no limit.
+          --timeout SECONDS` (0: no limit). Null is no limit. burrow's own
+          long runs pass `--timeout 0`, as a limit of their own bounds each:
+          proof and judge builds (their units' timeoutMinutes), HOST-update's
+          builds and VM tests (its work limit), the flake gate's VM tests
+          (its run's limit) and a plugin VM's slot (its call).
         '';
       };
       dir = lib.mkOption {

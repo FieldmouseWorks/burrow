@@ -137,11 +137,16 @@ in
         timeout = cfg.timeoutMinutes * 60;
         nix = "${config.nix.package}/bin";
         # A build's worker holds one slot from its first nix call to its
-        # end (work.rs, `hold`), with nixJobs derivations at once.
+        # end (work.rs, `hold`), with nixJobs derivations at once, and no
+        # ceiling of heavy's own (`--timeout 0`): its unit's timeoutMinutes
+        # bounds it, and heavy's default ceiling, shorter, would stop a
+        # proof inside them.
         heavy =
           if config.burrow.cpu.enable then
             [
               "${config.burrow.tools.heavy}/bin/heavy"
+              "--timeout"
+              "0"
               "--nix-jobs"
               (toString cfg.nixJobs)
               "--"
