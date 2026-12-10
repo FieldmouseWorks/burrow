@@ -353,9 +353,7 @@ fn hand_over(run: &Run, proj: &Path, task: &str, job: &Path) {
     // runtime dir itself, so root's isn't passed on.
     let [role, backup, project, task] = start(cfg, task);
     let out = run
-        .command("runuser")
-        .args(["-u", &cfg.user, "--"])
-        .arg(proj)
+        .as_user(&cfg.user, proj)
         .args(["run", role, backup])
         .args(["--key", &job_key(cfg, task), "--join"])
         .args([project, task])

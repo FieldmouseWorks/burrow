@@ -622,11 +622,7 @@ fn what_it_cant_lock_or_note_it_says_and_exits_1() {
 
 /// An hour from now, as GitHub's x-ratelimit-reset has it.
 fn in_an_hour() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600
+    burrow_process::stamp().as_secs() + 3600
 }
 
 /// What renovate-run says of a pass it booked again for AT.

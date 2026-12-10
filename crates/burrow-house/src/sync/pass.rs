@@ -1,10 +1,12 @@
 //! One pass: every repo the owners keep, or the one a push names, gets one
 //! PR wherever its house blocks differ from burrow's, from an ordinary
-//! branch, so the steward reviews and lands it like any other PR. The PRs
-//! for older blocks are closed, so none of them lands after the current
-//! one. Broken markers and repos it couldn't get through go to the owner,
-//! but only from a full pass: one repo's pass says so to the journal, and
-//! the next full pass puts it in the notice.
+//! branch, so conaryd's landing flow reviews and lands it like any other
+//! PR. The PRs for older blocks are closed, so none of them lands after the
+//! current one. Its labels are brought in line as burrow sets them
+//! (labels.rs), whatever its blocks came to. Broken markers and repos it
+//! couldn't get through go to the owner, but only from a full pass: one
+//! repo's pass says so to the journal, and the next full pass puts it in
+//! the notice.
 //!
 //! GitHub's rate limit is a wait, not a failure: an owner's installation
 //! has one hourly allowance, shared with everything else acting as the App
@@ -24,6 +26,7 @@ use burrow_github::{Api, Error, deferred};
 use super::blocks::{House, Rewritten, rewrite, same_tree};
 use super::config::Config;
 use super::github::{self, Open, Opened, Pr, Repo};
+use super::labels::{self, Keep, Label};
 
 /// Bounded retries when a repo's default branch moves or its house branch
 /// disappears between reading the repo and opening a PR.
@@ -69,6 +72,8 @@ pub fn run(
     let mut pass = Pass {
         house: House::read(&cfg.house).map_err(|e| format!("{}: {e}", cfg.house.display()))?,
         dry,
+        labels: &cfg.labels,
+        retired: &cfg.retired_labels,
         api,
         out,
         failed: Vec::new(),
@@ -78,7 +83,7 @@ pub fn run(
 
     // What this pass is booked as in the wake file.
     let key = ask.only.unwrap_or_default();
-    let started = now()?;
+    let started = now();
     let mut repos = Vec::new();
     if let Some(only) = ask.only {
         // One repo: only one of the owners', as a full pass would list it.
@@ -115,16 +120,7 @@ pub fn run(
         if cfg.exclude.iter().any(|e| e.matches(&repo.name)) || pass.is_held(&repo.name) {
             continue;
         }
-        if let Err(e) = pass.repo(&repo) {
-            if pass.hold(&repo.name, &e) {
-                continue;
-            }
-            pass.say(&format!(
-                "{}: failed, trying again next pass ({e})",
-                repo.name
-            ));
-            pass.failed.push(repo.name);
-        }
+        pass.keep(&repo);
     }
 
     if dry {
@@ -200,11 +196,8 @@ fn notify_pass(pass: &Pass<'_>, whole: bool, notify: &mut dyn Notify) -> Result<
 }
 
 /// The time now, in seconds since the epoch, as wake files have it.
-fn now() -> Result<u64, String> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|e| e.to_string())
+fn now() -> u64 {
+    burrow_process::stamp().as_secs()
 }
 
 /// The lock every pass that can change anything holds, waited for.
@@ -223,6 +216,9 @@ fn lock(cfg: &Config) -> Result<File, String> {
 struct Pass<'a> {
     house: House,
     dry: bool,
+    /// The labels each repo keeps, and the ones it's rid of.
+    labels: &'a [Label],
+    retired: &'a [String],
     api: &'a mut dyn Api,
     out: &'a mut dyn Write,
     failed: Vec<String>,
@@ -258,6 +254,49 @@ impl Pass<'_> {
     fn is_held(&self, repo: &str) -> bool {
         let owner = repo.split('/').next().unwrap_or(repo);
         self.held.contains_key(&owner.to_lowercase())
+    }
+
+    /// One repo: its house blocks, then its labels, each tried whatever the
+    /// other came to, unless GitHub's rate limit held its owner off. A repo
+    /// either failed on is tried again next pass.
+    fn keep(&mut self, repo: &Repo) {
+        let name = repo.name.as_str();
+        let mut failed = false;
+        match self.repo(repo) {
+            Ok(()) => {}
+            Err(e) if self.hold(name, &e) => return,
+            Err(e) => {
+                self.say(&format!("{name}: failed, trying again next pass ({e})"));
+                failed = true;
+            }
+        }
+        let mut said = Vec::new();
+        let kept = labels::keep(
+            self.api,
+            &Keep {
+                repo: name,
+                want: self.labels,
+                retired: self.retired,
+                dry: self.dry,
+            },
+            &mut said,
+        );
+        for what in said {
+            self.say(&format!("{name}: {what}"));
+        }
+        match kept {
+            Ok(()) => {}
+            Err(e) if self.hold(name, &e) => {}
+            Err(e) => {
+                self.say(&format!(
+                    "{name}: its labels failed, trying again next pass ({e})"
+                ));
+                failed = true;
+            }
+        }
+        if failed {
+            self.failed.push(repo.name.clone());
+        }
     }
 
     fn repo(&mut self, repo: &Repo) -> Result<(), Error> {

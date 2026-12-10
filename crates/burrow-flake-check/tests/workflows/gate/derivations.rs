@@ -60,9 +60,15 @@ fn anything_but_a_derivation_fails_it() {
             },
         );
         assert!(r.fails_with(&error), "{outputs}: {}", r.out);
-        // Every output is evaluated in parallel, and planning stops before
-        // building legs when any output fails.
-        assert_eq!(r.entries().len(), 2, "{outputs}: {:?}", r.calls);
+        // Every output is evaluated, the one that fails alone in the end,
+        // and planning stops before building legs when any output fails.
+        assert_eq!(
+            r.evaluated(),
+            ["eval entry 0", "eval entry 1"],
+            "{outputs}: {:?}",
+            r.calls
+        );
+        assert!(r.split_from_one(2), "{outputs}: {:?}", r.calls);
         assert!(r.builds().is_empty(), "{outputs}: {:?}", r.calls);
     }
 }
@@ -184,7 +190,13 @@ fn invalid_derivations_fail(at: At) {
             },
         );
         assert!(r.fails_with(error), "{value} {outputs}: {}", r.out);
-        assert_eq!(r.entries().len(), 3, "{value} {outputs}: {:?}", r.calls);
+        assert_eq!(
+            r.evaluated(),
+            ["eval entry 0", "eval entry 1", "eval entry 2"],
+            "{value} {outputs}: {:?}",
+            r.calls
+        );
+        assert!(r.split_from_one(3), "{value} {outputs}: {:?}", r.calls);
         assert!(
             r.builds().is_empty(),
             "{value} {outputs}: {} {:?}",

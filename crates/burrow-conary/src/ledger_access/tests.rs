@@ -765,4 +765,245 @@ fn large_directories_with_controller_stay_under_nofile_limit() {
     }
 }
 
+fn list_names(d: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn dir_stat(d: &Path) -> Stat {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = fs::open(d, flags, Mode::empty()).unwrap();
+    fs::fstat(&fd).unwrap()
+}
+
+fn said_with_lock(
+    dir: &Path,
+    controller: Option<u32>,
+    lock_dir: &Path,
+    timeout: Duration,
+) -> (bool, Vec<String>) {
+    let mut said = Vec::new();
+    let failed = set_with_lock(
+        dir,
+        &Access {
+            owner: ME(),
+            controller,
+        },
+        lock_dir,
+        timeout,
+        &mut |l| said.push(l),
+    );
+    (failed, said)
+}
+
+#[test]
+fn set_ignores_flock_held_on_ledger_directory() {
+    use rustix::fs::FlockOperation;
+
+    let (root, dir, _) = ledger();
+    let before = list_names(&dir);
+    let lock_dir = root.path().join("lock-dir");
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    for op in [FlockOperation::LockExclusive, FlockOperation::LockShared] {
+        let held = fs::open(&dir, flags, Mode::empty()).unwrap();
+        fs::flock(&held, op).unwrap();
+
+        let (failed, lines) = said_with_lock(&dir, None, &lock_dir, Duration::from_secs(2));
+        assert!(!failed, "flock on dir must not block set(): {lines:?}");
+        assert!(lines.is_empty(), "{lines:?}");
+
+        // Also exercise default set() path while the directory flock is held.
+        let (failed_default, lines_default) = said(&dir, None);
+        assert!(
+            !failed_default,
+            "default set() must not block on dir flock: {lines_default:?}"
+        );
+        assert!(lines_default.is_empty(), "{lines_default:?}");
+        drop(held);
+    }
+
+    assert_eq!(
+        list_names(&dir),
+        before,
+        "locking must not leave extra files inside the ledger directory"
+    );
+    assert_eq!(mode(&lock_dir), 0o700);
+    let lock_file = lock_dir.join(lock_file_name(&dir_stat(&dir)));
+    assert_eq!(mode(&lock_file), 0o600);
+}
+
+#[test]
+fn set_serializes_on_external_private_lock_and_adds_no_entries() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (root, dir, _) = ledger();
+    let before = list_names(&dir);
+    let lock_dir = root.path().join("lock-dir");
+
+    let held = acquire_lock(&lock_dir, &dir_stat(&dir), Duration::from_secs(1)).unwrap();
+
+    let ready = Arc::new(Barrier::new(2));
+    let ready_bg = Arc::clone(&ready);
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&finished);
+    let dir_bg = dir.clone();
+    let lock_dir_bg = lock_dir.clone();
+    let handle = std::thread::spawn(move || {
+        ready_bg.wait();
+        let res = said_with_lock(&dir_bg, None, &lock_dir_bg, Duration::from_secs(5));
+        done.store(true, Ordering::SeqCst);
+        res
+    });
+
+    ready.wait();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "set() must wait on the external private lock instead of racing"
+    );
+
+    drop(held);
+    let (failed, lines) = handle.join().unwrap();
+    assert!(!failed, "{lines:?}");
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(
+        list_names(&dir),
+        before,
+        "locking must not leave extra files inside the ledger directory"
+    );
+    assert_eq!(mode(&lock_dir), 0o700);
+    assert_eq!(mode(&lock_dir.join(lock_file_name(&dir_stat(&dir)))), 0o600);
+}
+
+#[test]
+fn set_times_out_promptly_when_external_lock_stays_held() {
+    use std::time::Instant;
+
+    let (root, dir, _) = ledger();
+    let lock_dir = root.path().join("lock-dir");
+    let held = acquire_lock(&lock_dir, &dir_stat(&dir), Duration::from_secs(1)).unwrap();
+
+    let started = Instant::now();
+    let (failed, lines) = said_with_lock(&dir, None, &lock_dir, Duration::from_millis(80));
+    let elapsed = started.elapsed();
+
+    drop(held);
+    assert!(failed, "contended external lock must fail after bound");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "lock timeout was not bounded: {elapsed:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("timed out")),
+        "expected timeout diagnostic, got {lines:?}"
+    );
+}
+
+#[test]
+fn acquire_lock_rejects_non_private_or_symlinked_lock_paths() {
+    let (root, dir, _) = ledger();
+    let st = dir_stat(&dir);
+
+    let wide_dir = root.path().join("wide-lock-dir");
+    std::fs::create_dir(&wide_dir).unwrap();
+    burrow_test::permissions(&wide_dir, 0o755);
+    let (failed, lines) = said_with_lock(&dir, None, &wide_dir, Duration::from_millis(50));
+    assert!(failed, "0755 lock dir must be rejected");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("accessible to other users")),
+        "{lines:?}"
+    );
+
+    let private_dir = root.path().join("private-lock-dir");
+    std::fs::create_dir(&private_dir).unwrap();
+    burrow_test::permissions(&private_dir, 0o700);
+    let wide_file = private_dir.join(lock_file_name(&st));
+    std::fs::write(&wide_file, "").unwrap();
+    burrow_test::permissions(&wide_file, 0o644);
+    let (failed, lines) = said_with_lock(&dir, None, &private_dir, Duration::from_millis(50));
+    assert!(failed, "0644 lock file must be rejected");
+    assert!(
+        lines.iter().any(|l| l.contains("0600 regular file")),
+        "{lines:?}"
+    );
+
+    let link_dir = root.path().join("link-lock-dir");
+    symlink(&private_dir, &link_dir).unwrap();
+    let (failed, _) = said_with_lock(&dir, None, &link_dir, Duration::from_millis(50));
+    assert!(failed, "symlinked lock dir must be rejected");
+}
+
+#[test]
+fn lock_dir_for_root_always_uses_run_and_ignores_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_xdg = tmp.path().join("xdg");
+    std::fs::create_dir(&fake_xdg).unwrap();
+    burrow_test::permissions(&fake_xdg, 0o700);
+
+    assert_eq!(
+        lock_dir_for(0, Some(&fake_xdg), tmp.path()),
+        PathBuf::from(ROOT_LOCK_DIR)
+    );
+    assert_eq!(
+        lock_dir_for(0, None, tmp.path()),
+        PathBuf::from(ROOT_LOCK_DIR)
+    );
+
+    let me = ME();
+    if me != 0 {
+        assert_eq!(
+            lock_dir_for(me, Some(&fake_xdg), tmp.path()),
+            fake_xdg.join("burrow-ledger-access")
+        );
+        burrow_test::permissions(&fake_xdg, 0o755);
+        assert_eq!(
+            lock_dir_for(me, Some(&fake_xdg), tmp.path()),
+            tmp.path().join(format!("burrow-ledger-access-{me}"))
+        );
+    }
+}
+
+#[test]
+fn ignore_missing_xattr_tolerates_enodata_and_enoent_only() {
+    assert_eq!(ignore_missing_xattr(Ok(())), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::NODATA)), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::NOENT)), Ok(()));
+    assert_eq!(ignore_missing_xattr(Err(Errno::PERM)), Err(Errno::PERM));
+    assert_eq!(ignore_missing_xattr(Err(Errno::ACCESS)), Err(Errno::ACCESS));
+}
+
+#[test]
+#[ignore = "touches xattrs, which a Nix build's seccomp filter refuses: checks.ledger-controller runs it"]
+fn remove_xattr_and_unacl_tolerate_missing_attr_and_path() {
+    let (root, dir, _) = ledger();
+    let file = dir.join("etags/h1");
+    std::fs::write(&file, "etag").unwrap();
+    burrow_test::permissions(&file, 0o644);
+    // Missing xattr (ENODATA) and missing path (ENOENT) are both tolerated.
+    remove_xattr(file.to_str().unwrap(), "user.burrow_missing_xattr").unwrap();
+    remove_xattr(root.path().join("does-not-exist").to_str().unwrap(), ACCESS).unwrap();
+    // Simulate a stale ACL snapshot when the xattr has already been cleared.
+    let (_, pins) = pin(&dir.join("etags")).unwrap().unwrap();
+    let [h1] = &pins[..] else { panic!("{pins:?}") };
+    let stale = Base {
+        user: 6,
+        group: 4,
+        other: 4,
+    }
+    .with(&[(ME(), 6)], 6);
+    unacl(h1, Some(&stale), 0o700).unwrap();
+    assert_eq!(acl(&file, ACCESS), None);
+    assert_eq!(mode(&file), 0o600);
+}
+
 mod dirs;

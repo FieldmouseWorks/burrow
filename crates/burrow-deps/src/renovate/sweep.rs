@@ -40,6 +40,11 @@
 //! a push. One still open a day after Renovate opened it goes in a notice,
 //! whatever is holding it.
 //!
+//! A repo whose own setting doesn't let its work move (`settings pause`, or
+//! not on the allow list: admit.rs) has its security fixes handed over as
+//! anywhere else, and nothing else: its other PRs wait, nothing asked of
+//! them, till it's allowed.
+//!
 //! It runs as the user; what it runs, it runs by path (`Config::tools`).
 
 use std::ffi::OsString;
@@ -47,7 +52,6 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use conary_github::flow::Revision;
 use major::{Major, V2};
@@ -56,6 +60,7 @@ use serde_json::Value;
 
 use crate::renovate::{complain, say, trimmed};
 
+mod admit;
 mod config;
 mod job;
 pub mod lock_wait;
@@ -190,6 +195,16 @@ impl Config {
                 return;
             }
         };
+        // Whether its own setting lets its work move (admit.rs): settings
+        // that can't be read fail the pass and hand nothing over.
+        let allowed = match self.allowed(repo) {
+            Ok(allowed) => allowed,
+            Err(Broke(why)) => {
+                complain(&format!("{}: {why}", self.name));
+                pass.failed = true;
+                return;
+            }
+        };
         let info = if conaryd {
             match steward::from_flow(self.flow.as_deref(), repo) {
                 Ok(info) => info,
@@ -216,6 +231,8 @@ impl Config {
             who,
             info: &info,
             conaryd,
+            allowed,
+            waiting: 0,
             labelled: false,
             next: None,
         };
@@ -230,6 +247,12 @@ impl Config {
                     return;
                 }
             }
+        }
+        if sweep.waiting > 0 {
+            say(&format!(
+                "{repo}: its settings don't let its work move, so {} of its PRs wait till they do (its security fixes don't)",
+                sweep.waiting
+            ));
         }
         if let Err(Broke(why)) = self.book(repo, sweep.next) {
             complain(&why);
@@ -409,6 +432,12 @@ struct Sweep<'a> {
     info: &'a steward::Repo,
     /// Whether its majors' verdicts are sealed for conaryd (v2).
     conaryd: bool,
+    /// Whether its own setting lets its work move (admit.rs): where it
+    /// doesn't, only its security fixes are handed over.
+    allowed: bool,
+    /// Its PRs left alone for that that would otherwise have been taken
+    /// up: red, or a major.
+    waiting: usize,
     /// Whether the labels a job puts on a major are there yet.
     labelled: bool,
     /// Earliest refresh deadline in this repo.
@@ -526,7 +555,14 @@ impl Sweep<'_> {
             } else {
                 "its CI is green and it still hasn't merged"
             };
-            pass.stuck.push_str(&format!("- {title}: {url} ({why})\n"));
+            // A red one goes to a job, which waits on the repo's setting.
+            let paused = if self.allowed || red == 0 {
+                ""
+            } else {
+                "; its repo's settings don't let its work move, so the job it's handed waits till they do"
+            };
+            pass.stuck
+                .push_str(&format!("- {title}: {url} ({why}{paused})\n"));
         }
         // Held, as the steward has it: someone keeps it as it is (waiting
         // on another PR, a deploy, the owner), so no job pushes to it and
@@ -542,6 +578,20 @@ impl Sweep<'_> {
         if let Some(rest) = title.strip_prefix(TITLE) {
             self.wake(now() + cfg.lock_wait.pass as i64);
             self.retitle(&n, rest.trim_start());
+            return Ok(None);
+        }
+        // In a repo whose own setting doesn't let its work move, all but a
+        // security fix wait: nothing is asked of Renovate, no label is made
+        // or taken off, and no job starts, so no key is kept and the PR is
+        // taken up afresh once it's allowed. Taking off a rebase! title,
+        // above, is all it does there: that only stops Renovate redoing the
+        // branch run after run. A security fix is handed over as anywhere
+        // else: proj parks its job till the repo is allowed, and a parked
+        // job is at work (below), so it isn't handed over again meanwhile.
+        if !self.allowed && !security {
+            if red > 0 || major {
+                self.waiting += 1;
+            }
             return Ok(None);
         }
         // The job it was handed to, still at work on it, gets no second
@@ -802,10 +852,7 @@ fn write(path: &Path, text: &str) -> Result<(), Broke> {
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default()
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// A JSON value as jq's string interpolation (and `jq -r`) shows it: a

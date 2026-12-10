@@ -159,3 +159,61 @@ fn a_heavy_that_ends_without_a_slot_ends_the_wait() {
     limit.wait(&b"not a slot\n"[..]);
     assert!(began.elapsed() < Duration::from_secs(10));
 }
+
+/// A clock with ten minutes to work in, and no timer.
+fn clock() -> Clock {
+    Clock {
+        began: Instant::now(),
+        work: Some(Duration::from_secs(600)),
+        waits: Mutex::default(),
+    }
+}
+
+/// A wait for a slot, which ends once what it gives says it's in one.
+fn waiting() -> (std::io::PipeWriter, impl FnOnce(&Clock) -> bool + Send) {
+    let (said, says) = std::io::pipe().unwrap();
+    (says, move |clock: &Clock| clock.wait(said).is_some())
+}
+
+#[test]
+fn the_time_is_handed_back_only_while_every_lane_waits() {
+    let clock = clock();
+    let waited = || clock.waits().waited(Instant::now());
+    let a = clock.lane();
+    let b = clock.lane();
+    thread::scope(|s| {
+        let (mut first, wait) = waiting();
+        let first_waits = s.spawn(|| wait(&clock));
+        // One lane waits while the other works: the run works.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(waited(), Duration::ZERO);
+        // Both wait: from then, nothing they do is work.
+        let (mut second, wait) = waiting();
+        let second_waits = s.spawn(|| wait(&clock));
+        thread::sleep(Duration::from_millis(200));
+        assert!(waited() > Duration::ZERO);
+        std::io::Write::write_all(&mut second, format!("{IN_SLOT}\n").as_bytes()).unwrap();
+        assert!(second_waits.join().unwrap());
+        // One works again: what's handed back stays as it was.
+        let was = waited();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(waited(), was);
+        // Its lane done, the one left waiting is all of them.
+        drop(b);
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            waited() >= was + Duration::from_millis(150),
+            "{:?}",
+            waited()
+        );
+        std::io::Write::write_all(&mut first, format!("{IN_SLOT}\n").as_bytes()).unwrap();
+        assert!(first_waits.join().unwrap());
+    });
+    drop(a);
+    // What's left is what it had, and what was handed back, less its time.
+    let now = Instant::now();
+    assert_eq!(
+        clock.left(now).unwrap() + now.duration_since(clock.began),
+        Duration::from_secs(600) + clock.waits().waited(now)
+    );
+}

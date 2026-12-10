@@ -1,11 +1,11 @@
 //! Nix evaluation and store probing for `burrow-flake-check plan`.
-//! Evaluates a flake's outputs once under `eval-apart` isolation and memory
-//! budgeting, then queries the local store, configured build store (including
+//! Evaluates a flake's outputs once, in batches under memory budgeting
+//! (`batch.rs`), then queries the local store, configured build store (including
 //! provenance metadata when present), and active substituters.
 use super::graph::{PlanInputs, StoreFacts, compute_plan, parse_derivations, parse_dry_run};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Temp directory for planning: prefers `RUNNER_TEMP` when set and non-empty,
 /// falling back to `std::env::temp_dir()` so `plan` runs cleanly with no
@@ -332,130 +332,221 @@ pub(crate) fn parse_narinfo_provenance(text: &str) -> Option<String> {
     None
 }
 
-/// Fetch a small metadata file from a `file://` or `http(s)://` binary cache,
-/// returning `None` if absent or unreachable.
-fn fetch_store_file(build_store: &str, filename: &str) -> Option<Vec<u8>> {
-    let base = builds::normalize_url(build_store);
-    if let Some(dir) = base.strip_prefix("file://") {
-        return fs::read(Path::new(dir).join(filename)).ok();
-    }
-    if base.starts_with("http://") || base.starts_with("https://") {
-        let url = format!("{base}/{filename}");
-        let mut c = cmd(
-            "curl",
-            &[
-                "-fsS",
-                "--proto",
-                "=https,http",
-                "--max-time",
-                "5",
-                "--",
-                &url,
-            ],
-        );
-        c.stdin(Stdio::null());
-        let o = output(c).ok()?;
-        if o.status.success() {
-            return Some(o.stdout);
+/// The most a build store's metadata file is read of.
+const METADATA_BYTES: u64 = 1 << 20;
+
+/// How long one metadata file may take to come, as curl's `--max-time` gave
+/// it before.
+const METADATA_SECONDS: u64 = 5;
+
+/// Which run built a path, from the build store's metadata files: read from
+/// its directory for a `file://` store, or asked over HTTP(S) through one
+/// agent, whose connections every file asked for shares (rather than a curl
+/// and a connection of its own for each).
+pub(crate) struct Provenance {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Provenance {
+    pub(crate) fn new(build_store: &str) -> Self {
+        let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .timeout_global(Some(std::time::Duration::from_secs(METADATA_SECONDS)))
+            // An answer elsewhere isn't the store's.
+            .max_redirects(0)
+            // Every status is read here: only a success has the file.
+            .http_status_as_error(false)
+            .build();
+        Self {
+            base: builds::normalize_url(build_store).to_owned(),
+            agent: ureq::Agent::new_with_config(config),
         }
     }
-    None
+
+    /// A small metadata file, or `None` if it's absent or out of reach.
+    fn fetch(&self, filename: &str) -> Option<Vec<u8>> {
+        if let Some(dir) = self.base.strip_prefix("file://") {
+            return fs::read(Path::new(dir).join(filename)).ok();
+        }
+        if !self.base.starts_with("http://") && !self.base.starts_with("https://") {
+            return None;
+        }
+        let mut r = self
+            .agent
+            .get(&format!("{}/{filename}", self.base))
+            .call()
+            .ok()?;
+        // Read whole, so its connection goes back for the next file.
+        let body = r
+            .body_mut()
+            .with_config()
+            .limit(METADATA_BYTES)
+            .read_to_vec()
+            .ok()?;
+        r.status().is_success().then_some(body)
+    }
+
+    /// Which run built `store_path`: `<hash>.provenance.json`'s, or else
+    /// `BuiltBy:` / `Burrow-Run:` in `<hash>.narinfo`.
+    pub(crate) fn query(&self, store_path: &str) -> Option<String> {
+        let hash = store_path_hash(store_path)?;
+        if let Some(bytes) = self.fetch(&format!("{hash}.provenance.json"))
+            && let Some(run) = parse_provenance_json(&bytes)
+        {
+            return Some(run);
+        }
+        let bytes = self.fetch(&format!("{hash}.narinfo"))?;
+        parse_narinfo_provenance(std::str::from_utf8(&bytes).ok()?)
+    }
 }
 
-/// Read store provenance metadata (which run built `store_path`) from the
-/// configured build store if available. Checks `<hash>.provenance.json` first,
-/// then falls back to optional `BuiltBy:` / `Burrow-Run:` fields in
-/// `<hash>.narinfo`.
-fn query_provenance(build_store: &str, store_path: &str) -> Option<String> {
-    let hash = store_path_hash(store_path)?;
-    if let Some(bytes) = fetch_store_file(build_store, &format!("{hash}.provenance.json"))
-        && let Some(run) = parse_provenance_json(&bytes)
-    {
-        return Some(run);
+/// Which of `paths` the store doesn't hold, from one `nix-store`.
+fn invalid_paths(paths: &[&str]) -> Result<BTreeSet<String>> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    if let Some(bytes) = fetch_store_file(build_store, &format!("{hash}.narinfo"))
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Some(run) = parse_narinfo_provenance(text)
-    {
-        return Some(run);
-    }
-    None
+    let mut c = cmd("nix-store", &["--check-validity", "--print-invalid"]);
+    c.args(paths);
+    Ok(lines(&text_output(checked(c)?)?).into_iter().collect())
 }
 
+/// The entries `range` names, evaluated in one nix: each one's output, or
+/// why it failed, once the evaluation as a whole did; an error if it
+/// didn't (for [`batch::bisect`] to split). Each derivation is rooted as
+/// it was given, then the batch's derivations are checked in the store
+/// together.
+fn evaluate_batch(
+    (flake, system, entries, roots): (&Path, &str, &[gate::PlanEntry], &Path),
+    range: std::ops::Range<usize>,
+    slot: &memory::Slot,
+) -> Result<Vec<Result<EvaluatedOutput>>> {
+    let at: Vec<usize> = range.collect();
+    let what = match at[..] {
+        [i] => entries[i].what.clone(),
+        _ => format!(
+            "{} outputs, {} to {}",
+            at.len(),
+            entries[at[0]].what,
+            entries[at[at.len() - 1]].what
+        ),
+    };
+    let started = Instant::now();
+    let mut c = gate::evaluate(flake, system, Some(&at));
+    batch::capped(&mut c, at.len());
+    let o = slot.output(c, &format!("evaluating {what}"))?;
+    let ms = elapsed_ms(started);
+    let shares = batch::shares(ms, at.len());
+    // Said as each finishes, so a long plan shows how far it's got.
+    let took = format!("{:.1}s", Duration::from_millis(ms).as_secs_f64());
+    if !verdict::passed("nix eval", o.status)? {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        if at.len() > 1 && batch::out_of_heap(&stderr) {
+            eprintln!("{what} ran out of their heap in {took}: evaluating them apart");
+            return Err(Box::new(batch::OutOfHeap(format!(
+                "{what} ran out of their heap"
+            ))));
+        }
+        if at.len() > 1 {
+            let why = stderr.trim().lines().last().unwrap_or("no reason given");
+            eprintln!("{what} didn't evaluate together in {took} ({why}): splitting them");
+        }
+        return Err(failed(format!(
+            "evaluation of {what} failed: {}",
+            stderr.trim()
+        )));
+    }
+    eprintln!("evaluated {what} in {took}");
+    let got: Vec<gate::EvalOut> = serde_json::from_slice(&o.stdout)?;
+    if got.len() != at.len() {
+        return Err(err(format!("evaluating {what} gave {} answers", got.len())));
+    }
+    let drvs: Vec<Option<String>> = at
+        .iter()
+        .zip(got)
+        .map(|(&i, g)| (!entries[i].nixos).then(|| g.drv.unwrap_or_default()))
+        .collect();
+    let rooted: Vec<Option<Result<()>>> = at
+        .iter()
+        .zip(&drvs)
+        .map(|(i, drv)| match drv.as_deref() {
+            Some(d) if !d.is_empty() => Some(root(d, &roots.join(i.to_string()))),
+            _ => None,
+        })
+        .collect();
+    let given: Vec<&str> = drvs
+        .iter()
+        .flatten()
+        .filter(|d| !d.is_empty())
+        .map(String::as_str)
+        .collect();
+    let invalid = invalid_paths(&given);
+    let mut each = Vec::with_capacity(at.len());
+    for (k, ((&i, drv), rooted)) in at.iter().zip(drvs).zip(rooted).enumerate() {
+        let entry = &entries[i];
+        let output = |drv| EvaluatedOutput {
+            what: entry.what.clone(),
+            check: entry.check,
+            name: entry.name.clone(),
+            nixos: entry.nixos,
+            drv,
+            eval_ms: shares[k],
+        };
+        let none = || failed(format!("evaluating {} gave no derivation", entry.what));
+        each.push(match (drv, rooted) {
+            (None, _) => Ok(output(None)),
+            (Some(_), None) => Err(none()),
+            (Some(drv), Some(rooted)) => match &invalid {
+                Err(e) => Err(err(format!(
+                    "can't tell whether {drv} is in the store: {e}"
+                ))),
+                Ok(invalid) if invalid.contains(&drv) => Err(if rooted.is_err() {
+                    none()
+                } else {
+                    failed(format!("path '{drv}' is not valid"))
+                }),
+                Ok(_) => rooted.map(|()| output(Some(drv))),
+            },
+        });
+    }
+    Ok(each)
+}
+
+/// Every entry's output, from evaluations of up to [`batch::size`] entries
+/// each, side by side as memory lets them be; a batch that fails is split
+/// until what fails is alone ([`batch::bisect`]). The first entry, in plan
+/// order, that didn't evaluate fails it all.
 fn evaluate_outputs(
     flake: &Path,
     system: &str,
     entries: &[gate::PlanEntry],
     roots: &Path,
 ) -> Result<Vec<EvaluatedOutput>> {
-    let indices: Vec<usize> = (0..entries.len()).collect();
+    let size = batch::size()?;
+    let batches = batch::chunks(0..entries.len(), size);
     let side = memory::side();
     eprintln!(
         "{} outputs to evaluate, {} side by side",
-        indices.len(),
+        entries.len(),
         side.get()
     );
-    let results = memory::parallel(&indices, &side, |&i, slot| -> Result<EvaluatedOutput> {
-        let entry = &entries[i];
-        let what = &entry.what;
-        let out_started = Instant::now();
-        let o = slot.output(
-            gate::evaluate(flake, system, &format!("entry = {i};")),
-            &format!("evaluating {what}"),
-        )?;
-        let out_ms = elapsed_ms(out_started);
-        if !verdict::passed("nix eval", o.status)? {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            return Err(failed(format!(
-                "evaluation of {what} failed: {}",
-                stderr.trim()
-            )));
-        }
-        if entry.nixos {
-            return Ok(EvaluatedOutput {
-                what: what.clone(),
-                check: entry.check,
-                name: entry.name.clone(),
-                nixos: true,
-                drv: None,
-                eval_ms: out_ms,
-            });
-        }
-        let drv = serde_json::from_slice::<gate::EvalOut>(&o.stdout)?
-            .drv
-            .unwrap_or_default();
-        let none = || failed(format!("evaluating {what} gave no derivation"));
-        if drv.is_empty() {
-            return Err(none());
-        }
-        if let Err(e) = root(&drv, &roots.join(i.to_string())) {
-            let has = output(cmd("nix-store", &["--check-validity", &drv]))?;
-            return Err(if has.status.success() { e } else { none() });
-        }
-        let valid = output(cmd("nix-store", &["--check-validity", &drv]))?;
-        if !valid.status.success() {
-            let msg = String::from_utf8_lossy(&valid.stderr);
-            let trimmed = msg.trim();
-            return Err(failed(if trimmed.is_empty() {
-                format!("path '{drv}' is not valid")
-            } else {
-                trimmed.to_owned()
-            }));
-        }
-        Ok(EvaluatedOutput {
-            what: what.clone(),
-            check: entry.check,
-            name: entry.name.clone(),
-            nixos: false,
-            drv: Some(drv),
-            eval_ms: out_ms,
+    eprintln!(
+        "{} evaluations, of {size} outputs at most each",
+        batches.len()
+    );
+    let results = batch::bisect(entries.len(), batches, |round| {
+        memory::parallel_batches(round, &side, |range, slot| {
+            evaluate_batch((flake, system, entries, roots), range.clone(), slot)
         })
     })?;
-
     let mut evaluated = Vec::with_capacity(results.len());
     for (entry, res) in entries.iter().zip(results) {
         eprintln!("evaluating {}", entry.what);
-        evaluated.push(res?);
+        evaluated.push(res??);
     }
     Ok(evaluated)
 }
@@ -514,6 +605,7 @@ fn probe_stores(
             Ok(found) => build_store_paths = found,
             Err(e) => eprintln!("warning: build store {url} query failed (continuing cold): {e}"),
         }
+        let provenance = Provenance::new(url);
         for drv in unique_check_drvs {
             if dry.to_build.contains(drv) {
                 continue;
@@ -522,7 +614,7 @@ fn probe_stores(
                 for out_path in node.outputs.values() {
                     if build_store_paths.contains(out_path)
                         && !build_store_provenance.contains_key(out_path)
-                        && let Some(run) = query_provenance(url, out_path)
+                        && let Some(run) = provenance.query(out_path)
                     {
                         build_store_provenance.insert(out_path.clone(), run);
                     }
@@ -603,7 +695,7 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
 
     let eval_started = Instant::now();
     let discovery_started = Instant::now();
-    let plan_bytes = judged(gate::evaluate(&flake, &system, ""))?;
+    let plan_bytes = judged(gate::evaluate(&flake, &system, None))?;
     let discovery_ms = elapsed_ms(discovery_started);
     let raw_plan: gate::Plan = serde_json::from_slice(&plan_bytes)?;
     if !raw_plan.other.is_empty() {

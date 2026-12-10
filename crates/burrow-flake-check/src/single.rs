@@ -5,6 +5,7 @@
 //! into the same unified result file (`burrow-flake-result/v1`) for machine
 //! runners (`legs: 1`, `install-nix: false`) and local `flake-gate`.
 use super::*;
+use crate::builds::flags::CommonBuildFlags;
 use crate::join::{JoinInputs, join_plan, load_gate_file};
 use crate::leg::{LegOptions, SharedColdOptions, run_leg, run_shared_cold};
 use crate::planner::PlanOutput;
@@ -481,17 +482,6 @@ fn run_single(opts: &SingleOptions, deadline: Instant) -> Result<GateResult> {
     })
 }
 
-fn parse_u32_pos(raw: &str, name: &str) -> Result<u32> {
-    let v = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| err(format!("{name}: {raw:?} is not a positive integer")))?;
-    if v == 0 {
-        return Err(err(format!("{name} must be at least 1")));
-    }
-    Ok(v)
-}
-
 fn parse_revision(raw: &str) -> Result<Revision> {
     let (base, head) = raw
         .split_once(':')
@@ -513,8 +503,7 @@ struct SingleCliFlags {
     system: Option<String>,
     skip: Vec<String>,
     skip_seen: bool,
-    build_store: Option<String>,
-    build_store_key: Option<String>,
+    build: CommonBuildFlags,
     tree_override: Option<String>,
     gate_file: Option<PathBuf>,
     commit: Option<String>,
@@ -529,9 +518,6 @@ struct SingleCliFlags {
     subject_out: Option<PathBuf>,
     error_out: Option<PathBuf>,
     queue_wait_ms: Option<u64>,
-    max_silent_time: Option<u32>,
-    build_timeout: Option<u32>,
-    run_timeout: Option<u32>,
     flaky_expired: Option<PathBuf>,
     flaky_report: Option<PathBuf>,
     flaky_filed: Option<bool>,
@@ -552,6 +538,10 @@ fn parse_single_flags(args: &[String]) -> Result<Option<SingleCliFlags>> {
                 .cloned()
                 .ok_or_else(|| err(format!("{flag} requires a value")))
         };
+        if f.build.take(flag, || next(&mut i))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(None),
             "--flake" => f.flake = PathBuf::from(next(&mut i)?),
@@ -564,14 +554,6 @@ fn parse_single_flags(args: &[String]) -> Result<Option<SingleCliFlags>> {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
                 );
-            }
-            "--build-store" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store = (!builds::normalize_url(&trimmed).is_empty()).then_some(trimmed);
-            }
-            "--build-store-key" => {
-                let trimmed = next(&mut i)?.trim().to_owned();
-                f.build_store_key = (!trimmed.is_empty()).then_some(trimmed);
             }
             "--tree" => f.tree_override = Some(next(&mut i)?),
             "--gate-file" => f.gate_file = Some(PathBuf::from(next(&mut i)?)),
@@ -590,15 +572,6 @@ fn parse_single_flags(args: &[String]) -> Result<Option<SingleCliFlags>> {
             "--error-out" => f.error_out = Some(PathBuf::from(next(&mut i)?)),
             "--queue-wait-ms" => {
                 f.queue_wait_ms = Some(parse_u64(&next(&mut i)?, "--queue-wait-ms")?)
-            }
-            "--max-silent-time" => {
-                f.max_silent_time = Some(parse_u32_pos(&next(&mut i)?, "--max-silent-time")?)
-            }
-            "--build-timeout" => {
-                f.build_timeout = Some(parse_u32_pos(&next(&mut i)?, "--build-timeout")?)
-            }
-            "--run-timeout" => {
-                f.run_timeout = Some(parse_u32_pos(&next(&mut i)?, "--run-timeout")?)
             }
             "--flaky-expired" => f.flaky_expired = Some(PathBuf::from(next(&mut i)?)),
             "--flaky-report" => f.flaky_report = Some(PathBuf::from(next(&mut i)?)),
@@ -638,33 +611,21 @@ where
     } else {
         Vec::new()
     };
-    let build_store = f.build_store.or_else(|| {
-        non_empty(env_var("BUILDS_SUBSTITUTER"))
-            .or_else(|| non_empty(env_var("BUILDS")))
-            .filter(|u| !builds::normalize_url(u).is_empty())
-    });
-    let build_store_key = f.build_store_key.or_else(|| {
-        non_empty(env_var("BURROW_BUILDS_PUBLIC_KEY"))
-            .or_else(|| non_empty(env_var("BUILDS_PUBLIC_KEY")))
-    });
+    let build = f.build.store_from_env(&mut env_var);
     let queue_wait_ms = match f.queue_wait_ms {
         Some(ms) => Some(ms),
         None => queue_wait_from_env(&mut env_var)?,
     };
-    let build_timeout = match f.build_timeout {
-        Some(v) => Some(v),
-        None => match non_empty(env_var("BURROW_BUILD_TIMEOUT")) {
-            Some(raw) => Some(parse_u32_pos(&raw, "BURROW_BUILD_TIMEOUT")?),
-            None => None,
-        },
-    };
+    let build_timeout = build.build_seconds(&mut env_var)?;
     let tree_source = f.tree_source || env_var("TREE_SOURCE").as_deref() == Some("true");
     Ok(Some(SingleOptions {
         flake: f.flake,
         system: f.system,
         skip,
-        build_store,
-        build_store_key,
+        max_silent_time: build.silent_seconds(),
+        run_timeout: build.run_seconds(),
+        build_store: build.build_store,
+        build_store_key: build.build_store_key,
         tree_override: f.tree_override,
         gate_file: f.gate_file,
         commit: f.commit,
@@ -679,9 +640,7 @@ where
         subject_out: f.subject_out,
         error_out: f.error_out,
         queue_wait_ms,
-        max_silent_time: f.max_silent_time.unwrap_or(SILENT_SECONDS),
         build_timeout,
-        run_timeout: f.run_timeout.unwrap_or(RUN_SECONDS),
         flaky_expired: f.flaky_expired,
         flaky_report: f.flaky_report,
         flaky_filed: f.flaky_filed,

@@ -13,12 +13,13 @@
 //! or answer otherwise.
 //!
 //! handing.rs is which PRs go to a job and which verdicts count, refreshes.rs
-//! the lock file refreshes, and passes.rs what a pass tells the owner and
-//! how it fails.
+//! the lock file refreshes, passes.rs what a pass tells the owner and how
+//! it fails, and paused.rs a repo the settings don't let move.
 
 mod conary;
 mod handing;
 mod passes;
+mod paused;
 mod refreshes;
 mod wakes;
 
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use burrow_settings::pipeline::{Level, seed};
 use serde_json::{Value, json};
@@ -177,6 +178,8 @@ struct Machine {
     landing: Option<PathBuf>,
     /// The flow's configurations directory, once there's one.
     flow: Option<PathBuf>,
+    /// burrow-settings' tracked file, once there's one.
+    settings: Option<PathBuf>,
     /// Longest Renovate run in seconds (`renovateRun`).
     renovate_run: u64,
     /// Configured lock-file refresh timing bounds (`lockWait`).
@@ -278,6 +281,7 @@ impl Machine {
             steward: None,
             landing: None,
             flow: None,
+            settings: None,
             renovate_run: 7200,
             lock_wait: json!({
                 "eventGap": 20,
@@ -377,11 +381,51 @@ impl Machine {
         self.steward(&repos, 0, proofs);
     }
 
+    /// GitHub OWNER/REPO names for the clones in `projects`.
+    fn clone_repos(&self) -> Vec<String> {
+        let mut repos = Vec::new();
+        for entry in fs::read_dir(self.path("projects")).unwrap() {
+            let Ok(origin) = fs::read_to_string(entry.unwrap().path().join(".origin")) else {
+                continue;
+            };
+            let url = origin.trim();
+            let repo = url
+                .strip_prefix("https://github.com/")
+                .or_else(|| url.strip_prefix("git@github.com:"))
+                .unwrap_or(url);
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            if repo.contains('/') {
+                repos.push(repo.to_string());
+            }
+        }
+        repos.sort();
+        repos.dedup();
+        repos
+    }
+
     fn config(&self) -> PathBuf {
         let b = bin();
         let app = self
             .app
             .map(|(name, bot)| json!({"name": name, "bot": bot}));
+        // burrow-settings' tracked file: every clone allowed, unless a test
+        // set one first.
+        let settings = match &self.settings {
+            Some(path) => path.clone(),
+            None => {
+                let path = self.path("settings.json");
+                if !path.exists() {
+                    let seeded = burrow_settings::Config {
+                        overlay: self.path("overlay.json"),
+                        pipeline: self.path("pipeline.json"),
+                        allowed: self.clone_repos(),
+                        ..Default::default()
+                    };
+                    fs::write(&path, serde_json::to_string(&seeded).unwrap()).unwrap();
+                }
+                path
+            }
+        };
         let mut config = json!({
             "name": "renovate-sweep", "state": self.path("state"), "projects": self.path("projects"),
             "owner": "Sam", "owners": self.owners, "settled": "review-settled", "steward": self.steward, "app": app,
@@ -389,6 +433,7 @@ impl Machine {
             "renovateRun": self.renovate_run, "lockWait": self.lock_wait,
             "held": ["hold", "needs-owner"],
             "pipeline": self.path("pipeline.json"),
+            "settings": settings,
             "tools": {"gh": b.join("gh"), "git": b.join("git"), "proj": b.join("proj"),
                       "notify": b.join("notify")},
         });
@@ -548,10 +593,7 @@ fn lands(who: &str) -> Value {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    burrow_process::stamp().as_secs()
 }
 
 fn sha(n: u64) -> String {

@@ -109,6 +109,9 @@ let
     steward = null;
     landing = landingRecord;
     pipeline = config.burrow.pipeline.file;
+    # Each repo's own allow and pause: where they don't let its work move,
+    # only its security fixes go to a job.
+    settings = config.burrow.settings.file;
     flow = flowConfigs;
     # The App the jobs it starts act as (proj run --app), and its bot as
     # GraphQL names it: none without burrow.github.machinery.

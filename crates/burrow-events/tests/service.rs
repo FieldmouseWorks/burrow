@@ -387,9 +387,7 @@ fn conaryd(listener: TcpListener, delay: Duration) -> Arc<Mutex<Vec<String>>> {
 fn secret() -> &'static str {
     static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SECRET.get_or_init(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let nanos = burrow_process::stamp().as_nanos();
         format!("hook-{}-{nanos}", std::process::id())
     })
 }

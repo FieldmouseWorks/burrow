@@ -1,6 +1,7 @@
-//! Session context, per-turn cost, and lifetime job cost ceilings enforced live
-//! for every job, sharing accounting with `proj probe usage` and backed by
-//! durable host-owned cap and notification state.
+//! Per-turn and lifetime job USD cost ceilings enforced live for every job,
+//! sharing accounting with `proj probe usage` and backed by durable host-owned
+//! cap and notification state. Session context occupancy is reported, never
+//! capped.
 
 pub mod accounting;
 pub mod config;
@@ -10,8 +11,7 @@ pub mod state;
 
 pub use accounting::{CostBreakdown, JobSnapshot, LiveJobTracker, TurnSnapshot, snapshot_job};
 pub use config::{
-    Budgets, DEFAULT_JOB_COST_USD, DEFAULT_SESSION_CONTEXT_TOKENS, DEFAULT_TURN_COST_USD,
-    TokenPricing, UnavailableTelemetry,
+    Budgets, DEFAULT_JOB_COST_USD, DEFAULT_TURN_COST_USD, TokenPricing, UnavailableTelemetry,
 };
 pub use state::{
     BudgetBreach, BudgetCap, BudgetDimension, BudgetWarning, DeliveryState, PreservedContext,
@@ -19,6 +19,7 @@ pub use state::{
     load_delivery, load_warning, record_cap, record_warning_if_needed, save_delivery,
     snapshot_prior_awaits,
 };
+pub(crate) use state::{cap_record_checked, has_cap_record};
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};

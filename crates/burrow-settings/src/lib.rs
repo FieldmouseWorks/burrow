@@ -13,6 +13,7 @@ pub mod pipeline;
 mod set;
 pub use live::{path_exists, publish, receipt_key};
 pub mod plugins;
+pub mod registry;
 pub mod roles;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -256,10 +257,7 @@ fn handed(state: &Overlay, repo: &str) -> Vec<Handed> {
 }
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// What a well-formed request is refused with before anything is read: a
@@ -532,7 +530,7 @@ impl Config {
         // moved what it reads (an allow or pause, the level, the scope).
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         let reads = match words.as_slice() {
-            ["show" | "engines"] | ["engines", "list"] => true,
+            ["show" | "engines" | "roles" | "check"] | ["engines", "list"] | ["why", ..] => true,
             ["plugin", "list" | "show" | "picker" | "verify", ..] => true,
             ["pipeline", rest @ ..] => pipeline::ask(rest) == Some(pipeline::Ask::Status),
             _ => false,
@@ -556,6 +554,11 @@ impl Config {
         match words.as_slice() {
             ["show"] => return self.show(),
             ["engines"] | ["engines", "list"] => return self.engines(),
+            ["roles"] => return self.role_list(),
+            ["why", role] => return self.role_why(role, None),
+            ["why", role, repo] => return self.role_why(role, Some(repo)),
+            ["why", ..] => return Err(roles::USAGE.into()),
+            ["check"] => return self.role_check(),
             ["plugin", "list" | "show" | "picker" | "verify", ..] => {
                 return self.plugin_read_command(&words);
             }
@@ -741,6 +744,10 @@ mod tests {
             &["pipeline", "status"],
             &["engines"],
             &["plugin", "list"],
+            &["roles"],
+            &["why", "fix"],
+            &["why", "fix", "sam/box"],
+            &["check"],
         ] {
             let args: Vec<String> = read.iter().map(|w| (*w).to_owned()).collect();
             let _ = cfg.command(&args, "test");
