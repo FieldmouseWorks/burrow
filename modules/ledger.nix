@@ -16,7 +16,12 @@
 # `gateReuse`, a conaryd of its own answers CI's gate-reuse lookups over
 # HTTP (Conary's docs/gate-reuse.md), apart from the socket's.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.ledger;
   # The Conary burrow's crates link: the package is held to it.
@@ -29,7 +34,9 @@ let
   # separated, each matched by its numeric id.
   accountList = lib.concatMapStringsSep "," (a: "${a.login}:${toString a.id}");
   # The reviewers' and review authors' logins that aren't an App's bot.
-  notBots = map (a: a.login) (lib.filter (a: !(lib.hasSuffix "[bot]" a.login)) (cfg.reviewers ++ cfg.reviewAuthors));
+  notBots = map (a: a.login) (
+    lib.filter (a: !(lib.hasSuffix "[bot]" a.login)) (cfg.reviewers ++ cfg.reviewAuthors)
+  );
   autoland = lib.attrByPath [ "burrow" "autoland" ] { } config;
   landing = lib.attrByPath [ "burrow" "landing" ] { } config;
   landingRepos = landing.conaryd or [ ];
@@ -44,18 +51,21 @@ let
     watch = flowWatchFile;
     ownerNotices = flowOwnerNoticesFile;
     kickHandler = "conary-flow";
-    watchdogKick = if config.burrow.watchdog.enable or false then "${config.burrow.events.kick}/watchdog" else null;
+    watchdogKick =
+      if config.burrow.watchdog.enable or false then "${config.burrow.events.kick}/watchdog" else null;
     flowConfigs = autoland.flowConfigs;
   };
   flowWatchConfig = pkgs.writeText "conary-flow-watch.json" (builtins.toJSON flowWatchSpec);
-  flowKickConfig = pkgs.writeText "conary-flow-kick.json" (builtins.toJSON {
-    watch = flowWatchSpec;
-    cn = "${cfg.package}/bin/cn";
-    events = "${config.burrow.stateDir}/landing/conaryd-events.json";
-    policy = cfg.env.CONARY_POLICY;
-    anchorRepo = cfg.anchorRepo;
-    pipeline = config.burrow.pipeline.file;
-  });
+  flowKickConfig = pkgs.writeText "conary-flow-kick.json" (
+    builtins.toJSON {
+      watch = flowWatchSpec;
+      cn = "${cfg.package}/bin/cn";
+      events = "${config.burrow.stateDir}/landing/conaryd-events.json";
+      policy = cfg.env.CONARY_POLICY;
+      anchorRepo = cfg.anchorRepo;
+      pipeline = config.burrow.pipeline.file;
+    }
+  );
   # The machine's runners started fresh for one job each, if it has them.
   fresh = lib.attrByPath [ "burrow" "dispatch" ] { } config;
   # Where conaryd listens. Its directory is conaryd's own (RuntimeDirectory).
@@ -84,10 +94,14 @@ let
   # through that alone. Run on each boot and switch (burrow-ledger-access),
   # and once the first sync has made the key (burrow-ledger-access-key),
   # which the directory's default entries don't reach.
-  access = lib.escapeShellArgs ([
-    "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-ledger-access"
-    cfg.dir user
-  ] ++ lib.optional (controller != null) controller);
+  access = lib.escapeShellArgs (
+    [
+      "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary}/bin/burrow-ledger-access"
+      cfg.dir
+      user
+    ]
+    ++ lib.optional (controller != null) controller
+  );
   # The flow's mutable state (Conary's docs/flow.md, "State and workers"),
   # private to the controller.
   flowData = "${config.burrow.stateDir}/flow";
@@ -108,29 +122,41 @@ let
   ];
   # Units other than the flow's that run as the controller, and users in
   # its group: the controller must be neither's.
-  others = lib.attrNames (lib.filterAttrs (_: s:
-    (s.serviceConfig.User or null) == controller
-    && (s.environment.CONARY_DATA or null) != flowData) config.systemd.services);
-  joined = lib.attrNames (lib.filterAttrs (n: u:
-    n != controller && lib.elem controller (u.extraGroups or [ ])) config.users.users);
+  others = lib.attrNames (
+    lib.filterAttrs (
+      _: s:
+      (s.serviceConfig.User or null) == controller && (s.environment.CONARY_DATA or null) != flowData
+    ) config.systemd.services
+  );
+  joined = lib.attrNames (
+    lib.filterAttrs (
+      n: u: n != controller && lib.elem controller (u.extraGroups or [ ])
+    ) config.users.users
+  );
   # Conary's files set by hand beside the ones burrow renders: a flow config
   # other than a repo's rendered from the steward's settings (autoland's
   # flowConfigs, autoland/shadow.nix) or a class policy other than
   # burrow.ledger.policy's. cn reads either from its environment, so a copy
   # in the machine's or a unit's would be a second copy of the settings,
   # read by whichever cn found it first.
-  handWritten = let
-    rendered = {
-      CONARY_POLICY = p: p == cfg.env.CONARY_POLICY;
-      CONARY_FLOW_CONFIG = p: autoland ? flowConfigs && lib.hasPrefix "${autoland.flowConfigs}/" p;
-    };
-    units = kind: lib.mapAttrs' (n: s: lib.nameValuePair "systemd.${kind}.${n}.environment" s.environment);
-    scopes = {
-      "environment.variables" = config.environment.variables;
-      "environment.sessionVariables" = config.environment.sessionVariables;
-    } // units "services" config.systemd.services // units "user.services" config.systemd.user.services;
-    set = env: lib.filter (v: env ? ${v} && !rendered.${v} (toString env.${v})) (lib.attrNames rendered);
-  in lib.concatLists (lib.mapAttrsToList (where: env: map (v: "${where}.${v}") (set env)) scopes);
+  handWritten =
+    let
+      rendered = {
+        CONARY_POLICY = p: p == cfg.env.CONARY_POLICY;
+        CONARY_FLOW_CONFIG = p: autoland ? flowConfigs && lib.hasPrefix "${autoland.flowConfigs}/" p;
+      };
+      units =
+        kind: lib.mapAttrs' (n: s: lib.nameValuePair "systemd.${kind}.${n}.environment" s.environment);
+      scopes = {
+        "environment.variables" = config.environment.variables;
+        "environment.sessionVariables" = config.environment.sessionVariables;
+      }
+      // units "services" config.systemd.services
+      // units "user.services" config.systemd.user.services;
+      set =
+        env: lib.filter (v: env ? ${v} && !rendered.${v} (toString env.${v})) (lib.attrNames rendered);
+    in
+    lib.concatLists (lib.mapAttrsToList (where: env: map (v: "${where}.${v}") (set env)) scopes);
 
   # The passes' own state: when each repo's next pass is due, for
   # burrow-events ({"OWNER/REPO": epoch}).
@@ -146,34 +172,47 @@ let
 
   # How a writer of the ledger asks GitHub, and what it tells cn: the
   # passes' and the door's alike. `dataDir` is the CONARY_DATA passed to cn.
-  writerWith = dataDir: (if machineApp == null then ''
-    # The user's own gh login reads GitHub and writes the anchor, notes and
-    # undo PRs.
-    GH_TOKEN=$(${userToken})
-    export GH_TOKEN
-  '' else ''
-    # The machine's own App reads GitHub and writes the anchor, notes and
-    # undo PRs: each repo's token from its owner's installation, asked for
-    # each repo.
-    # shellcheck source=/dev/null
-    . ${machineApp.envFile}
-    export CONARY_TOKEN_COMMAND=${lib.escapeShellArg appToken}
-  '') + ''
-    # What cn is told about the ledger (env, below).
-    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env)}
-    # Rebuildable cache and index, private to burrow.user's writers.
-    export CONARY_CACHE_DIR=${lib.escapeShellArg syncCache}
-    export CONARY_INDEX_DIR=${lib.escapeShellArg syncCache}
-    # And where the flow's pauses are: an undo is refused while the machine
-    # or the repo it reverts in is paused, or a pause there can't be read.
-    export CONARY_DATA=${lib.escapeShellArg dataDir}
-  '';
+  writerWith =
+    dataDir:
+    (
+      if machineApp == null then
+        ''
+          # The user's own gh login reads GitHub and writes the anchor, notes and
+          # undo PRs.
+          GH_TOKEN=$(${userToken})
+          export GH_TOKEN
+        ''
+      else
+        ''
+          # The machine's own App reads GitHub and writes the anchor, notes and
+          # undo PRs: each repo's token from its owner's installation, asked for
+          # each repo.
+          # shellcheck source=/dev/null
+          . ${machineApp.envFile}
+          export CONARY_TOKEN_COMMAND=${lib.escapeShellArg appToken}
+        ''
+    )
+    + ''
+      # What cn is told about the ledger (env, below).
+      ${lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") cfg.env
+      )}
+      # Rebuildable cache and index, private to burrow.user's writers.
+      export CONARY_CACHE_DIR=${lib.escapeShellArg syncCache}
+      export CONARY_INDEX_DIR=${lib.escapeShellArg syncCache}
+      # And where the flow's pauses are: an undo is refused while the machine
+      # or the repo it reverts in is paused, or a pause there can't be read.
+      export CONARY_DATA=${lib.escapeShellArg dataDir}
+    '';
   writer = writerWith data;
 
   # cn, as a writer of the ledger: the door's, and the steward's undos (writer).
   writerCn = pkgs.writeShellApplication {
     name = "burrow-ledger-cn";
-    runtimeInputs = [ cfg.package cfg.gh ];
+    runtimeInputs = [
+      cfg.package
+      cfg.gh
+    ];
     text = writer + ''
       exec ${cfg.package}/bin/cn "$@"
     '';
@@ -194,7 +233,10 @@ let
   ];
   doorCn = pkgs.writeShellApplication {
     name = "burrow-ledger-door-cn";
-    runtimeInputs = [ cfg.package cfg.gh ];
+    runtimeInputs = [
+      cfg.package
+      cfg.gh
+    ];
     text = writerWith doorPausesDir + ''
       exec ${cfg.package}/bin/cn "$@"
     '';
@@ -202,26 +244,36 @@ let
 
   # What burrow-ledger-door reads (crates/burrow-conary: ledger_door.rs's
   # Config).
-  doorConfig = pkgs.writeText "burrow-ledger-door.json" (builtins.toJSON {
-    inherit (cfg.door) repo label;
-    inherit (config.burrow) authors;
-    host = config.networking.hostName;
-    cn = lib.getExe (if controller == null then cfg.writer else doorCn);
-    # Below `train` a pass does nothing.
-    pipeline = config.burrow.pipeline.file;
-  });
+  doorConfig = pkgs.writeText "burrow-ledger-door.json" (
+    builtins.toJSON {
+      inherit (cfg.door) repo label;
+      inherit (config.burrow) authors;
+      host = config.networking.hostName;
+      cn = lib.getExe (if controller == null then cfg.writer else doorCn);
+      # Below `train` a pass does nothing.
+      pipeline = config.burrow.pipeline.file;
+    }
+  );
 
   # The pass (crates/burrow-conary, ledger_sync.rs), as a writer of the
   # ledger: every owner's repos, or the one it's given, in one `cn sync`.
-  syncConfig = pkgs.writeText "burrow-ledger-sync.json" (builtins.toJSON {
-    inherit (cfg) owners;
-    inherit wake;
-  });
+  syncConfig = pkgs.writeText "burrow-ledger-sync.json" (
+    builtins.toJSON {
+      inherit (cfg) owners;
+      inherit wake;
+    }
+  );
   sync = pkgs.writeShellApplication {
     name = "burrow-ledger-sync";
-    runtimeInputs = [ cfg.package cfg.gh ];
+    runtimeInputs = [
+      cfg.package
+      cfg.gh
+    ];
     text = writer + ''
-      exec ${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary "burrow-ledger-sync"} ${syncConfig} "$@"
+      exec ${
+        lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary
+          "burrow-ledger-sync"
+      } ${syncConfig} "$@"
     '';
   };
 in
@@ -229,9 +281,18 @@ in
   imports = [
     (import ./common.nix inputs)
     ./ledger/gate-reuse.nix
-    { key = "burrow/events"; imports = [ (import ./events.nix inputs) ]; }
-    { key = "burrow/watchdog/sources"; imports = [ ./watchdog/sources.nix ]; }
-    { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
+    {
+      key = "burrow/events";
+      imports = [ (import ./events.nix inputs) ];
+    }
+    {
+      key = "burrow/watchdog/sources";
+      imports = [ ./watchdog/sources.nix ];
+    }
+    {
+      key = "burrow/github";
+      imports = [ (import ./github.nix inputs) ];
+    }
   ];
 
   options.burrow.ledger = {
@@ -303,18 +364,23 @@ in
       type = types.functionTo (types.nullOr types.str);
       readOnly = true;
       internal = true;
-      default = repo:
+      default =
+        repo:
         let
           same = r: lib.toLower r == lib.toLower repo;
           # A private repo dispatch discovers (burrow.dispatch.privateOwners)
           # runs on runners it registers for that repo alone, with the same
           # prefix: only its settings can say so as the machine is built.
-          declared = lib.any (k: same k && (autoland.repos.${k}.trainFresh or false))
-            (lib.attrNames (autoland.repos or { }));
+          declared = lib.any (k: same k && (autoland.repos.${k}.trainFresh or false)) (
+            lib.attrNames (autoland.repos or { })
+          );
         in
-        if (fresh.enable or false) && fresh.fresh.enable
-          && (lib.any same fresh.fresh.repos || declared)
-        then fresh.fresh.prefix else null;
+        if
+          (fresh.enable or false) && fresh.fresh.enable && (lib.any same fresh.fresh.repos || declared)
+        then
+          fresh.fresh.prefix
+        else
+          null;
       defaultText = lib.literalMD "burrow.dispatch.fresh's prefix for its repos and those whose trainFresh is true, null for the rest";
       description = ''
         OWNER/NAME's runners started fresh for one job, as the start of their
@@ -344,35 +410,45 @@ in
 
     policy = mkOption {
       type = types.submodule {
-        options = let
-          paths = what: mkOption {
-            type = types.listOf types.str;
-            default = [ ];
-            description = "Path regexes ${what}.";
-          };
-          rules = {
-            r2 = paths "that make a change R2: it rides alone, and a Claude job judges it before it lands";
-            docs = paths "naming documentation: a change to these alone needs green CI and no review round, unless it's R2";
-            notDocs = paths "that are never documentation, whatever `docs` says: a design doc, a page the repo publishes. AGENTS.md, CLAUDE.md and `.github/` never are";
-            live = mkOption {
-              type = types.nullOr types.bool;
-              default = null;
-              description = "Whether landing goes live (R1) rather than changing nothing outside the repo (R0); unset, the machine's.";
+        options =
+          let
+            paths =
+              what:
+              mkOption {
+                type = types.listOf types.str;
+                default = [ ];
+                description = "Path regexes ${what}.";
+              };
+            rules = {
+              r2 = paths "that make a change R2: it rides alone, and a Claude job judges it before it lands";
+              docs = paths "naming documentation: a change to these alone needs green CI and no review round, unless it's R2";
+              notDocs = paths "that are never documentation, whatever `docs` says: a design doc, a page the repo publishes. AGENTS.md, CLAUDE.md and `.github/` never are";
+              live = mkOption {
+                type = types.nullOr types.bool;
+                default = null;
+                description = "Whether landing goes live (R1) rather than changing nothing outside the repo (R0); unset, the machine's.";
+              };
+            };
+          in
+          rules
+          // {
+            r2 = rules.r2 // {
+              default = [
+                "(^|/)CODEOWNERS$"
+                "(^|/)secrets?/"
+                "(^|/)\\.sops\\.yaml$"
+                "\\.sops\\.(ya?ml|json|env)$"
+              ];
+            };
+            repos = mkOption {
+              type = types.attrsOf (types.submodule { options = rules; });
+              default = { };
+              example = lib.literalExpression ''
+                { "sam/app" = { r2 = [ "^migrations/" ]; docs = [ "^docs/" ]; live = true; }; }
+              '';
+              description = "Each repo's (OWNER/NAME) additions: its lists add to the machine's, so no repo takes a path off R2.";
             };
           };
-        in rules // {
-          r2 = rules.r2 // {
-            default = [ "(^|/)CODEOWNERS$" "(^|/)secrets?/" "(^|/)\\.sops\\.yaml$" "\\.sops\\.(ya?ml|json|env)$" ];
-          };
-          repos = mkOption {
-            type = types.attrsOf (types.submodule { options = rules; });
-            default = { };
-            example = lib.literalExpression ''
-              { "sam/app" = { r2 = [ "^migrations/" ]; docs = [ "^docs/" ]; live = true; }; }
-            '';
-            description = "Each repo's (OWNER/NAME) additions: its lists add to the machine's, so no repo takes a path off R2.";
-          };
-        };
       };
       default = { };
       description = ''
@@ -412,7 +488,10 @@ in
 
     reviewers = mkOption {
       type = types.listOf githubAuthor;
-      default = lib.optional (autoland.enable or false) { login = "${autoland.app.slug}[bot]"; id = autoland.app.accountId; };
+      default = lib.optional (autoland.enable or false) {
+        login = "${autoland.app.slug}[bot]";
+        id = autoland.app.accountId;
+      };
       defaultText = lib.literalExpression ''[ { login = "''${config.burrow.autoland.app.slug}[bot]"; id = config.burrow.autoland.app.accountId; } ]'';
       description = ''
         The steward's accounts, each its login as GitHub's REST API gives
@@ -426,7 +505,12 @@ in
 
     reviewAuthors = mkOption {
       type = types.listOf githubAuthor;
-      default = [ { login = "chatgpt-codex-connector[bot]"; id = 199175422; } ];
+      default = [
+        {
+          login = "chatgpt-codex-connector[bot]";
+          id = 199175422;
+        }
+      ];
       description = ''
         The accounts whose posts on a PR are the reviewer's word (Codex's
         GitHub connector's bot), each a login and the numeric id cn and
@@ -437,7 +521,10 @@ in
     };
 
     reviewAdapter = mkOption {
-      type = types.enum [ "codex" "conary" ];
+      type = types.enum [
+        "codex"
+        "conary"
+      ];
       default = "codex";
       description = ''
         The protocol `reviewAuthors` speak (Conary's review adapter): how
@@ -498,7 +585,8 @@ in
         env = {
           CONARY_CACHE_DIR = flowCache;
           CONARY_INDEX_DIR = flowCache;
-        } // lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
+        }
+        // lib.optionalAttrs (controller != null) { CONARY_DATA = flowData; };
         # Where the flow's state is (`CONARY_DATA`, or conaryd's `data`),
         # the flow's user's alone.
         inherit data;
@@ -511,12 +599,15 @@ in
         # ${producers}/NAME: the producer is let through the directory only
         # the controller's group may enter, to listen in its own.
         # Refused with no controller: a producer would trust burrow.user.
-        producer = name: lib.throwIf (controller == null)
-          "burrow.ledger.controllerUser: a producer needs the flow's controller, or it would trust burrow.user" {
-          RuntimeDirectory = "${lib.removePrefix "/run/" producers}/${name}";
-          RuntimeDirectoryMode = "0755";
-          SupplementaryGroups = [ controller ];
-        };
+        producer =
+          name:
+          lib.throwIf (controller == null)
+            "burrow.ledger.controllerUser: a producer needs the flow's controller, or it would trust burrow.user"
+            {
+              RuntimeDirectory = "${lib.removePrefix "/run/" producers}/${name}";
+              RuntimeDirectoryMode = "0755";
+              SupplementaryGroups = [ controller ];
+            };
       };
       description = ''
         Who runs the flow, the environment it adds, where its state is and
@@ -548,17 +639,26 @@ in
         # know a key of it (an older Conary than this burrow needs) fails the
         # build, rather than every class the steward asks once it's live,
         # which would stop it landing the bump that fixes it.
-        CONARY_POLICY = "${pkgs.runCommand "conary-policy.json" {
-          policy = builtins.toJSON {
-            inherit (cfg.policy) r2 docs live notDocs;
-            repos = lib.mapAttrs (_: r: lib.filterAttrs (_: v: v != null) r) cfg.policy.repos;
-          };
-          passAsFile = [ "policy" ];
-        } ''
-          ${cfg.package}/bin/cn policy "$policyPath" >/dev/null
-          cp "$policyPath" "$out"
-        ''}";
-      } // lib.optionalAttrs ((fresh.enable or false) && fresh.fresh.enable) {
+        CONARY_POLICY = "${pkgs.runCommand "conary-policy.json"
+          {
+            policy = builtins.toJSON {
+              inherit (cfg.policy)
+                r2
+                docs
+                live
+                notDocs
+                ;
+              repos = lib.mapAttrs (_: r: lib.filterAttrs (_: v: v != null) r) cfg.policy.repos;
+            };
+            passAsFile = [ "policy" ];
+          }
+          ''
+            ${cfg.package}/bin/cn policy "$policyPath" >/dev/null
+            cp "$policyPath" "$out"
+          ''
+        }";
+      }
+      // lib.optionalAttrs ((fresh.enable or false) && fresh.fresh.enable) {
         # A self-hosted runner's CI counts only from one started fresh for
         # its job, and only burrow.dispatch.fresh names a runner so
         # (Conary's docs/ci-attestation.md): one that took a job before
@@ -623,80 +723,143 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [{
-      assertion = (cfg.package.rev or null) == null || cfg.package.rev == conary.rev;
-      message = "burrow.ledger.package is Conary at ${cfg.package.rev or ""}, but burrow's crates link Conary at ${conary.rev} (crates/Cargo.lock), so the judge would refuse what the flow sends it. Leave burrow.ledger.package at its default, which builds that rev, or build it from that rev.";
-    } {
-      assertion = (cfg.package.git or null) == null || cfg.package.git.outPath == config.programs.git.package.outPath;
-      message = "burrow.ledger.package wraps git ${toString (cfg.package.git or "")}, not programs.git.package (${toString config.programs.git.package}): leave burrow.ledger.package at its default or override { git = config.programs.git.package; }.";
-    } {
-      assertion = let
-        req = [ "cn" ] ++ lib.optional (cfg.daemon || cfg.gateReuse.enable || hasFlow) "conaryd" ++ lib.optional cfg.daemon "conary-mcp";
-      in lib.all (b: lib.elem b (cfg.package.binaries or req)) req;
-      message = "burrow.ledger.package does not declare all required Conary binaries in passthru.binaries.";
-    } {
-      assertion = controller != null -> controller != user && controller != "root";
-      message = "burrow.ledger.controllerUser: a user of its own, never burrow.user or root, or a producer would trust every authoring session.";
-    } {
-      # The controller's alone: only the flow's own units (those that run
-      # on its state, flow.env) run as it, and no user is in its group.
-      assertion = controller == null || (others == [ ] && joined == [ ]);
-      message = "burrow.ledger.controllerUser: ${toString controller} is already someone else's: ${lib.concatStringsSep ", " (others ++ joined)} run as it or join its group, so a producer would trust them.";
-    } {
-      assertion = handWritten == [ ];
-      message = "burrow.ledger: ${lib.concatStringsSep ", " handWritten} set by hand. burrow renders Conary's files from its settings, each repo's flow config from the steward's (burrow.autoland, autoland/shadow.nix) and the class policy from burrow.ledger.policy: change those instead.";
-    } {
-      assertion = cfg.reviewers != [ ];
-      message = "burrow.ledger.reviewers: name the steward's App (its SLUG[bot]), or no merge could be told from a bypass.";
-    } {
-      assertion = notBots == [ ];
-      message = "burrow.ledger: ${lib.concatStringsSep ", " notBots} in reviewers or reviewAuthors isn't a GitHub App's bot (SLUG[bot]).";
-    } {
-      assertion = cfg.door.enable -> config.burrow.authors != [ ];
-      message = "burrow.authors: name who may ask for an undo.";
-    } {
-      assertion = cfg.door.enable -> cfg.door.repo != null;
-      message = "burrow.ledger.door.repo: name the repo whose issues ask for undos.";
-    }];
+    assertions = [
+      {
+        assertion = (cfg.package.rev or null) == null || cfg.package.rev == conary.rev;
+        message = "burrow.ledger.package is Conary at ${cfg.package.rev or ""}, but burrow's crates link Conary at ${conary.rev} (crates/Cargo.lock), so the judge would refuse what the flow sends it. Leave burrow.ledger.package at its default, which builds that rev, or build it from that rev.";
+      }
+      {
+        assertion =
+          (cfg.package.git or null) == null || cfg.package.git.outPath == config.programs.git.package.outPath;
+        message = "burrow.ledger.package wraps git ${
+          toString (cfg.package.git or "")
+        }, not programs.git.package (${toString config.programs.git.package}): leave burrow.ledger.package at its default or override { git = config.programs.git.package; }.";
+      }
+      {
+        assertion =
+          let
+            req = [
+              "cn"
+            ]
+            ++ lib.optional (cfg.daemon || cfg.gateReuse.enable || hasFlow) "conaryd"
+            ++ lib.optional cfg.daemon "conary-mcp";
+          in
+          lib.all (b: lib.elem b (cfg.package.binaries or req)) req;
+        message = "burrow.ledger.package does not declare all required Conary binaries in passthru.binaries.";
+      }
+      {
+        assertion = controller != null -> controller != user && controller != "root";
+        message = "burrow.ledger.controllerUser: a user of its own, never burrow.user or root, or a producer would trust every authoring session.";
+      }
+      {
+        # The controller's alone: only the flow's own units (those that run
+        # on its state, flow.env) run as it, and no user is in its group.
+        assertion = controller == null || (others == [ ] && joined == [ ]);
+        message = "burrow.ledger.controllerUser: ${toString controller} is already someone else's: ${
+          lib.concatStringsSep ", " (others ++ joined)
+        } run as it or join its group, so a producer would trust them.";
+      }
+      {
+        assertion = handWritten == [ ];
+        message = "burrow.ledger: ${lib.concatStringsSep ", " handWritten} set by hand. burrow renders Conary's files from its settings, each repo's flow config from the steward's (burrow.autoland, autoland/shadow.nix) and the class policy from burrow.ledger.policy: change those instead.";
+      }
+      {
+        assertion = cfg.reviewers != [ ];
+        message = "burrow.ledger.reviewers: name the steward's App (its SLUG[bot]), or no merge could be told from a bypass.";
+      }
+      {
+        assertion = notBots == [ ];
+        message = "burrow.ledger: ${lib.concatStringsSep ", " notBots} in reviewers or reviewAuthors isn't a GitHub App's bot (SLUG[bot]).";
+      }
+      {
+        assertion = cfg.door.enable -> config.burrow.authors != [ ];
+        message = "burrow.authors: name who may ask for an undo.";
+      }
+      {
+        assertion = cfg.door.enable -> cfg.door.repo != null;
+        message = "burrow.ledger.door.repo: name the repo whose issues ask for undos.";
+      }
+    ];
 
     # `cn` for everyone, on this ledger.
     environment.systemPackages = [ cfg.package ];
     environment.variables = {
       CONARY_LEDGER = cfg.dir;
       CONARY_ANCHOR_REPO = cfg.anchorRepo;
-    } // lib.optionalAttrs cfg.daemon { CONARY_SOCKET = socket; };
+    }
+    // lib.optionalAttrs cfg.daemon { CONARY_SOCKET = socket; };
 
     systemd.tmpfiles.settings.burrow = {
-      ${config.burrow.stateDir}.d = { mode = "0755"; user = "root"; group = "root"; };
+      ${config.burrow.stateDir}.d = {
+        mode = "0755";
+        user = "root";
+        group = "root";
+      };
       # Rebuildable per-consumer caches and ledger indexes: root-owned parent,
       # private 0700 subdirectories per Unix user so WAL -shm is never shared.
-      ${cfg.cacheDir}.d = { mode = "0755"; user = "root"; group = "root"; };
-      ${syncCache}.d = { mode = "0700"; inherit user; group = config.users.users.${user}.group; };
-      ${flowCache}.d = { mode = "0700"; user = flowUser; group = flowGroup; };
+      ${cfg.cacheDir}.d = {
+        mode = "0755";
+        user = "root";
+        group = "root";
+      };
+      ${syncCache}.d = {
+        mode = "0700";
+        inherit user;
+        group = config.users.users.${user}.group;
+      };
+      ${flowCache}.d = {
+        mode = "0700";
+        user = flowUser;
+        group = flowGroup;
+      };
       # With a controller, its mode is set only on creation: a chmod of a
       # directory with an ACL sets its mask, and would take the
       # controller's write away until burrow-ledger-access ran again.
       ${cfg.dir}.d = {
         mode = if controller == null then "0755" else ":0755";
-        inherit user; group = config.users.users.${user}.group;
+        inherit user;
+        group = config.users.users.${user}.group;
       };
-      ${passDir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
+      ${passDir}.d = {
+        mode = "0755";
+        inherit user;
+        group = config.users.users.${user}.group;
+      };
       # Root-private lock directory for serializing burrow-ledger-access runs
       # outside the world-readable/controller-writable ledger directory.
-      "/run/burrow-ledger-access".d = { mode = "0700"; user = "root"; group = "root"; };
-    } // lib.optionalAttrs (controller != null) {
+      "/run/burrow-ledger-access".d = {
+        mode = "0700";
+        user = "root";
+        group = "root";
+      };
+    }
+    // lib.optionalAttrs (controller != null) {
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
-      ${producers}.d = { mode = "0710"; user = "root"; group = controller; };
-    } // lib.optionalAttrs (cfg.door.enable && controller != null) {
+      ${producers}.d = {
+        mode = "0710";
+        user = "root";
+        group = controller;
+      };
+    }
+    // lib.optionalAttrs (cfg.door.enable && controller != null) {
       # Root writes only the mirrored pause files here for the undo door,
       # keeping the controller's private flow state unreadable to burrow.user.
-      ${doorPausesRoot}.d = { mode = "0710"; user = "root"; group = config.users.users.${user}.group; };
-    } // lib.optionalAttrs hasFlow {
+      ${doorPausesRoot}.d = {
+        mode = "0710";
+        user = "root";
+        group = config.users.users.${user}.group;
+      };
+    }
+    // lib.optionalAttrs hasFlow {
       # Publicly readable projection directory written by the flow's user so
       # burrow-watchdog (burrow.user) reads watch.json and owner-notices.json
       # without ever entering private flowData.
-      ${flowWatchDir}.d = { mode = "0755"; user = flowUser; group = flowGroup; };
+      ${flowWatchDir}.d = {
+        mode = "0755";
+        user = flowUser;
+        group = flowGroup;
+      };
     };
 
     users.users = lib.mkIf (controller != null) {
@@ -711,7 +874,12 @@ in
     burrow.events.handlers.ledger = {
       # A PR opened, pushed, retargeted, closed or merged; a review; CI
       # finishing; a commit status.
-      events = [ "pull_request" "pull_request_review" "check_suite" "status" ];
+      events = [
+        "pull_request"
+        "pull_request_review"
+        "check_suite"
+        "status"
+      ];
       unit = "burrow-ledger";
       # The train's status is no evidence either: cn never records it.
       ownStatuses = cfg.ownContexts ++ [ cfg.trainContext ];
@@ -753,19 +921,26 @@ in
       staleMinutes = 120;
     };
     burrow.watchdog.ownerNotices.conary-flow = lib.mkIf hasFlow flowOwnerNoticesFile;
-    burrow.claude.referenceMd = lib.mkIf cfg.door.enable (lib.mkOrder 703 ''
-      An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
-      `${cfg.door.label}` (as ${lib.concatStringsSep " or " (map (a: a.login) config.burrow.authors)}), its body one line:
-      `undo OWNER/REPO#N`, `undo --actor SESSION_URL` or
-      `undo --since RFC3339_TIME --repo OWNER/REPO`, then `--reason WHY`, which
-      the undo keeps for good (no secrets or prompt text). The undo's PR comes
-      back as a comment, and the steward settles it like any other.
-    '');
+    burrow.claude.referenceMd = lib.mkIf cfg.door.enable (
+      lib.mkOrder 703 ''
+        An undo needs no Claude either: open an issue in ${cfg.door.repo} labelled
+        `${cfg.door.label}` (as ${
+          lib.concatStringsSep " or " (map (a: a.login) config.burrow.authors)
+        }), its body one line:
+        `undo OWNER/REPO#N`, `undo --actor SESSION_URL` or
+        `undo --since RFC3339_TIME --repo OWNER/REPO`, then `--reason WHY`, which
+        the undo keeps for good (no secrets or prompt text). The undo's PR comes
+        back as a comment, and the steward settles it like any other.
+      ''
+    );
     # conary-mcp answers `why` in the session's own checkout, and asks
     # conaryd for the rest. Its own default socket is the user's runtime dir.
     burrow.mcpServers.conary = lib.mkIf cfg.daemon {
       command = "/run/current-system/sw/bin/conary-mcp";
-      args = [ "--socket" socket ];
+      args = [
+        "--socket"
+        socket
+      ];
       readPaths = [ (builtins.dirOf socket) ];
     };
     # Started once the first sync has set the ledger up, and kept running.
@@ -794,197 +969,224 @@ in
         "${data}/flow/machine.pause"
         config.burrow.settings.effective.overlay
         landing.record
-      ] ++ map (r: "${data}/flow/${lib.toLower r}/open") landingRepos
-        ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
-        ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
+      ]
+      ++ map (r: "${data}/flow/${lib.toLower r}/open") landingRepos
+      ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
+      ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
     };
-    systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
-      burrow.pipeline.layer = "train";
-      description = if name == "burrow-ledger"
-        then "ledger: record every repo's PRs in Conary's ledger"
-        else "ledger: record %I's PRs in Conary's ledger";
-      # GitHub being unavailable isn't a failure: it books the repo's next
-      # pass (crates/burrow-conary, ledger_sync.rs). After the ledger's
-      # access, so what a first sync makes takes the directory's default
-      # entries.
-      after = [ "network-online.target" "burrow-ledger-access.service" ];
-      wants = [ "network-online.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        User = user;
-        # Writers take the ledger's lock in turn, so passes queue on it.
-        ExecStart = "${sync}/bin/burrow-ledger-sync" + lib.optionalString (name == "burrow-ledger@") " %I";
-        TimeoutStartSec = "30min";
-        Nice = 10;
-      };
-    }) // {
-      # With a controller or without: one turned off or changed keeps
-      # nothing. Run again at a switch that changes it.
-      burrow-ledger-access = {
-        burrow.pipeline.layer = "essential";
-        description = "ledger: give the flow's controller, and no one else, the ledger's writing";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "systemd-tmpfiles-setup.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          ExecStart = access;
-        };
-      };
-      # As root, before every unit that runs the flow (flow.needs), on
-      # each boot and at a switch that changes its unit. Refused, it
-      # fails, and so does every unit that would have started on no state.
-      # One of the flow's processes still running as the user it had (a
-      # worker outlives conaryd) holds it off (75) until that has exited:
-      # the next start of a unit that requires it (burrow-landing's, every
-      # five minutes at most) tries again, and starts conaryd with it. Not
-      # Restart=: its tries would each start conaryd, whose start starts
-      # it again at once. As the units that run the flow require it, a switch that changes
-      # it (who runs the flow, or its package or PATH) stops a running one
-      # too, which starts again on its next event.
-      burrow-flow-data = {
-        burrow.pipeline.layer = "essential";
-        description = "ledger: carry the flow's state to whoever runs the flow";
-        wantedBy = [ "multi-user.target" ];
-        # After the ledger's access, which takes a controller's default
-        # entries off the ledger, so nothing made in it names one.
-        after = [ "systemd-tmpfiles-setup.service" "burrow-ledger-access.service" ];
-        requires = [ "burrow-ledger-access.service" ];
-        # Each unit that requires it starts it again, as a switch starts
-        # them together: the start limit would refuse the next try.
-        startLimitIntervalSec = 0;
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          ExecStart = carry;
-        };
-      };
-      burrow-ledger-access-key = lib.mkIf (controller != null) {
-        burrow.pipeline.layer = "essential";
-        description = "ledger: give the flow's controller the key the first sync made";
-        # Only exists to catch the first sync creating `key`; on a switch,
-        # burrow-ledger-access.service already re-runs, and stopping this unit
-        # while PathExists= is true would let its path unit re-fire it mid-switch.
-        stopIfChanged = false;
-        restartIfChanged = false;
-        after = [ "burrow-ledger-access.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          # Done once the key is there: a path unit whose service exits
-          # would start it again at once.
-          RemainAfterExit = true;
-          ExecStart = access;
-        };
-      };
-      burrow-ledger-door = lib.mkIf cfg.door.enable {
+    systemd.services =
+      lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
         burrow.pipeline.layer = "train";
-        description = "ledger: answer the undo issues in ${cfg.door.repo}";
-        after = [ "network-online.target" ] ++ lib.optionals (controller != null) cfg.flow.needs;
-        requires = lib.optionals (controller != null) cfg.flow.needs;
+        description =
+          if name == "burrow-ledger" then
+            "ledger: record every repo's PRs in Conary's ledger"
+          else
+            "ledger: record %I's PRs in Conary's ledger";
+        # GitHub being unavailable isn't a failure: it books the repo's next
+        # pass (crates/burrow-conary, ledger_sync.rs). After the ledger's
+        # access, so what a first sync makes takes the directory's default
+        # entries.
+        after = [
+          "network-online.target"
+          "burrow-ledger-access.service"
+        ];
         wants = [ "network-online.target" ];
-        path = [ cfg.gh ];
-        environment.GH_NO_UPDATE_NOTIFIER = "1";
-        environment.BURROW_DOOR_WAKE = doorWake;
-      environment.BURROW_DOOR_WATCHDOG_KICK = lib.mkIf (config.burrow.watchdog.enable or false) "${config.burrow.events.kick}/watchdog";
         serviceConfig = {
           Type = "oneshot";
-          # burrow.user, whose key signs the ledger's ops; cn takes the
-          # ledger's lock, so it queues behind a pass.
           User = user;
-          ExecStart = "${lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary "burrow-ledger-door"} ${doorConfig}";
+          # Writers take the ledger's lock in turn, so passes queue on it.
+          ExecStart = "${sync}/bin/burrow-ledger-sync" + lib.optionalString (name == "burrow-ledger@") " %I";
           TimeoutStartSec = "30min";
-        } // lib.optionalAttrs (controller != null) {
-          ExecStartPre = "+${doorPauses}";
+          Nice = 10;
         };
-      };
-      conary-flow-watch = lib.mkIf hasFlow {
-        burrow.pipeline.layer = "train";
-        description = "ledger: project conary-flow waits and owner notices for the stall watchdog";
-        wantedBy = [ "multi-user.target" ];
-        after = cfg.flow.needs ++ autoland.flow.render;
-        wants = autoland.flow.render;
-        requires = cfg.flow.needs;
-        # A switch leaves a running projection pass be; PathChanged picks up
-        # the next run on the new config.
-        restartIfChanged = false;
-        # PathChanged can fire in bursts as conaryd updates events.json and
-        # open; it writes nothing it watches, so it cannot loop.
-        startLimitIntervalSec = 0;
-        environment = cfg.flow.env;
-        serviceConfig = {
-          Type = "oneshot";
-          User = flowUser;
-          ExecStart = "${landingPkg}/bin/burrow-landing watch ${flowWatchConfig}";
-          TimeoutStartSec = "2min";
-          # Only force-restart on exit 75 (EX_TEMPFAIL: watched inputs kept
-          # changing across all projection passes), with backoff. Permanent
-          # errors (exit 1: malformed or unreadable inputs) fail cleanly without
-          # spinning until the next PathChanged event or stale-source wake.
-          Restart = "no";
-          RestartForceExitStatus = [ 75 ];
-          RestartSec = "2s";
-          RestartSteps = 5;
-          RestartMaxDelaySec = "60s";
+      })
+      // {
+        # With a controller or without: one turned off or changed keeps
+        # nothing. Run again at a switch that changes it.
+        burrow-ledger-access = {
+          burrow.pipeline.layer = "essential";
+          description = "ledger: give the flow's controller, and no one else, the ledger's writing";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "systemd-tmpfiles-setup.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = access;
+          };
         };
-      };
-      conaryd = lib.mkIf cfg.daemon {
-        burrow.pipeline.layer = "essential";
-        description = "ledger: serve Conary's ledger on ${socket}";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "burrow-ledger-access.service" ];
-        wants = [ "burrow-ledger-access.service" ];
-        # Restart atomically after daemon-reload rather than stopping before
-        # reload while conaryd.path's PathExists= would immediately re-start it.
-        stopIfChanged = false;
-        unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
-        environment = {
-          CONARY_LEDGER = cfg.dir;
-          CONARY_SOCKET = socket;
-          # With DynamicUser = true, systemd's CacheDirectory = "conaryd"
-          # makes /var/cache/private/conaryd the real 0700 directory and
-          # /var/cache/conaryd a symlink to it; Conary's index.rs rejects
-          # a symlinked CONARY_INDEX_DIR.
-          CONARY_INDEX_DIR = "/var/cache/private/conaryd";
+        # As root, before every unit that runs the flow (flow.needs), on
+        # each boot and at a switch that changes its unit. Refused, it
+        # fails, and so does every unit that would have started on no state.
+        # One of the flow's processes still running as the user it had (a
+        # worker outlives conaryd) holds it off (75) until that has exited:
+        # the next start of a unit that requires it (burrow-landing's, every
+        # five minutes at most) tries again, and starts conaryd with it. Not
+        # Restart=: its tries would each start conaryd, whose start starts
+        # it again at once. As the units that run the flow require it, a switch that changes
+        # it (who runs the flow, or its package or PATH) stops a running one
+        # too, which starts again on its next event.
+        burrow-flow-data = {
+          burrow.pipeline.layer = "essential";
+          description = "ledger: carry the flow's state to whoever runs the flow";
+          wantedBy = [ "multi-user.target" ];
+          # After the ledger's access, which takes a controller's default
+          # entries off the ledger, so nothing made in it names one.
+          after = [
+            "systemd-tmpfiles-setup.service"
+            "burrow-ledger-access.service"
+          ];
+          requires = [ "burrow-ledger-access.service" ];
+          # Each unit that requires it starts it again, as a switch starts
+          # them together: the start limit would refuse the next try.
+          startLimitIntervalSec = 0;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = carry;
+          };
         };
-        serviceConfig = {
-          ExecStart = "${cfg.package}/bin/conaryd";
-          # It only reads the ledger, which everyone may, so it runs as no one
-          # in particular, can write nothing but its socket's directory and its
-          # private cache directory, and reaches nothing but Unix sockets.
-          DynamicUser = true;
-          RuntimeDirectory = "conary";
-          RuntimeDirectoryMode = "0755";
-          CacheDirectory = "conaryd";
-          CacheDirectoryMode = "0700";
-          # Everyone may connect: the socket is as open as the log it reads.
-          # conaryd keeps its start lock to itself.
-          UMask = "0000";
-          ProtectHome = true;
-          PrivateNetwork = true;
-          RestrictAddressFamilies = [ "AF_UNIX" ];
-          CapabilityBoundingSet = "";
-          Restart = "always";
-          RestartSec = 1;
+        burrow-ledger-access-key = lib.mkIf (controller != null) {
+          burrow.pipeline.layer = "essential";
+          description = "ledger: give the flow's controller the key the first sync made";
+          # Only exists to catch the first sync creating `key`; on a switch,
+          # burrow-ledger-access.service already re-runs, and stopping this unit
+          # while PathExists= is true would let its path unit re-fire it mid-switch.
+          stopIfChanged = false;
+          restartIfChanged = false;
+          after = [ "burrow-ledger-access.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            # Done once the key is there: a path unit whose service exits
+            # would start it again at once.
+            RemainAfterExit = true;
+            ExecStart = access;
+          };
         };
-      };
-    } // lib.genAttrs [ "conary-flow-kick" "conary-flow-kick@" ] (name: lib.mkIf hasFlow {
-      burrow.pipeline.layer = "train";
-      description = if name == "conary-flow-kick"
-        then "ledger: kick conary-flow for every held repo and refresh watchdog projections"
-        else "ledger: kick conary-flow for %I and refresh watchdog projections";
-      after = [ "network-online.target" ] ++ autoland.flow.needs ++ autoland.flow.render;
-      wants = [ "network-online.target" ] ++ autoland.flow.render;
-      requires = autoland.flow.needs;
-      environment = cfg.env // cfg.flow.env // {
-        CONARY_TOKEN_COMMAND = autoland.flow.token;
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        User = flowUser;
-        LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
-        ExecStart = "${landingPkg}/bin/burrow-landing kick ${flowKickConfig}" + lib.optionalString (name == "conary-flow-kick@") " %I";
-        TimeoutStartSec = "15min";
-      };
-    });
+        burrow-ledger-door = lib.mkIf cfg.door.enable {
+          burrow.pipeline.layer = "train";
+          description = "ledger: answer the undo issues in ${cfg.door.repo}";
+          after = [ "network-online.target" ] ++ lib.optionals (controller != null) cfg.flow.needs;
+          requires = lib.optionals (controller != null) cfg.flow.needs;
+          wants = [ "network-online.target" ];
+          path = [ cfg.gh ];
+          environment.GH_NO_UPDATE_NOTIFIER = "1";
+          environment.BURROW_DOOR_WAKE = doorWake;
+          environment.BURROW_DOOR_WATCHDOG_KICK = lib.mkIf (config.burrow.watchdog.enable or false
+          ) "${config.burrow.events.kick}/watchdog";
+          serviceConfig = {
+            Type = "oneshot";
+            # burrow.user, whose key signs the ledger's ops; cn takes the
+            # ledger's lock, so it queues behind a pass.
+            User = user;
+            ExecStart = "${
+              lib.getExe' inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-conary
+                "burrow-ledger-door"
+            } ${doorConfig}";
+            TimeoutStartSec = "30min";
+          }
+          // lib.optionalAttrs (controller != null) {
+            ExecStartPre = "+${doorPauses}";
+          };
+        };
+        conary-flow-watch = lib.mkIf hasFlow {
+          burrow.pipeline.layer = "train";
+          description = "ledger: project conary-flow waits and owner notices for the stall watchdog";
+          wantedBy = [ "multi-user.target" ];
+          after = cfg.flow.needs ++ autoland.flow.render;
+          wants = autoland.flow.render;
+          requires = cfg.flow.needs;
+          # A switch leaves a running projection pass be; PathChanged picks up
+          # the next run on the new config.
+          restartIfChanged = false;
+          # PathChanged can fire in bursts as conaryd updates events.json and
+          # open; it writes nothing it watches, so it cannot loop.
+          startLimitIntervalSec = 0;
+          environment = cfg.flow.env;
+          serviceConfig = {
+            Type = "oneshot";
+            User = flowUser;
+            ExecStart = "${landingPkg}/bin/burrow-landing watch ${flowWatchConfig}";
+            TimeoutStartSec = "2min";
+            # Only force-restart on exit 75 (EX_TEMPFAIL: watched inputs kept
+            # changing across all projection passes), with backoff. Permanent
+            # errors (exit 1: malformed or unreadable inputs) fail cleanly without
+            # spinning until the next PathChanged event or stale-source wake.
+            Restart = "no";
+            RestartForceExitStatus = [ 75 ];
+            RestartSec = "2s";
+            RestartSteps = 5;
+            RestartMaxDelaySec = "60s";
+          };
+        };
+        conaryd = lib.mkIf cfg.daemon {
+          burrow.pipeline.layer = "essential";
+          description = "ledger: serve Conary's ledger on ${socket}";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "burrow-ledger-access.service" ];
+          wants = [ "burrow-ledger-access.service" ];
+          # Restart atomically after daemon-reload rather than stopping before
+          # reload while conaryd.path's PathExists= would immediately re-start it.
+          stopIfChanged = false;
+          unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
+          environment = {
+            CONARY_LEDGER = cfg.dir;
+            CONARY_SOCKET = socket;
+            # With DynamicUser = true, systemd's CacheDirectory = "conaryd"
+            # makes /var/cache/private/conaryd the real 0700 directory and
+            # /var/cache/conaryd a symlink to it; Conary's index.rs rejects
+            # a symlinked CONARY_INDEX_DIR.
+            CONARY_INDEX_DIR = "/var/cache/private/conaryd";
+          };
+          serviceConfig = {
+            ExecStart = "${cfg.package}/bin/conaryd";
+            # It only reads the ledger, which everyone may, so it runs as no one
+            # in particular, can write nothing but its socket's directory and its
+            # private cache directory, and reaches nothing but Unix sockets.
+            DynamicUser = true;
+            RuntimeDirectory = "conary";
+            RuntimeDirectoryMode = "0755";
+            CacheDirectory = "conaryd";
+            CacheDirectoryMode = "0700";
+            # Everyone may connect: the socket is as open as the log it reads.
+            # conaryd keeps its start lock to itself.
+            UMask = "0000";
+            ProtectHome = true;
+            PrivateNetwork = true;
+            RestrictAddressFamilies = [ "AF_UNIX" ];
+            CapabilityBoundingSet = "";
+            Restart = "always";
+            RestartSec = 1;
+          };
+        };
+      }
+      // lib.genAttrs [ "conary-flow-kick" "conary-flow-kick@" ] (
+        name:
+        lib.mkIf hasFlow {
+          burrow.pipeline.layer = "train";
+          description =
+            if name == "conary-flow-kick" then
+              "ledger: kick conary-flow for every held repo and refresh watchdog projections"
+            else
+              "ledger: kick conary-flow for %I and refresh watchdog projections";
+          after = [ "network-online.target" ] ++ autoland.flow.needs ++ autoland.flow.render;
+          wants = [ "network-online.target" ] ++ autoland.flow.render;
+          requires = autoland.flow.needs;
+          environment =
+            cfg.env
+            // cfg.flow.env
+            // {
+              CONARY_TOKEN_COMMAND = autoland.flow.token;
+            };
+          serviceConfig = {
+            Type = "oneshot";
+            User = flowUser;
+            LoadCredential = [ "app-key:${autoland.app.keyFile}" ];
+            ExecStart =
+              "${landingPkg}/bin/burrow-landing kick ${flowKickConfig}"
+              + lib.optionalString (name == "conary-flow-kick@") " %I";
+            TimeoutStartSec = if name == "conary-flow-kick" then "30min" else "15min";
+          };
+        }
+      );
   };
 }
