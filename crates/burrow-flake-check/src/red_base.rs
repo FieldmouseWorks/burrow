@@ -2,15 +2,18 @@
 //! base fails, so a fix carrying new tests could never show them catching
 //! anything, and nothing could turn the branch green through the train.
 //! libtest's log still can: the negative tree is the base with the PR's
-//! test files, so a test that fails there, in a test binary the base ran to
-//! its summary without that test failing, failed on the new tests.
+//! test files, so a test that fails there, in a test binary whose own run
+//! on the base ended `test result: ok`, failed on the new tests. A binary
+//! with any failure of the base's says nothing: that failure runs in the
+//! same process, and what it leaves (a poisoned lock, a stray file) can
+//! fail a neighbour as the scheduling falls.
 use std::collections::BTreeSet;
 
-/// What a libtest log shows: each test binary that printed its summary, by
+/// What a libtest log shows: each test binary whose summary said `ok`, by
 /// its `Running` line, and each test that failed, with the binary it ran in.
 #[derive(Default)]
 struct Run {
-    finished: BTreeSet<String>,
+    green: BTreeSet<String>,
     failed: BTreeSet<(String, String)>,
 }
 
@@ -30,8 +33,11 @@ fn run(log: &[u8]) -> Run {
     for line in text.lines().map(body) {
         if let Some(rest) = line.strip_prefix("Running ") {
             binary = Some(rest.trim().to_owned());
-        } else if line.starts_with("test result: ") {
-            run.finished.extend(binary.take());
+        } else if let Some(summary) = line.strip_prefix("test result: ") {
+            let b = binary.take();
+            if summary.starts_with("ok.") {
+                run.green.extend(b);
+            }
         } else if let Some(name) = line
             .strip_prefix("test ")
             .and_then(|l| l.strip_suffix(" ... FAILED"))
@@ -44,16 +50,16 @@ fn run(log: &[u8]) -> Run {
     run
 }
 
-/// The tests that failed on the negative tree in a binary the base ran to
-/// its summary, where the same test didn't fail: the new tests' own
-/// failures. None where the logs show no such test, as when the base's
-/// failure cut its run short before that binary, or the tests didn't build.
+/// The tests that failed on the negative tree in a binary whose run on the
+/// base ended `test result: ok`: the new tests' own failures. None where
+/// the logs show no such test, as when the base failed in that binary, its
+/// run was cut short before it, or the tests didn't build.
 pub(super) fn own_failures(negative: &[u8], base: &[u8]) -> Vec<String> {
     let (negative, base) = (run(negative), run(base));
     negative
         .failed
         .iter()
-        .filter(|f| base.finished.contains(&f.0) && !base.failed.contains(*f))
+        .filter(|(binary, _)| base.green.contains(binary))
         .map(|(_, name)| name.clone())
         .collect()
 }
@@ -142,5 +148,33 @@ mod tests {
             "test result: ok. 1 passed; 0 failed",
         ]);
         assert_eq!(own_failures(&negative, &base), ["tests::one"]);
+    }
+
+    /// Another test failing beside the base's own failure in one binary
+    /// can be that failure's doing (a poisoned lock, what it left behind),
+    /// so a binary the base failed in says nothing, a summary in any case.
+    #[test]
+    fn a_binary_the_base_failed_in_says_nothing() {
+        let negative = log(&[
+            GITHUB,
+            "test kept::other ... FAILED",
+            "test result: FAILED. 0 passed; 1 failed",
+        ]);
+        let base = log(&[
+            GITHUB,
+            "test kept::whole ... FAILED",
+            "test kept::other ... ok",
+            "test result: FAILED. 1 passed; 1 failed",
+        ]);
+        assert!(own_failures(&negative, &base).is_empty());
+        // Its failure's own line lost to interleaved output, the summary
+        // still says the base failed there.
+        let interleaved = log(&[
+            GITHUB,
+            "test kept::other ... ok",
+            "test kept::whole ... some output FAILED",
+            "test result: FAILED. 1 passed; 1 failed",
+        ]);
+        assert!(own_failures(&negative, &interleaved).is_empty());
     }
 }
