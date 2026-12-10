@@ -356,6 +356,9 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "job_env_tests.rs"]
+mod job_env;
+#[cfg(test)]
 mod policy_scale_tests;
 #[cfg(test)]
 #[path = "regression_569_tests.rs"]

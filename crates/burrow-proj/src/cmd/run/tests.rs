@@ -531,6 +531,9 @@ fn launching(tmp: &std::path::Path) -> (crate::config::Config, std::path::PathBu
 
 #[test]
 fn a_start_retried_after_an_error_past_it_joins_the_job_it_started() {
+    if crate::job_env::apart() {
+        return;
+    }
     let tmp = tempfile::TempDir::new().unwrap();
     let (cfg, launches) = launching(tmp.path());
     let machinery = New {
@@ -1048,6 +1051,9 @@ fn lower_layers_require_a_configured_system_unit() {
 // made and the key still that job's.
 #[test]
 fn a_start_joins_only_the_job_a_start_the_same_as_it_made() {
+    if crate::job_env::apart() {
+        return;
+    }
     let tmp = tempfile::TempDir::new().unwrap();
     let (cfg, launches) = launching(tmp.path());
     let first = New {

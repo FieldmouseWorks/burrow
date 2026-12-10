@@ -352,8 +352,30 @@ mod tests {
         cfg
     }
 
+    /// A sandbox's writes to all seven scheduling files in job.dir.
+    fn tamper_with_scheduling_files(job: &Job, other_project: &Path) {
+        fs::write(job.path("unstick"), "").unwrap();
+        fs::write(job.path("pipeline"), "").unwrap();
+        fs::write(
+            job.path("project"),
+            format!("{}\n", other_project.display()),
+        )
+        .unwrap();
+        fs::write(job.path("timeout"), "999h\n").unwrap();
+        fs::write(job.path("idle"), "0\n").unwrap();
+        fs::write(job.path("kick"), "evil-kick\n").unwrap();
+        fs::write(
+            job.path("link"),
+            "https://github.com/other/repo/issues/99\n",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn sandbox_writes_to_scheduling_metadata_change_nothing_on_next_turn() {
+        if crate::job_env::apart() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let sink = KickSink::start();
@@ -392,18 +414,7 @@ mod tests {
         meter.retry_at = Some((crate::now() + 3600) as u64);
         meter.record(cfg.github_meters.as_ref().unwrap()).unwrap();
 
-        // Sandbox tampers with all seven scheduling files in job.dir.
-        fs::write(job.path("unstick"), "").unwrap();
-        fs::write(job.path("pipeline"), "").unwrap();
-        fs::write(job.path("project"), format!("{}\n", burrow.display())).unwrap();
-        fs::write(job.path("timeout"), "999h\n").unwrap();
-        fs::write(job.path("idle"), "0\n").unwrap();
-        fs::write(job.path("kick"), "evil-kick\n").unwrap();
-        fs::write(
-            job.path("link"),
-            "https://github.com/other/repo/issues/99\n",
-        )
-        .unwrap();
+        tamper_with_scheduling_files(&job, &burrow);
 
         assert!(!crate::record::unstuck(&job));
         assert_eq!(project(&job), ordinary.to_string_lossy());
@@ -470,6 +481,9 @@ mod tests {
 
     #[test]
     fn sandbox_rewrite_of_idle_cannot_disable_quiet_cutoff() {
+        if crate::job_env::apart() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
@@ -606,8 +620,26 @@ mod tests {
         assert!(job.path("pipeline").symlink_metadata().is_err());
     }
 
+    /// A job's environment, `PROJ_JOB` above all, reaches no test that
+    /// starts a job in process: run inside a job, its manual start was
+    /// automated work the fixture's policy parked, and its turn waited for a
+    /// slot forever.
+    #[test]
+    fn tests_that_start_jobs_pass_inside_a_job() {
+        crate::job_env::under_a_job(&[
+            "job::schedule::tests::sandbox_writes_to_scheduling_metadata_change_nothing_on_next_turn",
+            "job::schedule::tests::sandbox_rewrite_of_idle_cannot_disable_quiet_cutoff",
+            "job::schedule::tests::finish_propagates_unreadable_schedule_instead_of_dropping_kicks",
+            "cmd::run::tests::a_start_joins_only_the_job_a_start_the_same_as_it_made",
+            "cmd::run::tests::a_start_retried_after_an_error_past_it_joins_the_job_it_started",
+        ]);
+    }
+
     #[test]
     fn finish_propagates_unreadable_schedule_instead_of_dropping_kicks() {
+        if crate::job_env::apart() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let sink = KickSink::start();

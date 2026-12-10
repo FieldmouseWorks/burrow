@@ -8,6 +8,9 @@ use burrow_proj::{config::Config, job::Job, probe::Bridge};
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink, path::Path, process::Output};
 
+#[path = "../src/job_env_tests.rs"]
+mod job_env;
+
 fn config(root: &Path) -> Config {
     let p = |name: &str| root.join(name);
     let path = p("host.json");
@@ -313,8 +316,18 @@ fn redacted_snapshot_and_transcript_keep_json_framing_and_public_fields() {
     serde_json::from_str::<serde_json::Value>(&run(&["state", "--schema"])).unwrap();
 }
 
+/// Run inside a job, its `PROJ_JOB` made each start below automated work
+/// this fixture's policy parked, never the timed-out job it reads back.
+#[test]
+fn launcher_starts_pass_inside_a_job() {
+    job_env::under_a_job(&["every_launcher_name_is_usable_through_host_job_operations"]);
+}
+
 #[test]
 fn every_launcher_name_is_usable_through_host_job_operations() {
+    if job_env::apart() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path());
     let caller = Job::new(&cfg, "recovery");
