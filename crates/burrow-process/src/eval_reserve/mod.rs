@@ -713,7 +713,9 @@ impl Pool {
         }
         let now = now_ms();
         let _ = self.with_state(true, |_, peaks| {
-            peaks.record(&self.key, peak, RESERVE, now);
+            // A key the table's bounds keep out stays unlearned, as on the
+            // coordinator ([`PeakFile::learn`]).
+            let _ = peaks.learn(&self.key, peak, RESERVE, now, true);
             Ok(())
         });
     }

@@ -23,7 +23,6 @@ use super::{
 
 const MAX_LEASES_PER_UID: usize = 64;
 const MAX_TOTAL_LEASES: usize = 256;
-const MAX_PEAK_KEYS: usize = 256;
 const MAX_KEY_LEN: usize = 256;
 const FALLBACK_MAX_PEAK_CAP: i128 = 64 << 30;
 
@@ -606,17 +605,8 @@ impl DaemonState {
             if let Some(DynamicPeakPlan::Raise { prev }) = dynamic_plan {
                 self.peaks
                     .raise_sample(key, prev, bounded, min_reserve, now);
-            } else {
-                if !self.peaks.peaks.contains_key(key) && self.peaks.peaks.len() >= MAX_PEAK_KEYS {
-                    if dynamic {
-                        return err_response(
-                            "permission_denied",
-                            "dynamic user cannot evict existing evaluation peak keys",
-                        );
-                    }
-                    self.peaks.evict_oldest();
-                }
-                self.peaks.record(key, bounded, min_reserve, now);
+            } else if let Err(why) = self.peaks.learn(key, bounded, min_reserve, now, !dynamic) {
+                return err_response("permission_denied", why);
             }
             if let Err(e) = self.save_peaks() {
                 self.peaks = peaks_backup;
