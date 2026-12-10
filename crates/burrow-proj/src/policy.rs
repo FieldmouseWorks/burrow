@@ -650,7 +650,7 @@ fn reconcile_job(
         }
         let result = if rec.state == "queued" {
             if job.retry_pending(&rec.turn) {
-                crate::retry::Identity::restore(&job, &rec.turn)?;
+                crate::turn::identity::Identity::restore(&job, &rec.turn)?;
             }
             crate::turn::launch(cfg, &job, rec.first)
                 .then_some(())
