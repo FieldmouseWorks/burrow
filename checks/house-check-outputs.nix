@@ -7,9 +7,12 @@
 { self, pkgs, system, nixpkgs, ... }:
 let
   checks = self.checks.${system};
-  # Every package's tests and clippy, on both.
+  # Every package's tests and clippy, on both (c ? testFiles excludes house-rust-test-files).
   outputs = nixpkgs.lib.attrValues (nixpkgs.lib.filterAttrs
-    (n: _: builtins.match "house-(native-)?rust-(test-.*|clippy)" n != null) checks);
+    (n: c:
+      (builtins.match "house-(native-)?rust-test-.*" n != null && c ? testFiles)
+      || builtins.match "house-(native-)?rust-clippy" n != null)
+    checks);
 in
 assert nixpkgs.lib.assertMsg (builtins.length outputs > 3) "house-check-outputs reads ${toString (builtins.length outputs)} checks, not the tests of each package";
 pkgs.runCommand "house-check-outputs-check" { } ''

@@ -281,17 +281,24 @@ pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     )
 }
 
+/// Checked version of [`has_cap_record`]: propagates read/parse errors on
+/// `budget-cap` so strict `Result`-returning readers fail closed.
+pub(crate) fn cap_record_checked(job: &Job) -> Result<bool, String> {
+    Ok(cap_checked(job)?.is_some() || outcome_says_budget_capped(job))
+}
+
+/// True if `job` has a durable cap record (`budget-cap` or unreadable cap
+/// state) or its latest turn outcome starts with `"budget cap exceeded"`.
+/// Does not replay `<N>.jsonl` transcripts.
+pub(crate) fn has_cap_record(job: &Job) -> bool {
+    cap_record_checked(job).unwrap_or(true)
+}
+
 /// True if `job` is capped, its cap file cannot be read, or its recorded
 /// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
 /// could not be persisted).
 pub fn is_capped(job: &Job) -> bool {
-    match cap_checked(job) {
-        Ok(Some(_)) | Err(_) => true,
-        Ok(None) => {
-            outcome_says_budget_capped(job)
-                || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
-        }
-    }
+    has_cap_record(job) || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
 }
 
 pub fn load_cap(job: &Job) -> Option<BudgetCap> {
