@@ -714,3 +714,7 @@ pub(super) fn parse_error_kind(kind: &str) -> ErrorKind {
 #[cfg(test)]
 #[path = "daemon_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "daemon_dynamic_tests.rs"]
+mod dynamic_tests;

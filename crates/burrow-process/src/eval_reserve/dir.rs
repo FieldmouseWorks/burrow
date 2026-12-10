@@ -618,3 +618,7 @@ pub(super) fn acquire_flock(dir: &Path, timeout: Duration) -> io::Result<File> {
 #[cfg(test)]
 #[path = "dir_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod resolve_tests;
