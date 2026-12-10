@@ -491,6 +491,9 @@ pub(crate) fn stage(job: &Job) -> Stage {
 /// An error when a record that would say can't be read: only one that
 /// isn't there holds nothing.
 pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
+    if crate::budget::cap_record_checked(job)? {
+        return Ok(Vec::new());
+    }
     let text = |path: &Path| match crate::state_reads::bytes(path) {
         Ok(b) => Ok(Some(
             String::from_utf8_lossy(&b)
@@ -505,9 +508,6 @@ pub(crate) fn holds(job: &Job) -> Result<Vec<Wait>, String> {
             .map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut held = Vec::new();
-    if crate::budget::stopped_by_cap(job) {
-        return Ok(held);
-    }
     if job.turns().is_some_and(|n| job.retry_pending(&n)) {
         held.push(Wait::Slot(Kind::Transfer));
     }

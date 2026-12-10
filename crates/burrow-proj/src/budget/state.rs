@@ -281,35 +281,31 @@ pub(super) fn outcome_says_budget_capped(job: &Job) -> bool {
     )
 }
 
-/// True if `job` has a persisted budget-cap stop record (`budget-cap` file
-/// or a `"budget cap exceeded..."` latest turn outcome), without re-evaluating
-/// transcripts against current ceilings or treating unreadable cap files as
-/// capped.
-pub fn stopped_by_cap_checked(job: &Job) -> Result<bool, String> {
-    if outcome_says_budget_capped(job) {
-        return Ok(true);
-    }
-    Ok(cap_checked(job)?.is_some())
+/// Checked version of [`has_cap_record`]: propagates read/parse errors on
+/// `budget-cap` so strict `Result`-returning readers fail closed.
+pub(crate) fn cap_record_checked(job: &Job) -> Result<bool, String> {
+    Ok(cap_checked(job)?.is_some() || outcome_says_budget_capped(job))
 }
 
-/// Non-failing form of [`stopped_by_cap_checked`] for monitoring and lifecycle
-/// readers: unreadable `budget-cap` state fails safe (`false`) rather than
-/// hiding a job from the stall watchdog.
-pub fn stopped_by_cap(job: &Job) -> bool {
-    stopped_by_cap_checked(job).unwrap_or(false)
+/// True if `job` has a durable cap record (`budget-cap` or unreadable cap
+/// state) or its latest turn outcome starts with `"budget cap exceeded"`.
+/// Does not replay `<N>.jsonl` transcripts.
+pub(crate) fn has_cap_record(job: &Job) -> bool {
+    cap_record_checked(job).unwrap_or(true)
+}
+
+/// Like [`has_cap_record`], but unreadable `budget-cap` state reads as not
+/// capped: for the watchdog's facts and question lifecycle, where a corrupt
+/// cap file must not hide a job from the stall watch or close its question.
+pub(crate) fn stopped_by_cap(job: &Job) -> bool {
+    outcome_says_budget_capped(job) || cap_checked(job).is_ok_and(|c| c.is_some())
 }
 
 /// True if `job` is capped, its cap file cannot be read, or its recorded
 /// outcome / usage already crossed a ceiling (fail-closed even if `budget-cap`
 /// could not be persisted).
 pub fn is_capped(job: &Job) -> bool {
-    match cap_checked(job) {
-        Ok(Some(_)) | Err(_) => true,
-        Ok(None) => {
-            outcome_says_budget_capped(job)
-                || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
-        }
-    }
+    has_cap_record(job) || evaluate_breach(&snapshot_job(job), &job.cfg.budgets).is_some()
 }
 
 pub fn load_cap(job: &Job) -> Option<BudgetCap> {

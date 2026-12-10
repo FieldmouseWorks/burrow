@@ -35,6 +35,7 @@ fn facts(lines: &[&str]) -> Facts {
             "owned" => f.owned = true,
             "unstick" => f.unstick = true,
             "stopped" => f.stopped = true,
+            "capped" => f.capped = true,
             "end" => f.end = Some(v.into()),
             "link" => f.link = Some(v.into()),
             "queued" => f.queued = v.parse().unwrap(),
@@ -409,6 +410,125 @@ fn a_policy_hold_is_not_a_queue_stall() {
     );
 }
 
+#[test]
+fn a_budget_capped_job_is_not_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "cap-1");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "started"), "1000\n").unwrap();
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: session context 212405 tokens >= ceiling 200000 tokens\n",
+    )
+    .unwrap();
+
+    let f = job.facts().unwrap();
+    assert_eq!(job_wait(&cfg, &f), None);
+    let rec = crate::record::derive(&job);
+    assert!(rec.wait.is_empty(), "{:?}", rec.wait);
+    assert_eq!(rec.next, "nothing: budget cap stopped it");
+    assert_eq!(job.at_work(), Ok(false));
+    assert_eq!(super::project(&cfg, &job, None), None);
+}
+
+#[test]
+fn a_budget_capped_job_with_quota_question_and_policy_has_no_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "cap-residual");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "started"), "1000\n").unwrap();
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: session context 212405 tokens >= ceiling 200000 tokens\n",
+    )
+    .unwrap();
+    fs::write(job.turn("1", "end"), "ask\n").unwrap();
+    fs::write(job.turn("1", "github-limit"), "1000\t1200\n").unwrap();
+    let host_dir = dir.path().join("host-state/cap-residual");
+    fs::create_dir_all(&host_dir).unwrap();
+    fs::write(host_dir.join("question-id"), "q1\n").unwrap();
+    fs::write(host_dir.join("question"), "{\"question\":\"why?\"}\n").unwrap();
+    fs::write(host_dir.join("question-needs-owner"), "1\n").unwrap();
+
+    assert_eq!(crate::github_quota::finish(&job, "1"), Ok(false));
+    assert!(!crate::record::left_open(&job).unwrap());
+    let rec = crate::record::derive(&job);
+    assert!(rec.wait.is_empty(), "{:?}", rec.wait);
+    assert_eq!(rec.next, "nothing: budget cap stopped it");
+    assert_eq!(job.at_work(), Ok(false));
+    assert_eq!(super::project(&cfg, &job, None), None);
+}
+
+#[test]
+fn running_turn_under_unavailable_telemetry_stop_stays_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    v["budgets"]["unavailableTelemetry"] = "stop".into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "run-1");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "started"), "1000\n").unwrap();
+    fs::write(job.turn("1", "deadline"), "5000000000000\n").unwrap();
+    fs::write(
+        job.turn("1", "jsonl"),
+        "{\"type\":\"burrow.run\",\"engine\":\"claude\",\"model\":\"test-model\"}\n",
+    )
+    .unwrap();
+
+    // Active running turns use `stopped_by_cap`, not `snapshot_job`, so
+    // unfinalized telemetry never marks them capped or drops their watch.
+    let mut f = Facts {
+        id: "run-1".into(),
+        turn: "1".into(),
+        state: "running".into(),
+        slot: 1000,
+        deadline: 5000,
+        capped: crate::budget::stopped_by_cap(&job),
+        ..Facts::default()
+    };
+    assert!(!f.capped);
+    assert!(job_wait(&cfg, &f).is_some());
+
+    // Even if `budget-cap` is persisted while stopping the running unit hangs,
+    // `job_wait` still watches the running turn until it ends.
+    f.capped = true;
+    assert!(job_wait(&cfg, &f).is_some());
+}
+
+#[test]
+fn unreadable_budget_cap_propagates_errors_in_strict_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "corrupt-cap");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "outcome"), "failed\n").unwrap();
+    let host_dir = dir.path().join("host-state/corrupt-cap");
+    fs::create_dir_all(&host_dir).unwrap();
+    fs::write(host_dir.join("budget-cap"), "{not valid json").unwrap();
+
+    assert!(crate::record::holds(&job).is_err());
+    assert!(job.at_work().is_err());
+    assert!(crate::record::left_open(&job).is_err());
+    assert!(crate::github_quota::finish(&job, "1").is_err());
+}
+
 fn inactive_cfg(tmp: &tempfile::TempDir) -> Config {
     let ctl = tmp.path().join("systemctl");
     burrow_test::executable(
@@ -433,7 +553,7 @@ fn ended_job<'a>(cfg: &'a Config, id: &'a str, outcome: &str) -> crate::job::Job
 }
 
 #[test]
-fn a_budget_capped_job_is_not_watched() {
+fn a_budget_capped_job_with_a_cap_record_and_quota_refusals_is_not_watched() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg = inactive_cfg(&tmp);
     let job = ended_job(
