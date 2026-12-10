@@ -35,6 +35,7 @@ fn facts(lines: &[&str]) -> Facts {
             "owned" => f.owned = true,
             "unstick" => f.unstick = true,
             "stopped" => f.stopped = true,
+            "capped" => f.capped = true,
             "end" => f.end = Some(v.into()),
             "link" => f.link = Some(v.into()),
             "queued" => f.queued = v.parse().unwrap(),
@@ -407,4 +408,25 @@ fn a_policy_hold_is_not_a_queue_stall() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn a_budget_capped_job_is_not_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = example();
+    v["jobs"] = dir.path().join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.path().join("host-state").to_str().unwrap().into();
+    let cfg: Config = serde_json::from_value(v).unwrap();
+    let job = crate::job::Job::new(&cfg, "cap-1");
+    fs::create_dir_all(&job.dir).unwrap();
+    fs::write(job.path("turns"), "1\n").unwrap();
+    fs::write(job.turn("1", "started"), "1000\n").unwrap();
+    fs::write(
+        job.turn("1", "outcome"),
+        "budget cap exceeded: session context 212405 tokens >= ceiling 200000 tokens\n",
+    )
+    .unwrap();
+
+    let f = job.facts().unwrap();
+    assert_eq!(job_wait(&cfg, &f), None);
 }
