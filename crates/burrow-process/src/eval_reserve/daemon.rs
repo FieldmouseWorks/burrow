@@ -12,8 +12,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ACTUAL_UPDATE_STEP, FLOOR, HEARTBEAT_INTERVAL_MS, LeaseFile, LeaseRecord, NEXT_SEQ, RESERVE,
-    Viewer, admit_decision, cgroup,
+    ACTUAL_UPDATE_STEP, EvalStatus, FLOOR, HEARTBEAT_INTERVAL_MS, LeaseFile, LeaseRecord, NEXT_SEQ,
+    RESERVE, Viewer, admit_decision, cgroup,
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
     durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms, other_unspent,
     peaks::{DynamicPeakLimiter, DynamicPeakPlan, PeakFile},
@@ -75,6 +75,8 @@ pub(super) enum Request {
         id: String,
     },
     UnspentCommitments,
+    /// What the coordinator holds now ([`super::status`]).
+    Status,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,7 @@ pub(super) enum Response {
         kind: String,
         message: String,
     },
+    Status(Box<EvalStatus>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +254,7 @@ impl DaemonState {
                 unspent_bytes: other_unspent(&self.leases),
                 active_leases: self.leases.leases.len(),
             },
+            Request::Status => self.status(peer, now),
         }
     }
 
@@ -320,15 +324,18 @@ impl DaemonState {
         }
     }
 
-    fn host_capacity(&self) -> Option<i128> {
+    /// The machine's `MemAvailable` and `MemTotal`, as the coordinator reads them.
+    pub(super) fn host_memory(&self) -> Result<(i128, Option<i128>), String> {
         let path = self
             .config
             .meminfo_path
             .as_deref()
             .unwrap_or_else(|| Path::new("/proc/meminfo"));
         host_room_and_capacity_from(path)
-            .ok()
-            .and_then(|(_, cap)| cap)
+    }
+
+    fn host_capacity(&self) -> Option<i128> {
+        self.host_memory().ok().and_then(|(_, cap)| cap)
     }
 
     fn min_reserve(&self) -> i128 {

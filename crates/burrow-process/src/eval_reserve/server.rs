@@ -28,6 +28,8 @@ use super::{
 pub const DEFAULT_SOCKET: &str = "/run/burrow-eval/reserve.sock";
 
 const MAX_REQUEST_BYTES: u64 = 4096;
+/// Most a reply may run to: `status` carries every lease and learned peak.
+const MAX_RESPONSE_BYTES: u64 = 1 << 20;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_INFLIGHT_TOTAL: usize = 32;
 const MAX_INFLIGHT_PER_UID: usize = 8;
@@ -277,7 +279,7 @@ pub(super) fn send_request(
     stream.write_all(&encoded)?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES));
+    let mut reader = BufReader::new(stream.take(MAX_RESPONSE_BYTES));
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {

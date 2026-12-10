@@ -16,11 +16,13 @@ mod dir;
 mod peaks;
 mod server;
 mod splittable;
+mod status;
 
 pub use cgroup::room_and_capacity_from;
 pub use dir::durable_write;
 pub use server::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use splittable::SplittableAdmit;
+pub use status::{EvalStatus, LeaseStatus, PeakStatus, PeaksStatus, render_status, socket_status};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
