@@ -99,3 +99,28 @@ fn the_repository_is_covered_where_the_guest_cannot_uncover_it() {
     symlink("/elsewhere", dir.path().join(".git")).unwrap();
     assert!(covered(dir.path()).is_err());
 }
+
+#[test]
+fn the_host_holds_a_plugins_heavy_slot_with_no_ceiling_of_heavys_own() {
+    // The VM's call bounds the hold; heavy stopping `_hold` at its own
+    // ceiling would hand the slot on while the guest's command still runs.
+    let words = hold_words(
+        Path::new("/run/current-system/sw/bin/heavy"),
+        &[
+            PathBuf::from("/nix/store/x-agent/bin/burrow-agent"),
+            PathBuf::from("/etc/agent.json"),
+        ],
+    );
+    assert_eq!(
+        words,
+        [
+            "/run/current-system/sw/bin/heavy",
+            "--timeout",
+            "0",
+            "--",
+            "/nix/store/x-agent/bin/burrow-agent",
+            "/etc/agent.json",
+            "_hold",
+        ]
+    );
+}

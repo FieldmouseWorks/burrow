@@ -227,9 +227,12 @@ echo "$sys"
 ///   WORK/flake.lock's (a lock as `lock` writes one), and `flake update
 ///   INPUT` locks INPUT to HOME/upstream-INPUT's commit, when there is one,
 ///   or fails, with HOME/unfetchable-INPUT there.
-/// - heavy, which is asked for a slot `--first`, takes one (HOME/nix.log
-///   says so), runs HOME/in-slot once when it's there (what happens while it waits: main moving, say), and
-///   runs what follows `--`.
+/// - heavy, which is asked for a slot `--first` with no ceiling of its own
+///   (`--timeout 0`), takes one (HOME/nix.log says so), runs HOME/in-slot
+///   once when it's there (what happens while it waits: main moving, say),
+///   and runs what follows `--`; with HOME/heavy-times-out there it runs
+///   nothing and exits 124, as heavy does for a run it stopped at its
+///   ceiling.
 /// - burrow-update stands in for the program itself (CARGO_BIN_EXE_ isn't
 ///   a unit test's), doing as `vm-test` does with plain git and nix; with
 ///   HOME/vm-test-silent there, it exits 0 without saying its derivation.
@@ -290,8 +293,12 @@ exec "$@"
             (
                 "heavy",
                 r#"#!/bin/sh
-[ "$1" = --first ] && [ "$2" = -- ] || exit 9
-shift 2
+[ "$1 $2 $3 $4" = "--first --timeout 0 --" ] || exit 9
+shift 4
+if [ -e "$HOME/heavy-times-out" ]; then
+  echo "heavy: timed out after 3600s, stopping command" >&2
+  exit 124
+fi
 echo "slot taken" >>"$HOME/nix.log"
 if [ -e "$HOME/in-slot" ]; then sh "$HOME/in-slot"; rm "$HOME/in-slot"; fi
 exec "$@"

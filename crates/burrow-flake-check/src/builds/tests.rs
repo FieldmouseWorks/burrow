@@ -271,6 +271,9 @@ fn assert_transient_upstream_retries_without_dropping(active: &[String], builds:
 
 #[test]
 fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
+    let _broke = crate::verdict::BROKE_HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let active = vec![
         "https://cache.nixos.org/".to_owned(),
         "https://builds.example/builds".to_owned(),
@@ -323,6 +326,72 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
     .unwrap();
     assert!(!ok);
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn heavy_holds_its_slot_with_no_ceiling_of_its_own() {
+    // The run's own limit (main.rs's RUN_SECONDS, a leg's --run-timeout)
+    // bounds a build, so a host-configured `burrow.cpu.heavy.timeout` cannot
+    // stop one inside it,
+    // passed via HEAVY_TIMEOUT rather than `--timeout` so older host heavy
+    // binaries still accept the words.
+    let args = ["build".to_owned(), "-L".to_owned()];
+    assert_eq!(slotted(&args), ["--", "nix", "build", "-L"]);
+    let cmd = slotted_command(&args);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    assert!(
+        envs.contains(&(
+            std::ffi::OsStr::new(burrow_heavy::TIMEOUT),
+            Some(std::ffi::OsStr::new("0"))
+        )),
+        "expected HEAVY_TIMEOUT=0 in env: {envs:?}"
+    );
+}
+
+#[test]
+fn heavy_stopping_a_build_at_its_ceiling_is_the_gates_break_not_a_failure() {
+    let _broke = crate::verdict::BROKE_HELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let run = |prog: &str, code: i32| {
+        let mut attempts = 0usize;
+        let ok = run_nix_with(
+            prog,
+            "",
+            &[3, 10, 25],
+            |_| panic!("must not sleep on a stop"),
+            || {
+                attempts += 1;
+                Ok((code, Vec::new(), FailureScan::default()))
+            },
+            |_, _| panic!("must not drop a substituter on a stop"),
+        )
+        .unwrap();
+        (ok, attempts, crate::verdict::worker(Ok(ok)))
+    };
+    // heavy's TIMED_OUT, USAGE, and BUSY: stopped/refused by heavy, so the gate broke.
+    for code in [
+        burrow_heavy::TIMED_OUT,
+        burrow_heavy::USAGE,
+        burrow_heavy::BUSY,
+    ] {
+        assert_eq!(
+            run("heavy", i32::from(code)),
+            (false, 1, crate::verdict::BROKEN),
+            "heavy exit {code}"
+        );
+    }
+    // Killed under heavy, as before.
+    assert_eq!(run("heavy", 137), (false, 1, crate::verdict::BROKEN));
+    // nix's own 124 / 2 (not heavy's own) is nix's failure.
+    for code in [burrow_heavy::TIMED_OUT, burrow_heavy::USAGE] {
+        assert_eq!(
+            run("nix", i32::from(code)),
+            (false, 1, 1),
+            "nix exit {code}"
+        );
+    }
+    assert_eq!(run("heavy", 1), (false, 1, 1));
 }
 
 #[test]

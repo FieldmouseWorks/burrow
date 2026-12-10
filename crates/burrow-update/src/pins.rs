@@ -227,12 +227,18 @@ impl Run<'_> {
         for r in &refs {
             args.push(r.as_str());
         }
-        let Some(stdout) = running::run_nix_stdout(cfg, Some(self.limit), log, &args) else {
-            self.still_main()?;
-            if running::daemon_lost(&log_path) {
-                return Err(End::Interrupted("nix-daemon disconnected".into()));
+        let stdout = match running::run_nix_stdout(cfg, Some(self.limit), log, &args) {
+            Ok(stdout) => stdout,
+            Err(ran) => {
+                self.still_main()?;
+                if ran == running::Ran::Stopped {
+                    return Err(End::Interrupted(running::STOPPED.into()));
+                }
+                if running::daemon_lost(&log_path) {
+                    return Err(End::Interrupted("nix-daemon disconnected".into()));
+                }
+                return Err(self.pins_failed(head, &log_path, "nix build failed")?);
             }
-            return Err(self.pins_failed(head, &log_path, "nix build failed")?);
         };
 
         let resolved = match self.read_and_validate_pins(&stdout, &unique_outputs) {
@@ -274,6 +280,7 @@ impl Run<'_> {
                 Build::DaemonLost => {
                     return Err(End::Interrupted("nix-daemon disconnected".into()));
                 }
+                Build::Stopped => return Err(End::Interrupted(running::STOPPED.into())),
                 Build::Failed => {
                     self.still_main()?;
                     let amended = self.git(&["rev-parse", "HEAD"])?;

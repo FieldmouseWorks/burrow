@@ -268,6 +268,20 @@ enum Alone {
     /// A catch was confirmed elsewhere before it finished: it says nothing.
     Stopped,
 }
+/// What a check built on its own says, from how the `--build` child
+/// (main.rs) ended: built, failed with `log`, or stopped before it could
+/// say (the gate's [`verdict::BROKEN`]: killed, or at heavy's ceiling),
+/// which is no failure, so no catch.
+fn alone_of(code: i32, log: Vec<u8>) -> Alone {
+    match code {
+        0 => Alone::Passed,
+        verdict::BROKEN => {
+            println!("its build was stopped before it could say, so it can't tell");
+            Alone::Unsure
+        }
+        _ => Alone::Failed(log),
+    }
+}
 impl Negative {
     /// A check built on its own, by the run itself (to verify a catch, or
     /// a tree a removal makes): nothing else stops it.
@@ -293,12 +307,12 @@ impl Negative {
             println!("can't tell what {drv} is built from");
             return Ok(Alone::Unsure);
         };
-        let build = |targets: &[String], limit: &str, log: &mut dyn Write| -> Result<bool> {
+        let build = |targets: &[String], limit: &str, log: &mut dyn Write| -> Result<i32> {
             let mut args = vec!["--build", s(roots)];
             args.extend(targets.iter().map(String::as_str));
             let mut c = merged(s(&env::current_exe()?), &args);
             c.env("NIX_CONFIG", format!("{}{limit}", builds::nix_config()));
-            Ok(siblings.tee(c, log, &mut io::stdout())?.code == 0)
+            Ok(siblings.tee(c, log, &mut io::stdout())?.code)
         };
         let mut built = deps.is_empty();
         for _ in 0..2 {
@@ -308,7 +322,7 @@ impl Negative {
             if !go_on() {
                 return Ok(Alone::Stopped);
             }
-            built = build(&deps, "", &mut io::sink())?;
+            built = build(&deps, "", &mut io::sink())? == 0;
         }
         if !built {
             // A build stopped by a catch confirmed elsewhere says nothing.
@@ -323,11 +337,8 @@ impl Negative {
         }
         let mut log = Vec::new();
         let limit = format!("\ntimeout = {CHECK_SECONDS}");
-        Ok(if build(&[format!("{drv}^*")], &limit, &mut log)? {
-            Alone::Passed
-        } else {
-            Alone::Failed(log)
-        })
+        let code = build(&[format!("{drv}^*")], &limit, &mut log)?;
+        Ok(alone_of(code, log))
     }
     /// Whether a check that failed on its own failed on the new tests:
     /// itself, and not for a file the tree took away (`removal.rs`).
@@ -779,6 +790,19 @@ mod tests {
             input_paths(archive).unwrap(),
             ["/nix/store/a", "/nix/store/b"]
         );
+    }
+
+    #[test]
+    fn a_check_built_alone_and_stopped_says_nothing() {
+        // The `--build` child's exit (main.rs): the gate's own break, as a
+        // build heavy stopped at its slot's ceiling is, isn't the check's
+        // failure, so it's no catch.
+        assert!(matches!(alone_of(0, Vec::new()), Alone::Passed));
+        assert!(matches!(
+            alone_of(verdict::BROKEN, Vec::new()),
+            Alone::Unsure
+        ));
+        assert!(matches!(alone_of(1, b"boom".to_vec()), Alone::Failed(l) if l == b"boom"));
     }
 
     #[test]

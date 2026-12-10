@@ -210,11 +210,12 @@ enum Heavy<'a> {
         args: &'a [OsString],
     },
     /// The host takes a slot and holds it while the connection to `socket`
-    /// is open.
+    /// is open, the command for at most `timeout` seconds (`--timeout`).
     Slot {
         socket: OsString,
         program: &'a OsString,
         args: &'a [OsString],
+        timeout: Option<u64>,
     },
 }
 
@@ -223,25 +224,48 @@ enum Heavy<'a> {
 /// host takes a slot for every connection, its heavy started with an
 /// environment of its own (vm.rs), and the plugin starts in none (render.rs
 /// gives it no `HEAVY_SLOT`). A plugin that sets it skips only a wait it
-/// could skip by not calling heavy.
+/// could skip by not calling heavy. Its words are burrow-heavy's, read as
+/// it reads them, so a caller's words work here as on the host; of its
+/// options only `--timeout` is this heavy's to keep, as the host's slot is
+/// the connection's whatever class, wait or Nix jobs they ask for.
 fn plan<'a>(
     args: &'a [OsString],
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Heavy<'a>, String> {
-    let command = match args {
-        [dashes, rest @ ..] if dashes == "--" => rest,
-        _ => args,
+    let usage = || "usage: heavy -- COMMAND...".to_owned();
+    let run = match burrow_heavy::parse(args, burrow_heavy::Class::Ordinary) {
+        Some(burrow_heavy::Call::Run(run)) => run,
+        Some(burrow_heavy::Call::Status) => {
+            return Err(
+                "heavy status: the host's slots can't be seen from a plugin's VM".to_owned(),
+            );
+        }
+        None => return Err(usage()),
     };
-    let (program, args) = command.split_first().ok_or("usage: heavy -- COMMAND...")?;
+    // The command is what's left of the words after heavy's own.
+    let command = &args[args.len() - run.command.len()..];
+    let (program, args) = command.split_first().ok_or_else(usage)?;
     if burrow_heavy::in_slot(var(burrow_heavy::SLOT).as_deref()) {
         return Ok(Heavy::Inside { program, args });
     }
     let socket = var("HEAVY_SOCKET").ok_or("heavy isn't granted to this plugin")?;
+    let timeout = run
+        .timeout
+        .or_else(|| burrow_heavy::default_timeout(var(burrow_heavy::TIMEOUT).as_deref()));
     Ok(Heavy::Slot {
         socket,
         program,
         args,
+        timeout: burrow_heavy::ceiling(timeout, None),
     })
+}
+
+/// Parses the host's first slot grant line (`"<share>"` or `"<share> <grace>"`).
+fn parse_slot_grant(line: &str) -> Option<(&str, u64)> {
+    let mut parts = line.split_whitespace();
+    let share = parts.next()?;
+    let grace = burrow_heavy::grace_or_default(parts.next().map(OsStr::new));
+    Some((share, grace))
 }
 
 /// `heavy -- COMMAND...` in a plugin's VM: the host takes the slot and
@@ -254,32 +278,63 @@ pub fn heavy(args: &[OsString]) -> Result<u8, String> {
             socket,
             program,
             args,
-        } => held(&socket, program, args),
+            timeout,
+        } => held(&socket, program, args, timeout),
     }
 }
 
 /// `program` in the slot the host holds while the connection to `at` is
-/// open.
-fn held(at: &OsStr, program: &OsStr, args: &[OsString]) -> Result<u8, String> {
+/// open, in a process group of its own, supervised by `burrow-heavy`'s shared
+/// stop routine: stopped when this heavy is (TERM, INT, HUP), at `timeout`
+/// seconds, or when the host lets go of the slot (its `_hold` stopped, or
+/// gone), since the slot is another run's then. Stopped, it gets TERM, and
+/// KILL after the host's grace; the connection stays open until all of it
+/// has gone, and a run stopped for its slot or its time exits
+/// [`burrow_heavy::TIMED_OUT`].
+fn held(
+    at: &OsStr,
+    program: &OsStr,
+    args: &[OsString],
+    timeout: Option<u64>,
+) -> Result<u8, String> {
     let slot = UnixStream::connect(at).map_err(|e| format!("{}: {e}", Path::new(at).display()))?;
-    let mut share = String::new();
+    let mut grant = String::new();
     BufReader::new(&slot)
-        .read_line(&mut share)
+        .read_line(&mut grant)
         .map_err(|e| e.to_string())?;
-    let share = share.trim();
-    if share.is_empty() {
-        return Err("the host gave no slot".to_owned());
-    }
-    let status = Command::new(program)
+    let (share, grace) =
+        parse_slot_grant(&grant).ok_or_else(|| "the host gave no slot".to_owned())?;
+    // Listening before the start: a signal that comes in between is the
+    // command's to answer as soon as it has a group.
+    let signals = burrow_heavy::run::Listener::new().map_err(|e| e.to_string())?;
+    let child = Command::new(program)
         .args(args)
         .env(burrow_heavy::SLOT, "host")
         .env("HEAVY_JOBS", share)
         .env("CARGO_BUILD_JOBS", share)
         .env("RUST_TEST_THREADS", share)
-        .status()
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("{}: {e}", Path::new(program).display()))?;
+    slot.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut lost = || let_go(&slot).then_some("the host let go of its slot");
+    let code = burrow_heavy::run::supervise(child, &signals, grace, timeout, Some(&mut lost));
     drop(slot);
-    Ok(crate::exit_code(status).clamp(0, 255) as u8)
+    Ok(code)
+}
+
+/// Whether the host has let go of the slot: its end of the connection
+/// closed. It never says more than the grant line, already read.
+fn let_go(slot: &UnixStream) -> bool {
+    let mut buf = [0u8; 64];
+    match (&*slot).read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
 }
 
 #[cfg(test)]

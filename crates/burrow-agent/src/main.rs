@@ -279,13 +279,17 @@ fn shell(agent: &Agent, id: &str, command: &[String]) -> Result<(), Stop> {
     Err(format!("ssh: {e}").into())
 }
 
-/// Inside a heavy slot: says the slot's share, then holds it until stdin
-/// ends, which is when a plugin's connection does (plugin/vm.rs).
+/// Inside a heavy slot: says the slot's share and grace seconds, then holds
+/// it until stdin ends, which is when a plugin's connection does (plugin/vm.rs).
 fn hold() -> Result<(), String> {
     use std::io::{Write, copy, sink, stdin, stdout};
     let share = env::var("HEAVY_JOBS").map_err(|_| "_hold runs inside a heavy slot".to_owned())?;
+    let grace = burrow_heavy::grace_or_default(env::var_os(burrow_heavy::GRACE).as_deref());
     let mut out = stdout().lock();
-    if writeln!(out, "{share}").and_then(|()| out.flush()).is_err() {
+    if writeln!(out, "{share} {grace}")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
         // Whoever waited for it has gone.
         return Ok(());
     }

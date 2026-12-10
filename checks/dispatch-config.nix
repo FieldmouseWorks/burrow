@@ -95,6 +95,8 @@ let
     Service = [
       "Type=exec" "DynamicUser=true" "StateDirectory=burrow-fresh-runner/%i"
       "LoadCredential=jit:/run/burrow-fresh/%i" "Restart=no" "KillMode=control-group"
+      # Its jobs' heavy runs are CI's, ahead of ordinary ones in line.
+      ''Environment="HEAVY_DEFAULT_CLASS=gate"''
     ];
   };
   freshSections = lib.listToAttrs (map (part:
@@ -140,6 +142,8 @@ in
   assert lib.assertMsg ((settings committed).fresh == wantFresh) "dispatch: fresh runners ${builtins.toJSON (settings committed).fresh}";
   assert lib.assertMsg (builtins.elem "sam-org/homelab" handled) "dispatch: the fresh runners' repo's events aren't its: ${builtins.toJSON handled}";
   assert lib.assertMsg (freshGot == freshWant) "dispatch: a fresh runner's unit has ${builtins.toJSON freshGot}";
+  assert lib.assertMsg ((freshUnit.environment.HEAVY_DEFAULT_CLASS or null) == "gate")
+    "dispatch: a fresh runner's heavy runs wait as ${builtins.toJSON (freshUnit.environment.HEAVY_DEFAULT_CLASS or null)}, not as CI (gate)";
   # From the host's mount namespace: from the unit's, it can't
   # (tests/fresh-runner.nix boots one).
   assert lib.assertMsg (lib.hasInfix "nsenter -t 1 -m -- " freshUnit.serviceConfig.ExecStopPost

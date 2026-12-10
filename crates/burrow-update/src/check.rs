@@ -14,9 +14,12 @@
 //! derivation's result (memo.rs), `build` otherwise, and only then is it
 //! built.
 //!
+//! It holds its slot with no ceiling of heavy's own (`--timeout 0`): the
+//! run's limit bounds it, as it bounds the run.
+//!
 //! A test killed (a signal to the build or to its builder, an
-//! out-of-memory kill, its slot's process gone) says nothing of its
-//! derivation, and nothing of it is kept.
+//! out-of-memory kill, its slot's process gone, heavy stopping it at a
+//! ceiling) says nothing of its derivation, and nothing of it is kept.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -33,7 +36,7 @@ use crate::Config;
 use crate::follow::{IN_SLOT, moved};
 use crate::limit::Clock;
 use crate::memo::{Memo, Verdict};
-use crate::running::daemon_lost;
+use crate::running::{HEAVY, daemon_lost, timed_out};
 
 /// The word heavy runs a VM test through: `burrow-update vm-test WORK MAIN
 /// REFERENCE`.
@@ -94,7 +97,7 @@ pub(crate) fn run_check(
     let mut c = match &cfg.heavy {
         Some(heavy) => {
             let mut c = cfg.run_as_user(heavy);
-            c.args(["--first", "--"]).arg(&cfg.program);
+            c.args(HEAVY).arg(&cfg.program);
             c
         }
         None => cfg.run_as_user(&cfg.program),
@@ -143,6 +146,8 @@ pub(crate) fn run_check(
         // runuser, which the run starts it through, says a signal as 128
         // and its number.
         Ok(s) if s.signal().is_some() || s.code().is_some_and(|c| c > 128) => Check::Killed,
+        // heavy stopped it at its slot's ceiling: nothing of the test.
+        Ok(s) if cfg.heavy.is_some() && timed_out(s) => Check::Killed,
         // A success it can't account for (no derivation said, its answer not
         // sent) is no pass: nothing it knows of was built.
         Ok(s) if s.success() => match (sent, remembered) {

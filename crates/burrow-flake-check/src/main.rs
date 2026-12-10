@@ -395,14 +395,9 @@ fn main() {
     if mode == "--build" {
         let args: Vec<_> = env::args().skip(2).collect();
         let result = build::checks(None, &args[1..], Path::new(&args[0]));
-        match result {
-            Ok(true) => return,
-            Ok(false) => std::process::exit(1),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
+        // 1 for a failure said, the gate's BROKEN for a build stopped before
+        // it could say (negative.rs's `alone_of`).
+        std::process::exit(verdict::worker(result));
     }
     // gate-reuse's lookup, before anything is built; its answer goes to
     // the step's outputs.
@@ -512,6 +507,9 @@ mod tests {
     }
     #[test]
     fn only_a_failure_said_is_a_checks() {
+        let _broke = verdict::BROKE_HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(verdict::worker(Ok(false)), 1);
         assert_eq!(verdict::worker(Err(failed("refused"))), 1);
         assert_eq!(verdict::worker(Err(err("tar failed"))), verdict::BROKEN);

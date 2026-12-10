@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 burrow-github = { path = "../burrow-github" }
+burrow-heavy = { path = "../burrow-heavy" }
 burrow-process = { path = "../burrow-process" }
 serde.workspace = true
 serde_json.workspace = true

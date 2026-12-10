@@ -392,6 +392,31 @@ impl Write for FailureScan {
     }
 }
 
+/// heavy's words for `nix ARGS`: `--` then `nix` and `ARGS`, with the ceiling
+/// opt-out carried via [`burrow_heavy::TIMEOUT`] in [`slotted_command`] rather
+/// than `--timeout 0` on argv so hosts running a `heavy` from before
+/// `--timeout` existed don't hand `--timeout` through to `setsid`. The run's
+/// own limit bounds the build (main.rs's `RUN_SECONDS`, a leg's
+/// `--run-timeout`), so a host-configured `burrow.cpu.heavy.timeout` cannot
+/// stop a VM test the run has time for.
+pub(crate) fn slotted(args: &[String]) -> Vec<String> {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["--", "nix"].map(str::to_owned));
+    full.extend_from_slice(args);
+    full
+}
+
+/// Command running `nix ARGS` under `heavy` with `HEAVY_TIMEOUT=0` so new
+/// `heavy` holds the slot with no ceiling of its own and older `heavy` ignores
+/// the variable cleanly.
+pub(crate) fn slotted_command(args: &[String]) -> Command {
+    let full = slotted(args);
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    let mut c = merged("heavy", &refs);
+    c.env(burrow_heavy::TIMEOUT, "0");
+    c
+}
+
 /// Run a Nix build/check command with per-substituter failure handling:
 /// drop `BUILDS_SUBSTITUTER` on mid-run failure and retry cold, or retry
 /// briefly on transient upstream substituter failures without global fallback.
@@ -406,12 +431,7 @@ pub fn run_nix(with_heavy: bool, args: &[String]) -> Result<bool> {
             let cfg = nix_config();
             let active = active_substituters(&cfg);
             let mut c = if with_heavy {
-                let mut full = Vec::with_capacity(args.len() + 2);
-                full.push("--".to_owned());
-                full.push("nix".to_owned());
-                full.extend_from_slice(args);
-                let refs: Vec<&str> = full.iter().map(String::as_str).collect();
-                merged("heavy", &refs)
+                slotted_command(args)
             } else {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 merged("nix", &refs)
@@ -448,10 +468,8 @@ where
         if code == 0 {
             return Ok(true);
         }
-        if code >= verdict::STOPPED {
-            verdict::broke(&*err(format!(
-                "{prog} was killed or couldn't run (exit {code})"
-            )));
+        if let Some(why) = verdict::stopped(prog, code) {
+            verdict::broke(&*err(why));
             return Ok(false);
         }
         if !scan.fatal {

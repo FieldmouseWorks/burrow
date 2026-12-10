@@ -111,9 +111,11 @@ let
         == plain (lib.last (lib.splitString " " on.systemd.services.autoland-proof.serviceConfig.ExecStart));
     # A proof's build holds one heavy slot with nixJobs derivations at
     # once (3 unless the flake sets it), which heavy divides its threads
-    # among (crates/burrow-proof, work.rs `hold`).
+    # among (crates/burrow-proof, work.rs `hold`), for as long as its unit
+    # runs: `--timeout 0`, so heavy's own ceiling never stops a proof
+    # inside its timeoutMinutes.
     proofNixJobs = on.burrow.cpu.enable
-      && lib.take 4 plugins.proof.config.heavy == [ "${on.burrow.tools.heavy}/bin/heavy" "--nix-jobs" "3" "--" ];
+      && plugins.proof.config.heavy == [ "${on.burrow.tools.heavy}/bin/heavy" "--timeout" "0" "--nix-jobs" "3" "--" ];
     offNoProducers = producers off "sam/homelab" == null;
     plainNoProducers = producers on "sam/plain" == null;
     # Bare has evidence, and its proof producer no check there.

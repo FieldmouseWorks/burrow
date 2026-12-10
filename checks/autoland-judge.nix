@@ -175,6 +175,8 @@ let
       &&
         read.heavy == [
           "${on.burrow.tools.heavy}/bin/heavy"
+          "--timeout"
+          "0"
           "--"
         ]
       && read.parallel == 2

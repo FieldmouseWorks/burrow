@@ -2,7 +2,8 @@
 //! tool, as it's wrapped, is held to the rest by the `cpu` check (checks/cpu.nix).
 
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -44,10 +45,16 @@ impl Slots {
 
     fn heavy(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(burrow_test::program!("burrow-heavy"));
-        cmd.arg(&self.config)
+        // Named as the module's wrapper names it (modules/cpu.nix), and so
+        // as `heavy status` sees its holders.
+        cmd.arg0("heavy")
+            .arg(&self.config)
             .args(args)
             .current_dir(self.path())
             .env_remove("HEAVY_SLOT")
+            // A CI runner sets it: these runs are ordinary unless a test says.
+            .env_remove("HEAVY_DEFAULT_CLASS")
+            .env_remove(burrow_heavy::TIMEOUT)
             .env_remove("CARGO_BUILD_JOBS")
             .env_remove("RUST_TEST_THREADS")
             .env_remove("NIX_CONFIG");
@@ -66,6 +73,14 @@ impl Slots {
         child.wait_with_output().unwrap()
     }
 
+    /// Sets `key` in heavy's config.
+    fn configure(&self, key: &str, value: serde_json::Value) {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
+        config[key] = value;
+        fs::write(&self.config, config.to_string()).unwrap();
+    }
+
     /// Makes heavy start its commands through a setsid that waits half a
     /// second first, having touched `started`: until it runs, the command
     /// is heavy's fork, in heavy's process group.
@@ -78,10 +93,7 @@ impl Slots {
                 which("setsid").display()
             ),
         );
-        let mut config: serde_json::Value =
-            serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
-        config["setsid"] = wrapper.to_str().unwrap().into();
-        fs::write(&self.config, config.to_string()).unwrap();
+        self.configure("setsid", wrapper.to_str().unwrap().into());
     }
 
     /// Holds slot `i` the way a run does, until the file is dropped.
@@ -160,15 +172,70 @@ fn status_says_which_slots_are_free() {
     fs::remove_file(s.path().join("slot3")).unwrap();
     let held = s.hold(2);
     let share = (threads() / 3).max(1);
+    let status = s.status();
+    let lines: Vec<&str> = status.lines().collect();
     assert_eq!(
-        s.status(),
-        format!(
-            "3 slots of {share} threads (of {})\nslot1: free\nslot2: busy\nslot3: missing\n",
-            threads()
-        )
+        [lines[0], lines[1], lines[3]],
+        [
+            format!("3 slots of {share} threads (of {})", threads()).as_str(),
+            "slot1: free",
+            "slot3: missing"
+        ],
+        "{status}"
     );
+    assert_eq!(lines.len(), 4, "{status}");
+    // This test holds slot 2: named as its holder.
+    let busy = format!("slot2: busy (pid {}, ", std::process::id());
+    assert!(lines[2].starts_with(&busy), "{status}");
     drop(held);
-    assert!(s.status().contains("slot2: free"));
+    // A process another test spawns from this one shares the lock's
+    // descriptor until its exec: free once that has gone too.
+    until("slot2 free", || s.status().contains("slot2: free"));
+}
+
+/// The holder status names for `slot` in `status`: its pid, how long it
+/// has run, and what it runs.
+fn holder<'a>(status: &'a str, slot: &str) -> (u32, &'a str, &'a str) {
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{slot}: busy (pid ")))
+        .unwrap_or_else(|| panic!("{slot} has no holder: {status}"));
+    let (pid, rest) = line.split_once(", ").unwrap();
+    let (ran, command) = rest.split_once(", ").unwrap();
+    (
+        pid.parse().unwrap(),
+        ran,
+        command.strip_suffix(')').unwrap(),
+    )
+}
+
+#[test]
+fn status_names_who_holds_a_busy_slot_and_what_it_runs() {
+    let s = Slots::new(2, 3);
+    // A worker whose group is killed with heavy if the test fails, so no
+    // loop outlives it.
+    let mut run = WorkerRun::start_with(
+        &s,
+        &["--timeout", "60"],
+        "echo $$ >worker\nwhile [ ! -e done ]; do sleep 0.1; done",
+    );
+    let status = s.status();
+    let (pid, ran, command) = holder(&status, "slot1");
+    assert_eq!(pid, run.child.id(), "{status}");
+    assert!(
+        ran.strip_suffix('s')
+            .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n < 30)),
+        "{status}"
+    );
+    // heavy's own words left off, and on one line.
+    assert_eq!(
+        command, "sh -c echo $$ >worker while [ ! -e done ]; do sleep 0.1; done",
+        "{status}"
+    );
+    assert!(status.contains("\nslot2: free\n"), "{status}");
+    fs::write(s.path().join("done"), "").unwrap();
+    assert!(exits(&mut run.child).success());
+    assert!(s.status().ends_with("slot1: free\nslot2: free\n"));
 }
 
 /// What `heavy status` and nproc count with these OpenMP variables set.
@@ -228,10 +295,10 @@ fn the_command_gets_its_share_and_its_status_passes_through() {
         "--",
         "sh",
         "-c",
-        "echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS; exit 7",
+        "echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS $HEAVY_GRACE; exit 7",
     ]);
     assert_eq!(out.status.code(), Some(7));
-    assert_eq!(text(&out.stdout), format!("1 {share} {share} {share}\n"));
+    assert_eq!(text(&out.stdout), format!("1 {share} {share} {share} 3\n"));
     // The second slot when the first is held; a job count already set is kept.
     let _held = s.hold(1);
     let out = s
@@ -331,17 +398,30 @@ fn all_takes_every_slot_and_all_the_threads() {
         "--",
         "sh",
         "-c",
-        &format!("echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS; {status} status; exit 7"),
+        &format!("echo $HEAVY_SLOT $HEAVY_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS; echo $PPID; {status} status; exit 7"),
     ]);
     assert_eq!(out.status.code(), Some(7));
     let all = threads();
     let share = (all / 3).max(1);
+    let said = text(&out.stdout);
+    let (head, status) = said.split_at(said.find("3 slots").unwrap());
+    let (jobs, heavy) = head.split_once('\n').unwrap();
+    assert_eq!(jobs, format!("all {all} {all} {all}"));
     assert_eq!(
-        text(&out.stdout),
-        format!(
-            "all {all} {all} {all}\n3 slots of {share} threads (of {all})\nslot1: busy\nslot2: busy\nslot3: busy\n"
-        )
+        status.lines().next().unwrap(),
+        format!("3 slots of {share} threads (of {all})")
     );
+    // Every slot busy, and held by the one heavy that runs the command.
+    let heavy: u32 = heavy.trim().parse().unwrap();
+    for slot in ["slot1", "slot2", "slot3"] {
+        let (pid, _, command) = holder(status, slot);
+        assert_eq!(pid, heavy, "{slot}: {status}");
+        assert!(
+            command.starts_with("sh -c echo $HEAVY_SLOT"),
+            "{slot}: {status}"
+        );
+    }
+    assert_eq!(status.lines().count(), 4, "{status}");
     assert_eq!(s.status().matches(": free").count(), 3, "every slot back");
 }
 
@@ -464,9 +544,15 @@ impl Waiter {
     /// Starts heavy to note `name` in `order` once it runs, and returns once
     /// it says it waits: it's in line by then.
     fn start(s: &Slots, options: &[&str], name: &str) -> Waiter {
+        Waiter::start_with(s, options, &[], name)
+    }
+
+    /// The same with `env` set.
+    fn start_with(s: &Slots, options: &[&str], env: &[(&str, &str)], name: &str) -> Waiter {
         let note = format!("echo {name} >>order");
         let mut child = s
             .heavy(&[options, &["--", "sh", "-c", &note]].concat())
+            .envs(env.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -557,6 +643,26 @@ fn all_goes_ahead_of_first_and_in_order_among_its_own() {
     assert_eq!(order(&s), "all\nnext\nfirst\n");
 }
 
+/// CI (`--gate`, or a runner's HEAVY_DEFAULT_CLASS=gate) goes ahead of
+/// ordinary runs, and still behind `--first` and `--all`; the variable
+/// gives no class above gate.
+#[test]
+fn gate_goes_ahead_of_ordinary_runs_and_behind_first_and_all() {
+    let s = Slots::new(1, 3);
+    let held = s.hold(1);
+    let ordinary = Waiter::start(&s, &[], "ordinary");
+    let raised = Waiter::start_with(&s, &[], &[("HEAVY_DEFAULT_CLASS", "first")], "raised");
+    let gate = Waiter::start(&s, &["--gate"], "gate");
+    let runner = Waiter::start_with(&s, &[], &[("HEAVY_DEFAULT_CLASS", "gate")], "runner");
+    let first = Waiter::start(&s, &["--first"], "first");
+    let all = Waiter::start(&s, &["--all"], "all");
+    drop(held);
+    for waiter in [all, first, gate, runner, ordinary, raised] {
+        waiter.done();
+    }
+    assert_eq!(order(&s), "all\nfirst\ngate\nrunner\nordinary\nraised\n");
+}
+
 #[test]
 fn a_waiter_that_is_killed_or_gives_up_leaves_the_line() {
     let s = Slots::new(1, 3);
@@ -639,11 +745,40 @@ struct WorkerRun {
 
 impl WorkerRun {
     fn spawn(s: &Slots, script: &str) -> WorkerRun {
-        let child = s.heavy(&["--", "sh", "-c", script]).spawn().unwrap();
+        WorkerRun::of(s, s.heavy(&["--", "sh", "-c", script]).spawn().unwrap())
+    }
+
+    /// One already started, with heavy as `child`.
+    fn of(s: &Slots, child: Child) -> WorkerRun {
         WorkerRun {
             child,
             file: s.path().join("worker"),
         }
+    }
+
+    /// Spawns it with heavy's `options` and its stderr piped, and waits for
+    /// its worker.
+    fn start_with(s: &Slots, options: &[&str], script: &str) -> WorkerRun {
+        let child = s
+            .heavy(&[options, &["--", "sh", "-c", script]].concat())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let run = WorkerRun::of(s, child);
+        until("a worker", || run.read_worker().is_some());
+        run
+    }
+
+    /// What heavy said, once it has exited.
+    fn said(&mut self) -> String {
+        let mut said = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        said
     }
 
     /// Spawns it and waits for its worker.
@@ -792,4 +927,143 @@ fn nix_builds_get_the_share_and_caller_settings_win() {
         .unwrap();
     assert!(out.status.success());
     assert_eq!(text(&out.stdout), "max-jobs = 2\ncores = 1\n");
+}
+
+/// A worker that stops on TERM, saying so, under a shell that waits for it.
+const ANSWERS_TERM: &str = r#"sh -c 'trap "touch stopped; exit" TERM; echo $$ >worker; while :; do sleep 0.1; done' & wait"#;
+
+#[test]
+fn a_run_past_its_timeout_is_stopped_and_gives_its_slot_back() {
+    // A grace long enough that a KILL can't pass for the TERM.
+    let s = Slots::new(1, 10);
+    let start = Instant::now();
+    let mut run = WorkerRun::start_with(&s, &["--timeout", "1"], ANSWERS_TERM);
+    let status = exits(&mut run.child);
+    let took = start.elapsed();
+    assert_eq!(status.code(), Some(124), "after {took:?}");
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    let said = run.said();
+    assert!(
+        said.contains("heavy: timed out after 1s, stopping command"),
+        "{said}"
+    );
+    assert!(s.path().join("stopped").exists(), "the worker got no TERM");
+    assert!(!alive(run.worker()), "the worker outlived heavy");
+    assert!(s.status().contains("slot1: free"));
+    // Cancelled before its timeout, a run ends as a cancelled one does.
+    fs::remove_file(s.path().join("worker")).unwrap();
+    let mut run = WorkerRun::start_with(
+        &s,
+        &["--timeout", "60"],
+        "echo $$ >worker; while :; do sleep 0.1; done",
+    );
+    signal(&run.child, rustix::process::Signal::TERM);
+    assert_eq!(exits(&mut run.child).code(), Some(128 + 15));
+    assert!(!run.said().contains("timed out"));
+}
+
+#[test]
+fn what_ignores_the_timeouts_term_is_killed_after_the_grace() {
+    let s = Slots::new(1, 2);
+    let start = Instant::now();
+    let mut run = WorkerRun::start_with(
+        &s,
+        &["--timeout", "1"],
+        r#"sh -c 'trap "" TERM INT HUP; echo $$ >worker; while :; do sleep 0.1; done' & wait"#,
+    );
+    let status = exits(&mut run.child);
+    let took = start.elapsed();
+    assert_eq!(status.code(), Some(124), "after {took:?}");
+    // The timeout, then the grace, then the KILL.
+    assert!(
+        took >= Duration::from_millis(2900) && took < Duration::from_secs(7),
+        "{took:?}"
+    );
+    assert!(!alive(run.worker()), "the worker outlived heavy");
+    assert!(s.status().contains("slot1: free"));
+}
+
+#[test]
+fn the_configs_timeout_holds_unless_the_run_asks_for_its_own() {
+    let s = Slots::new(2, 3);
+    s.configure("timeout", 1.into());
+    let start = Instant::now();
+    let out = s.run(&["--", "sh", "-c", "sleep 20; exit 7"]);
+    assert_eq!(out.status.code(), Some(124), "after {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    // Every slot of an --all run too.
+    let out = s.run(&["--all", "--", "sh", "-c", "sleep 20; exit 7"]);
+    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(s.status().matches(": free").count(), 2, "every slot back");
+    // 0 is no limit, and a longer one is the run's; a command that ends
+    // first keeps its own status.
+    for asked in ["0", "30"] {
+        let out = s.run(&["--timeout", asked, "--", "sh", "-c", "sleep 1.5; exit 7"]);
+        assert_eq!(out.status.code(), Some(7), "--timeout {asked}");
+    }
+    let out = s.run(&[
+        "--timeout",
+        "30",
+        "--all",
+        "--",
+        "sh",
+        "-c",
+        "sleep 1.5; exit 7",
+    ]);
+    assert_eq!(out.status.code(), Some(7));
+    // A config without one is no limit, as it was.
+    s.configure("timeout", serde_json::Value::Null);
+    let out = s.run(&["--", "sh", "-c", "sleep 1.5; exit 7"]);
+    assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn heavy_timeout_env_sets_default_ceiling_and_flag_wins() {
+    let s = Slots::new(1, 3);
+    s.configure("timeout", 1.into());
+    // HEAVY_TIMEOUT=0 overrides config.timeout=1.
+    let out = s
+        .heavy(&["--", "sh", "-c", "sleep 1.5; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    // Explicit --timeout 1 overrides HEAVY_TIMEOUT=0.
+    let out = s
+        .heavy(&["--timeout", "1", "--", "sh", "-c", "sleep 20; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    // Explicit --timeout 0 overrides HEAVY_TIMEOUT=1.
+    let out = s
+        .heavy(&["--timeout", "0", "--", "sh", "-c", "sleep 1.5; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    // Invalid HEAVY_TIMEOUT is ignored and config.timeout=1 applies.
+    for bad in ["", "bad", "-1"] {
+        let out = s
+            .heavy(&["--", "sh", "-c", "sleep 20; exit 7"])
+            .env(burrow_heavy::TIMEOUT, bad)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(124), "{bad:?}");
+    }
+    // Without config.timeout, HEAVY_TIMEOUT=1 caps the run.
+    s.configure("timeout", serde_json::Value::Null);
+    let out = s
+        .heavy(&["--", "sh", "-c", "sleep 20; exit 7"])
+        .env(burrow_heavy::TIMEOUT, "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
 }

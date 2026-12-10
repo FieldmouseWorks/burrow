@@ -1,8 +1,9 @@
-# heavy's slots: one holder at a time per slot, given in the order its
-# waiters came, --first's ahead; its share of the
+# heavy's slots: one holder at a time per slot, named by status, given
+# in the order its waiters came, --first's ahead, then --gate's; its share of the
 # threads (all of them with --all), nested calls let through, the exit status and stdin passed
-# on, a cancelled workload stopped before its slot goes, a bounded
-# wait refused on time; and the example's gate slice weighted.
+# on, a cancelled workload stopped before its slot goes, one past its
+# --timeout stopped the same way, a bounded wait refused on time; and
+# the example's gate slice weighted.
 { self, pkgs, ... }:
 let
   heavy = (self.nixosConfigurations.example.extendModules {
@@ -34,6 +35,7 @@ let
     modules = [{ burrow.cpu = { enable = true; threads = 2; heavy.slots = 3; }; }];
   }).config;
 in
+assert exampleCfg.burrow.cpu.heavy.timeout == null;
 assert exampleCfg.burrow.evalReserve.enable;
 assert exampleCfg.users.users ? burrow-eval;
 assert exampleCfg.users.groups ? burrow-eval;
@@ -69,15 +71,21 @@ pkgs.runCommand "cpu-check" { } ''
   [ "$($h --all -- printenv HEAVY_SLOT HEAVY_JOBS)" = "all
 $threads" ] || { echo "--all: not every slot and $threads threads"; exit 1; }
   [ "$(CARGO_BUILD_JOBS=3 $h -- printenv CARGO_BUILD_JOBS)" = 3 ] || { echo "overrode CARGO_BUILD_JOBS"; exit 1; }
+  ${pkgs.jq}/bin/jq -e '.timeout == null' ${heavy.config} >/dev/null || { echo "heavy's config: $(cat ${heavy.config})"; exit 1; }
   rc=0; $h -- sh -c 'exit 7' || rc=$?
   [ "$rc" = 7 ] || { echo "exit status $rc, not 7"; exit 1; }
   # Inside the slot, a nested call runs at once; a second holder waits, and gives up when told to.
-  $h -- sh -c "touch held; while [ ! -e done ]; do sleep 0.1; done" &
-  ready $! test -e held
+  $h -- sh -c "touch held; while [ ! -e done ]; do sleep 0.1; done" & hp=$!
+  ready $hp test -e held
   rc=0; $h --wait 1 -- true 2>err || rc=$?
   [ "$rc" = 75 ] || { echo "a second holder got in ($rc)"; exit 1; }
   HEAVY_SLOT=1 $h --wait 1 -- true || { echo "a nested call waited"; exit 1; }
-  $h status | grep -q '^slot1: busy' || { echo "status: $($h status)"; exit 1; }
+  # Status names the holder, how long it has run, and what it runs.
+  st=$($h status)
+  case "$st" in
+    *"slot1: busy (pid $hp, "*"s, sh -c touch held; while [ ! -e done ]; do sleep 0.1; done)"*) ;;
+    *) echo "status: $st"; exit 1 ;;
+  esac
   touch done; wait
   $h status | grep -q '^slot1: free' || { echo "status: $($h status)"; exit 1; }
 
@@ -122,6 +130,19 @@ $threads" ] || { echo "--all: not every slot and $threads threads"; exit 1; }
       $h status | grep -q '^slot1: free' || { echo "$sig, stubborn: status: $($h status)"; exit 1; }
     done
   done
+  # Held past its --timeout, a command is stopped as a cancelled one is:
+  # one that ignores the TERM is killed GRACE (3) seconds on, and heavy
+  # exits 124 with the slot free.
+  rm -f worker
+  s=$(date +%s%N); rc=0
+  $h --timeout 1 -- sh -c 'trap "" TERM INT HUP; echo $$ >worker; while :; do sleep 0.1; done' 2>err || rc=$?
+  e=$(date +%s%N); ms=$(( (e - s) / 1000000 ))
+  [ "$rc" = 124 ] || { echo "--timeout 1: $rc, not 124: $(cat err)"; exit 1; }
+  [ "$ms" -ge 3900 ] && [ "$ms" -lt 8000 ] || { echo "--timeout 1, stubborn command: heavy took ''${ms}ms, not about 4s"; exit 1; }
+  grep -q 'heavy: timed out after 1s, stopping command' err || { echo "--timeout 1 said: $(cat err)"; exit 1; }
+  ! kill -0 "$(cat worker)" 2>/dev/null || { echo "a command past its timeout outlived heavy"; exit 1; }
+  $h status | grep -q '^slot1: free' || { echo "timed out: status: $($h status)"; exit 1; }
+
   # Cancelled as it starts, nothing of the command runs on. The
   # signal goes to heavy itself: sent before the fork has become
   # heavy, it reaches only the test's shell, which in the sandbox, under
@@ -153,21 +174,28 @@ $threads" ] || { echo "--all: not every slot and $threads threads"; exit 1; }
   [ -e ran ] || { echo "an unbounded wait didn't get the slot"; exit 1; }
   wait
 
-  # A slot freed is the waiter's, not a newcomer's, and a --first one's
-  # before that: in the sandbox, as wrapped, on a directory only read.
+  # A slot freed is the waiter's, not a newcomer's, a CI one's (--gate,
+  # or a runner's HEAVY_DEFAULT_CLASS=gate) before that, and a --first
+  # one's before those: in the sandbox, as wrapped, on a directory only read.
   rm -f held done order
   chmod 0555 /build/heavy
   $h -- sh -c 'touch held; while [ ! -e done ]; do sleep 0.1; done' & hp=$!
   ready $hp test -e held
   $h -- sh -c 'echo waiter >>order' 2>waits & wp=$!
   ready $wp grep -q waiting waits
+  HEAVY_DEFAULT_CLASS=gate $h -- sh -c 'echo runner >>order' 2>runners & rp=$!
+  ready $rp grep -q waiting runners
+  $h --gate -- sh -c 'echo gate >>order' 2>gates & gp=$!
+  ready $gp grep -q waiting gates
   $h --first -- sh -c 'echo first >>order' 2>firsts & fp=$!
   ready $fp grep -q waiting firsts
   touch done; wait $hp
   rc=0; $h --wait 0 -- sh -c 'echo newcomer >>order' 2>err || rc=$?
   [ "$rc" = 75 ] || { echo "a newcomer got ahead of who waits ($rc)"; exit 1; }
-  wait $fp; wait $wp
+  wait $fp; wait $gp; wait $rp; wait $wp
   [ "$(cat order)" = "first
+runner
+gate
 waiter" ] || { echo "out of order: $(cat order)"; exit 1; }
   chmod 0755 /build/heavy
   touch $out

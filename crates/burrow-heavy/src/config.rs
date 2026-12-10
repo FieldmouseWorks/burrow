@@ -18,6 +18,11 @@ pub struct Config {
     pub dir: PathBuf,
     /// util-linux's setsid, which starts the command in a session of its own.
     pub setsid: PathBuf,
+    /// The most seconds a run holds its slots before it's stopped
+    /// (burrow.cpu.heavy.timeout), unless it asks for its own with
+    /// `--timeout`; none or 0 is no limit. A config without it has none.
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 impl Config {

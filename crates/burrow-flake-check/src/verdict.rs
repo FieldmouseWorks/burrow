@@ -8,6 +8,32 @@ pub const BROKEN: i32 = 3;
 /// From here up an exit says a command was killed or never ran (126, 127,
 /// 128 and a signal), so nothing of what it was checking.
 pub const STOPPED: i32 = 126;
+/// Why a command that judges the flake said nothing of it, from its exit:
+/// killed or never run (from [`STOPPED`] up), or, as heavy, stopped at its
+/// slot's ceiling ([`burrow_heavy::TIMED_OUT`]), couldn't read its arguments
+/// ([`burrow_heavy::USAGE`]), or couldn't get a slot ([`burrow_heavy::BUSY`]);
+/// none when it said.
+pub fn stopped(program: &str, code: i32) -> Option<String> {
+    if code >= STOPPED {
+        Some(format!(
+            "{program} was killed or couldn't run (exit {code})"
+        ))
+    } else if program == "heavy" {
+        if code == i32::from(burrow_heavy::TIMED_OUT) {
+            Some(format!(
+                "heavy stopped it at its slot's time limit (exit {code})"
+            ))
+        } else if code == i32::from(burrow_heavy::USAGE) {
+            Some(format!("heavy couldn't read its arguments (exit {code})"))
+        } else if code == i32::from(burrow_heavy::BUSY) {
+            Some(format!("heavy couldn't get a slot (exit {code})"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
 /// The flake's own failure, or what the gate refuses of it or of how it was
 /// called: the same on a second try. Every other error is the gate's.
 #[derive(Debug)]
@@ -24,19 +50,31 @@ pub fn failed(s: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> 
 /// The first way the gate broke in a step it went on from (the other
 /// builds, the whole-flake fallback): what a failure after it is.
 static BROKE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// How many times it has broken, so a step can tell it broke in its own
+/// span ([`breaks`]).
+static BREAKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Held by a test that has the gate break or reads how it ended, since
+/// [`BROKE`] is the process's.
+#[cfg(test)]
+pub static BROKE_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn broke(e: &(dyn std::error::Error + Send + Sync)) {
+    BREAKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut first) = BROKE.lock() {
         first.get_or_insert_with(|| e.to_string());
     }
 }
+/// How many times the gate has broken: one more after a step than before
+/// it, and that step was stopped before it could say.
+pub fn breaks() -> usize {
+    BREAKS.load(std::sync::atomic::Ordering::SeqCst)
+}
 /// How a command that judges the flake ended: whether it passed, or an
 /// error if it was stopped before it could say.
 pub fn passed(program: &str, status: std::process::ExitStatus) -> Result<bool> {
-    match exit_code(status) {
-        code if code >= STOPPED => Err(err(format!(
-            "{program} was killed or couldn't run (exit {code})"
-        ))),
-        code => Ok(code == 0),
+    let code = exit_code(status);
+    match stopped(program, code) {
+        Some(why) => Err(err(why)),
+        None => Ok(code == 0),
     }
 }
 /// [`checked`], for a command whose failure is the flake's.

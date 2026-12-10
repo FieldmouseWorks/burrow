@@ -1,13 +1,19 @@
 //! heavy: one machine-wide set of slots for heavy work (a gate, a VM test, a
 //! replay, a large build), shared by every repo, runner and account.
 //!
-//!   heavy [--wait SECONDS] [--first | --all] [--nix-jobs N] -- COMMAND...  |  heavy status
+//!   heavy [--wait SECONDS] [--timeout SECONDS] [--first | --gate | --all] [--nix-jobs N] -- COMMAND...
+//!   heavy status
 //!
 //! COMMAND runs in the first free slot, and waits in line for one while all
 //! are busy or others wait ahead of it (up to `--wait` seconds, then exit
 //! 75): a slot freed is the longest waiter's (line.rs), `--first`'s before
 //! anyone else's, which is for what the machine's own deploy waits on
-//! (HOST-update's VM tests). It gets the slot's share of
+//! (HOST-update's VM tests), then `--gate`'s, for CI that someone waits on
+//! to merge. A run that asks for no class takes [`DEFAULT_CLASS`]'s if it's
+//! `gate` (a CI runner sets it), and is ordinary otherwise. A run holds its
+//! slot for at most `--timeout` seconds, [`TIMEOUT`]'s seconds, or the
+//! config's `timeout` (0 or none: no limit), and is then stopped as a
+//! cancelled one is and exits [`TIMED_OUT`]. It gets the slot's share of
 //! the threads in HEAVY_JOBS, and CARGO_BUILD_JOBS and RUST_TEST_THREADS from
 //! it unless they're set already. NIX_CONFIG defaults to max-jobs = 1 and
 //! cores = the share, before any caller settings so those win; with
@@ -29,7 +35,8 @@
 //! A slot is a lock file that anyone may read; flock(2) needs no more, so
 //! runners with a read-only /run share them too. The command never gets the
 //! slot's descriptor (it's close-on-exec), so a daemon it leaves behind
-//! can't hold the slot.
+//! can't hold the slot. `heavy status` reads who holds a busy one from /proc
+//! (holder.rs), and writes nothing.
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -47,8 +54,9 @@ use wait::Waiting;
 
 pub mod config;
 pub mod cpus;
+mod holder;
 mod line;
-mod run;
+pub mod run;
 mod wait;
 
 pub use config::Config;
@@ -59,6 +67,25 @@ use line::Place;
 pub const BUSY: u8 = 75;
 /// The exit status for a call heavy can't read.
 pub const USAGE: u8 = 2;
+/// The exit status of a run stopped at its ceiling (`--timeout`), as
+/// timeout(1) says it.
+pub const TIMED_OUT: u8 = 124;
+
+/// The variable that gives a run its class when it asks for none: only
+/// `gate` counts ([`default_class`]).
+pub const DEFAULT_CLASS: &str = "HEAVY_DEFAULT_CLASS";
+
+/// The variable that sets a run's default hold ceiling in seconds (`0` for
+/// no limit) when `--timeout` wasn't passed ([`default_timeout`]).
+pub const TIMEOUT: &str = "HEAVY_TIMEOUT";
+
+/// Default seconds a stopped run gets after TERM before what's left of its
+/// group gets KILL.
+pub const DEFAULT_GRACE: u64 = 10;
+
+/// The variable `heavy` passes to its slot's command: the configured grace
+/// period in seconds, so a plugin host's `_hold` hands it to the guest.
+pub const GRACE: &str = "HEAVY_GRACE";
 
 /// The variable heavy gives the command it runs: which slot that is (its
 /// number, `all`, or `host` for the one a plugin VM's host holds for it).
@@ -73,8 +100,7 @@ pub fn in_slot(slot: Option<&OsStr>) -> bool {
     slot.is_some_and(|s| !s.is_empty())
 }
 
-const USAGE_LINE: &str =
-    "usage: heavy [--wait SECONDS] [--first | --all] [--nix-jobs N] -- COMMAND...  |  heavy status";
+const USAGE_LINE: &str = "usage: heavy [--wait SECONDS] [--timeout SECONDS] [--first | --gate | --all] [--nix-jobs N] -- COMMAND...  |  heavy status";
 
 /// A line to stderr, best effort: heavy's own words are only ever
 /// diagnostics, and the command's status is what the caller acts on.
@@ -91,57 +117,111 @@ pub(crate) use note;
 /// What a call asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Call {
-    /// Which slots are busy.
+    /// Which slots are busy, and who holds them.
     Status,
-    /// COMMAND in a slot, or in every slot as `Class::All`, after whoever
-    /// is ahead of its class in the line, giving up after `wait` seconds if
-    /// one is set, with Nix building `nix_jobs` derivations at once.
-    Run {
-        wait: Option<u64>,
-        class: Class,
-        nix_jobs: u64,
-        command: Vec<OsString>,
-    },
+    /// COMMAND in a slot.
+    Run(Run),
+}
+
+/// COMMAND in a slot, or in every slot as `Class::All`, after whoever is
+/// ahead of its class in the line.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Seconds to wait in line before giving up, if bounded.
+    pub wait: Option<u64>,
+    /// Its place in the line.
+    pub class: Class,
+    /// How many derivations Nix builds at once.
+    pub nix_jobs: u64,
+    /// `--timeout`: the most seconds it holds its slot, 0 for no limit;
+    /// none leaves it to the config ([`ceiling`]).
+    pub timeout: Option<u64>,
+    pub command: Vec<OsString>,
+}
+
+/// The class a run that asks for none takes, from [`DEFAULT_CLASS`]'s
+/// value: `gate`, or ordinary. Nothing else counts, so the variable can't
+/// put a run ahead of `--first` or `--all`.
+pub fn default_class(value: Option<&OsStr>) -> Class {
+    if value.is_some_and(|v| v == "gate") {
+        Class::Gate
+    } else {
+        Class::Ordinary
+    }
+}
+
+/// The class a flag asks for, if it's one of theirs.
+fn class_flag(flag: &OsStr) -> Option<Class> {
+    match flag.to_str()? {
+        "--all" => Some(Class::All),
+        "--first" => Some(Class::First),
+        "--gate" => Some(Class::Gate),
+        _ => None,
+    }
+}
+
+/// The most seconds a run holds its slots: `--timeout`'s (or [`TIMEOUT`]'s)
+/// if given, the config's otherwise; 0 or none is no limit.
+pub fn ceiling(asked: Option<u64>, config: Option<u64>) -> Option<u64> {
+    asked.or(config).filter(|&secs| secs > 0)
+}
+
+fn parse_u64(value: &OsStr) -> Option<u64> {
+    let value = value.to_str()?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Reads a default hold ceiling from [`TIMEOUT`]'s value: a non-negative
+/// integer (`0` for no limit); anything else is ignored so a bad value
+/// falls back to the config's `timeout`.
+pub fn default_timeout(value: Option<&OsStr>) -> Option<u64> {
+    value.and_then(parse_u64)
+}
+
+/// Reads a grace period in seconds from `value`, falling back to
+/// [`DEFAULT_GRACE`] when unset or unreadable.
+pub fn grace_or_default(value: Option<&OsStr>) -> u64 {
+    value.and_then(parse_u64).unwrap_or(DEFAULT_GRACE)
 }
 
 /// Reads a call's arguments: `status` first, or options up to `--` or the
-/// first word that isn't one, then the command.
-pub fn parse(args: &[OsString]) -> Option<Call> {
+/// first word that isn't one, then the command. A run that names no class
+/// is `default`.
+pub fn parse(args: &[OsString], default: Class) -> Option<Call> {
     if args.first().is_some_and(|a| a == "status") {
         return Some(Call::Status);
     }
-    let number = |value: &OsString| -> Option<u64> {
-        let value = value.to_str()?;
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok()
-    };
     let mut wait = None;
+    let mut timeout = None;
     let mut nix_jobs = 1;
-    let mut class = Class::Ordinary;
+    let mut class = None;
     let mut rest = args;
     loop {
         match rest {
             [flag, value, more @ ..] if flag == "--wait" => {
-                wait = Some(number(value)?);
+                wait = Some(parse_u64(value)?);
+                rest = more;
+            }
+            [flag, value, more @ ..] if flag == "--timeout" => {
+                timeout = Some(parse_u64(value)?);
                 rest = more;
             }
             [flag, value, more @ ..] if flag == "--nix-jobs" => {
-                nix_jobs = number(value).filter(|&n| n >= 1)?;
+                nix_jobs = parse_u64(value).filter(|&n| n >= 1)?;
                 rest = more;
             }
-            [flag] if flag == "--wait" || flag == "--nix-jobs" => return None,
-            [flag, more @ ..] if flag == "--all" || flag == "--first" => {
-                let asked = if flag == "--all" {
-                    Class::All
-                } else {
-                    Class::First
-                };
-                if class != Class::Ordinary && class != asked {
+            [flag] if flag == "--wait" || flag == "--timeout" || flag == "--nix-jobs" => {
+                return None;
+            }
+            [flag, more @ ..] if class_flag(flag).is_some() => {
+                let asked = class_flag(flag)?;
+                if class.is_some_and(|c| c != asked) {
                     return None;
                 }
-                class = asked;
+                class = Some(asked);
                 rest = more;
             }
             [dashes, more @ ..] if dashes == "--" => {
@@ -154,12 +234,13 @@ pub fn parse(args: &[OsString]) -> Option<Call> {
     if rest.is_empty() {
         return None;
     }
-    Some(Call::Run {
+    Some(Call::Run(Run {
         wait,
-        class,
+        class: class.unwrap_or(default),
         nix_jobs,
+        timeout,
         command: rest.to_vec(),
-    })
+    }))
 }
 
 /// What a slot's command is given as NIX_CONFIG before the caller's own:
@@ -179,7 +260,8 @@ fn share(threads: u64, slots: u32) -> u64 {
 
 /// The whole call, after the config: its exit status.
 pub fn main(config: &Config, args: &[OsString]) -> u8 {
-    let Some(call) = parse(args) else {
+    let default = default_class(std::env::var_os(DEFAULT_CLASS).as_deref());
+    let Some(call) = parse(args, default) else {
         note!("{USAGE_LINE}");
         return USAGE;
     };
@@ -193,34 +275,39 @@ pub fn main(config: &Config, args: &[OsString]) -> u8 {
     let share = share(threads, config.slots);
     match call {
         Call::Status => status(config, share, threads),
-        Call::Run { command, .. } if in_slot(std::env::var_os(SLOT).as_deref()) => {
-            exec(&command[0], &command[1..])
+        Call::Run(run) if in_slot(std::env::var_os(SLOT).as_deref()) => {
+            exec(&run.command[0], &run.command[1..])
         }
-        Call::Run {
-            wait,
-            class: Class::All,
-            nix_jobs,
-            command,
-        } => take_all(config, threads, wait, nix_jobs, &command),
-        Call::Run {
-            wait,
-            class,
-            nix_jobs,
-            command,
-        } => take(config, share, class, wait, nix_jobs, &command),
+        Call::Run(mut run) => {
+            if run.timeout.is_none() {
+                run.timeout = default_timeout(std::env::var_os(TIMEOUT).as_deref());
+            }
+            if run.class == Class::All {
+                take_all(config, threads, &run)
+            } else {
+                take(config, share, &run)
+            }
+        }
     }
 }
 
-/// Which slots are free. Trying each lock is the one test that works in
-/// every PID namespace: /proc/locks may name a holder long gone.
+/// Which slots are free, and who holds each busy one. Trying each lock is
+/// the one test of busy that works in every PID namespace: /proc/locks may
+/// name a holder long gone, or one in another namespace as pid 0. So /proc
+/// only adds who holds a slot the lock says is busy, and the line says just
+/// `busy` where it can't tell (holder.rs).
 fn status(config: &Config, share: u64, threads: u64) -> u8 {
+    let proc = holder::Proc::new("/proc");
     let mut out = format!("{} slots of {share} threads (of {threads})\n", config.slots);
     for i in 1..=config.slots {
         let state = match File::open(config.slot(i)) {
-            Err(_) => "missing",
+            Err(_) => "missing".to_owned(),
             Ok(file) => match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => "free",
-                Err(_) => "busy",
+                Ok(()) => "free".to_owned(),
+                Err(_) => match proc.holder(&file) {
+                    Some(holder) => format!("busy ({holder})"),
+                    None => "busy".to_owned(),
+                },
             },
         };
         out.push_str(&format!("slot{i}: {state}\n"));
@@ -302,19 +389,12 @@ impl Clock {
 /// Takes the first free slot and runs the command in it, waiting in line
 /// for one while every slot is busy, while anyone is ahead, or while an
 /// `--all` run has the turn. The place goes once it has the slot.
-fn take(
-    config: &Config,
-    share: u64,
-    class: Class,
-    wait: Option<u64>,
-    nix_jobs: u64,
-    command: &[OsString],
-) -> u8 {
-    let place = match Place::take(&config.dir, class) {
+fn take(config: &Config, share: u64, asked: &Run) -> u8 {
+    let place = match Place::take(&config.dir, asked.class) {
         Ok(place) => place,
         Err(code) => return code,
     };
-    let mut clock = Clock::new(wait);
+    let mut clock = Clock::new(asked.wait);
     let mut said = false;
     let line = Waiting::start("heavy: a slot, in line (heavy status)");
     // Whether the last look found someone ahead, rather than no slot free.
@@ -341,12 +421,12 @@ fn take(
     match got {
         Err(code) => code,
         Ok(Some((i, slot))) => {
-            let code = run::run(config, &i.to_string(), share, nix_jobs, command);
+            let code = run::run(config, &i.to_string(), share, asked);
             drop(slot);
             code
         }
         Ok(None) => {
-            let waited = wait.unwrap_or(0);
+            let waited = asked.wait.unwrap_or(0);
             if behind.get() {
                 note!("heavy: others still ahead in line after {waited}s");
             } else {
@@ -364,17 +444,12 @@ fn take(
 /// starts, so the machine empties under the run instead of new arrivals
 /// taking each slot as it comes free. Holding the turn throughout also
 /// keeps two of these from waiting on each other's slots.
-fn take_all(
-    config: &Config,
-    threads: u64,
-    wait: Option<u64>,
-    nix_jobs: u64,
-    command: &[OsString],
-) -> u8 {
+fn take_all(config: &Config, threads: u64, asked: &Run) -> u8 {
     let place = match Place::take(&config.dir, Class::All) {
         Ok(place) => place,
         Err(code) => return code,
     };
+    let wait = asked.wait;
     let mut clock = Clock::new(wait);
     let mut said = false;
     let line = Waiting::start("heavy: all slots, in line (heavy status)");
@@ -416,7 +491,7 @@ fn take_all(
         }
     }
     drop(line);
-    let code = run::run(config, "all", threads, nix_jobs, command);
+    let code = run::run(config, "all", threads, asked);
     drop(held);
     drop(turn);
     code
@@ -488,84 +563,167 @@ mod tests {
         a.iter().map(OsString::from).collect()
     }
 
-    fn run(wait: Option<u64>, command: &[&str]) -> Option<Call> {
-        Some(Call::Run {
+    /// What `a` reads as with no class from the environment.
+    fn read(a: &[&str]) -> Option<Call> {
+        parse(&args(a), Class::Ordinary)
+    }
+
+    fn call(wait: Option<u64>, class: Class, command: &[&str]) -> Option<Call> {
+        Some(Call::Run(Run {
             wait,
-            class: Class::Ordinary,
+            class,
             nix_jobs: 1,
+            timeout: None,
             command: args(command),
-        })
+        }))
+    }
+
+    fn run(wait: Option<u64>, command: &[&str]) -> Option<Call> {
+        call(wait, Class::Ordinary, command)
     }
 
     fn run_all(wait: Option<u64>, command: &[&str]) -> Option<Call> {
-        Some(Call::Run {
-            wait,
-            class: Class::All,
-            nix_jobs: 1,
-            command: args(command),
-        })
+        call(wait, Class::All, command)
     }
 
     #[test]
     fn calls_read_as_the_usage_says() {
-        assert_eq!(parse(&args(&["status"])), Some(Call::Status));
+        assert_eq!(read(&["status"]), Some(Call::Status));
+        assert_eq!(read(&["--", "make", "-j"]), run(None, &["make", "-j"]));
+        assert_eq!(read(&["make"]), run(None, &["make"]));
         assert_eq!(
-            parse(&args(&["--", "make", "-j"])),
-            run(None, &["make", "-j"])
-        );
-        assert_eq!(parse(&args(&["make"])), run(None, &["make"]));
-        assert_eq!(
-            parse(&args(&["--wait", "600", "--", "true"])),
+            read(&["--wait", "600", "--", "true"]),
             run(Some(600), &["true"])
         );
+        assert_eq!(read(&["--wait", "0", "true"]), run(Some(0), &["true"]));
         assert_eq!(
-            parse(&args(&["--wait", "0", "true"])),
-            run(Some(0), &["true"])
-        );
-        assert_eq!(
-            parse(&args(&["--wait", "1", "--wait", "2", "--", "x"])),
+            read(&["--wait", "1", "--wait", "2", "--", "x"]),
             run(Some(2), &["x"])
         );
         // After `--`, everything is the command's, `status` and `--wait` too.
-        assert_eq!(parse(&args(&["--", "status"])), run(None, &["status"]));
+        assert_eq!(read(&["--", "status"]), run(None, &["status"]));
+        assert_eq!(read(&["--", "--wait", "1"]), run(None, &["--wait", "1"]));
+        assert_eq!(read(&["--", "--", "x"]), run(None, &["--", "x"]));
+        assert_eq!(read(&["--all", "--", "x"]), run_all(None, &["x"]));
         assert_eq!(
-            parse(&args(&["--", "--wait", "1"])),
-            run(None, &["--wait", "1"])
-        );
-        assert_eq!(parse(&args(&["--", "--", "x"])), run(None, &["--", "x"]));
-        assert_eq!(parse(&args(&["--all", "--", "x"])), run_all(None, &["x"]));
-        assert_eq!(
-            parse(&args(&["--wait", "5", "--all", "x"])),
+            read(&["--wait", "5", "--all", "x"]),
             run_all(Some(5), &["x"])
         );
         assert_eq!(
-            parse(&args(&["--all", "--wait", "5", "--", "x"])),
+            read(&["--all", "--wait", "5", "--", "x"]),
             run_all(Some(5), &["x"])
         );
-        assert_eq!(parse(&args(&["--", "--all"])), run(None, &["--all"]));
+        assert_eq!(read(&["--", "--all"]), run(None, &["--all"]));
         assert_eq!(
-            parse(&args(&["--first", "--wait", "5", "--", "x"])),
-            Some(Call::Run {
-                wait: Some(5),
-                class: Class::First,
-                nix_jobs: 1,
-                command: args(&["x"]),
-            })
+            read(&["--first", "--wait", "5", "--", "x"]),
+            call(Some(5), Class::First, &["x"])
         );
-        assert_eq!(parse(&args(&["--", "--first"])), run(None, &["--first"]));
+        assert_eq!(read(&["--", "--first"]), run(None, &["--first"]));
         assert_eq!(
-            parse(&args(&["--nix-jobs", "3", "--wait", "5", "--", "x"])),
-            Some(Call::Run {
+            read(&["--gate", "--wait", "5", "--", "x"]),
+            call(Some(5), Class::Gate, &["x"])
+        );
+        assert_eq!(
+            read(&["--gate", "--gate", "x"]),
+            call(None, Class::Gate, &["x"])
+        );
+        assert_eq!(read(&["--", "--gate"]), run(None, &["--gate"]));
+        assert_eq!(
+            read(&["--nix-jobs", "3", "--wait", "5", "--", "x"]),
+            Some(Call::Run(Run {
                 wait: Some(5),
                 class: Class::Ordinary,
                 nix_jobs: 3,
+                timeout: None,
                 command: args(&["x"]),
-            })
+            }))
         );
         assert_eq!(
-            parse(&args(&["--", "--nix-jobs", "3"])),
+            read(&["--", "--nix-jobs", "3"]),
             run(None, &["--nix-jobs", "3"])
         );
+    }
+
+    #[test]
+    fn a_timeout_is_read_and_its_ceiling_overrides_the_configs() {
+        for (asked, timeout) in [
+            (&["--timeout", "90"][..], Some(90)),
+            (&["--timeout", "0"], Some(0)),
+        ] {
+            assert_eq!(
+                read(&[asked, &["--all", "--", "x"]].concat()),
+                Some(Call::Run(Run {
+                    wait: None,
+                    class: Class::All,
+                    nix_jobs: 1,
+                    timeout,
+                    command: args(&["x"]),
+                })),
+                "{asked:?}"
+            );
+        }
+        assert_eq!(
+            read(&["--", "--timeout", "1"]),
+            run(None, &["--timeout", "1"])
+        );
+        // The flag's, then the config's; 0 from either is no limit.
+        assert_eq!(ceiling(None, None), None);
+        assert_eq!(ceiling(None, Some(3600)), Some(3600));
+        assert_eq!(ceiling(None, Some(0)), None);
+        assert_eq!(ceiling(Some(90), Some(3600)), Some(90));
+        assert_eq!(ceiling(Some(0), Some(3600)), None);
+        assert_eq!(ceiling(Some(90), None), Some(90));
+
+        assert_eq!(default_timeout(Some(OsStr::new("0"))), Some(0));
+        assert_eq!(default_timeout(Some(OsStr::new("90"))), Some(90));
+        for bad in [None, Some(""), Some("-1"), Some("1m"), Some("+5")] {
+            assert_eq!(default_timeout(bad.map(OsStr::new)), None, "{bad:?}");
+        }
+
+        assert_eq!(grace_or_default(Some(OsStr::new("3"))), 3);
+        assert_eq!(grace_or_default(Some(OsStr::new("0"))), 0);
+        for bad in [None, Some(""), Some("bad"), Some("-1")] {
+            assert_eq!(
+                grace_or_default(bad.map(OsStr::new)),
+                DEFAULT_GRACE,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_class_is_gate_or_ordinary_and_a_flag_wins() {
+        let gate = default_class(Some(OsStr::new("gate")));
+        assert_eq!(gate, Class::Gate);
+        // Nothing else it says goes ahead of ordinary, so it can't put a run
+        // ahead of --first or --all.
+        for other in [
+            None,
+            Some(""),
+            Some("all"),
+            Some("first"),
+            Some("Gate"),
+            Some("gate "),
+        ] {
+            assert_eq!(
+                default_class(other.map(OsStr::new)),
+                Class::Ordinary,
+                "{other:?}"
+            );
+        }
+        assert_eq!(parse(&args(&["x"]), gate), call(None, Class::Gate, &["x"]));
+        for (flag, class) in [
+            ("--all", Class::All),
+            ("--first", Class::First),
+            ("--gate", Class::Gate),
+        ] {
+            assert_eq!(
+                parse(&args(&[flag, "x"]), gate),
+                call(None, class, &["x"]),
+                "{flag}"
+            );
+        }
+        assert_eq!(parse(&args(&["status"]), gate), Some(Call::Status));
     }
 
     #[test]
@@ -591,17 +749,27 @@ mod tests {
             &["--wait", "-1", "--", "x"],
             &["--wait", "1s", "--", "x"],
             &["--wait", "+1", "--", "x"],
+            &["--timeout"],
+            &["--timeout", "5"],
+            &["--timeout", "", "--", "x"],
+            &["--timeout", "-1", "--", "x"],
+            &["--timeout", "1m", "--", "x"],
             &["--all"],
             &["--all", "--"],
             &["--first"],
+            &["--gate"],
             &["--first", "--all", "x"],
             &["--all", "--first", "x"],
+            &["--gate", "--first", "x"],
+            &["--first", "--gate", "x"],
+            &["--gate", "--all", "x"],
+            &["--all", "--gate", "x"],
             &["--nix-jobs"],
             &["--nix-jobs", "0", "--", "x"],
             &["--nix-jobs", "x", "--", "x"],
             &["--nix-jobs", "3"],
         ] {
-            assert_eq!(parse(&args(bad)), None, "{bad:?}");
+            assert_eq!(read(bad), None, "{bad:?}");
         }
     }
 

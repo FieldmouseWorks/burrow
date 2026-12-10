@@ -954,6 +954,36 @@ fn a_daemon_disconnect_does_not_hold_back_an_input_or_poison_failed_trees() {
 }
 
 #[test]
+fn a_build_heavy_stopped_at_its_ceiling_is_interrupted_not_main_broken() {
+    let mut m = machine();
+    m.cfg.heavy = Some(crate::testing::bin().join("heavy"));
+    m.upstream("burrow", &sha('e'));
+    fs::write(m.home("heavy-times-out"), "").unwrap();
+    assert_eq!(go(&m), 1);
+    assert_eq!(
+        said(&m),
+        (
+            "failed".into(),
+            "heavy stopped the build at its slot's time limit".into()
+        )
+    );
+    // Nothing remembered against the tree, no input held back, no fix job.
+    assert!(!m.cfg.state.join("failed-trees").exists());
+    assert!(!m.cfg.state.join("jobs/build-inputs").exists());
+    assert!(!m.cfg.state.join("jobs/build-main").exists());
+    // Next run, with the slot's time back, deploys burrow.
+    fs::remove_file(m.home("heavy-times-out")).unwrap();
+    assert_eq!(go(&m), 0);
+    assert_eq!(
+        said(&m),
+        (
+            "ok".into(),
+            "live and confirmed: burrow bbbbbbb -> eeeeeee".into()
+        )
+    );
+}
+
+#[test]
 fn a_combined_failure_with_one_bad_input_is_memoized_for_later_runs() {
     let m = machine();
     // Inputs are tried in sorted order: burrow (tested first) fails to build,
