@@ -145,7 +145,9 @@ fn word(s: &str) -> bool {
     !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('@')
 }
 
-fn engine_syntax(name: &str) -> Result<(), String> {
+/// An engine name's one rule: plugin syntax, and not retired. The door's
+/// and read path's route checks and the runtime resolver all ask it.
+pub(crate) fn engine_syntax(name: &str) -> Result<(), String> {
     if valid_engine_name(name) && !retired_engine(name) {
         Ok(())
     } else {
@@ -313,7 +315,7 @@ pub(crate) fn plugin_models_for(
 
 /// Validate `(model, effort)` for `engine` against `offers` and any per-model
 /// effort catalog in `plugin_models`, matching `conary-plugin`'s
-/// `Offers::allows` and `burrow-proj`'s `resolve_model_effort`.
+/// `Offers::allows` as [`crate::resolve::settle`] holds a choice to it.
 pub(crate) fn validate_choice_against(
     engine: &str,
     model: Option<&str>,

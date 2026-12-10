@@ -46,4 +46,6 @@ pub mod units;
 mod wire;
 
 #[cfg(test)]
+mod resolve_parity_tests;
+#[cfg(test)]
 mod tests;

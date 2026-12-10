@@ -1,37 +1,13 @@
 use super::*;
 use burrow_settings::meter::{FRESH, Window};
-use burrow_settings::roles::{Hop, Offer};
-use std::collections::BTreeSet;
+use burrow_settings::resolve::parity::{self, CASES, ENGINES};
+use burrow_settings::roles::{Hop, Offer, Route};
 use std::path::PathBuf;
 
-#[derive(Default)]
-struct StubMeters {
-    short_100: BTreeSet<String>,
-    short_threshold: BTreeSet<String>,
-    room: BTreeSet<String>,
-    configured: BTreeSet<String>,
-}
-
-impl Meters for StubMeters {
-    fn short(&self, engine: &str, pct: f64) -> bool {
-        if pct >= 100.0 {
-            self.short_100.contains(engine)
-        } else {
-            self.short_100.contains(engine) || self.short_threshold.contains(engine)
-        }
-    }
-
-    fn room(&self, engine: &str) -> bool {
-        self.room.contains(engine)
-    }
-
-    fn configured(&self, engine: &str) -> bool {
-        self.configured.contains(engine)
-    }
-}
-
-fn route(first: &str, hops: &[(f64, &str)]) -> Route {
-    Route {
+/// Settings where every role takes ROUTE, and its engines offer nothing of
+/// their own: each runs at its own model and effort.
+fn routed(first: &str, hops: &[(f64, &str)]) -> InForce {
+    let route = Route {
         engine: first.to_owned(),
         over: hops
             .iter()
@@ -40,7 +16,34 @@ fn route(first: &str, hops: &[(f64, &str)]) -> Route {
                 engine: (*engine).to_owned(),
             })
             .collect(),
+    };
+    InForce {
+        offers: route
+            .engines()
+            .map(|e| (e.to_owned(), Offer::default()))
+            .collect(),
+        roles: BTreeMap::from([("*".into(), route)]),
+        models: BTreeMap::new(),
+        plugin_models: BTreeMap::new(),
+        removed_fallbacks: BTreeMap::new(),
     }
+}
+
+/// The engine a look starts on, and moves on to after the engines in TRIED
+/// refused it, by the live meters.
+fn on(in_force: &InForce, live: &LiveMeters<'_>, tried: &[String]) -> Option<String> {
+    let units: BTreeMap<String, ()> = live.engines.keys().map(|e| (e.clone(), ())).collect();
+    pick(
+        in_force,
+        "review",
+        "acme/widget",
+        tried,
+        live,
+        live.engines,
+        &units,
+    )
+    .unwrap()
+    .map(|r| r.engine)
 }
 
 fn write_meter(
@@ -78,69 +81,87 @@ fn dummy_engine(name: &str) -> EngineConfig {
     }
 }
 
+/// Every case the one resolver's table holds, through the look's own entry
+/// point: the reviewer takes no pin.
 #[test]
-fn pick_initial_matches_proactive_route_precedence() {
-    let r = route("antigravity", &[(95.0, "claude"), (90.0, "custom")]);
-
-    // Primary not short -> stays on primary even when fallback has room.
-    let mut m = StubMeters::default();
-    m.configured.extend(["antigravity".into(), "claude".into()]);
-    m.room.insert("claude".into());
-    assert_eq!(pick_initial(&r, &m), "antigravity");
-
-    // Primary short at 95%, claude configured and has room -> moves to claude.
-    m.short_threshold.insert("antigravity".into());
-    assert_eq!(pick_initial(&r, &m), "claude");
-
-    // Fallback with no room is never chosen proactively when primary is <100%.
-    m.room.remove("claude");
-    assert_eq!(pick_initial(&r, &m), "antigravity");
-
-    // Unconfigured fallback with room is skipped in favor of next configured hop with room.
-    m.room.insert("claude".into());
-    m.configured.remove("claude");
-    m.configured.insert("custom".into());
-    m.room.insert("custom".into());
-    assert_eq!(pick_initial(&r, &m), "custom");
-
-    // Primary 100%-full, fallback room + short at threshold -> pass 2 picks fallback.
-    let mut m2 = StubMeters::default();
-    m2.configured
-        .extend(["antigravity".into(), "claude".into()]);
-    m2.short_100.insert("antigravity".into());
-    m2.room.insert("claude".into());
-    m2.short_threshold.insert("claude".into());
-    assert_eq!(pick_initial(&r, &m2), "claude");
+fn a_look_resolves_every_parity_case_as_the_one_resolver_does() {
+    let engines: BTreeMap<String, EngineConfig> = ENGINES
+        .iter()
+        .map(|e| ((*e).to_owned(), dummy_engine(e)))
+        .collect();
+    let units: BTreeMap<String, ()> = ENGINES.iter().map(|e| ((*e).to_owned(), ())).collect();
+    let mut ran = 0;
+    for case in CASES.iter().filter(|c| c.pin.is_none()) {
+        let dir = tempfile::tempdir().unwrap();
+        let in_force = parity::config(dir.path(), case.lines).roles().unwrap();
+        let repo = case.repo.unwrap_or("other/repo");
+        let got = pick(
+            &in_force,
+            case.role,
+            repo,
+            &[],
+            &case.holds,
+            &engines,
+            &units,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name))
+        .unwrap();
+        assert_eq!(
+            (
+                got.engine.as_str(),
+                got.model.as_deref(),
+                got.effort.as_deref()
+            ),
+            (case.engine, case.model, case.effort),
+            "{}",
+            case.name
+        );
+        assert_eq!(got.config, dummy_engine(case.engine), "{}", case.name);
+        ran += 1;
+    }
+    assert!(ran >= 15, "{ran}");
 }
 
+/// A look refused for usage moves on by its own order
+/// (`burrow_settings::resolve`'s tests hold it, burrow#2025), and gives up
+/// once nothing it hasn't tried may take it.
 #[test]
-fn pick_fallback_skips_tried_and_allows_unmetered_configured_hop() {
-    let r = route("antigravity", &[(95.0, "claude"), (90.0, "custom")]);
-    let mut m = StubMeters::default();
-    m.configured.extend(["antigravity".into(), "claude".into()]);
-    m.short_100.insert("antigravity".into());
-
-    // After antigravity refuses for usage and claude is unmetered (room=false,
-    // short_100=false), pass 3 still picks configured claude as fallback.
+fn a_refused_look_moves_on_and_gives_up_when_nothing_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engines = BTreeMap::from([
+        ("engine-a".into(), dummy_engine("engine-a")),
+        ("engine-b".into(), dummy_engine("engine-b")),
+    ]);
+    let holds = BTreeMap::new();
+    let refusals = Refusals::default();
+    let live = LiveMeters {
+        meters: Some(tmp.path()),
+        holds: &holds,
+        refusals: &refusals,
+        engines: &engines,
+        has_unit: &|_| true,
+        now: 10_000,
+    };
+    let r = routed("engine-a", &[(95.0, "engine-b")]);
+    refusals.record("engine-a", 9_990);
+    // No reading of the next engine: a refused look still moves onto it.
     assert_eq!(
-        pick_fallback(&r, &m, &["antigravity".into()]),
-        Some("claude")
+        on(&r, &live, &["engine-a".into()]).as_deref(),
+        Some("engine-b")
     );
-
-    // Once claude is also tried or exhausted, returns None.
+    // Both tried: nothing left.
     assert_eq!(
-        pick_fallback(&r, &m, &["antigravity".into(), "claude".into()]),
+        on(&r, &live, &["engine-a".into(), "engine-b".into()]),
         None
     );
-
-    // If claude is held/100%-full and custom is configured with room -> picks custom.
-    m.short_100.insert("claude".into());
-    m.configured.insert("custom".into());
-    m.room.insert("custom".into());
-    assert_eq!(
-        pick_fallback(&r, &m, &["antigravity".into()]),
-        Some("custom")
-    );
+    // An engine the reviewer has no look unit for is never moved onto.
+    let no_unit = LiveMeters {
+        has_unit: &|e| e != "engine-b",
+        ..live
+    };
+    assert_eq!(on(&r, &no_unit, &["engine-a".into()]), None);
+    // Starting, the first engine runs, held or not: its look fails there.
+    assert_eq!(on(&r, &no_unit, &[]).as_deref(), Some("engine-a"));
 }
 
 #[test]
@@ -159,7 +180,7 @@ fn live_meters_honor_fresh_stale_holds_legacy_and_local_refusal_recovery() {
     write_meter(&meters_dir, "claude", 10.0, false, 9900.0, 9910.0);
 
     let refusals = Refusals::default();
-    let r = route("antigravity", &[(95.0, "claude")]);
+    let r = routed("antigravity", &[(95.0, "claude")]);
 
     let holds = read_holds(Some(&holds_dir));
     let live = LiveMeters {
@@ -170,7 +191,7 @@ fn live_meters_honor_fresh_stale_holds_legacy_and_local_refusal_recovery() {
         has_unit: &|_| true,
         now,
     };
-    assert_eq!(pick_initial(&r, &live), "claude");
+    assert_eq!(on(&r, &live, &[]).unwrap(), "claude");
 
     // Stale fallback meter (> FRESH) proves no room -> stays on primary if primary < 100.
     write_meter(
@@ -189,7 +210,7 @@ fn live_meters_honor_fresh_stale_holds_legacy_and_local_refusal_recovery() {
         has_unit: &|_| true,
         now,
     };
-    assert_eq!(pick_initial(&r, &live_stale), "antigravity");
+    assert_eq!(on(&r, &live_stale, &[]).unwrap(), "antigravity");
 
     // Refresh claude meter, then add non-owner hold older than requested_at -> meter recovers it.
     write_meter(&meters_dir, "antigravity", 10.0, false, 9900.0, 9910.0);
@@ -226,7 +247,7 @@ fn live_meters_honor_fresh_stale_holds_legacy_and_local_refusal_recovery() {
         now,
     };
     assert!(live_owner.short("antigravity", 100.0));
-    assert_eq!(pick_initial(&r, &live_owner), "claude");
+    assert_eq!(on(&r, &live_owner, &[]).unwrap(), "claude");
 
     // Global owner mirror in legacy `.usage.json` holds every engine.
     fs::remove_file(holds_dir.join(HOLDS_FILE)).unwrap();
@@ -260,7 +281,7 @@ fn live_meters_honor_fresh_stale_holds_legacy_and_local_refusal_recovery() {
 }
 
 #[test]
-fn resolve_for_engine_allows_model_null_and_rejects_effort_without_model() {
+fn a_look_allows_model_null_and_rejects_effort_without_model() {
     let engines = BTreeMap::from([("claude".into(), dummy_engine("claude"))]);
     let units = BTreeMap::from([("claude".into(), ())]);
 
@@ -291,27 +312,48 @@ fn resolve_for_engine_allows_model_null_and_rejects_effort_without_model() {
     };
 
     // (None, None) -> allowed with empty offers.
-    let resolved = resolve_for_engine(
-        &make_in_force(None, None),
-        "review",
-        "acme/widget",
-        "claude",
-        &engines,
-        &units,
-    )
-    .unwrap();
+    let look = |in_force: &InForce| {
+        pick(
+            in_force,
+            "review",
+            "acme/widget",
+            &[],
+            &burrow_settings::resolve::Unmetered,
+            &engines,
+            &units,
+        )
+        .map(Option::unwrap)
+    };
+    let resolved = look(&make_in_force(None, None)).unwrap();
     assert_eq!(resolved.model, None);
     assert_eq!(resolved.effort, None);
 
     // (None, Some("high")) without unambiguous single plugin model -> rejected.
-    let err = resolve_for_engine(
-        &make_in_force(None, Some("high")),
+    let err = look(&make_in_force(None, Some("high"))).unwrap_err();
+    assert!(err.contains("requires a model"), "{err}");
+
+    // No surface or no look unit for the engine the route names: refused,
+    // never run elsewhere.
+    let err = pick(
+        &make_in_force(None, None),
         "review",
         "acme/widget",
-        "claude",
-        &engines,
+        &[],
+        &burrow_settings::resolve::Unmetered,
+        &BTreeMap::new(),
         &units,
     )
     .unwrap_err();
-    assert!(err.contains("requires a model"), "{err}");
+    assert!(err.contains("no configured engine surface"), "{err}");
+    let err = pick(
+        &make_in_force(None, None),
+        "review",
+        "acme/widget",
+        &[],
+        &burrow_settings::resolve::Unmetered,
+        &engines,
+        &BTreeMap::<String, ()>::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("no look unit manager"), "{err}");
 }

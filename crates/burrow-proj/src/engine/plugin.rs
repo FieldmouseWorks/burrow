@@ -289,36 +289,6 @@ fn parse_describe(engine: &str, stdout: &[u8]) -> Result<Described, String> {
     })
 }
 
-/// Resolve the effective `(model, effort)` against negotiated `offers`,
-/// enforcing `conary-plugin v5`'s `Offers::allows` invariant.
-fn resolve_model_effort(
-    engine: &str,
-    offers: &Offers,
-    choice: &Choice,
-) -> Result<(Option<String>, Option<String>), String> {
-    match (choice.model.as_deref(), choice.effort.as_deref()) {
-        (None, None) => Ok((None, None)),
-        (Some(m), e) => {
-            if !offers.allows(Some(m), e) {
-                return Err(format!(
-                    "{engine} plugin does not offer model {m:?}{}",
-                    e.map_or(String::new(), |ef| format!(" with effort {ef:?}"))
-                ));
-            }
-            Ok((Some(m.to_owned()), e.map(str::to_owned)))
-        }
-        (None, Some(e)) => {
-            if offers.models.len() == 1 && offers.allows(Some(&offers.models[0].id), Some(e)) {
-                Ok((Some(offers.models[0].id.clone()), Some(e.to_owned())))
-            } else {
-                Err(format!(
-                    "{engine} plugin requires a model to select effort {e:?}"
-                ))
-            }
-        }
-    }
-}
-
 /// Start one `conary-plugin v5` (`job`) run for `job` turn `n`: on the host,
 /// or, given its sandbox (`agent`), inside that sandbox ([`launch`]).
 #[allow(clippy::too_many_arguments)]
@@ -413,8 +383,12 @@ pub fn spawn_with_budget(
                 max_output_tokens: None,
             });
     }
-    let (model, effort) =
-        resolve_model_effort(&choice.engine, &described.negotiated.offers, choice)?;
+    let (model, effort) = burrow_settings::resolve::settle(
+        &choice.engine,
+        choice.model.as_deref(),
+        choice.effort.as_deref(),
+        &described.negotiated.offers,
+    )?;
 
     let prompt_text = String::from_utf8_lossy(
         &crate::state_reads::bytes(prompt_path)

@@ -408,11 +408,6 @@ impl Config {
         Ok(self.role_view()?.in_force)
     }
 
-    /// The engine ROLE in REPO's route starts on: the closest role key's.
-    pub fn engine(&self, role: &str, repo: Option<&str>) -> Result<String, String> {
-        crate::engine::parse_engine(&self.role_settings()?.route(role, repo).engine)
-    }
-
     /// Resolve the executable path and optional sandbox-approved capability
     /// list for `engine`. Live plugins installed through the settings door are
     /// re-verified against their pinned SHA-256 on every start.
@@ -764,16 +759,19 @@ pub(crate) mod tests {
     fn the_closest_role_key_picks_the_engine() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg: Config = serde_json::from_value(example()).unwrap();
-        assert_eq!(cfg.engine("routine", None).unwrap(), "claude");
-        assert_eq!(cfg.engine("planner", None).unwrap(), "claude");
+        let engine = |cfg: &Config, role, repo| {
+            crate::engine::resolve(cfg, role, repo, None, false).map(|c| c.engine)
+        };
+        assert_eq!(engine(&cfg, "routine", None).unwrap(), "claude");
+        assert_eq!(engine(&cfg, "planner", None).unwrap(), "claude");
         set(&mut cfg, dir.path(), &["role work@Sam/Code claude"]);
-        assert_eq!(cfg.engine("work", Some("sAM/cODE")).unwrap(), "claude");
+        assert_eq!(engine(&cfg, "work", Some("sAM/cODE")).unwrap(), "claude");
         // A hand edit naming an engine the machine doesn't run fails the turn.
         let overlay = &cfg.settings.as_ref().unwrap().roles_file();
         let mut edited: Value = serde_json::from_slice(&std::fs::read(overlay).unwrap()).unwrap();
         edited["routing"]["roles"]["work@sam/code"] = json!({"engine": "codex"});
         std::fs::write(overlay, edited.to_string()).unwrap();
-        assert!(cfg.engine("work", Some("sam/code")).is_err());
+        assert!(engine(&cfg, "work", Some("sam/code")).is_err());
     }
 
     // The module's config reads whole; a field the binary doesn't know, or

@@ -167,71 +167,19 @@ impl Looks {
 
 impl Looks {
     /// Resolve the live engine, model, effort, and configured engine surface
-    /// for judging `repo`, verifying that the live settings route, optional
-    /// request choice, and configured surfaces agree.
+    /// for judging `repo` ([`crate::look_resolve`]).
     pub(crate) fn resolve(
         &self,
         repo: &str,
         request: &Request,
-    ) -> Result<(String, String, Option<String>, crate::EngineConfig), String> {
-        let in_force = self.cfg.settings.role_view()?.in_force;
-        let engine = in_force.route(&self.cfg.role, Some(repo)).engine.clone();
-        let engine_cfg = self.cfg.engines.get(&engine).cloned().ok_or_else(|| {
-            let have: Vec<&str> = self.cfg.engines.keys().map(String::as_str).collect();
-            format!(
-                "the {} role for {repo} routes to {engine}, which has no configured judge engine surface (configured: {})",
-                self.cfg.role,
-                if have.is_empty() {
-                    "none".to_owned()
-                } else {
-                    have.join(", ")
-                }
-            )
-        })?;
-        let offer = in_force.offers.get(&engine).cloned().unwrap_or_default();
-        let tuning = in_force.tuning(&self.cfg.role, Some(repo), &engine);
-        let choice = request.execution.as_ref().and_then(|e| e.choice.as_ref());
-        if let Some(c) = choice
-            && c.engine != engine
-        {
-            return Err(format!(
-                "the flow chose engine {}, while the {} role for {repo} routes to {engine}",
-                c.engine, self.cfg.role
-            ));
-        }
-        let model = choice
-            .and_then(|c| c.model.clone())
-            .or(tuning.model)
-            .ok_or("the flow chose no model and live settings name none")?;
-        let effort = match choice {
-            Some(c) => c.effort.clone(),
-            None => tuning.effort,
-        };
-        if !offer.models.contains(&model) {
-            return Err(format!("{engine} doesn't offer model {model}"));
-        }
-        if let Some(e) = &effort
-            && !offer.efforts.contains(e)
-        {
-            return Err(format!("{engine} doesn't offer effort {e}"));
-        }
-        if let Some(neg) = &request.negotiated {
-            if neg.by.engine != engine {
-                return Err(format!(
-                    "negotiated engine {} disagrees with live route {engine}",
-                    neg.by.engine
-                ));
-            }
-            if !neg.offers.allows(Some(&model), effort.as_deref()) {
-                return Err(format!(
-                    "negotiated offers for {engine} do not allow model {model}{}",
-                    effort
-                        .as_deref()
-                        .map_or(String::new(), |e| format!(" at effort {e}"))
-                ));
-            }
-        }
-        Ok((engine, model, effort, engine_cfg))
+    ) -> Result<crate::look_resolve::Choice, String> {
+        crate::look_resolve::resolve(
+            &self.cfg.settings.role_view()?.in_force,
+            &self.cfg.role,
+            repo,
+            request,
+            &self.cfg.engines,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

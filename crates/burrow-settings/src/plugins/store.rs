@@ -891,7 +891,7 @@ pub(crate) fn enrich_schema(picker: &PickerData) -> Value {
             variant["x-sha256"] = json!(sha256);
         }
         // Preserve per-model effort pairs for installed plugins so JSON Schema
-        // rejects cross-model effort combinations that `resolve_model_effort`
+        // rejects cross-model effort combinations that `resolve::settle`
         // would refuse at turn start.
         if eng.installed {
             let null_or_enum = |items: &[String]| {

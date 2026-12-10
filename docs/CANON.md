@@ -102,7 +102,7 @@ what depends on it).
 | S3 | `burrow-agent` | `burrow-agent` | microVM sandboxes, admitted through heavy |
 | S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic` | one owner for one provider's plugin, host guard and usage reset |
 | S3 | `burrow-engine-antigravity` | `burrow-engine-antigravity` | the second engine; one shared environment-scrub list |
-| S4 | `burrow-settings` | `burrow-settings` | the pipeline level, one overlay, grants, the engines door; the example plugin as its test fixture |
+| S4 | `burrow-settings` | `burrow-settings` | the pipeline level, one overlay, grants, the engines door, the one route and offer resolver; the example plugin as its test fixture |
 | S4 | `burrow-conary` | `burrow-conary` | the Conary glue in one crate: landing record and events file, flow files, ledger paths (read from Conary's exported list, never a copy) |
 | S4 | `burrow-github` | `burrow-github` | one client outside the control plane, with timeouts and output caps |
 | S4 | `burrow-probe` | `burrow-probe` | the read-only diagnostic door |
@@ -143,6 +143,7 @@ Conary keeps its six crates (`cn`, `conary-core`, `conary-flow`,
 | Durable writes and locks | Conary's whole-file write; `burrow-process`'s synced write and bounded flock | every helper that renames without syncing, every sleep-and-retry lock |
 | HTTP and environment scrub | one client per side, one scrub list | hand-rolled HTTP clients; divergent scrub lists |
 | Bare git mirrors | `burrow-producer`'s `mirror`: flocked per repo across processes, made whole or not at all, a bounded fetch, refs held by leases and the rest expired; its `mirror_owner` test holds every other crate to it | the separate copies in proof, judge, the reviewer and upkeep (gone, burrow#1606) |
+| Role routing and offer settling | `burrow-settings`'s `resolve`: the route and tuning by role key, a pin and a removed plugin's fallback, the order along a route by the caller's holds and meters, and `settle` against an offer (Conary's `Offers::allows`); its parity table (`resolve::parity`) holds proj, the reviewer, the judge and the flow's choice to it | proj's own route picker and offer check, the reviewer's `pick_initial`/`pick_fallback`, the judge's flat offer check (gone); the producer's `jobs::offered` and `Offer::refuses` (burrow#2027); the reviewer's own reader of proj's hold store (burrow#2026) |
 | Resource admission | S3: one machine-wide count of slots and evaluations | the gate's own memory sizing; unslotted toplevel, judge, repack, advisory and Renovate work |
 | Ledger layout | Conary's reader, socket and `cn` | a second list of Conary's directories |
 | Pause and stop | S4's level plus per-repo pause; the flow's pause file rendered from them | a hold file outside the flake; stopping units by hand as a way to pause; a second independent pause |

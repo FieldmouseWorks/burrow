@@ -14,6 +14,7 @@ mod set;
 pub use live::{path_exists, publish, receipt_key};
 pub mod plugins;
 pub mod registry;
+pub mod resolve;
 pub mod roles;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};

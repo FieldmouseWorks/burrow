@@ -1,9 +1,12 @@
-//! Role routing, per-engine meter/hold inspection, local usage-refusal
-//! memory, and tuning resolution for `burrow-reviewer`.
+//! Per-engine meter/hold inspection and local usage-refusal memory for
+//! `burrow-reviewer`: what its looks read of each engine's usage. Where a
+//! look runs, and its model and effort, are the one resolver's
+//! ([`burrow_settings::resolve`]).
 
 use crate::reviewer::config::{Config, EngineConfig};
 use burrow_settings::meter::Snapshot;
-use burrow_settings::roles::{InForce, Route};
+use burrow_settings::resolve::{self, HoldState, ResolveInput, settle};
+use burrow_settings::roles::InForce;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -122,16 +125,6 @@ fn read_holds(dir: Option<&Path>) -> BTreeMap<String, HoldRecord> {
     }
 }
 
-/// Abstract per-engine meter/availability queries for deterministic routing tests.
-pub trait Meters {
-    /// Proven short at `pct` (active hold or fresh meter reading >= `pct`).
-    fn short(&self, engine: &str, pct: f64) -> bool;
-    /// Proven room for a look now (unheld and fresh meter reports room).
-    fn room(&self, engine: &str) -> bool;
-    /// Whether this reviewer instance has both an engine surface and unit manager.
-    fn configured(&self, engine: &str) -> bool;
-}
-
 /// Live meter/hold view combining `burrow-usage-reset` meters, `burrow-proj`
 /// hold files, and in-memory refusal holds.
 pub struct LiveMeters<'a> {
@@ -174,7 +167,9 @@ impl LiveMeters<'_> {
     }
 }
 
-impl Meters for LiveMeters<'_> {
+/// A look moves along its route only onto an engine this reviewer has both
+/// an engine surface and a look unit manager for.
+impl HoldState for LiveMeters<'_> {
     fn short(&self, engine: &str, pct: f64) -> bool {
         if self.held(engine) {
             return true;
@@ -189,106 +184,91 @@ impl Meters for LiveMeters<'_> {
         self.reading(engine).is_some_and(|m| m.room())
     }
 
-    fn configured(&self, engine: &str) -> bool {
+    fn runs_here(&self, engine: &str) -> bool {
         self.engines.contains_key(engine) && (self.has_unit)(engine)
     }
 }
 
-fn chain_entries(route: &Route) -> Vec<(&str, Option<f64>)> {
-    std::iter::once(route.engine.as_str())
-        .chain(route.over.iter().map(|h| h.engine.as_str()))
-        .zip(route.over.iter().map(|h| Some(h.pct)).chain([None]))
-        .collect()
-}
-
-/// Select the initial engine along `route`, matching `burrow-proj`'s route
-/// precedence:
-/// 1. First hop not short at its own threshold that can run (primary without a
-///    100%-short/hold block; fallbacks requiring configured surface + proven room);
-/// 2. Else first hop that can run at all;
-/// 3. Else the primary engine `route.engine`.
-pub fn pick_initial<'a>(route: &'a Route, meters: &impl Meters) -> &'a str {
-    let chain = chain_entries(route);
-    let runs = |i: usize, e: &str| {
-        if i == 0 {
-            !meters.short(e, 100.0)
-        } else {
-            meters.configured(e) && meters.room(e)
-        }
-    };
-    let under = |e: &str, pct: Option<f64>| pct.is_none_or(|p| !meters.short(e, p));
-    chain
-        .iter()
-        .enumerate()
-        .find(|(i, (e, pct))| runs(*i, e) && under(e, *pct))
-        .or_else(|| chain.iter().enumerate().find(|(i, (e, _))| runs(*i, e)))
-        .map_or(route.engine.as_str(), |(_, (e, _))| *e)
-}
-
-/// Select the next fallback engine along `route` after an attempted engine
-/// exited with usage refusal (`EXIT_REFUSED_USAGE`). Skips `tried` and
-/// unconfigured engines, preferring engines with proven room and under their
-/// threshold, then proven room, then unheld/unexhausted configured fallbacks.
-pub fn pick_fallback<'a>(
-    route: &'a Route,
-    meters: &impl Meters,
-    tried: &[String],
-) -> Option<&'a str> {
-    let candidates: Vec<(&'a str, Option<f64>)> = chain_entries(route)
-        .into_iter()
-        .filter(|(e, _)| !tried.iter().any(|t| t == e) && meters.configured(e))
-        .collect();
-    let under = |e: &str, pct: Option<f64>| pct.is_none_or(|p| !meters.short(e, p));
-    candidates
-        .iter()
-        .find(|(e, pct)| meters.room(e) && under(e, *pct))
-        .or_else(|| candidates.iter().find(|(e, _)| meters.room(e)))
-        .or_else(|| candidates.iter().find(|(e, _)| !meters.short(e, 100.0)))
-        .map(|(e, _)| *e)
-}
-
-/// Resolve and validate tuning (`model`, `effort`) and configured surface for
-/// `engine` under `role` / `repo`.
-pub fn resolve_for_engine<U>(
+/// Where a look on REPO runs by the one resolver, and the role's model and
+/// effort on it settled against the settings' catalog: starting (TRIED
+/// empty), or moving on after the engines in TRIED refused it for usage.
+/// None only after a refusal, when nothing on the route may take it.
+pub fn pick<U>(
     in_force: &InForce,
     role: &str,
     repo: &str,
-    engine: &str,
+    tried: &[String],
+    holds: &impl HoldState,
     engines: &BTreeMap<String, EngineConfig>,
     units: &BTreeMap<String, U>,
-) -> Result<ResolvedRole, String> {
-    let config = engines.get(engine).cloned().ok_or_else(|| {
+) -> Result<Option<ResolvedRole>, String> {
+    let resolved = resolve::resolve(
+        in_force,
+        &ResolveInput {
+            role,
+            repo: Some(repo),
+            pin: None,
+            refused: tried,
+        },
+        holds,
+    )?;
+    // Starting, the first engine runs even when nothing may take the look:
+    // it fails there rather than waiting.
+    if resolved.waits && !tried.is_empty() {
+        return Ok(None);
+    }
+    let engine = resolved.engine;
+    let config = engines.get(&engine).cloned().ok_or_else(|| {
         format!("role {role} for {repo} routes to {engine}, which has no configured engine surface")
     })?;
-    if !units.contains_key(engine) {
+    if !units.contains_key(&engine) {
         return Err(format!(
             "no look unit manager configured for engine {engine}"
         ));
     }
-    let tuning = in_force.tuning(role, Some(repo), engine);
-    in_force.validate_choice(engine, tuning.model.as_deref(), tuning.effort.as_deref())?;
-    let model = match (&tuning.model, &tuning.effort) {
-        (Some(m), _) => Some(m.clone()),
-        (None, None) => None,
-        (None, Some(effort)) => match in_force.plugin_models.get(engine) {
-            Some(models)
-                if models.len() == 1 && models[0].efforts.iter().any(|ef| ef == effort) =>
-            {
-                Some(models[0].id.clone())
-            }
-            _ => {
-                return Err(format!(
-                    "{engine} requires a model to select effort {effort:?}"
-                ));
-            }
-        },
-    };
-    Ok(ResolvedRole {
-        engine: engine.to_owned(),
+    let (model, effort) = settle(
+        &engine,
+        resolved.model.as_deref(),
+        resolved.effort.as_deref(),
+        in_force,
+    )?;
+    Ok(Some(ResolvedRole {
+        engine,
         model,
-        effort: tuning.effort,
+        effort,
         config,
-    })
+    }))
+}
+
+/// [`pick`] by the live settings, meters, holds and this reviewer's own
+/// refusals.
+fn live<U>(
+    cfg: &Config,
+    units: &BTreeMap<String, U>,
+    refusals: &Refusals,
+    repo: &str,
+    tried: &[String],
+    now: i64,
+) -> Result<Option<ResolvedRole>, String> {
+    let in_force = cfg.settings.role_view()?.in_force;
+    let holds = read_holds(cfg.usage_holds.as_deref());
+    let meters = LiveMeters {
+        meters: cfg.meters.as_deref(),
+        holds: &holds,
+        refusals,
+        engines: &cfg.engines,
+        has_unit: &|e| units.contains_key(e),
+        now,
+    };
+    pick(
+        &in_force,
+        &cfg.role,
+        repo,
+        tried,
+        &meters,
+        &cfg.engines,
+        units,
+    )
 }
 
 /// Resolve the initial engine and tuning for a look on `repo`.
@@ -299,19 +279,8 @@ pub fn resolve_initial<U>(
     repo: &str,
     now: i64,
 ) -> Result<ResolvedRole, String> {
-    let in_force = cfg.settings.role_view()?.in_force;
-    let route = in_force.route(&cfg.role, Some(repo));
-    let holds = read_holds(cfg.usage_holds.as_deref());
-    let meters = LiveMeters {
-        meters: cfg.meters.as_deref(),
-        holds: &holds,
-        refusals,
-        engines: &cfg.engines,
-        has_unit: &|e| units.contains_key(e),
-        now,
-    };
-    let engine = pick_initial(route, &meters);
-    resolve_for_engine(&in_force, &cfg.role, repo, engine, &cfg.engines, units)
+    live(cfg, units, refusals, repo, &[], now)?
+        .ok_or_else(|| format!("no engine on the {} role's route for {repo}", cfg.role))
 }
 
 /// Resolve the next configured fallback engine and tuning after `tried` engines
@@ -324,21 +293,7 @@ pub fn resolve_fallback<U>(
     tried: &[String],
     now: i64,
 ) -> Result<Option<ResolvedRole>, String> {
-    let in_force = cfg.settings.role_view()?.in_force;
-    let route = in_force.route(&cfg.role, Some(repo));
-    let holds = read_holds(cfg.usage_holds.as_deref());
-    let meters = LiveMeters {
-        meters: cfg.meters.as_deref(),
-        holds: &holds,
-        refusals,
-        engines: &cfg.engines,
-        has_unit: &|e| units.contains_key(e),
-        now,
-    };
-    let Some(engine) = pick_fallback(route, &meters, tried) else {
-        return Ok(None);
-    };
-    resolve_for_engine(&in_force, &cfg.role, repo, engine, &cfg.engines, units).map(Some)
+    live(cfg, units, refusals, repo, tried, now)
 }
 
 /// Validate that `looked` reports the expected engine and a permitted model.

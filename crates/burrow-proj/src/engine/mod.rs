@@ -240,8 +240,8 @@ pub(crate) fn for_sandbox(
 }
 
 /// Resolve using an already-loaded [`burrow_settings::roles::InForce`] snapshot,
-/// also returning whether a removed pinned engine fell back to its recorded
-/// fallback.
+/// by this machine's meters and holds for the turn, also returning whether a
+/// removed pinned engine fell back to its recorded fallback.
 pub(crate) fn resolve_with(
     cfg: &Config,
     settings: &burrow_settings::roles::InForce,
@@ -250,39 +250,50 @@ pub(crate) fn resolve_with(
     pinned: Option<&str>,
     sandboxed: bool,
 ) -> Result<(Choice, bool), String> {
-    let parsed_pin = pinned.map(parse_engine).transpose()?;
-    let (effective_pin, fell_back) = match parsed_pin.as_deref() {
-        Some(pin) => match settings.fallback_for(pin) {
-            Some(fb) => (Some(fb.to_owned()), true),
-            None => (Some(pin.to_owned()), false),
-        },
-        None => (None, false),
-    };
     let meters = route::Live {
         cfg,
         sandboxed,
         now: crate::now(),
     };
-    let engine = route::engine(
-        settings.route(role, repo),
-        effective_pin.as_deref(),
-        &meters,
+    resolve_held(settings, role, repo, pinned, &meters)
+}
+
+/// The one resolver's choice ([`burrow_settings::resolve`]) for a turn of
+/// ROLE in REPO pinned to PINNED, by HOLDS; a pin naming a retired engine
+/// says so in a job's own words ([`RETIRED`]).
+pub(crate) fn resolve_held(
+    settings: &burrow_settings::roles::InForce,
+    role: &str,
+    repo: Option<&str>,
+    pinned: Option<&str>,
+    holds: &impl burrow_settings::resolve::HoldState,
+) -> Result<(Choice, bool), String> {
+    let pin = pinned.map(parse_engine).transpose()?;
+    let resolved = burrow_settings::resolve::resolve(
+        settings,
+        &burrow_settings::resolve::ResolveInput {
+            role,
+            repo,
+            pin: pin.as_deref(),
+            refused: &[],
+        },
+        holds,
     )?;
-    let tuning = settings.tuning(role, repo, &engine);
     Ok((
         Choice {
-            engine,
-            model: tuning.model,
-            effort: tuning.effort,
+            engine: resolved.engine,
+            model: resolved.model,
+            effort: resolved.effort,
         },
-        fell_back,
+        resolved.fell_back,
     ))
 }
 
 /// Turn startup, a refused run's retry and drain admission share role
 /// scopes, pins and routes: the engine is where the role's route runs a
-/// turn now ([`route`]), from the pinned engine on when the route names it,
-/// and the model and effort follow the engine it ends on.
+/// turn now ([`burrow_settings::resolve`] by [`route`]'s meters and holds),
+/// from the pinned engine on when the route names it, and the model and
+/// effort follow the engine it ends on.
 pub(crate) fn resolve(
     cfg: &Config,
     role: &str,
@@ -682,3 +693,7 @@ mod scoped_tests {
 #[cfg(test)]
 #[path = "request_tests.rs"]
 mod request_tests;
+
+#[cfg(test)]
+#[path = "resolve_parity_tests.rs"]
+mod resolve_parity_tests;
