@@ -782,20 +782,21 @@ in
       pathConfig.PathExists = "${cfg.dir}/key";
     };
     # Re-project conary-flow's watch file and owner notices whenever conaryd
-    # finishes a pass, a pause file changes, rendered flow configs change,
-    # settings change, or repo landing ownership changes (no polling timer).
-    # `burrow-landing watch` re-checks input fingerprints after writing so
-    # back-to-back writes during an active oneshot run are never missed.
+    # writes to flow.db / flow.db-wal, a pause file changes, rendered flow
+    # configs change, settings change, or repo landing ownership changes (no
+    # polling timer). `burrow-landing watch` re-checks input fingerprints after
+    # writing so back-to-back writes during an active oneshot run are never
+    # missed.
     systemd.paths.conary-flow-watch = lib.mkIf hasFlow {
       burrow.pipeline.layer = "train";
       wantedBy = [ "multi-user.target" ];
       pathConfig.PathChanged = [
-        "${data}/events.json"
+        "${data}/flow.db"
+        "${data}/flow.db-wal"
         "${data}/flow/machine.pause"
         config.burrow.settings.effective.overlay
         landing.record
-      ] ++ map (r: "${data}/flow/${lib.toLower r}/open") landingRepos
-        ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
+      ] ++ map (r: "${data}/flow/${lib.toLower r}/pause") landingRepos
         ++ map (r: "${autoland.flowConfigs}/${lib.toLower r}.json") landingRepos;
     };
     systemd.services = lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {

@@ -43,9 +43,9 @@ let
     (if on.systemd."timers" ? conary-flow-watch || on.systemd."timers" ? conary-flow-kick
       then "conary-flow-watch and conary-flow-kick must be event-driven with no polling timer" else null)
     (let p = on.systemd.paths.conary-flow-watch.pathConfig.PathChanged or [ ]; in
-      if !(lib.elem "${flowData}/events.json" p)
+      if !(lib.elem "${flowData}/flow.db" p)
+        || !(lib.elem "${flowData}/flow.db-wal" p)
         || !(lib.elem "${flowData}/flow/machine.pause" p)
-        || !(lib.elem "${flowData}/flow/sam/homelab/open" p)
         || !(lib.elem "${flowData}/flow/sam/homelab/pause" p)
         || !(lib.elem "${on.burrow.autoland.flowConfigs}/sam/homelab.json" p)
         || !(lib.elem on.burrow.settings.effective.overlay p)

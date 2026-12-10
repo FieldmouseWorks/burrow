@@ -52,13 +52,16 @@ pub(crate) fn read_prior_notices(path: &Path) -> PriorNotices {
 }
 
 /// Fingerprint of the O(live) inputs `burrow-landing watch` reads or triggers on
-/// (`events.json`, `machine.pause`, settings, overlay, landing record, and each
-/// `conaryd`-held repo's `open`, `pause`, flow config, open PR records listed
-/// in `open`, and live job files referenced by those open PR records). Retained
-/// closed-PR and historical job files outside `open` are never scanned or read.
+/// (`flow.db`, `flow.db-wal`, `events.json`, `machine.pause`, settings, overlay,
+/// landing record, and each `conaryd`-held repo's `open`, `pause`, flow config,
+/// open PR records listed in `open`, and live job files referenced by those open
+/// PR records). Retained closed-PR and historical job files outside `open` are
+/// never scanned or read.
 pub(crate) fn input_fingerprint(cfg: &WatchConfig) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hash_file(&mut hasher, "settings", &cfg.settings);
+    hash_file(&mut hasher, "flow.db", &cfg.data.join("flow.db"));
+    hash_file(&mut hasher, "flow.db-wal", &cfg.data.join("flow.db-wal"));
     hash_file(&mut hasher, "events", &cfg.data.join("events.json"));
     hash_file(
         &mut hasher,
