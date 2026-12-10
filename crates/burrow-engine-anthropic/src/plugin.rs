@@ -257,6 +257,8 @@ pub enum RefusalKind {
     ApiKeyRejected,
     BudgetExhausted,
     CreditExhausted,
+    /// The resumed conversation is gone; proj restarts the turn with a handoff.
+    SessionLost,
 }
 
 impl RefusalKind {
@@ -264,6 +266,7 @@ impl RefusalKind {
         match self {
             Self::UsageLimit | Self::BudgetExhausted | Self::CreditExhausted => EXIT_REFUSED_USAGE,
             Self::LoginExpired | Self::ApiKeyRejected => EXIT_REFUSED_AUTH,
+            Self::SessionLost => EXIT_FAILURE,
         }
     }
 }
