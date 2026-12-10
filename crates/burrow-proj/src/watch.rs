@@ -71,9 +71,12 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         let capped = crate::budget::is_capped(&job);
         let paused = crate::policy::parked(&job) || crate::inbox::job_paused(cfg, &id);
         {
-            let _held = job
-                .lock()
-                .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+            let Some(_held) = job
+                .lock_unless_pruned()
+                .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
+            else {
+                continue 'jobs;
+            };
             if let Err(e) = crate::question::recover(&job) {
                 eprintln!("proj question recovery: {e}");
                 retry.push((String::new(), now() + RETRY));
@@ -116,9 +119,12 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         // Notifications are independent of GitHub waits and include stopped
         // and completed jobs. Serialize with starts so rollback stays atomic.
         {
-            let held = job
-                .lock()
-                .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+            let Some(held) = job
+                .lock_unless_pruned()
+                .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
+            else {
+                continue 'jobs;
+            };
             match crate::question::notify(cfg, &job) {
                 Ok(false) => (),
                 Ok(true) => retry.push((String::new(), now() + RETRY)),
@@ -194,9 +200,12 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
                         Err(_) => true,
                     }
                 {
-                    let held = job
-                        .lock()
-                        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+                    let Some(held) = job
+                        .lock_unless_pruned()
+                        .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
+                    else {
+                        continue 'jobs;
+                    };
                     if job.turns().as_deref() != Some(turn.as_str())
                         || crate::record::await_text(&job).as_deref() != Some(waits.as_str())
                     {
@@ -328,9 +337,12 @@ pub fn look(cfg: &Config, only: &str) -> Result<(), Fail> {
         // GitHub was asked without the lock, so a reply may have started a
         // turn meanwhile (that turn owns the job's waits), or proj stop ended
         // the job: either way these are dropped.
-        let held = job
-            .lock()
-            .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
+        let Some(held) = job
+            .lock_unless_pruned()
+            .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?
+        else {
+            continue 'jobs;
+        };
         if job.turns().as_deref() != Some(turn.as_str())
             || crate::record::await_text(&job).as_deref() != Some(waits.as_str())
         {

@@ -178,6 +178,17 @@ impl<'a> Job<'a> {
         self.still_here(Held::lock(self.lock_file()?)?)
     }
 
+    /// [`Job::lock`], or None when prune set the folder aside after the look
+    /// listed it: nothing is left to look at for it, and failing the whole
+    /// look over it would leave every other job unlooked-at.
+    pub fn lock_unless_pruned(&self) -> io::Result<Option<Held>> {
+        match self.lock() {
+            Ok(held) => Ok(Some(held)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.dir.is_dir() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The same lock, shared: while it's held, no turn is halfway through
     /// starting, so its state and turn count agree.
     pub fn read_lock(&self) -> io::Result<Held> {
@@ -408,6 +419,23 @@ mod tests {
     use crate::engine::{answer, last_result, result_of};
     use crate::now;
     use crate::waits::job_wait;
+
+    /// Prune sets a job's folder aside under its lock, after a look listed
+    /// the job. That look must find nothing to take (None), not the error
+    /// that stops the whole look and every job after this one.
+    #[test]
+    fn a_folder_pruned_after_it_was_listed_has_no_lock_to_take() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut v = example();
+        v["jobs"] = tmp.path().to_str().unwrap().into();
+        let cfg: Config = serde_json::from_value(v).unwrap();
+        let job = Job::new(&cfg, "listed");
+        fs::create_dir(&job.dir).unwrap();
+        assert!(job.lock_unless_pruned().unwrap().is_some());
+        fs::rename(&job.dir, tmp.path().join("aside")).unwrap();
+        assert!(job.lock().is_err());
+        assert!(job.lock_unless_pruned().unwrap().is_none());
+    }
 
     fn set_mtime(path: &std::path::Path, secs: u64) {
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
