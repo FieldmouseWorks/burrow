@@ -59,8 +59,11 @@ pub fn bind_in(job: &Job, identity: Identity, kind: Kind, layer: Layer) -> Resul
     )
     .map_err(|e| e.to_string())
 }
+/// The kind of work a job of ROLE is, with whether the machine started it
+/// (INBOX: the inbox, a usage kind, or a parent job's automation). A role
+/// of the registry's manual class names none: its starter decides.
 pub fn kind(role: Option<&str>, inbox: bool) -> Kind {
-    match role {
+    match role.filter(|name| !registry::manual(name)) {
         Some(name) if registry::find(name).is_some_and(|e| e.class == Class::Sort) => Kind::Sorting,
         Some(_) => Kind::Automated,
         None if inbox => Kind::Automated,
@@ -946,13 +949,14 @@ mod kind_tests {
     #[test]
     fn kind_reads_registry_sort_class_without_hardcoding_role_names() {
         for e in registry::REGISTRY {
-            let want = if e.class == Class::Sort {
-                Kind::Sorting
-            } else {
-                Kind::Automated
+            let (alone, inbox) = match e.class {
+                Class::Sort => (Kind::Sorting, Kind::Sorting),
+                // Named manual is unnamed: its starter decides.
+                Class::Manual => (Kind::Manual, Kind::Automated),
+                _ => (Kind::Automated, Kind::Automated),
             };
-            assert_eq!(kind(Some(e.name), false), want, "{}", e.name);
-            assert_eq!(kind(Some(e.name), true), want, "{}", e.name);
+            assert_eq!(kind(Some(e.name), false), alone, "{}", e.name);
+            assert_eq!(kind(Some(e.name), true), inbox, "{}", e.name);
         }
         assert_eq!(kind(Some("unregistered-role"), false), Kind::Automated);
         assert_eq!(kind(None, true), Kind::Automated);
@@ -962,7 +966,7 @@ mod kind_tests {
         let non_test = src.split("#[cfg(test)]").next().unwrap();
         for sort_role in registry::REGISTRY
             .iter()
-            .filter(|e| e.class == Class::Sort)
+            .filter(|e| matches!(e.class, Class::Sort | Class::Manual))
             .map(|e| e.name)
         {
             assert!(

@@ -35,6 +35,14 @@ pkgs.testers.runNixOSTest {
       (import ../pipeline-on.nix { }) self.nixosModules.proj
       self.nixosModules.watchdog
       pipelineRepos
+      # The roles proj.nix's own starts run as, which no burrow code does:
+      # the machine's flake declares them (burrow.settings.extraRoles), where
+      # the option is (the negative tree's base has none).
+      ({ options, lib, ... }: {
+        config = lib.optionalAttrs (options.burrow.settings ? extraRoles) {
+          burrow.settings.extraRoles = [ "quick" "other" ];
+        };
+      })
     ];
     burrow = {
       claude.package = claude;

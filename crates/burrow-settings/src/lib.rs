@@ -51,6 +51,11 @@ pub struct Config {
     /// any engine registered via `offer` or `plugin install`.
     #[serde(default)]
     pub engines: Vec<String>,
+    /// The roles this machine's flake starts on its own, beside the
+    /// registry's ([`registry`]): its inbox labels' roles, the inbox's
+    /// `ownerRole` and `burrow.settings.extraRoles`.
+    #[serde(default)]
+    pub host_roles: Vec<String>,
     /// Authorized owner identities (by immutable positive GitHub account ID,
     /// #660) allowed to install, update, or remove pinned engine plugins.
     /// Empty fails closed.

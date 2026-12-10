@@ -552,11 +552,16 @@ pub(crate) mod tests {
 
     use super::Config;
 
+    /// The roles the test machine's flake declares ([`example`]).
+    pub(crate) const HOST_ROLES: [&str; 2] = ["work", "sweeper"];
+
     /// A config as the module writes one, with host event publication disabled.
     /// Tests that exercise publication must supply their own file and receiver.
+    /// Its flake declares the roles the tests start jobs as beside the
+    /// registry's (`work`, `sweeper`).
     pub(crate) fn example() -> Value {
         json!({
-            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": burrow_test::pipeline_jobs()},
+            "settings": {"overlay":"", "allowed":["sam/box","sam/burrow","sam/game","sam/web"], "pipelineRepos":[], "pipeline": burrow_test::pipeline_jobs(), "hostRoles": HOST_ROLES},
             "projects": "/data/dev/src",
             "jobs": "/data/dev/jobs",
             "scratch": "/data/dev/scratch",

@@ -254,6 +254,17 @@ the same Claude Code on the API credit (`proj.apiCredit` above), and any
 other engine the machine enables (its plugins, [below](#pinned-engine-plugins)).
 The flow's judge and reviewer follow their roles like any other.
 
+A job starts only as a known role: one burrow's code registers
+([registry.rs](../crates/burrow-settings/src/registry.rs), `manual` among
+them, what `proj run` with no `--role` runs as), or one the machine's flake
+declares: an inbox label's role (`burrow.proj.inbox.roles`), the inbox's
+`ownerRole`, and `burrow.settings.extraRoles` for its own units' `proj run
+--role NAME`. `proj run` refuses any other name and lists the known ones;
+the modules assert their own role options name one other than `manual`,
+which a machine unit can't start as. `proj settings roles`
+lists both kinds (a declared one's class is `host`), and `why` and `check`
+read a role key naming neither as unregistered, a notice.
+
 A route is an ordered chain: `claude over 95 claude-api` runs the role on
 the subscription, and on the credit once the subscription is short. Each
 `over PCT ENGINE` says when to go on past the engine before it: once that
