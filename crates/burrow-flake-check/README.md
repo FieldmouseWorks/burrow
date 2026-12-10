@@ -14,16 +14,20 @@ each apart, `src/planner/batch.rs`), so a flake's source and inputs are
 evaluated once a batch rather than once an output. Nix keeps each output a
 batch evaluates until it's done, so a batch's heap is capped at what one
 evaluation is admitted for (4G, `GC_MAXIMUM_HEAP_SIZE`); a batch that fails
-as a whole (an output that throws, past its heap, a kill, a memory stop)
-is split in two until what fails is alone, and keeps its own error, as it
-had evaluated apart. Each batch says when it's done, and in how long.
+as a whole (an output that throws, a kill, a memory stop) is split in two
+until what fails is alone, and one that runs past its heap is evaluated
+apart at once. Either way, what fails keeps its own error, as it had
+evaluated apart. Each batch says when it's done, and in how long.
 Evaluations finish and derivations are rooted before
 builds start. They run side by side, a core and 4G each, as long as the
 job's memory lasts: what one holds isn't known before it runs (`memory.rs`
 says what burrow's take), so it watches the room left, starts none while
 it's short and, should it run out, stops the biggest but the eldest, to
-evaluate again alone once the rest have (#1484), and runs one fewer side by
-side for the rest of the run. The negative compares every check's
+evaluate again alone once the rest have (#1484), or to split if it's a
+batch, and runs one fewer side by side for the rest of the run. On a shared
+machine, a batch there's no room for, with nothing else reserved to finish
+and make room, is split at once rather than waited for. The negative
+compares every check's
 derivation in its two trees from one evaluation of each tree, one tree after
 the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
 every check where that evaluation fails as a whole, is evaluated apart as
