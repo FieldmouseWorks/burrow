@@ -111,8 +111,16 @@ impl GitHub {
         assert_eq!(param("state"), Some("open"), "{query}");
         let per_page: usize = param("per_page").unwrap().parse().unwrap();
         let page: usize = param("page").map_or(1, |p| p.parse().unwrap());
-        // Newest first, as GitHub sorts them, PRs among them.
-        let open: Vec<&Issue> = self.issues.iter().rev().filter(|i| i.open).collect();
+        // Newest first, as GitHub sorts them, PRs among them; with a label
+        // asked for, those carrying it, in any case.
+        let label = param("labels");
+        let open: Vec<&Issue> = self
+            .issues
+            .iter()
+            .rev()
+            .filter(|i| i.open)
+            .filter(|i| label.is_none_or(|l| i.labels.iter().any(|m| m.eq_ignore_ascii_case(l))))
+            .collect();
         let shown: Vec<Value> = open
             .iter()
             .skip((page - 1) * per_page)
@@ -123,9 +131,10 @@ impl GitHub {
                        "pull_request": if i.pull_request { json!({"url": "x"}) } else { Value::Null }})
             })
             .collect();
+        let labels = label.map(|l| format!("&labels={l}")).unwrap_or_default();
         let link = (page * per_page < open.len()).then(|| {
             format!(
-                "<https://api.github.com/{REPO}issues?state=open&per_page={per_page}&page={}>; rel=\"next\"",
+                "<https://api.github.com/{REPO}issues?state=open{labels}&per_page={per_page}&page={}>; rel=\"next\"",
                 page + 1
             )
         });
@@ -508,8 +517,8 @@ fn every_page_of_issues_is_read() {
             .map(|(_, p, _)| p.as_str())
             .collect::<Vec<_>>(),
         [
-            "repos/sam/homelab/issues?state=open&per_page=100",
-            "repos/sam/homelab/issues?state=open&per_page=100&page=2",
+            "repos/sam/homelab/issues?state=open&labels=updates&per_page=100",
+            "repos/sam/homelab/issues?state=open&labels=updates&per_page=100&page=2",
         ]
     );
     // Opened elsewhere, so not said here today: the problem is said again.
@@ -519,6 +528,49 @@ fn every_page_of_issues_is_read() {
     );
     b.close("k7");
     assert!(!b.github.issues[ours as usize - 1].open);
+}
+
+/// GETs asked of the repo's issues since the last look, emptied.
+fn listings(b: &mut Machine) -> Vec<String> {
+    let got = b
+        .github
+        .asked
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p.starts_with("repos/sam/homelab/issues?"))
+        .map(|(_, p, _)| p["repos/sam/homelab/issues?".len()..].to_owned())
+        .collect();
+    b.github.asked.clear();
+    got
+}
+
+/// A notice that stands is found among its label's issues, which GitHub
+/// filters: one page, however many other open issues the repo has. A bare
+/// one, its label dropped, is looked for among them all.
+#[test]
+fn the_labels_own_issues_are_read_before_every_open_one() {
+    let mut b = machine(Some("sam/homelab"));
+    for n in 0..150 {
+        b.github.add(&format!("[other-{n}] Busy"), &["other"]);
+    }
+    let ours = b.github.add("[k8] Stuck", &["updates"]);
+    b.open("k8", NOW);
+    assert_eq!(listings(&mut b), ["state=open&labels=updates&per_page=100"]);
+    b.close("k8");
+    assert_eq!(listings(&mut b), ["state=open&labels=updates&per_page=100"]);
+    assert!(!b.github.issues[ours as usize - 1].open);
+    let bare = b.github.add("[k9] Stuck", &[]);
+    b.open("k9", NOW);
+    assert_eq!(
+        listings(&mut b),
+        [
+            "state=open&labels=updates&per_page=100",
+            "state=open&per_page=100",
+            "state=open&per_page=100&page=2",
+        ]
+    );
+    assert_eq!(b.github.issues.len(), 152, "a twin of the bare one");
+    b.close("k9");
+    assert!(!b.github.issues[bare as usize - 1].open);
 }
 
 #[test]

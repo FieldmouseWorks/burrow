@@ -117,10 +117,7 @@ pub const IN_LINE: &str = "Waiting in proj's line past its deadline";
 
 /// The time now, in seconds since the epoch, as the watch files have it.
 pub fn now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    burrow_process::stamp().as_secs_f64()
 }
 
 /// Write `args` and a trailing newline to `out`. A closed pipe

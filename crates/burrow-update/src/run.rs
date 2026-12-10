@@ -50,9 +50,11 @@ pub(crate) enum End {
     Exit(u8),
     Broke(Broke),
     Moved(String),
-    /// It lost `nix-daemon`, or a VM test was killed: said, exits 1, and
-    /// says nothing of the trees.
-    Interrupted,
+    /// It lost `nix-daemon`, or a VM test was killed, which says why: the
+    /// run says so as it ends (`once`, never a lane of its VM tests, which
+    /// another lane's end may yet beat), exits 1, and says nothing of the
+    /// trees.
+    Interrupted(String),
 }
 
 impl From<Broke> for End {
@@ -62,6 +64,13 @@ impl From<Broke> for End {
 }
 
 pub(crate) type Step = Result<(), End>;
+
+/// [`Run::dispatch_of`], for a run on `cfg`.
+pub(crate) fn dispatched(cfg: &Config, key: &str, of: &[String], prompt: &str) {
+    if let Some(id) = dispatch(cfg, key, of, prompt) {
+        println!("handed to Claude: proj log {id}");
+    }
+}
 
 /// A run, as it goes: what it found, and what it's done so far.
 pub struct Run<'a> {
@@ -168,13 +177,16 @@ pub(crate) fn once(cfg: &Config, api: &mut dyn Api, force: bool) -> u8 {
         let ended = r.steps();
         // A bump is kept only for a pass that starts over, or one after a
         // run that was cut short: any other end is done with it.
-        if r.changed && !matches!(ended, Err(End::Moved(_) | End::Interrupted)) {
+        if r.changed && !matches!(ended, Err(End::Moved(_) | End::Interrupted(_))) {
             kept::forget(cfg);
         }
         match ended {
             Ok(()) => return 0,
             Err(End::Exit(code)) => return code,
-            Err(End::Interrupted) => return 1,
+            Err(End::Interrupted(why)) => {
+                note(cfg, Outcome::Failed, &why, r.behind, r.off_main);
+                return 1;
+            }
             Err(End::Moved(to)) => {
                 println!("main moved on to {to} under it; starting over from there");
             }
@@ -286,18 +298,6 @@ impl Run<'_> {
         End::Exit(if outcome == Outcome::Failed { 1 } else { 0 })
     }
 
-    /// Says the run was cut short (`End::Interrupted`), and ends it.
-    pub(crate) fn interrupted(&self, message: &str) -> End {
-        note(
-            self.cfg,
-            Outcome::Failed,
-            message,
-            self.behind,
-            self.off_main,
-        );
-        End::Interrupted
-    }
-
     /// Says a VM test or activation failed the run's trees, which the memo
     /// keeps, and ends it with [`VERDICT`].
     pub(crate) fn verdict(&self, message: &str) -> End {
@@ -339,9 +339,7 @@ impl Run<'_> {
     /// [`dispatch`], for a problem about `of` (the inputs that don't build,
     /// or that a VM test fails with): one job each set while it's at work.
     pub(crate) fn dispatch_of(&self, key: &str, of: &[String], prompt: &str) {
-        if let Some(id) = dispatch(self.cfg, key, of, prompt) {
-            println!("handed to Claude: proj log {id}");
-        }
+        dispatched(self.cfg, key, of, prompt);
     }
 
     /// Never fighting a human (a pending switch is someone mid-change), a
@@ -567,7 +565,7 @@ impl Run<'_> {
         match self.built() {
             running::Build::Ok(new) => self.new = new,
             running::Build::DaemonLost => {
-                return Err(self.interrupted("nix-daemon disconnected"));
+                return Err(End::Interrupted("nix-daemon disconnected".into()));
             }
             running::Build::Failed if self.bumping => self.input_by_input()?,
             // Main alone: nothing to fall back to.
@@ -642,7 +640,7 @@ impl Run<'_> {
                     println!("{i}: builds");
                 }
                 running::Build::DaemonLost => {
-                    return Err(self.interrupted("nix-daemon disconnected"));
+                    return Err(End::Interrupted("nix-daemon disconnected".into()));
                 }
                 running::Build::Failed => {
                     if !self.memo.failed_before("build") {
@@ -668,7 +666,7 @@ impl Run<'_> {
                 self.new = new;
                 Ok(())
             }
-            running::Build::DaemonLost => Err(self.interrupted("nix-daemon disconnected")),
+            running::Build::DaemonLost => Err(End::Interrupted("nix-daemon disconnected".into())),
             running::Build::Failed => Err(self.main_broke()),
         }
     }

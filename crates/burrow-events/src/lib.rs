@@ -58,7 +58,6 @@ pub mod taken;
 
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The hooks' secret in tests: made as they run, as a real one is, never
 /// written in the source.
@@ -70,10 +69,7 @@ pub(crate) fn test_secret() -> &'static str {
 
 /// The time now, in seconds since the epoch, as the wake files have it.
 pub fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    burrow_process::stamp().as_secs_f64()
 }
 
 /// Wait for any of these threads, by name, to end (in a panic: none of them

@@ -41,7 +41,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How much of what git prints is read.
 const OUTPUT_MAX: usize = 16 * 1024 * 1024;
@@ -301,10 +301,7 @@ impl Locked<'_> {
     /// A name beside the mirror for something of it that isn't it yet,
     /// or isn't any more, which [`Self::clear_leftovers`] clears.
     fn leftover(&self, what: &str) -> Result<PathBuf, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nanos = burrow_process::stamp().as_nanos();
         let name = format!(
             ".{}.{what}-{}-{nanos}",
             self.mirror.name()?,

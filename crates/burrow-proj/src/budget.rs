@@ -19,6 +19,7 @@ pub use state::{
     load_delivery, load_warning, record_cap, record_warning_if_needed, save_delivery,
     snapshot_prior_awaits,
 };
+pub(crate) use state::{cap_record_checked, has_cap_record};
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};

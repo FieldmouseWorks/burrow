@@ -257,10 +257,7 @@ fn handed(state: &Overlay, repo: &str) -> Vec<Handed> {
 }
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// What a well-formed request is refused with before anything is read: a

@@ -13,7 +13,7 @@
 //! The door and the client print what came of it as one JSON line (lib.rs
 //! `Outcome`) and exit as `Outcome::code` says.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use burrow_fix::review_ask::{Config, Outcome, ask, broker};
 use burrow_github::Gh;
@@ -101,10 +101,7 @@ fn door(args: &[String]) -> Outcome {
         Ok(c) => c,
         Err(why) => return Outcome::Failed { why },
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = burrow_process::stamp().as_secs();
     // Bounded: the broker kills it past broker::DOOR.
     let mut gh = Gh {
         until: Some(Instant::now() + Duration::from_secs(120)),

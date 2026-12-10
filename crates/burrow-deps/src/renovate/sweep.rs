@@ -52,7 +52,6 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use conary_github::flow::Revision;
 use major::{Major, V2};
@@ -853,10 +852,7 @@ fn write(path: &Path, text: &str) -> Result<(), Broke> {
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default()
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// A JSON value as jq's string interpolation (and `jq -r`) shows it: a
