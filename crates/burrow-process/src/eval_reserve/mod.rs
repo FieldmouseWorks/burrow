@@ -19,7 +19,7 @@ mod splittable;
 mod status;
 
 pub use cgroup::room_and_capacity_from;
-pub use dir::durable_write;
+pub use dir::{TEST_MACHINE_DIR_ENV, durable_write, stand_in_machine};
 pub use server::{DEFAULT_SOCKET, EvalCommitments, serve, socket_commitments};
 pub use splittable::SplittableAdmit;
 pub use status::{EvalStatus, LeaseStatus, PeakStatus, PeaksStatus, render_status, socket_status};

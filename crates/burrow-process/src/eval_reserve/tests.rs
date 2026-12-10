@@ -585,6 +585,7 @@ fn resolve_backend_ignores_state_overrides_in_shared_and_dynamic_contexts() {
         allow_test_mock,
         mock_mem,
         runner_temp: Some(runner_temp.as_os_str()),
+        stand_in: None,
     };
 
     // 1. Valid default coordinator socket wins over overrides in shared & dynamic contexts.
@@ -664,6 +665,7 @@ fn resolve_backend_honors_state_overrides_outside_shared_contexts() {
         allow_test_mock: false,
         mock_mem: false,
         runner_temp: None,
+        stand_in: None,
     };
     let (backend, shared) = resolve_backend_with(
         &absent_sock,
@@ -684,6 +686,7 @@ fn resolve_backend_honors_state_overrides_outside_shared_contexts() {
         allow_test_mock: false,
         mock_mem: false,
         runner_temp: None,
+        stand_in: None,
     };
     let (backend, shared) = resolve_backend_with(
         &absent_sock,
