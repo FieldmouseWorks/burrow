@@ -22,16 +22,21 @@ let
   resolvePath = dir: rel: "/" + lib.concatStringsSep "/" (lib.foldl'
     (acc: part: if part == "" || part == "." then acc else if part == ".." then lib.init acc else acc ++ [ part ])
     [ ] (lib.splitString "/" "${dir}/${rel}"));
-  # A directory's path from the root, with a trailing slash.
-  relOf = d: lib.removePrefix "${rustRoot}/" d + "/";
+  # A directory's path from the root, with a trailing slash ("" for the root).
+  relOf = d: if d == rustRoot then "" else lib.removePrefix "${rustRoot}/" d + "/";
   under = d: lib.hasPrefix "${rustRoot}/" d;
   # A manifest's dependency tables, by kind and by target.
   depTables = toml:
     lib.concatMap (t: map (kind: t.${kind} or { }) [ "dependencies" "dev-dependencies" "build-dependencies" ])
       ([ toml ] ++ lib.attrValues (toml.target or { }));
   excludedRels = map (e: relOf (resolvePath rustRoot e)) (ws.exclude or [ ]);
-  # Whether the workspace's exclude takes in directory D.
-  cargoExcluded = d: lib.any (e: lib.hasPrefix e (relOf d)) excludedRels;
+  # The members entries taken literally, as Cargo takes them against
+  # exclude: a glob's only matches a directory named with its characters.
+  literalRels = map (m: relOf (resolvePath rustRoot m)) (ws.members or [ ]);
+  # Whether the workspace's exclude takes in directory D: one under it,
+  # unless also under a members entry (Cargo's is_excluded).
+  cargoExcluded = d: lib.any (e: lib.hasPrefix e (relOf d)) excludedRels
+    && !(lib.any (m: lib.hasPrefix m (relOf d)) literalRels);
   # The directories DIR's manifest depends on by path, its own or the
   # workspace's.
   pathDepsOf = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
@@ -75,20 +80,21 @@ let
     (d: d != rustRoot && lib.any (g: builtins.match (globRegex g) (relOf d) != null) (ws.members or [ ])
       && !(cargoExcluded d))
     manifestDirs;
-  # START and every directory under rustRoot it reaches by path, through
-  # those FOLLOW lets in (one outside the directory isn't built from it).
+  # START and every directory it reaches by path, through those
+  # `FOLLOW FROM DIR` lets in for a dependency DIR of FROM's.
   closure = start: follow: map (x: x.key) (builtins.genericClosure {
     startSet = map (key: { inherit key; }) start;
-    operator = x: map (key: { inherit key; }) (builtins.filter (d: under d && follow d) (pathDepsOf x.key));
+    operator = x: map (key: { inherit key; }) (builtins.filter (follow x.key) (pathDepsOf x.key));
   });
 in
 {
-  inherit rootToml rustRoot pathOf fromRust resolvePath relOf depTables cargoExcluded pathDepsOf;
+  inherit readToml rootToml rustRoot pathOf fromRust resolvePath relOf under depTables cargoExcluded pathDepsOf closure;
   # Every package Cargo loads, by its directory: the root manifest, the
   # workspace's members (globs matched as Cargo does, less its exclude),
   # and whatever any of those depends on by path; any other Cargo.toml (a
   # fixture) is just a file.
-  cargoDirs = closure ([ rustRoot ] ++ members) (_: true);
+  # One outside the directory isn't built from it.
+  cargoDirs = closure ([ rustRoot ] ++ members) (_: under);
   # The packages `cargo test --workspace` tests. Without a [workspace],
   # the root package alone: its path dependencies are other packages, not
   # members. With one, the root package, its explicit members, and every
@@ -98,5 +104,5 @@ in
   testedDirs =
     if !(rootToml ? workspace) then lib.optional (rootToml ? package) rustRoot
     else builtins.filter (d: d != rustRoot || rootToml ? package)
-      (closure ([ rustRoot ] ++ members) (d: !(cargoExcluded d) && !((tomlAt d) ? workspace)));
+      (closure ([ rustRoot ] ++ members) (_: d: under d && !(cargoExcluded d) && !((tomlAt d) ? workspace)));
 }

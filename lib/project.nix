@@ -138,8 +138,7 @@ let
   # what those members reach through Cargo.lock's own dependency lists. Both
   # are written from what evaluation reads, never paths into the repo, so
   # only the member's sources and what it uses are its inputs.
-  readToml = path: builtins.fromTOML (builtins.readFile path);
-  inherit (rustWorkspace) rootToml;
+  inherit (rustWorkspace) readToml rootToml;
   lockToml = readToml (rustDir + "/Cargo.lock");
   memberDirs =
     let dirs = rootToml.workspace.members or [ ]; in
@@ -148,26 +147,10 @@ let
     else dirs;
   memberToml = dir: readToml (rustDir + "/${dir}/Cargo.toml");
   inherit (rustWorkspace) depTables;
-  # PATH, as DIR's manifest gives it, from the workspace's root.
-  fromRoot = dir: path: lib.concatStringsSep "/" (lib.foldl'
-    (parts: part:
-      if part == "." || part == "" then parts
-      else if part != ".." then parts ++ [ part ]
-      else if parts == [ ] then throw "rust.members: ${dir} depends on ${path}, outside the workspace"
-      else lib.init parts)
-    [ ] (lib.splitString "/" "${dir}/${path}"));
-  # The members DIR depends on: by a path of its own, or by the workspace's
-  # for a dependency it inherits.
-  memberDeps = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
-    let inherited = rootToml.workspace.dependencies.${name} or { }; in
-    if !builtins.isAttrs d then [ ]
-    else if d ? path then [ (fromRoot dir d.path) ]
-    else if (d.workspace or false) && builtins.isAttrs inherited && inherited ? path then [ (fromRoot "." inherited.path) ]
-    else [ ]) t)) (depTables (memberToml dir));
-  closureOf = dir: map (x: x.key) (builtins.genericClosure {
-    startSet = [ { key = dir; } ];
-    operator = x: map (key: { inherit key; }) (memberDeps x.key);
-  });
+  # DIR and the members it reaches by path, its own or the workspace's.
+  closureOf = dir: map fromRust (rustWorkspace.closure [ (resolvePath rustRoot dir) ] (from: d:
+    d == rustRoot || rustWorkspace.under d
+    || throw "rust.members: ${fromRust from} depends on ${d}, outside the workspace"));
   manifestFor = dirs:
     let
       shared = lib.concatMap (d: lib.concatMap

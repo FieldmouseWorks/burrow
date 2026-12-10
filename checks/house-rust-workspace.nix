@@ -3,7 +3,8 @@
 # workspace_members). A package without a [workspace] tests itself alone,
 # not its path dependency; a workspace's path dependency is a member unless
 # the workspace excludes it or it's a workspace of its own, and nothing is
-# reached through either.
+# reached through either. An exclude doesn't take in what's under a members
+# entry named literally (Cargo's is_excluded), only what a glob names.
 { pkgs, nixpkgs, ... }:
 let
   inherit (nixpkgs) lib;
@@ -21,8 +22,8 @@ let
   results = [
     (checkEq "single: cargoDirs" single.cargo [ "" "dep" ])
     (checkEq "single: testedDirs" single.tested [ "" ])
-    (checkEq "workspace: cargoDirs" workspace.cargo [ "" "member" "implicit" "nested" "nested/inner" "excluded" ])
-    (checkEq "workspace: testedDirs" workspace.tested [ "" "member" "implicit" ])
+    (checkEq "workspace: cargoDirs" workspace.cargo [ "" "member" "vendor/kept" "app" "app/sub" "implicit" "nested" "nested/inner" "excluded" ])
+    (checkEq "workspace: testedDirs" workspace.tested [ "" "member" "vendor/kept" "app" "app/sub" "implicit" ])
     # tests/house/rust has neither: every crate Cargo loads is a member,
     # its path dependencies nested in a member's tests/ included.
     (checkEq "rust: testedDirs" rust.tested rust.cargo)
