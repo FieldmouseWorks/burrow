@@ -614,6 +614,7 @@ name = "burrow-health"
 version = "0.0.0"
 dependencies = [
  "burrow-github",
+ "burrow-process",
  "burrow-test",
  "rustix",
  "serde",

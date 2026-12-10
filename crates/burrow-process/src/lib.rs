@@ -9,6 +9,7 @@ pub mod lock;
 pub mod scrub;
 pub mod state_reads;
 pub mod systemd;
+mod user;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     process::{Pid, Signal, getpgid, kill_process, kill_process_group},
@@ -20,8 +21,16 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Output, Stdio},
     thread::sleep,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub use user::{as_user, prefixed};
+
+/// Now, as the time since the Unix epoch: zero for a clock set before it.
+pub fn stamp() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
 
 /// Whether path names a program a child can be started from: a file,
 /// links followed, with an execute bit.

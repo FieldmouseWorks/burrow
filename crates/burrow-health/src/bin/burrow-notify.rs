@@ -112,15 +112,12 @@ fn as_user(cfg: &Config, args: &[OsString]) -> String {
         Ok(exe) => exe,
         Err(e) => return format!("its own path: {e}"),
     };
-    let mut home = OsString::from("HOME=");
-    home.push(&cfg.home);
-    let e = Command::new("runuser")
-        .args(["-u", &cfg.user, "--", "env"])
-        .arg(home)
-        .arg(format!("{AS_USER}=1"))
-        .arg(exe)
-        .args(args)
-        .exec();
+    let runuser = burrow_process::as_user(
+        "runuser",
+        &cfg.user,
+        &[("HOME", cfg.home.as_ref()), (AS_USER, "1".as_ref())],
+    );
+    let e = burrow_process::prefixed(&runuser, exe).args(args).exec();
     format!("runuser: {e}")
 }
 

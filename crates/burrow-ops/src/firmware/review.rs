@@ -42,13 +42,9 @@ Find the newest firmware the vendors publish for each ({hints}; microcode itself
     let start = flags.iter().copied().chain([cfg.project.as_str(), &task]);
     let key = burrow_process::job_key::of_start(&format!("firmware-review/{month}"), start);
     // As the user, whose job it is; proj finds the user's runtime dir itself.
-    let runuser = &cfg.tools.runuser;
-    let mut c = Command::new(runuser);
-    c.args(["-u", &cfg.user, "--"])
-        .arg(&cfg.tools.proj)
-        .arg("run")
-        .args(&flags)
-        .args(["--key", &key, "--join"]);
+    let words = burrow_process::as_user(&cfg.tools.runuser, &cfg.user, &[]);
+    let mut c = burrow_process::prefixed(&words, &cfg.tools.proj);
+    c.arg("run").args(&flags).args(["--key", &key, "--join"]);
     match c
         .arg(&cfg.project)
         .arg(&task)
@@ -59,7 +55,7 @@ Find the newest firmware the vendors publish for each ({hints}; microcode itself
     {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(Broke(format!("proj run: {s}"))),
-        Err(e) => Err(Broke(format!("{}: {e}", runuser.display()))),
+        Err(e) => Err(Broke(format!("{}: {e}", cfg.tools.runuser.display()))),
     }
 }
 

@@ -73,16 +73,16 @@ impl Config {
     /// What runs a program as the user, ahead of the program: runuser, with
     /// the user's home and runtime dir, and the PATH it's given.
     pub fn as_user(&self) -> Vec<OsString> {
-        vec![
-            self.runuser.clone().into(),
-            "-u".into(),
-            self.user.clone().into(),
-            "--".into(),
-            "env".into(),
-            format!("HOME={}", self.home).into(),
-            format!("XDG_RUNTIME_DIR=/run/user/{}", self.uid).into(),
-            format!("PATH={}", self.path).into(),
-        ]
+        let runtime = format!("/run/user/{}", self.uid);
+        burrow_process::as_user(
+            &self.runuser,
+            &self.user,
+            &[
+                ("HOME", self.home.as_ref()),
+                ("XDG_RUNTIME_DIR", runtime.as_ref()),
+                ("PATH", self.path.as_ref()),
+            ],
+        )
     }
 
     /// gh, as the user: the machine's gh, which takes the token of the
@@ -128,12 +128,7 @@ impl Config {
     /// `program`, to run as the user (`as_user`), its arguments still to
     /// come.
     pub fn run_as_user(&self, program: impl AsRef<OsStr>) -> Command {
-        let [runuser, rest @ ..] = &self.as_user()[..] else {
-            unreachable!("as_user starts with runuser")
-        };
-        let mut c = Command::new(runuser);
-        c.args(rest).arg(program);
-        c
+        burrow_process::prefixed(&self.as_user(), program)
     }
 
     /// What HOST-update recorded in its state file `name`, less its trailing

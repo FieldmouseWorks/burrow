@@ -120,7 +120,7 @@ what depends on it).
 | S5 | `burrow-flake-check` | `burrow-flake-check` | one CI program, served from the build store |
 | S5 | `burrow-house` | `burrow-house` | the house check, this crate map's check and the house sync |
 | S5 | `burrow-watchdog` | `burrow-watchdog` | detection (essential) apart from escalation (`jobs`) |
-| S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub, proj job keys |
+| S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub, proj job keys, runuser's words for a program run as a user |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | kept apart: a hot-path binary |
 | dev | `burrow-test` | `burrow-test` | shared test fixtures |
 

@@ -286,11 +286,9 @@ impl<'a> Agent<'a> {
 
     /// The same, as the user: runuser sets HOME from its entry.
     pub fn as_user_command<S: AsRef<OsStr>>(&self, args: &[S]) -> Command {
-        let mut c = self.command("runuser");
-        c.args(["-u", &self.cfg.user, "--"])
-            .arg(&self.exe)
-            .arg(&self.config)
-            .args(args);
+        let runuser = burrow_process::as_user("runuser", &self.cfg.user, &[]);
+        let mut c = burrow_process::prefixed(&runuser, &self.exe);
+        c.env("PATH", &self.path).arg(&self.config).args(args);
         c
     }
 
