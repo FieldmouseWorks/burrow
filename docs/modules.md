@@ -194,10 +194,10 @@ see [README.md](../README.md).
   once no pre-reset turn remains queued.
   Each role's model and effort are live settings
   ([settings](settings.md#engines-models-and-efforts-per-role)).
-  Machine starters always name a role: `flaky`, `dependency-dashboard`,
-  `baseline`, `stuck`, `advisory`, `backup`, `firmware`, `update`,
-  `red-main`, `renovate-sweep`, `watchdog`, `triage`, `planner`, and the
-  flow plugins' own (`plugins.fix.role`, `plugins.judge.role`). Inbox issues use `stuck` when they
+  Machine starters always name a role
+  ([crates/burrow-settings/src/registry.rs](../crates/burrow-settings/src/registry.rs));
+  the flow plugins default theirs (`plugins.fix.role`, `plugins.judge.role`).
+  Inbox issues use `stuck` when they
   have `inbox.unstickLabel`; other bot issues use `machine-inbox`. Machines map
   their own labels to roles with `burrow.proj.inbox.roles` (for example
   career drift), including machines without an App; the unstick label
