@@ -142,8 +142,9 @@ in
       description = "Conary's fix broker: the flow's fixes and stuck-role jobs, as proj jobs";
       wantedBy = [ "multi-user.target" ];
       # After the flow's configs are rendered, which it reads at each
-      # request (autoland/shadow.nix).
-      after = [ "network-online.target" ] ++ autoland.flow.render;
+      # request (autoland/shadow.nix), and linger-users.service so the
+      # user manager bus is up before startup reconcile queries jobs.
+      after = [ "network-online.target" "linger-users.service" ] ++ autoland.flow.render;
       wants = [ "network-online.target" ] ++ autoland.flow.render;
       # With no controller, the assertion above says why, rather than
       # flow.producer's throw.

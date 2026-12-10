@@ -88,6 +88,8 @@ struct Runner {
     held: Vec<(String, String)>,
     /// Jobs whose record read as over: no longer at work, as proj says.
     ended: Vec<String>,
+    /// Jobs that `proj _prune` deleted (`jobs/<id>` gone, `.keys/` and `.pruned/` remain).
+    pruned: Vec<String>,
     /// Whether a stop fails.
     stop_fails: bool,
     /// Whether a start reads as failed, though its job started.
@@ -139,20 +141,21 @@ impl Jobs for Fake {
     }
     fn stop(&self, id: &str) -> Result<(), String> {
         let mut r = self.0.lock().unwrap();
+        if r.pruned.iter().any(|p| p == id) {
+            return Err(format!("proj stop failed: no job {id}"));
+        }
         if r.stop_fails {
             return Err("proj stop failed".into());
         }
         r.stopped.push(id.into());
         Ok(())
     }
-    fn answers(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .answers
-            .as_ref()
-            .map(|a| a.to_string().into_bytes()))
+    fn answers(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        let r = self.0.lock().unwrap();
+        if r.pruned.iter().any(|p| p == id) {
+            return Ok(None);
+        }
+        Ok(r.answers.as_ref().map(|a| a.to_string().into_bytes()))
     }
 }
 
@@ -214,6 +217,22 @@ fn record(stage: &str) -> Record {
             effort: Some("high".into()),
             session: Some("s-1".into()),
         }),
+        pruned: None,
+    }
+}
+
+fn pruned_record(stage: &str) -> Record {
+    Record {
+        stage: stage.into(),
+        overdue_at: None,
+        ends: vec![],
+        turn: Some(Turn {
+            engine: Some("claude".into()),
+            model: Some("a-model".into()),
+            effort: Some("high".into()),
+            session: Some("s-1".into()),
+        }),
+        pruned: Some(json!({"id": "job-9", "outcome": stage})),
     }
 }
 
@@ -1016,23 +1035,53 @@ fn an_adopted_job_that_ended_failed_is_stopped_on_reconcile() {
 fn an_adopted_job_that_ended_failed_and_wont_stop_is_kept_on_reconcile() {
     let r = rig();
     let k = format!("{}/1", key(REPO, 7));
-    std::fs::write(
-        r.cfg.state.join("live").join(k.replace('/', "+")),
-        format!("{k}\n{HEAD}\nasks\n"),
-    )
-    .unwrap();
+    let live_file = r.cfg.state.join("live").join(k.replace('/', "+"));
+    std::fs::write(&live_file, format!("{k}\n{HEAD}\nasks\n")).unwrap();
     {
         let mut runner = r.runner.0.lock().unwrap();
-        runner.held.push((k, "job-9".into()));
+        runner.held.push((k.clone(), "job-9".into()));
         runner.stop_fails = true;
     }
     r.script(&[record("failed")], answered(None), &[HEAD]);
     assert_eq!(r.broker.reconcile(), Ok(1));
     assert_eq!(fs_count(&r.cfg.state.join("live")), 1);
-    let t = r.serve(1);
+    assert_eq!(
+        std::fs::read_to_string(&live_file).unwrap(),
+        format!("{k}\n\n\nkept\n")
+    );
+    let t = r.serve(3);
     let err = r.ask(&fix(HEAD)).unwrap_err();
+    assert!(
+        err.contains("at work already") && err.contains("won't stop"),
+        "{err}"
+    );
+    // Even if `why` later reads `done`, the Live::Kept hold refuses until stop succeeds.
+    r.script(&[record("done")], answered(None), &[HEAD]);
+    let err = r.ask(&fix(HEAD)).unwrap_err();
+    assert!(
+        err.contains("at work already") && err.contains("won't stop"),
+        "{err}"
+    );
+    r.runner.0.lock().unwrap().stop_fails = false;
+    r.ask(&fix(HEAD)).unwrap();
     t.join().unwrap();
-    assert!(err.contains("won't stop"), "{err}");
+    assert_eq!(r.runner.0.lock().unwrap().stopped, ["job-9"]);
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}
+
+#[test]
+fn a_kept_job_is_stopped_and_dropped_on_reconcile() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    std::fs::write(
+        r.cfg.state.join("live").join(k.replace('/', "+")),
+        format!("{k}\n\n\nkept\n"),
+    )
+    .unwrap();
+    r.runner.0.lock().unwrap().held.push((k, "job-9".into()));
+    assert_eq!(r.broker.reconcile(), Ok(0));
+    assert_eq!(r.runner.0.lock().unwrap().stopped, ["job-9"]);
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
 }
 
 #[test]
@@ -1046,4 +1095,167 @@ fn an_adopted_job_whose_proj_job_is_gone_is_dropped_on_reconcile() {
     .unwrap();
     assert_eq!(r.broker.reconcile(), Ok(0));
     assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}
+
+#[test]
+fn pruned_jobs_are_dropped_on_reconcile_without_stopping_or_keeping() {
+    for (outcome, kept_line) in [
+        ("failed", false),
+        ("done", false),
+        ("failed", true),
+        ("done", true),
+    ] {
+        let r = rig();
+        let k = format!("{}/1", key(REPO, 7));
+        let content = if kept_line {
+            format!("{k}\n\n\nkept\n")
+        } else {
+            format!("{k}\n{HEAD}\nasks\n")
+        };
+        std::fs::write(r.cfg.state.join("live").join(k.replace('/', "+")), content).unwrap();
+        {
+            let mut runner = r.runner.0.lock().unwrap();
+            runner.held.push((k, "job-9".into()));
+            runner.pruned.push("job-9".into());
+        }
+        r.script(&[pruned_record(outcome)], answered(None), &[HEAD]);
+        assert_eq!(
+            r.broker.reconcile(),
+            Ok(0),
+            "outcome={outcome} kept={kept_line}"
+        );
+        assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+        assert!(r.runner.0.lock().unwrap().stopped.is_empty());
+        // A fresh request runs cleanly without trying to stop or join job-9.
+        r.script(&[record("done")], answered(None), &[HEAD]);
+        let t = r.serve(1);
+        r.ask(&fix(HEAD)).unwrap();
+        t.join().unwrap();
+        let runner = r.runner.0.lock().unwrap();
+        assert_eq!(runner.started.len(), 1);
+        assert!(runner.stopped.is_empty());
+    }
+}
+
+#[test]
+fn pruned_kept_job_is_dropped_on_next_request_without_stopping() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    std::fs::write(
+        r.cfg.state.join("live").join(k.replace('/', "+")),
+        format!("{k}\n\n\nkept\n"),
+    )
+    .unwrap();
+    {
+        let mut runner = r.runner.0.lock().unwrap();
+        runner.held.push((k.clone(), "job-9".into()));
+        runner.stop_fails = true;
+    }
+    assert_eq!(r.broker.reconcile(), Ok(1));
+    {
+        let mut runner = r.runner.0.lock().unwrap();
+        runner.pruned.push("job-9".into());
+        runner.stop_fails = false;
+    }
+    r.script(
+        &[pruned_record("failed"), record("done")],
+        answered(None),
+        &[HEAD],
+    );
+    let t = r.serve(1);
+    r.ask(&fix(HEAD)).unwrap();
+    t.join().unwrap();
+    let runner = r.runner.0.lock().unwrap();
+    assert_eq!(runner.started.len(), 1);
+    assert!(runner.stopped.is_empty());
+    assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+}
+
+#[test]
+fn pruned_adopted_job_is_never_rejoined_and_is_dropped_when_superseded_or_outlived() {
+    // 1. Live::Adopted whose job was pruned before a matching request (never re-joined).
+    {
+        let r = restarted();
+        {
+            let mut runner = r.runner.0.lock().unwrap();
+            runner.pruned.push("job-1".into());
+        }
+        r.script(
+            &[pruned_record("done"), record("done")],
+            answered(None),
+            &[HEAD],
+        );
+        let t = r.serve(1);
+        let got = r.ask(&fix(HEAD)).unwrap();
+        t.join().unwrap();
+        assert_eq!(got["result"], json!({"status": "unchanged"}));
+        let runner = r.runner.0.lock().unwrap();
+        assert_eq!(
+            runner.started.len(),
+            2,
+            "must start fresh rather than join pruned job"
+        );
+        assert!(runner.stopped.is_empty());
+    }
+
+    // 2. Live::Adopted superseded by a new head after pruning.
+    {
+        let r = restarted();
+        {
+            let mut runner = r.runner.0.lock().unwrap();
+            runner.pruned.push("job-1".into());
+        }
+        r.script(
+            &[pruned_record("failed"), record("done")],
+            answered(None),
+            &[OTHER],
+        );
+        let t = r.serve(1);
+        r.ask(&fix(OTHER)).unwrap();
+        t.join().unwrap();
+        let runner = r.runner.0.lock().unwrap();
+        assert_eq!(runner.started.len(), 2);
+        assert!(runner.stopped.is_empty());
+        assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+    }
+
+    // 3. Live::Adopted outlived by another ask on the same head after pruning.
+    {
+        let r = restarted();
+        {
+            let mut runner = r.runner.0.lock().unwrap();
+            runner.pruned.push("job-1".into());
+        }
+        let mut other = fix(HEAD);
+        other["problems"].as_array_mut().unwrap().remove(1);
+        r.script(
+            &[pruned_record("failed"), record("done")],
+            json!({"pushed": null, "unable": null, "answers": [
+                {"problem": 0, "fixed": false, "reply": "a"},
+                {"problem": 1, "fixed": false, "reply": "b"},
+            ]}),
+            &[HEAD],
+        );
+        let t = r.serve(1);
+        r.ask(&other).unwrap();
+        t.join().unwrap();
+        let runner = r.runner.0.lock().unwrap();
+        assert_eq!(runner.started.len(), 2);
+        assert!(runner.stopped.is_empty());
+        assert_eq!(fs_count(&r.cfg.state.join("live")), 0);
+    }
+}
+
+#[test]
+fn pruned_job_let_go_returns_false_without_stopping() {
+    let r = rig();
+    let k = format!("{}/1", key(REPO, 7));
+    {
+        let mut runner = r.runner.0.lock().unwrap();
+        runner.held.push((k.clone(), "job-9".into()));
+        runner.pruned.push("job-9".into());
+    }
+    r.script(&[pruned_record("failed")], answered(None), &[HEAD]);
+    assert_eq!(r.broker.let_go(&k), Ok(false));
+    assert!(r.runner.0.lock().unwrap().stopped.is_empty());
 }

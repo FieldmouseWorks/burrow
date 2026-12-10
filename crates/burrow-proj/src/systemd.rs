@@ -30,12 +30,67 @@ pub fn systemd_run(cfg: &Config) -> Command {
     user(&cfg.tools.systemd_run)
 }
 
-/// Whether the unit is up.
+/// What `systemctl --user` reports of a unit's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnitState {
+    /// Active or transitioning (`active`, `activating`, `deactivating`,
+    /// `reloading`, `refreshing`, `maintenance`).
+    Up,
+    /// Positively observed `inactive` or `failed`.
+    Gone,
+    /// Systemd could not be queried (e.g., user bus unavailable).
+    Unknown(String),
+}
+
+/// Observe `unit`'s state via `systemctl --user is-active`, retrying briefly
+/// on transient user-bus disconnects (e.g., while `user@UID.service` re-execs).
+/// Treating transitional states (`activating`, `deactivating`, etc.) as `Up`
+/// and bus errors as `Unknown` ensures callers don't mistake a starting unit
+/// or re-execing manager for a failed job.
+pub(crate) fn observe_unit(cfg: &Config, unit: &str) -> UnitState {
+    let mut last_err = String::new();
+    for attempt in 0..20 {
+        let out = match systemctl(cfg).args(["is-active", unit]).output() {
+            Ok(out) => out,
+            Err(e) => return UnitState::Unknown(format!("systemctl is-active {unit}: {e}")),
+        };
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match state.as_str() {
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+            | "maintenance" => return UnitState::Up,
+            "inactive" | "failed" => return UnitState::Gone,
+            "" => {
+                if out.status.success() {
+                    return UnitState::Up;
+                }
+                if out.status.code() == Some(3) {
+                    return UnitState::Gone;
+                }
+            }
+            other => {
+                return UnitState::Unknown(format!(
+                    "unexpected is-active state {other:?} for {unit}"
+                ));
+            }
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if attempt + 1 < 20 && transient_bus_error(&out.stderr) {
+            last_err = stderr;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return UnitState::Unknown(if stderr.is_empty() {
+            format!("systemctl is-active {unit} failed ({})", out.status)
+        } else {
+            stderr
+        });
+    }
+    UnitState::Unknown(last_err)
+}
+
+/// Whether the unit is up (including `activating` and `deactivating`).
 pub fn active(cfg: &Config, unit: &str) -> bool {
-    systemctl(cfg)
-        .args(["-q", "is-active", unit])
-        .status()
-        .is_ok_and(|s| s.success())
+    matches!(observe_unit(cfg, unit), UnitState::Up)
 }
 
 /// Whether `systemctl --user` failed because the user manager's private socket

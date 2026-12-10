@@ -211,8 +211,11 @@ fn usage_is_one_json_value_with_zero_one_or_multiple_github_readings() {
 #[test]
 fn why_reads_a_job_whose_id_holds_a_hash() {
     let tmp = tempfile::TempDir::new().unwrap();
+    let ctl = tmp.path().join("systemctl");
+    burrow_test::executable(&ctl, "#!/bin/sh\necho inactive\nexit 3\n");
     let mut v = crate::config::tests::example();
     v["jobs"] = tmp.path().to_str().unwrap().into();
+    v["tools"]["systemctl"] = ctl.to_str().unwrap().into();
     let cfg: Config = serde_json::from_value(v).unwrap();
     let id = "api#2-20261118-151628-kcdb";
     fs::create_dir(tmp.path().join(id)).unwrap();
@@ -247,4 +250,175 @@ fn why_reads_a_job_whose_id_holds_a_hash() {
     ] {
         assert_eq!(crate::inbox::record::issue_target(not), None, "{not}");
     }
+}
+
+fn why_cfg(dir: &std::path::Path, systemctl_script: &str) -> Config {
+    let ctl = dir.join("systemctl");
+    burrow_test::executable(&ctl, systemctl_script);
+    let mut v = crate::config::tests::example();
+    v["jobs"] = dir.join("jobs").to_str().unwrap().into();
+    v["hostState"] = dir.join("control").to_str().unwrap().into();
+    v["scratch"] = dir.join("scratch").to_str().unwrap().into();
+    v["tools"]["systemctl"] = ctl.to_str().unwrap().into();
+    fs::create_dir_all(dir.join("jobs")).unwrap();
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn proj_stop_succeeds_for_pruned_job_while_withdraw_refuses() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = why_cfg(tmp.path(), "#!/bin/sh\necho inactive\nexit 3\n");
+    let id = "web-20261101-120000-ABCD";
+    let pruned_dir = cfg.jobs.join(".pruned");
+    fs::create_dir_all(&pruned_dir).unwrap();
+    fs::write(
+        pruned_dir.join("pruned-2026-11.jsonl"),
+        serde_json::json!({
+            "id": id,
+            "project": "web",
+            "role": "fix",
+            "link": null,
+            "turn": "1",
+            "outcome": "failed",
+            "started": 1_793_534_400,
+            "ended": 1_793_534_500,
+            "pruned": 1_794_800_000,
+            "engine": "claude",
+            "model": null,
+            "effort": null,
+            "session": null,
+            "by": "proj _prune",
+            "at": 1_794_800_000,
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    assert_eq!(super::stop(&cfg, id, false).map_err(|f| f.code), Ok(()));
+    assert!(!cfg.jobs.join(id).exists());
+    assert_eq!(super::stop(&cfg, id, true).map_err(|f| f.code), Err(1));
+}
+
+#[test]
+fn why_treats_activating_deactivating_and_restoring_as_live() {
+    for (label, state_out, exit_code, restoring, slotted, want) in [
+        ("activating", "activating", 3, false, false, "queued"),
+        ("deactivating", "deactivating", 3, false, true, "running"),
+        ("restoring", "inactive", 3, true, false, "queued"),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = why_cfg(
+            tmp.path(),
+            &format!("#!/bin/sh\necho {state_out}\nexit {exit_code}\n"),
+        );
+        let id = "web-20261101-120000-LIVE";
+        let job = Job::new(&cfg, id);
+        fs::create_dir_all(&job.dir).unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.path("prompt.1"), "go").unwrap();
+        if slotted {
+            fs::write(job.turn("1", "slot"), "1\n").unwrap();
+        }
+        if restoring {
+            fs::write(crate::policy::path(&job, "restoring"), "{}").unwrap();
+        }
+        let stage = crate::record::stage_checked(&job).unwrap();
+        assert_eq!(stage.to_string(), want, "{label}");
+        assert_eq!(
+            super::dispatch(&cfg, &["why".into(), id.into(), "--json".into()]).map_err(|f| f.code),
+            Ok(()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn why_retries_transient_bus_errors_and_fails_when_unobserved_without_outcome() {
+    // Transient bus error that recovers within retries succeeds as live.
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let count_file = tmp.path().join("count");
+        let cfg = why_cfg(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+c=$(cat '{count}' 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" >'{count}'
+if [ "$c" -lt 3 ]; then
+  echo "Failed to connect to user scope bus via local transport: Connection refused" >&2
+  exit 1
+fi
+echo active
+exit 0
+"#,
+                count = count_file.display()
+            ),
+        );
+        let id = "web-20261101-120000-BUS1";
+        let job = Job::new(&cfg, id);
+        fs::create_dir_all(&job.dir).unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.path("prompt.1"), "go").unwrap();
+        assert_eq!(
+            crate::record::stage_checked(&job).unwrap().to_string(),
+            "queued"
+        );
+    }
+
+    // Persistent bus error without outcome fails `proj why`, preserving live jobs in reconcile.
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = why_cfg(
+            tmp.path(),
+            "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n",
+        );
+        let id = "web-20261101-120000-BUS2";
+        let job = Job::new(&cfg, id);
+        fs::create_dir_all(&job.dir).unwrap();
+        job.set_turns(1).unwrap();
+        fs::write(job.path("prompt.1"), "go").unwrap();
+        let err = super::dispatch(&cfg, &["why".into(), id.into(), "--json".into()]).unwrap_err();
+        assert_eq!(err.code, 1);
+
+        // Once an outcome file exists, `proj why` reports that outcome even if systemd is down.
+        fs::write(job.turn("1", "outcome"), "done\n").unwrap();
+        assert_eq!(
+            super::dispatch(&cfg, &["why".into(), id.into(), "--json".into()]).map_err(|f| f.code),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn why_synchronizes_with_job_read_lock_during_policy_transition() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = why_cfg(tmp.path(), "#!/bin/sh\necho inactive\nexit 3\n");
+    let id = "web-20261101-120000-LOCK";
+    let job = Job::new(&cfg, id);
+    fs::create_dir_all(&job.dir).unwrap();
+    job.set_turns(1).unwrap();
+    fs::write(job.path("prompt.1"), "go").unwrap();
+    fs::write(
+        crate::policy::path(&job, "park"),
+        r#"{"state":"queued","turn":"1","first":false,"at":1}"#,
+    )
+    .unwrap();
+
+    // Hold the exclusive job lock (as `proj _policy` does across park -> restoring -> turn launch)
+    // and ensure `proj why` waits until the transition commits before reading state.
+    let held = job.lock().unwrap();
+    let cfg_wait = cfg.clone();
+    let t = std::thread::spawn(move || {
+        super::dispatch(&cfg_wait, &["why".into(), id.into(), "--json".into()])
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.is_finished(), "proj why must wait for job.read_lock()");
+    fs::rename(
+        crate::policy::path(&job, "park"),
+        crate::policy::path(&job, "restoring"),
+    )
+    .unwrap();
+    drop(held);
+    t.join().unwrap().unwrap();
 }

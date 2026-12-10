@@ -384,6 +384,9 @@ impl Broker {
                     let _ = fs::remove_file(&path);
                 }
                 Ok(Some(id)) => match self.jobs.why(&id) {
+                    Ok(record) if record.pruned() => {
+                        let _ = fs::remove_file(&path);
+                    }
                     Ok(record) if !record.live() && !record.done() => match self.jobs.stop(&id) {
                         Ok(()) => {
                             let _ = fs::remove_file(&path);
@@ -411,9 +414,18 @@ impl Broker {
     }
 
     /// Stop the job held under `job`, if there is one: whether there was.
-    fn let_go(&self, job: &str) -> Result<bool, String> {
+    pub(crate) fn let_go(&self, job: &str) -> Result<bool, String> {
         match self.jobs.find(job)? {
-            Some(id) => self.jobs.stop(&id).map(|()| true),
+            Some(id) => {
+                if self.jobs.why(&id).is_ok_and(|r| r.pruned()) {
+                    return Ok(false);
+                }
+                match self.jobs.stop(&id) {
+                    Ok(()) => Ok(true),
+                    Err(_) if self.jobs.why(&id).is_ok_and(|r| r.pruned()) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
             None => Ok(false),
         }
     }
@@ -604,12 +616,14 @@ impl Broker {
                     .map_err(|e| format!("{what} may be at work already, as {}: {e}", entry.job))?;
                 match found {
                     Some(id) if entry.asked.as_deref() == Some(asks) => {
-                        job.clone_from(&entry.job);
-                        joined = Some(Joined {
-                            id,
-                            head: entry.head.clone(),
-                            handed: entry.handed,
-                        });
+                        if !self.jobs.why(&id).is_ok_and(|r| r.pruned()) {
+                            job.clone_from(&entry.job);
+                            joined = Some(Joined {
+                                id,
+                                head: entry.head.clone(),
+                                handed: entry.handed,
+                            });
+                        }
                     }
                     Some(id)
                         if now
@@ -647,9 +661,10 @@ impl Broker {
     }
 
     /// Stop the re-adopted job `id`, handed a head the PR has moved past,
-    /// unless its turn ended done.
+    /// unless its turn ended done or was already pruned.
     fn superseded(&self, id: &str) -> Result<(), String> {
-        if self.jobs.why(id)?.done() {
+        let record = self.jobs.why(id)?;
+        if record.pruned() || record.done() {
             return Ok(());
         }
         self.jobs.stop(id)
@@ -665,6 +680,9 @@ impl Broker {
             .jobs
             .why(id)
             .map_err(|e| format!("{what} may be at work already, as {id}: {e}"))?;
+        if record.pruned() {
+            return Ok(());
+        }
         if record.live() {
             return Err(format!(
                 "{what} is at work already, as {id}, from before the broker's restart"
