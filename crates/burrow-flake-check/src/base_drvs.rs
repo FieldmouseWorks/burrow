@@ -29,6 +29,14 @@
 //! that can't be made, or that anyone but this user may write, keeps none
 //! (an entry decides what the negative compares). At most [`KEPT`] are
 //! kept, the least recently taken going first.
+//!
+//! Where it helps, and whom it trusts: the negative runs only in an Actions
+//! job, so a hosted runner's fresh home, or an ephemeral runner's, never
+//! has an entry to take; a self-hosted runner that keeps its home does.
+//! There every job the runner takes runs as the same user and can write
+//! that home, as it can the user's git and nix config, so an entry is as
+//! trusted as the runner's jobs are: on a runner that takes jobs whose
+//! steps aren't trusted, set `BURROW_NEGATIVE_BASE_CACHE_DIR` empty.
 use super::*;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
