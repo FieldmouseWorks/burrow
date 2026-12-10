@@ -1291,7 +1291,8 @@ fn the_waiting_marker_is_there_only_while_the_work_is_queued() {
 }
 
 // The same through the kit's own server: a handler that queues its work is
-// heard by the plugin, and one that answers at once never marks it waiting.
+// heard by the plugin, and one that never queues never marks it waiting,
+// looked at while that handler is still at work.
 #[test]
 fn a_handler_that_queues_its_work_pauses_its_plugins_deadline() {
     let dir = tempfile::tempdir().unwrap();
@@ -1300,6 +1301,8 @@ fn a_handler_that_queues_its_work_pauses_its_plugins_deadline() {
     let server = Server::bind(&socket, me(), crate::serve::Gate::open()).unwrap();
     let (go, gate) = std::sync::mpsc::channel::<()>();
     let gate = Mutex::new(gate);
+    let (started, at_work) = std::sync::mpsc::channel::<()>();
+    let started = Mutex::new(started);
     let t = thread::spawn(move || {
         server
             .once(&|_: Request, work: &Work| {
@@ -1311,7 +1314,11 @@ fn a_handler_that_queues_its_work_pauses_its_plugins_deadline() {
             })
             .unwrap();
         server
-            .once(&|_: Request, _: &Work| Ok(answer("at once".into())))
+            .once(&|_: Request, _: &Work| {
+                started.lock().unwrap().send(()).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                Ok(answer("never queued".into()))
+            })
             .unwrap();
     });
     let asked = ask_marked(plugin(&socket), &marker);
@@ -1321,7 +1328,11 @@ fn a_handler_that_queues_its_work_pauses_its_plugins_deadline() {
     go.send(()).unwrap();
     assert_eq!(asked.join().unwrap().unwrap()["summary"], "ran");
     let asked = ask_marked(plugin(&socket), &marker);
-    assert_eq!(asked.join().unwrap().unwrap()["summary"], "at once");
+    at_work.recv().unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "work never queued isn't waiting");
+    go.send(()).unwrap();
+    assert_eq!(asked.join().unwrap().unwrap()["summary"], "never queued");
     assert!(!marker.exists());
     t.join().unwrap();
 }
