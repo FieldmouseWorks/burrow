@@ -139,7 +139,7 @@ let
   # are written from what evaluation reads, never paths into the repo, so
   # only the member's sources and what it uses are its inputs.
   readToml = path: builtins.fromTOML (builtins.readFile path);
-  rootToml = readToml (rustDir + "/Cargo.toml");
+  inherit (rustWorkspace) rootToml;
   lockToml = readToml (rustDir + "/Cargo.lock");
   memberDirs =
     let dirs = rootToml.workspace.members or [ ]; in
@@ -147,10 +147,7 @@ let
     else if lib.any (d: builtins.match ".*[*?[].*" d != null) dirs then throw "rust.members: name each member in ${rustCfg.dir}/Cargo.toml, not by a glob"
     else dirs;
   memberToml = dir: readToml (rustDir + "/${dir}/Cargo.toml");
-  # A manifest's dependency tables, by kind and by target.
-  depTables = toml:
-    lib.concatMap (t: map (kind: t.${kind} or { }) [ "dependencies" "dev-dependencies" "build-dependencies" ])
-      ([ toml ] ++ lib.attrValues (toml.target or { }));
+  inherit (rustWorkspace) depTables;
   # PATH, as DIR's manifest gives it, from the workspace's root.
   fromRoot = dir: path: lib.concatStringsSep "/" (lib.foldl'
     (parts: part:
@@ -270,66 +267,10 @@ let
   # manifest, the workspace's members (globs matched as Cargo does, less its
   # exclude), and whatever any of those depends on by path, its own or the
   # workspace's; any other Cargo.toml (a fixture) is just a file.
-  rustRoot = builtins.unsafeDiscardStringContext (toString rustDir);
-  # An absolute path under rustRoot, as a path into rustDir: read through
-  # it as Nix read the source, whatever the file's name.
-  pathOf = p: if p == rustRoot then rustDir else rustDir + "/${lib.removePrefix "${rustRoot}/" p}";
-  # PATH, relative to DIR, as an absolute path, with `.` and `..` resolved.
-  resolvePath = dir: rel: "/" + lib.concatStringsSep "/" (lib.foldl'
-    (acc: part: if part == "" || part == "." then acc else if part == ".." then lib.init acc else acc ++ [ part ])
-    [ ] (lib.splitString "/" "${dir}/${rel}"));
-  cargoDirs =
-    let
-      ws = rootToml.workspace or { };
-      # Cargo's member globs as regexes over a directory's path from the
-      # root, with a trailing slash: `*`, `?`, `[...]` and `[!...]` within
-      # a part, `**` for any number of parts, everything else literal, and
-      # `.` and `..` parts resolved first. Matched against every directory
-      # with a Cargo.toml, so a branch the glob doesn't reach is no error.
-      globRegex = pattern:
-        let
-          parts = lib.foldl' (acc: p: if p == "" || p == "." then acc else if p == ".." then lib.init acc else acc ++ [ p ])
-            [ ] (lib.splitString "/" pattern);
-          # One character on: st is what's made so far, whether it's in a
-          # class, and whether the class has nothing in it yet (where `!`
-          # negates and `]` is itself, as a POSIX bracket takes it first).
-          char = st: c:
-            let add = x: st // { out = st.out + x; fresh = false; }; in
-            if st.inClass then
-              (if c == "]" && !st.fresh then add "]" // { inClass = false; }
-              else if c == "!" && st.fresh && lib.hasSuffix "[" st.out then st // { out = st.out + "^"; }
-              # A class's characters are its own: a POSIX bracket has no escapes.
-              else add c)
-            else if c == "[" then st // { out = st.out + "["; inClass = true; fresh = true; }
-            else if c == "*" then add "[^/]*"
-            else if c == "?" then add "[^/]"
-            else if builtins.elem c [ "." "+" "(" ")" "{" "}" "|" "^" "$" "\\" "]" ] then add ("\\" + c)
-            else add c;
-          part = p: if p == "**" then "([^/]+/)*"
-            else (lib.foldl' char { inClass = false; fresh = false; out = ""; } (lib.stringToCharacters p)).out + "/";
-        in
-        lib.concatStrings (map part parts);
-      manifestDirs = map (f: builtins.unsafeDiscardStringContext (toString (dirOf f)))
-        (builtins.filter (f: baseNameOf f == "Cargo.toml") (lib.filesystem.listFilesRecursive rustDir));
-      relOf = d: lib.removePrefix "${rustRoot}/" d + "/";
-      excluded = map (e: relOf (resolvePath rustRoot e)) (ws.exclude or [ ]);
-      members = builtins.filter
-        (d: d != rustRoot && lib.any (g: builtins.match (globRegex g) (relOf d) != null) (ws.members or [ ])
-          && !(lib.any (e: lib.hasPrefix e (relOf d)) excluded))
-        manifestDirs;
-      # The directories DIR's manifest depends on by path.
-      pathDeps = dir: lib.concatMap (t: lib.concatLists (lib.mapAttrsToList (name: d:
-        let inherited = ws.dependencies.${name} or { }; in
-        if !builtins.isAttrs d then [ ]
-        else if d ? path then [ (resolvePath dir d.path) ]
-        else if (d.workspace or false) && builtins.isAttrs inherited && inherited ? path then [ (resolvePath rustRoot inherited.path) ]
-        else [ ]) t)) (depTables (readToml (pathOf "${dir}/Cargo.toml")));
-    in
-    map (x: x.key) (builtins.genericClosure {
-      startSet = map (key: { inherit key; }) ([ rustRoot ] ++ members);
-      # One outside the directory isn't built from it.
-      operator = x: map (key: { inherit key; }) (builtins.filter (d: lib.hasPrefix "${rustRoot}/" d) (pathDeps x.key));
-    });
+  # Which directories those are, and which `cargo test --workspace` tests
+  # (testedDirs), lib/rust-workspace.nix reads from the manifests.
+  rustWorkspace = import ./rust-workspace.nix { inherit lib rustDir; };
+  inherit (rustWorkspace) rustRoot pathOf resolvePath fromRust cargoDirs testedDirs;
   cargoPackages =
     let
       info = dir:
@@ -668,8 +609,8 @@ let
         passthru.testFiles = import ./rust-test-files.nix {
           root = rustDir;
           prefix = if rustCfg.dir == "." then "" else rustCfg.dir;
-          packages = map (d: if d == rustRoot then "" else lib.removePrefix "${rustRoot}/" d)
-            (builtins.filter (d: d != rustRoot || rootToml ? package) cargoDirs);
+          packages = map fromRust (lib.attrNames cargoPackages);
+          tested = map fromRust testedDirs;
           inherit (rustCfg) include;
         };
         # A crate's test executables, built as rust-test builds them but not

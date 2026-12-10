@@ -1,0 +1,17 @@
+# A workspace whose members are an explicit one and a path dependency's
+# implicit one; a path dependency the workspace excludes, or on a workspace
+# of its own (which Cargo refuses outright), is loaded but no member, nor
+# is what it depends on.
+[package]
+name = "ws-root"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ws-implicit = { path = "implicit" }
+ws-nested = { path = "nested" }
+ws-excluded = { path = "excluded" }
+
+[workspace]
+members = ["member"]
+exclude = ["excluded"]
