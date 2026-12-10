@@ -18,7 +18,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -248,10 +247,7 @@ fn sync(wake: &Path, repos: &[String]) -> bool {
 /// Books `repo`'s next pass five minutes on; whether that was written.
 fn again(wake: &Path, repo: &str) -> bool {
     say!("{repo}: GitHub is unavailable; again in five minutes");
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        + AGAIN;
+    let at = burrow_process::stamp().as_secs() + AGAIN;
     match book(wake, repo, at) {
         Ok(()) => true,
         Err(e) => {

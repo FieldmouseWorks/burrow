@@ -222,8 +222,8 @@ fn prepare_lower(cfg: &Config, off: &[Level], failed: &mut Vec<String>) -> Vec<S
 }
 
 fn cn(flow: &Flow, args: &[&str]) -> Command {
-    let runuser = burrow_process::as_user(&flow.runuser, &flow.user, &[]);
-    let mut command = burrow_process::prefixed(&runuser, &flow.cn);
+    let as_user = burrow_process::as_user(&flow.runuser, &flow.user, &[]);
+    let mut command = burrow_process::prefixed(&as_user, &flow.cn);
     command.args(args).envs(&flow.env);
     command
 }

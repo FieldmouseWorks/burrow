@@ -117,8 +117,8 @@ fn hand_over(cfg: &Config, st: &mut State) -> Result<(), String> {
 /// environment. That leaves root's runtime dir, when it has one, which
 /// would send a job to root's own manager: proj finds the user's itself.
 fn as_user(cfg: &Config, program: &Path) -> Command {
-    let runuser = burrow_process::as_user(&cfg.tools.runuser, &cfg.user, &[]);
-    let mut c = burrow_process::prefixed(&runuser, program);
+    let as_user = burrow_process::as_user(&cfg.tools.runuser, &cfg.user, &[]);
+    let mut c = burrow_process::prefixed(&as_user, program);
     c.env_remove("XDG_RUNTIME_DIR").stdin(Stdio::null());
     c
 }

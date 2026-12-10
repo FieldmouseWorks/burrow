@@ -674,13 +674,16 @@ fn a_bump_main_moved_under_goes_up_with_its_pins_after_main_goes_live() {
     fs::write(
         m.home("after-check"),
         format!(
-            "git -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            "rm -f {}\ngit -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            m.home("during-check").display(),
             next.display(),
             sha('d'),
             m.home("upstream-nixpkgs").display()
         ),
     )
     .unwrap();
+    // Main moves once both VM tests are building, as they do two at once.
+    m.waiting_for_company(30);
     // It starts over, and main, which no longer runs, goes live first.
     assert_eq!(once(&m.cfg, &mut none_open(), false), 0);
     let main = m.main();
@@ -692,10 +695,18 @@ fn a_bump_main_moved_under_goes_up_with_its_pins_after_main_goes_live() {
         )
     );
     assert!(m.cfg.state.join("kept-bump").exists());
+    // Both its VM tests ran, two at once, before main moved under it.
+    let ran = m.kept("vm-tests");
+    assert!(
+        ["vm ", "boot "]
+            .iter()
+            .all(|c| ran.lines().any(|l| l.starts_with(c))),
+        "{ran}"
+    );
 
     // The next run puts up the bump it was testing, on the new main: its
-    // first test, the same derivation, isn't built again.
-    let before = m.kept("vm-tests").lines().count();
+    // tests, the same derivations, aren't built again.
+    let before = ran.lines().count();
     assert_eq!(once(&m.cfg, &mut none_open(), false), 0);
     assert_eq!(
         said(&m),
@@ -710,8 +721,7 @@ fn a_bump_main_moved_under_goes_up_with_its_pins_after_main_goes_live() {
         .skip(before)
         .map(String::from)
         .collect();
-    assert_eq!(built.len(), 1, "{built:?}");
-    assert!(built[0].starts_with("boot "), "{built:?}");
+    assert!(built.is_empty(), "{built:?}");
     assert_eq!(m.work(&["rev-parse", "HEAD^"]), main);
     assert!(
         !m.cfg.state.join("kept-bump").exists(),

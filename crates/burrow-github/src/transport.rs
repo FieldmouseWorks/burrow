@@ -92,10 +92,8 @@ pub(crate) fn gh_api_within(
     owner: Option<&str>,
     bounds: &Bounds,
 ) -> Result<Response, Failed> {
-    let mut cmd = burrow_process::prefixed(
-        &gh.via,
-        gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh")),
-    );
+    let program = gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh"));
+    let mut cmd = burrow_process::prefixed(&gh.via, program);
     cmd.envs(gh.env.iter().cloned());
     cmd.args(["api", "-i", "-X", method, path]);
     if let Some(t) = &gh.token {

@@ -63,10 +63,7 @@ pub fn note(
         status["offMain"] = at.into();
     }
     let path = cfg.state.join("status.json");
-    let new = cfg.state.join("status.json.new");
-    if let Err(e) =
-        fs::write(&new, status.to_string() + "\n").and_then(|()| fs::rename(&new, &path))
-    {
+    if let Err(e) = burrow_process::durable::write_public(&path, status.to_string() + "\n") {
         eprintln!("{}: {}: {e}", cfg.update, path.display());
     }
 }
@@ -176,7 +173,7 @@ fn iso(t: Timestamp) -> String {
 
 /// Now, in seconds since the epoch, as `date +%s` says it.
 pub fn epoch() -> i64 {
-    Timestamp::now().as_second()
+    i64::try_from(burrow_process::stamp().as_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         eprintln!("burrow-probe: /proc/self/status says no uid");
         return ExitCode::FAILURE;
     };
-    let now = jiff::Timestamp::now().as_second();
+    let now = burrow_process::stamp().as_secs() as i64;
     let m = Machine {
         cfg: &cfg,
         root: PathBuf::from("/"),

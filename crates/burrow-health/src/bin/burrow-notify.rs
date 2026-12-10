@@ -3,13 +3,12 @@
 //! GitHub does, 2 on a usage error, and `pending` answers 0 or 1.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use burrow_github::Gh;
 use burrow_health::notify::{Ask, Config, Journal, Priority, USAGE, pending, run};
@@ -77,9 +76,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = burrow_process::stamp().as_secs();
     run(&cfg, &ask, &mut Gh::default(), &mut journal, now);
     ExitCode::SUCCESS
 }
@@ -112,12 +109,12 @@ fn as_user(cfg: &Config, args: &[OsString]) -> String {
         Ok(exe) => exe,
         Err(e) => return format!("its own path: {e}"),
     };
-    let runuser = burrow_process::as_user(
+    let words = burrow_process::as_user(
         "runuser",
         &cfg.user,
-        &[("HOME", cfg.home.as_ref()), (AS_USER, "1".as_ref())],
+        &[("HOME", cfg.home.as_os_str()), (AS_USER, OsStr::new("1"))],
     );
-    let e = burrow_process::prefixed(&runuser, exe).args(args).exec();
+    let e = burrow_process::prefixed(&words, exe).args(args).exec();
     format!("runuser: {e}")
 }
 

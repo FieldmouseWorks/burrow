@@ -48,7 +48,6 @@ use std::io::{self, Seek};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use burrow_settings::landing::{Owner, Record};
 use burrow_settings::pipeline::Layer;
@@ -534,11 +533,7 @@ impl Config {
             text.extend_from_slice(line);
             text.push(b'\n');
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        text.extend_from_slice(format!("{now}\n").as_bytes());
+        text.extend_from_slice(format!("{}\n", now()).as_bytes());
         let mut tmp = OsString::from(file.as_os_str());
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -603,10 +598,7 @@ fn only_quota_errors(file: &mut fs::File) -> bool {
 
 /// The time now, in seconds since the epoch, as wake files have it.
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+    burrow_process::stamp().as_secs()
 }
 
 #[cfg(test)]

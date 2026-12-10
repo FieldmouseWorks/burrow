@@ -65,10 +65,7 @@ fn pass(config: &str, dry: bool, only: Option<&str>) -> Result<bool, String> {
         .open(&lock)
         .and_then(|f| f.lock().map(|()| f))
         .map_err(|e| format!("{}: {e}", lock.display()))?;
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
+    let started = burrow_process::stamp().as_secs();
     let mut work = Work::new(cfg.work.clone());
     let ran = pass::run(
         &cfg,

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use burrow_settings::landing::{Owner, Record};
 use conary_core::op::Repo;
@@ -180,9 +180,7 @@ impl std::fmt::Display for WatchError {
 /// Project all `conaryd`-held repos, write both projection files durably, and
 /// kick `burrow-watchdog` when items, notices, or `watch.at` advance.
 pub fn run(cfg: &WatchConfig) -> Result<Projection, WatchError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = burrow_process::stamp().as_secs();
     run_at(cfg, now)
 }
 

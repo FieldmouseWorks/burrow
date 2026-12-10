@@ -227,3 +227,252 @@ fn a_run_recipe_holds_no_build_slot() {
     lay(cfg.bench(), &cfg.mirror(REPO), &id, &spec, &|| false).unwrap();
     assert_eq!(work::slot(cfg.bench(), &id, false), None);
 }
+
+/// nix as an evaluation the PR's flake fails, which keeps each call it gets
+/// in `calls`: a proof that evaluates fails, and one that doesn't passes.
+fn evaluating_fails(calls: &Path) -> String {
+    format!(
+        "echo \"$*\" >> '{}'\n{}",
+        calls.display(),
+        failing("error: flake 'git+file://x' does not provide attribute 'proofs'")
+    )
+}
+
+/// nix-store as a store that has every path asked of it but those in
+/// `gone`, and builds what it's asked to at once.
+fn store_without(gone: &str) -> String {
+    format!(
+        "case \"$1\" in\n\
+         --query) echo /nix/store/x-top ;;\n\
+         --check-validity) for p in \"$@\"; do case \"$p\" in {gone}) echo \"$p\" ;; esac; done ;;\n\
+         esac"
+    )
+}
+
+#[test]
+fn a_ready_prepare_ends_its_log_with_the_derivation_it_evaluated() {
+    let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
+    let nix = format!(
+        "case \"$*\" in\n*' eval '*) echo {TOP} ;;\n*'derivation show'*) cat '{}' ;;\nesac",
+        fixtures.join("derivation-show.json").display()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let b = Rigged::new(Mode::Prepare, &nix, &store(dir.path(), 0));
+    let (code, log) = b.work();
+    assert_eq!(code, FAILED, "{log}");
+    assert_eq!(
+        log.lines().last(),
+        Some(format!("burrow-proof: derivation {TOP}").as_str())
+    );
+    assert_eq!(
+        crate::prepared::said(&b.cfg.log(&b.id)).as_deref(),
+        Some(TOP)
+    );
+    // Not ready: its last word is why, and no derivation is taken from it.
+    let b = Rigged::new(
+        Mode::Prepare,
+        &format!("echo {TOP}"),
+        "echo 'error: the store is down' >&2\nexit 1",
+    );
+    let (code, log) = b.work();
+    assert_eq!(code, BROKE, "{log}");
+    assert_eq!(crate::prepared::said(&b.cfg.log(&b.id)), None, "{log}");
+}
+
+/// nix as an evaluation of `TOP` whose `derivation show` is the fixture's.
+fn evaluating_top() -> String {
+    let fixtures = burrow_test::manifest_dir!().join("src/fixtures");
+    format!(
+        "case \"$*\" in\n*' eval '*) echo {TOP} ;;\n*'derivation show'*) cat '{}' ;;\nesac",
+        fixtures.join("derivation-show.json").display()
+    )
+}
+
+#[test]
+fn a_ready_prepares_derivation_starts_a_line_of_its_own() {
+    // Its last command's output ends with no line's end: the derivation's
+    // line is still the log's own last line.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), 0).replace(
+        "else shift;",
+        "else printf 'copying path, cut short' >&2; shift;",
+    );
+    let b = Rigged::new(Mode::Prepare, &evaluating_top(), &store);
+    let (code, log) = b.work();
+    assert_eq!(code, FAILED, "{log}");
+    assert!(log.contains("copying path, cut short\n"), "{log}");
+    assert_eq!(
+        crate::prepared::said(&b.cfg.log(&b.id)).as_deref(),
+        Some(TOP),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_prepare_whose_derivation_cant_be_written_broke() {
+    // A log that takes nothing (the filesystem's full, or a file size limit
+    // reached): whatever the PR's output left last in it is never taken
+    // for its derivation, so the prepare isn't ready.
+    let dir = tempfile::tempdir().unwrap();
+    let b = Rigged::new(Mode::Prepare, &evaluating_top(), &store(dir.path(), 0));
+    let log = b.cfg.log(&b.id);
+    std::fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+    assert_eq!(work::work(b.cfg.bench(), &b.id, &mut Bare), BROKE);
+}
+
+#[test]
+fn a_proof_handed_its_prepares_derivation_realises_it_with_no_evaluation() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("nix-calls");
+    let b = Rigged::new(
+        Mode::Proof,
+        &evaluating_fails(&calls),
+        &store_without("none"),
+    );
+    crate::prepared::hand(&b.cfg.run(&b.id), TOP).unwrap();
+    let (code, log) = b.work();
+    assert_eq!(code, PASSED, "{log}");
+    assert!(!calls.exists(), "nothing evaluated: {log}");
+    assert!(
+        log.contains(&format!(
+            "burrow-proof: its derivation, as its prepare evaluated it: {TOP}"
+        )),
+        "{log}"
+    );
+    // The same proof with nothing handed evaluates its own, which fails.
+    let b = Rigged::new(
+        Mode::Proof,
+        &evaluating_fails(&calls),
+        &store_without("none"),
+    );
+    assert_eq!(b.work().0, FAILED);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_proof_evaluates_again_when_the_store_lost_its_prepares_derivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("nix-calls");
+    let b = Rigged::new(
+        Mode::Proof,
+        &evaluating_fails(&calls),
+        &store_without("*-top.drv"),
+    );
+    crate::prepared::hand(&b.cfg.run(&b.id), TOP).unwrap();
+    let (code, log) = b.work();
+    assert_eq!(
+        code, FAILED,
+        "evaluated, and its evaluation's verdict: {log}"
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    assert!(
+        log.contains(&format!(
+            "burrow-proof: the store can't show its prepare's derivation, so it evaluates the check again: {TOP}"
+        )),
+        "{log}"
+    );
+}
+
+#[test]
+fn only_a_logs_own_last_line_says_a_prepared_derivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let said = |text: &str| {
+        std::fs::write(&log, text).unwrap();
+        crate::prepared::said(&log)
+    };
+    let mine = format!("burrow-proof: derivation {TOP}\n");
+    // The flake's traces and its builders' output come before it.
+    let forged = "trace: x\nburrow-proof: derivation /nix/store/e-evil.drv\n";
+    assert_eq!(
+        said(&format!("{forged}building\n{mine}")).as_deref(),
+        Some(TOP)
+    );
+    for text in [
+        // A line the worker wrote after a forged one: never ready.
+        format!("{forged}burrow-proof: not ready: it broke\n"),
+        forged.trim_end().to_owned(),
+        // What a builder left with no line's end runs into it.
+        format!("partial{mine}"),
+        "burrow-proof: derivation /nix/store/../etc/x.drv\n".into(),
+        "burrow-proof: derivation /nix/store/a b.drv\n".into(),
+        "burrow-proof: derivation /nix/store/a-out\n".into(),
+        String::new(),
+    ] {
+        assert_eq!(said(&text), None, "{text:?}");
+    }
+    // However long the log, only its end is read: its last whole line.
+    let long = "x".repeat(1 << 20);
+    assert_eq!(said(&format!("{long}\n{mine}")).as_deref(), Some(TOP));
+    assert_eq!(said(&format!("{long}{mine}")), None);
+    assert_eq!(said(&format!("{long}{}", &mine[1..])), None);
+}
+
+#[test]
+fn the_producer_keeps_a_bounded_number_of_prepared_derivations() {
+    let kept = crate::prepared::Prepared::default();
+    kept.keep("a", "/nix/store/a-1.drv".into());
+    kept.keep("a", "/nix/store/a-2.drv".into());
+    assert_eq!(kept.get("a").as_deref(), Some("/nix/store/a-2.drv"));
+    for i in 0..256 {
+        kept.keep(&format!("k{i}"), format!("/nix/store/k-{i}.drv"));
+    }
+    assert_eq!(kept.get("a"), None, "the oldest went first");
+    assert_eq!(kept.get("k0").as_deref(), Some("/nix/store/k-0.drv"));
+    assert_eq!(kept.get("b"), None);
+}
+
+#[test]
+fn a_proof_is_handed_the_derivation_its_own_checks_ready_prepare_evaluated() {
+    let r = rig();
+    r.units.0.lock().unwrap().printed = format!("building\nburrow-proof: derivation {TOP}\n");
+    r.script(&[
+        Ended::Exited(FAILED),
+        Ended::Exited(PASSED),
+        Ended::Exited(PASSED),
+    ]);
+    let got = r
+        .ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(got["slot"], true, "{got}");
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    // Another commit, though its tree is the same, had no prepare.
+    r.ask(&request("proof", &r.twin, &r.tree, &["agents"]))
+        .unwrap();
+    let s = r.units.0.lock().unwrap();
+    assert_eq!(s.handed, [None, Some(TOP.to_owned()), None]);
+    let modes: Vec<Mode> = s.started.iter().map(|spec| spec.mode).collect();
+    assert_eq!(modes, [Mode::Prepare, Mode::Proof, Mode::Proof]);
+}
+
+#[test]
+fn a_prepare_that_broke_hands_its_proof_nothing() {
+    let r = rig();
+    // Its last line is a forged one: the worker's own never came.
+    r.units.0.lock().unwrap().printed = format!("burrow-proof: derivation {TOP}\n");
+    r.script(&[Ended::Exited(BROKE), Ended::Exited(PASSED)]);
+    r.ask(&request("prepare", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    assert_eq!(r.units.0.lock().unwrap().handed, [None, None]);
+}
+
+#[test]
+fn a_proofs_own_log_hands_the_next_proof_nothing() {
+    let r = rig();
+    // A check whose own output ends its proof's log with the line a ready
+    // prepare says: only a prepare's last line is kept.
+    r.units.0.lock().unwrap().printed = format!("burrow-proof: derivation {TOP}\n");
+    r.script(&[Ended::Exited(FAILED), Ended::Exited(PASSED)]);
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    r.ask(&request("proof", &r.head, &r.tree, &["agents"]))
+        .unwrap();
+    let s = r.units.0.lock().unwrap();
+    assert_eq!(s.handed, [None, None]);
+    let modes: Vec<Mode> = s.started.iter().map(|spec| spec.mode).collect();
+    assert_eq!(modes, [Mode::Proof, Mode::Proof]);
+}

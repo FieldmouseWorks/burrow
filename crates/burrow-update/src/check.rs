@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use crate::Config;
 use crate::follow::{IN_SLOT, moved};
-use crate::limit::Limit;
+use crate::limit::Clock;
 use crate::memo::{Memo, Verdict};
 use crate::running::daemon_lost;
 
@@ -73,11 +73,11 @@ pub(crate) struct Tested {
 /// a slot, not when origin's main has moved past `main` by the time it has
 /// one, built only when `memo` has no result for its derivation, bounded to
 /// `--max-jobs 1` so an aggregate check (`linkFarm` of VM tests) never boots
-/// multiple VMs at once, and with the wait for its slot handed back to
-/// `limit`.
+/// multiple VMs at once, and with the wait for its slot a wait on its lane of
+/// the run's `clock`.
 pub(crate) fn run_check(
     cfg: &Config,
-    limit: &Limit,
+    clock: &Clock,
     memo: &Memo,
     name: &str,
     commit: &str,
@@ -120,7 +120,7 @@ pub(crate) fn run_check(
     // The answer that reached it: a success counts for what it was told.
     let mut sent = None;
     let mut killed = false;
-    let said = child.stdout.take().and_then(|said| limit.wait(said));
+    let said = child.stdout.take().and_then(|said| clock.wait(said));
     for line in said.into_iter().flat_map(|s| s.lines()) {
         let Ok(line) = line else { break };
         if line == KILLED {

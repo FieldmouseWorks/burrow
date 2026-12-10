@@ -352,9 +352,8 @@ fn hand_over(run: &Run, proj: &Path, task: &str, job: &Path) {
     // runuser sets HOME from the user's entry; proj finds the user's
     // runtime dir itself, so root's isn't passed on.
     let [role, backup, project, task] = start(cfg, task);
-    let runuser = burrow_process::as_user("runuser", &cfg.user, &[]);
-    let out = burrow_process::prefixed(&runuser, proj)
-        .env("PATH", &run.path)
+    let out = run
+        .as_user(&cfg.user, proj)
         .args(["run", role, backup])
         .args(["--key", &job_key(cfg, task), "--join"])
         .args([project, task])

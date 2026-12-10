@@ -171,7 +171,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub mod ask;
 pub mod budget;
@@ -286,10 +286,7 @@ pub fn mtime(path: &Path) -> Option<i64> {
 
 /// The time now, in nanoseconds since the epoch.
 pub fn now_nanos() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+    burrow_process::stamp().as_nanos() as i64
 }
 
 /// The time now, in whole seconds since the epoch.

@@ -10,10 +10,7 @@ pub fn configured<T>(
     pass: impl FnOnce(&mut dyn Api) -> Result<T, Error>,
 ) -> Result<Option<T>, String> {
     let wake = std::env::var_os("BURROW_DOOR_WAKE").map(std::path::PathBuf::from);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
+    let now = burrow_process::stamp().as_secs();
     let kick = std::env::var("BURROW_DOOR_WATCHDOG_KICK").ok();
     run_kicking(
         wake.as_deref(),
