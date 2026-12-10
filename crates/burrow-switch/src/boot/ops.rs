@@ -5,6 +5,8 @@
 //! - boot-failed: those of every trial that didn't, never tried again
 //! - boot-default: the system it last made GRUB's default
 //! - boot-trial: the system queued for a trial boot
+//! - boot-trial-since: Unix epoch seconds when the current trial was first
+//!   queued, kept across subsequent deploys until unqueued
 //! - boot-trying: the system a trial reboot went into, until the boot after
 //!   settles it (`check`) and every grubenv has let go of it; a trial of
 //!   another system waits until they have
@@ -23,7 +25,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -34,6 +36,7 @@ const PROVEN: &str = "boot-proven";
 const FAILED: &str = "boot-failed";
 const DEFAULT: &str = "boot-default";
 pub(crate) const TRIAL: &str = "boot-trial";
+const TRIAL_SINCE: &str = "boot-trial-since";
 const TRYING: &str = "boot-trying";
 const LOCK: &str = "boot-lock";
 const REBOOTING: &str = "rebooting";
@@ -153,7 +156,7 @@ impl<'a> Boot<'a> {
             // proven default still on top; and the new one queued.
             let d = self.current_default()?;
             self.make_default(&d)?;
-            self.write(TRIAL, &new)?;
+            self.queue(&new)?;
             say(&format!(
                 "boot default stays {}; {} boots once in the next trial ({} trial)",
                 d.display(),
@@ -455,15 +458,27 @@ impl<'a> Boot<'a> {
         self.write(DEFAULT, system)
     }
 
-    /// How long ago, in seconds, the trial was queued.
+    /// How long ago, in seconds, the trial was first queued.
     fn queued_for(&self) -> Result<u64, Broke> {
-        let path = self.file(TRIAL);
-        let queued = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .map_err(|e| at(&path, e))?;
+        let since_path = self.file(TRIAL_SINCE);
+        let queued = match fs::read_to_string(&since_path) {
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(secs) => UNIX_EPOCH + Duration::from_secs(secs),
+                Err(_) => self.trial_mtime()?,
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.trial_mtime()?,
+            Err(e) => return Err(at(&since_path, e)),
+        };
         Ok(SystemTime::now()
             .duration_since(queued)
             .map_or(0, |d| d.as_secs()))
+    }
+
+    fn trial_mtime(&self) -> Result<SystemTime, Broke> {
+        let path = self.file(TRIAL);
+        fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map_err(|e| at(&path, e))
     }
 
     /// All work a reboot would cut off. Failed inspection postpones too.
@@ -677,9 +692,35 @@ impl<'a> Boot<'a> {
         fs::write(&path, [system.as_os_str().as_bytes(), b"\n"].concat()).map_err(|e| at(&path, e))
     }
 
+    /// Queue `system` for a trial boot, preserving the original first-queued
+    /// timestamp while a trial is already queued so subsequent deploys do not
+    /// reset `queued_for` and defeat the trial-boot deadline.
+    fn queue(&self, system: &Path) -> Result<(), Broke> {
+        let was_queued = self.read(TRIAL)?.is_some();
+        let since = self.file(TRIAL_SINCE);
+        if !was_queued {
+            self.write_since(SystemTime::now())?;
+        } else if !since.exists() {
+            // Pre-upgrade state dir that only kept `boot-trial`: carry its
+            // existing mtime into `boot-trial-since` before overwriting it.
+            let queued = self.trial_mtime().unwrap_or_else(|_| SystemTime::now());
+            self.write_since(queued)?;
+        }
+        self.write(TRIAL, system)
+    }
+
+    fn write_since(&self, at_time: SystemTime) -> Result<(), Broke> {
+        let secs = at_time
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = self.file(TRIAL_SINCE);
+        fs::write(&path, format!("{secs}\n")).map_err(|e| at(&path, e))
+    }
+
     /// No trial queued.
     fn unqueue(&self) -> Result<(), Broke> {
-        remove(&self.file(TRIAL))
+        remove(&self.file(TRIAL))?;
+        remove(&self.file(TRIAL_SINCE))
     }
 }
 

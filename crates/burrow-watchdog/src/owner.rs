@@ -354,7 +354,9 @@ fn publish_one(
         confirmed = false;
     } else if retry_due {
         crate::say!("owner notice ({}): {}", item.kind, item.what);
-        let sent = world.notify(&["ensure", &nkey, &title, &body]);
+        // --handled: the watchdog closes it when it clears, so the inbox
+        // never sorts it into a job of its own.
+        let sent = world.notify(&["ensure", "--handled", &nkey, &title, &body]);
         told = Some(now);
         confirmed = sent == Some(0) && world.notify(&["pending", &nkey]) == Some(0);
         if !confirmed {

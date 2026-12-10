@@ -681,6 +681,9 @@ in
         inherit user; group = config.users.users.${user}.group;
       };
       ${passDir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
+      # Root-private lock directory for serializing burrow-ledger-access runs
+      # outside the world-readable/controller-writable ledger directory.
+      "/run/burrow-ledger-access".d = { mode = "0700"; user = "root"; group = "root"; };
     } // lib.optionalAttrs (controller != null) {
       # Entered, not listed, by the controller's group alone; each producer
       # is let in to make its own directory there (flow.producer).
@@ -846,6 +849,7 @@ in
         # After the ledger's access, which takes a controller's default
         # entries off the ledger, so nothing made in it names one.
         after = [ "systemd-tmpfiles-setup.service" "burrow-ledger-access.service" ];
+        requires = [ "burrow-ledger-access.service" ];
         # Each unit that requires it starts it again, as a switch starts
         # them together: the start limit would refuse the next try.
         startLimitIntervalSec = 0;
@@ -858,6 +862,12 @@ in
       burrow-ledger-access-key = lib.mkIf (controller != null) {
         burrow.pipeline.layer = "essential";
         description = "ledger: give the flow's controller the key the first sync made";
+        # Only exists to catch the first sync creating `key`; on a switch,
+        # burrow-ledger-access.service already re-runs, and stopping this unit
+        # while PathExists= is true would let its path unit re-fire it mid-switch.
+        stopIfChanged = false;
+        restartIfChanged = false;
+        after = [ "burrow-ledger-access.service" ];
         serviceConfig = {
           Type = "oneshot";
           # Done once the key is there: a path unit whose service exits
@@ -921,6 +931,11 @@ in
         burrow.pipeline.layer = "essential";
         description = "ledger: serve Conary's ledger on ${socket}";
         wantedBy = [ "multi-user.target" ];
+        after = [ "burrow-ledger-access.service" ];
+        wants = [ "burrow-ledger-access.service" ];
+        # Restart atomically after daemon-reload rather than stopping before
+        # reload while conaryd.path's PathExists= would immediately re-start it.
+        stopIfChanged = false;
         unitConfig.ConditionPathExists = "${cfg.dir}/key.pub";
         environment = {
           CONARY_LEDGER = cfg.dir;

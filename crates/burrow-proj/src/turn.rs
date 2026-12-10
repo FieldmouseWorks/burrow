@@ -144,7 +144,8 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
             return Err(Fail::quiet(1));
         }
     };
-    crate::retry::Identity::capture_choice(&job, &n, &choice).map_err(|e| Fail::new(1, e))?;
+    crate::turn::identity::Identity::capture_choice(&job, &n, &choice)
+        .map_err(|e| Fail::new(1, e))?;
     job.record_choice(&n, &choice)
         .map_err(|e| Fail::new(1, format!("couldn't record the turn's engine: {e}")))?;
     // As its App, or not at all ([`github_app`]). Its env, read now, is what
@@ -309,7 +310,7 @@ pub fn exec(cfg: &Config, id: &str, given: &str) -> Result<(), Fail> {
         };
         let same_conv =
             engine::conversation_of(&next.engine) == engine::conversation_of(&from.engine);
-        crate::retry::Identity::reroute(&job, &n, &next).map_err(|e| Fail::new(1, e))?;
+        crate::turn::identity::Identity::reroute(&job, &n, &next).map_err(|e| Fail::new(1, e))?;
         job.record_choice(&n, &next)
             .map_err(|e| Fail::new(1, format!("couldn't record the turn's engine: {e}")))?;
         eprintln!(
@@ -740,6 +741,7 @@ fn stopped(agent: &str, id: &str) -> bool {
     ok
 }
 
+pub(crate) mod identity;
 mod watch;
 
 #[cfg(test)]

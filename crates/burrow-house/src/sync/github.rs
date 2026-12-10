@@ -1,10 +1,13 @@
 //! What a pass asks of GitHub: the repos it keeps, a default branch's
-//! AGENTS.md, the open PRs, and the house PR's branch, file and PR.
+//! AGENTS.md, the open PRs, the house PR's branch, file and PR, and the
+//! repo's labels.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use burrow_github::{Api, Error, call, call_allowing, query};
+use burrow_github::{Api, Error, call, call_allowing, encode, pages, query};
 use serde_json::{Value, json};
+
+use super::labels::Label;
 
 /// A repo it keeps: its name, as GitHub spells it, and its default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,4 +282,86 @@ pub fn open(api: &mut dyn Api, o: &Open) -> Result<Opened, Error> {
         .as_str()
         .map(|u| Opened::Url(u.into()))
         .ok_or_else(|| missing(&path, "html_url"))
+}
+
+/// Every label the repo has, a page at a time.
+pub fn labels(api: &mut dyn Api, repo: &str) -> Result<Vec<Label>, Error> {
+    let path = format!("repos/{repo}/labels?per_page=100");
+    let mut found = Vec::new();
+    for page in pages(api, &path)? {
+        for l in page
+            .as_array()
+            .ok_or_else(|| missing(&path, "list of labels"))?
+        {
+            let (Some(name), Some(color)) = (l["name"].as_str(), l["color"].as_str()) else {
+                return Err(missing(&path, "name or color"));
+            };
+            found.push(Label {
+                name: name.into(),
+                color: color.into(),
+                description: l["description"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Makes the label. One made since the listing (a label put on a PR that
+/// GitHub made as it went) is brought in line instead.
+pub fn make_label(api: &mut dyn Api, repo: &str, label: &Label) -> Result<(), Error> {
+    let path = format!("repos/{repo}/labels");
+    let made = json!({
+        "name": label.name,
+        "color": label.color,
+        "description": label.description,
+    });
+    let r = call_allowing(api, "POST", &path, Some(&made), None, &[422])?;
+    if r.status != 422 {
+        return Ok(());
+    }
+    let there = r.json()?["errors"]
+        .as_array()
+        .is_some_and(|errors| errors.iter().any(|e| e["code"] == json!("already_exists")));
+    if !there {
+        return Err(Error::said(format!(
+            "POST {path}: HTTP 422: {}",
+            r.body.trim()
+        )));
+    }
+    fix_label(api, repo, &label.name, label)
+}
+
+/// Puts the label's colour and description back, by its name as the repo
+/// spells it (`have`); its name is left as it is.
+pub fn fix_label(api: &mut dyn Api, repo: &str, have: &str, want: &Label) -> Result<(), Error> {
+    let fixed = json!({ "color": want.color, "description": want.description });
+    call(
+        api,
+        "PATCH",
+        &format!("repos/{repo}/labels/{}", encode(have)),
+        Some(&fixed),
+        None,
+    )
+    .map(drop)
+}
+
+/// An open issue or PR that carries the label, if one does.
+pub fn labelled(api: &mut dyn Api, repo: &str, label: &str) -> Result<Option<u64>, Error> {
+    let path = format!(
+        "repos/{repo}/issues?state=open&labels={}&per_page=1",
+        encode(label)
+    );
+    let found = call(api, "GET", &path, None, None)?.json()?;
+    let found = found
+        .as_array()
+        .ok_or_else(|| missing(&path, "list of issues"))?;
+    Ok(found
+        .first()
+        .map(|issue| issue["number"].as_u64().unwrap_or_default()))
+}
+
+/// Deletes the label; one gone already is fine.
+pub fn delete_label(api: &mut dyn Api, repo: &str, label: &str) -> Result<(), Error> {
+    let path = format!("repos/{repo}/labels/{}", encode(label));
+    call_allowing(api, "DELETE", &path, None, None, &[404]).map(drop)
 }

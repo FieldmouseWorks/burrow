@@ -4,8 +4,9 @@ use super::*;
 fn config() -> Value {
     serde_json::json!({
         "name": "renovate-sweep", "state": "/s/renovate-sweep", "projects": "/p", "owner": "Sam",
-        "settled": "review-settled", "steward": "/s/autoland/repos.json",
+        "owners": ["Sam"], "settled": "review-settled", "steward": "/s/autoland/repos.json",
         "landing": "/s/landing/owners.json", "flow": "/s/flow-configs", "pipeline": "/s/settings/pipeline.json",
+        "settings": "/s/burrow-settings.json",
         "app": {"name": "workers", "bot": "sam-workers"}, "renovate": "sam-renovate[bot]", "renovateRun": 7200,
         "lockWait": {"eventGap": 20, "pass": 3600, "asks": 3, "standing": 21600, "releases": 3, "releaseGap": 600},
         "held": ["hold", "needs-owner"],
@@ -18,6 +19,7 @@ fn its_config_is_every_setting_and_only_those() {
     let config = config();
     let cfg: Config = serde_json::from_value(config.clone()).unwrap();
     assert_eq!(cfg.app.unwrap().bot, "sam-workers");
+    assert_eq!(cfg.owners, ["Sam"]);
     assert_eq!(cfg.renovate.as_deref(), Some("sam-renovate[bot]"));
     assert_eq!(cfg.renovate_run, 7200);
     assert_eq!(
@@ -25,6 +27,14 @@ fn its_config_is_every_setting_and_only_those() {
         Some(Path::new("/s/landing/owners.json"))
     );
     assert_eq!(cfg.flow.as_deref(), Some(Path::new("/s/flow-configs")));
+    assert_eq!(cfg.settings, Path::new("/s/burrow-settings.json"));
+    // Omitting settings or setting it to null fails deserialization (no silent fallback).
+    let mut no_settings = config.clone();
+    no_settings.as_object_mut().unwrap().remove("settings");
+    assert!(serde_json::from_value::<Config>(no_settings).is_err());
+    let mut null_settings = config.clone();
+    null_settings["settings"] = Value::Null;
+    assert!(serde_json::from_value::<Config>(null_settings).is_err());
     let mut user = config.clone();
     user["app"] = Value::Null;
     user["steward"] = Value::Null;
@@ -209,4 +219,62 @@ fn a_branch_renamed_on_the_same_head_is_another_handover() {
     );
     let renamed = kept(&cfg, vec![handed(d, 1, "renovate/foo1", "abc")]);
     assert_ne!(was, renamed);
+}
+
+#[test]
+fn a_repos_own_setting_is_read_afresh_and_one_unread_is_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let landing = d.join("landing.json");
+    let settings = burrow_settings::Config {
+        overlay: d.join("overlay.json"),
+        pipeline: d.join("pipeline.json"),
+        allowed: vec!["sam/r".into()],
+        landing_record: Some(landing.clone()),
+        ..Default::default()
+    };
+    let path = d.join("settings.json");
+    fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
+    let mut given = config();
+    given["settings"] = serde_json::json!(path);
+    let cfg: Config = serde_json::from_value(given).unwrap();
+    let allowed = |repo: &str| cfg.allowed(repo).map_err(|Broke(why)| why);
+    // The allow list, whatever the level: the pass has checked that.
+    assert_eq!(allowed("Sam/R"), Ok(true));
+    assert_eq!(allowed("sam/q"), Ok(false), "unlisted is paused");
+    settings
+        .command(&["pause".into(), "sam/r".into()], "test")
+        .unwrap();
+    assert_eq!(allowed("sam/r"), Ok(false));
+    settings
+        .command(&["allow".into(), "sam/r".into()], "test")
+        .unwrap();
+    assert_eq!(allowed("sam/r"), Ok(true));
+    // A landing record that can't be read is no allow either.
+    fs::write(&landing, "{").unwrap();
+    let why = allowed("sam/r").unwrap_err();
+    assert!(
+        why.starts_with("sam/r: settings: ") && why.contains("landing.json"),
+        "{why}"
+    );
+    fs::remove_file(&landing).unwrap();
+    fs::create_dir(&landing).unwrap();
+    assert!(allowed("sam/r").is_err());
+    fs::remove_dir(&landing).unwrap();
+    assert_eq!(allowed("sam/r"), Ok(true));
+    // Settings that can't be read, or whose overlay can't, are no allow.
+    fs::write(&settings.overlay, "{").unwrap();
+    let why = allowed("sam/r").unwrap_err();
+    assert!(why.starts_with("sam/r: settings: "), "{why}");
+    fs::remove_file(&settings.overlay).unwrap();
+    fs::create_dir(&settings.overlay).unwrap();
+    assert!(allowed("sam/r").is_err());
+    fs::remove_dir(&settings.overlay).unwrap();
+    fs::write(&path, "{").unwrap();
+    let why = allowed("sam/r").unwrap_err();
+    assert!(why.contains("settings.json"), "{why}");
+    fs::remove_file(&path).unwrap();
+    assert!(allowed("sam/r").is_err());
+    fs::create_dir(&path).unwrap();
+    assert!(allowed("sam/r").is_err());
 }
