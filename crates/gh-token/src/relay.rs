@@ -171,10 +171,7 @@ pub fn answer(
         && budget.status == 200
         && let Ok(value) = serde_json::from_str(&budget.body)
     {
-        meter.at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        meter.at = burrow_process::stamp().as_secs();
         meter.budget(&value);
         if let Err(e) = publish(quota, &meter) {
             eprintln!("gh-token: quota state: {e}");
@@ -314,10 +311,7 @@ mod extensions {
     use std::{net::TcpListener, thread, time::Instant};
     #[test]
     fn a_delayed_probe_extension_emits_another_host_wake() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = burrow_process::stamp().as_secs();
         let server = fake::serve(move |r| {
             if r.path.ends_with("/access_tokens") {
                 return (

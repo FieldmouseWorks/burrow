@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use burrow_settings::pipeline::{Level, seed};
 use serde_json::{Value, json};
@@ -593,10 +593,7 @@ fn lands(who: &str) -> Value {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    burrow_process::stamp().as_secs()
 }
 
 fn sha(n: u64) -> String {

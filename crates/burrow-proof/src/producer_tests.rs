@@ -1237,10 +1237,7 @@ fn a_run_recipe_is_its_command_in_a_fresh_clone_and_its_exit_the_verdict() {
 }
 
 fn rand_ish() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
+    burrow_process::stamp().as_nanos()
 }
 
 #[test]
@@ -2525,9 +2522,7 @@ impl Api for HookApi {
             let mid = self.runs_dir.join("during-patch");
             std::fs::create_dir_all(&mid).unwrap();
             std::fs::write(mid.join(SPEC), &self.spec_bytes).unwrap();
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+            let now_ns = burrow_process::stamp()
                 .as_nanos()
                 .max(stamp_commit.saturating_add(1));
             std::fs::write(mid.join("event"), now_ns.to_string()).unwrap();

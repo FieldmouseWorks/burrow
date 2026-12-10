@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// What a producer needs of the job runner.
 pub trait Jobs: Send + Sync {
@@ -195,9 +195,7 @@ pub fn wait(jobs: &dyn Jobs, id: &str, work: &Work, look: Duration) -> Result<Re
                     ))
                 };
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
+            let now = burrow_process::stamp().as_secs() as i64;
             if let Some(due) = record.overdue_at
                 && now > due
             {

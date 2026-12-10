@@ -135,12 +135,10 @@ pub fn hold_as(
     verb: &str,
     config: &Path,
 ) -> u8 {
-    let Some((program, words)) = heavy.split_first() else {
+    if heavy.is_empty() {
         return BROKE;
-    };
-    let status = Command::new(program)
-        .args(words)
-        .arg(exe)
+    }
+    let status = burrow_process::prefixed(heavy, exe)
         .arg(verb)
         .arg(config)
         .arg(id)
@@ -253,7 +251,11 @@ fn within(cfg: &Worker, id: &str, fence: &mut dyn Fence) -> u8 {
 
 /// `program`, in the run's home, with nothing to read.
 fn command(cfg: &Worker, program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut c = Command::new(program);
+    homed(cfg, Command::new(program))
+}
+
+/// `c`, in the run's home, with nothing to read.
+fn homed(cfg: &Worker, mut c: Command) -> Command {
     c.env("HOME", &cfg.home).stdin(Stdio::null());
     c
 }
@@ -625,15 +627,9 @@ pub(crate) fn derivation_in(
 
 /// `argv` in the machine's heavy slot, if it has one.
 fn heavy(cfg: &Worker, argv: &[String]) -> Command {
-    let words: Vec<String> = cfg
-        .heavy
-        .into_iter()
-        .flatten()
-        .cloned()
-        .chain(argv.iter().cloned())
-        .collect();
-    let mut c = command(cfg, &words[0]);
-    c.args(&words[1..]);
+    let slot = cfg.heavy.unwrap_or_default();
+    let mut c = homed(cfg, burrow_process::prefixed(slot, &argv[0]));
+    c.args(&argv[1..]);
     c
 }
 

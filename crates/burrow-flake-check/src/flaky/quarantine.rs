@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::flaky::test::{
     ACTIONS, EXPIRES, LABEL, PREFIX, can_push, quarantined_by, seconds, valid,
 };
@@ -147,9 +145,7 @@ pub fn tests(q: &[Quarantined]) -> Vec<&str> {
 
 /// Seconds since 1970, by this machine's clock.
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    burrow_process::stamp().as_secs()
 }
 
 /// Every page of a list: what `kept` (the last answer: `etag` and `items`)

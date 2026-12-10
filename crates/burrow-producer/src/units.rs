@@ -8,7 +8,7 @@ use crate::serve::Work;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How a unit ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +61,7 @@ pub trait Units: Send + Sync {
 /// name is at most 31 characters, where a record's id is 32.
 pub fn run_id() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
+    let now = burrow_process::stamp().as_nanos() as u64;
     format!(
         "{now:016x}{:04x}",
         N.fetch_add(1, Ordering::SeqCst) & 0xffff

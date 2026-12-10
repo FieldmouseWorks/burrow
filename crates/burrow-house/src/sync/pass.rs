@@ -83,7 +83,7 @@ pub fn run(
 
     // What this pass is booked as in the wake file.
     let key = ask.only.unwrap_or_default();
-    let started = now()?;
+    let started = now();
     let mut repos = Vec::new();
     if let Some(only) = ask.only {
         // One repo: only one of the owners', as a full pass would list it.
@@ -196,11 +196,8 @@ fn notify_pass(pass: &Pass<'_>, whole: bool, notify: &mut dyn Notify) -> Result<
 }
 
 /// The time now, in seconds since the epoch, as wake files have it.
-fn now() -> Result<u64, String> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|e| e.to_string())
+fn now() -> u64 {
+    burrow_process::stamp().as_secs()
 }
 
 /// The lock every pass that can change anything holds, waited for.

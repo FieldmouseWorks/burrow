@@ -447,6 +447,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "burrow-process",
  "burrow-proj",
  "burrow-test",
  "getrandom 0.4.3",
@@ -539,6 +540,7 @@ name = "burrow-events"
 version = "0.0.0"
 dependencies = [
  "burrow-github",
+ "burrow-process",
  "burrow-settings",
  "burrow-test",
  "hmac",
@@ -643,6 +645,7 @@ dependencies = [
  "base64 0.23.1",
  "burrow-fix",
  "burrow-github",
+ "burrow-process",
  "burrow-test",
  "regex",
  "serde",
