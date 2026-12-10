@@ -921,6 +921,54 @@ fn accepted_reply_cleanup_recovers_after_every_interrupted_write() {
     }
 }
 
+#[test]
+fn budget_capped_update_turn_closes_prior_open_question_without_reopening() {
+    for is_follower in [false, true] {
+        let f = Fixture::new();
+        let job = f.job();
+        f.ending(1, "ask");
+        let q = serde_json::json!({
+            "recommendation": {"default": "proceed", "one_way": false},
+            "due": crate::now() + 3600,
+        });
+        fs::write(crate::ask::host_path(&job, "question"), q.to_string()).unwrap();
+        fs::write(job.path("open-question"), "1\n").unwrap();
+        if is_follower {
+            fs::write(job.turn("1", "question"), r#"{"text":"Question 1?"}"#).unwrap();
+            fs::write(job.turn("1", "question-hidden"), "closed\n").unwrap();
+        } else {
+            assert!(notify(&f.cfg, &job).unwrap());
+            assert_eq!(f.deliveries().matches("Question 1?").count(), 1);
+        }
+
+        // Turn 2 runs on Answer::Update and hits a budget cap.
+        job.set_turns(2).unwrap();
+        fs::write(
+            job.turn("2", "outcome"),
+            "budget cap exceeded: session context 210000 tokens >= ceiling 200000 tokens\n",
+        )
+        .unwrap();
+        job.mark_ended();
+        crate::budget::clear_active_waits_after_cap(&job);
+        assert!(!job.file(JobFile::OpenQuestion).exists());
+
+        assert!(notify(&f.cfg, &job).unwrap());
+        let close_msg = fs::read_to_string(job.turn("1", "question-close")).unwrap();
+        assert_eq!(close_msg.trim(), "Closed: the job hit its budget cap.");
+        assert!(job.turn("1", "question-closed").exists());
+        assert!(!notify(&f.cfg, &job).unwrap());
+        assert!(!needs_watch(&job));
+
+        let calls = fs::read_to_string(f.dir.path().join("calls")).unwrap_or_default();
+        let ensure_count = calls.lines().filter(|l| l.starts_with("ensure ")).count();
+        assert_eq!(
+            ensure_count,
+            if is_follower { 0 } else { 1 },
+            "follower={is_follower} calls:\n{calls}"
+        );
+    }
+}
+
 mod recovery;
 
 mod lifecycle;

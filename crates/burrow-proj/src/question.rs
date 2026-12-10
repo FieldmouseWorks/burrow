@@ -419,6 +419,7 @@ pub(crate) fn needs_watch(job: &Job) -> bool {
     let Some(n) = job.turns() else { return false };
     if job.file(JobFile::OpenQuestion).exists()
         || (!crate::record::stopped(job, &n)
+            && !crate::budget::stopped_by_cap(job)
             && crate::record::end(job, &n).as_deref() == Some("ask"))
     {
         return true;
@@ -482,12 +483,20 @@ fn close_reason(job: &Job, turn: &str, latest: u64) -> String {
     // moved since. Everything here is recorded history, never the job's
     // current flags, so a deferred notice names the same cause as a prompt
     // one. Later replies belong to a new conversation.
+    let turn_capped = |t: &str| {
+        matches!(
+            crate::record::outcome_checked(job, t),
+            Ok(Some(bytes)) if bytes.starts_with(b"budget cap exceeded")
+        )
+    };
     let ended = (asked..=latest).find(|t| {
-        let t = t.to_string();
-        crate::record::stopped(job, &t)
-            || job.turn_file(&t, TurnFile::QuestionLapsed).exists()
-            || (crate::record::end(job, &t).as_deref() == Some("done")
-                && !job.turn_file(&t, TurnFile::Timeout).exists())
+        let ts = t.to_string();
+        crate::record::stopped(job, &ts)
+            || turn_capped(&ts)
+            || (*t == latest && crate::budget::stopped_by_cap(job))
+            || job.turn_file(&ts, TurnFile::QuestionLapsed).exists()
+            || (crate::record::end(job, &ts).as_deref() == Some("done")
+                && !job.turn_file(&ts, TurnFile::Timeout).exists())
     });
     let last = ended.unwrap_or(u64::MAX);
     let answer = crate::ask::host_path(job, "")
@@ -525,6 +534,12 @@ fn close_reason(job: &Job, turn: &str, latest: u64) -> String {
         None => match ended {
             Some(t) if crate::record::stopped(job, &t.to_string()) => {
                 "Closed: the job was stopped.".into()
+            }
+            Some(t)
+                if turn_capped(&t.to_string())
+                    || (t == latest && crate::budget::stopped_by_cap(job)) =>
+            {
+                "Closed: the job hit its budget cap.".into()
             }
             Some(t)
                 if job
@@ -594,12 +609,21 @@ pub(crate) fn notify(cfg: &crate::config::Config, job: &Job) -> Result<bool, Str
         .parse::<u64>()
         .map_err(|e| format!("invalid committed turn {n}: {e}"))?;
     let stopped = crate::record::stopped(job, &n);
+    let capped = crate::budget::stopped_by_cap(job);
     let end = crate::record::end(job, &n);
     let pending_owner = crate::ask::host_path(job, "question-needs-owner").exists();
     // A one-way timeout publishes a synthetic done turn to release the job,
     // while its original question still needs the owner's decision.
-    let lapsed = lapse(cfg, job, &n, stopped, end.as_deref(), pending_owner)?;
-    let finished = stopped || lapsed || (end.as_deref() == Some("done") && !pending_owner);
+    let lapsed = lapse(
+        cfg,
+        job,
+        &n,
+        stopped || capped,
+        end.as_deref(),
+        pending_owner,
+    )?;
+    let finished =
+        stopped || capped || lapsed || (end.as_deref() == Some("done") && !pending_owner);
     // A question another job's notice already carries is hidden here, never
     // posted: the leader's names this job and its answer resumes it too. Hiding
     // is not closing, so the notice comes back if this job takes the lead.

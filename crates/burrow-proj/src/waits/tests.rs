@@ -467,19 +467,25 @@ fn a_budget_capped_job_is_not_watched() {
         "a budget-capped job must not project a watchdog entry"
     );
 
-    // Residual quota refusals, GithubLimit, and an earlier reversible
-    // question on an ended capped job must neither overwrite its outcome nor
-    // project a released stall.
+    // Residual quota refusals and GithubLimit on an ended capped job must
+    // neither overwrite its outcome nor project a released stall (tested
+    // without host/question so github_quota::reset cannot short-circuit).
     let refusals_dir = job.turn("1", "github-refusals");
     fs::create_dir_all(&refusals_dir).unwrap();
-    fs::write(refusals_dir.join("rest.json"), r#"{"retry_at": 1000}"#).unwrap();
-    fs::write(job.turn("1", "github-limit"), "100\t1000\n").unwrap();
+    let meter = burrow_github::quota::Meter {
+        app: "proj".into(),
+        owner: "o".into(),
+        at: 900,
+        remaining: Some(0),
+        reset: Some(1000),
+        retry_at: Some(1000),
+    };
     fs::write(
-        crate::ask::host_path(&job, "question"),
-        r#"{"id":"q1","text":"proceed?","due":1000,"one_way":false}"#,
+        refusals_dir.join("rest.json"),
+        serde_json::to_string(&meter).unwrap(),
     )
     .unwrap();
-    fs::write(crate::ask::host_path(&job, "question-id"), "q1\n").unwrap();
+    fs::write(job.turn("1", "github-limit"), "100\t1000\n").unwrap();
     assert!(!crate::github_quota::finish(&job, "1").unwrap());
     assert_eq!(crate::github_quota::reset(&job, "1"), None);
     let rec = crate::record::derive(&job);
@@ -487,6 +493,26 @@ fn a_budget_capped_job_is_not_watched() {
     assert!(!rec.at_work().unwrap());
     assert!(rec.next.contains("budget cap stopped it"), "{}", rec.next);
     assert!(!super::may_wait(&job));
+    assert!(super::project(&cfg, &job, None).is_none());
+
+    // An earlier reversible question past its deadline on an ended capped job
+    // must also not project a released stall.
+    let q = crate::ask::Question {
+        id: Some("q1".into()),
+        recommendation: crate::ask::Recommendation {
+            default: "proceed".into(),
+            one_way: false,
+            about: None,
+        },
+        due: 1000,
+        pauses: Default::default(),
+    };
+    fs::write(
+        crate::ask::host_path(&job, "question"),
+        serde_json::to_string(&q).unwrap(),
+    )
+    .unwrap();
+    fs::write(crate::ask::host_path(&job, "question-id"), "q1\n").unwrap();
     assert!(super::project(&cfg, &job, None).is_none());
 
     // An active running capped unit is still watched until it exits.

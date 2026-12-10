@@ -71,7 +71,12 @@ pub struct CapTrigger {
 pub fn clear_active_waits_after_cap(job: &Job) {
     let _ = crate::record::mark(job, Marker::Await).remove();
     let _ = crate::record::mark(job, Marker::AwaitNews).remove();
-    for f in [JobFile::AwaitNext, JobFile::EndNext, JobFile::GithubPending] {
+    for f in [
+        JobFile::AwaitNext,
+        JobFile::EndNext,
+        JobFile::GithubPending,
+        JobFile::OpenQuestion,
+    ] {
         let _ = crate::state_reads::remove(job.file(f));
     }
     crate::ask::clear(job);
