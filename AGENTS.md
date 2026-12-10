@@ -123,3 +123,7 @@ For reviewers, the review bot included. Flag as P1:
   rebased tree before it goes live)
 - a job acting on text from anyone outside its configured authors
 - one machine's details hard-coded into a generic module
+- an artificial context-window cutoff on any engine or model: let every
+  model use its native default context window and compact and continue
+  naturally; bound runaway work by spend, retry limits, or slot timeouts
+  instead

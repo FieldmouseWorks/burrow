@@ -41,6 +41,11 @@ pub struct Config {
     /// The pipeline switch (modules/pipeline.nix): below `jobs` no pass
     /// (its seal key, `--key`, is the flow's and made at any level).
     pub pipeline: PathBuf,
+    /// burrow-settings' tracked file (burrow.settings.file), read again at
+    /// each repo's pass (admit.rs): a repo whose own setting doesn't let
+    /// its work move (paused, or not on the allow list) gets nothing but
+    /// its security fixes handed over.
+    pub settings: PathBuf,
     /// The flow's configurations (burrow.autoland.flowConfigs), one a repo
     /// (`OWNER/NAME.json`, lowercased): where a repo the landing record
     /// gives conaryd takes its proofs from. None where there's no flow

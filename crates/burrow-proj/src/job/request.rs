@@ -85,7 +85,7 @@ impl Request {
 
     /// The request a job from before the record says, in its files.
     fn unrecorded(job: &Job) -> Result<Self, String> {
-        match crate::retry::Identity::legacy_files(job)? {
+        match crate::turn::identity::Identity::legacy_files(job)? {
             Some(files) => Self::from(|key| files.get(key).cloned().flatten()),
             None => Self::from(|key| published(key).and_then(|f| read(&job.file(f)))),
         }
@@ -232,7 +232,7 @@ fn published(key: &str) -> Option<JobFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, retry::Identity};
+    use crate::{config::Config, turn::identity::Identity};
     use std::fs;
 
     fn rig() -> (tempfile::TempDir, Config) {

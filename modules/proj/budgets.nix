@@ -1,14 +1,11 @@
-# Configurable per-session context, per-turn cost, and lifetime job cost
-# ceilings enforced live for every proj job (human-opened included), plus
-# optional host pricing assumptions for engines omitting measured USD cost.
+# Configurable per-turn and lifetime job USD cost ceilings enforced live for
+# every proj job (human-opened included), plus optional host pricing
+# assumptions for engines omitting measured USD cost. No engine's context
+# window is cut off: each model keeps its native window and compacts and
+# continues on its own, and spend bounds runaway work instead.
 { lib, ... }:
 {
   options.burrow.proj.budgets = {
-    sessionContextTokens = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 200000;
-      description = "Maximum single-request session context occupancy (tokens) enforced live for every job, human-opened included.";
-    };
     turnCostUsd = lib.mkOption {
       type = lib.types.numbers.positive;
       default = 3.0;
@@ -31,7 +28,7 @@
         `estimate` applies host-configured `budgets.pricing` assumptions
         (labelled as estimates, never measured money) and marks unpriced runs
         unavailable; `stop` fails closed on unpriced usage; `token-only`
-        enforces context-token ceilings and flags unavailable cost telemetry.
+        flags unavailable cost telemetry without estimating or stopping.
       '';
     };
     pricing = lib.mkOption {

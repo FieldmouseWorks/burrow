@@ -100,8 +100,22 @@ impl Config {
         self.overlay.with_extension("roles.json")
     }
 
-    fn roles_doc(&self) -> Result<Document, String> {
+    pub(crate) fn roles_doc(&self) -> Result<Document, String> {
         live::read(&self.roles_file())
+    }
+
+    /// The role settings' document and what's in force from it, read once
+    /// and checked as a turn checks them.
+    pub(crate) fn roles_in_force(&self) -> Result<(Document, InForce), String> {
+        let doc = self.roles_doc()?;
+        self.ready(&doc, false)?;
+        let in_force = doc.routing.in_force_with_plugins(
+            &doc.offers,
+            &self.engines,
+            &doc.plugins,
+            &doc.removed_fallbacks,
+        )?;
+        Ok((doc, in_force))
     }
 
     /// Whether migration was published, without attempting to consume roles.
@@ -134,14 +148,7 @@ impl Config {
     /// The role settings, read once and checked again: a document a hand
     /// edit broke fails the turn rather than running a default.
     pub fn role_view(&self) -> Result<View, String> {
-        let doc = self.roles_doc()?;
-        self.ready(&doc, false)?;
-        let in_force = doc.routing.in_force_with_plugins(
-            &doc.offers,
-            &self.engines,
-            &doc.plugins,
-            &doc.removed_fallbacks,
-        )?;
+        let (doc, in_force) = self.roles_in_force()?;
         let set = (
             !doc.routing.roles.is_empty() || in_force.roles != default_routes(),
             !doc.routing.models.is_empty() || in_force.models != default_models(),
@@ -169,14 +176,7 @@ impl Config {
 
     /// `engines`: the setups and the routes in force, changing nothing.
     pub fn engines(&self) -> Result<String, String> {
-        let doc = self.roles_doc()?;
-        self.ready(&doc, false)?;
-        doc.routing.in_force_with_plugins(
-            &doc.offers,
-            &self.engines,
-            &doc.plugins,
-            &doc.removed_fallbacks,
-        )?;
+        let (doc, _) = self.roles_in_force()?;
         let active = active(&doc.routing, &doc.setups);
         Ok(status(
             active.as_deref(),

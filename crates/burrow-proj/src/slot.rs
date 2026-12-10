@@ -713,7 +713,6 @@ fn publish(cfg: &Config, queue: &Path, me: &str, original: Option<i64>) -> io::R
 /// --since is when its work began.
 pub fn line(cfg: &Config) -> Vec<Waiting> {
     let queue = cfg.jobs.join(".queue");
-    let pending = crate::retry::admission(cfg).unwrap_or_default();
     let mut names: Vec<String> = fs::read_dir(&queue)
         .map(|d| {
             d.filter_map(|e| e.ok())
@@ -722,22 +721,32 @@ pub fn line(cfg: &Config) -> Vec<Waiting> {
                 .collect()
         })
         .unwrap_or_default();
+    if names.is_empty() {
+        return Vec::new();
+    }
     names.sort();
+    let policy = crate::policy::View::load(cfg);
+    let mut pending = None;
     let mut classes = Classes::default();
     let at = now();
     let mut rows: Vec<Waiting> = Vec::new();
     for name in &names {
         let fid = job_of(name);
-        if automation_paused(cfg, &Job::new(cfg, fid)) {
+        let job = Job::new(cfg, fid);
+        if policy.denied_read(&job) {
             continue;
         }
-        if !waiter_alive(&queue.join(name), fid) && !pending.iter().any(|(id, _, _)| id == fid) {
-            continue;
+        if !waiter_alive(&queue.join(name), fid) {
+            let pending = pending.get_or_insert_with(|| {
+                crate::retry::admission_read(cfg, &policy).unwrap_or_default()
+            });
+            if !pending.iter().any(|(id, _, _)| id == fid) {
+                continue;
+            }
         }
         let Some(made) = mtime(&queue.join(name)) else {
             continue;
         };
-        let job = Job::new(cfg, fid);
         let class = match classes.place(name, &job) {
             Ok((class, _)) => class,
             Err(_) if name.starts_with("0-") => Class::Pipeline,

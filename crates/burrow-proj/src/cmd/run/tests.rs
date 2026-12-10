@@ -1184,3 +1184,216 @@ fn a_key_taken_with_no_start_kept_is_joined_by_none() {
     let held = std::fs::read_link(tmp.path().join("jobs/.keys/k")).unwrap();
     assert_eq!(held.to_str(), Some("p-1"));
 }
+
+#[test]
+fn join_existing_checks_held_key_before_creating_temp_job_dir() {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use std::mem::MaybeUninit;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = keyed_active(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("projects/p")).unwrap();
+    hold(tmp.path(), "k", "p-1", true);
+
+    // Watch jobs/ for any created or removed entries: --join must resolve
+    // via the held key before creating or deleting a temporary job dir.
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
+    inotify::add_watch(
+        &fd,
+        &cfg.jobs,
+        WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_TO | WatchFlags::MOVED_FROM,
+    )
+    .unwrap();
+
+    let joining = New {
+        key: Some("k".into()),
+        join: true,
+        ..New::default()
+    };
+    let joined = start_job(&cfg, &joining, "p", "task");
+    let mismatched = start_job(
+        &cfg,
+        &New {
+            first: true,
+            ..joining
+        },
+        "p",
+        "task",
+    );
+
+    assert_eq!(joined.unwrap(), "p-1");
+    let err = mismatched.unwrap_err();
+    assert!(
+        err.say
+            .as_deref()
+            .is_some_and(|s| s.contains("started otherwise")),
+        "{:?}",
+        err.say
+    );
+
+    let mut buf = [MaybeUninit::uninit(); 4096];
+    let mut events = inotify::Reader::new(&fd, &mut buf);
+    assert_eq!(
+        events.next().unwrap_err(),
+        rustix::io::Errno::AGAIN,
+        "join_existing must not create or delete any temporary job dir in jobs/"
+    );
+
+    // Sanity check that the watch catches directory creation/removal in jobs/.
+    let probe = cfg.jobs.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::remove_dir(&probe).unwrap();
+    assert!(
+        events.next().is_ok(),
+        "inotify watch should observe entries created in jobs/"
+    );
+}
+
+fn admitted_cfg(tmp: &std::path::Path) -> (crate::config::Config, std::path::PathBuf) {
+    let mut cfg = keyed(tmp, "not-found");
+    cfg.tools.systemd_run = "true".into();
+    let pipeline = tmp.join("pipeline.json");
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Jobs).unwrap();
+    cfg.settings = Some(burrow_settings::Config {
+        overlay: tmp.join("overlay.json"),
+        pipeline: pipeline.clone(),
+        allowed: vec!["sam/box".into()],
+        ..Default::default()
+    });
+    std::fs::create_dir_all(tmp.join("projects/p")).unwrap();
+    (cfg, pipeline)
+}
+
+#[test]
+fn if_admitted_cli_and_policy_refusal_never_creates_job_dir() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cfg, pipeline) = admitted_cfg(tmp.path());
+
+    // proj reply rejects --if-admitted with exit code 2.
+    let args: Vec<String> = ["--if-admitted", "p-1", "hi"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(run(&cfg, true, &args).unwrap_err().code, 2);
+
+    // proj run parses --if-admitted and refuses below the job's layer without creating a job.
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Review).unwrap();
+    let cli_args: Vec<String> = [
+        "--if-admitted",
+        "--role",
+        "sweeper",
+        "--key",
+        "sweep/cli",
+        "--join",
+        "--local-work",
+        "p",
+        "task",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let cli_fail = run(&cfg, false, &cli_args).unwrap_err();
+    assert_eq!(cli_fail.code, 1);
+    assert!(
+        cli_fail
+            .say
+            .as_deref()
+            .is_some_and(|s| s.contains("admission denied")),
+        "{:?}",
+        cli_fail.say
+    );
+    assert!(!cfg.jobs.exists());
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Jobs).unwrap();
+
+    // if_admitted does not change the start fingerprint (same as join).
+    let base = New {
+        role: Some("sweeper".into()),
+        ..New::default()
+    };
+    let gated = New {
+        if_admitted: true,
+        ..base.clone()
+    };
+    assert_eq!(
+        gated.fingerprint("p", "task"),
+        base.fingerprint("p", "task")
+    );
+
+    // Denied repo: --if-admitted refuses without creating a job dir or key.
+    let denied = New {
+        role: Some("sweeper".into()),
+        admission: Some(crate::policy::Identity::Repository("sam/paused".into())),
+        key: Some("sweep/paused".into()),
+        join: true,
+        if_admitted: true,
+        ..New::default()
+    };
+    let fail = start_job(&cfg, &denied, "p", "task").unwrap_err();
+    assert_eq!(fail.code, 1);
+    assert!(
+        fail.say
+            .as_deref()
+            .is_some_and(|s| s.contains("admission denied")),
+        "{:?}",
+        fail.say
+    );
+    assert!(
+        !cfg.jobs.exists(),
+        "denied --if-admitted must not create jobs dir"
+    );
+}
+
+#[test]
+fn if_admitted_launches_when_admitted_and_refuses_to_park_on_turn_start() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cfg, pipeline) = admitted_cfg(tmp.path());
+
+    // Pipeline level below layer: refused without creating any job dir.
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Review).unwrap();
+    let allowed_repo = New {
+        role: Some("sweeper".into()),
+        admission: Some(crate::policy::Identity::Repository("sam/box".into())),
+        key: Some("sweep/box".into()),
+        join: true,
+        if_admitted: true,
+        ..New::default()
+    };
+    let fail = start_job(&cfg, &allowed_repo, "p", "task").unwrap_err();
+    assert_eq!(fail.code, 1);
+    assert!(
+        !cfg.jobs.exists(),
+        "below-level --if-admitted must not create jobs dir"
+    );
+
+    // Raise pipeline level to Jobs: now admitted, launches without parking.
+    burrow_settings::pipeline::seed(&pipeline, burrow_settings::pipeline::Level::Jobs).unwrap();
+    let id = start_job(&cfg, &allowed_repo, "p", "task").unwrap();
+    assert!(!crate::policy::parked(&Job::new(&cfg, &id)));
+
+    // TOCTOU guard: turn::start_if_admitted directly refuses to park even if
+    // policy flips to denied after the job directory exists.
+    let race = Job::new(&cfg, "race");
+    std::fs::create_dir_all(&race.dir).unwrap();
+    crate::job::Request {
+        project: tmp.path().join("projects/p").display().to_string(),
+        ..Default::default()
+    }
+    .save(&race)
+    .unwrap();
+    crate::policy::bind(
+        &race,
+        crate::policy::Identity::Repository("sam/paused".into()),
+        crate::policy::Kind::Automated,
+    )
+    .unwrap();
+    let err = crate::turn::start_if_admitted(&cfg, "race", "task", false).unwrap_err();
+    assert!(
+        matches!(&err, crate::turn::NotStarted::Refused(e) if e.contains("admission denied")),
+        "{err:?}"
+    );
+    assert!(!crate::policy::parked(&race));
+    assert_eq!(race.turns(), None);
+}
+
+#[path = "tests/admitted.rs"]
+mod admitted;

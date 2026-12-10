@@ -24,7 +24,8 @@ use super::{
     dir::{self, acquire_flock, current_creds, proc_hides_other_users, read_json_file},
     durable_write, guarded_admit_decision, host_room_and_capacity_from, now_ms, other_unspent,
     peaks::{DynamicPeakLimiter, DynamicPeakPlan, PeakFile},
-    process_start_ticks, prune_dead, read_tree_rss_bytes, retry_admit_decision, watch_floor,
+    process_start_ticks, prune_dead, read_tree_rss_bytes, retry_admit_decision, splittable,
+    watch_floor,
 };
 
 /// Default Unix socket path for machine-wide evaluation coordination.
@@ -71,6 +72,7 @@ pub(super) enum Request {
         #[serde(default)]
         room: Option<i128>,
     },
+    TryAcquireSplittable(splittable::SplittableRequest),
     UpdateActual {
         id: String,
         held: i128,
@@ -150,8 +152,8 @@ impl DaemonConfig {
 pub(super) struct DaemonState {
     state_dir: PathBuf,
     _lock: File,
-    leases: LeaseFile,
-    peaks: PeakFile,
+    pub(super) leases: LeaseFile,
+    pub(super) peaks: PeakFile,
     config: DaemonConfig,
     dynamic_peaks: DynamicPeakLimiter,
 }
@@ -241,6 +243,9 @@ impl DaemonState {
                 what,
                 room,
             } => self.handle_try_acquire_guarded(peer, &key, headroom, &what, room, now),
+            Request::TryAcquireSplittable(req) => {
+                splittable::handle_try_acquire_splittable(self, peer, req, now)
+            }
             Request::UpdateActual { id, held } => self.handle_update_actual(peer, &id, held, now),
             Request::RecordPeak {
                 key,
@@ -268,7 +273,7 @@ impl DaemonState {
         durable_write(&self.state_dir.join("peaks.json"), &bytes)
     }
 
-    fn resolve_room_and_headroom(
+    pub(super) fn resolve_room_and_headroom(
         &self,
         peer: PeerCred,
         client_room: Option<i128>,
@@ -343,7 +348,7 @@ impl DaemonState {
         }
     }
 
-    fn check_lease_caps(&self, uid: u32) -> Result<(), Response> {
+    pub(super) fn check_lease_caps(&self, uid: u32) -> Result<(), Response> {
         if self.leases.leases.len() >= MAX_TOTAL_LEASES {
             return Err(err_response(
                 "permission_denied",
@@ -365,7 +370,13 @@ impl DaemonState {
         Ok(())
     }
 
-    fn insert_lease(&mut self, peer: PeerCred, key: &str, expected: i128, now: u64) -> Response {
+    pub(super) fn insert_lease(
+        &mut self,
+        peer: PeerCred,
+        key: &str,
+        expected: i128,
+        now: u64,
+    ) -> Response {
         let start = process_start_ticks(peer.pid).unwrap_or(0);
         let id = format!(
             "{}-{}-{now}",
@@ -670,7 +681,7 @@ fn reserve_floor(capacity: Option<i128>) -> i128 {
     }
 }
 
-fn validate_key(key: &str) -> Result<(), Response> {
+pub(super) fn validate_key(key: &str) -> Result<(), Response> {
     if key.is_empty() || key.len() > MAX_KEY_LEN || !key.bytes().all(|b| (0x21..=0x7e).contains(&b))
     {
         return Err(err_response(
@@ -688,7 +699,7 @@ fn err_response(kind: &str, message: impl Into<String>) -> Response {
     }
 }
 
-fn io_err_response(err: &io::Error) -> Response {
+pub(super) fn io_err_response(err: &io::Error) -> Response {
     let kind = match err.kind() {
         ErrorKind::TimedOut => "timed_out",
         ErrorKind::PermissionDenied => "permission_denied",

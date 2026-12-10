@@ -239,18 +239,6 @@ pub(crate) fn id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether `repo` is OWNER/NAME.
-pub(crate) fn named(repo: &str) -> bool {
-    let plain = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    };
-    repo.split_once('/')
-        .is_some_and(|(owner, name)| plain(owner) && plain(name))
-}
-
 /// What a judge request names, held to its form: a repo, a PR, a full
 /// head, a fresh look, a reason and a context. Either side refuses a
 /// request that isn't one.
@@ -273,7 +261,7 @@ pub(crate) fn held(request: &conary_core::plugin::Request) -> Result<(), String>
     else {
         return Err("the judge judges alone".into());
     };
-    if !named(repo) || *pr == 0 || !id(head) {
+    if !burrow_github::repo_name(repo) || *pr == 0 || !id(head) {
         return Err("a judgment names its repo, its PR and its head's full id".into());
     }
     let basis = conary_github::flow::Basis {

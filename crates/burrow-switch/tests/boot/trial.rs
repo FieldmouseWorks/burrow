@@ -95,17 +95,89 @@ fn jobs_or_sandboxes_put_a_trial_off_until_the_deadline_or_forced() {
     // one an event started still waits, at any hour.
     let m = queued();
     m.set("jobs", "proj-1.service loaded active running x\n");
+    let set_since_ago = |secs| {
+        let epoch = (SystemTime::now() - Duration::from_secs(secs))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fs::write(m.path("state/boot-trial-since"), format!("{epoch}\n")).unwrap();
+    };
+    set_since_ago(2 * 24 * 3600 - 60);
+    assert_eq!(said(&m.run(&["trial", "--deadline"])), postponed);
+    set_since_ago(2 * 24 * 3600 + 1);
+    assert_eq!(said(&m.run(&["trial"])), postponed);
+    assert!(!m.fake("systemctl").contains("reboot"));
+    assert_eq!(m.state("boot-trying"), None);
+    assert_eq!(said(&m.run(&["trial", "--deadline"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+}
+
+#[test]
+fn subsequent_deploys_do_not_reset_the_trial_deadline() {
+    let postponed = ok("work running; trial postponed\n");
+    let m = queued();
+    m.set("jobs", "proj-1.service loaded active running x\n");
+    let ago_secs = 2 * 24 * 3600 + 60;
+    let ago = SystemTime::now() - Duration::from_secs(ago_secs);
+    // Backdate whichever timestamp file records the initial queue time.
     let trial = File::options()
         .write(true)
         .open(m.path("state/boot-trial"))
         .unwrap();
-    let ago = |secs| SystemTime::now() - Duration::from_secs(secs);
-    trial.set_modified(ago(2 * 24 * 3600 - 60)).unwrap();
-    assert_eq!(said(&m.run(&["trial", "--deadline"])), postponed);
-    trial.set_modified(ago(2 * 24 * 3600 + 1)).unwrap();
+    trial.set_modified(ago).unwrap();
+    let since_path = m.path("state/boot-trial-since");
+    if since_path.exists() {
+        let epoch = ago.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        fs::write(&since_path, format!("{epoch}\n")).unwrap();
+    }
+    let before_since = m.state("boot-trial-since");
+    // A subsequent daily deploy queues a newer generation with an unproven kernel.
+    m.system("three", "k2", "i1", "quiet loglevel=5");
+    m.menu(&["one", "two", "three"]);
+    assert_eq!(m.run(&["default", &m.sys("three")]).status.code(), Some(0));
+    assert_eq!(m.state("boot-trial"), Some(format!("{}\n", m.sys("three"))));
+    assert_eq!(m.state("boot-trial-since"), before_since);
+    assert!(before_since.is_some(), "boot-trial-since must be recorded");
+    // Event-driven trial still waits, but --deadline must honor the original queue time.
     assert_eq!(said(&m.run(&["trial"])), postponed);
     assert!(!m.fake("systemctl").contains("reboot"));
-    assert_eq!(m.state("boot-trying"), None);
+    assert_eq!(said(&m.run(&["trial", "--deadline"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+    assert_eq!(
+        m.state("boot-trying"),
+        Some(format!("{}\n", m.sys("three")))
+    );
+    // Unqueueing (e.g. a proven default) removes boot-trial-since, so a later
+    // new trial gets a fresh 2-day clock.
+    m.boots("one");
+    assert_eq!(m.run(&["default", &m.sys("one")]).status.code(), Some(0));
+    assert_eq!(m.state("boot-trial"), None);
+    assert_eq!(m.state("boot-trial-since"), None);
+    m.system("four", "k4", "i1", "quiet");
+    m.menu(&["one", "four"]);
+    assert_eq!(m.run(&["default", &m.sys("four")]).status.code(), Some(0));
+    assert!(m.state("boot-trial-since").is_some());
+    assert_eq!(said(&m.run(&["trial", "--deadline"])), postponed);
+    assert!(!m.fake("systemctl").contains("reboot"));
+}
+
+#[test]
+fn pre_upgrade_queued_trial_keeps_its_mtime_across_redeploy() {
+    let m = queued();
+    m.set("jobs", "proj-1.service loaded active running x\n");
+    let _ = fs::remove_file(m.path("state/boot-trial-since"));
+    let ago = SystemTime::now() - Duration::from_secs(2 * 24 * 3600 + 60);
+    let trial = File::options()
+        .write(true)
+        .open(m.path("state/boot-trial"))
+        .unwrap();
+    trial.set_modified(ago).unwrap();
+    // Redeploying after upgrading must carry the existing boot-trial mtime into
+    // boot-trial-since before overwriting boot-trial.
+    m.system("three", "k2", "i1", "quiet loglevel=5");
+    m.menu(&["one", "two", "three"]);
+    assert_eq!(m.run(&["default", &m.sys("three")]).status.code(), Some(0));
+    assert!(m.state("boot-trial-since").is_some());
     assert_eq!(said(&m.run(&["trial", "--deadline"])), ok(""));
     assert!(m.fake("systemctl").ends_with("reboot\n"));
 }

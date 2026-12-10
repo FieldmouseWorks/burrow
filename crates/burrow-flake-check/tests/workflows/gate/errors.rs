@@ -129,7 +129,9 @@ fn no_room_for_the_result_is_still_no_fail() {
 fn what_was_killed_or_couldnt_be_rooted_is_an_error() {
     let g = Gate::new();
     let run = Run {
-        env: &[("EVAL_KILL", "entry = 0")],
+        // Every evaluation with the first output in it, so it's killed alone
+        // too once its batch is split.
+        env: &[("EVAL_KILL", "indices = [ 0 ")],
         ..Run::default()
     };
     signed(&g, CHECKS, &[], run).is_error("137");

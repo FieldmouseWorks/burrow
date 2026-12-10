@@ -1,12 +1,13 @@
-//! The stand-ins: a GitHub that keeps its repos, their AGENTS.md and open
-//! PRs, and answers as GitHub's REST and GraphQL APIs do, and a notifier
-//! that keeps what it was told.
+//! The stand-ins: a GitHub that keeps its repos, their AGENTS.md, open
+//! PRs and labels, and answers as GitHub's REST and GraphQL APIs do, and a
+//! notifier that keeps what it was told.
 
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use burrow_github::{Api, Failed, Response};
+use burrow_house::sync::labels::Label;
 use burrow_house::sync::pass::Notify;
 use serde_json::{Value, json};
 
@@ -56,6 +57,15 @@ pub struct Repo {
     pub prs: Vec<(u64, String, bool)>,
     /// The ones it may not close.
     pub stuck: Vec<u64>,
+    /// Its labels, as GitHub keeps them: what a pass makes, puts back or
+    /// deletes changes them.
+    pub labels: Vec<Label>,
+    /// Open issues and PRs, by number, and the label each carries.
+    pub labelled: Vec<(u64, String)>,
+    /// GitHub refuses its label writes (an App without the permission).
+    pub labels_refused: bool,
+    /// Its label calls are held off by the rate limit, until then.
+    pub labels_limited: Option<u64>,
 }
 
 pub fn repo(name: &str, agents: Option<&str>) -> Repo {
@@ -71,7 +81,35 @@ pub fn repo(name: &str, agents: Option<&str>) -> Repo {
         source_fails: false,
         prs: vec![],
         stuck: vec![],
+        labels: vec![],
+        labelled: vec![],
+        labels_refused: false,
+        labels_limited: None,
     }
+}
+
+/// A path part, as `burrow_github::encode` made it.
+fn decode(part: &str) -> String {
+    let bytes = part.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(&part[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn page(query: &str) -> usize {
+    query
+        .split('&')
+        .find_map(|q| q.strip_prefix("page="))
+        .map_or(1, |p| p.parse().unwrap())
 }
 
 pub type Asked = (String, String, Option<Value>);
@@ -108,19 +146,26 @@ impl Api for GitHub {
         let parts: Vec<&str> = bare.split('/').collect();
         assert_eq!(parts[0], "repos", "{path}");
         let name = format!("{}/{}", parts[1], parts[2]);
-        let Some(r) = self
+        let Some(at) = self
             .repos
             .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(&name))
+            .position(|r| r.name.eq_ignore_ascii_case(&name))
         else {
             return answer(404, json!({"message": "Not Found"}), None);
         };
+        let r = &self.repos[at];
         if let Fails::Limited(reset) = r.fails {
             return limited(reset);
         }
         if r.fails == Fails::All || (r.fails == Fails::Below && parts.len() > 3) {
             return answer(500, json!({"message": "Server Error"}), None);
         }
+        if matches!(parts.get(3), Some(&"labels" | &"issues"))
+            && let Some(answered) = labels(&mut self.repos[at], method, &parts[3..], query, body)
+        {
+            return answered;
+        }
+        let r = &self.repos[at];
         let name = r.name.clone();
         match (method, &parts[3..]) {
             ("GET", []) => answer(
@@ -179,10 +224,7 @@ impl Api for GitHub {
             }
             ("GET", ["pulls"]) => {
                 assert!(query.contains("state=open"), "{path}");
-                let page: usize = query
-                    .split('&')
-                    .find_map(|q| q.strip_prefix("page="))
-                    .map_or(1, |p| p.parse().unwrap());
+                let page = page(query);
                 let all: Vec<Value> = r
                     .prs
                     .iter()
@@ -278,6 +320,112 @@ impl Api for GitHub {
     }
 
     fn pause(&mut self, _: u64) {}
+}
+
+/// Its labels, as GitHub's label and issue lists answer: two labels a
+/// page, the next one linked by the repo's id as GitHub links it. None for
+/// a call about its issues that isn't a label's.
+fn labels(
+    r: &mut Repo,
+    method: &str,
+    parts: &[&str],
+    query: &str,
+    body: Option<&Value>,
+) -> Option<Result<Response, Failed>> {
+    if let Some(reset) = r.labels_limited {
+        return Some(limited(reset));
+    }
+    let named = |r: &Repo, name: &str| {
+        r.labels
+            .iter()
+            .position(|l| l.name.eq_ignore_ascii_case(name))
+    };
+    let refused = || {
+        answer(
+            403,
+            json!({"message": "Resource not accessible by integration"}),
+            None,
+        )
+    };
+    Some(match (method, parts) {
+        ("GET", ["labels"]) => {
+            assert!(query.contains("per_page=100"), "{query}");
+            let page = page(query);
+            let these: Vec<Value> = r
+                .labels
+                .iter()
+                .skip((page - 1) * 2)
+                .take(2)
+                .map(|l| {
+                    // GitHub's null for no description.
+                    let description = (!l.description.is_empty()).then_some(&l.description);
+                    json!({"name": l.name, "color": l.color, "description": description})
+                })
+                .collect();
+            let next = (r.labels.len() > page * 2).then(|| {
+                format!(
+                    "<https://api.github.com/repositories/42/labels?per_page=100&page={}>; rel=\"next\"",
+                    page + 1
+                )
+            });
+            answer(200, Value::Array(these), next)
+        }
+        _ if method != "GET" && r.labels_refused => refused(),
+        ("POST", ["labels"]) => {
+            let b = body.unwrap();
+            let name = b["name"].as_str().unwrap();
+            if named(r, name).is_some() {
+                return Some(answer(
+                    422,
+                    json!({"message": "Validation Failed", "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}]}),
+                    None,
+                ));
+            }
+            r.labels.push(Label {
+                name: name.into(),
+                color: b["color"].as_str().unwrap().into(),
+                description: b["description"].as_str().unwrap().into(),
+            });
+            answer(201, json!({}), None)
+        }
+        ("PATCH", ["labels", name]) => {
+            let Some(i) = named(r, &decode(name)) else {
+                return Some(answer(404, json!({"message": "Not Found"}), None));
+            };
+            let b = body.unwrap();
+            assert_eq!(
+                b.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["color", "description"],
+                "only its colour and description"
+            );
+            r.labels[i].color = b["color"].as_str().unwrap().into();
+            r.labels[i].description = b["description"].as_str().unwrap().into();
+            answer(200, json!({}), None)
+        }
+        ("DELETE", ["labels", name]) => match named(r, &decode(name)) {
+            None => answer(404, json!({"message": "Not Found"}), None),
+            Some(i) => {
+                r.labels.remove(i);
+                answer(204, Value::Null, None)
+            }
+        },
+        ("GET", ["issues"]) => {
+            assert!(query.contains("state=open"), "{query}");
+            let label = query
+                .split('&')
+                .find_map(|q| q.strip_prefix("labels="))
+                .map(decode)?;
+            let open: Vec<Value> = r
+                .labelled
+                .iter()
+                .filter(|(_, l)| l.eq_ignore_ascii_case(&label))
+                .map(|(n, _)| json!({"number": n}))
+                .take(1)
+                .collect();
+            answer(200, Value::Array(open), None)
+        }
+        _ => return None,
+    })
 }
 
 #[derive(Default)]

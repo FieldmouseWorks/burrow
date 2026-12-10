@@ -305,6 +305,91 @@ fn engines_use_changes_exactly_the_saved_values() {
     }
 }
 
+/// A deleted setup goes, and whatever named it: the active mark, and the
+/// values `use back` would restore when they're its. What's in force stays.
+#[test]
+fn engines_delete_removes_a_setup_and_leaves_the_settings_in_force() {
+    let (_d, cfg) = rig();
+    set(&cfg, "offer claude models small big").unwrap();
+    set(&cfg, "model triage claude small").unwrap();
+    set(&cfg, "engines save cheap").unwrap();
+    set(&cfg, "model triage claude big").unwrap();
+    set(&cfg, "engines save usual").unwrap();
+    set(&cfg, "engines save spare").unwrap();
+    let log = || fs::read_to_string(cfg.overlay.with_extension("log")).unwrap();
+
+    // One that isn't saved, `back` included, is refused, and nothing's written.
+    let before = fs::read(cfg.roles_file()).unwrap();
+    let logged = log();
+    for bad in [
+        "engines delete nope",
+        "engines delete back",
+        "engines delete",
+    ] {
+        assert!(set(&cfg, bad).is_err(), "{bad}");
+    }
+    let err = set(&cfg, "engines delete nope").unwrap_err();
+    assert_eq!(err, "unknown setup: nope");
+    assert_eq!(fs::read(cfg.roles_file()).unwrap(), before);
+    assert_eq!(log(), logged, "a refused delete isn't a change");
+
+    // The active one: no setup is marked, the routing is untouched, and an
+    // equal one still saved is active (as `engines` always finds one).
+    set(&cfg, "engines save usual --replace").unwrap();
+    let routing = overlay(&cfg)["routing"].clone();
+    let said = set(&cfg, "engines delete usual").unwrap();
+    assert!(said.contains("Active: spare\n"), "{said}");
+    let after = overlay(&cfg);
+    assert_eq!(after["routing"], routing, "the settings in force stay");
+    assert!(after["setups"]["saved"].get("usual").is_none());
+    assert_eq!(after["setups"]["active"], serde_json::Value::Null);
+    assert_eq!(
+        cfg.roles()
+            .unwrap()
+            .tuning("triage", None, "claude")
+            .model
+            .as_deref(),
+        Some("big")
+    );
+    assert!(log().ends_with("\n") && log().contains(r#"["engines","delete","usual"]"#));
+
+    // What use back would restore goes with the setup that is it...
+    set(&cfg, "engines use cheap").unwrap();
+    assert!(set(&cfg, "engines").unwrap().contains("Previous: spare\n"));
+    let said = set(&cfg, "engines delete spare").unwrap();
+    assert!(said.contains("Previous: none\n"), "{said}");
+    assert_eq!(
+        set(&cfg, "engines use back").unwrap_err(),
+        "no previous setup"
+    );
+    assert_eq!(
+        overlay(&cfg)["routing"],
+        overlay(&cfg)["setups"]["saved"]["cheap"]
+    );
+
+    // ...and stays when it's another's...
+    set(&cfg, "engines save spare").unwrap();
+    set(&cfg, "model triage claude big").unwrap();
+    set(&cfg, "engines save usual").unwrap();
+    set(&cfg, "engines use cheap").unwrap();
+    set(&cfg, "engines delete spare").unwrap();
+    assert!(set(&cfg, "engines").unwrap().contains("Previous: usual\n"));
+    set(&cfg, "engines use back").unwrap();
+    assert_eq!(
+        overlay(&cfg)["routing"],
+        overlay(&cfg)["setups"]["saved"]["usual"]
+    );
+
+    // ...or while another saved setup is still it.
+    set(&cfg, "engines save twin").unwrap();
+    set(&cfg, "engines use cheap").unwrap();
+    assert!(set(&cfg, "engines").unwrap().contains("Previous: twin\n"));
+    let said = set(&cfg, "engines delete twin").unwrap();
+    assert!(said.contains("Previous: usual\n"), "{said}");
+    let said = set(&cfg, "engines delete usual").unwrap();
+    assert!(said.contains("Previous: none\n"), "{said}");
+}
+
 #[test]
 fn a_door_receipt_answers_again_without_switching_again() {
     let (d, cfg) = rig();
