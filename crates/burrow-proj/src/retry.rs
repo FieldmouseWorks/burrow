@@ -141,8 +141,10 @@ impl Checkpoint {
             crate::turn::identity::Identity::capture(job, n).map_err(io::Error::other)?;
             match census(job) {
                 Ok(_census) => {
-                    return crate::record::mark_turn(job, n, TurnMarker::RetryMigration)
-                        .swap(&serde_json::to_string(&state)?);
+                    crate::record::mark_turn(job, n, TurnMarker::RetryMigration)
+                        .swap(&serde_json::to_string(&state)?)?;
+                    crate::live::track(job.cfg, job.id);
+                    return Ok(());
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // Cancellation and emergency promotion remain available.
@@ -216,23 +218,57 @@ fn census(job: &Job) -> io::Result<Option<fs::File>> {
 /// Pending ordinary turns remain in the census even with no live parent.
 /// The caller owns the admission lock when publishing their saved places.
 pub(crate) fn admission(cfg: &Config) -> io::Result<Vec<(String, String, i64)>> {
+    admission_with(cfg, false, None)
+}
+
+/// Read-only [`admission`]: uses a caller-loaded policy snapshot and never
+/// binds legacy `policy-admission` records or spawns `git`.
+pub(crate) fn admission_read(
+    cfg: &Config,
+    policy: &crate::policy::View,
+) -> io::Result<Vec<(String, String, i64)>> {
+    admission_with(cfg, true, Some(policy))
+}
+
+fn admission_with(
+    cfg: &Config,
+    read_only: bool,
+    policy: Option<&crate::policy::View>,
+) -> io::Result<Vec<(String, String, i64)>> {
     let mut pending = Vec::new();
-    for entry in fs::read_dir(&cfg.jobs)?.filter_map(Result::ok) {
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if id.starts_with('.') {
-            continue;
-        }
+    let mut loaded_policy = None;
+    let ids: Vec<String> = match crate::live::indexed(cfg).ok().flatten() {
+        Some(ids) => ids,
+        None => fs::read_dir(&cfg.jobs)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|id| !id.starts_with('.'))
+            .collect(),
+    };
+    for id in ids {
         let job = Job::new(cfg, &id);
+        if !job.dir.is_dir() {
+            continue;
+        }
         let Some(n) = job.turns() else { continue };
-        if crate::policy::denied(&job)
+        if !job.retry_pending(&n)
             || crate::policy::parked(&job)
             || crate::budget::is_capped(&job)
-            || !job.retry_pending(&n)
             || crate::record::unstuck(&job)
         {
+            continue;
+        }
+        let view = match policy {
+            Some(v) => v,
+            None => loaded_policy.get_or_insert_with(|| crate::policy::View::load(cfg)),
+        };
+        let denied = if read_only {
+            view.denied_read(&job)
+        } else {
+            view.denied(&job)
+        };
+        if denied {
             continue;
         }
         if let Some(state) = Checkpoint::load(&job, &n)? {
@@ -389,6 +425,7 @@ fn look(cfg: &Config) -> io::Result<Later> {
             };
             crate::record::mark_turn(&job, &n, TurnMarker::RetryMigration)
                 .swap(&serde_json::to_string(&state)?)?;
+            crate::live::track(cfg, &id);
         }
         // Validate the committed checkpoint before authorizing a stop.
         Checkpoint::load(&job, &n)?
@@ -444,6 +481,7 @@ fn look(cfg: &Config) -> io::Result<Later> {
         let Some(state) = Checkpoint::load(&job, &n)? else {
             continue;
         };
+        crate::live::track(cfg, &id);
         if let Some(rule) = crate::policy::denial(&job) {
             crate::policy::mark(&job, "queued", state.first, crate::wait::Wait::Policy(rule))
                 .map_err(io::Error::other)?;
