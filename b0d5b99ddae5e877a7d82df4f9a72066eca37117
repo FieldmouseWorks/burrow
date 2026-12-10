@@ -1,0 +1,200 @@
+{
+  "conary": "note v1",
+  "change": "6bkdhjq991da2eag07ybg12rez",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "burrow"
+  },
+  "pr": 1963,
+  "url": "https://github.com/fieldmouseworks/burrow/pull/1963",
+  "summary": "proj: skip budget-capped jobs in watchdog waits",
+  "task": null,
+  "author": {
+    "kind": "bot",
+    "login": "fieldmouseworks-workers[bot]",
+    "id": 349565860,
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "40b1a5e86c5d721efa7e821ab5b50d1195f354825a3927c3cf06f8abbabb7651",
+    "before": "b1c3586f6ab52a58c1666af38f0b5da646da600f",
+    "after": "b0d5b99ddae5e877a7d82df4f9a72066eca37117",
+    "by": {
+      "kind": "status",
+      "login": "fieldmouseworks-steward[bot]",
+      "id": 349526397
+    },
+    "at": 1796904675000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "train / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048843/job/148931926628"
+    },
+    {
+      "kind": "ci",
+      "check": "train / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048843/job/148931926381"
+    },
+    {
+      "kind": "ci",
+      "check": "train-route",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048843/job/148931884308"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048563/job/148931769553"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624/job/148931769305"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048624"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048563/job/148932000271"
+    },
+    {
+      "kind": "ci",
+      "check": "train / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048843/job/148931926465"
+    },
+    {
+      "kind": "ci",
+      "check": "agents",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/runs/148997494046"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/judgment",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/runs/149023891325"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814/job/149024298324"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#1963)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48509635814"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/judgment",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/runs/149027223887"
+    },
+    {
+      "kind": "negative",
+      "check": "train / negative",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48482048843/job/148931926465"
+    }
+  ]
+}
