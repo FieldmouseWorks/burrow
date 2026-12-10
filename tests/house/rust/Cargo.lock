@@ -74,7 +74,12 @@ name = "house-fixture-outer"
 version = "0.1.0"
 dependencies = [
  "house-fixture-inner",
+ "house-fixture-outer-benches",
 ]
+
+[[package]]
+name = "house-fixture-outer-benches"
+version = "0.1.0"
 
 [[package]]
 name = "house-fixture-pathed"

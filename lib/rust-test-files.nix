@@ -31,9 +31,10 @@ let
   at = rel: glob: join (escape (join prefix rel)) glob;
   holds = rel: rel == "" || any (p: hasPrefix "${rel}/" p) packages;
   # Cargo's own target directories: a tested package's are the check's
-  # whole, even where the base has none yet, unless one holds a package,
-  # which is walked like any other.
+  # whole, even where the base has none yet, unless one is a package, whose
+  # files are its own, or holds one, which is walked like any other.
   targets = [ "src" "tests" "benches" "examples" ];
+  apart = rel: holds rel || elem rel packages;
   # REL, a directory that holds a package (or the root), whose files are
   # the check's when MINE: its nearest package's tested, or it in none.
   walk = mine: rel:
@@ -43,13 +44,13 @@ let
       own = if elem rel packages && runs then targets else [ ];
     in
     (if runs then [ (at rel "*") ] else [ ])
-    ++ concatMap (d: if holds (join rel d) then [ ] else [ (at (join rel d) "**") ]) own
+    ++ concatMap (d: if apart (join rel d) then [ ] else [ (at (join rel d) "**") ]) own
     ++ concatMap (name:
       let sub = join rel name; in
       if entries.${name} != "directory" then [ ]
       else if holds sub then walk runs sub
-      else if elem name own then [ ]
       else if elem sub packages then (if elem sub tested then [ (at sub "**") ] else [ ])
+      else if elem name own then [ ]
       else if runs then [ (at sub "**") ]
       else [ ]) (attrNames entries);
 in
