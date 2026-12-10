@@ -33,6 +33,10 @@ fn run(log: &[u8]) -> Run {
     for line in text.lines().map(body) {
         if let Some(rest) = line.strip_prefix("Running ") {
             binary = Some(rest.trim().to_owned());
+        } else if line.starts_with("Doc-tests ") {
+            // A section of its own: a binary that died before its summary
+            // isn't given the doctests' one.
+            binary = None;
         } else if let Some(summary) = line.strip_prefix("test result: ") {
             let b = binary.take();
             if summary.starts_with("ok.") {
@@ -176,5 +180,23 @@ mod tests {
             "test result: FAILED. 1 passed; 1 failed",
         ]);
         assert!(own_failures(&negative, &interleaved).is_empty());
+    }
+
+    /// A base binary that died before its summary (a stack overflow, the
+    /// OOM killer) isn't green by the doctests' summary that follows it.
+    #[test]
+    fn a_binary_that_died_before_its_summary_is_not_green() {
+        let negative = log(&[
+            GITHUB,
+            "test kept::whole ... FAILED",
+            "test result: FAILED. 0 passed; 1 failed",
+        ]);
+        let died = log(&[
+            GITHUB,
+            "test kept::whole ... FAILED",
+            "Doc-tests conary_github",
+            "test result: ok. 0 passed; 0 failed",
+        ]);
+        assert!(own_failures(&negative, &died).is_empty());
     }
 }
