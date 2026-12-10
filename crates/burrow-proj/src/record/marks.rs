@@ -391,5 +391,6 @@ pub(crate) fn left_open(job: &Job) -> io::Result<bool> {
     let outcome = text(outcome_checked(job, &n))?;
     let end = text(end_checked(job, &n))?;
     let open = outcome.as_deref() != Some("done") || end.as_deref() == Some("undeclared");
-    Ok(open && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()?)
+    let capped = crate::budget::cap_record_checked(job).map_err(io::Error::other)?;
+    Ok(open && !job.turn_marker(&n, TurnMarker::Stopped).try_exists()? && !capped)
 }

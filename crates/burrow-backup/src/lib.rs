@@ -77,6 +77,15 @@ impl<'a> Run<'a> {
         c
     }
 
+    /// `program`, run as `user` through runuser, found on its PATH, which
+    /// sets HOME from the user's entry.
+    pub fn as_user(&self, user: &str, program: impl AsRef<OsStr>) -> Command {
+        let as_user = burrow_process::as_user("runuser", user, &[]);
+        let mut c = burrow_process::prefixed(&as_user, program);
+        c.env("PATH", &self.path);
+        c
+    }
+
     /// A bounded child program on its PATH, running in its own session via
     /// `setsid` without a controlling terminal.
     pub fn detached(&self, program: impl AsRef<OsStr>) -> child::Command {
@@ -220,7 +229,7 @@ pub fn touch(path: &Path) -> Result<(), String> {
 
 /// Seconds since the epoch.
 pub fn now() -> i64 {
-    jiff::Timestamp::now().as_second()
+    burrow_process::stamp().as_secs() as i64
 }
 
 /// How long before `now` a state file was written: none yet when it was

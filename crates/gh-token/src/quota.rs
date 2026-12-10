@@ -7,7 +7,6 @@ use std::{
     io::{self, BufRead},
     path::Path,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(serde::Deserialize)]
@@ -58,10 +57,7 @@ fn wake(context: Context<'_>) {
     }
 }
 fn unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    burrow_process::stamp().as_secs()
 }
 fn observe(trace: &std::fs::File, context: Context<'_>) -> io::Result<()> {
     let Context {

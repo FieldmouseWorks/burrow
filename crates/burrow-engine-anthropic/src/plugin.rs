@@ -749,7 +749,7 @@ pub fn run_stdio(
             return EXIT_FAILURE;
         }
     };
-    let now = jiff::Timestamp::now().as_second();
+    let now = burrow_process::stamp().as_secs() as i64;
     let stream_events = std::env::var("PROJ_STREAM_EVENTS")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));

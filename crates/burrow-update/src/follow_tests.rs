@@ -27,6 +27,61 @@ fn an_origin_it_cant_reach_is_no_sign_main_moved() {
     assert_eq!(moved(&m.cfg.work, &main), None);
 }
 
+#[test]
+fn a_look_that_cant_fetch_still_reads_where_the_clone_has_main() {
+    // Another look (a lane's, or vm-test's) fetched the move into the
+    // clone; this one's own fetch fails: main still moved.
+    let m = Machine::new();
+    let main = m.main();
+    m.landed("README", "notes");
+    let now = m.main();
+    m.work(&["fetch", "-q", "origin", "main"]);
+    fs::rename(m.path("origin.git"), m.path("gone.git")).unwrap();
+    assert_eq!(moved(&m.cfg.work, &main), Some(now.clone()));
+    assert!(
+        matches!(still_main(&m.cfg, &main), Err(End::Moved(to)) if to == now),
+        "the run's own look"
+    );
+    assert!(still_main(&m.cfg, &now).is_ok());
+}
+
+#[test]
+fn a_look_waits_for_one_fetching_into_the_same_clone() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let m = Machine::new();
+    let main = m.main();
+    m.landed("README", "notes");
+    let now = m.main();
+    // What a look holds while it fetches: the lanes' looks and vm-test's
+    // (as the user, in a process of its own) take it on the clone itself.
+    let held = fs::File::open(&m.cfg.work).unwrap();
+    type Look = Box<dyn Fn(&Machine, &str) -> Option<String> + Send + Sync>;
+    let looks: [Look; 2] = [
+        Box::new(|m, main| moved(&m.cfg.work, main)),
+        Box::new(|m, main| match still_main(&m.cfg, main) {
+            Err(End::Moved(to)) => Some(to),
+            _ => None,
+        }),
+    ];
+    for look in looks {
+        burrow_process::lock::lock_exclusive(&held, Duration::from_secs(1)).unwrap();
+        let (done, came) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| done.send(look(&m, &main)).unwrap());
+            assert!(
+                came.recv_timeout(Duration::from_millis(500)).is_err(),
+                "it fetched while another was fetching"
+            );
+            rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
+            assert_eq!(
+                came.recv_timeout(Duration::from_secs(30)).unwrap(),
+                Some(now.clone())
+            );
+        });
+    }
+}
+
 /// main's next landing, ready in a clone of its own but not pushed: the
 /// commit, and what pushes it (for a stand-in's hook).
 fn next_landing(m: &Machine, nixpkgs: char) -> (String, String) {

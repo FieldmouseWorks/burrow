@@ -11,15 +11,11 @@ use crate::testing::{Machine, bin, sha};
 /// A VM test as a run of its own would run it, with all its time left,
 /// remembering as `force` has it.
 fn tested(cfg: &Config, force: bool, name: &str, commit: &str, main: &str, log: &Path) -> Tested {
-    super::run_check(
-        cfg,
-        &Limit::begin(cfg).ok().unwrap(),
-        &Memo { cfg, force },
-        name,
-        commit,
-        main,
-        log,
-    )
+    let limit = crate::limit::Limit::begin(cfg).ok().unwrap();
+    limit.keeping(|clock| {
+        let _lane = clock.lane();
+        super::run_check(cfg, clock, &Memo { cfg, force }, name, commit, main, log)
+    })
 }
 
 fn run_check(cfg: &Config, name: &str, commit: &str, main: &str, log: &Path) -> Check {

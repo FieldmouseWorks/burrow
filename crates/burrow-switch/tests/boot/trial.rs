@@ -96,10 +96,7 @@ fn jobs_or_sandboxes_put_a_trial_off_until_the_deadline_or_forced() {
     let m = queued();
     m.set("jobs", "proj-1.service loaded active running x\n");
     let set_since_ago = |secs| {
-        let epoch = (SystemTime::now() - Duration::from_secs(secs))
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let epoch = burrow_process::stamp().as_secs() - secs;
         fs::write(m.path("state/boot-trial-since"), format!("{epoch}\n")).unwrap();
     };
     set_since_ago(2 * 24 * 3600 - 60);

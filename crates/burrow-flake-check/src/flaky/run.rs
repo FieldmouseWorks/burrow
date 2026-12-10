@@ -5,7 +5,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::flaky::{filing, quarantine, report};
 use burrow_github::Api;
@@ -97,9 +96,7 @@ pub fn run(
 /// A directory of its own under the system's temp dir.
 pub fn scratch(name: &str) -> std::path::PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
+    let nanos = burrow_process::stamp().subsec_nanos();
     std::env::temp_dir().join(format!(
         "{name}-{}-{nanos}-{}",
         std::process::id(),

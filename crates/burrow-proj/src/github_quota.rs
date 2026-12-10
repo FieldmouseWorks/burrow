@@ -106,7 +106,7 @@ fn refused_for(job: &Job, n: &str) -> Option<i64> {
 }
 
 pub(crate) fn finish(job: &Job, n: &str) -> Result<bool, String> {
-    if crate::record::stopped(job, n) {
+    if crate::record::stopped(job, n) || crate::budget::cap_record_checked(job)? {
         return Ok(false);
     }
     if crate::record::await_text(job).is_some_and(|text| registered(&text)) && !owner_question(job)?
@@ -236,7 +236,7 @@ pub(crate) fn reset(job: &Job, n: &str) -> Option<(i64, i64)> {
     if owner_question(job).unwrap_or(true) {
         return None;
     }
-    if crate::record::stopped(job, n) {
+    if crate::record::stopped(job, n) || crate::budget::has_cap_record(job) {
         return None;
     }
     let text = match marker_state(crate::record::await_checked(job)) {

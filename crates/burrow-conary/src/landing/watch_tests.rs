@@ -683,6 +683,30 @@ fn mid_pass_input_mutation_re_reads_and_kicks_once_after_convergence() {
 }
 
 #[test]
+fn input_fingerprint_tracks_sqlite_flow_db_and_wal() {
+    let fx = Fixture::new(&["sam/app"], &["sam/app"]);
+    let db = fx.watch_cfg.data.join("flow.db");
+    let wal = fx.watch_cfg.data.join("flow.db-wal");
+
+    fs::write(&db, b"sqlite-v1").unwrap();
+    let base = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+
+    fs::write(&wal, b"wal-frame-1").unwrap();
+    let with_wal = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+    assert_ne!(
+        with_wal, base,
+        "writing flow.db-wal must change input_fingerprint"
+    );
+
+    fs::write(&db, b"sqlite-v2").unwrap();
+    let with_db = crate::landing::watch::input_fingerprint(&fx.watch_cfg);
+    assert_ne!(
+        with_db, with_wal,
+        "writing flow.db must change input_fingerprint"
+    );
+}
+
+#[test]
 fn unstabilized_inputs_past_max_passes_return_err_after_kicking_once() {
     let mut fx = Fixture::new(&["sam/app"], &["sam/app"]);
     let (port, kicks) = spawn_kick_listener();

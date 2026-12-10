@@ -221,12 +221,15 @@ fn lines<'a>(cfg: &Config, name: &str) -> impl Iterator<Item = String> + 'a {
         .into_iter()
 }
 
+/// `line` on the end of the state file `name`, in one write: VM tests
+/// running at once (vm_checks.rs) append to the same files, and a line
+/// written in pieces could be split by another's.
 fn append(cfg: &Config, name: &str, line: &str) -> Result<(), Broke> {
     OpenOptions::new()
         .append(true)
         .create(true)
         .open(cfg.state.join(name))
-        .and_then(|mut f| writeln!(f, "{line}"))
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
         .map_err(|e| Broke(format!("{name}: {e}")))
 }
 

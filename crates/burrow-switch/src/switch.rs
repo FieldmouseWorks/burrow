@@ -524,9 +524,8 @@ fn build(cfg: &Config, dir: &Path) -> Result<(PathBuf, Root), Broke> {
     let mut c = if owner == rustix::process::geteuid().as_raw() {
         Command::new(&cfg.tools.nix)
     } else {
-        let mut c = Command::new(&cfg.tools.runuser);
-        c.args(["-u", &user_name(owner)?, "--"]).arg(&cfg.tools.nix);
-        c
+        let as_user = burrow_process::as_user(&cfg.tools.runuser, &user_name(owner)?, &[]);
+        burrow_process::prefixed(&as_user, &cfg.tools.nix)
     };
     c.args(["build", "--print-out-paths", "--out-link"])
         .arg(root.dir.join("system"))

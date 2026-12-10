@@ -435,23 +435,35 @@ fn kept_bump_recomputes_pins_against_new_main() {
     fs::write(
         m.home("after-check"),
         format!(
-            "git -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            "rm -f {}\ngit -C {} push -q origin HEAD:main\nprintf {} >{}\n",
+            m.home("during-check").display(),
             next.display(),
             sha('e'),
             m.home("upstream-burrow").display()
         ),
     )
     .unwrap();
+    // Main moves once both VM tests are building, as they do two at once.
+    m.waiting_for_company(30);
 
     // Main is still live initially, wait: README changed on main -> main deploys first.
     let mut gh = no_open_prs();
     assert_eq!(once(&m.cfg, &mut gh, false), 0);
     assert!(m.cfg.state.join("kept-bump").exists());
     let new_main = m.main();
+    // Both VM tests ran on the bump, two at once, before main moved under it.
+    let ran = m.kept("vm-tests");
+    assert!(
+        ["pins ", "boot "]
+            .iter()
+            .all(|c| ran.lines().any(|l| l.starts_with(c))),
+        "{ran}"
+    );
 
     // Next run brings kept flake.lock (burrow at d) onto new_main, recomputes pins
-    // fresh, passes pins check (hitting memo for pins!), and runs only boot.
-    let before = m.kept("vm-tests").lines().count();
+    // fresh, and passes both VM tests from the memo (pins too!): their
+    // derivations are the ones the first run built.
+    let before = ran.lines().count();
     assert_eq!(once(&m.cfg, &mut no_open_prs(), false), 0);
     let built: Vec<String> = m
         .kept("vm-tests")
@@ -459,8 +471,7 @@ fn kept_bump_recomputes_pins_against_new_main() {
         .skip(before)
         .map(String::from)
         .collect();
-    assert_eq!(built.len(), 1, "{built:?}");
-    assert!(built[0].starts_with("boot "), "{built:?}");
+    assert!(built.is_empty(), "{built:?}");
     let pr_head = m.origin(&["rev-parse", &format!("refs/heads/{BRANCH}")]);
     assert_eq!(m.work(&["rev-parse", "HEAD^"]), new_main);
     assert_eq!(

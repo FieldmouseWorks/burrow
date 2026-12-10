@@ -15,7 +15,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use crate::config::Config;
 use crate::job::Job;
@@ -42,9 +42,7 @@ pub const NAME_MAX: usize = 255;
 /// two at once can't take each other's, and one set aside earlier that the
 /// sweep hasn't reached yet (or couldn't remove) never stands in the way.
 pub fn aside(id: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let now = burrow_process::stamp().as_nanos();
     let n = SET_ASIDE.fetch_add(1, Ordering::Relaxed);
     let suffix = format!("-{}-{now}-{n}", std::process::id());
     let max_id = NAME_MAX.saturating_sub(GONE.len() + suffix.len());

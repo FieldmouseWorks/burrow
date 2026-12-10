@@ -284,13 +284,12 @@ impl<'a> Agent<'a> {
         c
     }
 
-    /// The same, as the user: runuser sets HOME from its entry.
+    /// The same, as the user: runuser, found on its PATH, sets HOME from
+    /// its entry.
     pub fn as_user_command<S: AsRef<OsStr>>(&self, args: &[S]) -> Command {
-        let mut c = self.command("runuser");
-        c.args(["-u", &self.cfg.user, "--"])
-            .arg(&self.exe)
-            .arg(&self.config)
-            .args(args);
+        let as_user = burrow_process::as_user("runuser", &self.cfg.user, &[]);
+        let mut c = burrow_process::prefixed(&as_user, &self.exe);
+        c.env("PATH", &self.path).arg(&self.config).args(args);
         c
     }
 
@@ -468,10 +467,7 @@ pub fn touch(path: &Path) -> Result<(), String> {
 
 /// Seconds since the epoch.
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs()
+    burrow_process::stamp().as_secs()
 }
 
 /// When a file was last modified, in seconds since the epoch, as

@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 /// The notice's open issues, newest first, read from the issues themselves
 /// (the search index lags a new one): not PRs, titled with its key in
 /// brackets, carrying its label or none at all. GitHub drops the labels of an
-/// issue opened by a login without push access, so the label can't be what
-/// finds it: one that came out bare still has to be found, or it would get a
-/// twin and never close. Fails when GitHub can't be asked, so that's never
-/// taken for "no issue".
+/// issue opened by a login without push access, so the label can't be all
+/// that finds it: one that came out bare still has to be found, or it would
+/// get a twin and never close. So the label's own issues are asked for
+/// first, which GitHub filters (a page, where every open issue can be many),
+/// and every open issue only when none of those is the notice. Fails when
+/// GitHub can't be asked, so that's never taken for "no issue".
 pub struct Notice {
     pub number: u64,
     pub title: String,
@@ -23,9 +25,31 @@ pub fn open_issues(
     label: &str,
     key: &str,
 ) -> Result<Vec<Notice>, Error> {
+    let labelled = listed(
+        api,
+        &format!(
+            "repos/{repo}/issues?state=open&labels={}&per_page=100",
+            encode(label)
+        ),
+        label,
+        key,
+    )?;
+    if !labelled.is_empty() {
+        return Ok(labelled);
+    }
+    listed(
+        api,
+        &format!("repos/{repo}/issues?state=open&per_page=100"),
+        label,
+        key,
+    )
+}
+
+/// The notice's issues among those every page from `first` lists.
+fn listed(api: &mut dyn Api, first: &str, label: &str, key: &str) -> Result<Vec<Notice>, Error> {
     let tag = format!("[{key}]");
     let mut found = Vec::new();
-    let mut path = Some(format!("repos/{repo}/issues?state=open&per_page=100"));
+    let mut path = Some(first.to_owned());
     while let Some(p) = path {
         let r = call(api, "GET", &p, None, None)?;
         let page = r.json()?;
@@ -62,8 +86,11 @@ fn carries(issue: &Value, label: &str) -> bool {
     labels(issue).any(|l| l.eq_ignore_ascii_case(label))
 }
 
+/// Whether the issue carries `label` or none at all, in one pass over its
+/// labels.
 fn labelled_or_bare(issue: &Value, label: &str) -> bool {
-    labels(issue).next().is_none() || carries(issue, label)
+    let mut labels = labels(issue).peekable();
+    labels.peek().is_none() || labels.any(|l| l.eq_ignore_ascii_case(label))
 }
 
 /// The label, made if the repo hasn't got it. It fails when the repo may not
