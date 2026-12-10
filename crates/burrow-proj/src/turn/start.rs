@@ -15,7 +15,31 @@ use crate::{now_nanos, systemd};
 /// Start the job's next turn with this prompt, ahead of the line or not.
 /// Fails, saying why, when it can't: the job is then as it was.
 pub fn start(cfg: &Config, id: &str, msg: &str, first: bool) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Update, None, true)
+    start_with(cfg, id, msg, first, Answer::Update, None, true).map_err(NotStarted::said)
+}
+
+/// Why [`start_if_admitted`] started no turn.
+#[derive(Debug)]
+pub(crate) enum NotStarted {
+    /// Policy or capacity refused admission before anything was launched:
+    /// the turn is taken back and its unit was never asked of systemd.
+    Refused(String),
+    /// Anything else, a launch systemd refused included.
+    Failed(String),
+}
+
+impl NotStarted {
+    pub(crate) fn said(self) -> String {
+        match self {
+            Self::Refused(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
+impl From<String> for NotStarted {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
 }
 
 /// [`start`], refusing to park when policy or capacity denies admission.
@@ -24,19 +48,19 @@ pub(crate) fn start_if_admitted(
     id: &str,
     msg: &str,
     first: bool,
-) -> Result<(), String> {
+) -> Result<(), NotStarted> {
     start_with(cfg, id, msg, first, Answer::Update, None, false)
 }
 
 /// News that what the job awaited closed: that settles a reversible open
 /// question ([`Answer::Closed`]), whose receipt carries `what` as its cause.
 pub(crate) fn start_closed(cfg: &Config, id: &str, msg: &str, what: String) -> Result<(), String> {
-    start_with(cfg, id, msg, false, Answer::Closed(what), None, true)
+    start_with(cfg, id, msg, false, Answer::Closed(what), None, true).map_err(NotStarted::said)
 }
 
 /// An explicit operator or authorized human issue reply answers the question.
 pub(crate) fn start_answer(cfg: &Config, id: &str, msg: &str, first: bool) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Person, None, true)
+    start_with(cfg, id, msg, first, Answer::Person, None, true).map_err(NotStarted::said)
 }
 
 /// The deadline's reversible default answers the question: the launch's
@@ -48,6 +72,7 @@ pub(crate) fn start_default(
     capacity: &crate::inbox::resumption::Resume,
 ) -> Result<(), String> {
     start_with(cfg, id, msg, false, Answer::Deadline, Some(capacity), true)
+        .map_err(NotStarted::said)
 }
 
 /// Restoration already owns the serialized inbox admission permit.
@@ -58,7 +83,7 @@ pub(crate) fn start_admitted(
     first: bool,
     permit: &crate::inbox::resumption::Resume,
 ) -> Result<(), String> {
-    start_with(cfg, id, msg, first, Answer::Update, Some(permit), true)
+    start_with(cfg, id, msg, first, Answer::Update, Some(permit), true).map_err(NotStarted::said)
 }
 
 /// A failed write may leave a truncated file. Never leave that prompt in
@@ -80,7 +105,7 @@ fn start_with(
     answer: Answer,
     permit: Option<&crate::inbox::resumption::Resume>,
     allow_park: bool,
-) -> Result<(), String> {
+) -> Result<(), NotStarted> {
     let job = Job::new(cfg, id);
     crate::inbox::enrollment::admit(&job)?;
     crate::planning::admit(&job)?;
@@ -90,9 +115,7 @@ fn start_with(
         .turns()
         .is_some_and(|n| crate::record::transferring(&job, &n))
     {
-        return Err(format!(
-            "proj: {id}'s retained retry is being transferred; try again"
-        ));
+        return Err(format!("proj: {id}'s retained retry is being transferred; try again").into());
     }
     // The last turn reads as ended once it has written its outcome, but its
     // unit is there until it's over, and no unit starts under that name
@@ -108,7 +131,8 @@ fn start_with(
         if i == 120 {
             return Err(format!(
                 "proj: {id}'s last turn is still ending, so its next can't start yet"
-            ));
+            )
+            .into());
         }
         sleep(Duration::from_millis(500));
     }
@@ -146,7 +170,7 @@ fn start_with(
     if let Err(e) = write_prompt(&prompt, &msg) {
         // write can leave a truncated or partial prompt even on failure.
         undo();
-        return Err(format!("proj: {}: {e}", prompt.display()));
+        return Err(format!("proj: {}: {e}", prompt.display()).into());
     }
     let acquired;
     let capacity = if let Some(permit) = permit {
@@ -159,13 +183,13 @@ fn start_with(
             }
             Err(error) => {
                 undo();
-                return Err(error);
+                return Err(error.into());
             }
         }
     };
     if job.set_turns(n).is_err() {
         undo();
-        return Err(couldnt());
+        return Err(couldnt().into());
     }
     // Claude is what goes first when memory runs out, not whatever it's
     // next to. Past its own cap the kernel kills the job's biggest process
@@ -192,7 +216,10 @@ fn start_with(
     let started = if let Some(wait) = wait {
         if !allow_park {
             undo();
-            return Err(format!("proj: admission denied ({})", wait.says()));
+            return Err(NotStarted::Refused(format!(
+                "proj: admission denied ({})",
+                wait.says()
+            )));
         }
         crate::policy::mark(&job, "queued", first, wait)?;
         true
@@ -201,7 +228,7 @@ fn start_with(
     };
     if !started {
         undo();
-        return Err(couldnt());
+        return Err(couldnt().into());
     }
     // Accepted resumption owns the previous intent, including an error
     // recovery. A failed launch above leaves it durable for another attempt.

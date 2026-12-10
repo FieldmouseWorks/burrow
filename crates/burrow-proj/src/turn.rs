@@ -20,8 +20,8 @@ pub use start::start;
 #[cfg(test)]
 pub(crate) use start::write_prompt;
 pub(crate) use start::{
-    initialize_deadline, launch, start_admitted, start_answer, start_closed, start_default,
-    start_if_admitted,
+    NotStarted, initialize_deadline, launch, start_admitted, start_answer, start_closed,
+    start_default, start_if_admitted,
 };
 
 /// What a run killed for memory before it answered is told in the next.

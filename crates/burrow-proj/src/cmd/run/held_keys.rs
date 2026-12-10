@@ -219,6 +219,24 @@ pub(super) fn take_key(
     Ok(None)
 }
 
+/// Let go of `key`, under its lock, if job `id` still holds it, with the
+/// start that took it: for a start refused after it took the key, which
+/// leaves none behind. A key a waiter has since let go, or taken for a job
+/// of its own, is left as it stands, its start with it.
+pub(super) fn release(cfg: &Config, key: &str, id: &str) -> Result<(), Fail> {
+    let path = key_path(cfg, key);
+    let _key = key_lock(cfg, key)?;
+    match fs::read_link(&path) {
+        Ok(held) if held == Path::new(id) => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_fail(&path, e)),
+    }
+    // The link before its start: no link is ever without its start.
+    remove(&path)?;
+    remove(&start_path(cfg, key))
+}
+
 /// Where the start that took a key is kept ([`take_key`]): `.keys/.starts`,
 /// beside its locks, by its name.
 fn start_path(cfg: &Config, key: &str) -> PathBuf {

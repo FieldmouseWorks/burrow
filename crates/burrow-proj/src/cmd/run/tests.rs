@@ -1387,7 +1387,13 @@ fn if_admitted_launches_when_admitted_and_refuses_to_park_on_turn_start() {
     )
     .unwrap();
     let err = crate::turn::start_if_admitted(&cfg, "race", "task", false).unwrap_err();
-    assert!(err.contains("admission denied"), "{err}");
+    assert!(
+        matches!(&err, crate::turn::NotStarted::Refused(e) if e.contains("admission denied")),
+        "{err:?}"
+    );
     assert!(!crate::policy::parked(&race));
     assert_eq!(race.turns(), None);
 }
+
+#[path = "tests/admitted.rs"]
+mod admitted;

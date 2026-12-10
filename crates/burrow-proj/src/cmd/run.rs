@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::job::Job;
 use crate::pick::demoted;
 use crate::record::JobFile;
-use crate::turn::{start, start_if_admitted};
+use crate::turn::{NotStarted, start, start_if_admitted};
 use crate::{Fail, filled, io_fail, now};
 
 /// A new job's settings: `proj run`'s flags.
@@ -155,6 +155,7 @@ impl New {
 }
 
 mod held_keys;
+mod refused;
 pub use held_keys::find;
 #[cfg(test)]
 use held_keys::key_lock;
@@ -398,8 +399,20 @@ pub(super) fn run(cfg: &Config, reply: bool, args: &[String]) -> Result<(), Fail
 }
 
 /// A new job in the project, its first turn started with the task: its id.
-#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
 pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String, Fail> {
+    start_job_with(cfg, new, p, task, "agent")
+}
+
+/// [`start_job`], its sandboxes made and removed with `agent` (the
+/// controller), which a test gives as its own.
+#[expect(clippy::too_many_lines, reason = "legacy; split by job")]
+fn start_job_with(
+    cfg: &Config,
+    new: &New,
+    p: &str,
+    task: &str,
+    agent: &str,
+) -> Result<String, Fail> {
     // What a start under a key joins by, as its starter asked it.
     let fingerprint = new.fingerprint(p, task);
     // Work the machine starts carries the key it joins by, before anything.
@@ -541,7 +554,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
     let job = Job::new(cfg, &id);
     // Held until its first turn has started or failed to, so what finds it
     // by its key never judges it halfway (find).
-    let _held = job
+    let held = job
         .lock()
         .map_err(|e| io_fail(&job.file(JobFile::Lock), e))?;
     if let Some(k) = &new.key {
@@ -621,7 +634,7 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         write(JobFile::Since, &format!("{t}\n"))?;
     }
     if new.vm {
-        sandbox(cfg, "agent", &job, p, &mut request, &identity)?;
+        sandbox(cfg, agent, &job, p, &mut request, &identity)?;
     }
     let given = if let Some(source) = &new.task_source {
         write(JobFile::TaskSource, source)?;
@@ -633,13 +646,25 @@ pub fn start_job(cfg: &Config, new: &New, p: &str, task: &str) -> Result<String,
         task.to_owned()
     };
     crate::policy::bind_in(&job, identity, kind, layer).map_err(|e| Fail::new(1, e))?;
-    if new.if_admitted {
-        start_if_admitted(cfg, &id, &given, new.first)
-    } else {
-        start(cfg, &id, &given, new.first)
+    if !new.if_admitted {
+        start(cfg, &id, &given, new.first).map_err(|e| Fail::new(1, e))?;
+        return Ok(id);
     }
-    .map_err(|e| Fail::new(1, e))?;
-    Ok(id)
+    match start_if_admitted(cfg, &id, &given, new.first) {
+        Ok(()) => Ok(id),
+        Err(NotStarted::Failed(e)) => Err(Fail::new(1, e)),
+        // Refused since the precheck (the policy turned, or no slot is
+        // free), with nothing launched: it leaves nothing behind.
+        Err(NotStarted::Refused(why)) => Err(refused::take_back(
+            cfg,
+            &job,
+            held,
+            new.key.as_deref(),
+            request.agent.as_deref(),
+            agent,
+            why,
+        )),
+    }
 }
 
 /// Make `job`'s sandbox with `agent` (the controller) for the engine the
