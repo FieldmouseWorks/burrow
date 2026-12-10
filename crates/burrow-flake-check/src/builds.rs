@@ -397,8 +397,8 @@ impl Write for FailureScan {
 /// than `--timeout 0` on argv so hosts running a `heavy` from before
 /// `--timeout` existed don't hand `--timeout` through to `setsid`. The run's
 /// own limit bounds the build (main.rs's `RUN_SECONDS`, a leg's
-/// `--run-timeout`), and the machine's default ceiling, shorter than that,
-/// would stop a VM test the run has time for.
+/// `--run-timeout`), so a host-configured `burrow.cpu.heavy.timeout` cannot
+/// stop a VM test the run has time for.
 pub(crate) fn slotted(args: &[String]) -> Vec<String> {
     let mut full = Vec::with_capacity(args.len() + 2);
     full.extend(["--", "nix"].map(str::to_owned));

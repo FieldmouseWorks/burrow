@@ -35,7 +35,7 @@ let
     modules = [{ burrow.cpu = { enable = true; threads = 2; heavy.slots = 3; }; }];
   }).config;
 in
-assert exampleCfg.burrow.cpu.heavy.timeout == 3600;
+assert exampleCfg.burrow.cpu.heavy.timeout == null;
 assert exampleCfg.burrow.evalReserve.enable;
 assert exampleCfg.users.users ? burrow-eval;
 assert exampleCfg.users.groups ? burrow-eval;
@@ -71,7 +71,7 @@ pkgs.runCommand "cpu-check" { } ''
   [ "$($h --all -- printenv HEAVY_SLOT HEAVY_JOBS)" = "all
 $threads" ] || { echo "--all: not every slot and $threads threads"; exit 1; }
   [ "$(CARGO_BUILD_JOBS=3 $h -- printenv CARGO_BUILD_JOBS)" = 3 ] || { echo "overrode CARGO_BUILD_JOBS"; exit 1; }
-  ${pkgs.jq}/bin/jq -e '.timeout == 3600' ${heavy.config} >/dev/null || { echo "heavy's config: $(cat ${heavy.config})"; exit 1; }
+  ${pkgs.jq}/bin/jq -e '.timeout == null' ${heavy.config} >/dev/null || { echo "heavy's config: $(cat ${heavy.config})"; exit 1; }
   rc=0; $h -- sh -c 'exit 7' || rc=$?
   [ "$rc" = 7 ] || { echo "exit status $rc, not 7"; exit 1; }
   # Inside the slot, a nested call runs at once; a second holder waits, and gives up when told to.

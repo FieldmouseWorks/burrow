@@ -7,7 +7,8 @@
 # queue (the steward's proof slots, a repo's gate lock) decides which of its
 # jobs goes next; heavy decides whether the machine has room for it now,
 # and serves who waits for room in the order they came, HOST-update first,
-# then CI. A run holds its slot for at most `heavy.timeout` seconds.
+# then CI. When `heavy.timeout` (or `--timeout` / `HEAVY_TIMEOUT`) is set, a run
+# holds its slot for at most that many seconds.
 inputs:
 { config, lib, pkgs, ... }:
 let
@@ -95,20 +96,21 @@ in
       };
       timeout = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
-        default = 3600;
+        default = null;
         description = ''
-          The most seconds a heavy run holds its slot (every slot, with
-          `--all`). Past it the run is stopped as a cancelled one is, TERM
-          then KILL, and exits 124, so a hung test can't hold a slot for
-          hours while gates wait. A run may set its own with `heavy
-          --timeout SECONDS` or `HEAVY_TIMEOUT=SECONDS` (0: no limit). Null
-          is no limit. burrow's own long runs opt out because a limit of
-          their own bounds each: proof and judge builds (`--timeout 0`,
-          bounded by their units' timeoutMinutes), HOST-update's builds and
-          VM tests (`--timeout 0`, bounded by its work limit), the flake
-          gate's VM tests (`HEAVY_TIMEOUT=0`, so hosts with an older heavy
-          still accept it; bounded by its run's limit) and a plugin VM's
-          slot (`--timeout 0`, bounded by its call).
+          Optional machine-wide limit in seconds on how long a heavy run holds
+          its slot (every slot, with `--all`), or null for no limit by default.
+          When set, a run past it is stopped as a cancelled one is, TERM then
+          KILL, and exits 124. A host may opt in here, and individual runs may
+          pass `heavy --timeout SECONDS` or `HEAVY_TIMEOUT=SECONDS` (`0`: no
+          limit even when `burrow.cpu.heavy.timeout` is set). burrow's own
+          long runs opt out so a host-configured ceiling cannot stop them
+          inside their own limits: proof and judge builds (`--timeout 0`,
+          bounded by their units' timeoutMinutes), HOST-update's builds and VM
+          tests (`--timeout 0`, bounded by its work limit), the flake gate's VM
+          tests (`HEAVY_TIMEOUT=0`, so hosts with an older heavy still accept
+          it; bounded by its run's limit) and a plugin VM's slot (`--timeout 0`,
+          bounded by its call).
         '';
       };
       dir = lib.mkOption {
@@ -164,9 +166,12 @@ in
           (`--nix-jobs N`: N derivations at once, the share divided among them),
           before any caller settings so those win (per-client build limits, not a CPU quota):
           size your own parallelism (browser workers, `-j`) from HEAVY_JOBS.
-          Calls inside a slot don't take another. A run still going after ${
-            if cfg.heavy.timeout == null then "its `--timeout` (or `HEAVY_TIMEOUT`)" else "${toString cfg.heavy.timeout}s (or its `--timeout` / `HEAVY_TIMEOUT`)"
-          } is stopped and exits 124. `--all` is for a run that
+          Calls inside a slot don't take another. ${
+            if cfg.heavy.timeout == null then
+              "When `--timeout` (or `HEAVY_TIMEOUT`) is set, a run still going past it is stopped and exits 124."
+            else
+              "A run still going after ${toString cfg.heavy.timeout}s (or its `--timeout` / `HEAVY_TIMEOUT`) is stopped and exits 124."
+          } `--all` is for a run that
           has a deadline and must not share the machine (a nightly gate), and
           holds every other heavy run off until it ends, so keep it to those.
 

@@ -139,8 +139,8 @@ in
         # A build's worker holds one slot from its first nix call to its
         # end (work.rs, `hold`), with nixJobs derivations at once, and no
         # ceiling of heavy's own (`--timeout 0`): its unit's timeoutMinutes
-        # bounds it, and heavy's default ceiling, shorter, would stop a
-        # proof inside them.
+        # bounds it, so a host-configured `burrow.cpu.heavy.timeout` cannot
+        # stop a proof inside them.
         heavy =
           if config.burrow.cpu.enable then
             [

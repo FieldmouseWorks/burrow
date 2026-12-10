@@ -263,7 +263,7 @@ in
         # Route offline judge builds through burrow-heavy slot admission so no
         # judge build runs unslotted, with no ceiling of heavy's own
         # (`--timeout 0`): the build unit's timeoutMinutes bounds it, and
-        # heavy's default ceiling would stop a build inside them.
+        # a host-configured `burrow.cpu.heavy.timeout` would otherwise stop a build inside them.
         heavy =
           if config.burrow.cpu.enable then
             [

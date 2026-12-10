@@ -21,7 +21,7 @@ pub const IN_SLOT_RUN: &str = "in-slot";
 /// heavy's words ahead of what it runs: a slot ahead of other work
 /// (`--first`), held with no ceiling of heavy's own (`--timeout 0`). The
 /// run's work limit (limit.rs) bounds a build or a VM test as it bounds the
-/// run, and the machine's default ceiling, shorter than that, would stop
+/// run, so a host-configured `burrow.cpu.heavy.timeout` cannot stop
 /// one the run has the time for.
 pub(crate) const HEAVY: [&str; 4] = ["--first", "--timeout", "0", "--"];
 

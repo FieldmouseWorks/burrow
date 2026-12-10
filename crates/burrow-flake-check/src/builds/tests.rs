@@ -331,7 +331,8 @@ fn retry_policy_drops_build_store_retries_upstream_and_breaks_on_outage() {
 #[test]
 fn heavy_holds_its_slot_with_no_ceiling_of_its_own() {
     // The run's own limit (main.rs's RUN_SECONDS, a leg's --run-timeout)
-    // bounds a build; heavy's default ceiling would stop one inside it,
+    // bounds a build, so a host-configured `burrow.cpu.heavy.timeout` cannot
+    // stop one inside it,
     // passed via HEAVY_TIMEOUT rather than `--timeout` so older host heavy
     // binaries still accept the words.
     let args = ["build".to_owned(), "-L".to_owned()];
