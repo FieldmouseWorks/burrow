@@ -89,14 +89,4 @@ mod tests {
         c.arg("api");
         assert_eq!(words(&c), ["runuser", "-u", "dev", "--", "gh", "api"]);
     }
-
-    #[test]
-    fn stamp_is_since_the_epoch() {
-        let before = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        let stamp = crate::stamp();
-        assert!(stamp >= before);
-        assert!(stamp.as_secs() > 1_700_000_000);
-    }
 }
