@@ -989,7 +989,7 @@ dependencies = [
 [[package]]
 name = "conary-core"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3#9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=e54c5ca51ed8803a19b59eba315dff362c37551b#e54c5ca51ed8803a19b59eba315dff362c37551b"
 dependencies = [
  "blake3",
  "conary-plugin",
@@ -1008,7 +1008,7 @@ dependencies = [
 [[package]]
 name = "conary-flow"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3#9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=e54c5ca51ed8803a19b59eba315dff362c37551b#e54c5ca51ed8803a19b59eba315dff362c37551b"
 dependencies = [
  "base64 0.23.1",
  "conary-core",
@@ -1032,20 +1032,21 @@ dependencies = [
 [[package]]
 name = "conary-github"
 version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3#9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=e54c5ca51ed8803a19b59eba315dff362c37551b#e54c5ca51ed8803a19b59eba315dff362c37551b"
 dependencies = [
  "conary-core",
  "conary-flow",
  "jiff 1.1.0",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 
 [[package]]
 name = "conary-plugin"
 version = "5.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3#9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=e54c5ca51ed8803a19b59eba315dff362c37551b#e54c5ca51ed8803a19b59eba315dff362c37551b"
 dependencies = [
  "schemars 1.2.3",
  "serde",
