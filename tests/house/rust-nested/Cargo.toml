@@ -1,0 +1,9 @@
+# A member that depends by path on a package the exclude leaves out, a
+# workspace of its own, which depends on another: Cargo stops at the first,
+# so neither is a member, and `cargo test -p` refuses the second (it has
+# dev-dependencies): lib/project.nix's testedDirs
+# (checks/house-tested-packages.nix).
+[workspace]
+members = ["app"]
+exclude = ["vendored"]
+resolver = "3"
