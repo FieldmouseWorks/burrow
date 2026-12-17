@@ -1,0 +1,9 @@
+# A package without a [workspace]: cargo test --workspace tests it alone,
+# though Cargo loads its path dependency too.
+[package]
+name = "single"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+single-dep = { path = "dep" }
