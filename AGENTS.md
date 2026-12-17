@@ -1,23 +1,13 @@
 # burrow
 
-NixOS modules for a machine you run by talking to an agent. Where things live:
+Reusable NixOS modules and shared CI tooling for a machine driven through T3 Code and terminal sessions alongside Tier-1 Conary provenance. Where things live:
 
-- [docs/CANON.md](docs/CANON.md): the spec. What owns what (five subsystems,
-  every crate's line in the crate map), the invariants, the pipeline switch,
-  the four loops, landing, proj, engines, the CI gate, flaky tests,
-  degradations, the repo baseline, and the phases. Read it before changing
-  how the pipeline works.
-- [README](README.md): overview, quick start, and grouped module summary.
-- [docs/modules.md](docs/modules.md): each module's behavior and operational notes.
-- [docs/front-door.md](docs/front-door.md): the doors into a machine (probe,
-  engines, undo, inbox jobs) and how a chat thread uses them.
-- [docs/settings.md](docs/settings.md): the pipeline's options, their one
-  schema (crates/burrow-settings) and `proj settings show`.
-- [docs/settings-reference.md](docs/settings-reference.md): every option's
-  type, default and where it's kept, written from the schema; the one place
-  the guidance states them (crates/burrow-guidance holds the rest to that).
-- [docs/house-style.md](docs/house-style.md): what every repo shares (the
-  house blocks in [house/](house/), the flake gate, the repo baseline).
+- [docs/CANON.md](docs/CANON.md): the architecture spec (subsystems, crate map, invariants, pipeline switch, CI gate, flaky tests, degradations, and repo baseline).
+- [README.md](README.md): overview, module summary, and quick start.
+- [docs/modules.md](docs/modules.md): each kept module's behavior and operational notes.
+- [docs/settings.md](docs/settings.md): the pipeline switch, settings schema, and repository allow/pause overlay.
+- [docs/settings-reference.md](docs/settings-reference.md): generated reference of option types, defaults, and storage; link here instead of restating values.
+- [docs/house-style.md](docs/house-style.md): shared repository baseline, house blocks (`house/`), flake gate, and Rust fixture helpers.
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## House rules
@@ -44,44 +34,21 @@ Use `area: plain sentence` (lowercase after the colon, no trailing period, no `f
 
 ## Build and test
 
-`flake-gate` is the gate, the same here as in CI
-(`.github/workflows/flake.yml` says how CI splits it across runners). Don't
-run a bare `nix flake check`: evaluating the whole flake at once holds 6-7G,
-more than a Claude job on the machine may, so the gate evaluates each output
-apart. It builds the example machine (`examples/`), evaluates each module
-alone, runs `lib/project.nix`'s gates on the projects in `tests/house/`, and
-builds each check, one file per check in `checks/NAME.nix`.
+`flake-gate` is the gate, the same locally as in CI (`.github/workflows/flake.yml`). Avoid running bare `nix flake check`: evaluating the whole flake at once holds 6–7G of memory, so `flake-gate` evaluates each output apart. It builds the example machine (`examples/`), evaluates each module alone, runs `lib/project.nix`'s gates on the fixtures in `tests/house/`, and builds each check (`checks/NAME.nix`).
 
-The programs the modules run are Rust, one Cargo workspace in `crates/`: each
-crate is a package of its own (`packages.SYSTEM.CRATE`) and a check
-(`checks.crates-*`), and `cargo test` there runs the same tests.
-`crates/burrow-flake-check`'s `workflows` tests check the shared workflows' own steps and need git,
-jq, nix and rustc on PATH. [The Rust runner](crates/burrow-flake-check/README.md)
-owns the shared gate and negative run.
+Rust tools live in one Cargo workspace (`crates/`): each crate is built as `packages.SYSTEM.CRATE` and tested via `checks.crates-*` (`crates-rust-fmt`, `crates-rust-clippy`, `crates-rust-test`). `crates/burrow-flake-check`'s `workflows` tests verify the shared GitHub workflows and expect `git`, `jq`, `nix`, and `rustc` on `PATH` ([the runner README](crates/burrow-flake-check/README.md)).
 
-burrow is generic: anything about one machine (its hostname, users, owner,
-repos, addresses) is an option a machine's flake sets, never a value in a
-module. Pipeline options live in the settings source: change them through its
-door, read them with `settings show`, and link the
-[settings reference](docs/settings-reference.md) rather than restate a value or
-where one is kept.
+burrow is generic: machine-specific values (hostname, users, owner, repos, addresses) belong in a machine's flake options, never in a burrow module. Inspect deployed pipeline settings with `settings show` and link [the settings reference](docs/settings-reference.md) rather than restating values or paths.
 
 ## Stopping the pipeline
 
-One switch, turned on in layers (`off` < `train` < `proofs` < `review` <
-`jobs`), is the canon's [pipeline switch](docs/CANON.md#the-pipeline-switch);
-every unit belongs to a layer or is essential. `settings pipeline stop` (or
-`pipeline stop` through the settings door) is a full stop, and `settings
-pipeline status` says where it stands ([settings](docs/settings.md)).
-Never raise a level, or restart a stopped pipeline unit, outside the phase
-whose exit gate it serves, and never by editing a unit around the switch.
+One persisted switch (`off` < `train` < `jobs`) governs gated units ([pipeline switch](docs/CANON.md#the-pipeline-switch)). Every declared unit sets `burrow.pipeline.layer` or is `essential`. Use `settings pipeline stop` to drop back to `off` and `settings pipeline status` to inspect it ([settings](docs/settings.md)); never hand-edit unit files to bypass the switch.
 
-<!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+<!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here. -->
 ## Pull requests
 
-- One task, one PR: finish the task and open one ready-for-review PR (never draft, no stacks). Pipeline or rule changes land in their own PR first.
-- Leave merging to `conaryd`: once review is clean, all threads are resolved, and CI is green, it merges automatically. Answer every finding, push fixes or explain why not, and resolve the thread.
-- Nothing repairs a red default branch on its own yet: fix it from `autoland/red-<commit>`, in a PR of its own.
+- One task, one PR: finish the task and open one ready-for-review PR (never draft, no stacks). Rule or workflow changes land in their own PR first.
+- Answer every review finding, push fixes or explain why not, resolve all threads, and merge once CI is green.
 <!-- house:prs end -->
 
 ## Code Review Rules
@@ -94,18 +61,8 @@ For reviewers, the review bot included. Flag as P1:
 - secrets, tokens or personal data in the diff or the logs it adds
 - behavior changed beyond what the PR says it does
 <!-- house:review end -->
-- a system change that can stay live without being confirmed: the switch's
-  revert, or the trial boot's fallback to the last good kernel, broken or
-  skippable
-- a unit, timer or actor that keeps running or writing to GitHub below its
-  pipeline layer, or a level that can't be read and doesn't mean stop
-- a crate added without its line in the canon's crate map, or a rule given
-  an owner while its old copies stay
-- a secret a reviewer could read: anything committed outside sops's
-  encryption (Codex's GitHub connector reads every path GitHub holds)
-- a job acting on text from anyone outside its configured authors
-- one machine's details hard-coded into a generic module
-- an artificial context-window cutoff on any engine or model: let every
-  model use its native default context window and compact and continue
-  naturally; bound runaway work by spend, retry limits, or slot timeouts
-  instead
+- a system change that can stay live without being confirmed: the switch's revert, or trial-boot fallback to the last good kernel, broken or skippable
+- a unit or timer running or writing to GitHub below its pipeline layer, or an unreadable level that fails to default to `off`
+- a crate added without its line in `docs/CANON.md`'s crate map, or a rule given an owner while duplicate copies stay
+- secrets committed unencrypted outside sops or printed into service logs
+- machine-specific hostnames, repos, keys, or paths hardcoded into a generic burrow module

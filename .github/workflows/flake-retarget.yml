@@ -5,8 +5,7 @@
 # job skips. That's why this is a file of its own: in flake.yml the skipped run
 # would become that workflow's latest, and a ruleset requiring `check / check`
 # would stop counting the push's. It keeps flake.yml's name (the shared
-# workflow's concurrency group takes the two as one workflow, as autoland does by
-# these files' names), and its
+# workflow's concurrency group takes the two as one workflow), and its
 # calls match flake.yml's, each only on a new base
 # (crates/burrow-flake-check/tests/workflows/lane.rs).
 name: flake
@@ -38,7 +37,7 @@ jobs:
       docs-paths: >-
         README.md AGENTS.md CLAUDE.md docs/**
         !docs/CANON.md !docs/house-style.md !docs/settings.md
-        !docs/settings-reference.md !docs/front-door.md
+        !docs/settings-reference.md
       docs-checks: guidance
       flaky: true
       gate-reuse: true
