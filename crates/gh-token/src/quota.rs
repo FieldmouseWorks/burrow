@@ -26,7 +26,6 @@ pub(crate) struct Context<'a> {
     pub owner: &'a str,
     pub dir: &'a Path,
     pub refusals: Option<&'a Path>,
-    pub kick: Option<&'a str>,
 }
 pub(crate) fn run(run: &mut Command, context: Context<'_>) -> io::Result<i32> {
     // Failure here precedes execution. Once spawned, preserve the child result.
@@ -51,11 +50,6 @@ fn save(meter: &Meter, dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     meter.record(dir)
 }
-fn wake(context: Context<'_>) {
-    if let Some(url) = context.kick.filter(|s| !s.is_empty()) {
-        let _ = burrow_events::kick::kick(url, std::time::Duration::from_secs(1));
-    }
-}
 fn unix() -> u64 {
     burrow_process::stamp().as_secs()
 }
@@ -71,7 +65,6 @@ fn observe(trace: &std::fs::File, context: Context<'_>) -> io::Result<()> {
     } = context;
     let mut meter = Meter::new(app, owner, unix());
     let mut state_error = None;
-    let mut published_until = None;
     for line in io::BufReader::new(trace).lines() {
         let record: Evidence = serde_json::from_str(&line?)?;
         let response = burrow_github::Response {
@@ -97,15 +90,8 @@ fn observe(trace: &std::fs::File, context: Context<'_>) -> io::Result<()> {
         if observed.until(unix()).is_some() {
             // Publish known holds before the optional free probe, so peers
             // cannot start while a slow observation request is in flight.
-            match save(&observed, dir) {
-                Ok(()) if observed.until(unix()) > published_until => {
-                    wake(context);
-                    published_until = observed.until(unix());
-                }
-                Ok(()) => {}
-                Err(e) => {
-                    state_error.get_or_insert(e);
-                }
+            if let Err(e) = save(&observed, dir) {
+                state_error.get_or_insert(e);
             }
         }
     }
@@ -125,12 +111,8 @@ fn observe(trace: &std::fs::File, context: Context<'_>) -> io::Result<()> {
         meter.at = unix();
         meter.budget(&v);
     }
-    match save(&meter, dir) {
-        Ok(()) if meter.until(unix()) > published_until => wake(context),
-        Ok(()) => {}
-        Err(e) => {
-            state_error.get_or_insert(e);
-        }
+    if let Err(e) = save(&meter, dir) {
+        state_error.get_or_insert(e);
     }
     state_error.map_or(Ok(()), Err)
 }
@@ -188,7 +170,6 @@ esac
                         owner: "sam",
                         dir: &dir,
                         refusals: Some(&refusals),
-                        kick: None
                     }
                 )
                 .unwrap(),
@@ -212,10 +193,9 @@ esac
                         gh: gh.to_str().unwrap(),
                         token: "fixture-token",
                         app: "workers",
-                        owner,
                         dir: &shared,
                         refusals: Some(&refusals),
-                        kick: None
+                        owner,
                     }
                 )
                 .unwrap(),
@@ -256,7 +236,6 @@ esac
                     owner: "sam",
                     dir: &blocked_meter,
                     refusals: Some(&independent_refusals),
-                    kick: None
                 }
             )
             .unwrap(),
@@ -278,65 +257,11 @@ esac
                         owner: "sam",
                         dir: &blocked,
                         refusals: None,
-                        kick: None
                     }
                 )
                 .unwrap(),
                 code
             );
         }
-    }
-
-    #[test]
-    fn a_probe_extension_notifies_the_watcher_again() {
-        use std::io::{Read, Write};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let d = tempfile::tempdir().unwrap();
-        let gh = d.path().join("gh");
-        burrow_test::executable(
-            &gh,
-            r#"#!/bin/sh
-if [ "$1 $2" = 'api rate_limit' ]; then
- echo '{"resources":{"core":{"remaining":5,"reset":1},"graphql":{"remaining":0,"reset":4000000000}}}'
- exit 0
-fi
-echo '{"status":403,"at":2000000000,"headers":[["retry-after","60"]],"body":"{}"}' >> "$BURROW_GH_RESPONSES"
-exit 1
-"#,
-        );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/kick/proj-watch", listener.local_addr().unwrap());
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let seen = kicks.clone();
-        std::thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let mut buf = [0u8; 512];
-                let _ = s.read(&mut buf);
-                seen.fetch_add(1, Ordering::SeqCst);
-                let _ = s.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-        let dir = d.path().join("meters");
-        run(
-            &mut Command::new(&gh),
-            Context {
-                gh: gh.to_str().unwrap(),
-                token: "t",
-                app: "workers",
-                owner: "sam",
-                dir: &dir,
-                refusals: None,
-                kick: Some(&url),
-            },
-        )
-        .unwrap();
-        // The short refusal woke the watcher; the longer GraphQL reset found
-        // by the probe afterwards must wake it again.
-        assert_eq!(kicks.load(Ordering::SeqCst), 2);
     }
 }

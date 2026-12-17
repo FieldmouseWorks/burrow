@@ -9,18 +9,15 @@
 //! is what fails a switch that runs meanwhile. So an owner whose repos
 //! can't be listed, or a repo that fails, fails it without holding up the
 //! rest; a repo GitHub couldn't be asked about (its rate limit, its errors,
-//! the network) is booked for a pass five minutes on instead, and fails it
-//! only when that booking can't be written.
+//! the network) is logged and skipped so the timer retries it on the next
+//! pass without failing the unit.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
 
 /// A line on stderr in one write, so it isn't interleaved with cn's own,
 /// which goes to the same journal: `eprintln!` writes each piece apart.
@@ -38,16 +35,10 @@ pub struct Config {
     /// Whose repos a full pass syncs: every one `gh repo list` gives for
     /// each, archived ones and forks left out.
     pub owners: Vec<String>,
-    /// When each repo's next pass is due, for burrow-events
-    /// (`{"OWNER/REPO": epoch}`).
-    pub wake: PathBuf,
 }
 
 /// cn's exit when GitHub couldn't be asked just now.
 const UNAVAILABLE: i32 = 75;
-
-/// How long a repo GitHub was unavailable for waits for its next pass.
-const AGAIN: u64 = 300;
 
 /// How one repo's sync ended, as `cn sync` says it on a line of its own.
 #[derive(Deserialize)]
@@ -113,7 +104,7 @@ pub fn run(config: &Config, ledger: &Path, only: Option<String>) -> bool {
     if repos.is_empty() {
         return passed;
     }
-    sync(&config.wake, &repos) && passed
+    sync(&repos) && passed
 }
 
 /// An owner's repos, as `gh` lists them.
@@ -144,11 +135,10 @@ fn list(owner: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cn sync` of `repos`: each repo's line is read as it comes, so a
-/// pass killed partway keeps the bookings it made. A repo it never said a
-/// line for takes its exit's word: 75, GitHub was unavailable before it got
-/// to it, else it failed.
-fn sync(wake: &Path, repos: &[String]) -> bool {
+/// One `cn sync` of `repos`: each repo's line is read as it comes. A repo
+/// it never said a line for takes its exit's word: 75, GitHub was
+/// unavailable before it got to it, else it failed.
+fn sync(repos: &[String]) -> bool {
     // What a pass's journal is read by for how many calls it made.
     say!("syncing {} repos in one cn sync", repos.len());
     let mut child = match Command::new("cn")
@@ -201,7 +191,7 @@ fn sync(wake: &Path, repos: &[String]) -> bool {
                 Outcome::Done => {}
                 Outcome::Unavailable => {
                     booked = true;
-                    passed &= again(wake, &one.repo);
+                    say!("{}: GitHub is unavailable; retrying next pass", one.repo);
                 }
                 Outcome::Failed => {
                     let why = one.error.as_deref().unwrap_or("no error given");
@@ -223,7 +213,7 @@ fn sync(wake: &Path, repos: &[String]) -> bool {
     for repo in repos.iter().filter(|r| !ended.contains(*r)) {
         if code == Some(UNAVAILABLE) {
             booked = true;
-            passed &= again(wake, repo);
+            say!("{repo}: GitHub is unavailable; retrying next pass");
         } else {
             say!(
                 "couldn't sync {repo}: cn sync ended ({}) without saying how it ended",
@@ -242,58 +232,4 @@ fn sync(wake: &Path, repos: &[String]) -> bool {
         }
     }
     passed
-}
-
-/// Books `repo`'s next pass five minutes on; whether that was written.
-fn again(wake: &Path, repo: &str) -> bool {
-    say!("{repo}: GitHub is unavailable; again in five minutes");
-    let at = burrow_process::stamp().as_secs() + AGAIN;
-    match book(wake, repo, at) {
-        Ok(()) => true,
-        Err(e) => {
-            say!(
-                "couldn't book {repo}'s next pass in {}: {e}",
-                wake.display()
-            );
-            false
-        }
-    }
-}
-
-/// Books a repo's next pass at a time. Every other repo's booking stays,
-/// however overdue: burrow-events reads the file only once this pass ends,
-/// and takes a booking only if it came after that repo's last pass started,
-/// so one already seen to is no pass. A file that isn't exactly one object
-/// is left as it is, and the booking fails.
-pub fn book(wake: &Path, repo: &str, at: u64) -> io::Result<()> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(beside(wake, ".lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
-    let mut booked = match fs::read_to_string(wake) {
-        Ok(text) => serde_json::from_str::<Map<String, Value>>(&text).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("not one {{repo: epoch}}: {e}"),
-            )
-        })?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(e),
-    };
-    booked.insert(repo.to_string(), at.into());
-    let new = beside(wake, ".new");
-    let mut text = serde_json::to_string(&booked).map_err(io::Error::other)?;
-    text.push('\n');
-    fs::write(&new, text)?;
-    fs::rename(&new, wake)?;
-    drop::<File>(lock);
-    Ok(())
-}
-
-/// `path` with `suffix` after its name.
-fn beside(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = OsString::from(path.as_os_str());
-    name.push(suffix);
-    PathBuf::from(name)
 }

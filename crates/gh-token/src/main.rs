@@ -69,7 +69,6 @@ fn run(args: &[String]) -> Result<(), Stop> {
             let quota = std::env::var_os("GH_TOKEN_QUOTA_DIR").map(|dir| gh_token::relay::Config {
                 app: std::env::var("GH_TOKEN_APP_NAME").unwrap_or_default(),
                 meters: dir.into(),
-                kick: std::env::var("GH_TOKEN_QUOTA_KICK").ok(),
             });
             answer::answer_with_quota(
                 &config,

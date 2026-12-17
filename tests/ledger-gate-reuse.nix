@@ -8,7 +8,11 @@
 # it's given is checks/ledger-gate-reuse-config.nix's.
 #
 #   nix build .#checks.x86_64-linux.ledger-gate-reuse -L
-{ self, pkgs, conary ? self.packages.${pkgs.stdenv.hostPlatform.system}.conary }:
+{
+  self,
+  pkgs,
+  conary ? self.packages.${pkgs.stdenv.hostPlatform.system}.conary,
+}:
 let
   # GitHub's answer to the token the user's gh login has.
   gh = pkgs.writeShellScriptBin "gh" ''
@@ -85,7 +89,13 @@ let
         sock.accept()[0].close()
   '';
   cn = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
-  standIn = pkgs.symlinkJoin { name = "conary-stand-in"; paths = [ cn conaryd ]; };
+  standIn = pkgs.symlinkJoin {
+    name = "conary-stand-in";
+    paths = [
+      cn
+      conaryd
+    ];
+  };
 
   # The vhost's certificate, for example.org.
   tls = pkgs.runCommand "example.org-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -96,7 +106,7 @@ let
   '';
 
   machine = gateReuse: { config, lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    imports = [ self.nixosModules.ledger ];
     burrow.ledger = {
       enable = true;
       daemon = true;
@@ -110,13 +120,15 @@ let
       inherit gh;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ { login = "steward[bot]"; id = 2; } ];
+      reviewers = [
+        {
+          login = "steward[bot]";
+          id = 2;
+        }
+      ];
       inherit gateReuse;
     };
-    # The lookup's units only: burrow-events would start the full pass,
-    # which lists repos on GitHub.
-    burrow.events.enable = lib.mkForce false;
-    burrow.events.host = "example.org";
+    systemd.timers.burrow-ledger.timerConfig.OnBootSec = lib.mkForce "1h";
     services.nginx = {
       enable = true;
       virtualHosts."example.org" = {
@@ -132,7 +144,12 @@ in
 pkgs.testers.runNixOSTest {
   name = "ledger-gate-reuse";
 
-  nodes.on = machine { enable = true; repos = [ "sam/homelab" ]; path = "/conary/gate-reuse"; };
+  nodes.on = machine {
+    enable = true;
+    host = "example.org";
+    repos = [ "sam/homelab" ];
+    path = "/conary/gate-reuse";
+  };
   nodes.off = machine { };
 
   testScript = { nodes, ... }: ''
@@ -182,7 +199,6 @@ pkgs.testers.runNixOSTest {
     with subtest("gate-reuse creates ledger-index.db in its private 0700 dir under ProtectSystem=strict and survives restarts"):
         assert on.succeed("stat -c '%U %G %a' /var/cache/conary/gate-reuse").strip() == "dev users 700"
         assert on.succeed("stat -c '%U %F %a' /var/cache/conary/gate-reuse/ledger-index.db").strip() == "dev regular file 600"
-        assert on.succeed("stat -c '%U %F %a' /var/cache/conary/gate-reuse/CACHEDIR.TAG").strip() == "dev regular file 600"
         assert on.succeed("stat -c '%F %a' /var/cache/private/conaryd/ledger-index.db").strip() == "regular file 600"
         # Read-only ledger dir + restart: gate-reuse stays healthy on its private index dir.
         on.succeed("chmod 0555 /var/lib/burrow/conary && chmod 0444 /var/lib/burrow/conary/anchor /var/lib/burrow/conary/key.pub")

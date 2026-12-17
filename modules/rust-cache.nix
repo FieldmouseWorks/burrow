@@ -185,7 +185,6 @@ in
           run = "/run/rust-cache-${u}";
         in
         lib.nameValuePair "rust-cache-${u}" {
-          burrow.pipeline.layer = "essential";
           description = "The compile cache of ${u}'s Rust builds";
           wantedBy = [ "multi-user.target" ];
           environment = {

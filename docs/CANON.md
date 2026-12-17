@@ -1,11 +1,11 @@
 # Canon
 
-Architecture spec for burrow: subsystem boundaries, crate ownership, host invariants, the pipeline switch, shared CI gates, and repository baseline conventions. Anything specific to one host (hostnames, users, disks, secrets, repos) lives in that machine's flake and links here.
+Architecture spec for burrow: subsystem boundaries, crate ownership, host invariants, shared CI gates, and repository baseline conventions. Anything specific to one host (hostnames, users, disks, secrets, repos) lives in that machine's flake and links here.
 
 How to read it:
 
 - Issue numbers are repo-qualified (`burrow#N`, `Conary#N`).
-- Where a rule has an owner in code, the link names it; operational module details live in `docs/modules.md`, option policies in [settings.md](settings.md) and the [settings reference](settings-reference.md), and shared repository conventions in [house-style.md](house-style.md).
+- Where a rule has an owner in code, the link names it; operational module details live in `docs/modules.md` and shared repository conventions in [house-style.md](house-style.md).
 
 ## 1. System map
 
@@ -15,7 +15,7 @@ Four active subsystems, each with a clear boundary and single ownership:
 |---|---|---|---|---|
 | S1 | **Ledger & attestation**: Conary | `cn`, `conary-core`, `conaryd` | signed PR provenance ledger, `cn why` / `cn verify`, OIDC CI attestation verification, gate reuse (`cn gate-reuse`) | hostNixOS config, builds, VMs, or session orchestration |
 | S3 | **Admission**: `burrow-heavy` | `burrow-heavy` | machine-wide concurrency slots (`heavy`), cgroup priority weights, and Nix evaluation memory reservation (`burrow-eval-reserve`) | policy overlay or GitHub state |
-| S4 | **Policy & events**: settings, events, GitHub tokens | `burrow-settings`, `burrow-conary`, `burrow-github`, `burrow-events`, `gh-token` | pipeline level (§2), repository allow/pause overlay, Tier-1 ledger sync/ACL helpers, webhook dispatch, App installation token sockets | builds or host switching |
+| S4 | **Ledger & GitHub tokens**: sync, ACLs, tokens | `burrow-conary`, `burrow-github`, `gh-token` | Tier-1 ledger sync/ownership helpers and App installation token sockets | builds or host switching |
 | S5 | **Host & CI tooling**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-builds`, `burrow-flake-check`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-codeql`, `burrow-test` | reproducible pins, dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, signed Nix binary cache, shared flake/house/CodeQL tooling | ledger attestation truth (reads S1) |
 
 Interactive development and orchestration run directly on the host via T3 Code or terminal sessions rather than in-repo automated fix/judge/sandbox loops.
@@ -23,7 +23,7 @@ Interactive development and orchestration run directly on the host via T3 Code o
 ### Three repositories, one seam
 
 - **A machine's flake** holds host-specific hardware, disko layout, secrets, ahead-of-channel patches, CI runners, and module values (`burrow.*`).
-- **burrow** holds reusable NixOS modules (safety net, ops, browser, toolbox, rust-cache, cpu, github, settings, ledger, events, builds) and shared Rust/GitHub CI tooling.
+- **burrow** holds reusable NixOS modules (safety net, ops, browser, toolbox, rust-cache, cpu, github, ledger, builds) and shared Rust/GitHub CI tooling.
 - **Conary** holds the standalone PR provenance ledger (`cn`, `conaryd`, `conary-mcp`) and OIDC gate-reuse/attestation verification, independent of Nix.
 
 The seam runs one way, burrow to Conary, over Conary's published CLI, `conaryd` socket, `gate-reuse` HTTP endpoint, and schemas.
@@ -35,28 +35,26 @@ Every crate in `crates/` has a single line here (I8), verified by [burrow-house'
 | Subsystem | Target crate | Crates in it | Role |
 |---|---|---|---|
 | S3 | `burrow-heavy` | `burrow-heavy` | machine-wide concurrency slots, cgroup admission, and Nix evaluation reservation client |
-| S4 | `burrow-settings` | `burrow-settings` | pipeline layer switch, repository allow/pause overlay, and settings reference generator |
-| S4 | `burrow-conary` | `burrow-conary` | Tier-1 Conary ledger glue: ledger paths and ACLs (`burrow-ledger-access`, `burrow-ledger-sync`) read from Conary's exported layout |
+| S4 | `burrow-conary` | `burrow-conary` | Tier-1 Conary ledger glue: ledger ownership normalization and sync helpers (`burrow-ledger-access`, `burrow-ledger-sync`) read from Conary's exported layout |
 | S4 | `burrow-github` | `burrow-github` | GitHub CLI/HTTP helpers with bounded timeouts and output caps |
-| S4 | `burrow-events` | `burrow-events` | socket-activated GitHub webhook receiver and local unit dispatcher gated per handler by pipeline layer |
 | S4 | `gh-token` | `gh-token` | per-App GitHub installation-token socket broker and bare token helper (`--bare`) |
 | S5 | `burrow-switch` | `burrow-switch` | atomic `HOST-switch` / `HOST-confirm` dead man's switch and `HOST-boot` GRUB trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | encrypted ZFS snapshot backups via restic/rclone, verification, and restore drills |
 | S5 | `burrow-health` | `burrow-health` | `HOST-health` snapshot/compare runner, `HOST-heartbeat` external pinger, and `HOST-notify` alerts |
-| S5 | `burrow-ops` | `burrow-ops` | low-level ops diagnostics and firmware tooling |
+| S5 | `burrow-ops` | `burrow-ops` | out-of-band server recovery tooling (`burrow-robot`) |
 | S5 | `burrow-builds` | `burrow-builds` | public OIDC-gated Nix binary cache upload door and bounded cache eviction |
 | S5 | `burrow-flake-check` | `burrow-flake-check` | shared flake CI planner, leg runner, result aggregator, `flake-gate`, and `flaky` test quarantine helper |
 | S5 | `burrow-house` | `burrow-house` | PR house rules checker (`burrow-house`) and canon crate-map checker |
-| S5 | `burrow-process` | `burrow-process` | durable atomic file writes, bounded flocks, environment scrubbing, and `burrow-eval-reserve` daemon |
+| S5 | `burrow-process` | `burrow-process` | durable atomic file writes, bounded flocks, and `burrow-eval-reserve` daemon |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | hot-path `sccache` wrapper binary for Cargo builds |
 | S5 | `burrow-codeql` | `burrow-codeql` | path-based CodeQL language matrix selector for PRs and default-branch scans |
 | dev | `burrow-test` | `burrow-test` | ETXTBSY-safe executable fixture and permission helpers for Rust tests |
 
 Retired pipeline crates (deleted cleanly as automated job loops moved to T3 Code):
 
-- `burrow-agent`, `burrow-dashboard`, `burrow-deps`, `burrow-dispatch`, `burrow-engine-anthropic`, `burrow-engine-antigravity`, `burrow-fix`, `burrow-judge`, `burrow-probe`, `burrow-producer`, `burrow-proj`, `burrow-proof`, `burrow-update`, `burrow-watchdog`
+- `burrow-agent`, `burrow-dashboard`, `burrow-deps`, `burrow-dispatch`, `burrow-engine-anthropic`, `burrow-engine-antigravity`, `burrow-events`, `burrow-fix`, `burrow-judge`, `burrow-probe`, `burrow-producer`, `burrow-proj`, `burrow-proof`, `burrow-settings`, `burrow-update`, `burrow-watchdog`
 
-Conary keeps its own repository crates (`cn`, `conary-core`, `conary-flow`, `conary-github`, `conary-plugin`, `conaryd`).
+Conary keeps its own repository crates (`cn`, `conary-core`, `conary-github`, `conaryd`).
 
 ### Forbidden to duplicate
 
@@ -67,36 +65,23 @@ Conary keeps its own repository crates (`cn`, `conary-core`, `conary-flow`, `con
 | Environment scrub & HTTP bounds | `burrow-process` + `burrow-github` | custom unbounded curl/HTTP wrappers leaking ambient tokens |
 | Resource admission | S3: `heavy` slots + `burrow-eval-reserve` | parallel unslotted Nix evaluations or VM test runs exhausting RAM |
 | Ledger layout | Conary (`cn`, `conaryd`) | secondary copies of ledger directories or schema constants |
-| Pipeline switch | S4: `burrow-settings` + `burrow-pipeline` | ad-hoc hold files outside settings or hand-stopping units to simulate `off` |
 
-## 2. Invariants and the pipeline switch
+## 2. Invariants
 
 | | Invariant | Owner | Enforced by |
 |---|---|---|---|
-| I1 | **One layered switch, failing closed.** Every unit declares `burrow.pipeline.layer` or is `essential`. Missing, unreadable, or malformed state reads as `off`. `off` stops gated units and leaves `essential` untouched. | S4 | `tests/pipeline-layers/unclassified.nix` and `tests/pipeline-switch.nix` |
 | I2 | **Bounded admission.** Peak Nix evaluations and VM tests reserve capacity through `burrow-eval-reserve` and `heavy` slots. | S3 | `checks/cpu.nix` and `burrow-flake-check` evaluation/slot bounds |
 | I3 | **Crash safety and bounded state.** Locks use bounded kernel flocks; file writes sync before atomic rename; caches live on bounded volatile storage (`burrow.builds`, `burrow.rustCache`, `burrow.scratchDir`). | each owner | `burrow-process` tests, `tests/switch*.nix`, `tests/backup.nix` |
-| I4 | **Event-driven over polling.** Every timer declared by a burrow module or host job carries `burrow.timerReason`, verified at evaluation time; event-driven units wake from webhooks or systemd path/socket units. | each owner | `house/timers` PR check and `modules/pipeline.nix` `burrow.timerReason` assertion |
-| I5 | **Fail-closed evidence and reads.** Unreadable policy or pipeline state stops gated dispatch (`off`); build-store uploads require verified OIDC job attestations via `cn`; expired flaky quarantines disable retries. | S1, S4, S5 | Conary attestation checks, `tests/builds.nix`, `tests/pipeline-switch.nix` |
+| I4 | **Event-driven over polling.** Prefer systemd path/socket units and bounded intervals over high-frequency polling loops. | each owner | `house/timers` PR check |
+| I5 | **Fail-closed evidence and reads.** Build-store uploads require verified OIDC job attestations via `cn`; expired flaky quarantines disable retries. | S1, S5 | Conary attestation checks, `tests/builds.nix` |
 | I7 | **Shared pin alignment.** Machine flakes follow `burrow/nixpkgs`, `burrow/nixpkgs-unstable`, and `burrow/rust-overlay`; `burrow.ledger.package` matches `crates/Cargo.lock`'s pinned Conary rev; one `programs.git.package` is used host-wide. | S5 | `checks/ledger-conary-pin.nix`, `checks/one-git.nix`, flake inputs checks |
 | I8 | **One owner per rule.** Every crate in `crates/` is registered in `### Crate map`; Markdown docs link facts rather than duplicating them. | all | [burrow-house's canon test](../crates/burrow-house/tests/canon.rs) |
 
-### The pipeline switch
-
-One persisted level governs optional services: `off` < `train` < `jobs`.
-
-- **`essential`**: always on regardless of switch level — SSH, networking, Tailscale, ZFS snapshots, backups, `HOST-switch` / `HOST-confirm` / trial boot, `HOST-health` / heartbeat / notify, nginx, build-store serving, `gh-token`, read-only `conaryd`, `burrow-eval-reserve`, on-demand browser firewall guard, and `burrow-pipeline`.
-- **`train`**: event-driven ledger sync, webhook forwarding (`burrow-events`), and `conary-gate-reuse`.
-- **`jobs`**: periodic or optional automation layers declared by a machine flake.
-
-Managed via `settings pipeline status|off|train|jobs|start|stop` ([settings.md](settings.md)). Unreadable, absent, or invalid switch state evaluates to `off`.
-
 ## 3. Ledger, CI gate, and repository conventions
 
-### The ledger and events
+### The ledger
 
-- **Tier-1 Ledger (`burrow.ledger`):** `conaryd` serves read-only ledger queries on `/run/conary/conaryd.sock` and `conary-mcp` (lookup, `cn why`, `cn verify`), updated on GitHub PR/check events via `burrow-ledger-sync` and an hourly catch-up pass while `train` is enabled.
-- **Webhook receiver ([modules/events.nix](../modules/events.nix)):** `burrow-events` is socket-activated, verifies HMAC signatures on GitHub deliveries, wakes registered handlers within seconds, and skips handlers whose `burrow.pipeline.layer` is currently inactive. Health is exported directly via `burrow.health.checks.events`.
+- **Tier-1 Ledger (`burrow.ledger`):** `conaryd` serves read-only ledger queries on `/run/conary/conaryd.sock` and `conary-mcp` (lookup, `cn why`, `cn verify`). `burrow-ledger.timer` (`burrow.ledger.syncInterval`, default `15min`) triggers `burrow-ledger-sync` across `owners`. With `gateReuse.enable = true`, `conary-gate-reuse` serves CI attestation reuse lookups locally (`listen`) and via nginx (`burrow.ledger.gateReuse.host`).
 
 ### The CI gate
 

@@ -266,7 +266,6 @@ in
       # The screen: an X server whose VNC is a socket only its user opens. No
       # TCP, no abstract socket; its X socket is in its private /tmp.
       "${account}-display" = {
-        burrow.pipeline.layer = "essential";
         description = "The browser's screen";
         wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
         # Everything else runs on the screen, so it all stops with the rules.
@@ -300,7 +299,6 @@ in
 
       # Every window full screen, and still so when the viewer resizes it.
       "${account}-wm" = onDisplay // {
-        burrow.pipeline.layer = "essential";
         description = "The browser's window manager";
         serviceConfig = confined // {
           ExecStart = "${pkgs.matchbox}/bin/matchbox-window-manager -use_titlebar no";
@@ -309,7 +307,6 @@ in
       };
 
       "${account}" = onDisplay // {
-        burrow.pipeline.layer = "essential";
         description = "The signed-in browser";
         environment = onDisplay.environment // {
           HOME = stateDir;
@@ -352,7 +349,6 @@ in
 
       # noVNC and the WebSocket it talks to the screen through.
       "${account}-viewer" = {
-        burrow.pipeline.layer = "essential";
         description = "The owner's view of the browser (noVNC)";
         # It asks for no password, so a page of any other site in the owner's
         # browser mustn't get to open its WebSocket.
@@ -384,7 +380,6 @@ in
       allowedTCPPorts = [ cfg.viewer.port ];
     });
     systemd.services."${account}-guard" = lib.mkIf (!nft) {
-      burrow.pipeline.layer = "essential";
       description = "Keep everyone but ${user} off the browser's ports";
       wantedBy = [ "multi-user.target" ];
       # A change replaces the table in place; a restart would open a gap.

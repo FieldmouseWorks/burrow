@@ -19,16 +19,22 @@ pkgs.testers.runNixOSTest {
   node.pkgsReadOnly = false;
 
   nodes.machine = { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.switch ];
+    imports = [ self.nixosModules.switch ];
     burrow.switch.enable = true;
     # The pipeline's user: its manager runs from boot, as a machine's does.
-    users.users.dev = { isNormalUser = true; linger = true; };
+    users.users.dev = {
+      isNormalUser = true;
+      linger = true;
+    };
 
     # A user unit the switch changes, so its reload is seen to happen.
     systemd.user.services.mark = {
       wantedBy = [ "default.target" ];
       environment.FLAVOUR = lib.mkDefault "base";
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
       script = ''echo "$FLAVOUR" >"$XDG_RUNTIME_DIR/mark"'';
     };
 

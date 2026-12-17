@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 struct Pass {
     dir: tempfile::TempDir,
@@ -42,7 +42,7 @@ esac
         let pass = Self { dir };
         pass.write("repos-sam", "sam/a\nsam/b\n");
         pass.write("repos-kim", "kim/c\n");
-        let config = json!({"owners": ["sam", "kim"], "wake": pass.wake()});
+        let config = json!({"owners": ["sam", "kim"]});
         pass.write("config.json", &config.to_string());
         pass
     }
@@ -53,10 +53,6 @@ esac
 
     fn write(&self, name: &str, text: &str) {
         fs::write(self.path(name), text).unwrap();
-    }
-
-    fn wake(&self) -> PathBuf {
-        self.path("wake.json")
     }
 
     /// cn's sync says each `(repo, outcome)` and exits `exit`.
@@ -101,14 +97,6 @@ esac
             .map(String::from)
             .collect()
     }
-
-    fn booked(&self) -> Value {
-        serde_json::from_str(&fs::read_to_string(self.wake()).unwrap()).unwrap()
-    }
-}
-
-fn now() -> u64 {
-    burrow_process::stamp().as_secs()
 }
 
 fn stderr(out: &Output) -> String {
@@ -142,7 +130,6 @@ fn a_full_pass_syncs_every_owners_repos_in_one_cn_sync() {
     let out = pass.run(&[]);
     assert!(passed(&out), "{}", stderr(&out));
     assert_eq!(pass.calls("cn")[2..], ["sync sam/a sam/b kim/c"]);
-    assert!(!pass.wake().exists());
 }
 
 #[test]
@@ -153,17 +140,14 @@ fn one_repo_is_synced_alone_on_the_same_path() {
     assert!(passed(&out), "{}", stderr(&out));
     assert_eq!(pass.calls("cn"), ["init", "sync sam/b"]);
     assert!(pass.calls("gh").is_empty(), "{:?}", pass.calls("gh"));
-    // And booked, as in a full pass.
     pass.says(&[("sam/b", "unavailable")], 75);
     let out = pass.run(&["sam/b"]);
     assert!(passed(&out), "{}", stderr(&out));
-    assert_eq!(pass.booked().as_object().unwrap().len(), 1);
 }
 
 #[test]
-fn an_unavailable_repo_is_booked_beside_earlier_bookings_and_fails_nothing() {
+fn an_unavailable_repo_fails_nothing() {
     let pass = Pass::new();
-    pass.write("wake.json", r#"{"sam/old": 1}"#);
     pass.says(
         &[
             ("sam/a", "done"),
@@ -172,15 +156,13 @@ fn an_unavailable_repo_is_booked_beside_earlier_bookings_and_fails_nothing() {
         ],
         75,
     );
-    let before = now();
     let out = pass.run(&[]);
     assert!(passed(&out), "{}", stderr(&out));
-    assert!(stderr(&out).contains("sam/b: GitHub is unavailable; again in five minutes"));
-    let booked = pass.booked();
-    assert_eq!(booked["sam/old"], 1, "{booked}");
-    let at = booked["sam/b"].as_u64().unwrap();
-    assert!(before + 300 <= at && at <= now() + 300, "{booked}");
-    assert_eq!(booked.as_object().unwrap().len(), 2, "{booked}");
+    assert!(
+        stderr(&out).contains("sam/b: GitHub is unavailable; retrying next pass"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -206,8 +188,6 @@ fn a_failed_repo_is_named_and_fails_the_pass() {
         "{}",
         stderr(&out)
     );
-    // The unavailable one is still booked.
-    assert_eq!(pass.booked().as_object().unwrap().len(), 1);
     assert_eq!(pass.calls("cn").len(), 2);
 }
 
@@ -243,38 +223,17 @@ fn no_repos_is_no_sync() {
 }
 
 #[test]
-fn a_booking_that_cant_be_written_fails_the_pass_and_the_file_stays() {
-    for bad in ["", "  ", r#"{"sam/a": 1} {"sam/b": 2}"#, "[]", "not json"] {
-        let pass = Pass::new();
-        pass.write("wake.json", bad);
-        pass.says(
-            &[
-                ("sam/a", "done"),
-                ("sam/b", "unavailable"),
-                ("kim/c", "done"),
-            ],
-            75,
-        );
-        let out = pass.run(&[]);
-        assert!(!passed(&out), "{bad:?}");
-        assert!(
-            stderr(&out).contains("couldn't book sam/b's next pass"),
-            "{}",
-            stderr(&out)
-        );
-        assert_eq!(fs::read_to_string(pass.wake()).unwrap(), bad);
-    }
-}
-
-#[test]
 fn a_repo_cn_said_no_line_for_takes_its_exits_word() {
     // 75: GitHub was unavailable before it got to them (its token).
     let pass = Pass::new();
     pass.says(&[], 75);
     let out = pass.run(&[]);
     assert!(passed(&out), "{}", stderr(&out));
-    let booked = pass.booked();
-    assert_eq!(booked.as_object().unwrap().len(), 3, "{booked}");
+    assert!(
+        stderr(&out).contains("GitHub is unavailable; retrying next pass"),
+        "{}",
+        stderr(&out)
+    );
     // Anything else: each one failed.
     let pass = Pass::new();
     pass.says(&[("sam/a", "done")], 1);
@@ -285,7 +244,6 @@ fn a_repo_cn_said_no_line_for_takes_its_exits_word() {
         err.contains("couldn't sync sam/b: cn sync ended") && err.contains("couldn't sync kim/c"),
         "{err}"
     );
-    assert!(!pass.wake().exists());
     // Even with an exit of 0.
     let pass = Pass::new();
     pass.says(&[("sam/a", "done"), ("kim/c", "done")], 0);

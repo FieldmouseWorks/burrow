@@ -81,22 +81,18 @@ pkgs.testers.runNixOSTest {
 
   nodes.machine = { lib, ... }: {
     imports = [
-      (import ./pipeline-on.nix { })
       self.nixosModules.ledger
     ];
     burrow.ledger = ledger;
     # The test starts the full pass more often than systemd's start limit
-    # lets a unit start.
+    # lets a unit start, and drives passes manually without timer races.
     systemd.services.burrow-ledger.startLimitIntervalSec = 0;
-    # Only the pass's units: burrow-events would start a full pass, which
-    # lists repos on GitHub.
-    burrow.events.enable = lib.mkForce false;
+    systemd.timers.burrow-ledger.timerConfig.OnBootSec = lib.mkForce "1h";
     users.users.dev.isNormalUser = true;
   };
   # The same, as the machine's own App, with GitHub's App API a stand-in.
   nodes.app = { lib, ... }: {
     imports = [
-      (import ./pipeline-on.nix { })
       self.nixosModules.ledger
       self.nixosModules.github
     ];
@@ -118,7 +114,7 @@ pkgs.testers.runNixOSTest {
         repos = [ "sam/a" ];
       };
     };
-    burrow.events.enable = lib.mkForce false;
+    systemd.timers.burrow-ledger.timerConfig.OnBootSec = lib.mkForce "1h";
     users.users.dev.isNormalUser = true;
     environment.systemPackages = [ pkgs.openssl ];
     systemd.services.fake-github = {
@@ -133,7 +129,6 @@ pkgs.testers.runNixOSTest {
   # their default per-user fallback.
   nodes.daemon = { config, lib, ... }: {
     imports = [
-      (import ./pipeline-on.nix { })
       self.nixosModules.ledger
     ];
     burrow.ledger = {
@@ -148,7 +143,7 @@ pkgs.testers.runNixOSTest {
         }
       ];
     };
-    burrow.events.enable = lib.mkForce false;
+    systemd.timers.burrow-ledger.timerConfig.OnBootSec = lib.mkForce "1h";
     users.users.dev.isNormalUser = true;
     users.users.other = {
       isNormalUser = true;
@@ -158,12 +153,13 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
-    import time
 
     def calls():
         return machine.succeed("cat /tmp/cn-calls 2>/dev/null || true").splitlines()
 
     machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("burrow-ledger.timer")
+    machine.succeed("systemctl is-enabled -q burrow-ledger.timer")
 
     with subtest("the first pass sets the ledger up, and the next only syncs"):
         machine.succeed("systemctl start burrow-ledger@sam-a.service")
@@ -218,48 +214,21 @@ pkgs.testers.runNixOSTest {
         token = app.succeed(f"su dev -s /bin/sh -c 'env -i {command} sam/a'")
         assert token.startswith("ghs_") and token == app.succeed("cat /tmp/cn-token-sam-a"), token
 
-    with subtest("GitHub unavailable books the repo's next pass, and the unit hasn't failed"):
+    with subtest("GitHub unavailable logs the skip, and the unit succeeds for the next timer pass"):
         machine.succeed("echo 'sam/a unavailable' >/tmp/cn-outcomes")
-        before = time.time()
         machine.succeed("systemctl start burrow-ledger@sam-a.service")
         machine.succeed("systemctl show -p Result burrow-ledger@sam-a.service | grep -x Result=success")
-        booked = json.loads(machine.succeed("cat /var/lib/burrow/ledger/wake.json"))
-        assert list(booked) == ["sam/a"], booked
-        assert before + 290 < booked["sam/a"] < time.time() + 310, booked
+        machine.succeed("journalctl --sync")
+        machine.succeed("journalctl -u burrow-ledger@sam-a.service | grep -F 'sam/a: GitHub is unavailable; retrying next pass'")
 
-    with subtest("a booking stays, however overdue, when another repo books its own"):
-        machine.succeed("""echo '{"sam/old": 1}' >/var/lib/burrow/ledger/wake.json""")
-        machine.succeed("systemctl start burrow-ledger@sam-a.service")
-        booked = json.loads(machine.succeed("cat /var/lib/burrow/ledger/wake.json"))
-        assert sorted(booked) == ["sam/a", "sam/old"] and booked["sam/old"] == 1, booked
-
-    with subtest("in a full pass, the unavailable repo is booked, earlier bookings stay, and the pass hasn't failed"):
-        machine.succeed("""echo '{"sam/old": 1}' >/var/lib/burrow/ledger/wake.json""")
+    with subtest("in a full pass, an unavailable repo does not fail the unit"):
         machine.succeed("echo 'sam/b unavailable' >/tmp/cn-outcomes")
         machine.succeed("rm /tmp/cn-calls")
         machine.succeed("systemctl start burrow-ledger.service")
         assert calls() == ["sync sam/a sam/b kim/c"], calls()
-        booked = json.loads(machine.succeed("cat /var/lib/burrow/ledger/wake.json"))
-        assert sorted(booked) == ["sam/b", "sam/old"] and booked["sam/old"] == 1, booked
-        machine.succeed("echo 'sam/a unavailable' >/tmp/cn-outcomes")
-
-    with subtest("a booking that can't be written fails the pass, and the bookings stay"):
-        for bad in ["", "  ", '{"sam/a": 1} {"sam/b": 2}', "[]"]:
-            machine.succeed(f"printf %s '{bad}' >/var/lib/burrow/ledger/wake.json")
-            machine.fail("systemctl start burrow-ledger@sam-a.service")
-            assert machine.succeed("cat /var/lib/burrow/ledger/wake.json") == bad, bad
-        machine.succeed("echo 'not json' >/var/lib/burrow/ledger/wake.json")
-        machine.fail("systemctl start burrow-ledger@sam-a.service")
-        machine.succeed("grep -x 'not json' /var/lib/burrow/ledger/wake.json")
-        # The full pass too, where the other repos are done.
-        machine.fail("systemctl start burrow-ledger.service")
-        machine.succeed("grep -x 'not json' /var/lib/burrow/ledger/wake.json")
-        machine.succeed("rm /var/lib/burrow/ledger/wake.json")
-        machine.succeed("systemctl start burrow-ledger.service")
-        assert list(json.loads(machine.succeed("cat /var/lib/burrow/ledger/wake.json"))) == ["sam/a"]
-        machine.succeed("rm /var/lib/burrow/ledger/wake.json")
-        # Past systemd's start limit by now.
-        machine.succeed("systemctl reset-failed burrow-ledger@sam-a.service")
+        machine.succeed("systemctl show -p Result burrow-ledger.service | grep -x Result=success")
+        # Past systemd's start limit by now for single-repo tests.
+        machine.succeed("systemctl reset-failed burrow-ledger@sam-a.service || true")
 
     with subtest("anything else fails it"):
         machine.succeed("echo 'sam/a failed' >/tmp/cn-outcomes")
@@ -273,7 +242,6 @@ pkgs.testers.runNixOSTest {
         assert calls() == ["sync sam/a sam/b kim/c"], calls()
         machine.succeed("journalctl --sync")
         machine.succeed("journalctl -u burrow-ledger.service | grep -F \"couldn't sync sam/b: sam/b went wrong\"")
-        machine.fail("test -e /var/lib/burrow/ledger/wake.json")
 
     with subtest("an owner whose repos can't be listed fails the pass, and the others' are synced"):
         machine.succeed("rm /tmp/cn-outcomes /tmp/cn-calls && touch /tmp/gh-fail-sam")

@@ -8,7 +8,6 @@ members = [
     "burrow-builds",
     "burrow-codeql",
     "burrow-conary",
-    "burrow-events",
     "burrow-flake-check",
     "burrow-github",
     "burrow-health",
@@ -17,7 +16,6 @@ members = [
     "burrow-ops",
     "burrow-process",
     "burrow-rustc-wrapper",
-    "burrow-settings",
     "burrow-switch",
     "burrow-test",
     "gh-token",
@@ -35,7 +33,7 @@ publish = false
 base64 = "0.23.1"
 # Conary's own types: one rev for every crate, so a bump moves them all, a
 # crate a branch adds meanwhile too.
-conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "5a0aa1f2f8096aef39ac8379eddcf052ab19b8a5" }
+conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "f9919c4841a4c9a407a5f1551c81912b0d24a189" }
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

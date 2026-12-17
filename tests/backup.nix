@@ -18,8 +18,12 @@ pkgs.testers.runNixOSTest {
   name = "backup";
 
   nodes.machine = { pkgs, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.backup ];
-    environment.systemPackages = [ pkgs.restic pkgs.jq pkgs.e2fsprogs ];
+    imports = [ self.nixosModules.backup ];
+    environment.systemPackages = [
+      pkgs.restic
+      pkgs.jq
+      pkgs.e2fsprogs
+    ];
     virtualisation.emptyDiskImages = [ 2048 ];
     virtualisation.memorySize = 2048;
     boot.supportedFilesystems = [ "zfs" ];
@@ -36,10 +40,18 @@ pkgs.testers.runNixOSTest {
       # A child before its parent: mounting /data mustn't hide /data/nested.
       # tank/keep's mountpoint has a space in it, which findmnt's plain output
       # escapes.
-      datasets = [ "tank/data/nested" "tank/data" "tank/keep" ];
+      datasets = [
+        "tank/data/nested"
+        "tank/data"
+        "tank/keep"
+      ];
       snapshots = "snap-*";
       exclude = [ "/data/skip" ];
-      drill = [ "/data/dev/src/proj" "/srv/keep it" "/data/with space" ];
+      drill = [
+        "/data/dev/src/proj"
+        "/srv/keep it"
+        "/data/with space"
+      ];
       # Two shares, read back in turn.
       verifyDays = 2;
       # Nothing forgotten, so the day's prune has nothing to repack and the

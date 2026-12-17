@@ -16,7 +16,12 @@
 # killed midway leaves (a temporary file, a NAR with no narinfo) counts
 # toward `maxSize` too, and goes once it's older than a door may run.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.builds;
   inherit (lib) mkOption types;
@@ -38,29 +43,60 @@ let
   # The directories above `dir` this config declares owned by a user other
   # than root or the account: tmpfiles refuses the path through them. Only
   # what it declares; a rule it can't read plainly is left out, never flagged.
-  owners = [ "-" "root" "0" account ];
-  above = p: let d = lib.removeSuffix "/" p; in d != "" && lib.hasPrefix "${d}/" cfg.dir;
-  ruleParents = lib.concatMap (r:
-    let f = lib.filter (x: x != "") (lib.splitString " " (lib.replaceStrings [ "\t" ] [ " " ] r));
-    in lib.optional (lib.length f >= 4 && !(lib.hasPrefix "#" (lib.head f))) { path = lib.elemAt f 1; user = lib.elemAt f 3; }
+  owners = [
+    "-"
+    "root"
+    "0"
+    account
+  ];
+  above =
+    p:
+    let
+      d = lib.removeSuffix "/" p;
+    in
+    d != "" && lib.hasPrefix "${d}/" cfg.dir;
+  ruleParents = lib.concatMap (
+    r:
+    let
+      f = lib.filter (x: x != "") (lib.splitString " " (lib.replaceStrings [ "\t" ] [ " " ] r));
+    in
+    lib.optional (lib.length f >= 4 && !(lib.hasPrefix "#" (lib.head f))) {
+      path = lib.elemAt f 1;
+      user = lib.elemAt f 3;
+    }
   ) config.systemd.tmpfiles.rules;
-  settingParents = lib.concatMap (paths:
-    lib.concatLists (lib.mapAttrsToList (p: entries: map (e: { path = p; user = e.user or "-"; }) (lib.attrValues entries)) paths)
+  settingParents = lib.concatMap (
+    paths:
+    lib.concatLists (
+      lib.mapAttrsToList (
+        p: entries:
+        map (e: {
+          path = p;
+          user = e.user or "-";
+        }) (lib.attrValues entries)
+      ) paths
+    )
   ) (lib.attrValues config.systemd.tmpfiles.settings);
-  homeParents = map (u: { path = u.home; user = u.name; })
-    (lib.filter (u: u.createHome) (lib.attrValues config.users.users));
-  unsafeParents = lib.filter (e: above e.path && !(lib.elem e.user owners)) (ruleParents ++ settingParents ++ homeParents);
+  homeParents = map (u: {
+    path = u.home;
+    user = u.name;
+  }) (lib.filter (u: u.createHome) (lib.attrValues config.users.users));
+  unsafeParents = lib.filter (e: above e.path && !(lib.elem e.user owners)) (
+    ruleParents ++ settingParents ++ homeParents
+  );
 
   # What crates/burrow-builds reads (its door::Config).
-  configFile = pkgs.writeText "burrow-builds.json" (builtins.toJSON {
-    inherit (cfg) dir repos;
-    key = "${keyDir}/secret-key";
-    key_name = cfg.keyName;
-    max_size = cfg.maxSize;
-    # cn as the ledger's writers run it: as the machine's App, under the
-    # machine's signer workflow and fresh runners, as the train's.
-    cn = [ (lib.getExe ledger.writer) ];
-  });
+  configFile = pkgs.writeText "burrow-builds.json" (
+    builtins.toJSON {
+      inherit (cfg) dir repos;
+      key = "${keyDir}/secret-key";
+      key_name = cfg.keyName;
+      max_size = cfg.maxSize;
+      # cn as the ledger's writers run it: as the machine's App, under the
+      # machine's signer workflow and fresh runners, as the train's.
+      cn = [ (lib.getExe ledger.writer) ];
+    }
+  );
 
   hardening = {
     User = account;
@@ -88,8 +124,14 @@ in
 {
   imports = [
     (import ./common.nix inputs)
-    { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
-    { key = "burrow/ledger"; imports = [ (import ./ledger.nix inputs) ]; }
+    {
+      key = "burrow/github";
+      imports = [ (import ./github.nix inputs) ];
+    }
+    {
+      key = "burrow/ledger";
+      imports = [ (import ./ledger.nix inputs) ];
+    }
   ];
 
   options.burrow.builds = {
@@ -180,7 +222,9 @@ in
       }
       {
         assertion = unsafeParents == [ ];
-        message = "burrow.builds.dir is ${cfg.dir}, under ${lib.concatMapStringsSep ", " (e: "${e.path} (declared owned by ${e.user})") unsafeParents}: systemd-tmpfiles won't make it through another user's directory. Put it where every parent is root's (the option's description says why).";
+        message = "burrow.builds.dir is ${cfg.dir}, under ${
+          lib.concatMapStringsSep ", " (e: "${e.path} (declared owned by ${e.user})") unsafeParents
+        }: systemd-tmpfiles won't make it through another user's directory. Put it where every parent is root's (the option's description says why).";
       }
     ];
 
@@ -191,7 +235,10 @@ in
     users.groups.${account} = { };
 
     # Beside the App's default askers, not instead of them.
-    burrow.github.apps = let machinery = config.burrow.github.machinery; in
+    burrow.github.apps =
+      let
+        machinery = config.burrow.github.machinery;
+      in
       lib.mkIf (machinery != null) {
         ${machinery}.users = lib.mkOptionDefault [ account ];
       };
@@ -205,7 +252,6 @@ in
     ];
 
     systemd.services."${account}-init" = {
-      burrow.pipeline.layer = "essential";
       description = "The build store's directories, and its key on first start";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
@@ -213,7 +259,10 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${lib.getExe package} init ${configFile}";
-        ReadWritePaths = [ cfg.dir keyDir ];
+        ReadWritePaths = [
+          cfg.dir
+          keyDir
+        ];
         PrivateNetwork = true;
       };
     };
@@ -222,7 +271,6 @@ in
     # sockets.target, before the init service can run (it comes after
     # basic.target): each door waits for it instead.
     systemd.sockets.${account} = {
-      burrow.pipeline.layer = "train";
       description = "The build store's door";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ socket ];
@@ -238,7 +286,6 @@ in
     # nginx's check of an upload's head, before it takes the body: quick,
     # and with nothing of the store's to write.
     systemd.sockets."${account}-admit" = {
-      burrow.pipeline.layer = "train";
       description = "The build store's check of an upload's token";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ admitSocket ];
@@ -252,7 +299,6 @@ in
     };
 
     systemd.services."${account}-admit@" = {
-      burrow.pipeline.layer = "train";
       description = "A check of an upload's token";
       serviceConfig = hardening // {
         ExecStart = "${lib.getExe package} admit ${configFile}";
@@ -260,13 +306,16 @@ in
         StandardOutput = "socket";
         StandardError = "journal";
         # cn asks GitHub, and the App's token socket.
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
         RuntimeMaxSec = "2min";
       };
     };
 
     systemd.services."${account}@" = {
-      burrow.pipeline.layer = "train";
       description = "An upload to the build store";
       requires = [ "${account}-init.service" ];
       after = [ "${account}-init.service" ];
@@ -277,7 +326,11 @@ in
         StandardError = "journal";
         ReadWritePaths = [ cfg.dir ];
         # cn asks GitHub, and the App's token socket.
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
         RuntimeMaxSec = "2h";
       };
     };
@@ -354,6 +407,5 @@ in
     # fetched/ missing, systemd would refuse to start nginx and every site
     # on it would go down; this way only the store's fetch log is lost.
     systemd.services.nginx.serviceConfig.ReadWritePaths = [ "-${cfg.dir}/fetched" ];
-    systemd.services.nginx.burrow.pipeline.layer = "essential";
   };
 }

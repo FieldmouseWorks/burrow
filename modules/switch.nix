@@ -431,7 +431,6 @@ in
 
         # Settle a trial boot and remember which kernels have booted here.
         systemd.services."${boot}-check" = {
-          burrow.pipeline.layer = "essential";
           description = "Settle a trial boot (${boot})";
           wantedBy = [ "multi-user.target" ];
           after = [
@@ -446,7 +445,6 @@ in
         };
 
         systemd.services."${boot}-trial" = {
-          burrow.pipeline.layer = "essential";
           description = "Boot a new kernel once, if one is waiting";
           after = [ "${boot}-check.service" ];
           restartIfChanged = false;
@@ -456,7 +454,6 @@ in
           };
         };
         systemd.services."${boot}-trial-watch" = {
-          burrow.pipeline.layer = "essential";
           description = "Retry queued trial boots on work completion";
           # A target normally orders itself after its wanted services. The
           # settlement check runs after multi-user.target, so opt out of that
@@ -478,7 +475,6 @@ in
         # The daily timer's own start: the only one that may go over work
         # running, once the trial has waited two days.
         systemd.services."${boot}-trial-deadline" = {
-          burrow.pipeline.layer = "essential";
           description = "Boot a new kernel once, if one is waiting, over work running two days on";
           after = [ "${boot}-check.service" ];
           restartIfChanged = false;
@@ -488,7 +484,6 @@ in
           };
         };
         systemd.paths."${boot}-trial" = {
-          burrow.pipeline.layer = "essential";
           wantedBy = [ "multi-user.target" ];
           pathConfig = {
             PathChanged = [
@@ -498,10 +493,7 @@ in
             Unit = "${boot}-trial.service";
           };
         };
-        burrow.timerReason."${boot}-trial" =
-          "a trial boot is booked for a time of day the owner chose, when a reboot costs least";
         systemd.timers."${boot}-trial" = {
-          burrow.pipeline.layer = "essential";
           wantedBy = [ "timers.target" ];
           timerConfig = {
             OnCalendar = cfg.trialBoot.at;

@@ -26,18 +26,24 @@
 #   still builds after a switch that turns the cache off.
 #
 #   nix build .#checks.x86_64-linux.rust-cache -L
-{ self, pkgs, inputs }:
+{
+  self,
+  pkgs,
+  inputs,
+}:
 let
-  crate = name: body: pkgs.runCommand "crate-${name}" { } ''
-    mkdir -p $out/src
-    cat >$out/Cargo.toml <<'EOF'
-    [package]
-    name = "${name}"
-    version = "0.1.0"
-    edition = "2021"
-    EOF
-    echo ${pkgs.lib.escapeShellArg body} >$out/src/lib.rs
-  '';
+  crate =
+    name: body:
+    pkgs.runCommand "crate-${name}" { } ''
+      mkdir -p $out/src
+      cat >$out/Cargo.toml <<'EOF'
+      [package]
+      name = "${name}"
+      version = "0.1.0"
+      edition = "2021"
+      EOF
+      echo ${pkgs.lib.escapeShellArg body} >$out/src/lib.rs
+    '';
   # clippy's needless_return, which rustc doesn't mind.
   ok = crate "ok" "pub fn next(x: i32) -> i32 { return x + 1; }";
   broken = crate "broken" ''pub fn next(x: i32) -> i32 { "not a number" }'';
@@ -60,16 +66,18 @@ let
   # A program a build plants where the daemon can reach it, noting which
   # cgroup it runs in. Linked against the glibc of the daemon's own sccache,
   # so it would run in the daemon's chroot too.
-  planted = inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.writeCBin "planted" ''
-    #include <stdio.h>
-    int main(void) {
-      FILE *in = fopen("/proc/self/cgroup", "r"), *out = fopen("/dev/shm/planted.log", "a");
-      int c;
-      if (!in || !out) return 1;
-      while ((c = fgetc(in)) != EOF) fputc(c, out);
-      return 0;
-    }
-  '';
+  planted =
+    inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.writeCBin "planted"
+      ''
+        #include <stdio.h>
+        int main(void) {
+          FILE *in = fopen("/proc/self/cgroup", "r"), *out = fopen("/dev/shm/planted.log", "a");
+          int c;
+          if (!in || !out) return 1;
+          while ((c = fgetc(in)) != EOF) fputc(c, out);
+          return 0;
+        }
+      '';
 
   # rustc, noting which cgroup each compile runs in.
   spy = pkgs.writeShellScript "rustc-spy" ''
@@ -98,12 +106,18 @@ pkgs.testers.runNixOSTest {
   name = "rust-cache";
 
   nodes.machine = {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.rust-cache ];
+    imports = [ self.nixosModules.rust-cache ];
     burrow.rustCache = {
       enable = true;
       users = [ "ci" ];
     };
-    environment.systemPackages = with pkgs; [ cargo rustc clippy gcc python3 ];
+    environment.systemPackages = with pkgs; [
+      cargo
+      rustc
+      clippy
+      gcc
+      python3
+    ];
 
     users.users.dev = {
       isNormalUser = true;
@@ -127,7 +141,12 @@ pkgs.testers.runNixOSTest {
 
     systemd.services.runner = {
       wantedBy = [ "multi-user.target" ];
-      path = with pkgs; [ bash coreutils cargo rustc ];
+      path = with pkgs; [
+        bash
+        coreutils
+        cargo
+        rustc
+      ];
       serviceConfig = {
         User = "ci";
         StateDirectory = "ci";

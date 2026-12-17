@@ -80,7 +80,7 @@ pkgs.testers.runNixOSTest {
   name = "builds";
 
   nodes.machine = {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.builds ];
+    imports = [ self.nixosModules.builds ];
     burrow = {
       builds = {
         enable = true;
@@ -91,18 +91,36 @@ pkgs.testers.runNixOSTest {
         enable = true;
         package = cn;
         anchorRepo = "sam/homelab";
-        reviewers = [ { login = "sams-steward[bot]"; id = 123457; } ];
+        reviewers = [
+          {
+            login = "sams-steward[bot]";
+            id = 123457;
+          }
+        ];
       };
       github = {
-        apps.workers = { id = 2; accountId = 3; slug = "sam-workers"; keyFile = "/run/secrets/workers-key"; };
+        apps.workers = {
+          id = 2;
+          accountId = 3;
+          slug = "sam-workers";
+          keyFile = "/run/secrets/workers-key";
+        };
         machinery = "workers";
       };
     };
     # burrow.user's default, whose group the ledger's directories take.
     users.users.dev.isNormalUser = true;
     nix.settings.experimental-features = [ "nix-command" ];
-    environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3Minimal ];
-    system.extraDependencies = [ one two three ];
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.python3Minimal
+    ];
+    system.extraDependencies = [
+      one
+      two
+      three
+    ];
     # Another site on the same nginx, which the store mustn't take down.
     services.nginx.virtualHosts."other.test".locations."/".return = "200 'other site'";
   };

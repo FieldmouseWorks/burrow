@@ -4,7 +4,6 @@
 inputs: {
   key = "burrow/common";
   imports = [
-    (import ./pipeline.nix inputs)
     (
       {
         config,
@@ -92,21 +91,6 @@ inputs: {
             description = "Who owns this machine.";
           };
 
-          authors = mkOption {
-            type = types.listOf (import ../lib/github-author.nix { inherit lib; });
-            default = [ ];
-            example = [
-              {
-                login = "sam";
-                id = 1;
-              }
-            ];
-            description = ''
-              GitHub accounts, with immutable numeric IDs, whose requests the
-              settings door accepts. Anyone else's text is ignored.
-            '';
-          };
-
           undo.datasets = mkOption {
             type = types.listOf types.str;
             default = [ ];
@@ -158,7 +142,6 @@ inputs: {
         };
 
         config.systemd.services.burrow-eval-reserve = lib.mkIf config.burrow.evalReserve.enable {
-          burrow.pipeline.layer = "essential";
           description = "Trusted machine-wide Nix evaluation memory reservation coordinator";
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {

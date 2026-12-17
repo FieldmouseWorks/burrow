@@ -7,22 +7,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-burrow-github = { path = "../burrow-github" }
 burrow-process = { path = "../burrow-process" }
 # Conary's own layout definitions; pinned with the kit's by Cargo.lock.
 conary-core.workspace = true
-jiff.workspace = true
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-# Where `burrow-flow-files flow --stand-in-keys` puts its stand-in key and
-# config.
-tempfile.workspace = true
 
 [dev-dependencies]
-burrow-github = { path = "../burrow-github", features = ["fake"] }
 burrow-test = { path = "../burrow-test" }
+tempfile.workspace = true
 
 [lints]
 workspace = true

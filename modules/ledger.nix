@@ -1,7 +1,6 @@
 # ledger: Conary's ledger of every PR on the machine's repos (its `cn`): who
 # made each change and why, its revisions, the checks and reviews on them,
-# and where it landed. On each PR event for a repo, burrow-events starts that
-# repo's sync, which records what's new; the full pass syncs every repo of
+# and where it landed. `burrow-ledger.timer` triggers full passes over
 # `owners`. It reads GitHub, and writes only the ledger's anchor (a ref in
 # `anchorRepo` holding the log's head, so a log that loses ops is refused)
 # and each repo's notes (`refs/notes/conary`, a landed change's public-safe
@@ -63,11 +62,6 @@ let
     in
     lib.concatLists (lib.mapAttrsToList (where: env: map (v: "${where}.${v}") (set env)) scopes);
 
-  # The passes' own state: when each repo's next pass is due, for
-  # burrow-events ({"OWNER/REPO": epoch}).
-  passDir = "${config.burrow.stateDir}/ledger";
-  wake = "${passDir}/wake.json";
-
   # Where the ledger's GitHub tokens come from: the machine's own App's, a
   # repo's from its owner's installation (the repo is the last argument),
   # else the user's own gh login, the same for every repo.
@@ -119,7 +113,6 @@ let
   syncConfig = pkgs.writeText "burrow-ledger-sync.json" (
     builtins.toJSON {
       inherit (cfg) owners;
-      inherit wake;
     }
   );
   sync = pkgs.writeShellApplication {
@@ -141,17 +134,19 @@ in
     (import ./common.nix inputs)
     ./ledger/gate-reuse.nix
     {
-      key = "burrow/events";
-      imports = [ (import ./events.nix inputs) ];
-    }
-    {
       key = "burrow/github";
       imports = [ (import ./github.nix inputs) ];
     }
   ];
 
   options.burrow.ledger = {
-    enable = lib.mkEnableOption "Conary's ledger of every PR, kept up to date from GitHub's events";
+    enable = lib.mkEnableOption "Conary's ledger of every PR, synced on `syncInterval`";
+
+    syncInterval = mkOption {
+      type = types.str;
+      default = "15min";
+      description = "How long after a ledger sync pass completes before the timer runs the next pass.";
+    };
 
     package = mkOption {
       type = types.package;
@@ -463,11 +458,6 @@ in
         inherit user;
         group = config.users.users.${user}.group;
       };
-      ${passDir}.d = {
-        mode = "0755";
-        inherit user;
-        group = config.users.users.${user}.group;
-      };
       # Root-private lock directory for serializing burrow-ledger-access runs
       # outside the world-readable ledger directory.
       "/run/burrow-ledger-access".d = {
@@ -477,42 +467,36 @@ in
       };
     };
 
-    burrow.events.handlers.ledger = {
-      # A PR opened, pushed, retargeted, closed or merged; a review; CI
-      # finishing; a commit status.
-      events = [
-        "pull_request"
-        "pull_request_review"
-        "check_suite"
-        "status"
-      ];
-      unit = "burrow-ledger";
-      ownStatuses = cfg.ownContexts;
-      inherit wake;
-    };
-
     # Started once the first sync has set the ledger up, and kept running.
     systemd.paths.conaryd = lib.mkIf cfg.daemon {
-      burrow.pipeline.layer = "essential";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key.pub";
     };
 
+    systemd.timers.burrow-ledger = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitInactiveSec = cfg.syncInterval;
+        Persistent = true;
+      };
+    };
+
     systemd.services =
       lib.genAttrs [ "burrow-ledger" "burrow-ledger@" ] (name: {
-        burrow.pipeline.layer = "train";
         description =
           if name == "burrow-ledger" then
             "ledger: record every repo's PRs in Conary's ledger"
           else
             "ledger: record %I's PRs in Conary's ledger";
-        # GitHub being unavailable isn't a failure: it books the repo's next
-        # pass (crates/burrow-conary, ledger_sync.rs).
+        # GitHub being unavailable isn't a failure (crates/burrow-conary, ledger_sync.rs);
+        # the timer retries on `syncInterval`.
         after = [
           "network-online.target"
           "burrow-ledger-access.service"
         ];
         wants = [ "network-online.target" ];
+        restartIfChanged = false;
         serviceConfig = {
           Type = "oneshot";
           User = user;
@@ -525,7 +509,6 @@ in
       // {
         # Normalize permissions/ACLs in the ledger directory at boot and switch.
         burrow-ledger-access = {
-          burrow.pipeline.layer = "essential";
           description = "ledger: set the ledger directory's access";
           wantedBy = [ "multi-user.target" ];
           after = [ "systemd-tmpfiles-setup.service" ];
@@ -537,7 +520,6 @@ in
         };
 
         conaryd = lib.mkIf cfg.daemon {
-          burrow.pipeline.layer = "essential";
           description = "ledger: serve Conary's ledger on ${socket}";
           wantedBy = [ "multi-user.target" ];
           after = [ "burrow-ledger-access.service" ];
