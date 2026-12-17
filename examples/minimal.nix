@@ -25,15 +25,6 @@
       enable = true;
       repo = "sam/homelab";
     };
-    settings = {
-      owners = [
-        {
-          login = "sam";
-          id = 1;
-        }
-      ];
-      plugins.fallback = "claude";
-    };
     toolbox.enable = true;
     rustCache.enable = true;
     ops.enable = true;

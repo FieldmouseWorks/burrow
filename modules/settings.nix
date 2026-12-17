@@ -15,30 +15,11 @@ let
   # from the door's own 0700 state, which burrow-events can't read.
   doorWake = "${stateDir}/settings-door-wake/wake.json";
   package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-settings;
-  # The roles burrow's code starts (crates/burrow-settings/src/registry.rs),
-  # and any the machine's flake names in extraRoles.
-  registryData = builtins.fromJSON (
-    builtins.readFile ../crates/burrow-settings/src/registry/names.json
-  );
-  registeredRoles = registryData.registered;
-  hostRoles = lib.subtractLists registeredRoles (lib.unique cfg.extraRoles);
   settings = {
     overlay = "${stateDir}/settings/overlay.json";
     pipeline = config.burrow.pipeline.file;
     inherit (cfg) allowed;
-    legacyRoles = null;
-    legacyEnginesLock = null;
-    landingRecord = null;
-    conaryd = [ ];
     pipelineRepos = [ ];
-    engines = [ ];
-    owners = cfg.owners;
-    inherit hostRoles;
-    pluginsDir = cfg.plugins.dir;
-    pluginFallback = cfg.plugins.fallback;
-    pluginSandbox = "${cfg.plugins.sandbox}/bin/bwrap";
-    pluginCurl = "${cfg.plugins.curl}/bin/curl";
-    pluginCheckTimeoutSeconds = cfg.plugins.checkTimeoutSeconds;
   };
   tracked = pkgs.writeText "burrow-settings.json" (builtins.toJSON settings);
   command = pkgs.writeShellScriptBin "settings" ''
@@ -70,51 +51,6 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Repositories whose automated work may move. Unlisted and new repositories are off. Unlisted repositories can still be triaged; explicit runtime pauses vacate every role. Runtime changes use settings allow/pause.";
-    };
-    extraRoles = lib.mkOption {
-      type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9-]+");
-      default = [ ];
-      example = [ "career-drift" ];
-      description = "Roles this machine's flake starts jobs as on its own (its own units' `proj run --role NAME`), beside the ones burrow registers and the inbox's own (`burrow.proj.inbox.roles`' and `ownerRole`, collected without naming them here). `proj run` starts no role that isn't known, and `proj settings roles` lists these as the machine's own.";
-    };
-    owners = lib.mkOption {
-      type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-      default = lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors;
-      defaultText = lib.literalExpression ''lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors'';
-      description = "Authorized owner identities (by positive numeric GitHub account ID) allowed to install, update, or remove pinned engine plugins through the settings write door. Defaults to non-bot accounts in burrow.authors; empty fails closed.";
-    };
-    plugins = {
-      dir = lib.mkOption {
-        type = lib.types.str;
-        default = "${stateDir}/settings/plugins";
-        defaultText = lib.literalExpression ''"''${config.burrow.stateDir}/settings/plugins"'';
-        description = "Host-owned directory storing verified release engine plugin artifacts and staging files.";
-      };
-      fallback = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        example = "claude";
-        description = "Declared default fallback engine for roles affected when an installed engine plugin is removed; null refuses removal unless a valid --fallback engine is supplied.";
-      };
-      sandbox = lib.mkOption {
-        type = lib.types.package;
-        default = pkgs.bubblewrap;
-        defaultText = lib.literalExpression "pkgs.bubblewrap";
-        internal = true;
-        description = "Sandbox runner (bubblewrap) used to confine cn plugin check before activating a plugin.";
-      };
-      curl = lib.mkOption {
-        type = lib.types.package;
-        default = pkgs.curl;
-        defaultText = lib.literalExpression "pkgs.curl";
-        internal = true;
-        description = "HTTP client used to fetch pinned HTTPS release plugin artifacts before hash verification.";
-      };
-      checkTimeoutSeconds = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 30;
-        description = "Per-invocation timeout in seconds for sandboxed cn plugin check before activation.";
-      };
     };
     effective = lib.mkOption {
       type = lib.types.attrs;
@@ -157,8 +93,6 @@ in
         command = "${package}/bin/burrow-settings";
       };
       environment.systemPackages = [ command ];
-      # The settings directory itself is the switch's (pipeline.nix).
-      systemd.tmpfiles.rules = [ "d ${cfg.plugins.dir} 0755 ${user} - -" ];
     }
     (lib.mkIf cfg.door.enable {
       assertions = [

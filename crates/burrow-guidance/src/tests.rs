@@ -9,44 +9,33 @@ fn found(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Lines main's README and front door had before they linked the
-/// reference: each states a value or a file the reference owns.
+/// Lines that state a retained option's value or live file (facts owned by
+/// the generated reference).
 #[test]
 fn what_the_guidance_said_before_fails() {
     assert_eq!(
-        found(
-            "tells you once. `burrow.proj.usage.paid` defaults to false:\npaid extra usage is off."
-        ),
-        ["1: `proj.usage.paid` with a value"]
+        found("tells you once. `burrow.github.machinery` defaults to null:\nuses personal auth."),
+        ["1: `github.machinery` with a value"]
     );
     assert_eq!(
-        found("After a reset, `burrow.proj.usageTrickle` (default 2) caps concurrent Claude"),
-        ["1: `proj.usageTrickle` with a value"]
+        found("By default `burrow.settings.pipelineUntil` (default 0) clears expired holds"),
+        ["1: `settings.pipelineUntil` with a value"]
     );
     assert_eq!(
-        found(
-            "One project's jobs share a small\nslice (`burrow.proj.maxJobsPerProject`, two by default), leaving"
-        ),
-        ["1: `proj.maxJobsPerProject` with a value"]
+        found("prove a mismatch fails (`burrow.settings.allowed`, two by default)"),
+        ["1: `settings.allowed` with a value"]
     );
     assert_eq!(
-        found("prove a mismatch fails. A project has its own share (`maxJobsPerProject`, two)"),
-        ["1: `proj.maxJobsPerProject` with a value"]
+        found("prove a mismatch fails (`pipelineUntil`, two by default)"),
+        ["1: `settings.pipelineUntil` with a value"]
     );
-    // One file keeps five options: naming it states where each is kept.
+    // One file keeps two options: naming it states where each is kept.
     assert_eq!(
-        found("Role settings live in `settings/overlay.roles.json`, beside the overlay"),
+        found("Live overrides live in `settings/overlay.json`, under stateDir"),
         [
-            "1: where `proj.roles` is kept (`settings/overlay.roles.json`)",
-            "1: where `proj.models` is kept (`settings/overlay.roles.json`)",
-            "1: where `proj.engineOffers` is kept (`settings/overlay.roles.json`)",
-            "1: where `proj.engineSetups` is kept (`settings/overlay.roles.json`)",
-            "1: where `proj.enginePlugins` is kept (`settings/overlay.roles.json`)",
+            "1: where `settings.repositoryOverrides` is kept (`settings/overlay.json`)",
+            "1: where `settings.pipelineUntil` is kept (`settings/overlay.json`)",
         ]
-    );
-    assert_eq!(
-        found("| `proj.usageHolds` | proj's usage record, `.usage-holds.json` in its jobs dir |"),
-        ["1: where `proj.usageHolds` is kept (`.usage-holds.json`)"]
     );
 }
 
@@ -54,20 +43,18 @@ fn what_the_guidance_said_before_fails() {
 fn naming_an_option_without_its_value_passes() {
     for text in [
         // Named, no value.
-        "At most `maxJobs` Claude turns run at\nonce, `maxJobsPerProject` from one project, and the rest queue.",
-        "With `triage.drain` set to an engine, the drain hands `ready` issues to it.",
+        "`settings.allowed` lists repositories whose automated work may move, while `repositoryOverrides` pauses them.",
+        "With `github.machinery` set to an App, the machine acts as it.",
         // A number too far from the name to be its value.
-        "open PR's wait as its status says it (`stallAfterMinutes`, longer for a\nhold), due at once when one of its steps has failed three times in a row",
-        // Not a declared option: proj's own wait, or a word every option's
-        // tail could be, or a one-part lowercase option without `burrow.`.
-        "every job's turn waiting in line (`proj.stallAfterMinutes`, 30 by default)",
-        "the review `rounds` (5 by default)",
+        "the hold timer (`pipelineUntil`, longer for a pause), due at once when 3 attempts fail in a row",
+        // Not a declared option, or a one-part lowercase option without `burrow.`.
+        "every host's own timer (`proj.pipelineUntil`, 30 by default)",
         "configured authors within 24 hours, is a stall.",
         "authors defaults to [].",
         // A path that only starts like a live file's.
-        "the `settings/overlay.roles.json-old` file",
+        "the `settings/overlay.json-old` file",
         // A value in a sentence of its own.
-        "Set `proj.maxJobs` in the flake. Two of them are the drain's.",
+        "Set `settings.pipelineUntil` in the overlay. Two minutes later it clears.",
     ] {
         assert_eq!(found(text), Vec::<String>::new(), "{text}");
     }
@@ -75,9 +62,9 @@ fn naming_an_option_without_its_value_passes() {
 
 #[test]
 fn the_owner_may_state_its_facts() {
-    let text = "| `proj.maxJobs` | integer | 1 or more | `4` |\n| `proj.usageHolds` | `.usage-holds.json` |";
+    let text = "| `settings.pipelineUntil` | integer or null | `null` |\n| `settings.repositoryOverrides` | `settings/overlay.json` |";
     assert!(check_text(PATH, text, &facts()).is_empty());
-    assert_eq!(check_text("README.md", text, &facts()).len(), 2);
+    assert_eq!(check_text("README.md", text, &facts()).len(), 3);
 }
 
 #[test]
@@ -182,14 +169,14 @@ fn colon_pairs_keep_values_with_every_alias_and_wrapped_list_item() {
         }
     }
     assert_eq!(
-        found("- `proj.maxJobs`:\n  `4`\n- `proj.usage.paid`:\n  false"),
+        found("- `settings.pipelineUntil`:\n  `4`\n- `settings.repositoryOverrides`:\n  false"),
         [
-            "1: `proj.maxJobs` with a value",
-            "3: `proj.usage.paid` with a value",
+            "1: `settings.pipelineUntil` with a value",
+            "3: `settings.repositoryOverrides` with a value",
         ]
     );
-    assert!(found("`proj.maxJobs`:\n\n4 workers are available.").is_empty());
-    assert!(found("- `proj.maxJobs`:\n- 4 workers are available.").is_empty());
+    assert!(found("`settings.pipelineUntil`:\n\n4 workers are available.").is_empty());
+    assert!(found("- `settings.pipelineUntil`:\n- 4 workers are available.").is_empty());
 }
 
 #[test]
@@ -217,12 +204,12 @@ fn defaults_need_an_actual_value() {
         }
     }
     for text in [
-        "`proj.maxJobs` defaults to `4`.",
-        "The default for `proj.maxJobs` is 4.",
-        "`proj.usage.paid` defaults to false.",
-        "The default for `proj.usage.paid` is `false`.",
-        "`proj.roles` defaults to null.",
-        "`triage.drain` defaults to claude.",
+        "`settings.pipelineUntil` defaults to `4`.",
+        "The default for `settings.pipelineUntil` is 4.",
+        "`github.machinery` defaults to null.",
+        "The default for `settings.repositoryOverrides` is `false`.",
+        "`settings.allowed` defaults to null.",
+        "`burrow.authors` defaults to 1.",
     ] {
         assert!(!found(text).is_empty(), "{text}");
     }
@@ -230,12 +217,12 @@ fn defaults_need_an_actual_value() {
 
 #[test]
 fn sentences_keep_their_lines() {
-    let text = "# Title `proj.maxJobs`\n\nOne line. Then\nanother: and\n\n- an item\n  wrapped\n\n```\ncode 1\n```\n| a | b |\n";
+    let text = "# Title `settings.pipelineUntil`\n\nOne line. Then\nanother: and\n\n- an item\n  wrapped\n\n```\ncode 1\n```\n| a | b |\n";
     let got: Vec<_> = sentences(text);
     assert_eq!(
         got,
         [
-            (1, "# Title `proj.maxJobs`".to_owned()),
+            (1, "# Title `settings.pipelineUntil`".to_owned()),
             (3, "One line.".to_owned()),
             (3, "Then another: and".to_owned()),
             (6, "- an item wrapped".to_owned()),
@@ -250,12 +237,12 @@ fn a_tree_is_every_markdown_file_but_build_output() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for (path, text) in [
-        ("README.md", "share (`maxJobsPerProject`, two)"),
-        ("docs/a.md", "`usageTrickle` (default 2)"),
-        ("docs/b.txt", "`usageTrickle` (default 2)"),
-        (".git/c.md", "`usageTrickle` (default 2)"),
-        ("target/d.md", "`usageTrickle` (default 2)"),
-        (PATH, "`usageTrickle` (default 2)"),
+        ("README.md", "share (`repositoryOverrides`, false)"),
+        ("docs/a.md", "`pipelineUntil` (default 2)"),
+        ("docs/b.txt", "`pipelineUntil` (default 2)"),
+        (".git/c.md", "`pipelineUntil` (default 2)"),
+        ("target/d.md", "`pipelineUntil` (default 2)"),
+        (PATH, "`pipelineUntil` (default 2)"),
     ] {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -269,8 +256,8 @@ fn a_tree_is_every_markdown_file_but_build_output() {
     assert_eq!(
         got,
         [
-            "README.md:1: states `proj.maxJobsPerProject` with a value; link docs/settings-reference.md instead",
-            "docs/a.md:1: states `proj.usageTrickle` with a value; link docs/settings-reference.md instead",
+            "README.md:1: states `settings.repositoryOverrides` with a value; link docs/settings-reference.md instead",
+            "docs/a.md:1: states `settings.pipelineUntil` with a value; link docs/settings-reference.md instead",
         ]
     );
 }
@@ -383,9 +370,8 @@ fn collection_defaults_are_found_however_spelled() {
             }
         }
     }
-    // settings.allowed, settings.repositoryOverrides, autoland.repos,
-    // proj.roles, proj.models, proj.engineSetups at least.
-    assert!(collections >= 6, "{collections}");
+    // authors, settings.allowed, settings.repositoryOverrides.
+    assert!(collections >= 3, "{collections}");
 }
 
 /// `text` with every ASCII punctuation mark backslash-escaped, as Markdown

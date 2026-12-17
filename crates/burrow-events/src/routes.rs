@@ -8,7 +8,6 @@ use serde_json::Value;
 use crate::handler::Handler;
 use crate::http::{Request, signed};
 use crate::line::{DEBOUNCE, Line, Pass};
-use crate::outbox::Outbox;
 use burrow_github::repo_name;
 
 use crate::now;
@@ -18,18 +17,8 @@ pub type Lines = Arc<BTreeMap<String, Line>>;
 
 /// The webhook's deliveries, nginx passes them on: each goes to the handlers
 /// that take it (`Handler::takes`). A commit status goes to none whose own
-/// passes posted it (`ownStatuses`), which is no news to them. One about a
-/// repo conaryd lands (the landing record, read now) goes on to conaryd
-/// too: held in its outbox before GitHub hears 202, and sent from there
-/// until conaryd takes it. One that couldn't be held is answered 502, so
-/// GitHub's log shows it and it can be sent again.
-pub fn delivery(
-    handlers: &Handlers,
-    lines: &Lines,
-    outbox: Option<&Outbox>,
-    secret: &str,
-    req: &Request,
-) -> u16 {
+/// passes posted it (`ownStatuses`), which is no news to them.
+pub fn delivery(handlers: &Handlers, lines: &Lines, secret: &str, req: &Request) -> u16 {
     let event = req.header("X-GitHub-Event").unwrap_or("");
     if req.body.is_empty() || !signed(secret, &req.body, req.header("X-Hub-Signature-256")) {
         // A forgery, a probe, or a hook whose secret isn't this one: say
@@ -57,13 +46,6 @@ pub fn delivery(
                 None => lines[name].event(h.place(repo), now()),
             }
         }
-    }
-    if let Some(outbox) = outbox
-        && let Err(e) = outbox.hold(repo, req)
-    {
-        let id = req.header("X-GitHub-Delivery").unwrap_or("?");
-        eprintln!("{repo}: delivery {id} ({event}) not held for conaryd: {e}");
-        return 502;
     }
     202
 }
@@ -136,8 +118,7 @@ fn printable(v: &str) -> String {
 }
 
 /// POST /kick/HANDLER[/OWNER/REPO], from this machine. A repo the handler
-/// doesn't take (`repos`, or the steward's while conaryd lands it) is no
-/// kick.
+/// doesn't take (`repos`) is no kick.
 pub fn kick(handlers: &Handlers, lines: &Lines, req: &Request) -> u16 {
     let path = req.target.split('?').next().unwrap_or("");
     let parts: Vec<&str> = path.split('/').collect();
@@ -155,7 +136,7 @@ pub fn kick(handlers: &Handlers, lines: &Lines, req: &Request) -> u16 {
     if repo.is_empty() {
         // Due at once: nothing follows a full pass's kick to wait for.
         lines[parts[2]].event(Pass::Full, now() - DEBOUNCE);
-    } else if repo_name(&repo) && h.covers(&repo) && h.holds(&repo) {
+    } else if repo_name(&repo) && h.covers(&repo) {
         lines[parts[2]].event(h.place(&repo), now());
     } else {
         return 404;
@@ -217,7 +198,7 @@ mod tests {
         let (hs, ls) = (handlers.clone(), lines.clone());
         let (hooks, _) = listen(
             0,
-            Arc::new(move |req| delivery(&hs, &ls, None, crate::test_secret(), req)),
+            Arc::new(move |req| delivery(&hs, &ls, crate::test_secret(), req)),
         )
         .unwrap();
         let (hs, ls) = (handlers.clone(), lines.clone());

@@ -20,15 +20,14 @@ pub fn markdown() -> String {
          Every pipeline option, declared once in burrow-settings' schema\n\
          ([crates/burrow-settings/src/schema.rs](../crates/burrow-settings/src/schema.rs)).\n\
          This is the one place the guidance gives an option's value or where it's\n\
-         kept: anything else links here. `proj settings show` prints the value in force\n\
+         kept: anything else links here. `settings show` prints the value in force\n\
          on the machine and where it came from; [settings.md](settings.md) says how\n\
          they're read and changed.\n\
          \n\
          An option that isn't live is set in the machine's flake, under `burrow.`\n\
          and its name: a change is a PR to the flake and a deploy. A live one is kept\n\
-         in a file on the machine (the settings overlays under `burrow.stateDir`,\n\
-         and the usage hold in proj's jobs directory), and its readers read it\n\
-         again at their next decision.\n\
+         in a file on the machine (`settings/overlay.json` under `burrow.stateDir`),\n\
+         and its readers read it again at their next decision.\n\
          \n\
          | Option | Type | Allowed | Default | Live | Owner | Kept in | What it is |\n\
          |---|---|---|---|---|---|---|---|\n",
@@ -36,7 +35,6 @@ pub fn markdown() -> String {
     for s in SETTINGS {
         let default = match s.default {
             Fallback::Value(_) => code(&s.default_value().expect("a value").to_string()),
-            Fallback::Derived { says, .. } => says.to_owned(),
         };
         let (live, kept) = match s.change {
             Change::Deploy => (
@@ -76,13 +74,8 @@ fn kind_type(kind: &Kind) -> String {
         Kind::Bool => "boolean".into(),
         Kind::Count { .. } => "integer".into(),
         Kind::Text => "text".into(),
-        Kind::Percent | Kind::Usd => "number".into(),
-        Kind::Date => "date".into(),
-        Kind::OneOf(_) => "word".into(),
-        Kind::Engine => "engine".into(),
         Kind::Repo => "repository".into(),
         Kind::Maybe(kind) => format!("{} or null", kind_type(kind)),
-        Kind::Omitted(kind) => format!("{}, optional", kind_type(kind)),
         Kind::List(kind) => format!("list of {}", kind_type(kind)),
         Kind::Map(kind) => format!("map of {}", kind_type(kind)),
         Kind::Record(fields) => format!(
@@ -93,7 +86,6 @@ fn kind_type(kind: &Kind) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Kind::Object => "object".into(),
     }
 }
 
@@ -102,22 +94,9 @@ fn allowed(kind: &Kind) -> String {
     match kind {
         Kind::Bool => "`true`, `false`".into(),
         Kind::Count { min } => format!("{min} or more"),
-        Kind::Percent => "0 to 100".into(),
-        Kind::Usd => "dollars, 0 or more, to the cent".into(),
-        Kind::Date => "`YYYY-MM-DD`".into(),
-        Kind::Text | Kind::Object => "any".into(),
-        Kind::OneOf(words) => words.iter().map(|w| code(w)).collect::<Vec<_>>().join(", "),
-        Kind::Engine => format!(
-            "`[a-z0-9][a-z0-9-]*` (configured engine plugin), never {}",
-            crate::roles::RETIRED_ENGINES
-                .iter()
-                .map(|w| code(w))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Kind::Text => "any".into(),
         Kind::Repo => "`OWNER/NAME`".into(),
         Kind::Maybe(kind) => format!("{}, or `null`", allowed(kind)),
-        Kind::Omitted(kind) => format!("{}, or left out", allowed(kind)),
         Kind::List(kind) | Kind::Map(kind) => match allowed(kind) {
             any if any == "any" => any,
             each => format!("each {each}"),

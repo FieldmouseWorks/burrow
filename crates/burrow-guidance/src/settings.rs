@@ -2,7 +2,7 @@
 //! the file a live one is kept in are stated only in the generated reference.
 
 use burrow_settings::reference::PATH;
-use burrow_settings::schema::{Change, Kind, SETTINGS, Setting};
+use burrow_settings::schema::{Change, SETTINGS, Setting};
 use regex::{Regex, escape};
 use serde_json::Value;
 
@@ -88,26 +88,15 @@ fn names(s: &Setting) -> Regex {
         .expect("an option's names are a regex")
 }
 
-/// What states its value: any of [`VALUE`], a word its kind allows, or
-/// its schema's JSON collection default (which may contain no value words).
+/// What states its value: any of [`VALUE`] or its schema's JSON collection
+/// default (which may contain no value words).
 fn values(s: &Setting) -> Regex {
-    let words: Vec<_> = words(s.kind).iter().map(|w| escape(w)).collect();
-    let own = if words.is_empty() {
-        String::new()
-    } else {
-        format!(r"|\b(?:{})\b", words.join("|"))
-    };
-    let engine = if has_engine(s.kind) {
-        r"|(?i)\bdefaults?\s+to\s+`?[a-z0-9][a-z0-9-]*`?"
-    } else {
-        ""
-    };
     let collection = s
         .default_value()
         .filter(|value| value.is_array() || value.is_object())
         .map(|value| format!(r"|(?:^|[^\]]){}", collection(&value)))
         .unwrap_or_default();
-    Regex::new(&format!("{VALUE}{own}{engine}{collection}")).expect("values are a regex")
+    Regex::new(&format!("{VALUE}{collection}")).expect("values are a regex")
 }
 
 /// A JSON collection as Markdown may spell it: any whitespace between its
@@ -157,22 +146,6 @@ fn markdown(text: &str) -> String {
             }
         })
         .collect()
-}
-
-fn words(kind: &Kind) -> &'static [&'static str] {
-    match kind {
-        Kind::OneOf(words) => words,
-        Kind::Maybe(kind) | Kind::List(kind) => words(kind),
-        _ => &[],
-    }
-}
-
-fn has_engine(kind: &Kind) -> bool {
-    match kind {
-        Kind::Engine => true,
-        Kind::Maybe(kind) | Kind::List(kind) => has_engine(kind),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

@@ -1,16 +1,13 @@
 //! A stop (SIGTERM: a switch, a new secret) winds the service down rather
 //! than end it mid-work: its listeners take no more and answer what they
-//! took, its lines start no more passes, conaryd's forwarder stops between
-//! sends (what it holds is on disk, for the next process to send), active
+//! took, its lines start no more passes, active
 //! told passes are drained up to the deadline, and any leftover issue lists
 //! are removed without disturbing a pass that is still running. Then the
 //! process exits 0, and what comes meanwhile waits on systemd's socket for
 //! the next one.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::outbox::Outbox;
 use crate::passes::{Systemctl, Units, forget_told};
 use crate::routes::{Handlers, Lines};
 use crate::taken::Taken;
@@ -23,7 +20,6 @@ pub const STOPPED: &str = "stop";
 pub struct Service {
     /// Each listener's connections.
     pub listeners: Vec<Taken>,
-    pub outbox: Option<Arc<Outbox>>,
     pub handlers: Handlers,
     pub lines: Lines,
 }
@@ -50,12 +46,6 @@ pub fn wind_down_with(service: &Service, within: Duration, units: &impl Units) -
             eprintln!("burrow-events: stopping with a delivery unanswered");
             all = false;
         }
-    }
-    if let Some(outbox) = &service.outbox
-        && !outbox.stop(by.saturating_duration_since(Instant::now()))
-    {
-        eprintln!("burrow-events: stopping mid-send to conaryd; it's held for the next start");
-        all = false;
     }
     for (name, h) in service.handlers.iter() {
         if h.issue_dir.is_none() {
@@ -141,7 +131,6 @@ mod tests {
 
         let service = Service {
             listeners: vec![taken],
-            outbox: None,
             handlers,
             lines: lines.clone(),
         };
@@ -195,7 +184,6 @@ mod tests {
         inside.recv_timeout(Duration::from_secs(10)).unwrap();
         let service = Service {
             listeners: vec![taken],
-            outbox: None,
             handlers: Arc::default(),
             lines: Arc::default(),
         };
@@ -274,7 +262,6 @@ mod tests {
 
         let service = Service {
             listeners: Vec::new(),
-            outbox: None,
             handlers,
             lines,
         };
@@ -336,7 +323,6 @@ mod tests {
 
         let service = Service {
             listeners: Vec::new(),
-            outbox: None,
             handlers,
             lines,
         };
@@ -434,7 +420,6 @@ mod tests {
 
         let service = Service {
             listeners: Vec::new(),
-            outbox: None,
             handlers,
             lines,
         };
@@ -501,7 +486,6 @@ mod tests {
 
         let service = Service {
             listeners: Vec::new(),
-            outbox: None,
             handlers,
             lines,
         };
@@ -549,7 +533,6 @@ mod tests {
         };
         let service = Service {
             listeners: Vec::new(),
-            outbox: None,
             handlers,
             lines,
         };

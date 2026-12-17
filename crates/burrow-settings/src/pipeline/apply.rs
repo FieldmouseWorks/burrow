@@ -1,20 +1,19 @@
 //! The switch's root half (`burrow-settings APPLY pipeline-watch`, the
-//! essential `burrow-pipeline` unit): bring systemd and the flow to the
-//! level the switch holds, as it starts and at each change of it. A level
-//! that can't be read is `off` here too.
+//! essential `burrow-pipeline` unit): bring systemd to the level the switch
+//! holds, as it starts and at each change of it. A level that can't be read
+//! is `off` here too.
 //!
-//! Lowering: the flags of the layers going off go first, so no timer, path
-//! or socket can start their units again; below `train` the flow's machine
-//! pause is written and the flow given a bounded drain; then the lowest
-//! target going off is stopped, which stops every target above it and every
-//! unit that is part of one. Raising: the flags first, then the level's
-//! target, which starts the targets below it.
+//! Lowering: the activation triggers of the layers going off stop first, then
+//! their layer flags go so no timer, path or socket can start their units
+//! again; then the lowest target going off is stopped, which stops every
+//! target above it and every unit that is part of one. Raising: the flags
+//! first, then the level's target, which starts the targets below it.
 use super::{Level, Reading, read};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::io::Errno;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
@@ -31,45 +30,11 @@ pub struct Config {
     /// `ConditionPathExists` asks.
     pub run: PathBuf,
     pub systemctl: PathBuf,
-    /// The flow, on a machine that runs one.
-    #[serde(default)]
-    pub flow: Option<Flow>,
 }
 
-/// How the switch reaches the flow: by `cn flow pause --all`, as the flow's
-/// user with its environment, never by Conary's files directly.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Flow {
-    pub runuser: PathBuf,
-    pub cn: PathBuf,
-    pub user: String,
-    /// The flow's environment (`CONARY_EVENTS_CONFIG` and the rest), so `cn`
-    /// reads and writes the data directory the flow does.
-    pub env: BTreeMap<String, String>,
-    /// The flow service's `cgroup.procs`: while it lists more than conaryd,
-    /// workers are still leaving.
-    pub procs: PathBuf,
-    /// Kept while the machine pause is the switch's own, so raising the level
-    /// lifts that one and never a pause someone wrote by hand.
-    pub marker: PathBuf,
-    /// The pause/resume command's bound.
-    #[serde(default = "default_pause_seconds")]
-    pub pause_seconds: u64,
-    /// The drain's bound.
-    pub drain_seconds: u64,
-}
-
-/// What a machine pause this switch wrote says, first.
-const REASON: &str = "burrow pipeline";
 const OUTPUT_CAP: usize = 64 * 1024;
-const DEFAULT_PAUSE_SECONDS: u64 = 15;
 const SYSTEMCTL_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const SYSTEMCTL_START_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn default_pause_seconds() -> u64 {
-    DEFAULT_PAUSE_SECONDS
-}
 
 fn target(layer: Level) -> String {
     format!("pipeline-{layer}.target")
@@ -221,95 +186,6 @@ fn prepare_lower(cfg: &Config, off: &[Level], failed: &mut Vec<String>) -> Vec<S
     rest
 }
 
-fn cn(flow: &Flow, args: &[&str]) -> Command {
-    let as_user = burrow_process::as_user(&flow.runuser, &flow.user, &[]);
-    let mut command = burrow_process::prefixed(&as_user, &flow.cn);
-    command.args(args).envs(&flow.env);
-    command
-}
-
-/// Workers the flow's unit still has besides conaryd: none when it isn't
-/// running.
-fn workers(procs: &Path) -> usize {
-    std::fs::read_to_string(procs)
-        .map(|s| s.lines().count().saturating_sub(1))
-        .unwrap_or(0)
-}
-
-/// Below `train`: record durable pause intent first so an ambiguous timeout or
-/// post-pause failure still lets a later raise lift any committed pause, then
-/// invoke `cn flow pause --all` and drain up to the bound. A failed pause is
-/// said and the stop goes on: lowering never waits on the flow past its bound.
-fn pause(flow: &Flow, why: &str, drain: bool, said: &mut Vec<String>) -> Result<(), String> {
-    let reason = format!("{REASON}: {why}");
-    let already_marked = flow.marker.exists();
-    burrow_process::durable::write_public(&flow.marker, &reason)
-        .map_err(|e| format!("{}: {e}", flow.marker.display()))?;
-    let mut cmd = cn(flow, &["flow", "pause", "--all", "--reason", &reason]);
-    let out = match burrow_process::output(
-        &mut cmd,
-        None,
-        Instant::now() + Duration::from_secs(flow.pause_seconds),
-        OUTPUT_CAP,
-    ) {
-        Ok(out) => out,
-        // Timed out or otherwise ambiguous: keep flow.marker so a raise lifts
-        // any pause `cn` may have already committed.
-        Err(e) => return Err(format!("{:?}: {e}", cmd.get_program())),
-    };
-    if !out.status.success() {
-        if !already_marked {
-            let _ = remove_durable(&flow.marker);
-        }
-        return Err(format!(
-            "{:?} {}: {}",
-            cmd.get_program(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    said.push("the flow's machine pause written".into());
-    if drain {
-        let until = Instant::now() + Duration::from_secs(flow.drain_seconds);
-        while workers(&flow.procs) > 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let left = workers(&flow.procs);
-        said.push(if left == 0 {
-            "the flow drained".into()
-        } else {
-            format!("the flow still had {left} worker(s) at its bound; its stop ends them")
-        });
-    }
-    Ok(())
-}
-
-fn remove_durable(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-/// At `train` or above: lift the machine pause if this switch wrote it.
-fn resume(flow: &Flow, said: &mut Vec<String>) -> Result<(), String> {
-    if !flow.marker.exists() {
-        return Ok(());
-    }
-    run_bounded(
-        &mut cn(flow, &["flow", "resume", "--all"]),
-        Duration::from_secs(flow.pause_seconds),
-    )?;
-    remove_durable(&flow.marker).map_err(|e| format!("{}: {e}", flow.marker.display()))?;
-    said.push("the flow's machine pause lifted".into());
-    Ok(())
-}
-
 fn notify_ready() {
     let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
         return;
@@ -449,28 +325,6 @@ fn once(cfg: &Config, reading: &Reading) -> Result<String, String> {
         .filter(|l| !level.admits(*l))
         .collect();
     let rest = prepare_lower(cfg, &off, &mut failed);
-    if let Some(flow) = &cfg.flow {
-        let done = if level.admits(Level::Train) {
-            resume(flow, &mut said)
-        } else {
-            let (why, drain) = match reading {
-                Reading::Set(s) => (
-                    if s.reason.is_empty() {
-                        format!("off, set by {}", s.actor)
-                    } else {
-                        format!("off, set by {}: {}", s.actor, s.reason)
-                    },
-                    s.drain,
-                ),
-                Reading::Missing => ("off, never set".into(), true),
-                Reading::Unreadable(_) => ("off, its level unreadable".into(), true),
-            };
-            pause(flow, &why, drain, &mut said)
-        };
-        if let Err(e) = done {
-            failed.push(format!("the flow's machine pause: {e}"));
-        }
-    }
     if let Some(lowest) = off.first() {
         let mut cmd = Command::new(&cfg.systemctl);
         cmd.args(["stop", &target(*lowest)]).args(&rest);

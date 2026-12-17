@@ -237,18 +237,18 @@ mod tests {
 
         // One the schema doesn't declare fails it: the drift check's first rung.
         let mut extra = defaults();
-        extra.push(Reading::new("proj.undeclared", json!(1), Origin::Flake));
+        extra.push(Reading::new("settings.undeclared", json!(1), Origin::Flake));
         let err = Document::build(extra).unwrap_err();
         assert_eq!(
             err,
-            "proj.undeclared: not an option the settings schema declares"
+            "settings.undeclared: not an option the settings schema declares"
         );
 
         // So does one the schema declares that nothing read.
         let mut missing = defaults();
-        missing.retain(|r| r.name != "autoland.rounds");
+        missing.retain(|r| r.name != "settings.allowed");
         let err = Document::build(missing).unwrap_err();
-        assert!(err.starts_with("autoland.rounds: declared"), "{err}");
+        assert!(err.starts_with("settings.allowed: declared"), "{err}");
     }
 
     #[test]
@@ -262,75 +262,68 @@ mod tests {
         // The flake's own value, of the right kind.
         assert!(
             with(
-                "autoland.rounds",
-                Reading::new("autoland.rounds", json!(3), Origin::Flake)
+                "settings.allowed",
+                Reading::new("settings.allowed", json!(["sam/box"]), Origin::Flake)
             )
             .is_ok()
         );
         let err = with(
-            "autoland.rounds",
-            Reading::new("autoland.rounds", json!("3"), Origin::Flake),
+            "settings.allowed",
+            Reading::new("settings.allowed", json!("sam/box"), Origin::Flake),
         )
         .unwrap_err();
-        assert!(err.starts_with("autoland.rounds: \"3\" is not"), "{err}");
+        assert!(
+            err.starts_with("settings.allowed: \"sam/box\" is not"),
+            "{err}"
+        );
         // A default that isn't the schema's is drift.
         let err = with(
-            "autoland.rounds",
-            Reading::new("autoland.rounds", json!(4), Origin::Default),
+            "settings.allowed",
+            Reading::new("settings.allowed", json!(["sam/box"]), Origin::Default),
         )
         .unwrap_err();
-        assert!(err.contains("the settings schema's is 5"), "{err}");
-        // So is a derived default that isn't what its formula gives: with
-        // maxJobs 4 and pipelineSlots 1, maxJobsPerProject's is 2.
-        let err = with(
-            "proj.maxJobsPerProject",
-            Reading::new("proj.maxJobsPerProject", json!(1), Origin::Default),
-        )
-        .unwrap_err();
-        assert!(err.contains("is 1, the settings schema's is 2"), "{err}");
+        assert!(err.contains("the settings schema's is []"), "{err}");
         // A flake option can't come from a live file, nor a live one from the flake.
         assert!(
             with(
-                "autoland.rounds",
-                Reading::new("autoland.rounds", json!(3), Origin::Live)
+                "settings.allowed",
+                Reading::new("settings.allowed", json!(["sam/box"]), Origin::Live)
             )
             .is_err()
         );
         assert!(
             with(
-                "proj.roles",
-                Reading::new("proj.roles", json!({}), Origin::Flake)
+                "settings.repositoryOverrides",
+                Reading::new("settings.repositoryOverrides", json!({}), Origin::Flake)
             )
             .is_err()
         );
         // A live file that isn't there leaves the default, and says which file.
-        let r = Reading::live("proj.usageHolds", "/jobs/.usage-holds.json".into(), None);
+        let r = Reading::live(
+            "settings.repositoryOverrides",
+            "/state/settings/overlay.json".into(),
+            None,
+        );
         assert_eq!((r.origin, &r.value), (Origin::Default, &json!({})));
-        let doc = with("proj.usageHolds", r).unwrap();
-        assert!(doc.json().contains("/jobs/.usage-holds.json"));
+        let doc = with("settings.repositoryOverrides", r).unwrap();
+        assert!(doc.json().contains("/state/settings/overlay.json"));
     }
 
     #[test]
     fn the_flakes_values_say_which_it_set() {
         let tracked = json!({
-            "autoland.rounds": {"value": 3, "set": true, "default": 5},
-            "autoland.jobIdleMinutes": {"value": 20, "set": false, "default": 20},
-            "autoland.settleDelayMinutes": null,
-            "proj.maxJobs": {"value": 6, "set": true, "default": 4},
-            "proj.pipelineSlots": {"value": 1, "set": false, "default": 1},
-            "proj.maxJobsPerProject": {"value": 2, "set": true, "default": 4},
+            "authors": {"value": [], "set": false, "default": []},
+            "settings.allowed": {"value": ["sam/box"], "set": true, "default": []},
+            "github.machinery": null,
         });
         let got = flake(tracked.as_object().unwrap()).unwrap();
         let got: Vec<_> = got.iter().map(|r| (r.name.as_str(), r.origin)).collect();
         assert_eq!(
             got,
             vec![
-                ("autoland.jobIdleMinutes", Origin::Default),
-                ("autoland.rounds", Origin::Flake),
-                ("autoland.settleDelayMinutes", Origin::Default),
-                ("proj.maxJobs", Origin::Flake),
-                ("proj.maxJobsPerProject", Origin::Flake),
-                ("proj.pipelineSlots", Origin::Default),
+                ("authors", Origin::Default),
+                ("github.machinery", Origin::Default),
+                ("settings.allowed", Origin::Flake),
             ]
         );
         let changed = |name: &str, entry: Value| {
@@ -340,34 +333,20 @@ mod tests {
         };
         // A literal default the flake overrides is still the schema's.
         let err = changed(
-            "autoland.rounds",
-            json!({"value": 3, "set": true, "default": 4}),
+            "settings.allowed",
+            json!({"value": ["sam/box"], "set": true, "default": ["sam/other"]}),
         );
         assert_eq!(
             err,
-            "autoland.rounds: its module's default is 4, the settings schema's is 5"
-        );
-        // A derived default is what its formula gives from the flake's values,
-        // overridden (maxJobsPerProject) or not (pipelineSlots).
-        let err = changed(
-            "proj.maxJobsPerProject",
-            json!({"value": 2, "set": true, "default": 3}),
-        );
-        assert!(err.contains("is 3, the settings schema's is 4"), "{err}");
-        let err = changed(
-            "proj.pipelineSlots",
-            json!({"value": 1, "set": true, "default": 0}),
-        );
-        assert_eq!(
-            err,
-            "proj.pipelineSlots: its module's default is 0, the settings schema's is 1"
+            "settings.allowed: its module's default is [\"sam/other\"], the settings schema's is []"
         );
         // An entry without its module's default isn't one.
-        let err = changed("autoland.rounds", json!({"value": 3, "set": true}));
+        let err = changed(
+            "settings.allowed",
+            json!({"value": ["sam/box"], "set": true}),
+        );
         assert!(err.contains("expected"), "{err}");
-        let err = flake(json!({"autoland.nope": null}).as_object().unwrap()).unwrap_err();
+        let err = flake(json!({"settings.nope": null}).as_object().unwrap()).unwrap_err();
         assert!(err.contains("doesn't declare"), "{err}");
-        let err = flake(json!({"proj.maxJobsPerProject": null}).as_object().unwrap()).unwrap_err();
-        assert!(err.contains("derived"), "{err}");
     }
 }

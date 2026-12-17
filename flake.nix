@@ -325,7 +325,6 @@
             house-sync = alias "burrow-house" "house-sync";
           }
           // nixpkgs.lib.genAttrs [ "burrow-ledger-access" "burrow-ledger-sync" ] (alias "burrow-conary")
-          // nixpkgs.lib.genAttrs [ "burrow-engines-door" "burrow-example-plugin" ] (alias "burrow-settings")
           // {
             flaky = alias "burrow-flake-check" "flaky";
           }
