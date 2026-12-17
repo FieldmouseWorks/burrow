@@ -1,15 +1,15 @@
-# The signed-in browser, for real: Claude's MCP server drives the one browser
+# The signed-in browser, for real: the MCP server drives the one browser
 # the owner sees, a login (a cookie) outlives a restart of the browser, even
 # once there's a second profile beside the one it's in, only
 # burrow.user on the machine reaches its DevTools port and its viewer (under
 # iptables and under nftables), the viewer is open on the interface it's given
 # and speaks VNC there, the screen listens on no TCP or abstract socket, the
-# profile is the browser's alone, no other site can frame the viewer, Claude
-# gets the MCP server as soon as it has a config and loses it when the browser
-# is turned off, what the MCP server saves (even a file Claude names) lands in
-# the user's runtime dir and not the folder Claude works in, no other firewall
-# manager's accepts get past its rules, and under iptables the rules leave
-# with the module.
+# profile is the browser's alone, no other site can frame the viewer, what the
+# MCP server saves (even a file Claude names) lands in the user's runtime dir
+# and not the folder the agent works in, no other firewall manager's accepts get
+# past its rules, under iptables the rules leave with the module, autoStart is
+# off by default (keeping the guard active while browser units start on demand),
+# and stopping the browser/wm leaves no failed unit.
 #
 #   nix build .#checks.x86_64-linux.browser -L
 { self, pkgs }:
@@ -100,14 +100,21 @@ let
   '';
 
   browserMachine = extra: { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.browser self.nixosModules.anthropic extra ];
-    burrow.claude.enable = true;
+    imports = [
+      (import ./pipeline-on.nix { })
+      self.nixosModules.browser
+      extra
+    ];
     burrow.browser = {
       enable = true;
+      autoStart = true;
       viewer.interfaces = [ "eth1" ];
     };
     # eth2 is trusted, as a tailnet often is: the viewer still isn't open there.
-    virtualisation.vlans = [ 1 2 ];
+    virtualisation.vlans = [
+      1
+      2
+    ];
     networking.firewall.trustedInterfaces = [ "eth2" ];
     virtualisation.memorySize = 2048;
 
@@ -125,14 +132,36 @@ let
       group = "users";
     };
 
-    environment.systemPackages = [ pkgs.python3 pkgs.curl pkgs.jq pkgs.iproute2 pkgs.nftables ];
+    environment.systemPackages = [
+      pkgs.python3
+      pkgs.curl
+      pkgs.jq
+      pkgs.iproute2
+      pkgs.nftables
+    ];
 
     systemd.services.site = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server -b 127.0.0.1 -d ${site} 8088";
     };
   };
+  onDemandCfg =
+    (self.inputs.nixpkgs.lib.nixosSystem {
+      modules = [
+        self.nixosModules.browser
+        ../examples/machine.nix
+        { burrow.browser.enable = true; }
+      ];
+    }).config;
 in
+assert pkgs.lib.assertMsg (
+  !onDemandCfg.burrow.browser.autoStart
+  && onDemandCfg.systemd.services.burrow-browser.wantedBy == [ ]
+  && onDemandCfg.systemd.services.burrow-browser-display.wantedBy == [ ]
+  && onDemandCfg.systemd.services.burrow-browser-wm.wantedBy == [ ]
+  && onDemandCfg.systemd.services.burrow-browser-viewer.wantedBy == [ ]
+  && pkgs.lib.elem "multi-user.target" onDemandCfg.systemd.services.burrow-browser-guard.wantedBy
+) "browser: autoStart must default to false while keeping burrow-browser-guard wanted at boot";
 pkgs.testers.runNixOSTest {
   name = "browser";
 
@@ -141,8 +170,14 @@ pkgs.testers.runNixOSTest {
     # The same, with the firewall on nftables.
     nft = browserMachine { networking.nftables.enable = true; };
     client = {
-      virtualisation.vlans = [ 1 2 ];
-      environment.systemPackages = [ pkgs.python3 pkgs.curl ];
+      virtualisation.vlans = [
+        1
+        2
+      ];
+      environment.systemPackages = [
+        pkgs.python3
+        pkgs.curl
+      ];
     };
   };
 
@@ -258,19 +293,6 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("stat -c '%a %U' /var/lib/burrow-browser").strip() == "700 burrow-browser"
         machine.fail("su dev -c 'ls /var/lib/burrow-browser'")
 
-    with subtest("Claude gets the MCP server once it has a config, and only then"):
-        machine.succeed("systemctl show -p ActiveState --value burrow-claude-mcp.service | grep -qx inactive")
-        machine.fail("test -e /home/dev/.claude.json")
-        machine.succeed("su dev -c 'echo {} >/home/dev/.claude.json'")
-        machine.wait_for_unit("burrow-claude-mcp.service")
-        entry = machine.succeed("jq -c .mcpServers.browser /home/dev/.claude.json").strip()
-        assert entry == '{"type":"stdio","command":"/run/current-system/sw/bin/burrow-browser-mcp","args":[]}', entry
-        # Again, as every boot does: nothing changes.
-        before = machine.succeed("stat -c %.9Y /home/dev/.claude.json")
-        add = machine.succeed("sed -n 's/^ExecStart=//p' /etc/systemd/system/burrow-claude-mcp.service").strip()
-        machine.succeed(f"su dev -c {shlex.quote(add)}")
-        assert machine.succeed("stat -c %.9Y /home/dev/.claude.json") == before
-
     with subtest("Claude drives the browser the owner sees"):
         out = drive(machine, ["browser_navigate", {"url": "http://127.0.0.1:8088/"}])
         assert "burrow test page" in out, out
@@ -309,18 +331,19 @@ pkgs.testers.runNixOSTest {
         assert "profile-picker" not in tabs, tabs
         login_kept(machine)
 
-    with subtest("a reboot keeps both"):
+    with subtest("stopping browser, viewer, and display leaves zero failed units"):
+        machine.succeed("systemctl stop burrow-browser.service burrow-browser-viewer.service burrow-browser-display.service")
+        assert machine.succeed("systemctl --failed --no-legend").strip() == ""
+        machine.succeed("systemctl start burrow-browser.service burrow-browser-viewer.service")
+        browser_up(machine)
+        machine.wait_for_unit("burrow-browser-viewer.service")
+
+    with subtest("a reboot keeps logins"):
         machine.shutdown()
         machine.start()
         browser_up(machine)
-        machine.wait_for_unit("burrow-claude-mcp.service")
-        assert machine.succeed("jq -c .mcpServers.browser /home/dev/.claude.json").strip() == entry
         machine.wait_for_unit("user@1001.service")
         login_kept(machine)
-
-    with subtest("turned off, Claude loses the MCP server"):
-        machine.succeed("systemctl stop burrow-claude-mcp.service")
-        assert machine.succeed("jq -c .mcpServers.browser /home/dev/.claude.json").strip() == "null"
 
     with subtest("nothing listens without its rules, and the rules go with it"):
         machine.succeed("systemctl stop burrow-browser-guard")

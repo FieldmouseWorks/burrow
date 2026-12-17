@@ -42,7 +42,12 @@
 # Only github.com, over https: the App's tokens are for it, and in its env git
 # has no login for any other host.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   inherit (lib) mkOption types;
   cfg = config.burrow.github;
@@ -51,8 +56,19 @@ let
   # Who may connect to an App's socket: the whole ACL, so a user no longer in
   # `users` loses it, and root's group, whichever a system before left it in.
   access = app: [
-    "${pkgs.acl}/bin/setfacl --set ${lib.escapeShellArg (lib.concatStringsSep "," (
-      [ "u::rw" "g::---" "o::---" "m::rw" ] ++ map (u: "u:${u}:rw") app.users))} ${app.socket}"
+    "${pkgs.acl}/bin/setfacl --set ${
+      lib.escapeShellArg (
+        lib.concatStringsSep "," (
+          [
+            "u::rw"
+            "g::---"
+            "o::---"
+            "m::rw"
+          ]
+          ++ map (u: "u:${u}:rw") app.users
+        )
+      )
+    } ${app.socket}"
     "${pkgs.coreutils}/bin/chgrp root ${app.socket}"
   ];
 
@@ -100,7 +116,7 @@ let
   # gh as everyone runs it: the App's token when GH_TOKEN_SOCKET asks for
   # one, the user's own login otherwise (client.rs).
   apiGh = (import ./github/gh.nix pkgs).overrideAttrs (old: {
-    patches = (old.patches or []) ++ [ ../patches/gh-quota-responses.patch ];
+    patches = (old.patches or [ ]) ++ [ ../patches/gh-quota-responses.patch ];
     postBuild = (old.postBuild or "") + ''
       go test ./api -run '^TestBurrowQuotaResponses$'
     '';
@@ -159,9 +175,11 @@ let
   };
 
   # gh as the App whoever runs it.
-  appGh = env: pkgs.writeShellScriptBin "gh" ''
-    exec env ${lib.escapeShellArgs (lib.mapAttrsToList (k: v: "${k}=${v}") env)} ${gh}/bin/gh "$@"
-  '';
+  appGh =
+    env:
+    pkgs.writeShellScriptBin "gh" ''
+      exec env ${lib.escapeShellArgs (lib.mapAttrsToList (k: v: "${k}=${v}") env)} ${gh}/bin/gh "$@"
+    '';
 in
 {
   imports = [ (import ./common.nix inputs) ];
@@ -181,63 +199,71 @@ in
       Make each under the account that owns the repos, install it on every
       account whose repos it acts on, and put its private key in `keyFile`.
     '';
-    type = types.attrsOf (types.submodule ({ name, ... }: let socket = "/run/gh-token/${name}.sock"; in {
-      options = {
-        id = mkOption {
-          type = types.ints.positive;
-          description = "The App's ID, from its settings page.";
-        };
-        accountId = mkOption {
-          type = types.ints.positive;
-          description = "The bot account’s numeric user ID, distinct from the App ID.";
-        };
-        slug = mkOption {
-          type = types.str;
-          description = "The App's slug: GitHub shows its bot as SLUG[bot].";
-        };
-        keyFile = mkOption {
-          type = types.str;
-          description = "The App's private key (PEM), readable by root: a secret, never in the store.";
-        };
-        api = mkOption {
-          type = types.str;
-          default = "https://api.github.com";
-          description = "GitHub's REST API: another is a stand-in for github.com's, as the tests have.";
-        };
-        users = mkOption {
-          type = types.listOf types.str;
-          default = [ config.burrow.user ];
-          defaultText = lib.literalExpression "[ config.burrow.user ]";
-          description = "Who may ask for its tokens.";
-        };
-        socket = mkOption {
-          type = types.str;
-          readOnly = true;
-          default = socket;
-          description = "Where its tokens are asked for.";
-        };
-        env = mkOption {
-          type = types.attrsOf types.str;
-          readOnly = true;
-          default = appEnv socket;
-          defaultText = lib.literalMD "GH_TOKEN_SOCKET, and git's and gh's settings for it";
-          description = "The environment a process acts as the App in.";
-        };
-        envFile = mkOption {
-          type = types.str;
-          readOnly = true;
-          default = "/etc/gh-token/${name}.env";
-          description = "`env`, as a file of `export` lines for a shell to source.";
-        };
-        gh = mkOption {
-          type = types.package;
-          readOnly = true;
-          default = appGh (appEnv socket);
-          defaultText = lib.literalMD "gh in `env`";
-          description = "gh as the App, whoever runs it, with whatever token they have.";
-        };
-      };
-    }));
+    type = types.attrsOf (
+      types.submodule (
+        { name, ... }:
+        let
+          socket = "/run/gh-token/${name}.sock";
+        in
+        {
+          options = {
+            id = mkOption {
+              type = types.ints.positive;
+              description = "The App's ID, from its settings page.";
+            };
+            accountId = mkOption {
+              type = types.ints.positive;
+              description = "The bot account’s numeric user ID, distinct from the App ID.";
+            };
+            slug = mkOption {
+              type = types.str;
+              description = "The App's slug: GitHub shows its bot as SLUG[bot].";
+            };
+            keyFile = mkOption {
+              type = types.str;
+              description = "The App's private key (PEM), readable by root: a secret, never in the store.";
+            };
+            api = mkOption {
+              type = types.str;
+              default = "https://api.github.com";
+              description = "GitHub's REST API: another is a stand-in for github.com's, as the tests have.";
+            };
+            users = mkOption {
+              type = types.listOf types.str;
+              default = [ config.burrow.user ];
+              defaultText = lib.literalExpression "[ config.burrow.user ]";
+              description = "Who may ask for its tokens.";
+            };
+            socket = mkOption {
+              type = types.str;
+              readOnly = true;
+              default = socket;
+              description = "Where its tokens are asked for.";
+            };
+            env = mkOption {
+              type = types.attrsOf types.str;
+              readOnly = true;
+              default = appEnv socket;
+              defaultText = lib.literalMD "GH_TOKEN_SOCKET, and git's and gh's settings for it";
+              description = "The environment a process acts as the App in.";
+            };
+            envFile = mkOption {
+              type = types.str;
+              readOnly = true;
+              default = "/etc/gh-token/${name}.env";
+              description = "`env`, as a file of `export` lines for a shell to source.";
+            };
+            gh = mkOption {
+              type = types.package;
+              readOnly = true;
+              default = appGh (appEnv socket);
+              defaultText = lib.literalMD "gh in `env`";
+              description = "gh as the App, whoever runs it, with whatever token they have.";
+            };
+          };
+        }
+      )
+    );
   };
 
   options.burrow.github.machinery = mkOption {
@@ -246,15 +272,8 @@ in
     example = "workers";
     description = ''
       The App, one of `apps`, the machine's own jobs act as on GitHub:
-      Renovate (unless burrow.updates.renovate.app names an App of its
-      own), the ledger's sync, house-sync, notify, proj-inbox's and
-      proj-watch's own calls, the pipeline dispatcher, and the Claude jobs
-      the steward, the stall watchdog, renovate-sweep, advisory-watch,
-      firmware-check and HOST-update start.
-      null: they act as burrow.user's own gh login. HOST-update's own push
-      to the flake's origin is the user's git login either way.
-      Work the owner asks for (an issue of theirs in the inbox, a session of
-      theirs) acts as them either way.
+      the ledger's sync, notify, and builds.
+      null: they act as burrow.user's own gh login.
     '';
   };
 
@@ -262,8 +281,11 @@ in
     type = types.nullOr types.attrs;
     readOnly = true;
     internal = true;
-    default = if cfg.machinery == null || !(cfg.apps ? ${cfg.machinery}) then null
-      else cfg.apps.${cfg.machinery} // { name = cfg.machinery; };
+    default =
+      if cfg.machinery == null || !(cfg.apps ? ${cfg.machinery}) then
+        null
+      else
+        cfg.apps.${cfg.machinery} // { name = cfg.machinery; };
     description = "`machinery`'s App, with its name, for the modules that run the jobs; null for none.";
   };
 
@@ -277,16 +299,23 @@ in
   };
 
   config = lib.mkIf (cfg.apps != { } || cfg.machinery != null) {
-    assertions = [{
-      assertion = cfg.machinery == null || cfg.apps ? ${cfg.machinery};
-      message = "burrow.github.machinery is ${toString cfg.machinery}, which isn't one of burrow.github.apps.";
-    }];
+    assertions = [
+      {
+        assertion = cfg.machinery == null || cfg.apps ? ${cfg.machinery};
+        message = "burrow.github.machinery is ${toString cfg.machinery}, which isn't one of burrow.github.apps.";
+      }
+    ];
     burrow.tools.gh = gh;
     burrow.tools.git-lfs = gitLfs;
     burrow.tools.gh-token = package;
-    environment.etc = lib.mapAttrs' (name: app: lib.nameValuePair "gh-token/${name}.env" {
-      text = lib.concatStrings (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") app.env);
-    }) cfg.apps;
+    environment.etc = lib.mapAttrs' (
+      name: app:
+      lib.nameValuePair "gh-token/${name}.env" {
+        text = lib.concatStrings (
+          lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") app.env
+        );
+      }
+    ) cfg.apps;
 
     users.users.gh-token = {
       isSystemUser = true;
@@ -295,80 +324,93 @@ in
     users.groups.gh-token = { };
     systemd.tmpfiles.rules = [ "d ${cfg.quotaDir} 0755 gh-token gh-token -" ];
 
-    systemd.sockets = lib.mapAttrs' (name: app: lib.nameValuePair "gh-token-${name}" {
-      burrow.pipeline.layer = "essential";
-      description = "Tokens of the GitHub App ${app.slug}";
-      wantedBy = [ "sockets.target" ];
-      listenStreams = [ app.socket ];
-      socketConfig = {
-        Accept = true;
-        # Nobody's but root's until its users' ACL is set, before it's ready.
-        SocketMode = "0600";
-        DirectoryMode = "0755";
-        ExecStartPost = access app;
-      };
-      # Never up without its access unit, whatever stopped or failed that: a
-      # system without the unit stops only an active one, and that stop is
-      # what hands the socket over to that system's own.
-      bindsTo = [ "gh-token-${name}-access.service" ];
-    }) cfg.apps;
+    systemd.sockets = lib.mapAttrs' (
+      name: app:
+      lib.nameValuePair "gh-token-${name}" {
+        burrow.pipeline.layer = "essential";
+        description = "Tokens of the GitHub App ${app.slug}";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ app.socket ];
+        socketConfig = {
+          Accept = true;
+          # Nobody's but root's until its users' ACL is set, before it's ready.
+          SocketMode = "0600";
+          DirectoryMode = "0755";
+          ExecStartPost = access app;
+        };
+        # Never up without its access unit, whatever stopped or failed that: a
+        # system without the unit stops only an active one, and that stop is
+        # what hands the socket over to that system's own.
+        bindsTo = [ "gh-token-${name}-access.service" ];
+      }
+    ) cfg.apps;
 
-    systemd.services = lib.mapAttrs' (name: app: lib.nameValuePair "gh-token-${name}-access" {
-      burrow.pipeline.layer = "essential";
-      description = "Who may ask for the GitHub App ${app.slug}'s tokens";
-      # Pulled in by the switch itself: starting a socket that's already
-      # running starts nothing with it.
-      wantedBy = [ "multi-user.target" ];
-      requires = [ "gh-token-${name}.socket" ];
-      partOf = [ "gh-token-${name}.socket" ];
-      after = [ "gh-token-${name}.socket" ];
-      # A reload, never a stop: stopping this stops the socket.
-      reloadIfChanged = true;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = access app;
-        ExecReload = access app;
-      };
-    }) cfg.apps // lib.mapAttrs' (name: app: lib.nameValuePair "gh-token-${name}@" {
-      burrow.pipeline.layer = "essential";
-      description = "A token of the GitHub App ${app.slug}, for one who asked";
-      # One asker's answer: a failed one (the asker hung up, or GitHub said
-      # ask later, which it's told) is gone with its log kept, not left for a
-      # switch that happens to be running to count as its own failure.
-      environment = {
-        GH_TOKEN_APP_NAME = name;
-        GH_TOKEN_QUOTA_DIR = cfg.quotaDir;
-      } // lib.optionalAttrs (lib.hasAttrByPath [ "burrow" "events" "kickPort" ] config) {
-        GH_TOKEN_QUOTA_KICK = "http://127.0.0.1:${toString config.burrow.events.kickPort}/kick/proj-watch";
-      };
-      unitConfig.CollectMode = "inactive-or-failed";
-      # One answer per connection, and the next is already the new system's. A
-      # restart would close the socket for as long as the switch runs, and all
-      # who ask meanwhile, a unit the switch left running too, get refused.
-      restartIfChanged = false;
-      serviceConfig = {
-        ExecStart = "${package}/bin/gh-token answer --api ${lib.escapeShellArg app.api} --app-id ${toString app.id} --key %d/key --cache %t/gh-token-cache/${name}";
-        StandardInput = "socket";
-        StandardOutput = "socket";
-        StandardError = "journal";
-        User = "gh-token";
-        Group = "gh-token";
-        LoadCredential = [ "key:${app.keyFile}" ];
-        ReadWritePaths = [ cfg.quotaDir ];
-        # Tokens kept between answers, in memory only, for this user only.
-        RuntimeDirectory = "gh-token-cache/${name}";
-        RuntimeDirectoryMode = "0700";
-        RuntimeDirectoryPreserve = true;
-        # An asker that never finishes its request.
-        RuntimeMaxSec = "2min";
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
-      };
-    }) cfg.apps;
+    systemd.services =
+      lib.mapAttrs' (
+        name: app:
+        lib.nameValuePair "gh-token-${name}-access" {
+          burrow.pipeline.layer = "essential";
+          description = "Who may ask for the GitHub App ${app.slug}'s tokens";
+          # Pulled in by the switch itself: starting a socket that's already
+          # running starts nothing with it.
+          wantedBy = [ "multi-user.target" ];
+          requires = [ "gh-token-${name}.socket" ];
+          partOf = [ "gh-token-${name}.socket" ];
+          after = [ "gh-token-${name}.socket" ];
+          # A reload, never a stop: stopping this stops the socket.
+          reloadIfChanged = true;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = access app;
+            ExecReload = access app;
+          };
+        }
+      ) cfg.apps
+      // lib.mapAttrs' (
+        name: app:
+        lib.nameValuePair "gh-token-${name}@" {
+          burrow.pipeline.layer = "essential";
+          description = "A token of the GitHub App ${app.slug}, for one who asked";
+          # One asker's answer: a failed one (the asker hung up, or GitHub said
+          # ask later, which it's told) is gone with its log kept, not left for a
+          # switch that happens to be running to count as its own failure.
+          environment = {
+            GH_TOKEN_APP_NAME = name;
+            GH_TOKEN_QUOTA_DIR = cfg.quotaDir;
+          };
+          unitConfig.CollectMode = "inactive-or-failed";
+          # One answer per connection, and the next is already the new system's. A
+          # restart would close the socket for as long as the switch runs, and all
+          # who ask meanwhile, a unit the switch left running too, get refused.
+          restartIfChanged = false;
+          serviceConfig = {
+            ExecStart = "${package}/bin/gh-token answer --api ${lib.escapeShellArg app.api} --app-id ${toString app.id} --key %d/key --cache %t/gh-token-cache/${name}";
+            StandardInput = "socket";
+            StandardOutput = "socket";
+            StandardError = "journal";
+            User = "gh-token";
+            Group = "gh-token";
+            LoadCredential = [ "key:${app.keyFile}" ];
+            ReadWritePaths = [ cfg.quotaDir ];
+            # Tokens kept between answers, in memory only, for this user only.
+            RuntimeDirectory = "gh-token-cache/${name}";
+            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = true;
+            # An asker that never finishes its request.
+            RuntimeMaxSec = "2min";
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            PrivateDevices = true;
+            RestrictAddressFamilies = [
+              "AF_INET"
+              "AF_INET6"
+              "AF_UNIX"
+            ];
+          };
+        }
+      ) cfg.apps;
   };
 }

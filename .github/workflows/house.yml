@@ -20,7 +20,5 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/house
         with:
-          rust-first-allow: |
-            modules/autoland/lock_wait.py # Renovate's lock-file wait stays Python until burrow#1309 ports it
           file-size-allow: |
             .github/workflows/flake-check.yml # one reusable workflow that callers pin by path

@@ -157,8 +157,7 @@ pub fn renovate_claims(head: &str, body: &str) -> bool {
     head.starts_with(RENOVATE_PREFIX) && !body.lines().any(|l| l.starts_with(RENOVATE_MARK))
 }
 
-/// The mention that calls Codex's GitHub connector, the start of the
-/// steward's own ask (burrow-fix's `review_ask::ASK`, which a test holds this to).
+/// The mention that calls Codex's GitHub connector.
 pub const MENTION: &str = "@codex";
 
 /// Whether a PR's title or body writes the connector's mention, as GitHub

@@ -3,23 +3,35 @@
 # the Robot credentials (crates/burrow-ops). Cancelling and reinstalling are left
 # out on purpose, and the guard (crates/burrow-engine-anthropic/src/guard.rs) asks before a raw call to them.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.robot;
 
   # What crates/burrow-ops's robot module reads (its Config), and the command with it
   # built in. sudo, for a credentials file only root may read, is the
   # caller's own.
-  robotConfig = pkgs.writeText "robot.json" (builtins.toJSON {
-    inherit (cfg) serverIp credentialsFile;
-  });
-  robot = pkgs.runCommand "robot" {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = "robot";
-  } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ops}/bin/burrow-robot \
-      $out/bin/robot --add-flags ${robotConfig}
-  '';
+  robotConfig = pkgs.writeText "robot.json" (
+    builtins.toJSON {
+      inherit (cfg) serverIp credentialsFile;
+    }
+  );
+  robot =
+    pkgs.runCommand "robot"
+      {
+        nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+        meta.mainProgram = "robot";
+      }
+      ''
+        makeBinaryWrapper ${
+          inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ops
+        }/bin/burrow-robot \
+          $out/bin/robot --add-flags ${robotConfig}
+      '';
 in
 {
   imports = [ (import ./common.nix inputs) ];
@@ -47,13 +59,5 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ robot ];
     burrow.tools.robot = robot;
-
-    burrow.claude.referenceMd = lib.mkOrder 1300 ''
-      ## When ${config.networking.hostName} is in trouble
-
-      `robot status | rescue on | rescue off | reset [sw|hw|power] | wol` drives
-      Hetzner's out-of-band controls. It works from any machine with the Robot
-      credentials, which is the way back in when ${config.networking.hostName} itself is down.
-    '';
   };
 }

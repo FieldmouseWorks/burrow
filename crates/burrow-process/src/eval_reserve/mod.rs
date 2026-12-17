@@ -1174,7 +1174,7 @@ Groups:\t100 997 998
             .open(&lock_path)
             .unwrap();
         burrow_test::permissions(&lock_path, 0o600);
-        lock.try_lock().unwrap();
+        lock.lock().unwrap();
 
         let p1 = Pool::in_dir(dir.path().to_path_buf(), "k1".into());
         let p2 = Pool::in_dir(dir.path().to_path_buf(), "k2".into());
@@ -1972,7 +1972,7 @@ Groups:\t100 997 998
                 .write(true)
                 .open(&lock_path)
                 .unwrap();
-            lock.try_lock().unwrap();
+            lock.lock().unwrap();
 
             let room = Arc::new(Mutex::new(30 * G));
             let sampled_before_unlock = Arc::new(AtomicBool::new(false));

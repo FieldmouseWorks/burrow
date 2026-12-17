@@ -1,5 +1,5 @@
 //! The docs the crates' tests read, listed in
-//! modules/autoland/baseline-docs.json and carried into their source by
+//! docs/baseline-docs.json and carried into their source by
 //! flake.nix: the canon (docs/CANON.md, whose crate map burrow-house holds
 //! every crate to), the settings reference, and the docs they link. A change
 //! to one must run those tests, so none of them may take burrow's docs lane,
@@ -21,7 +21,7 @@ const ROOT: &str = "docs/CANON.md";
 /// The bundle as the list has it: each entry a file or a directory, from the
 /// repo's root.
 fn bundle() -> Vec<String> {
-    let list = read(&repo_file("modules/autoland/baseline-docs.json"));
+    let list = read(&repo_file("docs/baseline-docs.json"));
     serde_json::from_str(&list).unwrap_or_else(|e| panic!("baseline-docs.json: {e}"))
 }
 

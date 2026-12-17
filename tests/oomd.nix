@@ -19,8 +19,14 @@ let
         time.sleep(1)
   '';
   machine = oomd: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ops ];
-    burrow.ops = { enable = true; inherit oomd; };
+    imports = [
+      (import ./pipeline-on.nix { })
+      self.nixosModules.ops
+    ];
+    burrow.ops = {
+      enable = true;
+      inherit oomd;
+    };
     services.openssh.enable = true;
     virtualisation.memorySize = 1024;
     virtualisation.diskSize = 2048;
@@ -69,6 +75,11 @@ pkgs.testers.runNixOSTest {
         assert "/system.slice" in pressure and not pressure & {"/", "/user.slice"}, pressure
         assert monitored(control, "Swap Monitored CGroups") == set()
         assert monitored(control, "Memory Pressure Monitored CGroups") == set()
+
+    with subtest("zram-setup and user app.slice opt out of pressure monitoring"):
+        guarded.succeed("systemctl show -p ManagedOOMMemoryPressure 'system-systemd\\x2dzram\\x2dsetup.slice' | grep -qx ManagedOOMMemoryPressure=auto")
+        guarded.succeed("grep -qxF ManagedOOMMemoryPressure=auto /etc/systemd/user/app.slice.d/50-burrow-oomd.conf")
+        guarded.fail("test -e /etc/systemd/user/claude.slice.d")
 
     with subtest("the ways in are never picked"):
         for unit in ("sshd", "sshd@probe"):

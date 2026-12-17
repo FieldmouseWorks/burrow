@@ -1,7 +1,7 @@
 # Pinned Conary package binaries (burrow#1612): every executable burrow's
 # systemd units and wrappers invoke from `burrow.ledger.package` (`cn`,
-# `conaryd`, `conary-mcp`) must actually exist in the pinned `conary` package
-# and be declared in its `passthru.binaries`.
+# `conaryd`) must actually exist in the pinned `conary` package and be
+# declared in its `passthru.binaries`.
 {
   self,
   pkgs,
@@ -21,7 +21,7 @@ let
         mkdir -p "$out/bin"
         cat > "$out/bin/cn" <<'EOF'
         #!${pkgs.runtimeShell}
-        case "$1 $2" in "policy "*|"flow settings") exit 0;; esac
+        [ "$1" = policy ] && exit 0
         exit 1
         EOF
         chmod +x "$out/bin/cn"
@@ -34,19 +34,11 @@ let
           burrow.ledger = {
             package = lib.mkOverride 60 sentinel;
             daemon = true;
-            door.enable = true;
-            controllerUser = "conary-flow";
             gateReuse = {
               enable = true;
               repos = [ "sam/homelab" ];
             };
           };
-          burrow.autoland = {
-            shadow = [ "sam/homelab" ];
-            repos."sam/homelab".trainNegative = "negative";
-          };
-          burrow.landing.conaryd = [ "sam/homelab" ];
-          burrow.updates.trustTrainChecks = true;
         }
         extra
       ];
@@ -99,20 +91,12 @@ let
       raw = {
         services = lib.mapAttrs pickUnit m.systemd.services;
         userServices = lib.mapAttrs pickUnit m.systemd.user.services;
-        flowCn = m.burrow.pipeline.flow.cn or null;
-        mcpCommand = m.burrow.mcpServers.conary.command or null;
         systemPackagesHasLedgerPkg = lib.any (
           p: p.outPath == sentinel.outPath
         ) m.environment.systemPackages;
       };
     in
     pkgs.writeText "conary-units.json" (builtins.unsafeDiscardStringContext (builtins.toJSON raw));
-  flowKickConfig = lib.last (
-    lib.splitString " " good.systemd.services.conary-flow-kick.serviceConfig.ExecStart
-  );
-  doorConfig = lib.last (
-    lib.splitString " " good.systemd.services.burrow-ledger-door.serviceConfig.ExecStart
-  );
   moduleSources = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.fileFilter (f: f.hasExt "nix") ../modules;
@@ -140,11 +124,7 @@ pkgs.runCommand "ledger-package-binaries-check" { nativeBuildInputs = [ pkgs.jq 
     local units_json=$1
     {
       grep -hoE "$sentinel_re/bin/[A-Za-z0-9._-]+" "$units_json" \
-        ${good.burrow.landing.eventsTemplate} \
-        ${good.burrow.ledger.writer}/bin/burrow-ledger-cn \
-        ${flowKickConfig} \
-        ${doorConfig} | sed 's|.*/bin/||'
-      jq -r '.mcpCommand // empty' "$units_json" | xargs -r basename
+        ${good.burrow.ledger.writer}/bin/burrow-ledger-cn | sed 's|.*/bin/||'
       grep -rhoE '\$\{ledger\.package\}/bin/[A-Za-z0-9._-]+' ${moduleSources}/modules | sed 's|.*/bin/||'
       grep -rhoE '\$\{cfg\.package\}/bin/[A-Za-z0-9._-]+' ${moduleSources}/modules/ledger.nix ${moduleSources}/modules/ledger | sed 's|.*/bin/||'
     } | LC_ALL=C sort -u
@@ -157,7 +137,7 @@ pkgs.runCommand "ledger-package-binaries-check" { nativeBuildInputs = [ pkgs.jq 
     [ -n "$found" ] || { echo "discovered no Conary binaries" >&2; return 1; }
     jq -e '.systemPackagesHasLedgerPkg == true' "$units_json" >/dev/null \
       || { echo "environment.systemPackages omits burrow.ledger.package" >&2; return 1; }
-    for req in cn conaryd conary-mcp; do
+    for req in cn conaryd; do
       printf '%s\n' "$found" | grep -qxF "$req" \
         || { echo "expected to discover $req among unit binaries ($found)" >&2; return 1; }
     done

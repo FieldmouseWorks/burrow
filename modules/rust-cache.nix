@@ -21,7 +21,12 @@
 # sccache itself and the cache. burrow.user has one, and so do `users`;
 # anyone else's builds go uncached.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.rustCache;
   inherit (lib) mkOption types;
@@ -34,32 +39,39 @@ let
   # dir miss everything; the second patch leaves those two out, as sccache
   # already leaves out --out-dir.
   # Only the local disk cache is used, so none of the cloud backends either.
-  sccache = inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.sccache.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [
-      ./rust-cache/sccache-storage-only.patch
-      ./rust-cache/sccache-target-dir-key.patch
-    ];
-    cargoBuildNoDefaultFeatures = true;
-  });
+  sccache =
+    inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.sccache.overrideAttrs
+      (old: {
+        patches = (old.patches or [ ]) ++ [
+          ./rust-cache/sccache-storage-only.patch
+          ./rust-cache/sccache-target-dir-key.patch
+        ];
+        cargoBuildNoDefaultFeatures = true;
+      });
   # No config file: the environment below is all of it, for the daemon and
   # the builds alike, whatever a user keeps in ~/.config/sccache.
   conf = pkgs.writeText "sccache.conf" "";
 
   rustcWrapper = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-rustc-wrapper;
   # What the wrapper reads (crates/burrow-rustc-wrapper).
-  wrapperConfig = pkgs.writeText "rustc-wrapper.json" (builtins.toJSON {
-    root = cfg.dir;
-    conf = "${conf}";
-    sccache = lib.getExe sccache;
-    id = "${pkgs.coreutils}/bin/id";
-  });
-  wrapper = pkgs.runCommand "rustc-wrapper" {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = "rustc-wrapper";
-  } ''
-    makeBinaryWrapper ${rustcWrapper}/bin/burrow-rustc-wrapper $out/bin/rustc-wrapper \
-      --add-flags ${wrapperConfig}
-  '';
+  wrapperConfig = pkgs.writeText "rustc-wrapper.json" (
+    builtins.toJSON {
+      root = cfg.dir;
+      conf = "${conf}";
+      sccache = lib.getExe sccache;
+      id = "${pkgs.coreutils}/bin/id";
+    }
+  );
+  wrapper =
+    pkgs.runCommand "rustc-wrapper"
+      {
+        nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+        meta.mainProgram = "rustc-wrapper";
+      }
+      ''
+        makeBinaryWrapper ${rustcWrapper}/bin/burrow-rustc-wrapper $out/bin/rustc-wrapper \
+          --add-flags ${wrapperConfig}
+      '';
   # What RUSTC_WRAPPER names. A process keeps the environment it started
   # with, and a CI runner or long-lived session outlives many switches.
   # Naming the wrapper itself would leave it on the one it started with, and
@@ -150,70 +162,70 @@ in
     # DIR/USER is root's, so only root decides where its socket link points:
     # into the daemon's runtime directory, which exists only while the daemon
     # runs. The cache, and what the link points at, are the user's alone.
-    systemd.tmpfiles.rules = [ "d ${cfg.dir} 0755 root root -" ]
-      ++ lib.concatMap (u: let g = config.users.users.${u}.group; in [
+    systemd.tmpfiles.rules = [
+      "d ${cfg.dir} 0755 root root -"
+    ]
+    ++ lib.concatMap (
+      u:
+      let
+        g = config.users.users.${u}.group;
+      in
+      [
         "d ${cfg.dir}/${u} 0711 root root -"
         "d ${cfg.dir}/${u}/cache 0700 ${u} ${g} -"
         "L+ ${cfg.dir}/${u}/sccache.sock - - - - /run/rust-cache-${u}/sccache.sock"
-      ]) users;
+      ]
+    ) users;
 
-    systemd.services = lib.listToAttrs (map (u: let
-      cache = "${cfg.dir}/${u}/cache";
-      run = "/run/rust-cache-${u}";
-    in lib.nameValuePair "rust-cache-${u}" {
-      burrow.pipeline.layer = "essential";
-      description = "The compile cache of ${u}'s Rust builds";
-      wantedBy = [ "multi-user.target" ];
-      environment = {
-        SCCACHE_CONF = "${conf}";
-        SCCACHE_DIR = cache;
-        SCCACHE_CACHE_SIZE = cfg.size;
-        SCCACHE_SERVER_UDS = "${run}/sccache.sock";
-        SCCACHE_START_SERVER = "1";
-        SCCACHE_NO_DAEMON = "1";
-        SCCACHE_IDLE_TIMEOUT = "0";
-        # A build hands the daemon each compiled crate in one message, and
-        # sccache drops anything over 8 MiB (its default) without a word, so a
-        # big dependency would never come out of the cache.
-        SCCACHE_MAX_FRAME_LENGTH = toString (1024 * 1024 * 1024);
-      };
-      # A client can ask the daemon for any key, and a key can name a path
-      # outside the cache, so the daemon reaches nothing else: a chroot
-      # holding only sccache, its config and the cache.
-      confinement = {
-        enable = true;
-        binSh = null;
-        packages = [ conf ];
-      };
-      serviceConfig = {
-        User = u;
-        ExecStart = lib.getExe sccache;
-        Restart = "always";
-        RestartSec = 1;
-        # systemd removes it, and the socket with it, when the daemon stops,
-        # so a build compiles without the cache at once rather than trying a
-        # socket nobody is behind.
-        RuntimeDirectory = [ "rust-cache-${u}" ];
-        RuntimeDirectoryMode = "0700";
-        BindPaths = [ cache ];
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        NoNewPrivileges = true;
-      };
-    }) users);
-
-    burrow.claude.referenceMd = lib.mkOrder 1410 ''
-      ## Rust builds
-
-      cargo runs rustc through sccache here (`RUSTC_WRAPPER`), and so does the
-      cc crate the C its build scripts compile, with a cache of each user's
-      own in ${cfg.dir}/USER that the user's daemon, rust-cache-USER, keeps:
-      a fresh worktree's build takes every dependency that user compiled
-      before from it. The compile itself still runs in the
-      build. Whatever keeps the cache from working compiles without it, so a
-      failed build failed in rustc; to rule the cache out anyway, build with
-      `RUSTC_WRAPPER=` once. Never point sccache at a TCP port (its default):
-      any local user could compile, and so run code, through it.
-    '';
+    systemd.services = lib.listToAttrs (
+      map (
+        u:
+        let
+          cache = "${cfg.dir}/${u}/cache";
+          run = "/run/rust-cache-${u}";
+        in
+        lib.nameValuePair "rust-cache-${u}" {
+          burrow.pipeline.layer = "essential";
+          description = "The compile cache of ${u}'s Rust builds";
+          wantedBy = [ "multi-user.target" ];
+          environment = {
+            SCCACHE_CONF = "${conf}";
+            SCCACHE_DIR = cache;
+            SCCACHE_CACHE_SIZE = cfg.size;
+            SCCACHE_SERVER_UDS = "${run}/sccache.sock";
+            SCCACHE_START_SERVER = "1";
+            SCCACHE_NO_DAEMON = "1";
+            SCCACHE_IDLE_TIMEOUT = "0";
+            # A build hands the daemon each compiled crate in one message, and
+            # sccache drops anything over 8 MiB (its default) without a word, so a
+            # big dependency would never come out of the cache.
+            SCCACHE_MAX_FRAME_LENGTH = toString (1024 * 1024 * 1024);
+          };
+          # A client can ask the daemon for any key, and a key can name a path
+          # outside the cache, so the daemon reaches nothing else: a chroot
+          # holding only sccache, its config and the cache.
+          confinement = {
+            enable = true;
+            binSh = null;
+            packages = [ conf ];
+          };
+          serviceConfig = {
+            User = u;
+            ExecStart = lib.getExe sccache;
+            Restart = "always";
+            RestartSec = 1;
+            # systemd removes it, and the socket with it, when the daemon stops,
+            # so a build compiles without the cache at once rather than trying a
+            # socket nobody is behind.
+            RuntimeDirectory = [ "rust-cache-${u}" ];
+            RuntimeDirectoryMode = "0700";
+            BindPaths = [ cache ];
+            PrivateNetwork = true;
+            RestrictAddressFamilies = [ "AF_UNIX" ];
+            NoNewPrivileges = true;
+          };
+        }
+      ) users
+    );
   };
 }

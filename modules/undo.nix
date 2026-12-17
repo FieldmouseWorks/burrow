@@ -5,7 +5,12 @@
 # Rolling snapshots (sanoid or similar) are yours to set up; they're what makes
 # undo reach back further than the last guarded command.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.undo;
   zfs = config.boot.zfs.package;
@@ -42,7 +47,11 @@ in
       burrow.pipeline.layer = "essential";
       description = "Drop guard-hook snapshots older than ${toString cfg.keepDays} days";
       serviceConfig.Type = "oneshot";
-      path = [ zfs pkgs.gawk pkgs.coreutils ];
+      path = [
+        zfs
+        pkgs.gawk
+        pkgs.coreutils
+      ];
       script = ''
         cutoff=$(( $(date +%s) - ${toString cfg.keepDays} * 86400 ))
         zfs list -H -p -t snapshot -o name,creation -r ${lib.escapeShellArgs cfg.datasets} \
@@ -76,15 +85,5 @@ in
         zfs allow -u ${config.burrow.user} snapshot,mount ${ds}
       '') cfg.datasets;
     };
-
-    burrow.claude.referenceMd = lib.mkOrder 1100 ''
-      ## Undo
-
-      - Files: anything that deletes or rewrites files in
-        ${lib.concatStringsSep " or " cfg.datasets} gets a ZFS snapshot first
-        (`zfs list -t snapshot | grep @pre-`), kept ${toString cfg.keepDays} days.${lib.optionalString (cfg.notes != "") "\n  ${cfg.notes}"}
-        Restore by copying out of the dataset's `.zfs/snapshot/<name>/`.
-      - System: generations, as above.
-    '';
   };
 }

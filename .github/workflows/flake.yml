@@ -1,10 +1,7 @@
 # burrow's own gate, through the same shared workflow every project calls
 # (flake-check.yml), taken from this checkout so PRs and pushes to `main` run
 # the gate directly in `check` without merge-train routing.
-# No call skips a check (build-skip). The agents test, which boots microVMs no
-# hosted runner can, isn't a check but a proof
-# (flake.nix, legacyPackages.SYSTEM.proofs.agents), which the machine builds on
-# demand.
+# No call skips a check (`build-skip`).
 name: flake
 on:
   # A PR retargeted onto another branch runs from flake-retarget.yml.
@@ -45,7 +42,7 @@ jobs:
       # builds or tests reads them but the guidance check, which reads
       # every Markdown file and holds AGENTS.md's house blocks to house/
       # (crates/burrow-guidance), so the lane builds it. The docs the
-      # crates' tests read (modules/autoland/baseline-docs.json: the canon,
+      # crates' tests read (docs/baseline-docs.json: the canon,
       # whose crate map burrow-house holds every crate to, the settings
       # reference, and the docs they link) aren't on it, nor house/,
       # templates/ or lib/. crates/burrow-flake-check's baseline_docs holds
@@ -53,7 +50,7 @@ jobs:
       docs-paths: >-
         README.md AGENTS.md CLAUDE.md docs/**
         !docs/CANON.md !docs/house-style.md !docs/settings.md
-        !docs/settings-reference.md !docs/front-door.md
+        !docs/settings-reference.md
       docs-checks: guidance
       # A check that fails gets one more try, and one that then passes is
       # filed as a `flaky:` issue (docs/CANON.md#flaky-tests), with issues: write.

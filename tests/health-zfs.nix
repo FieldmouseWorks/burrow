@@ -12,19 +12,44 @@ let
   inherit (pkgs) lib;
   base = self.nixosConfigurations.example;
   pools = base.extendModules {
-    modules = [{
-      fileSystems."/srv" = { device = "tank/srv"; fsType = "zfs"; };
-      # tank is needed for /srv, whatever its noauto mount says.
-      fileSystems."/tank/archive" = { device = "tank/archive"; fsType = "zfs"; options = [ "noauto" ]; };
-      fileSystems."/backup" = { device = "backup/data"; fsType = "zfs"; options = [ "noauto" ]; };
-      boot.zfs.extraPools = [ "12345" "rpool" ];
-    }];
+    modules = [
+      {
+        fileSystems."/srv" = {
+          device = "tank/srv";
+          fsType = "zfs";
+        };
+        # tank is needed for /srv, whatever its noauto mount says.
+        fileSystems."/tank/archive" = {
+          device = "tank/archive";
+          fsType = "zfs";
+          options = [ "noauto" ];
+        };
+        fileSystems."/backup" = {
+          device = "backup/data";
+          fsType = "zfs";
+          options = [ "noauto" ];
+        };
+        boot.zfs.extraPools = [
+          "12345"
+          "rpool"
+        ];
+      }
+    ];
   };
   noPools = base.extendModules {
-    modules = [{
-      fileSystems."/" = lib.mkForce { device = "/dev/sda1"; fsType = "ext4"; };
-      fileSystems."/backup" = { device = "backup/data"; fsType = "zfs"; options = [ "noauto" ]; };
-    }];
+    modules = [
+      {
+        fileSystems."/" = lib.mkForce {
+          device = "/dev/sda1";
+          fsType = "ext4";
+        };
+        fileSystems."/backup" = {
+          device = "backup/data";
+          fsType = "zfs";
+          options = [ "noauto" ];
+        };
+      }
+    ];
   };
 
   # zpool, as far as the check can tell: the pools in $POOLS, a line each of
@@ -48,11 +73,17 @@ let
     [ "''${ZPOOL_FAIL:-}" != "$1" ]
   '';
   check = pkgs.writeShellScript "health-zfs" ''
-    export PATH=${lib.makeBinPath [ zpool pkgs.coreutils pkgs.gnugrep ]}
-    ${pools.config.burrow.updates.health.zfs}
+    export PATH=${
+      lib.makeBinPath [
+        zpool
+        pkgs.coreutils
+        pkgs.gnugrep
+      ]
+    }
+    ${pools.config.burrow.health.checks.zfs}
   '';
 in
-assert noPools.config.boot.zfs.enabled && !(noPools.config.burrow.updates.health ? zfs);
+assert noPools.config.boot.zfs.enabled && !(noPools.config.burrow.health.checks ? zfs);
 pkgs.runCommand "health-zfs-check" { } ''
   export POOLS=$PWD/pools
   # The check, on these pools: pass or fail, as expected.

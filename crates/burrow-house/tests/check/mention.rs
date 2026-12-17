@@ -89,12 +89,3 @@ fn edited() {
         ]
     );
 }
-
-// The mention is the one the steward's own ask starts with: if the ask
-// changes, so does what this looks for.
-#[test]
-fn the_asks_own() {
-    use burrow_house::rules::{MENTION, mentions};
-    assert!(burrow_fix::review_ask::ASK.starts_with(MENTION));
-    assert!(mentions(burrow_fix::review_ask::ASK));
-}

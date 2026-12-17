@@ -11,31 +11,59 @@
 # repository back, checks the newest backup holds everything its snapshot
 # had, and restores a few paths to compare byte for byte (crates/burrow-backup).
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.backup;
   inherit (config.burrow) prefix tools;
   name = "${prefix}-backup";
 
   # HOST-backup (crates/burrow-backup), with its config built in.
-  backupConfig = pkgs.writeText "${name}.json" (builtins.toJSON {
-    inherit name;
-    host = config.networking.hostName;
-    state = "${config.burrow.stateDir}/backup";
-    inherit (cfg) repository passwordFile rcloneConfigFile snapshots datasets drill keep verifyDays packSize staleAfter commandTimeoutSecs transferTimeoutSecs;
-    # A failure goes to a Claude job only at the pipeline's `jobs` level.
-    pipeline = config.burrow.pipeline.file;
-    excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
-    scratch = config.burrow.scratchDir;
-    proj = if tools ? proj then "${tools.proj}/bin/proj" else null;
-    project = baseNameOf config.burrow.flake;
-    inherit (config.burrow) owner user;
-    notify = "${tools.notify}/bin/${prefix}-notify";
-    sudo = "${config.security.wrapperDir}/sudo";
-    # What it runs by name, and what those run: restic's rclone, mount's
-    # mount.zfs.
-    path = lib.makeBinPath (with pkgs; [ restic rclone util-linux config.boot.zfs.package ]);
-  });
+  backupConfig = pkgs.writeText "${name}.json" (
+    builtins.toJSON {
+      inherit name;
+      host = config.networking.hostName;
+      state = "${config.burrow.stateDir}/backup";
+      inherit (cfg)
+        repository
+        passwordFile
+        rcloneConfigFile
+        snapshots
+        datasets
+        drill
+        keep
+        verifyDays
+        packSize
+        staleAfter
+        commandTimeoutSecs
+        transferTimeoutSecs
+        ;
+      # A failure goes to a Claude job only at the pipeline's `jobs` level.
+      pipeline = config.burrow.pipeline.file;
+      excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
+      scratch = config.burrow.scratchDir;
+      proj = null;
+      project = baseNameOf config.burrow.flake;
+      inherit (config.burrow) owner user;
+      notify = "${tools.notify}/bin/${prefix}-notify";
+      sudo = "${config.security.wrapperDir}/sudo";
+      # What it runs by name, and what those run: restic's rclone, mount's
+      # mount.zfs.
+      path = lib.makeBinPath (
+        with pkgs;
+        [
+          restic
+          rclone
+          util-linux
+          config.boot.zfs.package
+        ]
+      );
+    }
+  );
 
   # Full daily pass budget: 7 transfer-timeout commands (backup, forget --prune,
   # up to 2 check --read-data-subset runs [today + 1 prior damaged share], drill
@@ -43,22 +71,32 @@ let
   # budgets (unlock, cat config, init, drill latest, pre/post probe
   # snapshots/forget, 3 ls listings, ZFS/notify overhead).
   effectiveTimeoutStartSec =
-    if cfg.timeoutStartSec != null then cfg.timeoutStartSec
-    else "${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s";
+    if cfg.timeoutStartSec != null then
+      cfg.timeoutStartSec
+    else
+      "${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s";
 
-  backup = pkgs.runCommand name {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = name;
-  } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-backup}/bin/burrow-backup $out/bin/${name} \
-      --add-flags ${backupConfig}
-  '';
+  backup =
+    pkgs.runCommand name
+      {
+        nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+        meta.mainProgram = name;
+      }
+      ''
+        makeBinaryWrapper ${
+          inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-backup
+        }/bin/burrow-backup $out/bin/${name} \
+          --add-flags ${backupConfig}
+      '';
 in
 {
   imports = [
     (import ./common.nix inputs)
-    ./updates/health-options.nix
-    { key = "burrow/notify"; imports = [ (import ./notify.nix inputs) ]; }
+    ./health-options.nix
+    {
+      key = "burrow/notify";
+      imports = [ (import ./notify.nix inputs) ];
+    }
   ];
 
   options.burrow.backup = with lib; {
@@ -97,7 +135,11 @@ in
 
     datasets = mkOption {
       type = types.listOf types.str;
-      example = [ "rpool/safe/persist" "rpool/safe/home" "rpool/safe/data" ];
+      example = [
+        "rpool/safe/persist"
+        "rpool/safe/home"
+        "rpool/safe/data"
+      ];
       description = ''
         The ZFS datasets to back up, each at the path it's mounted on. Child
         datasets aren't included: list them too. None may be mounted at /, or
@@ -138,7 +180,11 @@ in
     exclude = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      example = [ "/data/scratch" "/home/*/.cache" "node_modules" ];
+      example = [
+        "/data/scratch"
+        "/home/*/.cache"
+        "node_modules"
+      ];
       description = ''
         restic exclude patterns, as the paths are on the box. Folders with a
         CACHEDIR.TAG (cargo's target, for one) or a `.nobackup` file are left
@@ -224,7 +270,9 @@ in
       default = null;
       description = ''
         Optional systemd `TimeoutStartSec` override for `${name}.service`.
-        When `null`, defaults to `"${toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)}s"`
+        When `null`, defaults to `"${
+          toString (7 * cfg.transferTimeoutSecs + 12 * cfg.commandTimeoutSecs)
+        }s"`
         (`7 * transferTimeoutSecs + 12 * commandTimeoutSecs`, i.e., `"32400s"`
         at default timeouts) to cover a full daily pass.
       '';
@@ -249,7 +297,10 @@ in
       burrow.pipeline.layer = "essential";
       description = "Back up the newest snapshot of ${lib.concatStringsSep ", " cfg.datasets} off the box";
       wantedBy = cfg.after;
-      after = cfg.after ++ [ "network-online.target" "zfs-mount.service" ];
+      after = cfg.after ++ [
+        "network-online.target"
+        "zfs-mount.service"
+      ];
       wants = [ "network-online.target" ];
       # A switch never starts it: only what takes snapshots and the backstop do.
       restartIfChanged = false;
@@ -278,20 +329,7 @@ in
     };
 
     # Passes before the first backup completes or fails so enabling backup on
-    # a host without state/backup/last.json does not fail HOST-update's compare.
-    burrow.updates.health.backup-age = "${backup}/bin/${name} check-age";
-
-    burrow.claude.referenceMd = lib.mkOrder 1150 ''
-      ## Off-site backups
-
-      Each new snapshot (`${cfg.snapshots}`) of ${lib.concatStringsSep ", " cfg.datasets}
-      goes to restic at `${cfg.repository}` within minutes (`${name}`, after
-      ${if cfg.after == [ ] then "the daily backstop" else lib.concatStringsSep ", " cfg.after}).
-      `${name} status` says where it stands; `${name} drill PATH` restores
-      PATH from the newest backup to scratch and checks it against its
-      snapshot; `${name} restic ...` is restic on that repository (restore
-      with `restic restore latest --target DIR --include PATH`). Never forget,
-      prune or delete in it by hand: it's the only copy off the box.
-    '';
+    # a host without state/backup/last.json does not fail health checks.
+    burrow.health.checks.backup-age = "${backup}/bin/${name} check-age";
   };
 }

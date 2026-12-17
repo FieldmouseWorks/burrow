@@ -2,20 +2,26 @@
 # all the way down (run it with sudo), plus a systemd watchdog so a hung box
 # reboots into its last good generation, and systemd-oomd so a box running
 # out of memory loses the job that ate it rather than drowning, with the
-# ways in keeping memory back so you can still reach it. Firmware updates
-# are on offer; installing one is an R2 (engines/anthropic.nix).
+# ways in keeping memory back so you can still reach it.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.ops;
   # One of oomd's pressure watches, or a unit's way out of it, as a drop-in
   # with a name of its own: a unit's own one stands in for the one for every
   # slice, and NixOS's (overrides.conf, for any setting) stands in for
   # neither.
-  pressure = manager: unit: action: pkgs.writeTextDir "lib/systemd/${manager}/${unit}.d/50-burrow-oomd.conf" ''
-    [${if lib.hasSuffix ".scope" unit then "Scope" else "Slice"}]
-    ManagedOOMMemoryPressure=${action}
-  '';
+  pressure =
+    manager: unit: action:
+    pkgs.writeTextDir "lib/systemd/${manager}/${unit}.d/50-burrow-oomd.conf" ''
+      [${if lib.hasSuffix ".scope" unit then "Scope" else "Slice"}]
+      ManagedOOMMemoryPressure=${action}
+    '';
   # The board's own watchdog, by a name no other driver can take (and not
   # burrow-watchdog, which is the stall watchdog, watchdog.nix). The name
   # carries the identity: systemd reopens its watchdog only when the path it's
@@ -25,7 +31,10 @@ let
   device = "/dev/${link}";
   rule = ''SUBSYSTEM=="watchdog", ATTR{identity}=="${cfg.watchdogIdentity}", SYMLINK+="${link}"'';
   # The ways in: essential, at every level of the pipeline switch.
-  omit = { serviceConfig.ManagedOOMPreference = "omit"; burrow.pipeline.layer = "essential"; };
+  omit = {
+    serviceConfig.ManagedOOMPreference = "omit";
+    burrow.pipeline.layer = "essential";
+  };
   # The ways in and what minds the machine, each keeping MiB back (protect).
   # Each connection's sshd@ runs in system-sshd.slice, so that's where theirs
   # goes.
@@ -43,7 +52,10 @@ in
 {
   imports = [
     (import ./common.nix inputs)
-    { key = "burrow/health"; imports = [ (import ./health.nix inputs) ]; }
+    {
+      key = "burrow/health";
+      imports = [ (import ./health.nix inputs) ];
+    }
   ];
 
   options.burrow.ops = {
@@ -78,14 +90,14 @@ in
         Have systemd-oomd kill the unit that is drowning the machine:
         whichever holds the most swap once swap is 90% full, and whichever
         reclaims the most once a slice spends 80% of its time stalled on
-        memory for 30s: every slice but the root and the users' (a login
-        session is watched on its own), and in each user's manager every
-        slice but its root and claude.slice. The kernel's
-        own OOM killer waits until memory and swap are gone, and with zram
-        it can thrash first for as long as it likes. sshd (socket-activated or not),
-        tailscaled and the switch's own units (burrow.switch) are never
-        picked, and proj's jobs (claude-jobs.slice) are watched like any
-        other slice.
+        memory for 30s: every slice but the root, user.slice, user-.slice,
+        and system-systemd\x2dzram\x2dsetup.slice (avoiding its swap.target
+        ordering cycle at boot), and in each user's manager every slice but
+        its root and app.slice (protecting desktop/interactive apps such as
+        t3code). The kernel's own OOM killer waits until memory and swap are
+        gone, and with zram it can thrash first for as long as it likes. sshd
+        (socket-activated or not), tailscaled and the switch's own units
+        (burrow.switch) are never picked.
       '';
     };
     protect = lib.mkOption {
@@ -102,131 +114,146 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable (lib.mkMerge [ {
-    environment.systemPackages = with pkgs; [
-      # processes and kernel
-      strace
-      ltrace
-      gdb
-      perf
-      bpftrace
-      sysstat
-      iotop
-      # network
-      tcpdump
-      ethtool
-      mtr
-      dnsutils
-      # hardware and firmware
-      nvme-cli
-      smartmontools
-      dmidecode
-      usbutils
-      lm_sensors
-      efibootmgr
-      flashrom
-    ];
-
-    programs.bcc.enable = true;
-
-    systemd.settings.Manager = lib.mkIf cfg.watchdog ({
-      RuntimeWatchdogSec = "30s";
-      RebootWatchdogSec = "10min";
-    } // lib.optionalAttrs pinned {
-      # systemd opens it once udev has made the link, if it's not there yet.
-      WatchdogDevice = device;
-    });
-    # And in a systemd initrd, so a hang before the system is up resets too
-    # (the driver has to be in boot.initrd.kernelModules for that).
-    boot.initrd.systemd.settings.Manager = lib.mkIf (cfg.watchdog && config.boot.initrd.systemd.enable) ({
-      RuntimeWatchdogSec = "30s";
-    } // lib.optionalAttrs pinned { WatchdogDevice = device; });
-    services.udev.extraRules = lib.mkIf pinned rule;
-    boot.initrd.services.udev.rules = lib.mkIf (pinned && config.boot.initrd.systemd.enable) rule;
-    # A switch that brings the rule only reloads udev's rules, and the link
-    # would wait for the next boot: make it now. Bounded, well inside any
-    # confirm window: activation waits for it while holding the lock the
-    # switch's revert needs, so a stalled udev must fail it, not hang it.
-    systemd.services.hardware-watchdog-link = lib.mkIf pinned {
-      burrow.pipeline.layer = "essential";
-      description = "Name the board's watchdog for systemd";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "systemd-udevd.service" ];
-      restartTriggers = [ rule ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        TimeoutStartSec = "60s";
-        ExecStart = [
-          "${config.systemd.package}/bin/udevadm control --reload"
-          "${config.systemd.package}/bin/udevadm trigger --subsystem-match=watchdog --action=change"
-          "${config.systemd.package}/bin/udevadm settle --timeout=30"
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        environment.systemPackages = with pkgs; [
+          # processes and kernel
+          strace
+          ltrace
+          gdb
+          perf
+          bpftrace
+          sysstat
+          iotop
+          # network
+          tcpdump
+          ethtool
+          mtr
+          dnsutils
+          # hardware and firmware
+          nvme-cli
+          smartmontools
+          dmidecode
+          usbutils
+          lm_sensors
+          efibootmgr
+          flashrom
         ];
-      };
-    };
-    # The device systemd pets is the board's own, and armed. Found through
-    # its major:minor, as systemd finds it, so any name for it works.
-    burrow.updates.health.watchdog = lib.mkIf pinned ''
-      dev=$(readlink -f "$(systemctl show -p WatchdogDevice --value)")
-      [ -c "$dev" ] || { echo "systemd's watchdog device isn't there"; exit 1; }
-      sys=/sys/dev/char/$(stat -c '%Hr:%Lr' "$dev")
-      id=$(cat "$sys/identity") && state=$(cat "$sys/state") || exit 1
-      [ "$id" = ${lib.escapeShellArg cfg.watchdogIdentity} ] || { echo "systemd pets $dev ($id), not ${cfg.watchdogIdentity}"; exit 1; }
-      [ "$state" = active ] || { echo "$dev ($id) isn't armed"; exit 1; }
-    '';
 
-    # Pressure is watched on every slice but the root, user.slice,
-    # user-UID.slice, and in a user's manager its root and claude.slice.
-    # oomd honours a user's unit's ManagedOOMPreference only for a watch on
-    # a cgroup that user owns. proj's jobs, in claude-jobs.slice, are watched
-    # like any other slice, and are what it kills first there. A login
-    # session, in user-UID.slice, is watched on its own.
-    systemd.oomd = lib.mkIf cfg.oomd {
-      enable = true;
-      settings.OOM.DefaultMemoryPressureLimit = "80%";
-    };
-    systemd.slices."-".sliceConfig.ManagedOOMSwap = lib.mkIf cfg.oomd "kill";
-    systemd.packages = lib.mkIf cfg.oomd ([
-      (pressure "system" "slice" "kill")
-      (pressure "system" "session-.scope" "kill")
-      (pressure "user" "slice" "kill")
-    ] ++ map (unit: pressure "system" unit "auto") [ "-.slice" "user.slice" "user-.slice" ]
-      ++ map (unit: pressure "user" unit "auto")
-        [ "-.slice" "claude.slice" ]);
-    # The ways in. openssh always has sshd@ (each connection's sshd, with
-    # startWhenNeeded) and has sshd only without it; naming a unit it doesn't
-    # have would make a stub of it.
-    systemd.services."sshd@" = lib.mkIf (cfg.oomd && config.services.openssh.enable) omit;
-    systemd.services.sshd = lib.mkIf
-      (cfg.oomd && config.services.openssh.enable && !config.services.openssh.startWhenNeeded) omit;
-    systemd.services.tailscaled = lib.mkIf (cfg.oomd && config.services.tailscale.enable) omit;
-    # The update is taken last: a run is hours of bumping, building and VM
-    # tests that a kill throws away, and while it evaluates it can hold more
-    # swap than any other unit, which is what oomd's swap rule picks by
-    # (#1681). Others go before it; it is still killed if nothing else would do.
-    systemd.services."${config.burrow.prefix}-update" = lib.mkIf (cfg.oomd && (config.burrow.updates.enable or false)) {
-      serviceConfig.ManagedOOMPreference = "avoid";
-    };
+        programs.bcc.enable = true;
 
-    services.fwupd.enable = true;
-    services.smartd.enable = true;
+        systemd.settings.Manager = lib.mkIf cfg.watchdog (
+          {
+            RuntimeWatchdogSec = "30s";
+            RebootWatchdogSec = "10min";
+          }
+          // lib.optionalAttrs pinned {
+            # systemd opens it once udev has made the link, if it's not there yet.
+            WatchdogDevice = device;
+          }
+        );
+        # And in a systemd initrd, so a hang before the system is up resets too
+        # (the driver has to be in boot.initrd.kernelModules for that).
+        boot.initrd.systemd.settings.Manager =
+          lib.mkIf (cfg.watchdog && config.boot.initrd.systemd.enable)
+            (
+              {
+                RuntimeWatchdogSec = "30s";
+              }
+              // lib.optionalAttrs pinned { WatchdogDevice = device; }
+            );
+        services.udev.extraRules = lib.mkIf pinned rule;
+        boot.initrd.services.udev.rules = lib.mkIf (pinned && config.boot.initrd.systemd.enable) rule;
+        # A switch that brings the rule only reloads udev's rules, and the link
+        # would wait for the next boot: make it now. Bounded, well inside any
+        # confirm window: activation waits for it while holding the lock the
+        # switch's revert needs, so a stalled udev must fail it, not hang it.
+        systemd.services.hardware-watchdog-link = lib.mkIf pinned {
+          burrow.pipeline.layer = "essential";
+          description = "Name the board's watchdog for systemd";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "systemd-udevd.service" ];
+          restartTriggers = [ rule ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            TimeoutStartSec = "60s";
+            ExecStart = [
+              "${config.systemd.package}/bin/udevadm control --reload"
+              "${config.systemd.package}/bin/udevadm trigger --subsystem-match=watchdog --action=change"
+              "${config.systemd.package}/bin/udevadm settle --timeout=30"
+            ];
+          };
+        };
+        # The device systemd pets is the board's own, and armed. Found through
+        # its major:minor, as systemd finds it, so any name for it works.
+        burrow.health.checks.watchdog = lib.mkIf pinned ''
+          dev=$(readlink -f "$(systemctl show -p WatchdogDevice --value)")
+          [ -c "$dev" ] || { echo "systemd's watchdog device isn't there"; exit 1; }
+          sys=/sys/dev/char/$(stat -c '%Hr:%Lr' "$dev")
+          id=$(cat "$sys/identity") && state=$(cat "$sys/state") || exit 1
+          [ "$id" = ${lib.escapeShellArg cfg.watchdogIdentity} ] || { echo "systemd pets $dev ($id), not ${cfg.watchdogIdentity}"; exit 1; }
+          [ "$state" = active ] || { echo "$dev ($id) isn't armed"; exit 1; }
+        '';
 
-    burrow.claude.referenceMd = lib.mkOrder 1400 ''
-      ## Tools
+        # Pressure is watched on every slice except root, user.slice, user-.slice,
+        # system-systemd\x2dzram\x2dsetup.slice (swap.target cycle at boot), and
+        # in a user's manager its root and app.slice.
+        # oomd honours a user's unit's ManagedOOMPreference only for a watch on
+        # a cgroup that user owns.
+        systemd.oomd = lib.mkIf cfg.oomd {
+          enable = true;
+          settings.OOM.DefaultMemoryPressureLimit = "80%";
+        };
+        systemd.slices."-".sliceConfig.ManagedOOMSwap = lib.mkIf cfg.oomd "kill";
+        systemd.packages = lib.mkIf cfg.oomd (
+          [
+            (pressure "system" "slice" "kill")
+            (pressure "system" "session-.scope" "kill")
+            (pressure "user" "slice" "kill")
+          ]
+          ++ map (unit: pressure "system" unit "auto") [
+            "-.slice"
+            "user.slice"
+            "user-.slice"
+            "system-systemd\\x2dzram\\x2dsetup.slice"
+          ]
+          ++ map (unit: pressure "user" unit "auto") [
+            "-.slice"
+            "app.slice"
+          ]
+        );
+        # The ways in. openssh always has sshd@ (each connection's sshd, with
+        # startWhenNeeded) and has sshd only without it; naming a unit it doesn't
+        # have would make a stub of it.
+        systemd.services."sshd@" = lib.mkIf (cfg.oomd && config.services.openssh.enable) omit;
+        systemd.services.sshd = lib.mkIf (
+          cfg.oomd && config.services.openssh.enable && !config.services.openssh.startWhenNeeded
+        ) omit;
+        systemd.services.tailscaled = lib.mkIf (cfg.oomd && config.services.tailscale.enable) omit;
 
-      perf, bpftrace and the bcc tools, strace, gdb, tcpdump, nvme-cli, smartctl,
-      dmidecode, sensors, fwupdmgr. Most need sudo.
-    '';
-  } (lib.mkIf cfg.protect {
-    # What the ways in keep back, and system.slice, above them, all of it:
-    # a cgroup keeps no more than its parent does.
-    systemd.services = lib.mapAttrs' (unit: _:
-      lib.nameValuePair (lib.removeSuffix ".service" unit) { serviceConfig.MemoryLow = "${toString kept}M"; burrow.pipeline.layer = "essential"; })
-      (lib.filterAttrs (unit: _: lib.hasSuffix ".service" unit) keeping);
-    systemd.slices = {
-      system.sliceConfig.MemoryLow = "${toString (kept * builtins.length (builtins.attrNames keeping))}M";
-    } // lib.mapAttrs' (unit: _:
-      lib.nameValuePair (lib.removeSuffix ".slice" unit) { sliceConfig.MemoryLow = "${toString kept}M"; })
-      (lib.filterAttrs (unit: _: lib.hasSuffix ".slice" unit) keeping);
-  }) ]);
+        services.fwupd.enable = true;
+        services.smartd.enable = true;
+      }
+      (lib.mkIf cfg.protect {
+        # What the ways in keep back, and system.slice, above them, all of it:
+        # a cgroup keeps no more than its parent does.
+        systemd.services = lib.mapAttrs' (
+          unit: _:
+          lib.nameValuePair (lib.removeSuffix ".service" unit) {
+            serviceConfig.MemoryLow = "${toString kept}M";
+            burrow.pipeline.layer = "essential";
+          }
+        ) (lib.filterAttrs (unit: _: lib.hasSuffix ".service" unit) keeping);
+        systemd.slices = {
+          system.sliceConfig.MemoryLow = "${toString (kept * builtins.length (builtins.attrNames keeping))}M";
+        }
+        // lib.mapAttrs' (
+          unit: _:
+          lib.nameValuePair (lib.removeSuffix ".slice" unit) { sliceConfig.MemoryLow = "${toString kept}M"; }
+        ) (lib.filterAttrs (unit: _: lib.hasSuffix ".slice" unit) keeping);
+      })
+    ]
+  );
 }
