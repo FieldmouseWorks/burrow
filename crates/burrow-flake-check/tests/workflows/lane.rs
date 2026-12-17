@@ -263,13 +263,9 @@ fn callers_run_again_on_a_new_base_from_a_file_of_their_own() {
             "{path} takes `edited`: {:?}",
             caller["on"]
         );
-        // A call skips only where another call takes the run: burrow's own,
-        // whose train candidates `train` gates rather than `check` (train.rs
-        // holds which runs each takes). A project's never does.
-        if path != CALLERS[0].0 {
-            for (_, j) in &mine {
-                assert!(j.get("if").is_none(), "{path} skips: {:?}", j["if"]);
-            }
+        // No caller skips a check job unconditionally in its workflow file.
+        for (_, j) in &mine {
+            assert!(j.get("if").is_none(), "{path} skips: {:?}", j["if"]);
         }
 
         let twin = workflow(retarget);
