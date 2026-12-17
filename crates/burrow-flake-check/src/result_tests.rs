@@ -128,7 +128,6 @@ fn sample_plan() -> (GatePlan, Vec<u8>, String) {
             flake_subpath: String::new(),
         },
         system: "x86_64-linux".to_owned(),
-        eval_apart: true,
         max_legs: 4,
         store: StoreInfo {
             store_dir: "/nix/store".to_owned(),
@@ -866,11 +865,11 @@ fn predicate_is_byte_for_byte_identical_to_workflow_jq() {
         .expect("jq must be on PATH for byte-for-byte predicate comparison");
 
     let gate_with_builds: serde_json::Value = serde_json::from_str(
-        r#"{"builds":{"public-key":"machine-1:K","url":"https://builds.example/builds"},"inputs":{"build-skip":["agents"],"eval-apart":true,"flaky":true,"install-nix":true,"legs":4,"runner":"ubuntu-latest"},"source":"tree","workflow":{"commit":"1111111111111111111111111111111111111111","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"2222222222222222222222222222222222222222"}}"#,
+        r#"{"builds":{"public-key":"machine-1:K","url":"https://builds.example/builds"},"inputs":{"build-skip":["agents"],"flaky":true,"install-nix":true,"legs":4,"runner":"ubuntu-latest"},"source":"tree","workflow":{"commit":"1111111111111111111111111111111111111111","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"2222222222222222222222222222222222222222"}}"#,
     )
     .unwrap();
     let gate_without_builds: serde_json::Value = serde_json::from_str(
-        r#"{"inputs":{"build-skip":[],"eval-apart":false,"flaky":false,"install-nix":false,"legs":1,"runner":"self-hosted"},"source":"commit","workflow":{"commit":"3333333333333333333333333333333333333333","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"4444444444444444444444444444444444444444"}}"#,
+        r#"{"inputs":{"build-skip":[],"flaky":false,"install-nix":false,"legs":1,"runner":"self-hosted"},"source":"commit","workflow":{"commit":"3333333333333333333333333333333333333333","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"4444444444444444444444444444444444444444"}}"#,
     )
     .unwrap();
 

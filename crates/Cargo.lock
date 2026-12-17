@@ -181,17 +181,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burrow-guidance"
-version = "0.0.0"
-dependencies = [
- "burrow-house",
- "burrow-settings",
- "regex",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "burrow-health"
 version = "0.0.0"
 dependencies = [
@@ -224,12 +213,10 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "burrow-github",
- "burrow-process",
  "burrow-test",
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

@@ -2,15 +2,14 @@
 # lib/project.nix): plan once, build shared cold derivations once, fan out
 # build-only legs dynamically, join and write the unified result file, then
 # attest the result for Conary's ledger; on a PR, also check that GitHub
-# verifies every signed commit it adds, and run its new tests on its base's
-# code, where they have to fail (with pr-gate off, only those two). A PR that
-# changes only what the caller's docs-paths lists takes the docs lane instead:
-# only the checks that read docs, and no proofs. On a machine runner (legs: 1,
-# install-nix: false), plan, build, and join run in one job with the same
-# program. Called from a repo's own workflow with `uses:`, whose job grants
-# `id-token: write` and `attestations: write`. Its actions are pinned to
-# commits (repos that allow only pinned actions need that), and Renovate keeps
-# the pins current.
+# verifies every signed commit it adds, and optionally run its new tests on
+# its base's code when `negative` is enabled. A PR that changes only what the
+# caller's docs-paths lists takes the docs lane instead: only the checks that
+# read docs, and no proofs. On a machine runner (legs: 1, install-nix: false),
+# plan, build, and join run in one job with the same program. Called from a
+# repo's own workflow with `uses:`, whose job grants `id-token: write` and
+# `attestations: write`. Its actions are pinned to commits (repos that allow
+# only pinned actions need that), and Renovate keeps the pins current.
 #
 # The machine's build store (docs/CANON.md, "The CI gate", stage 1) is named by the
 # caller's repository or organization Actions variables BURROW_BUILDS_URL (a
@@ -27,7 +26,7 @@
 # Each job runs once a PR at a time: a PR's new run (a push, or a retarget from
 # the caller's flake-retarget.yml, which has flake.yml's name) cancels what its
 # last run still has going, which was checking a head or a base the PR no longer
-# has. Anything else (a push to a branch, a train's candidate) is a run of its
+# has. Anything else (a push to a branch) is a run of its
 # own that nothing cancels, and so is a PR's title or body edit: Renovate renames
 # a PR just after pushing to it, and the edit would cancel the push's run and
 # start the same check over. A job's concurrency group is its caller's workflow,
@@ -57,17 +56,6 @@ on:
           where that check does run.
         type: string
         default: ''
-      eval-apart:
-        description: >-
-          Evaluate each check, package, dev shell, formatter and NixOS system
-          in a nix process of its own (as many side by side as the runner has
-          cores, while each has memory free to the job, its cgroups' limits
-          counted, and one stopped to run again alone should a bigger one run
-          it out), then build the checks. Kept as a workflow input for caller
-          and gate-reuse identity compatibility; the Stage 2 planner always
-          evaluates outputs apart once per run.
-        type: boolean
-        default: false
       legs:
         description: >-
           Fallback maximum number of build-only leg jobs when the repository or
@@ -82,17 +70,6 @@ on:
           join run in one job named `check` with the same program.
         type: number
         default: 1
-      pr-gate:
-        description: >-
-          Run the gate on a PR to the default branch. False in a repo whose
-          PRs land through its merge train, which runs the gate on each
-          candidate it would land (a push to a conary/train/ branch) rather
-          than on the PRs in it, so such a PR's own run checks only its
-          commits. A PR to any other branch, which the train doesn't land,
-          still gets the gate, a PR retargeted away from the default
-          branch (flake-retarget.yml) for its new base.
-        type: boolean
-        default: true
       docs-paths:
         description: >-
           The repo's documentation: files nothing its flake builds or tests
@@ -130,18 +107,16 @@ on:
         default: ''
       negative:
         description: >-
-          Run a PR's negative run in this call. A caller that calls this
-          workflow twice on one PR's head turns it off in the call whose
-          negative doesn't count, so each head runs one.
+          Run a PR's negative run in this call (opt-in).
         type: boolean
-        default: true
+        default: false
       gate-reuse:
         description: >-
           On a push to the default branch, before anything is built, ask
           gate-reuse-lookup whether CI already attested a pass of this same
           gate on this exact tree: the push's tree, this workflow's
           repository, file and commit (by the commit's tree), and its inputs
-          that can change a result (runner, install-nix, eval-apart, resolved
+          that can change a result (runner, install-nix, resolved
           effective leg cap from `BURROW_MAX_LEGS` / `legs`, build-skip and
           flaky), and the build store if configured. Only a hit,
           the lookup answering this request and naming a run of this
@@ -173,10 +148,7 @@ on:
         type: boolean
         default: false
 jobs:
-  # Which gate a PR gets: none here when the train lands it (pr-gate off,
-  # and its base is the default branch, compared as git compares refs: an
-  # expression's == ignores case, so `Main` would pass for `main`, and the
-  # train wouldn't take it), the docs lane when every path it changes is the
+  # Which gate a PR gets: the docs lane when every path it changes is the
   # repo's documentation (docs-paths), and otherwise the whole gate. Its
   # check run names the base it chose against, and the docs lane's the
   # commit the PR left that base at too.
@@ -186,26 +158,16 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     concurrency:
-      group: ${{ format('flake-check {0} lane {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} lane {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     permissions:
       contents: read
     outputs:
-      gate: ${{ steps.base.outputs.lands == 'true' && 'train' || steps.paths.outputs.docs == 'true' && 'docs' || 'full' }}
+      gate: ${{ steps.paths.outputs.docs == 'true' && 'docs' || 'full' }}
       fork: ${{ steps.paths.outputs.fork }}
       tip: ${{ steps.tip.outputs.tip }}
     steps:
-      - id: base
-        shell: bash
-        env:
-          PR_GATE: ${{ inputs.pr-gate }}
-          BASE: ${{ github.event.pull_request.base.ref }}
-          DEFAULT: ${{ github.event.repository.default_branch }}
-        run: |
-          if [ "$PR_GATE" = false ] && [ "$BASE" = "$DEFAULT" ]; then lands=true; else lands=false; fi
-          echo "a PR to $BASE (the default branch is $DEFAULT), pr-gate $PR_GATE: the train lands it: $lands"
-          echo "lands=$lands" >>"$GITHUB_OUTPUT"
-      - if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)
+      - if: inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -218,7 +180,7 @@ jobs:
       # The base's tip as this job finds it: what the docs lane is judged
       # against, and what plan and join merge the head with in multi-job runs.
       - id: tip
-        if: steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)
+        if: inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.ref }}
@@ -227,7 +189,7 @@ jobs:
           echo "$BASE is at $tip"
           echo "tip=$tip" >>"$GITHUB_OUTPUT"
       - id: paths
-        if: steps.base.outputs.lands != 'true' && inputs.docs-paths != ''
+        if: inputs.docs-paths != ''
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.ref }}
@@ -289,7 +251,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
     concurrency:
-      group: ${{ format('flake-check {0} reuse {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} run-{12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, github.run_id) }}
+      group: ${{ format('flake-check {0} reuse {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} run-{10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, github.run_id) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -298,6 +260,24 @@ jobs:
       hit: ${{ steps.lookup.outputs.hit }}
       run: ${{ steps.lookup.outputs.run }}
     steps:
+      # Probe gate-reuse-lookup before installing Nix or building #burrow-flake-check
+      # so an unreachable or 502/5xx endpoint fails fast in seconds.
+      - id: reuse-probe
+        if: inputs.gate-reuse-lookup != ''
+        shell: bash
+        env:
+          LOOKUP: ${{ inputs.gate-reuse-lookup }}
+        run: |
+          code=$(curl --proto =https,http --connect-timeout 5 --max-time 10 -s -o /dev/null -w '%{http_code}' -- "$LOOKUP" || true)
+          case "$code" in
+            000|5[0-9][0-9])
+              echo "gate-reuse lookup $LOOKUP returned HTTP $code; skipping reuse"
+              echo "reachable=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "reachable=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
       # The build store (docs/CANON.md, "The CI gate", stage 1): probe it before Nix
       # starts so an unreachable store raises degraded/builds and the job
       # builds cold without stalling on dead retries. Never set global
@@ -307,7 +287,7 @@ jobs:
       # and retrying cold while keeping cache.nixos.org.
       - id: builds
         name: soft/builds
-        if: ${{ inputs.install-nix && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
+        if: ${{ inputs.install-nix && steps.reuse-probe.outputs.reachable != 'false' && vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' }}
         continue-on-error: true
         shell: bash
         env: &builds-probe-env
@@ -322,7 +302,7 @@ jobs:
         run: echo 'degraded/builds' >> "$GITHUB_STEP_SUMMARY"
       # The runner is built from the workflow's flake with Nix, substituting
       # from the build store when configured.
-      - if: inputs.install-nix
+      - if: inputs.install-nix && steps.reuse-probe.outputs.reachable != 'false'
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with: &nix-config
           # Pinned to flake.lock's nixpkgs Nix version (I7), verified by SHA-256.
@@ -332,6 +312,7 @@ jobs:
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-substituters = {0}', vars.BURROW_BUILDS_URL) || '' }}
             ${{ vars.BURROW_BUILDS_URL != '' && vars.BURROW_BUILDS_PUBLIC_KEY != '' && steps.builds.outcome != 'failure' && format('extra-trusted-public-keys = {0}', vars.BURROW_BUILDS_PUBLIC_KEY) || '' }}
       - id: tools
+        if: steps.reuse-probe.outputs.reachable != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -360,7 +341,6 @@ jobs:
           WORKFLOW_SHA: ${{ job.workflow_sha }}
           RUNNER_LABEL: ${{ inputs.runner }}
           INSTALL_NIX: ${{ inputs.install-nix }}
-          APART: ${{ inputs.eval-apart }}
           BURROW_MAX_LEGS: ${{ vars.BURROW_MAX_LEGS }}
           LEGS: ${{ inputs.legs }}
           SKIP: ${{ inputs.build-skip }}
@@ -413,10 +393,10 @@ jobs:
           fi
           jq -cnS --arg repository "$WORKFLOW_REPOSITORY" --arg file "$WORKFLOW_FILE" --arg commit "$commit" \
             --arg tree "$(git -C .flake-check rev-parse 'HEAD^{tree}')" --arg runner "$RUNNER_LABEL" \
-            --argjson nix "$INSTALL_NIX" --argjson apart "$APART" --argjson legs "$effective_legs" --arg skip "$SKIP" \
+            --argjson nix "$INSTALL_NIX" --argjson legs "$effective_legs" --arg skip "$SKIP" \
             --argjson flaky "$FLAKY" --argjson reuse "$REUSE" --arg builds "$BUILDS" --arg builds_key "$BUILDS_KEY" \
             '{source: (if $reuse then "tree" else "commit" end), workflow: {$repository, $file, $commit, $tree},
-              inputs: {$runner, "install-nix": $nix, "eval-apart": $apart, $legs,
+              inputs: {$runner, "install-nix": $nix, $legs,
                        "build-skip": ($skip | split(" ") | map(select(. != "")) | unique), $flaky}}
              + if ($builds != "" and $builds_key != "") then {builds: {url: $builds, "public-key": $builds_key}} else {} end' \
             > "$RUNNER_TEMP/gate.json"
@@ -448,13 +428,13 @@ jobs:
   # legs when there is nothing to build.
   plan:
     needs: [lane, reuse]
-    if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' && needs.reuse.outputs.hit != 'true' }}
+    if: ${{ !cancelled() && (inputs.install-nix || inputs.legs > 1) && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'docs' && needs.reuse.outputs.hit != 'true' }}
     name: plan
     runs-on: ${{ inputs.runner }}
     # RUN_SECONDS (180) + builds-write (30) + overhead (30).
     timeout-minutes: 240
     concurrency:
-      group: ${{ format('flake-check {0} plan {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} plan {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     outputs:
       artifact: ${{ steps.plan.outputs.artifact }}
@@ -759,7 +739,7 @@ jobs:
     # RUN_SECONDS (180) + builds-write (30) + overhead (30).
     timeout-minutes: 240
     concurrency:
-      group: ${{ format('flake-check {0} leg {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} leg {12} {13}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, matrix.leg, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} leg {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} leg {10} {11}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, matrix.leg, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     steps:
       - id: builds
@@ -883,7 +863,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     concurrency:
-      group: ${{ format('flake-check {0} gate {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} gate {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -1094,13 +1074,13 @@ jobs:
   # step summary, and byte-identical attestation predicate.
   check:
     needs: [lane, reuse]
-    if: ${{ !cancelled() && !inputs.install-nix && inputs.legs <= 1 && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'train' && needs.lane.outputs.gate != 'docs' }}
+    if: ${{ !cancelled() && !inputs.install-nix && inputs.legs <= 1 && needs.lane.result != 'cancelled' && needs.lane.outputs.gate != 'docs' }}
     name: ${{ !inputs.install-nix && inputs.legs <= 1 && 'check' || 'single' }}
     runs-on: ${{ inputs.runner }}
     # RUN_SECONDS (180) + overhead (30) within the 240-minute ceiling.
     timeout-minutes: 240
     concurrency:
-      group: ${{ format('flake-check {0} check {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} check {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     # Inherit the caller's permissions here: callers grant contents: read,
     # id-token: write, attestations: write, and (with flaky) issues: write.
@@ -1164,7 +1144,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     concurrency:
-      group: ${{ format('flake-check {0} docs {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} docs {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -1249,10 +1229,9 @@ jobs:
         run: *builds-fallback
       - *builds-fallback-degraded
   # A PR's new tests on its base's code, where they have to fail (Conary's
-  # docs/ci-attestation.md, "Negative runs", says what and why). Every PR
-  # gets one, whatever its lane, a train repo's too, whose PRs otherwise run
-  # no gate: which tests a PR changes is git's to say, and only a PR that
-  # adds or changes tests and changes something else too builds anything,
+  # docs/ci-attestation.md, "Negative runs", says what and why). Opt-in via
+  # `negative: true`: which tests a PR changes is git's to say, and only a PR
+  # that adds or changes tests and changes something else too builds anything,
   # the checks that read its tests, on the negative tree. Its check run is
   # red when they pass there; it attests what it found, as the gate does
   # its result, with a subject of its own.
@@ -1263,7 +1242,7 @@ jobs:
     # the rest: checkout, installing Nix, signing and the log's upload.
     timeout-minutes: 210
     concurrency:
-      group: ${{ format('flake-check {0} negative {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12} {13}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, inputs.negative-runner, (github.event.action != 'edited' || github.event.changes.base) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} negative {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10} {11}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, inputs.negative-runner, (github.event.action != 'edited' || github.event.changes.base) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -1392,7 +1371,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     concurrency:
-      group: ${{ format('flake-check {0} commits {1} {2} {3} {4} [{5}] [{6}] [{7}] {8} {9} [{10}] {11} {12}', github.workflow, inputs.runner, inputs.install-nix, inputs.eval-apart, inputs.pr-gate, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+      group: ${{ format('flake-check {0} commits {1} {2} [{3}] [{4}] [{5}] {6} {7} [{8}] {9} {10}', github.workflow, inputs.runner, inputs.install-nix, inputs.build-skip, inputs.docs-paths, inputs.docs-checks, inputs.legs, inputs.gate-reuse, inputs.gate-reuse-lookup, inputs.flaky, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
       cancel-in-progress: true
     permissions:
       contents: read

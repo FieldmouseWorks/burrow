@@ -11,7 +11,6 @@ members = [
     "burrow-events",
     "burrow-flake-check",
     "burrow-github",
-    "burrow-guidance",
     "burrow-health",
     "burrow-heavy",
     "burrow-house",

@@ -1,18 +1,14 @@
 //! Which gate the shared CI gives a PR: flake-check.yml's lane job, its own
-//! scripts run on real repos. With pr-gate off (a train repo's), a PR to the
-//! default branch gets none, and every push and a PR to any other branch, a
-//! branch whose name differs only in case included, still get one. With
-//! docs-paths, a PR whose every path is documentation, renames and deletions
-//! counted from where the PR left its base, takes the docs lane: only the
-//! checks that read docs, in a job of its own named so autoland knows;
-//! anything under .github/, a .nix file or a flake.lock never is, whatever
-//! the patterns say, and patterns that would match everything are refused.
-//! The lane's check run names the base it chose against, the docs lane's the
-//! commit the PR left that base at too, and every caller runs again when a
-//! PR's base changes, from a workflow file of its own, so that a title or body
-//! edit starts no run of the required check's workflow. With docs-paths or
-//! legs, the lane job says where the base was, for the legs to merge the head
-//! with.
+//! scripts run on real repos. With docs-paths, a PR whose every path is
+//! documentation, renames and deletions counted from where the PR left its
+//! base, takes the docs lane: only the checks that read docs; anything under
+//! .github/, a .nix file or a flake.lock never is, whatever the patterns say,
+//! and patterns that would match everything are refused. The lane's check run
+//! names the base it chose against, the docs lane's the commit the PR left
+//! that base at too, and every caller runs again when a PR's base changes,
+//! from a workflow file of its own, so that a title or body edit starts no
+//! run of the required check's workflow. With docs-paths or legs, the lane job
+//! says where the base was, for the legs to merge the head with.
 
 use std::path::{Path, PathBuf};
 
@@ -67,44 +63,31 @@ pub(crate) const CALLERS: [(&str, &str); 2] = [
 fn the_jobs_are_wired_as_autoland_reads_them() {
     let wf = workflow(FLAKE_CHECK);
     let inputs = &wf["on"]["workflow_call"]["inputs"];
-    assert_eq!(inputs["pr-gate"]["type"], "boolean");
-    assert_eq!(inputs["pr-gate"]["default"], true);
+    assert!(inputs.get("pr-gate").is_none());
+    assert!(inputs.get("eval-apart").is_none());
     for name in ["docs-paths", "docs-checks"] {
         assert_eq!(inputs[name]["type"], "string", "{name}");
         assert_eq!(inputs[name]["default"], "", "{name}");
     }
 
     let lane = &wf["jobs"]["lane"];
-    // On every PR, whatever the caller turns on: its check run is how
-    // autoland knows which base a run judged.
     assert_eq!(lane["if"], "${{ github.event_name == 'pull_request' }}");
     assert_eq!(
         lane["outputs"],
         yaml(
             r#"
-            gate: "${{ steps.base.outputs.lands == 'true' && 'train' || steps.paths.outputs.docs == 'true' && 'docs' || 'full' }}"
+            gate: "${{ steps.paths.outputs.docs == 'true' && 'docs' || 'full' }}"
             fork: "${{ steps.paths.outputs.fork }}"
             tip: "${{ steps.tip.outputs.tip }}"
             "#
         )
     );
-    // Both check runs are named after what autoland looks for.
     assert_eq!(
         lane["name"],
         format!("{LANE}${{{{ github.event.pull_request.base.ref }}}}").as_str()
     );
-    assert_eq!(
-        step(lane, "base")["env"],
-        yaml(
-            r#"
-            PR_GATE: "${{ inputs.pr-gate }}"
-            BASE: "${{ github.event.pull_request.base.ref }}"
-            DEFAULT: "${{ github.event.repository.default_branch }}"
-            "#
-        )
-    );
     let lane_steps = steps(lane);
-    let checkout = &lane_steps[1];
+    let checkout = &lane_steps[0];
     assert!(
         checkout["uses"]
             .as_str()
@@ -122,7 +105,7 @@ fn the_jobs_are_wired_as_autoland_reads_them() {
             "#
         )
     );
-    let (tip, paths) = (&lane_steps[2], &lane_steps[3]);
+    let (tip, paths) = (&lane_steps[1], &lane_steps[2]);
     assert_eq!(tip["id"], "tip");
     assert_eq!(tip["shell"], "bash");
     assert_eq!(paths["id"], "paths");
@@ -130,15 +113,11 @@ fn the_jobs_are_wired_as_autoland_reads_them() {
     // The base's tip for the docs lane or multi-job runs (plan + join).
     for s in [checkout, tip] {
         assert_eq!(
-            s["if"],
-            "steps.base.outputs.lands != 'true' && (inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1)",
+            s["if"], "inputs.docs-paths != '' || inputs.install-nix || inputs.legs > 1",
             "{s:?}"
         );
     }
-    assert_eq!(
-        paths["if"],
-        "steps.base.outputs.lands != 'true' && inputs.docs-paths != ''"
-    );
+    assert_eq!(paths["if"], "inputs.docs-paths != ''");
     assert_eq!(
         tip["env"],
         yaml(r#"BASE: "${{ github.event.pull_request.base.ref }}""#)
@@ -324,11 +303,10 @@ fn callers_run_again_on_a_new_base_from_a_file_of_their_own() {
     );
 }
 
-/// burrow's docs lane, a retargeted PR's too, builds the guidance check: a
-/// PR that changes only documentation is still held to
-/// what the guidance may say, and AGENTS.md to the house blocks.
+/// burrow's docs lane, a retargeted PR's too, uses docs-paths without naming
+/// retired checks such as guidance.
 #[test]
-fn burrows_docs_lane_runs_the_guidance_check() {
+fn burrows_docs_lane_leaves_docs_checks_empty() {
     let (flake, retarget) = CALLERS[0];
     for caller in [flake, retarget] {
         let wf = workflow(caller);
@@ -339,46 +317,12 @@ fn burrows_docs_lane_runs_the_guidance_check() {
             if docs.is_empty() {
                 continue;
             }
-            let checks: Vec<_> = job["with"]["docs-checks"]
-                .as_str()
-                .unwrap_or("")
-                .split_whitespace()
-                .collect();
             assert!(
-                checks.contains(&"guidance"),
-                "{caller}: {name:?}'s docs lane ({docs}) doesn't run the guidance check"
+                job["with"].get("docs-checks").is_none(),
+                "{caller}: {name:?} unexpectedly sets docs-checks"
             );
         }
     }
-}
-
-/// The base step's word on a PR to `base`, in a repo whose default branch is
-/// `default`.
-fn lands(s: &Scratch, base: &str, default: &str, pr_gate: &str) -> String {
-    let wf = workflow(FLAKE_CHECK);
-    let ran = s.bash(
-        script(step(&wf["jobs"]["lane"], "base")),
-        s.path(),
-        &[("BASE", base), ("DEFAULT", default), ("PR_GATE", pr_gate)],
-    );
-    assert_eq!(ran.code, 0, "{}", ran.said());
-    ran.outputs
-}
-
-/// Only the exact default branch is the train's: a case variant is another
-/// branch, and so is any other name. With pr-gate on, no PR is.
-#[test]
-fn the_train_lands_only_its_default_branchs_prs() {
-    let s = Scratch::default();
-    assert_eq!(lands(&s, "main", "main", "false"), "lands=true\n");
-    for other in ["Main", "MAIN", "release", "main2", ""] {
-        assert_eq!(
-            lands(&s, other, "main", "false"),
-            "lands=false\n",
-            "{other}"
-        );
-    }
-    assert_eq!(lands(&s, "main", "main", "true"), "lands=false\n");
 }
 
 /// GitHub, with main holding a bit of everything, the docs included, and

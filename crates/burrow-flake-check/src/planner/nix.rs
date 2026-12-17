@@ -758,7 +758,6 @@ pub fn plan_flake(opts: &PlanOptions) -> Result<GatePlan> {
     let mut plan = compute_plan(PlanInputs {
         tree,
         system,
-        eval_apart: true,
         max_legs: opts.max_legs,
         share_cold: opts.share_cold,
         store: StoreInfo {

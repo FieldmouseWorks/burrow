@@ -46,8 +46,7 @@ pub enum Change {
     Deploy,
     /// It's kept in a file on the machine, and its readers read it again at
     /// their next decision: a change takes effect then, no deploy. `file`
-    /// says which, as the guidance would name it: the reference is the one
-    /// place that does (burrow-guidance holds the rest to that).
+    /// says which: the reference is the one place that lists it.
     Live { file: &'static str },
 }
 

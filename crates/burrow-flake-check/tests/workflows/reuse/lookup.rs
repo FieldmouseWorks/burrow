@@ -397,7 +397,6 @@ fn another_tree_workflow_or_input_misses() {
     for over in [
         ("RUNNER_LABEL", "remi"),
         ("INSTALL_NIX", "false"),
-        ("APART", "false"),
         ("BURROW_MAX_LEGS", "16"),
         ("LEGS", "1"),
         ("SKIP", ""),

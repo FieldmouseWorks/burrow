@@ -776,7 +776,6 @@ fn make_plan_and_legs(tree: &str, leg_count: usize) -> (String, String, Vec<(usi
     let plan = serde_json::json!({
         "contract": "burrow-flake-plan/v1",
         "system": "x86_64-linux",
-        "eval_apart": true,
         "tree": { "git_tree": tree, "git_commit": null, "dirty": false, "flake_subpath": "" },
         "store": { "store_dir": "/nix/store", "build_store": null, "build_store_public_key": null, "substituters": [] },
         "unknown_outputs": [],

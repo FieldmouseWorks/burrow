@@ -96,6 +96,10 @@ fn ctx_for(
         ("inputs.install-nix", nix.into()),
         ("inputs.legs", V::from(1)),
         ("inputs.gate-reuse", false.into()),
+        (
+            "inputs.gate-reuse-lookup",
+            "https://lookup.example/reuse".into(),
+        ),
         ("inputs.flaky", false.into()),
         ("inputs.docs-checks", "guidance".into()),
         ("github.event_name", event.into()),
@@ -749,7 +753,6 @@ fn the_predicates_gate_names_the_store() {
             ("WORKFLOW_SHA", &wf_sha),
             ("RUNNER_LABEL", "ubuntu-latest"),
             ("INSTALL_NIX", "true"),
-            ("APART", "true"),
             ("LEGS", "1"),
             ("SKIP", "agents"),
             ("FLAKY", "false"),

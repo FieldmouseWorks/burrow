@@ -220,7 +220,7 @@
       # tests include the shared workflows' (crates/burrow-flake-check/tests/workflows), which
       # read these files and run git, jq and nix, and the gate's run its VM
       # tests in a slot of the real heavy (burrow-heavy); gh-token's make keys
-      # with openssl, burrow-house's read burrow's own house blocks, the canon's
+      # with openssl, burrow-house's read the canon's
       # crate map (docs/CANON.md), baseline_docs's the docs those tests read
       # (docs/baseline-docs.json) and their links, and burrow-test's build two
       # checkouts with the repo's .cargo. No test reads README.md, AGENTS.md,
@@ -280,7 +280,6 @@
       # The Conary burrow's crates link (crates/Cargo.lock), and the ledger's
       # package by default.
       lib.conary = import ./lib/conary.nix { inherit (nixpkgs) lib; };
-      lib.rolePolicyCheck = import ./lib/role-policy.nix { inherit self; };
 
       templates.default = {
         path = ./templates/project;
@@ -322,7 +321,6 @@
             burrow-notify = alias "burrow-health" "burrow-notify";
             burrow-robot = alias "burrow-ops" "burrow-robot";
             burrow-firmware = alias "burrow-ops" "burrow-firmware";
-            house-sync = alias "burrow-house" "house-sync";
           }
           // nixpkgs.lib.genAttrs [ "burrow-ledger-access" "burrow-ledger-sync" ] (alias "burrow-conary")
           // {

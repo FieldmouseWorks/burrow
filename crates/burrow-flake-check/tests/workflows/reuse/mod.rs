@@ -108,6 +108,10 @@ fn push(git_ref: &str, legs: u64, reuse: bool, hit: V) -> Ctx {
         ("inputs.install-nix", true.into()),
         ("inputs.legs", legs.into()),
         ("inputs.gate-reuse", reuse.into()),
+        (
+            "inputs.gate-reuse-lookup",
+            "https://lookup.example/reuse".into(),
+        ),
         ("inputs.flaky", false.into()),
         ("github.event_name", "push".into()),
         ("github.ref", git_ref.into()),
@@ -207,6 +211,28 @@ fn off_by_default_and_only_a_default_branch_push_asks() {
         step(reuse, "tools")["with"]["sparse-checkout"],
         ".github/flake-check\ncrates\nlib\n"
     );
+    // Unreachable or 502/5xx lookup skips Nix install, tools checkout, identity, and lookup.
+    let s = Scratch::default();
+    let probe = script(step(reuse, "reuse-probe"));
+    s.stub("curl", "echo -n 502\n");
+    let r = s.bash(
+        probe,
+        s.path(),
+        &[("LOOKUP", "https://lookup.example/reuse")],
+    );
+    assert_eq!(r.code, 0, "{}", r.said());
+    assert_eq!(r.outputs, "reachable=false\n");
+    s.stub("curl", "echo -n 405\n");
+    let r = s.bash(
+        probe,
+        s.path(),
+        &[("LOOKUP", "https://lookup.example/reuse")],
+    );
+    assert_eq!(r.code, 0, "{}", r.said());
+    assert_eq!(r.outputs, "reachable=true\n");
+    let mut skipped = push(MAIN, 1, true, V::Null);
+    skipped.insert("steps.reuse-probe.outputs.reachable".into(), "false".into());
+    assert_eq!(ran(reuse, &skipped), ["reuse-probe"]);
 }
 
 /// Off (the default), every run's steps are what they were: the lookup's
@@ -445,7 +471,6 @@ fn identity_env<'a>(over: &[(&'a str, &'a str)], sha: &'a str) -> Vec<(&'a str, 
         ("WORKFLOW_SHA", sha),
         ("RUNNER_LABEL", "ubuntu-latest"),
         ("INSTALL_NIX", "true"),
-        ("APART", "true"),
         ("BURROW_MAX_LEGS", ""),
         ("LEGS", "4"),
         ("SKIP", "agents"),
@@ -519,7 +544,7 @@ fn the_identity_is_the_workflows_commit_and_the_inputs_that_change_a_result() {
     assert_eq!(
         gate.as_deref().unwrap(),
         format!(
-            "{{\"inputs\":{{\"build-skip\":[\"a\",\"agents\",\"b\"],\"eval-apart\":true,\"flaky\":true,\"install-nix\":true,\"legs\":4,\"runner\":\"ubuntu-latest\"}},\"source\":\"tree\",\
+            "{{\"inputs\":{{\"build-skip\":[\"a\",\"agents\",\"b\"],\"flaky\":true,\"install-nix\":true,\"legs\":4,\"runner\":\"ubuntu-latest\"}},\"source\":\"tree\",\
              \"workflow\":{{\"commit\":\"{sha}\",\"file\":\".github/workflows/flake-check.yml\",\"repository\":\"FieldmouseWorks/burrow\",\"tree\":\"{tree}\"}}}}\n"
         )
     );
@@ -540,7 +565,7 @@ fn the_identity_is_the_workflows_commit_and_the_inputs_that_change_a_result() {
     assert_eq!(
         gate.as_deref().unwrap(),
         format!(
-            "{{\"builds\":{{\"public-key\":\"machine-1:K\",\"url\":\"https://builds.example/builds\"}},\"inputs\":{{\"build-skip\":[\"agents\"],\"eval-apart\":true,\"flaky\":true,\"install-nix\":true,\"legs\":4,\"runner\":\"ubuntu-latest\"}},\"source\":\"commit\",\
+            "{{\"builds\":{{\"public-key\":\"machine-1:K\",\"url\":\"https://builds.example/builds\"}},\"inputs\":{{\"build-skip\":[\"agents\"],\"flaky\":true,\"install-nix\":true,\"legs\":4,\"runner\":\"ubuntu-latest\"}},\"source\":\"commit\",\
              \"workflow\":{{\"commit\":\"{sha}\",\"file\":\".github/workflows/flake-check.yml\",\"repository\":\"FieldmouseWorks/burrow\",\"tree\":\"{tree}\"}}}}\n"
         )
     );

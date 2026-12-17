@@ -56,11 +56,11 @@ fn setup(d: &Path, fork: bool) {
     fs::write(d.join("big-before.rs"), "x\n".repeat(986)).unwrap();
 }
 
-fn house(d: &Path, args: &[&str], model_names: &str) -> Output {
-    house_with(d, args, model_names, &[])
+fn house(d: &Path, args: &[&str]) -> Output {
+    house_with(d, args, &[])
 }
 
-fn house_with(d: &Path, args: &[&str], model_names: &str, extra: &[(&str, &str)]) -> Output {
+fn house_with(d: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let path = format!(
         "{}:{}",
         d.join("bin").display(),
@@ -76,9 +76,7 @@ fn house_with(d: &Path, args: &[&str], model_names: &str, extra: &[(&str, &str)]
         .env("GITHUB_RUN_ID", "99")
         .env("NUMBER", "7")
         .env("HEAD_SHA", "4ead")
-        .env("GROWTH", "50")
-        .env("LINES", "1000")
-        .env("MODEL_NAMES", model_names);
+        .env("LINES", "1000");
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -101,24 +99,21 @@ fn posts() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     setup(d, false);
-    let out = house(d, &["check"], "true");
+    let out = house(d, &["check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        stdout.contains("::error title=Why not split?::"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("::error title=File size::"), "{stdout}");
     let calls = log(d);
     let posts: Vec<serde_json::Value> = calls
         .iter()
         .filter_map(|c| c.strip_prefix("body "))
         .map(|b| serde_json::from_str(b).unwrap())
         .collect();
-    assert_eq!(posts.len(), 8, "{calls:#?}");
+    assert_eq!(posts.len(), 4, "{calls:#?}");
     let context = |p: &serde_json::Value| p["context"] == "house/file-size (#7)";
     let size = posts.iter().find(|p| context(p)).unwrap();
     assert_eq!(size["state"], "failure", "{size}");
@@ -142,7 +137,7 @@ fn fork() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     setup(d, true);
-    let out = house(d, &["check"], "false");
+    let out = house(d, &["check"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(!log(d).iter().any(|c| c.contains("POST")), "{:#?}", log(d));
 }
@@ -154,7 +149,7 @@ fn blip() {
     let d = dir.path();
     setup(d, false);
     fs::write(d.join("blip"), "").unwrap();
-    let out = house(d, &["check"], "true");
+    let out = house(d, &["check"]);
     assert!(
         out.status.success(),
         "{}",
@@ -176,31 +171,26 @@ fn failures() {
     let d = dir.path();
     setup(d, false);
     fs::write(d.join("gone"), "").unwrap();
-    let out = house(d, &["check"], "true");
+    let out = house(d, &["check"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 404: Not Found"));
     assert_eq!(log(d), ["api -i -X GET repos/sam/r/pulls/7"]);
     fs::remove_file(d.join("gone")).unwrap();
     fs::remove_file(d.join("gh.log")).unwrap();
-    let out = house(d, &["check"], "maybe");
+    let out = house_with(d, &["check"], &[("LINES", "maybe")]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("MODEL_NAMES"));
-    let out = house(d, &[], "true");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LINES"));
+    let out = house(d, &[]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
     assert!(log(d).is_empty(), "{:#?}", log(d));
-    let out = house_with(
-        d,
-        &["check"],
-        "true",
-        &[("RUST_FIRST_ALLOW", "/abs/bad.py")],
-    );
+    let out = house_with(d, &["check"], &[("FILE_SIZE_ALLOW", "/abs/bad.rs")]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("RUST_FIRST_ALLOW"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("FILE_SIZE_ALLOW"));
     assert!(log(d).is_empty(), "{:#?}", log(d));
 }
 
-// Standing waivers come through FILE_SIZE_ALLOW / RUST_FIRST_ALLOW.
+// Standing waivers come through FILE_SIZE_ALLOW.
 #[test]
 fn standing_allow_env() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,7 +199,6 @@ fn standing_allow_env() {
     let out = house_with(
         d,
         &["check"],
-        "true",
         &[("FILE_SIZE_ALLOW", "my dir/big.rs # standing waiver")],
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

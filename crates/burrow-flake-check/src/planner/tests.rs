@@ -65,7 +65,6 @@ fn base_inputs(
             flake_subpath: String::new(),
         },
         system: "x86_64-linux".to_owned(),
-        eval_apart: true,
         max_legs,
         share_cold: true,
         store: StoreInfo {

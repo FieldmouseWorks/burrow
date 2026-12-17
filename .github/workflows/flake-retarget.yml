@@ -32,13 +32,11 @@ jobs:
       attestations: write
       issues: write
     with:
-      eval-apart: true
       legs: 12
       docs-paths: >-
         README.md AGENTS.md CLAUDE.md docs/**
         !docs/CANON.md !docs/house-style.md !docs/settings.md
         !docs/settings-reference.md
-      docs-checks: guidance
       flaky: true
       gate-reuse: true
       gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse

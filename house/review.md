@@ -1,4 +1,4 @@
-<!-- house:review v1 begin. Copied from FieldmouseWorks/burrow house/review.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+<!-- house:review v1 begin. Copied from FieldmouseWorks/burrow house/review.md, verbatim. Change it there, not here. -->
 For reviewers, the review bot included. Flag as P1:
 
 - a change that makes a check pass without fixing the thing it checks

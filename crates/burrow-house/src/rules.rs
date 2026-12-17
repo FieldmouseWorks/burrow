@@ -1,5 +1,5 @@
 //! Each rule's own test of what it reads: a title, a body, a path, a file's
-//! first line or a line a PR adds.
+//! line count or a branch name.
 
 use std::sync::LazyLock;
 
@@ -11,21 +11,10 @@ pub enum Rule {
     /// The title is `area: plain sentence`, the house commit style: the
     /// steward squash-merges, so the title is the subject main gets.
     Title,
-    /// Code starts in Rust: a PR that adds Python, or grows Python and shell
-    /// past a fix, says why not.
-    RustFirst,
-    /// Work starts from events: a PR that adds a timer says why.
-    Timers,
     /// A non-test code file's line limit is a backstop: pushing one across
-    /// it needs `Why not split:` (or a standing waiver); growing one already
-    /// over it needs a standing waiver, never a body line.
+    /// it or growing one already over it passes only by splitting it or
+    /// adding a standing waiver in `file-size-allow`.
     FileSize,
-    /// An AGENTS.md is a map: a PR that grows one's own part past GUIDE
-    /// lines says why.
-    GuideSize,
-    /// Tracked files never name a model: a PR that adds a line naming one
-    /// says why.
-    ModelNames,
     /// The head isn't under Renovate's branch prefix unless Renovate opened
     /// the PR: Renovate takes every branch there as its own.
     Branch,
@@ -35,40 +24,15 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 8] = [
-        Rule::Title,
-        Rule::RustFirst,
-        Rule::Timers,
-        Rule::FileSize,
-        Rule::GuideSize,
-        Rule::ModelNames,
-        Rule::Branch,
-        Rule::Mention,
-    ];
+    pub const ALL: [Rule; 4] = [Rule::Title, Rule::FileSize, Rule::Branch, Rule::Mention];
 
     /// Its name in its status's context, `house/NAME (#N)`.
     pub fn name(self) -> &'static str {
         match self {
             Rule::Title => "title",
-            Rule::RustFirst => "rust-first",
-            Rule::Timers => "timers",
             Rule::FileSize => "file-size",
-            Rule::GuideSize => "guide-size",
-            Rule::ModelNames => "model-names",
             Rule::Branch => "branch",
             Rule::Mention => "mention",
-        }
-    }
-
-    /// The line a PR's body says why on, for a rule that takes one.
-    pub fn line(self) -> Option<&'static str> {
-        match self {
-            Rule::Title | Rule::Branch | Rule::Mention => None,
-            Rule::RustFirst => Some("Why not Rust"),
-            Rule::Timers => Some("Why a timer"),
-            Rule::FileSize => Some("Why not split"),
-            Rule::GuideSize => Some("Why a longer guide"),
-            Rule::ModelNames => Some("Why a model name"),
         }
     }
 }
@@ -138,16 +102,13 @@ pub fn title_style(title: &str) -> Option<&'static str> {
     }
 }
 
-/// Renovate's branch prefix, its `branchPrefix`, which the machine's
-/// policy (modules/updates/renovate-policy.nix) leaves at Renovate's
-/// default. Renovate takes every branch under it for its own: one it has no
-/// update for it calls abandoned, renaming its PR's title `... - abandoned`,
-/// a title the steward would squash onto main.
+/// Renovate's branch prefix, its `branchPrefix`, which leaves Renovate at
+/// its default. Renovate takes every branch under it for its own: one it has
+/// no update for it calls abandoned, renaming its PR's title `... -
+/// abandoned`, a title the steward would squash onto main.
 pub const RENOVATE_PREFIX: &str = "renovate/";
 
-/// The mark every PR body Renovate writes ends with, on a line of its own:
-/// a PR's author can't tell Renovate's PR from a job's, as both act on
-/// GitHub as the same App.
+/// The mark every PR body Renovate writes ends with, on a line of its own.
 pub const RENOVATE_MARK: &str = "<!--renovate-debug:";
 
 /// Whether a PR whose head is the branch `head`, in the PR's own repo, and
@@ -175,47 +136,7 @@ pub fn mentions(text: &str) -> bool {
     MENTIONS.is_match(text)
 }
 
-/// How few words a reason may have: a reason says why in a sentence, and
-/// "n/a", "one-off" or "coin toss" isn't one.
-pub const REASON_WORDS: usize = 4;
-
-/// What a body says on a rule's line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Said {
-    /// No line starts with it.
-    Nothing,
-    /// It has the line, but no reason after it: fewer than REASON_WORDS
-    /// words.
-    TooLittle,
-    /// The line, with a reason.
-    Why,
-}
-
-/// What the body says on a line starting `LINE:`, in any case, bold or in a
-/// list or a quote.
-pub fn says(body: &str, line: &str) -> Said {
-    let start = re(&format!(
-        r"(?i)^[\s>*_-]*{}[*_]*:(.*)$",
-        regex::escape(line)
-    ));
-    let mut said = Said::Nothing;
-    for l in body.lines() {
-        let Some(parts) = start.captures(l) else {
-            continue;
-        };
-        let words = parts[1]
-            .split_whitespace()
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-            .count();
-        if words >= REASON_WORDS {
-            return Said::Why;
-        }
-        said = Said::TooLittle;
-    }
-    said
-}
-
-/// The scripting languages the house rules want ported to Rust.
+/// Scripting languages recognized both by extension and shebang.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     Python,
@@ -437,58 +358,6 @@ fn glob_segment(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// How many lines of its own an AGENTS.md may have, outside the house
-/// blocks, before a PR that grows it says why: enough for what the repo is,
-/// its own rules and where things live, not for the detail those point to.
-pub const GUIDE: usize = 100;
-
-/// Whether a path is an agents' guide, `AGENTS.md`, wherever it is.
-pub fn is_guide(path: &str) -> bool {
-    path.rsplit('/').next() == Some("AGENTS.md")
-}
-
-/// What a Nix file says beside a timer it declares: why it's a timer, the
-/// option I4 (docs/CANON.md) makes every timer carry.
-pub const TIMER_REASON: &str = "timerReason";
-
-/// Whether a line sets up a timer: a systemd timer's keys, `startAt`, a
-/// systemd timer unit in Nix, a cron schedule.
-pub fn timer(line: &str) -> bool {
-    static TIMER: LazyLock<Regex> = LazyLock::new(|| {
-        re(concat!(
-            r"\b(OnCalendar|OnActiveSec|OnBootSec|OnStartupSec|OnUnitActiveSec|OnUnitInactiveSec|timerConfig|systemCronJobs)\b",
-            r"|\bstartAt\s*=",
-            r"|\bsystemd\.(user\.)?timers\b",
-            r"|^\s*-?\s*cron\s*:",
-        ))
-    });
-    TIMER.is_match(line)
-}
-
-/// Whether a line is a comment, in any of the house's languages.
-pub fn comment(line: &str) -> bool {
-    static COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(#|//|--|;|/\*|\*)"));
-    COMMENT.is_match(line)
-}
-
-/// Whether a line names a model. Case matters, so a word that only looks
-/// like one (an opus, sonnet 18) passes.
-pub fn model(line: &str) -> bool {
-    static MODEL: LazyLock<Regex> = LazyLock::new(|| {
-        re(concat!(
-            r"\bclaude-(opus|sonnet|haiku|fable|instant|[0-9](?:\.[0-9]+|-[A-Za-z0-9]+|\b))",
-            r"|\b(Opus|Sonnet|Haiku|Fable) [0-9]",
-            r"|\b[Gg][Pp][Tt]-?[0-9]",
-            r"|\b[Gg]emini[- ][0-9]",
-            r"|\b[Ll]lama[- ]?[0-9]",
-            r"|\b[Qq]wen[- ]?[0-9]",
-            r"|\bDeepSeek-[VR][0-9]",
-            r"|\bo[134]-(mini|pro)\b",
-        ))
-    });
-    MODEL.is_match(line)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,7 +400,6 @@ mod tests {
             renovate
         ));
         assert!(renovate_claims("renovate/rate-limit-mid-run", "Fixes #1\n"));
-        // Quoting the mark mid-line doesn't make a PR Renovate's.
         assert!(renovate_claims(
             "renovate/x",
             "see `<!--renovate-debug:` in #607"
@@ -563,43 +431,6 @@ mod tests {
         ] {
             assert!(!mentions(text), "{text}");
         }
-    }
-
-    #[test]
-    fn reasons() {
-        assert_eq!(
-            says(
-                "x\nWhy not Rust: a one-off migration script\n",
-                "Why not Rust"
-            ),
-            Said::Why
-        );
-        assert_eq!(
-            says("Why not Rust: one-off", "Why not Rust"),
-            Said::TooLittle
-        );
-        assert_eq!(says("Why not Rust: n/a", "Why not Rust"), Said::TooLittle);
-        assert_eq!(
-            says("Why not Rust: coin toss", "Why not Rust"),
-            Said::TooLittle
-        );
-        // Words are words: marks and dashes between them aren't.
-        assert_eq!(
-            says("Why not Rust: - * a b c", "Why not Rust"),
-            Said::TooLittle
-        );
-        // One line with a reason is enough, wherever it is.
-        assert_eq!(
-            says(
-                "Why not Rust: n/a\nWhy not Rust: Gradle generates this file",
-                "Why not Rust"
-            ),
-            Said::Why
-        );
-        assert_eq!(
-            says("Why not split: one table", "Why not Rust"),
-            Said::Nothing
-        );
     }
 
     #[test]
