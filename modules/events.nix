@@ -27,25 +27,12 @@ let
   # service restarts. Named by its port: a switch never restarts a socket
   # that changed, but does replace one by another name.
   socket = "burrow-events-deliveries-${toString cfg.port}";
-  forwarding = cfg.landing.record != null && cfg.landing.forward != null;
   configFile = pkgs.writeText "burrow-events.json" (
     builtins.toJSON {
       inherit (cfg) kickPort;
       # The pipeline switch: below a handler's layer it gets nothing.
       pipeline = config.burrow.pipeline.file;
       deliveries = hooked;
-      # Who lands each repo (Conary#313): the record burrow-landing keeps,
-      # read again at every delivery, kick and pass.
-      # Where deliveries wait for conaryd to take them (crates/burrow-events'
-      # outbox.rs), under the state that survives a reboot.
-      landing =
-        if cfg.landing.record == null then
-          null
-        else
-          {
-            inherit (cfg.landing) record forward;
-            outbox = if forwarding then cfg.landing.outbox else null;
-          };
       handlers = lib.mapAttrs (name: h: {
         inherit (h)
           events
@@ -62,7 +49,6 @@ let
           issueTitles
           gap
           yieldTo
-          landing
           ;
         issueDir = if h.issueNumbers then "${issueDir}/${name}" else null;
       }) cfg.handlers;
@@ -309,18 +295,6 @@ in
                   one.
                 '';
               };
-              landing = mkOption {
-                type = types.bool;
-                default = false;
-                description = ''
-                  Whether this is the steward's: it takes a repo's deliveries,
-                  kicks and wake-ups only while burrow.events.landing.record
-                  says the steward holds the repo's landing (a handover away
-                  included, so its passes let go of their work). Once conaryd
-                  holds it they're conaryd's, and a wake-up booked before is
-                  spent without a pass, so the two never land at once.
-                '';
-              };
               yieldTo = mkOption {
                 type = types.nullOr types.str;
                 default = null;
@@ -346,47 +320,6 @@ in
       );
     };
 
-    landing = {
-      record = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = ''
-          The landing record (burrow-landing's, Conary#313): who lands each
-          repo's PRs, the steward or conaryd. Null: the steward lands every
-          repo's, and nothing goes to conaryd.
-        '';
-      };
-      forward = mkOption {
-        type = types.nullOr types.port;
-        default = null;
-        description = ''
-          conaryd's webhook port on 127.0.0.1: each signed delivery about a
-          repo the record gives conaryd (and no handover under way) goes on
-          to it as GitHub sent it, body and signature. It's held in
-          `outbox` before GitHub is answered (502 only if it couldn't be),
-          and sent from there until conaryd takes it, across conaryd's
-          restarts and burrow-events' own. Null: none goes.
-        '';
-      };
-      outbox = mkOption {
-        type = types.str;
-        readOnly = true;
-        default = "${config.burrow.stateDir}/events-outbox";
-        defaultText = lib.literalExpression ''"''${config.burrow.stateDir}/events-outbox"'';
-        description = ''
-          Where deliveries for conaryd wait until it takes them: one file
-          each, sent oldest first, and one it hasn't taken in nearly a day
-          (its memory of delivery ids) given up with a `not taken by
-          conaryd` line in burrow-events' log.
-        '';
-      };
-      events = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = "The events conaryd takes, which every repo's hook sends too (hookEvents) while it's forwarded to.";
-      };
-    };
-
     url = mkOption {
       type = types.nullOr types.str;
       readOnly = true;
@@ -407,12 +340,9 @@ in
       type = types.listOf types.str;
       readOnly = true;
       default = lib.unique (
-        lib.sort lib.lessThan (
-          lib.concatMap (h: h.events) (lib.attrValues cfg.handlers)
-          ++ lib.optionals (cfg.landing.forward != null) cfg.landing.events
-        )
+        lib.sort lib.lessThan (lib.concatMap (h: h.events) (lib.attrValues cfg.handlers))
       );
-      description = "Every event a handler takes, and conaryd's while it's forwarded to: what each repo's hook sends.";
+      description = "Every event a handler takes: what each repo's hook sends.";
     };
   };
 
@@ -471,12 +401,6 @@ in
           };
           users.groups.burrow-events = { };
 
-          systemd.tmpfiles.settings.burrow.${cfg.landing.outbox}.d = lib.mkIf forwarding {
-            mode = "0700";
-            user = "burrow-events";
-            group = "burrow-events";
-          };
-
           # Holds what GitHub sends while burrow-events is down for a switch, a
           # new secret or a crash: GitHub never sends again one that was refused.
           systemd.sockets.${socket} = lib.mkIf hooked {
@@ -521,8 +445,7 @@ in
               RuntimeDirectory = lib.mkIf (told != { }) "burrow-events";
               RuntimeDirectoryMode = lib.mkIf (told != { }) "0755";
               ProtectSystem = "strict";
-              ReadWritePaths = lib.mkIf forwarding [ cfg.landing.outbox ];
-              # stateDir (pipeline.json, wake files, landing record) may live under
+              # stateDir (pipeline.json, wake files) may live under
               # or symlink into /home; ProtectSystem = "strict" keeps /home read-only.
               ProtectHome = "read-only";
               PrivateTmp = true;

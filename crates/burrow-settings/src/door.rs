@@ -64,53 +64,6 @@ fn listed(cfg: &DoorConfig) -> Option<String> {
     (listed.config == digest(cfg)).then_some(listed.etag)
 }
 
-/// An engine plugin change: asked again of the owners alone, the request
-/// read from what they wrote, or None when it isn't one of theirs to answer.
-fn owner_change(
-    api: &mut dyn Api,
-    cfg: &DoorConfig,
-    owner_door: &Door,
-    issue: &burrow_github::door::Issue,
-) -> Result<Option<(String, &'static str)>, Error> {
-    if cfg.settings.owners.is_empty() {
-        return Ok(Some((
-            "Nothing changed: no authorized owners are configured for engine plugin changes (burrow.settings.owners)".into(),
-            "not_planned",
-        )));
-    }
-    // Vet opener, author, body edits, edit deletions, and title renames
-    // against `cfg.settings.owners` (which may be a strict subset of
-    // `cfg.authors`), and parse the request from that owner-vetted snapshot
-    // so there is no TOCTOU gap.
-    let (owner_text, owner_cycle) = match owner_door.written_cycle(api, issue)? {
-        Err(why) => return Ok(Some((format!("Nothing changed: {why}"), "not_planned"))),
-        Ok(written) => written,
-    };
-    let owner_args = parse_args(&owner_text);
-    let owner_words: Vec<&str> = owner_args.iter().map(String::as_str).collect();
-    if !crate::valid_command(&owner_args) || !crate::plugins::is_mutation_command(&owner_words) {
-        return Ok(None);
-    }
-    let Some(opener_id) = issue.opener_id else {
-        return Ok(None);
-    };
-    let owner_receipt = receipt_path(&cfg.state, &cfg.repo, issue.number, &owner_cycle);
-    let auth = crate::plugins::OwnerAuth {
-        id: opener_id,
-        login: issue.opener.clone(),
-        actor: format!(
-            "github:{}#{}:id:{}:{}",
-            cfg.repo, issue.number, opener_id, issue.opener
-        ),
-    };
-    Ok(Some(
-        match cfg.settings.request_as(&auth, &owner_receipt, &owner_args) {
-            Ok(said) => (said, "completed"),
-            Err(why) => (format!("Nothing changed: {why}"), "not_planned"),
-        },
-    ))
-}
-
 /// One pass, asking GitHub's list only if it changed since the last pass
 /// that finished (burrow#1693): an idle door costs a "not modified", which
 /// costs no quota. The off switch works through it with the pipeline down.
@@ -120,12 +73,6 @@ pub fn pass(api: &mut dyn Api, cfg: &DoorConfig) -> Result<(), Error> {
         label: &cfg.label,
         authors: &cfg.authors,
         what: "automated work settings",
-    };
-    let owner_door = Door {
-        repo: &cfg.repo,
-        label: &cfg.label,
-        authors: &cfg.settings.owners,
-        what: "engine plugin changes",
     };
     fs::create_dir_all(&cfg.state).map_err(|e| e.to_string())?;
     let lock = File::options()
@@ -149,24 +96,9 @@ pub fn pass(api: &mut dyn Api, cfg: &DoorConfig) -> Result<(), Error> {
             (format!("Nothing changed: {why}"), "not_planned")
         } else if !crate::valid_command(&args) {
             (
-                "Nothing changed. Ask show, set NAME VALUE --why TEXT, unset NAME --why TEXT, allow OWNER/REPO, pause OWNER/REPO, landing OWNER/REPO conaryd, pipeline off|train|proofs|review|jobs|stop|start|status [--why TEXT], pipeline TIMESTAMP, back, credit BUDGET RENEWS MONTHLY RESERVE, credit off, or plugin list|show|picker|verify|install|update|remove.".into(),
+                "Nothing changed. Ask show, set NAME VALUE --why TEXT, unset NAME --why TEXT, allow OWNER/REPO, pause OWNER/REPO, pipeline off|train|proofs|review|jobs|stop|start|status [--why TEXT], pipeline TIMESTAMP, or back.".into(),
                 "completed",
             )
-        } else if crate::plugins::is_mutation_command(&words) {
-            match owner_change(api, cfg, &owner_door, &issue)? {
-                Some(answer) => answer,
-                None => continue,
-            }
-        } else if crate::plugins::is_read_command(&words) {
-            let receipt = receipt_path(&cfg.state, &cfg.repo, issue.number, &cycle);
-            match cfg.settings.request(
-                &receipt,
-                &args,
-                &format!("github:{}#{}:{}", cfg.repo, issue.number, issue.opener),
-            ) {
-                Ok(said) => (said, "completed"),
-                Err(why) => (format!("Nothing changed: {why}"), "not_planned"),
-            }
         } else if crate::set::ask(&words).is_some() {
             // Refused by what's in force now: answered, so one refusal
             // doesn't hold up every later request.
@@ -271,7 +203,6 @@ mod tests {
                 overlay: dir.path().join("overlay.json"),
                 pipeline: dir.path().join("pipeline.json"),
                 allowed: vec!["sam/code".into()],
-                pipeline_repos: vec![],
                 ..Default::default()
             },
         };
@@ -451,7 +382,6 @@ mod tests {
                 overlay: dir.path().join("overlay.json"),
                 pipeline: dir.path().join("pipeline.json"),
                 allowed: vec!["sam/code".into()],
-                conaryd: vec!["sam/box".into()],
                 ..Default::default()
             },
         };
@@ -481,15 +411,12 @@ mod tests {
         // Refused by the schema, or by what the overlay holds: each is
         // answered, the pass goes on, and nothing changes.
         cfg.settings
-            .command(
-                &["landing".into(), "sam/box".into(), "conaryd".into()],
-                "host",
-            )
+            .command(&["allow".into(), "sam/box".into()], "host")
             .unwrap();
         let kept = fs::read(&cfg.settings.overlay).unwrap();
         for (i, (body, why)) in [
-            ("set autoland.rounds 3 --why more", crate::schema::NIX),
-            ("unset settings.landing --why x", "can't be handed back"),
+            ("set settings.allowed [] --why more", crate::schema::NIX),
+            ("unset github.machinery --why x", crate::schema::NIX),
         ]
         .into_iter()
         .enumerate()
@@ -506,37 +433,5 @@ mod tests {
             assert!(closed.contains("not_planned"), "{closed}");
             assert_eq!(fs::read(&cfg.settings.overlay).unwrap(), kept);
         }
-    }
-
-    #[test]
-    fn a_pr_handed_to_the_steward_is_refused() {
-        // The steward is gone (burrow#1310): even its authors' ask hands
-        // nothing over, and the door's answer says why.
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = DoorConfig {
-            repo: "sam/box".into(),
-            label: "settings".into(),
-            authors: vec![burrow_github::fake::author("sam")],
-            state: dir.path().join("door"),
-            settings: Config {
-                overlay: dir.path().join("overlay.json"),
-                ..Default::default()
-            },
-        };
-        let ask = format!("land sam/game#4 {}", "d".repeat(40));
-        let mut api = github("sam", None, &ask);
-        pass(&mut api, &cfg).unwrap();
-        assert!(cfg.settings.decision("sam/game").unwrap().handed.is_empty());
-        assert!(!cfg.settings.allows("sam/game").unwrap());
-        let said: Vec<String> = api
-            .asked("POST")
-            .iter()
-            .filter(|a| a.1.ends_with("/comments"))
-            .filter_map(|a| a.2.as_ref().map(ToString::to_string))
-            .collect();
-        assert!(
-            said.iter().any(|c| c.contains("the steward is gone")),
-            "{said:?}"
-        );
     }
 }

@@ -109,10 +109,6 @@ const SYNTHETIC_TREE: &[(&str, &str)] = &[
             inherit (config.burrow) authors;
           });
         in {
-          options.burrow.settings.owners = lib.mkOption {
-            type = lib.types.listOf (import ../lib/github-author.nix { inherit lib; });
-            default = lib.filter (a: !lib.hasSuffix "[bot]" a.login) config.burrow.authors;
-          };
           config = lib.mkIf cfg.door.enable {
             assertions = [{ assertion = config.burrow.authors != [ ]; }];
           };

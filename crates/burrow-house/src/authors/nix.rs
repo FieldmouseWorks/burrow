@@ -717,8 +717,6 @@ fn is_allowed_non_door_option(file: &str, option: &str) -> bool {
         ("modules/autoland.nix", "burrow.autoland.authors")
             // PR-author login list whose workflow runs count toward degradation keys.
             | ("modules/watchdog/degradations.nix", "burrow.watchdog.degradations.authors")
-            // Owner subset authorized for engine plugin install/update/remove mutations.
-            | ("modules/settings.nix", "burrow.settings.owners")
             // Ledger reviewer/bot accounts (not issue door authors).
             | ("modules/ledger.nix", "burrow.ledger.reviewers")
             | ("modules/ledger.nix", "burrow.ledger.reviewAuthors")

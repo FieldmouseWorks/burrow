@@ -7,15 +7,13 @@ fn words(line: &str) -> Vec<String> {
 }
 
 /// A machine whose flake allows sam/code and the pipeline's own sam/lead,
-/// and lets conaryd be given sam/box, with the pipeline at `jobs`.
+/// with the pipeline at `jobs`.
 fn machine(dir: &Path) -> Config {
     let cfg = Config {
         overlay: dir.join("settings/overlay.json"),
         pipeline: dir.join("pipeline.json"),
         allowed: vec!["sam/code".into(), "sam/lead".into()],
         pipeline_repos: vec!["sam/lead".into()],
-        conaryd: vec!["sam/box".into()],
-        ..Default::default()
     };
     pipeline::seed(&cfg.pipeline, Level::Jobs).unwrap();
     cfg
@@ -123,18 +121,6 @@ fn a_live_option_round_trips_through_set_show_and_unset() {
         .unwrap();
     assert!(cfg.allows("sam/code").unwrap());
     assert!(shown(&cfg, UNTIL).contains("null  (default; last: "));
-
-    // A repo given to conaryd, as `landing` gives it.
-    cfg.command(
-        &words(r#"set settings.landing {"sam/box": "conaryd"} --why the flow takes it"#),
-        "sam",
-    )
-    .unwrap();
-    assert_eq!(
-        cfg.landing_owners().unwrap(),
-        BTreeMap::from([("sam/box".to_owned(), landing::Owner::Conaryd)])
-    );
-    assert!(shown(&cfg, LANDING).contains(r#"{"sam/box":"conaryd"}  (overlay; last: "#));
 }
 
 #[test]
@@ -153,10 +139,6 @@ fn a_bad_value_is_refused_and_changes_nothing() {
         (
             "set settings.pipelineUntil -5 --why x",
             "settings.pipelineUntil: -5 is not a whole number from 0",
-        ),
-        (
-            r#"set settings.landing {"sam/box": "steward"} --why x"#,
-            r#"settings.landing: sam/box: "steward" is not one of conaryd"#,
         ),
         // Not JSON, or not a repo, or one repo twice.
         (
@@ -187,28 +169,11 @@ fn a_bad_value_is_refused_and_changes_nothing() {
             "set settings.pipelineUntil 1 --why x",
             "pipeline deadline must be in the future",
         ),
-        (
-            r#"set settings.landing {"sam/web": "conaryd"} --why x"#,
-            "conaryd has no flow configuration for sam/web",
-        ),
     ] {
         let err = cfg.command(&words(line), "sam").unwrap_err();
         assert!(err.starts_with(why), "{line}: {err}");
         assert_eq!(fs::read(&cfg.overlay).unwrap(), kept, "{line}");
         assert_eq!(log(&cfg), logged, "{line}");
-    }
-    // A repo given to conaryd isn't taken back by leaving it out, nor by
-    // unset: the steward it would go back to is gone.
-    cfg.command(&words("landing sam/box conaryd"), "sam")
-        .unwrap();
-    let kept = fs::read(&cfg.overlay).unwrap();
-    for line in [
-        "set settings.landing {} --why x",
-        "unset settings.landing --why x",
-    ] {
-        let err = cfg.command(&words(line), "sam").unwrap_err();
-        assert!(err.starts_with("sam/box can't be handed back"), "{err}");
-        assert_eq!(fs::read(&cfg.overlay).unwrap(), kept, "{line}");
     }
 }
 
@@ -236,15 +201,14 @@ fn an_option_that_isnt_live_is_refused_with_its_reason() {
         }
     }
     assert!(!cfg.overlay.exists() && log(&cfg).is_empty());
-    // A flake option, and live ones kept outside the overlay, each with
-    // its own reason.
+    // Flake options are refused with schema::NIX.
     let reason = |name: &str| match schema::find(name).unwrap().write {
         Write::Refused(reason) => reason,
         Write::Overlay(_) => panic!("{name} is written"),
     };
-    assert_eq!(reason("autoland.rounds"), schema::NIX);
-    assert!(reason("proj.roles").contains("settings role ROLE ENGINE"));
-    assert!(reason("proj.usageHolds").contains("proj usage hold"));
+    assert_eq!(reason("authors"), schema::NIX);
+    assert_eq!(reason("settings.allowed"), schema::NIX);
+    assert_eq!(reason("github.machinery"), schema::NIX);
     assert!(refused > SETTINGS.len() / 2);
 }
 
@@ -258,10 +222,10 @@ fn show_names_each_values_layer_and_its_last_logged_change() {
         line.ends_with(r#"["sam/code","sam/lead"]  (flake; deploy to change)"#),
         "{line}"
     );
-    cfg.conaryd.clear();
-    let line = shown(&cfg, "landing.conaryd");
+    cfg.allowed.clear();
+    let line = shown(&cfg, "settings.allowed");
     assert!(line.ends_with("[]  (default; deploy to change)"), "{line}");
-    cfg.conaryd = vec!["sam/box".into()];
+    cfg.allowed = vec!["sam/code".into(), "sam/lead".into()];
 
     // An older verb is logged under the option it changes.
     cfg.command(&words("pause sam/web"), "sam").unwrap();
@@ -271,9 +235,6 @@ fn show_names_each_values_layer_and_its_last_logged_change() {
             && line.ends_with(" by sam: pause sam/web)"),
         "{line}"
     );
-    cfg.command(&words("landing sam/box conaryd"), "kim")
-        .unwrap();
-    assert!(shown(&cfg, LANDING).ends_with(" by kim: landing sam/box conaryd)"));
     assert!(shown(&cfg, UNTIL).ends_with("(default; no change logged)"));
     let until = now() + 60;
     cfg.command(&words(&format!("pipeline {until}")), "sam")
@@ -305,92 +266,6 @@ fn show_names_each_values_layer_and_its_last_logged_change() {
     assert!(cfg.show().unwrap().starts_with(&cfg.show_for(&[]).unwrap()));
 }
 
-/// A repo given to conaryd stays given after a deploy takes it off the
-/// repos conaryd may have: neither `set` nor `unset` drops it, and the
-/// door refuses before it asks. Kept as it is, other repos may join it.
-#[test]
-fn a_repo_given_to_conaryd_stays_given_once_conaryd_may_not_have_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = machine(dir.path());
-    cfg.conaryd = vec!["sam/box".into(), "sam/game".into()];
-    cfg.command(&words("landing sam/box conaryd"), "sam")
-        .unwrap();
-    // The next deploy lists sam/game alone.
-    cfg.conaryd = vec!["sam/game".into()];
-    let kept = fs::read(&cfg.overlay).unwrap();
-    let receipt = dir.path().join("receipt");
-    for line in [
-        "set settings.landing {} --why x",
-        r#"set settings.landing {"sam/game": "conaryd"} --why x"#,
-        "unset settings.landing --why x",
-    ] {
-        let args = words(line);
-        let refused = kept_by_conaryd("sam/box");
-        assert_eq!(cfg.command(&args, "sam").unwrap_err(), refused, "{line}");
-        assert_eq!(cfg.set_refusal(&receipt, &args).unwrap(), Some(refused));
-        assert_eq!(fs::read(&cfg.overlay).unwrap(), kept, "{line}");
-    }
-    cfg.command(
-        &words(r#"set settings.landing {"sam/box": "conaryd", "sam/game": "conaryd"} --why x"#),
-        "sam",
-    )
-    .unwrap();
-    cfg.command(&words("pause sam/box"), "sam").unwrap();
-    assert_eq!(
-        cfg.landing_set().unwrap().into_keys().collect::<Vec<_>>(),
-        ["sam/box", "sam/game"]
-    );
-    // Nor does `put` itself hand a repo to the steward, new or given.
-    for (repo, owner) in [
-        ("sam/box", landing::Owner::Steward),
-        ("sam/game", landing::Owner::Steward),
-    ] {
-        let mut state = cfg.read().unwrap();
-        let mut given = state.landing.clone();
-        given.insert(repo.into(), owner);
-        let err = cfg.put(&mut state, Put::Landing(given)).unwrap_err();
-        assert_eq!(err, kept_by_conaryd(repo));
-    }
-    let mut state = cfg.read().unwrap();
-    let mut given = state.landing.clone();
-    given.insert("sam/new".into(), landing::Owner::Steward);
-    let err = cfg.put(&mut state, Put::Landing(given)).unwrap_err();
-    assert_eq!(err, kept_by_conaryd("sam/new"));
-}
-
-/// A repo `set` newly pauses loses its handoffs, as `pause` takes them;
-/// one it leaves paused keeps them, unless `pause` asks again.
-#[test]
-fn a_pause_by_set_revokes_its_repos_handoffs() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = machine(dir.path());
-    let handed = |pr: u64| crate::Handed {
-        pr,
-        head: "d".repeat(40),
-        at: 1,
-        actor: "old".into(),
-    };
-    let state = Overlay {
-        repos: BTreeMap::from([("sam/web".to_owned(), false)]),
-        handoffs: BTreeMap::from([
-            ("sam/web#1".to_owned(), handed(1)),
-            ("sam/code#2".to_owned(), handed(2)),
-        ]),
-        ..Default::default()
-    };
-    fs::create_dir_all(cfg.overlay.parent().unwrap()).unwrap();
-    fs::write(&cfg.overlay, serde_json::to_vec(&state).unwrap()).unwrap();
-    let held = || cfg.handoffs().unwrap().into_keys().collect::<Vec<_>>();
-    cfg.command(
-        &words(r#"set settings.repositoryOverrides {"sam/web": false, "sam/code": false} --why x"#),
-        "sam",
-    )
-    .unwrap();
-    assert_eq!(held(), ["sam/web#1"]);
-    cfg.command(&words("pause sam/web"), "sam").unwrap();
-    assert!(held().is_empty());
-}
-
 #[test]
 fn show_says_so_when_the_log_cant_be_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -410,7 +285,7 @@ fn each_option_the_overlay_keeps_has_its_field() {
         .filter(|s| matches!(s.write, Write::Overlay(_)))
         .map(|s| s.name)
         .collect();
-    assert_eq!(overlay, [REPOS, UNTIL, LANDING]);
+    assert_eq!(overlay, [REPOS, UNTIL]);
     for name in overlay {
         let default = schema::find(name).unwrap().default_value().unwrap();
         let put = Put::parse(name, &default).unwrap();

@@ -285,19 +285,6 @@ pub fn serve(
         let started = !ready.is_empty();
         let mut ready = ready.into_iter();
         while let Some((pass, scope)) = ready.next() {
-            // The steward's pass over a repo conaryd now lands (`landing`)
-            // doesn't start, however it was booked (a wake-up from before
-            // the handover, say): it's spent, so the same booking isn't
-            // taken again.
-            if let Pass::Repo(repo) = &pass
-                && !h.holds(repo)
-            {
-                eprintln!("{name}: {pass} skipped: conaryd lands it");
-                line.done(&pass, true, now());
-                // A line held for it hears it's gone.
-                refresh();
-                continue;
-            }
             // Below its layer it's spent too, however it was asked for: a
             // level raised again kicks a full pass (modules/events.nix'
             // switched units start with their layer's target).

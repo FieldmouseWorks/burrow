@@ -4,7 +4,7 @@
 //! machine, written to the overlay under the settings lock, and logged with
 //! its actor and reason. Any other option is refused with the reason the
 //! schema declares for it. The older verbs (`allow`, `pause`, `pipeline
-//! UNTIL`, `back`, `landing`) put their option's new value through the same
+//! UNTIL`, `back`) put their option's new value through the same
 //! [`Config::put`], so neither can skip what the other checks.
 
 use std::collections::BTreeMap;
@@ -17,12 +17,11 @@ use serde_json::{Map, Value, json};
 use crate::live::{self, Document as _};
 use crate::schema::{self, Lasts, SETTINGS, Setting, Write};
 use crate::show::{Origin, Reading};
-use crate::{Config, Overlay, landing, now};
+use crate::{Config, Overlay, now};
 
 /// The options the overlay keeps, each its own field of it.
 pub(crate) const REPOS: &str = "settings.repositoryOverrides";
 pub(crate) const UNTIL: &str = "settings.pipelineUntil";
-pub(crate) const LANDING: &str = "settings.landing";
 
 pub(crate) const USAGE: &str = "settings set NAME VALUE --why TEXT | unset NAME --why TEXT";
 
@@ -33,8 +32,6 @@ pub(crate) enum Put {
     Repos(BTreeMap<String, bool>),
     /// Until when only the pipeline's repos may move; None for no hold.
     Until(Option<i64>),
-    /// The repos given to conaryd, keyed lowercase.
-    Landing(BTreeMap<String, landing::Owner>),
 }
 
 impl Put {
@@ -42,7 +39,6 @@ impl Put {
     fn parse(name: &str, value: &Value) -> Result<Self, String> {
         Ok(match name {
             REPOS => Put::Repos(repos(name, value)?),
-            LANDING => Put::Landing(repos(name, value)?),
             UNTIL => Put::Until(match value {
                 Value::Null => None,
                 v => Some(
@@ -137,25 +133,6 @@ fn parse(verb: &str, rest: &[&str]) -> Result<Ask, String> {
     })
 }
 
-/// What `refused` and `landing OWNER/REPO steward` say of taking a repo
-/// back from conaryd.
-pub(crate) fn kept_by_conaryd(repo: &str) -> String {
-    format!(
-        "{repo} can't be handed back to the steward: the steward is gone (burrow#1310). \
-         To stop conaryd landing it, pause it (settings pause {repo})."
-    )
-}
-
-pub(crate) fn no_flow(repo: &str) -> String {
-    format!("conaryd has no flow configuration for {repo}: add it to burrow.landing.conaryd first")
-}
-
-/// A pause is newer than any handoff in its repo: it revokes them.
-pub(crate) fn revoke(state: &mut Overlay, repo: &str) {
-    let prefix = format!("{repo}#");
-    state.handoffs.retain(|pr, _| !pr.starts_with(&prefix));
-}
-
 /// NAME's value in STATE where the overlay sets it; None where it's the
 /// default (an empty map, or no hold or one whose time has passed).
 fn held(state: &Overlay, name: &str) -> Option<Value> {
@@ -165,7 +142,6 @@ fn held(state: &Overlay, name: &str) -> Option<Value> {
             .pipeline_until
             .filter(|t| *t > now())
             .map(|t| json!(t)),
-        LANDING => (!state.landing.is_empty()).then(|| json!(state.landing)),
         _ => None,
     }
 }
@@ -207,7 +183,6 @@ fn logged_option(change: &[String]) -> Option<&'static str> {
         ["allow" | "pause", _] => Some(REPOS),
         ["back"] => Some(UNTIL),
         ["pipeline", until] if until.parse::<i64>().is_ok() => Some(UNTIL),
-        ["landing", _, _] => Some(LANDING),
         _ => None,
     }
 }
@@ -227,12 +202,19 @@ fn last_logged(log: &Path) -> Result<BTreeMap<&'static str, String>, String> {
             continue;
         };
         if let Some(name) = logged_option(&entry.change) {
-            let when = crate::credit::stamp(entry.at);
+            let when = stamp(entry.at);
             let what = entry.change.join(" ");
             last.insert(name, format!("{when} by {}: {what}", entry.actor));
         }
     }
     Ok(last)
+}
+
+fn stamp(at: i64) -> String {
+    jiff::Timestamp::from_second(at).map_or_else(
+        |_| at.to_string(),
+        |t| t.strftime("%Y-%m-%d %H:%M:%SZ").to_string(),
+    )
 }
 
 impl Config {
@@ -242,14 +224,6 @@ impl Config {
     pub(crate) fn put(&self, state: &mut Overlay, put: Put) -> Result<(), String> {
         match put {
             Put::Repos(repos) => {
-                let paused: Vec<&String> = repos
-                    .iter()
-                    .filter(|(repo, allowed)| !**allowed && state.repos.get(*repo) != Some(&false))
-                    .map(|(repo, _)| repo)
-                    .collect();
-                for repo in paused {
-                    revoke(state, repo);
-                }
                 state.repos = repos;
             }
             Put::Until(until) => {
@@ -257,32 +231,6 @@ impl Config {
                     return Err("pipeline deadline must be in the future".into());
                 }
                 state.pipeline_until = until;
-            }
-            Put::Landing(given) => {
-                use landing::Owner::Conaryd;
-                // A repo given to conaryd stays given, whether or not a
-                // later deploy took it off the repos conaryd may have.
-                if let Some((repo, _)) = state
-                    .landing
-                    .iter()
-                    .find(|(r, owner)| **owner == Conaryd && given.get(*r) != Some(&Conaryd))
-                {
-                    return Err(kept_by_conaryd(repo));
-                }
-                // One newly given goes to conaryd, never the steward, and
-                // only where conaryd has a flow configuration for it.
-                for (repo, owner) in &given {
-                    if state.landing.get(repo) == Some(owner) {
-                        continue;
-                    }
-                    if *owner != Conaryd {
-                        return Err(kept_by_conaryd(repo));
-                    }
-                    if !self.may_have(repo) {
-                        return Err(no_flow(repo));
-                    }
-                }
-                state.landing = given;
             }
         }
         Ok(())
@@ -345,14 +293,12 @@ impl Config {
     /// its value, its layer, and for one the overlay keeps, the change
     /// log's last entry for it. The config carries the flake's values but
     /// not whether the flake set them, so one equal to the schema's default
-    /// reads as the default (`proj settings show` has the flake's word).
+    /// reads as the default.
     pub(crate) fn options(&self) -> Result<String, String> {
         let state = self.read()?;
         let logged = last_logged(&self.overlay.with_extension("log"));
         let flake = |name: &str| match name {
             "settings.allowed" => Some(json!(self.allowed)),
-            "landing.conaryd" => Some(json!(self.conaryd)),
-            "settings.plugins.fallback" => Some(json!(self.plugin_fallback)),
             _ => None,
         };
         let readings: Vec<(&Setting, Reading)> = SETTINGS

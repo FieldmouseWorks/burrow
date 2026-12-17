@@ -12,8 +12,8 @@ fn the_reference_command_documents_every_option_and_its_read_door() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("`proj settings show` prints the value in force"));
-    assert!(!text.contains("`settings show`"));
+    assert!(text.contains("`settings show` prints the value in force"));
+    assert!(!text.contains("`proj settings show`"));
     for setting in burrow_settings::schema::SETTINGS {
         assert_eq!(
             text.matches(&format!("| `{}` |", setting.name)).count(),

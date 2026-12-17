@@ -1,14 +1,12 @@
 # The pipeline switch, for real (modules/pipeline.nix, crates/burrow-settings'
 # pipeline.rs): a machine whose level was never set runs no layer; each
 # level up starts its layer's units, timers and sockets, each level down
-# stops them within the canon's 120 s and writes the flow's machine pause
-# first, while essentials and the switch's revert timer keep running; below
-# its layer no timer, socket or hand start brings a unit up; a level that
-# can't be read is `off`; and the level holds across a reboot.
+# stops them within the canon's 120 s, while essentials and the switch's
+# revert timer keep running; below its layer no timer, socket or hand start
+# brings a unit up; a level that can't be read is `off`; and the level holds
+# across a reboot.
 { self, pkgs }:
 let
-  # The flow's `cn`, as the switch runs it: it says what it was asked.
-  cn = pkgs.writeShellScript "cn" ''echo "$*" >> /tmp/cn.log'';
   sleeper = layer: {
     description = "A ${layer} unit that runs until stopped";
     wantedBy = [ "multi-user.target" ];
@@ -28,15 +26,8 @@ pkgs.testers.runNixOSTest {
       isNormalUser = true;
       uid = 1001;
     };
-    # The flow, as the switch sees it: its pause written as its user.
-    burrow.pipeline.flow = {
-      unit = "flow.service";
-      user = "dev";
-      cn = "${cn}";
-      env = { };
-    };
     systemd.services = {
-      flow = sleeper "train";
+      train = sleeper "train";
       essential = sleeper "essential";
       proofs = sleeper "proofs";
       jobs = sleeper "jobs" // {
@@ -105,7 +96,7 @@ pkgs.testers.runNixOSTest {
         for unit in off:
             machine.wait_until_fails(f"systemctl is-active --quiet {unit}", timeout=120)
 
-    every = ["flow.service", "proofs.service", "jobs.timer", "listener.socket", "watched.path", "watched.service"]
+    every = ["train.service", "proofs.service", "jobs.timer", "listener.socket", "watched.path", "watched.service"]
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("burrow-pipeline.service")
@@ -118,7 +109,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("ls /run/burrow/layer-*")
 
     with subtest("below its layer, no hand start, timer or socket brings a unit up"):
-        machine.succeed("systemctl start flow.service jobs.timer listener.socket")
+        machine.succeed("systemctl start train.service jobs.timer listener.socket")
         for unit in every:
             assert not active(unit), unit
 
@@ -131,14 +122,14 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start jobs.service")
         machine.wait_for_unit("jobs.service")
 
-    with subtest("off stops every layer within 120 s, pauses the flow first, and leaves the revert armed"):
+    with subtest("off stops every layer within 120 s and leaves the revert armed"):
         # The switch's revert, armed as burrow-switch arms it: a transient
         # timer, in no layer.
         machine.succeed("systemd-run --on-active=1h --unit=burrow-revert ${pkgs.coreutils}/bin/true")
         machine.succeed("systemctl is-active --quiet burrow-revert.timer")
         machine.succeed("systemctl start --no-block pass.service")
         machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState --value pass.service)\" = activating", timeout=30)
-        settings("stop --why fixing the flow")
+        settings("stop --why stopping")
         layers([], every + ["jobs.service", "pass.service"])
         assert machine.succeed("systemctl show -p ActiveState --value pass.service").strip() == "inactive"
         assert machine.succeed("systemctl show -p ActiveState --value watched.path").strip() == "inactive"
@@ -149,16 +140,10 @@ pkgs.testers.runNixOSTest {
         assert active("essential.service")
         machine.succeed("systemctl is-active --quiet burrow-revert.timer")
         machine.fail("ls /run/burrow/layer-*")
-        asked = machine.succeed("cat /tmp/cn.log")
-        assert "flow pause --all --reason burrow pipeline: off, set by dev: fixing the flow" in asked, asked
-        machine.succeed("test -s /var/lib/burrow/settings/pipeline.flow-paused")
 
-    with subtest("train turns on the train alone and lifts the flow's pause"):
-        machine.succeed("rm /tmp/cn.log")
+    with subtest("train turns on the train alone"):
         settings("start train")
-        layers(["flow.service"], ["proofs.service", "jobs.timer", "listener.socket"])
-        machine.wait_until_succeeds("grep -q 'flow resume --all' /tmp/cn.log")
-        machine.fail("test -e /var/lib/burrow/settings/pipeline.flow-paused")
+        layers(["train.service"], ["proofs.service", "jobs.timer", "listener.socket"])
         machine.succeed("systemctl start jobs.timer listener.socket")
         assert not active("jobs.timer") and not active("listener.socket")
 
@@ -177,16 +162,16 @@ pkgs.testers.runNixOSTest {
     with subtest("changes faster than they're applied: the last one holds, and the switch keeps watching"):
         for level in ["jobs", "off", "review", "train", "jobs", "off", "proofs"]:
             settings(level)
-        layers(["flow.service", "proofs.service"], ["jobs.timer", "listener.socket"])
+        layers(["train.service", "proofs.service"], ["jobs.timer", "listener.socket"])
         machine.succeed("systemctl is-active --quiet burrow-pipeline.service")
 
     with subtest("the level holds across a reboot"):
         settings("proofs")
-        layers(["flow.service", "proofs.service"], ["jobs.timer"])
+        layers(["train.service", "proofs.service"], ["jobs.timer"])
         machine.shutdown()
         machine.start()
         machine.wait_for_unit("multi-user.target")
-        layers(["flow.service", "proofs.service"], ["jobs.timer", "listener.socket"])
+        layers(["train.service", "proofs.service"], ["jobs.timer", "listener.socket"])
         assert active("essential.service")
 
     with subtest("an active layer unit whose target was already inactive is still stopped at off"):

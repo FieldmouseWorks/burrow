@@ -1,8 +1,7 @@
 # Admission settings and the independent settings door: on a machine with
 # burrow.events.host set, the door gets both its essential 30s polling timer and
 # the events fast path; without events.host, it keeps only the timer.
-# extraRoles merges cleanly with hostRoles, and burrow-settings mutates
-# allow/pause state atomically against the live overlay.
+# burrow-settings mutates allow/pause state atomically against the live overlay.
 {
   self,
   pkgs,
@@ -19,10 +18,6 @@ let
     ];
     burrow.settings = {
       allowed = [ "sam/kept" ];
-      extraRoles = [
-        "front-doors"
-        "career-drift"
-      ];
       door = {
         enable = true;
         repo = "sam/kept";
@@ -43,11 +38,6 @@ let
   cfgFile = hooked.burrow.settings.file;
 in
 assert tracked == null;
-assert
-  hooked.burrow.settings.effective.hostRoles == [
-    "front-doors"
-    "career-drift"
-  ];
 assert hooked.burrow.settings.effective.allowed == [ "sam/kept" ];
 assert hooked.systemd.timers.burrow-settings-door.timerConfig.OnUnitInactiveSec == "30s";
 assert hooked.burrow.timerReason.burrow-settings-door != "";
