@@ -721,7 +721,7 @@ mod tests {
             .open(&lock_path)
             .unwrap();
         burrow_test::permissions(&lock_path, 0o600);
-        lock.try_lock().unwrap();
+        lock.lock().unwrap();
         let pool = Pool::in_dir(state.path().to_path_buf(), "locked:apart".into());
         let gauge = Gauge {
             room: Box::new(|| Ok(16 * G)),
@@ -1130,7 +1130,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        lock.try_lock().unwrap();
+        lock.lock().unwrap();
 
         let room_now = Arc::new(Mutex::new(ROOM));
         let room_r = room_now.clone();
