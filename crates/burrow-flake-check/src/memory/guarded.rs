@@ -1,7 +1,7 @@
 //! Single memory-heavy command execution under reservation admission and
 //! runtime watch.
 use super::{Gauge, POLL, note};
-use crate::reserve::{Pool, RESERVE};
+use crate::reserve::{Pool, RESERVE, machine_pool};
 use crate::{Command, Output, Result, Stdio, err, io};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use std::time::Duration;
 /// (e.g. `whole-16`, `whole-8`, `whole-4`, `whole-2`).
 pub fn guarded_with_key(c: Command, what: &str, key: &str) -> Result<Output> {
     let gauge = Gauge::machine();
-    let pool = Pool::machine(key);
+    let pool = machine_pool(key);
     guarded_within_pool(&gauge, &pool, c, what)
 }
 #[cfg(test)]

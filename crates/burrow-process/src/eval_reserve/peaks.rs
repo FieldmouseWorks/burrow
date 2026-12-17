@@ -6,10 +6,16 @@ use serde::{Deserialize, Serialize};
 
 /// Recent peak samples kept per evaluation key.
 pub(super) const PEAK_WINDOW: usize = 16;
+/// Prefix of anonymous work-tree evaluation keys derived from `cwd`.
+pub(super) const TREE_KEY_PREFIX: &str = "tree:";
 /// Distinct evaluation keys a single dynamic UID may introduce per coalescing window.
 pub(super) const MAX_PEAK_KEYS_PER_DYNAMIC_UID: usize = 12;
 /// Coalescing window for dynamic-UID peak updates on the same key (10 minutes).
 pub(super) const DYNAMIC_PEAK_COALESCE_MS: u64 = 10 * 60 * 1000;
+/// Most evaluation keys `peaks.json` keeps learned.
+pub(super) const MAX_PEAK_KEYS: usize = 256;
+/// Most of those that may be one work tree's own (`tree:` keys without a repository name).
+pub(super) const MAX_TREE_PEAK_KEYS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct PeakEntry {
@@ -65,16 +71,70 @@ impl PeakFile {
         }
     }
 
-    pub(super) fn evict_oldest(&mut self) {
-        if let Some(oldest) = self
-            .peaks
-            .iter()
-            .min_by_key(|(_, entry)| entry.updated_ms)
-            .map(|(k, _)| k.clone())
-        {
-            self.peaks.remove(&oldest);
+    /// Learns `peak` for `key` as [`Self::record`] does, first evicting
+    /// what the table's bounds say must go for a new key: [`MAX_PEAK_KEYS`]
+    /// in all, and no more than [`MAX_TREE_PEAK_KEYS`] of them `tree:` keys.
+    /// `tree:` keys only ever displace each other, oldest first; a persistent
+    /// key displaces the oldest `tree:` key first, and the oldest persistent
+    /// one only when persistent keys alone fill the table. `may_evict` false
+    /// learns only what needs no eviction. Nothing changes when it errs.
+    pub(super) fn learn(
+        &mut self,
+        key: &str,
+        peak: i128,
+        floor: i128,
+        now: u64,
+        may_evict: bool,
+    ) -> Result<(), &'static str> {
+        let evict = self.evictions_for(key)?;
+        if !evict.is_empty() && !may_evict {
+            return Err("dynamic user cannot evict existing evaluation peak keys");
         }
+        for old in &evict {
+            self.peaks.remove(old);
+        }
+        self.record(key, peak, floor, now);
+        Ok(())
     }
+
+    /// The keys to evict, oldest first, before `key` may be learned.
+    fn evictions_for(&self, key: &str) -> Result<Vec<String>, &'static str> {
+        if self.peaks.contains_key(key) {
+            return Ok(Vec::new());
+        }
+        let oldest_first = |tree: bool| {
+            let mut keys: Vec<(&String, u64)> = self
+                .peaks
+                .iter()
+                .filter(|(k, _)| is_tree_key(k) == tree)
+                .map(|(k, e)| (k, e.updated_ms))
+                .collect();
+            keys.sort_by_key(|&(k, at)| (at, k));
+            keys.into_iter().map(|(k, _)| k.clone())
+        };
+        let trees = oldest_first(true).collect::<Vec<_>>();
+        let over_total = (self.peaks.len() + 1).saturating_sub(MAX_PEAK_KEYS);
+        if is_tree_key(key) {
+            let over_trees = (trees.len() + 1).saturating_sub(MAX_TREE_PEAK_KEYS);
+            let need = over_total.max(over_trees);
+            if need > trees.len() {
+                return Err(
+                    "persistent evaluation peak keys fill the table; a tree: key never displaces one",
+                );
+            }
+            return Ok(trees.into_iter().take(need).collect());
+        }
+        Ok(trees
+            .into_iter()
+            .chain(oldest_first(false))
+            .take(over_total)
+            .collect())
+    }
+}
+
+/// Whether `key` is an anonymous work-tree key (`tree:...`).
+pub(super) fn is_tree_key(key: &str) -> bool {
+    key.starts_with(TREE_KEY_PREFIX)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,5 +229,101 @@ impl DynamicPeakLimiter {
         if let Some(slot) = self.slots.get_mut(&uid).and_then(|m| m.get_mut(key)) {
             slot.window_start_ms = slot.window_start_ms.saturating_sub(delta_ms);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLOOR: i128 = 2 << 30;
+    const G: i128 = 1 << 30;
+
+    fn tree_count(peaks: &PeakFile) -> usize {
+        peaks.peaks.keys().filter(|k| is_tree_key(k)).count()
+    }
+
+    #[test]
+    fn tree_keys_cap_at_limit_and_never_evict_persistent_keys() {
+        let mut peaks = PeakFile::default();
+        let persistent = [
+            "proof:acme/widget:agents",
+            "repo:FieldmouseWorks/remi:apart",
+            "repo:FieldmouseWorks/remi:whole",
+            "update-vm-test:checks.x86_64-linux.agents",
+        ];
+        for (idx, key) in persistent.iter().enumerate() {
+            peaks.learn(key, 6 * G, FLOOR, idx as u64, true).unwrap();
+        }
+        for i in 0..(MAX_PEAK_KEYS + 44) {
+            let key = format!("{TREE_KEY_PREFIX}{i:016x}:batch-8");
+            peaks
+                .learn(&key, 5 * G, FLOOR, (100 + i) as u64, true)
+                .unwrap();
+        }
+        for key in persistent {
+            assert_eq!(peaks.expected(key, FLOOR), Some(6 * G), "{key}");
+        }
+        assert_eq!(tree_count(&peaks), MAX_TREE_PEAK_KEYS);
+        assert!(peaks.peaks.contains_key(&format!(
+            "{TREE_KEY_PREFIX}{:016x}:batch-8",
+            MAX_PEAK_KEYS + 43
+        )));
+        assert!(
+            !peaks
+                .peaks
+                .contains_key(&format!("{TREE_KEY_PREFIX}0000000000000000:batch-8"))
+        );
+    }
+
+    #[test]
+    fn persistent_key_displaces_tree_key_before_persistent_one() {
+        let mut peaks = PeakFile::default();
+        for i in 0..(MAX_PEAK_KEYS - 4) {
+            let key = format!("repo:org/r{i}:apart");
+            peaks.learn(&key, 5 * G, FLOOR, i as u64, true).unwrap();
+        }
+        for i in 0..4 {
+            let key = format!("{TREE_KEY_PREFIX}{i:016x}:apart");
+            peaks
+                .learn(&key, 5 * G, FLOOR, (1000 + i) as u64, true)
+                .unwrap();
+        }
+        assert_eq!(peaks.peaks.len(), MAX_PEAK_KEYS);
+        peaks
+            .learn("repo:org/new:apart", 6 * G, FLOOR, 2000, true)
+            .unwrap();
+        assert_eq!(peaks.peaks.len(), MAX_PEAK_KEYS);
+        assert!(peaks.peaks.contains_key("repo:org/r0:apart"));
+        assert!(
+            !peaks
+                .peaks
+                .contains_key(&format!("{TREE_KEY_PREFIX}0000000000000000:apart"))
+        );
+        assert!(peaks.peaks.contains_key("repo:org/new:apart"));
+    }
+
+    #[test]
+    fn dynamic_user_cannot_evict_and_tree_key_fails_when_persistent_fills_table() {
+        let mut peaks = PeakFile::default();
+        for i in 0..MAX_PEAK_KEYS {
+            let key = format!("repo:org/p{i}:apart");
+            peaks.learn(&key, 5 * G, FLOOR, i as u64, true).unwrap();
+        }
+        let err_dyn = peaks
+            .learn("repo:org/extra:apart", 6 * G, FLOOR, 9999, false)
+            .unwrap_err();
+        assert!(err_dyn.contains("dynamic user"), "{err_dyn}");
+        let err_tree = peaks
+            .learn(
+                &format!("{TREE_KEY_PREFIX}deadbeefdeadbeef:apart"),
+                6 * G,
+                FLOOR,
+                9999,
+                true,
+            )
+            .unwrap_err();
+        assert!(err_tree.contains("tree: key"), "{err_tree}");
+        assert_eq!(peaks.peaks.len(), MAX_PEAK_KEYS);
     }
 }
