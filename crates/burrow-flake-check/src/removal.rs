@@ -332,7 +332,7 @@ impl Negative {
         let Some(timed_out) = failed_itself(&drv, &log) else {
             return Ok(false);
         };
-        self.tests_own(&Target { drv, ..t.clone() }, timed_out, slot)
+        self.tests_own(&Target { drv, ..t.clone() }, &log, timed_out, slot)
     }
     /// A tree to judge a failure by, checked out once. It's never the one
     /// that's signed.

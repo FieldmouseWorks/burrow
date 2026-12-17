@@ -135,6 +135,19 @@ tests catching the base when the same check passes on the base and on the
 PR's head: a test that a wait ends waits forever on the code with that
 bug. Anything else about a timeout can't tell (#1212).
 
+A failure counts only where the same check passes on the base: otherwise the
+base's own failure could be the one seen. On a red default branch every PR's
+base fails, so a fix carrying tests could never get a negative, and nothing
+could land the fix (Conary's red `main` at `e54c5ca5`). There the run reads
+libtest's log (`src/red_base.rs`): the negative tree is the base with the
+PR's test files, so a test failing there, in a test binary whose run on the
+base ended with its own `test result: ok`, failed on the new tests, and the run says
+which. A binary the base failed in can't tell: its failure runs in the same
+process and can fail a neighbour (a poisoned lock, a file left behind). Nor
+can a binary the base's run never finished (a doctest section's summary
+after it isn't its own), a timeout, or a log libtest
+didn't write.
+
 ## A check that flakes
 
 With `FLAKY_EXPIRED` and `FLAKY_REPORT` both set and not empty, the gate
