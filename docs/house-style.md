@@ -92,18 +92,9 @@ Every repo with code gets a `flake.nix` from the template
   retargeted to one, still gets the gate). The train counts a result only
   when the copy of `flake-check.yml` that signed it is at a commit on burrow's
   main, so a repo's candidates and negatives call it from there, never from
-  their own tree. burrow's own `flake.yml` does that in a second call,
-  `train`, pinned to a commit on `main` (checked by `.github/workflows/house.yml`),
-  for its candidates (its whole gate, legs and all) and
-  its PRs to main (their only negative, pr-gate off), while `check` keeps every
-  PR's own gate, and its negative on a PR to any other base: the train's
-  configuration
-  names `train / check` and `train / negative`
-  ([train.rs](../crates/burrow-flake-check/tests/workflows/train.rs) holds which run takes
-  which call). Both callers route the train call using exact branch names in
-  `train-route`: GitHub expression equality would also match case variants of
-  the default branch, which are distinct git branches. `flake-gate` runs a
-  caller's `check` when it has several. A repo that lists its
+  their own tree. burrow's own `flake.yml` runs [`flake-check`](../.github/workflows/flake-check.yml)
+  directly in `check` for both PRs and pushes to `main` without merge-train
+  routing. `flake-gate` runs a caller's `check`. A repo that lists its
   documentation in `docs-paths` (files nothing its flake builds or tests
   reads; the input says how) gives a PR that changes only those the docs
   lane: only the checks named in `docs-checks`, and none of autoland's
