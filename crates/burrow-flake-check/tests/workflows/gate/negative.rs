@@ -304,11 +304,10 @@ fn a_log_with_no_room_leaves_nothing_to_attest() {
 fn every_pr_gets_one_from_the_workflows_own_files() {
     let wf = workflow(".github/workflows/flake-check.yml");
     let job = &wf["jobs"]["negative"];
-    // Every PR, unless its caller turns it off in a call whose negative
-    // doesn't count (burrow's flake.yml, train.rs); on by default.
+    // Opt-in on PRs; off by default.
     let input = &wf["on"]["workflow_call"]["inputs"]["negative"];
     assert_eq!(input["type"], "boolean");
-    assert_eq!(input["default"], true);
+    assert_eq!(input["default"], false);
     let cond = text(&job["if"]);
     for (event, on, runs) in [
         ("pull_request", true, true),

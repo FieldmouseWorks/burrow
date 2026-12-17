@@ -5,8 +5,8 @@
 
 use crate::*;
 
-fn new_tool() -> Vec<serde_json::Value> {
-    vec![change("added", "tools/new_tool.py", 120, 0)]
+fn too_long() -> Vec<serde_json::Value> {
+    vec![change("added", "src/too_long.rs", LINES as u64 + 1, 0)]
 }
 
 fn rust() -> Vec<serde_json::Value> {
@@ -17,17 +17,16 @@ fn ours(state: &'static str) -> (String, &'static str, &'static str) {
     ("4ead".into(), state, "this run")
 }
 
-// The reason taken out after this run read the PR: the edit's run posts its
+// The title changed after this run read the PR: the edit's run posts its
 // failure first, then this one its old success, and then, having read the
-// PR again, failure. Its files are read once: the head and base held.
+// PR again, failure. The comparison is read once: head and base haven't moved.
 #[test]
 fn an_edit_meanwhile() {
-    let o = case(new_tool())
-        .body(REASON)
+    let o = case(rust())
         .change(
             1,
             Change {
-                body: Some("Adds a tool."),
+                title: Some("Update tool"),
                 others: vec![("4ead", "failure")],
                 ..Change::default()
             },
@@ -35,7 +34,7 @@ fn an_edit_meanwhile() {
         .run();
     assert_eq!(o.result, Ok(true));
     assert_eq!(
-        said(&o.posted, "rust-first"),
+        said(&o.posted, "title"),
         [
             ("4ead".into(), "failure", "another run"),
             ours("success"),
@@ -46,20 +45,20 @@ fn an_edit_meanwhile() {
         o.calls.iter().filter(|c| c.starts_with("compare")).count(),
         1
     );
-    // The reason put in: the last word is success.
-    let o = case(new_tool())
-        .body("Adds a tool.")
+    // The title fixed: the last word is success.
+    let o = case(rust())
+        .title("Update tool")
         .change(
             1,
             Change {
-                body: Some(REASON),
+                title: Some(TITLE),
                 others: vec![("4ead", "success")],
                 ..Change::default()
             },
         )
         .run();
     assert_eq!(
-        said(&o.posted, "rust-first")[1..],
+        said(&o.posted, "title")[1..],
         [ours("failure"), ours("success")]
     );
     // With nothing to judge an edit changes nothing, but it's judged again
@@ -73,10 +72,7 @@ fn an_edit_meanwhile() {
             },
         )
         .run();
-    assert_eq!(
-        said(&o.posted, "rust-first"),
-        [ours("success"), ours("success")]
-    );
+    assert_eq!(said(&o.posted, "title"), [ours("success"), ours("success")]);
 }
 
 // A run posts only on the head its event named, where its own check keeps
@@ -93,12 +89,12 @@ fn a_new_head() {
                 ..Change::default()
             },
         )
-        .compare("ba5e", "5ead", new_tool())
+        .compare("ba5e", "5ead", too_long())
         .run();
     assert_eq!(o.result, Ok(true));
-    assert_eq!(said(&o.posted, "rust-first"), [ours("success")]);
+    assert_eq!(said(&o.posted, "file-size"), [ours("success")]);
     assert!(o.out.contains("no longer 4ead"), "{}", o.out);
-    let mut c = case(new_tool()).compare("ba5e", "5ead", rust());
+    let mut c = case(too_long()).compare("ba5e", "5ead", rust());
     c.pr_head = "5ead";
     let o = c.run();
     assert!(
@@ -117,7 +113,7 @@ fn a_new_head() {
 // base and its head.
 #[test]
 fn a_new_base() {
-    let o = case(new_tool())
+    let o = case(too_long())
         .change(
             1,
             Change {
@@ -128,7 +124,7 @@ fn a_new_base() {
         .compare("de5e", "4ead", rust())
         .run();
     assert_eq!(
-        said(&o.posted, "rust-first"),
+        said(&o.posted, "file-size"),
         [ours("failure"), ours("success")]
     );
     let compares: Vec<_> = o
@@ -143,12 +139,12 @@ fn a_new_base() {
 // it's edited again.
 #[test]
 fn restless() {
-    let mut c = case(new_tool()).body(REASON);
+    let mut c = case(too_long());
     c.restless = true;
     let o = c.run();
     let mut expected = vec![ours("success"); 10];
     expected.push(ours("failure"));
-    assert_eq!(said(&o.posted, "rust-first"), expected);
+    assert_eq!(said(&o.posted, "title"), expected);
     assert!(
         o.posted
             .last()

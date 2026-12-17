@@ -16,7 +16,7 @@ Four active subsystems, each with a clear boundary and single ownership:
 | S1 | **Ledger & attestation**: Conary | `cn`, `conary-core`, `conaryd` | signed PR provenance ledger, `cn why` / `cn verify`, OIDC CI attestation verification, gate reuse (`cn gate-reuse`) | hostNixOS config, builds, VMs, or session orchestration |
 | S3 | **Admission**: `burrow-heavy` | `burrow-heavy` | machine-wide concurrency slots (`heavy`), cgroup priority weights, and Nix evaluation memory reservation (`burrow-eval-reserve`) | policy overlay or GitHub state |
 | S4 | **Policy & events**: settings, events, GitHub tokens | `burrow-settings`, `burrow-conary`, `burrow-github`, `burrow-events`, `gh-token` | pipeline level (§2), repository allow/pause overlay, Tier-1 ledger sync/ACL helpers, webhook dispatch, App installation token sockets | builds or host switching |
-| S5 | **Host & CI tooling**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-builds`, `burrow-flake-check`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-codeql`, `burrow-guidance`, `burrow-test` | reproducible pins, dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, signed Nix binary cache, shared flake/house/CodeQL/guidance tooling | ledger attestation truth (reads S1) |
+| S5 | **Host & CI tooling**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-builds`, `burrow-flake-check`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-codeql`, `burrow-test` | reproducible pins, dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, signed Nix binary cache, shared flake/house/CodeQL tooling | ledger attestation truth (reads S1) |
 
 Interactive development and orchestration run directly on the host via T3 Code or terminal sessions rather than in-repo automated fix/judge/sandbox loops.
 
@@ -30,7 +30,7 @@ The seam runs one way, burrow to Conary, over Conary's published CLI, `conaryd` 
 
 ### Crate map
 
-Every crate in `crates/` has a single line here (I8), verified by [burrow-house's canon test](../crates/burrow-house/tests/canon.rs). Today's workspace has 18 crates; each crate is an independent compile boundary.
+Every crate in `crates/` has a single line here (I8), verified by [burrow-house's canon test](../crates/burrow-house/tests/canon.rs). Each crate is an independent compile boundary.
 
 | Subsystem | Target crate | Crates in it | Role |
 |---|---|---|---|
@@ -46,11 +46,10 @@ Every crate in `crates/` has a single line here (I8), verified by [burrow-house'
 | S5 | `burrow-ops` | `burrow-ops` | low-level ops diagnostics and firmware tooling |
 | S5 | `burrow-builds` | `burrow-builds` | public OIDC-gated Nix binary cache upload door and bounded cache eviction |
 | S5 | `burrow-flake-check` | `burrow-flake-check` | shared flake CI planner, leg runner, result aggregator, `flake-gate`, and `flaky` test quarantine helper |
-| S5 | `burrow-house` | `burrow-house` | PR house rules checker (`burrow-house`), canon crate-map checker, and block sync helpers |
+| S5 | `burrow-house` | `burrow-house` | PR house rules checker (`burrow-house`) and canon crate-map checker |
 | S5 | `burrow-process` | `burrow-process` | durable atomic file writes, bounded flocks, environment scrubbing, and `burrow-eval-reserve` daemon |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | hot-path `sccache` wrapper binary for Cargo builds |
 | S5 | `burrow-codeql` | `burrow-codeql` | path-based CodeQL language matrix selector for PRs and default-branch scans |
-| S5 | `burrow-guidance` | `burrow-guidance` | Markdown single-fact ownership and `house/` verbatim block linter |
 | dev | `burrow-test` | `burrow-test` | ETXTBSY-safe executable fixture and permission helpers for Rust tests |
 
 Retired pipeline crates (deleted cleanly as automated job loops moved to T3 Code):
@@ -80,7 +79,7 @@ Conary keeps its own repository crates (`cn`, `conary-core`, `conary-flow`, `con
 | I4 | **Event-driven over polling.** Every timer declared by a burrow module or host job carries `burrow.timerReason`, verified at evaluation time; event-driven units wake from webhooks or systemd path/socket units. | each owner | `house/timers` PR check and `modules/pipeline.nix` `burrow.timerReason` assertion |
 | I5 | **Fail-closed evidence and reads.** Unreadable policy or pipeline state stops gated dispatch (`off`); build-store uploads require verified OIDC job attestations via `cn`; expired flaky quarantines disable retries. | S1, S4, S5 | Conary attestation checks, `tests/builds.nix`, `tests/pipeline-switch.nix` |
 | I7 | **Shared pin alignment.** Machine flakes follow `burrow/nixpkgs`, `burrow/nixpkgs-unstable`, and `burrow/rust-overlay`; `burrow.ledger.package` matches `crates/Cargo.lock`'s pinned Conary rev; one `programs.git.package` is used host-wide. | S5 | `checks/ledger-conary-pin.nix`, `checks/one-git.nix`, flake inputs checks |
-| I8 | **One owner per rule.** Every crate in `crates/` is registered in `### Crate map`; Markdown docs link facts rather than duplicating them. | all | [burrow-house's canon test](../crates/burrow-house/tests/canon.rs) and `checks/guidance.nix` |
+| I8 | **One owner per rule.** Every crate in `crates/` is registered in `### Crate map`; Markdown docs link facts rather than duplicating them. | all | [burrow-house's canon test](../crates/burrow-house/tests/canon.rs) |
 
 ### The pipeline switch
 
@@ -145,7 +144,7 @@ A degradation indicates reduced CI service (e.g., cache miss or upload fallback)
 
 Shared repository standards enforced across FieldmouseWorks repos live in [house-style.md#the-repo-baseline](house-style.md#the-repo-baseline):
 
-- Verbatim `house/` blocks in `AGENTS.md` (verified by `burrow-guidance` in burrow) and commit/PR checks via `.github/workflows/house.yml`.
+- `house/` blocks in `AGENTS.md` and commit/PR checks via `.github/workflows/house.yml`.
 - Shared flake gate (`.github/workflows/flake.yml` + `flake-retarget.yml` calling `flake-check.yml`) with verified commits (`commits`) and new-test failure validation (`negative`).
 - Path-scoped CodeQL scanning (`.github/workflows/code-scanning.yml` calling `codeql.yml`).
 

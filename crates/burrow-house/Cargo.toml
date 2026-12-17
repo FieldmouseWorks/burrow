@@ -1,6 +1,6 @@
 [package]
 name = "burrow-house"
-description = "The house rules a machine can read, held to every PR, and house-sync keeping every repo's copies current"
+description = "The house rules a machine can read, held to every PR"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,11 +9,9 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 burrow-github = { path = "../burrow-github" }
-burrow-process = { path = "../burrow-process" }
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 burrow-test = { path = "../burrow-test" }

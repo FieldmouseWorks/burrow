@@ -266,7 +266,7 @@ sorted:
 
 ```json
 {"builds":{"public-key":"machine-1:K","url":"https://builds.example/builds"},
- "inputs":{"build-skip":["agents"],"eval-apart":true,"flaky":true,"install-nix":true,"legs":4,"runner":"ubuntu-latest"},
+ "inputs":{"build-skip":["agents"],"flaky":true,"install-nix":true,"legs":4,"runner":"ubuntu-latest"},
  "source":"tree","workflow":{"commit":"<sha>","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"<tree of that commit>"}}
 ```
 

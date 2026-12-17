@@ -475,7 +475,7 @@ fn multi_leg_plan_leg_join_summary_and_predicate_end_to_end() {
     let gate_file = out_dir.join("gate.json");
     fs::write(
         &gate_file,
-        r#"{"inputs":{"build-skip":["agents"],"eval-apart":true,"flaky":false,"install-nix":true,"legs":2,"runner":"ubuntu-latest"},"source":"commit","workflow":{"commit":"1111111111111111111111111111111111111111","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"2222222222222222222222222222222222222222"}}"#,
+        r#"{"inputs":{"build-skip":["agents"],"flaky":false,"install-nix":true,"legs":2,"runner":"ubuntu-latest"},"source":"commit","workflow":{"commit":"1111111111111111111111111111111111111111","file":".github/workflows/flake-check.yml","repository":"FieldmouseWorks/burrow","tree":"2222222222222222222222222222222222222222"}}"#,
     )
     .unwrap();
     let result_path = out_dir.join("result.json");

@@ -1,5 +1,5 @@
-# The house rules CI can hold a PR to (its title, Rust by default, timers,
-# file size, model names), through burrow's house action.
+# The house rules CI can hold a PR to (its title, file size backstop, branch
+# prefix, connector mention), through burrow's house action.
 name: house
 on:
   pull_request:
@@ -12,6 +12,7 @@ jobs:
     # label (runs-on: remi). The action builds the check with the runner's
     # cargo and runs it with gh.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read

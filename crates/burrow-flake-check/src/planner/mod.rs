@@ -30,7 +30,6 @@ pub struct GatePlan {
     pub contract: String,
     pub tree: TreeIdentity,
     pub system: String,
-    pub eval_apart: bool,
     pub max_legs: usize,
     pub store: StoreInfo,
     pub timing: PlanTiming,

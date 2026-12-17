@@ -39,7 +39,6 @@ pub struct StoreFacts {
 pub struct PlanInputs {
     pub tree: TreeIdentity,
     pub system: String,
-    pub eval_apart: bool,
     pub max_legs: usize,
     pub share_cold: bool,
     pub store: StoreInfo,
@@ -689,7 +688,6 @@ pub fn compute_plan(inputs: PlanInputs) -> Result<GatePlan> {
         contract: CONTRACT.to_owned(),
         tree: inputs.tree,
         system: inputs.system,
-        eval_apart: inputs.eval_apart,
         max_legs: inputs.max_legs,
         store: inputs.store,
         timing: inputs.timing,

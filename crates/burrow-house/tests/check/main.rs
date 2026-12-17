@@ -9,12 +9,8 @@
 
 mod branch;
 mod file_size;
-mod guide_size;
 mod mention;
-mod model_names;
 mod runs;
-mod rust_first;
-mod timers;
 mod title;
 
 use std::cell::{Cell, RefCell};
@@ -26,7 +22,6 @@ use burrow_house::rules::AllowList;
 use serde_json::{Value, json};
 
 /// The defaults a caller gets.
-pub const GROWTH: i64 = 50;
 pub const LINES: usize = 1000;
 
 /// A file in a comparison, as GitHub lists it, with a patch of that many
@@ -76,7 +71,7 @@ pub struct Change {
     pub head: Option<&'static str>,
     /// Its sha and ref.
     pub base: Option<(&'static str, &'static str)>,
-    /// Statuses other runs post meanwhile for rust-first, as (sha, state).
+    /// Statuses other runs post meanwhile for title, as (sha, state).
     pub others: Vec<(&'static str, &'static str)>,
 }
 
@@ -172,7 +167,7 @@ impl GitHub for Fake {
                 self.posted.borrow_mut().push(Posted {
                     sha: (*sha).to_owned(),
                     status: Status {
-                        context: "house/rust-first (#7)".into(),
+                        context: "house/title (#7)".into(),
                         state: if *state == "success" {
                             "success"
                         } else {
@@ -207,10 +202,7 @@ pub struct Case {
     /// leaves in place is as long as the lines it adds, unless this says
     /// otherwise.
     pub trees: Vec<(&'static str, String, Option<String>)>,
-    pub growth: i64,
     pub lines: usize,
-    pub model_names: bool,
-    pub rust_first_allow: AllowList,
     pub file_size_allow: AllowList,
     pub fork: Fork,
     pub changes: BTreeMap<usize, Change>,
@@ -231,10 +223,7 @@ pub fn case(files: Vec<Value>) -> Case {
         body: String::new(),
         title: TITLE.into(),
         trees: vec![],
-        growth: GROWTH,
         lines: LINES,
-        model_names: true,
-        rust_first_allow: AllowList::default(),
         file_size_allow: AllowList::default(),
         fork: Fork::No,
         changes: BTreeMap::new(),
@@ -259,11 +248,6 @@ impl Case {
 
     pub fn branch(mut self, branch: &'static str) -> Self {
         self.branch = branch;
-        self
-    }
-
-    pub fn rust_first_allow(mut self, raw: &str) -> Self {
-        self.rust_first_allow = AllowList::parse(raw).unwrap();
         self
     }
 
@@ -344,10 +328,7 @@ impl Case {
             repo: "sam/r".into(),
             number: 7,
             head: "4ead".into(),
-            growth: self.growth,
             lines: self.lines,
-            model_names: self.model_names,
-            rust_first_allow: self.rust_first_allow.clone(),
             file_size_allow: self.file_size_allow.clone(),
             run_url: "https://github.example/sam/r/actions/runs/99".into(),
         };
@@ -362,10 +343,7 @@ impl Case {
     }
 
     fn rules(&self) -> Vec<&'static str> {
-        RULES
-            .into_iter()
-            .filter(|r| self.model_names || *r != "model-names")
-            .collect()
+        RULES.to_vec()
     }
 }
 
@@ -385,26 +363,13 @@ impl Outcome {
     }
 }
 
-pub const RULES: [&str; 8] = [
-    "title",
-    "rust-first",
-    "timers",
-    "file-size",
-    "guide-size",
-    "model-names",
-    "branch",
-    "mention",
-];
+pub const RULES: [&str; 4] = ["title", "file-size", "branch", "mention"];
 
-/// What each rule's error is titled, and the line its body wants.
+/// What each rule's error is titled, and text its message contains.
 pub fn wants(rule: &str) -> (&'static str, &'static str) {
     match rule {
         "title" => ("PR title", "area: plain sentence"),
-        "rust-first" => ("Why not Rust?", "Why not Rust:"),
-        "timers" => ("Why a timer?", "Why a timer:"),
-        "file-size" => ("Why not split?", "Why not split:"),
-        "guide-size" => ("Why a longer guide?", "Why a longer guide:"),
-        "model-names" => ("Why a model name?", "Why a model name:"),
+        "file-size" => ("File size", "file-size-allow"),
         "branch" => ("Renovate's branch", "outside 'renovate/'"),
         "mention" => (
             "The connector's mention",
@@ -492,8 +457,6 @@ pub fn said(posted: &[Posted], rule: &str) -> Vec<(String, &'static str, &'stati
         .map(|p| (p.sha.clone(), p.status.state, p.by))
         .collect()
 }
-
-pub const REASON: &str = "Why not Rust: a throwaway script for one migration.";
 
 /// A code file one line past the limit.
 pub fn long() -> String {

@@ -23,7 +23,7 @@ Conventions for keeping them consistent:
 - Place `rules` after the title and opening paragraph of `AGENTS.md`, `prs` right before `## Code Review Rules`, and `review` at the top of `## Code Review Rules` above repo-specific P1 risks.
 - Put repo-specific rules outside markers; stricter repo rules win. Delete duplicated prose rather than restating a house rule.
 - List secrets, tokens, or sensitive paths that must never be committed under `## Private` in `AGENTS.md`.
-- Edit canonical blocks in `house/` here in `burrow`; [crates/burrow-guidance](../crates/burrow-guidance) enforces verbatim matching against `house/`.
+- Edit canonical blocks in `house/` here in `burrow`.
 
 ## The gate is the flake
 
@@ -32,8 +32,8 @@ Code repos initialize `flake.nix` via `lib/project.nix` (`nix flake init -t gith
 - **`nix develop`:** provides pinned toolchains (`rust-toolchain.toml` + `rust-analyzer`, Python + `ruff`/`uv`, Node LTS).
 - **`nix flake check` / `flake-gate`:** formats/lints Rust (`rustfmt`, `clippy -D warnings`), runs Cargo workspace debug tests, checks Python with `ruff`, and runs `gitleaks` across tracked files (suppress verified false positives only with `gitleaks:allow` or `.gitleaksignore`). `flake-gate` runs the same checks locally as CI (supporting `eval-apart` for large flakes).
 - **Attestation, commit verification & negative runs:** CI runs on GitHub hosted runners for public repos (with KVM for NixOS VM tests and OIDC build-store substitution from `burrow.builds`) or confined self-hosted runners for private repos (`runner` + `install-nix: false`). Every PR checks commit signatures (`commits`) and verifies newly added/modified test files fail against the base commit when paired with non-test changes (`negative`, per [Conary's Negative runs](https://github.com/FieldmouseWorks/Conary/blob/main/docs/ci-attestation.md#negative-runs)). Keep tests in dedicated test files/modules (`tests/`, `tests.rs`, `*_tests.rs`, `test_*.py`).
-- **Docs lane & retargets:** `docs-paths` routes pure documentation edits to lightweight checks (`docs-checks: guidance`) while excluding build-coupled docs listed in `docs/baseline-docs.json`, `house/`, `templates/`, and `lib/`. `flake-retarget.yml` re-runs the gate when a PR's base branch changes without polluting `flake.yml` on title/body edits.
-- **House check (`.github/workflows/house.yml`):** validates PR titles (`area: plain sentence`), Rust-first limits (`growth`, `lines`), file size backstop (`1,000` non-test lines; test files and inline `#[cfg(test)]` excluded; standing waivers via `file-size-allow`), timer annotations (`burrow.timerReason`), `AGENTS.md` size (`100` own lines outside house blocks), zero model names, clean branch names, and body waivers (`Why ...:`) where applicable.
+- **Docs lane & retargets:** `docs-paths` routes pure documentation edits cleanly while excluding build-coupled docs listed in `docs/baseline-docs.json`, `house/`, `templates/`, and `lib/`. `flake-retarget.yml` re-runs the gate when a PR's base branch changes without polluting `flake.yml` on title/body edits.
+- **House check (`.github/workflows/house.yml`):** validates PR titles (`area: plain sentence`), file size backstop (`1,000` non-test lines; test files and inline `#[cfg(test)]` excluded; standing waivers via `file-size-allow`), clean branch names, and connector mention safety.
 
 ## AGENTS.md and instructions
 

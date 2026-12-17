@@ -31,24 +31,16 @@ fn ctx(pairs: impl IntoIterator<Item = (&'static str, V)>) -> Ctx {
 }
 
 /// Whether the whole gate and the docs lane run: the whole gate for a push,
-/// and for a PR the lane job doesn't send to the train or the docs lane, a
-/// lane job that failed included (fail closed); the docs lane only where the
-/// lane job sent it; neither once the lane job was cancelled (a newer run of
-/// the PR has it), nor once the run itself was.
+/// and for a PR the lane job doesn't send to the docs lane, a lane job that
+/// failed included (fail closed); the docs lane only where the lane job sent
+/// it; neither once the lane job was cancelled (a newer run of the PR has it),
+/// nor once the run itself was.
 #[test]
 fn the_gate_runs_where_it_should() {
     let jobs = jobs();
     for (event, lane_result, lane_gate, cancelled, whole, docs_lane) in [
         ("push", "skipped", V::Null, false, true, false),
         ("pull_request", "success", "full".into(), false, true, false),
-        (
-            "pull_request",
-            "success",
-            "train".into(),
-            false,
-            false,
-            false,
-        ),
         ("pull_request", "success", "docs".into(), false, false, true),
         ("pull_request", "failure", V::Null, false, true, false),
         ("pull_request", "cancelled", V::Null, false, false, false),
@@ -183,8 +175,6 @@ fn inputs() -> Vec<(&'static str, V)> {
     vec![
         ("inputs.runner", "ubuntu-latest".into()),
         ("inputs.install-nix", true.into()),
-        ("inputs.eval-apart", false.into()),
-        ("inputs.pr-gate", true.into()),
         ("inputs.build-skip", "agents".into()),
         ("inputs.docs-paths", "README.md".into()),
         ("inputs.docs-checks", "".into()),
@@ -291,20 +281,6 @@ fn only_a_prs_newer_run_cancels() {
                 name,
                 Run {
                     inputs: &[("build-skip", "")],
-                    ..PUSHED
-                },
-            ),
-            g(
-                name,
-                Run {
-                    inputs: &[("eval-apart", "true")],
-                    ..PUSHED
-                },
-            ),
-            g(
-                name,
-                Run {
-                    inputs: &[("pr-gate", "false")],
                     ..PUSHED
                 },
             ),
