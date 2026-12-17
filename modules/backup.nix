@@ -42,12 +42,8 @@ let
         commandTimeoutSecs
         transferTimeoutSecs
         ;
-      # A failure goes to a Claude job only at the pipeline's `jobs` level.
-      pipeline = config.burrow.pipeline.file;
       excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
       scratch = config.burrow.scratchDir;
-      proj = null;
-      project = baseNameOf config.burrow.flake;
       inherit (config.burrow) owner user;
       notify = "${tools.notify}/bin/${prefix}-notify";
       sudo = "${config.security.wrapperDir}/sudo";
@@ -294,7 +290,6 @@ in
     environment.systemPackages = [ backup ];
 
     systemd.services.${name} = {
-      burrow.pipeline.layer = "essential";
       description = "Back up the newest snapshot of ${lib.concatStringsSep ", " cfg.datasets} off the box";
       wantedBy = cfg.after;
       after = cfg.after ++ [
@@ -317,9 +312,7 @@ in
         CPUSchedulingPolicy = "batch";
       };
     };
-    burrow.timerReason.${name} = "a backstop: a backup a day even when no snapshot event started one";
     systemd.timers.${name} = {
-      burrow.pipeline.layer = "essential";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.backstop;

@@ -7,7 +7,7 @@ a layered safety net and shared CI infrastructure: ZFS `@pre-*` snapshot
 delegation and pruning, a dead man's switch and kernel trial boot for system
 changes, off-site encrypted backups, external healthchecks, hardware watchdog
 and `systemd-oomd` protection, an on-demand signed-in browser, and Conary's
-verifiable PR ledger, webhook dispatcher, and OIDC-attested binary build cache.
+verifiable PR ledger and OIDC-attested binary build cache.
 
 MIT licensed. Architecture and invariants are specified in
 [the canon](docs/CANON.md).
@@ -39,14 +39,12 @@ once via `burrow.nixosModules.default`.
 | [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons over Unix sockets in client-side mode for shared Rust builds. |
 | [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests, and `burrow-eval-reserve`. |
 | [`github`](modules/github.nix) | `burrow.github` | Per-App GitHub installation-token broker over Unix sockets for `gh`, `git`, and LFS, with no fallback to personal logins. |
-| [`settings`](modules/settings.nix) | `burrow.settings` | Layered switch (`burrow-pipeline`), schema-backed settings overlay, and independent GitHub settings door ([settings](docs/settings.md), [reference](docs/settings-reference.md)). |
 
-### Ledger, events, and binary cache
+### Ledger and binary cache
 
 | Module | Option | What it does |
 | --- | --- | --- |
 | [`ledger`](modules/ledger.nix) | `burrow.ledger` | Conary PR provenance ledger (`cn`), read-only `conaryd` socket daemon, and `gateReuse` HTTP lookup server. |
-| [`events`](modules/events.nix) | `burrow.events` | Socket-activated GitHub webhook receiver and local event dispatcher that starts passes in seconds, monitored via `burrow.health.checks.events`. |
 | [`builds`](modules/builds.nix) | `burrow.builds` | Signed Nix binary cache served by nginx and writable only by OIDC-attested CI jobs ([the CI gate](docs/CANON.md#the-ci-gate)). |
 
 ## Quick start
@@ -78,12 +76,11 @@ once via `burrow.nixosModules.default`.
 ```
 
 See [examples/minimal.nix](examples/minimal.nix) for a complete (diskless)
-machine enabling all 17 modules.
+machine enabling all 15 modules.
 
 ## Documentation
 
 - **The spec:** [docs/CANON.md](docs/CANON.md)
-- **Configuration:** [docs/settings.md](docs/settings.md) · [docs/settings-reference.md](docs/settings-reference.md)
 - **Shared project conventions:** [docs/house-style.md](docs/house-style.md)
 
 ## Checks

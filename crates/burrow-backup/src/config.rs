@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use burrow_settings::pipeline::Layer;
 use serde::Deserialize;
 
 /// Default timeout (10 min) for restic metadata commands (`unlock`,
@@ -50,22 +49,15 @@ pub struct Config {
     pub stale_after: u64,
     /// Where the drill restores to.
     pub scratch: PathBuf,
-    /// proj, when the machine has it: a failure goes to a Claude job.
-    pub proj: Option<PathBuf>,
-    /// The machine's own project, the job's.
-    pub project: String,
     pub owner: String,
     pub notify: PathBuf,
-    /// Who runs the job.
+    /// Who runs backups and notifications.
     pub user: String,
     pub sudo: PathBuf,
     /// Where the programs it runs by name are (restic, zfs, util-linux's
     /// mount, unshare and runuser), and what they run (rclone, mount.zfs):
     /// ahead of the PATH it was given.
     pub path: String,
-    /// The pipeline switch (modules/pipeline.nix): a failure goes to a
-    /// Claude job only at `jobs`, and to the owner alone below it.
-    pub pipeline: PathBuf,
     /// Timeout in seconds for restic metadata commands.
     #[serde(default = "default_command_timeout")]
     pub command_timeout_secs: u64,
@@ -86,12 +78,6 @@ impl Config {
             .iter()
             .flat_map(|(k, n)| [format!("--keep-{k}"), n.to_string()])
             .collect()
-    }
-
-    /// Whether a failure may go to a `proj` Claude job: only at the
-    /// pipeline's `jobs` level, a level that can't be read being `off`.
-    pub fn jobs_allowed(&self) -> bool {
-        burrow_settings::pipeline::admit(&self.pipeline, Layer::Jobs).is_ok()
     }
 
     pub fn command_timeout(&self) -> Duration {
@@ -121,14 +107,11 @@ pub(crate) fn for_tests(state: &Path) -> Config {
         "packSize": 64,
         "staleAfter": 6,
         "scratch": "/data/scratch",
-        "proj": "/nix/store/x-proj/bin/proj",
-        "project": "box",
         "owner": "Sam",
         "notify": "/nix/store/x-notify/bin/box-notify",
         "user": "dev",
         "sudo": "/run/wrappers/bin/sudo",
-        "path": "/nix/store/x-restic/bin",
-        "pipeline": burrow_test::pipeline_jobs()
+        "path": "/nix/store/x-restic/bin"
     }))
     .unwrap()
 }
@@ -144,24 +127,6 @@ mod tests {
             cfg.keep_args(),
             ["--keep-daily", "30", "--keep-hourly", "48"]
         );
-    }
-
-    #[test]
-    fn a_failure_goes_to_a_job_only_at_jobs() {
-        use burrow_settings::pipeline::{Level, seed};
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = super::for_tests(dir.path());
-        assert!(cfg.jobs_allowed());
-        cfg.pipeline = dir.path().join("pipeline.json");
-        assert!(!cfg.jobs_allowed(), "never set");
-        fs::write(&cfg.pipeline, "{not json").unwrap();
-        assert!(!cfg.jobs_allowed(), "unreadable");
-        for level in [Level::Off, Level::Train, Level::Proofs, Level::Review] {
-            seed(&cfg.pipeline, level).unwrap();
-            assert!(!cfg.jobs_allowed(), "{level}");
-        }
-        seed(&cfg.pipeline, Level::Jobs).unwrap();
-        assert!(cfg.jobs_allowed());
     }
 
     #[test]
@@ -190,25 +155,18 @@ mod tests {
             "packSize": 64,
             "staleAfter": 6,
             "scratch": "/data/scratch",
-            "proj": "/nix/store/x-proj/bin/proj",
-            "project": "box",
             "owner": "Sam",
             "notify": "/nix/store/x-notify/bin/box-notify",
             "user": "dev",
             "sudo": "/run/wrappers/bin/sudo",
             "path": "/nix/store/x-restic/bin",
             "commandTimeoutSecs": 900,
-            "transferTimeoutSecs": 14400,
-            "pipeline": "/var/lib/burrow/settings/pipeline.json"
+            "transferTimeoutSecs": 14400
         })
         .to_string();
         fs::write(&path, text).unwrap();
         let overridden = Config::read(&path).unwrap();
         assert_eq!(overridden.command_timeout(), Duration::from_secs(900));
         assert_eq!(overridden.transfer_timeout(), Duration::from_secs(14400));
-        assert_eq!(
-            overridden.pipeline,
-            PathBuf::from("/var/lib/burrow/settings/pipeline.json")
-        );
     }
 }

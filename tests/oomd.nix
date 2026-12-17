@@ -20,7 +20,6 @@ let
   '';
   machine = oomd: {
     imports = [
-      (import ./pipeline-on.nix { })
       self.nixosModules.ops
     ];
     burrow.ops = {

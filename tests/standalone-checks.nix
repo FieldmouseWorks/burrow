@@ -2,13 +2,18 @@
 # own (standalone-NAME), so the gate's legs share the evaluations out:
 # evaluating is the check, so these build nothing. A service that says
 # how it runs (a Type) has something to run too: systemd refuses one
-# without ExecStart or ExecStop, and only when it starts. A module that
-# registers a burrow-events handler has burrow-events to run it. And a
+# without ExecStart or ExecStop, and only when it starts. And a
 # memory cap holds swap to it too: a unit that may swap outgrows its
 # cap without ever reaching it, and the machine thrashes rather than
 # the kernel killing inside the cap. The example is held to the same
 # (runnable, checks/example.nix).
-{ self, nixpkgs, pkgs, names, cnStandIn }:
+{
+  self,
+  nixpkgs,
+  pkgs,
+  names,
+  cnStandIn,
+}:
 let
   inherit (nixpkgs) lib;
   runnable =
@@ -22,7 +27,6 @@ let
         && s.${n}.serviceConfig ? Type
         && !(s.${n}.serviceConfig ? ExecStart || s.${n}.serviceConfig ? ExecStop)
       ) (builtins.attrNames s);
-      unrun = machine.config.burrow.events.handlers or { } != { } && !(s ? burrow-events);
       swapping =
         builtins.concatMap
           (
@@ -66,8 +70,6 @@ let
     in
     if empty != [ ] then
       throw "${name}: services with nothing to run: ${builtins.concatStringsSep ", " empty}"
-    else if unrun then
-      throw "${name}: burrow-events handlers with no burrow-events to start them"
     else if swapping != [ ] then
       throw "${name}: memory caps that let their units swap (give each MemorySwapMax = 0): ${builtins.concatStringsSep ", " swapping}"
     else
@@ -132,20 +134,12 @@ let
         };
       }
     ];
-    events = [
-      {
-        burrow.events = {
-          host = "example.org";
-          secretFile = "/run/secrets/burrow-webhook";
-        };
-      }
-    ];
   };
-  # settings, health, and github have no switch: settings/health are active
-  # when imported, and github activates with an App to serve.
+  # health has no switch (it is active when imported), and github activates
+  # with an App to serve.
   switch =
     name:
-    if name == "settings" || name == "health" then
+    if name == "health" then
       { }
     else if name == "github" then
       {
@@ -170,13 +164,14 @@ let
         ++ [ (switch name) ];
       };
     in
-    pkgs.writeText "burrow-standalone-${name}"
-      "${builtins.unsafeDiscardStringContext (runnable name machine).config.system.build.toplevel.drvPath}\n";
+    pkgs.writeText "burrow-standalone-${name}" "${builtins.unsafeDiscardStringContext (runnable name machine).config.system.build.toplevel.drvPath}\n";
   unknown = builtins.filter (n: !(builtins.elem n names)) (builtins.attrNames needs);
 in
 assert lib.assertMsg (unknown == [ ])
   "tests/standalone-checks.nix gives settings to modules flake.nix doesn't have: ${toString unknown}";
 {
   inherit runnable;
-  checks = lib.listToAttrs (map (name: lib.nameValuePair "standalone-${name}" (standalone name)) names);
+  checks = lib.listToAttrs (
+    map (name: lib.nameValuePair "standalone-${name}" (standalone name)) names
+  );
 }

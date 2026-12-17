@@ -8,14 +8,17 @@
 #
 #   nix build .#checks.x86_64-linux.switch -L
 { self, pkgs }:
-assert import ./switch-timeouts.nix { inherit self pkgs; nixpkgs = self.inputs.nixpkgs; };
+assert import ./switch-timeouts.nix {
+  inherit self pkgs;
+  nixpkgs = self.inputs.nixpkgs;
+};
 pkgs.testers.runNixOSTest {
   name = "switch";
   # The module patches switch-to-configuration with an overlay.
   node.pkgsReadOnly = false;
 
   nodes.machine = { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.switch ];
+    imports = [ self.nixosModules.switch ];
     burrow.switch.enable = true;
     users.users.dev.isNormalUser = true;
 
@@ -47,7 +50,10 @@ pkgs.testers.runNixOSTest {
         systemd.services.keeper.environment.FLAVOUR = "hung-start";
         systemd.services.hung-start = {
           wantedBy = [ "multi-user.target" ];
-          serviceConfig = { Type = "oneshot"; TimeoutStopSec = "2s"; };
+          serviceConfig = {
+            Type = "oneshot";
+            TimeoutStopSec = "2s";
+          };
           # A cancelled start must reach SIGKILL rather than block the revert.
           script = "trap '' TERM; exec sleep infinity";
         };

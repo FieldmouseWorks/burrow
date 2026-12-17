@@ -95,7 +95,7 @@ pkgs.runCommand "path-switch-races" { nativeBuildInputs = [ pkgs.systemd ]; } ''
   [Unit]
   Wants=${lib.concatStringsSep " " (wanted "paths.target")}
   UNIT
-  for target in sysinit basic shutdown network-online pipeline-train; do
+  for target in sysinit basic shutdown network-online; do
     printf '[Unit]\nDefaultDependencies=no\n' >"units/$target.target"
   done
   printf '[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=${pkgs.coreutils}/bin/true\n' >units/systemd-tmpfiles-setup.service

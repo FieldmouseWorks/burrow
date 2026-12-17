@@ -101,7 +101,6 @@ let
 
   browserMachine = extra: { lib, ... }: {
     imports = [
-      (import ./pipeline-on.nix { })
       self.nixosModules.browser
       extra
     ];

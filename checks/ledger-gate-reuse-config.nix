@@ -31,10 +31,6 @@ let
               }
             ];
           };
-          burrow.events = {
-            host = "example.org";
-            secretFile = "/run/secrets/burrow-webhook";
-          };
         }
       ]
       ++ modules;
@@ -42,6 +38,7 @@ let
   on = {
     burrow.ledger.gateReuse = {
       enable = true;
+      host = "example.org";
       repos = [ "sam/homelab" ];
       path = "/conary/gate-reuse";
     };
@@ -62,7 +59,7 @@ let
     "off, there's no lookup" =
       !(has off "conary-gate-reuse.service")
       && !(has off "conary-gate-reuse.path")
-      && !(off.services.nginx.virtualHosts."example.org".locations ? "/conary/gate-reuse");
+      && !(off.services.nginx.virtualHosts ? "example.org");
     "the socket's conaryd is the same with it on" =
       unit off "conaryd.service" == unit hosted "conaryd.service";
     "on, it's a unit of its own" =
@@ -76,15 +73,12 @@ let
       hosted.services.nginx.virtualHosts."example.org".locations."/conary/gate-reuse".proxyPass
       == "http://127.0.0.1:8091"
       && hosted.burrow.ledger.gateReuse.url == "https://example.org/conary/gate-reuse";
-    "gate-reuse gets its own 0700 cache/index dir and ReadWritePaths under ProtectSystem=strict" =
+    "gate-reuse gets its own 0700 index dir and ReadWritePaths under ProtectSystem=strict" =
       let
         d = hosted.systemd.tmpfiles.settings.burrow."/var/cache/conary/gate-reuse".d;
       in
-      hosted.systemd.services.conary-gate-reuse.environment.CONARY_CACHE_DIR
+      hosted.systemd.services.conary-gate-reuse.environment.CONARY_INDEX_DIR
       == "/var/cache/conary/gate-reuse"
-      &&
-        hosted.systemd.services.conary-gate-reuse.environment.CONARY_INDEX_DIR
-        == "/var/cache/conary/gate-reuse"
       && lib.elem "/var/cache/conary/gate-reuse" hosted.systemd.services.conary-gate-reuse.serviceConfig.ReadWritePaths
       && d.mode == "0700"
       && d.user == hosted.burrow.user

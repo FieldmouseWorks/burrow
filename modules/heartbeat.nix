@@ -157,7 +157,6 @@ in
     lib.mkMerge [
       {
         systemd.services.${name} = {
-          burrow.pipeline.layer = "essential";
           description = "Tell the outside watcher how this machine is";
           after = [ "network-online.target" ];
           wants = [ "network-online.target" ];
@@ -171,9 +170,7 @@ in
           };
         };
 
-        burrow.timerReason.${name} = "a heartbeat is the passing of time itself: its silence is the alarm";
         systemd.timers.${name} = {
-          burrow.pipeline.layer = "essential";
           wantedBy = [ "timers.target" ];
           timerConfig = {
             OnBootSec = "1min";
@@ -186,7 +183,6 @@ in
         systemd.services = lib.mapAttrs' (
           slug: url:
           lib.nameValuePair "${name}-site-${slug}" {
-            burrow.pipeline.layer = "essential";
             description = "Tell the outside watcher that ${url} answers";
             after = [ "network-online.target" ];
             wants = [ "network-online.target" ];
@@ -197,13 +193,9 @@ in
             };
           }
         ) cfg.sites;
-        burrow.timerReason = lib.mapAttrs' (
-          slug: _: lib.nameValuePair "${name}-site-${slug}" "a site check pings on time so its silence alarms"
-        ) cfg.sites;
         systemd.timers = lib.mapAttrs' (
           slug: _:
           lib.nameValuePair "${name}-site-${slug}" {
-            burrow.pipeline.layer = "essential";
             wantedBy = [ "timers.target" ];
             timerConfig = {
               OnBootSec = "1min";

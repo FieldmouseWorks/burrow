@@ -1,13 +1,9 @@
-//! Bounded child transport, locks, fences, confined process-state reads,
-//! the keys proj jobs are held under, a program run as another user
-//! ([`user`]), and now as a stamp since the epoch ([`stamp`]).
+//! Bounded child transport, locks, confined process-state reads, a program run
+//! as another user ([`user`]), and now as a stamp since the epoch
+//! ([`stamp`]).
 pub mod durable;
 pub mod eval_reserve;
-pub mod fence;
-pub mod job_key;
-pub mod lifecycle;
 pub mod lock;
-pub mod scrub;
 pub mod state_reads;
 pub mod systemd;
 pub mod user;

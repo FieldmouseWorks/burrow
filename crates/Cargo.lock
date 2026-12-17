@@ -85,7 +85,6 @@ name = "burrow-backup"
 version = "0.0.0"
 dependencies = [
  "burrow-process",
- "burrow-settings",
  "burrow-test",
  "jiff",
  "rustix",
@@ -122,32 +121,12 @@ dependencies = [
 name = "burrow-conary"
 version = "0.0.0"
 dependencies = [
- "burrow-github",
  "burrow-process",
  "burrow-test",
  "conary-core",
- "jiff",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-events"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "burrow-process",
- "burrow-settings",
- "burrow-test",
- "hmac",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "signal-hook",
  "tempfile",
 ]
 
@@ -225,10 +204,7 @@ name = "burrow-ops"
 version = "0.0.0"
 dependencies = [
  "base64",
- "burrow-process",
  "burrow-test",
- "jiff",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -255,21 +231,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "burrow-settings"
-version = "0.0.0"
-dependencies = [
- "burrow-github",
- "burrow-process",
- "burrow-test",
- "jiff",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -334,12 +295,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cmov"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
-
-[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -351,8 +306,8 @@ dependencies = [
 
 [[package]]
 name = "conary-core"
-version = "0.0.0"
-source = "git+https://github.com/FieldmouseWorks/Conary?rev=5a0aa1f2f8096aef39ac8379eddcf052ab19b8a5#5a0aa1f2f8096aef39ac8379eddcf052ab19b8a5"
+version = "0.1.0"
+source = "git+https://github.com/FieldmouseWorks/Conary?rev=f9919c4841a4c9a407a5f1551c81912b0d24a189#f9919c4841a4c9a407a5f1551c81912b0d24a189"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -451,15 +406,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctutils"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
-dependencies = [
- "cmov",
-]
-
-[[package]]
 name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -501,7 +447,6 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
- "ctutils",
 ]
 
 [[package]]
@@ -565,7 +510,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -657,7 +602,6 @@ name = "gh-token"
 version = "0.0.0"
 dependencies = [
  "base64",
- "burrow-events",
  "burrow-github",
  "burrow-process",
  "burrow-test",
@@ -687,15 +631,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
 dependencies = [
  "hashbrown",
-]
-
-[[package]]
-name = "hmac"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
-dependencies = [
- "digest",
 ]
 
 [[package]]
@@ -1183,7 +1118,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1240,7 +1175,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1493,7 +1428,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1692,7 +1627,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

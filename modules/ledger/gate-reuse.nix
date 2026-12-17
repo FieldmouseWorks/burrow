@@ -73,14 +73,20 @@ in
       description = "The repositories (OWNER/NAME) it answers for: any other is refused.";
     };
 
+    host = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "example.org";
+      description = "The nginx virtualHost that proxies `path` to `listen` over HTTPS.";
+    };
+
     path = mkOption {
       type = types.nullOr (types.strMatching "/.*");
       default = null;
       example = "/conary/gate-reuse";
       description = ''
-        Where on burrow.events' `host` nginx passes lookups to it, over
-        HTTPS, for runners GitHub hosts. null: no runner off this machine
-        can ask.
+        Where on `host` nginx passes lookups to it, over HTTPS, for runners
+        GitHub hosts. null: no runner off this machine can ask.
       '';
     };
 
@@ -88,11 +94,8 @@ in
       type = types.nullOr types.str;
       readOnly = true;
       default =
-        if reuse.path == null || config.burrow.events.host == null then
-          null
-        else
-          "https://${config.burrow.events.host}${reuse.path}";
-      defaultText = lib.literalExpression ''"https://''${config.burrow.events.host}''${path}"'';
+        if reuse.path == null || reuse.host == null then null else "https://${reuse.host}${reuse.path}";
+      defaultText = lib.literalExpression ''"https://''${host}''${path}"'';
       description = "The lookup's URL for runners off this machine: a caller's `gate-reuse-lookup`.";
     };
 
@@ -125,8 +128,8 @@ in
         message = "burrow.ledger.gateReuse.repos: name the repositories the lookup answers for.";
       }
       {
-        assertion = reuse.path != null -> reuse.enable && config.burrow.events.host != null;
-        message = "burrow.ledger.gateReuse.path: needs gateReuse.enable, and burrow.events.host to serve it on.";
+        assertion = reuse.path != null -> reuse.enable && reuse.host != null;
+        message = "burrow.ledger.gateReuse.path: needs gateReuse.enable, and gateReuse.host to serve it on.";
       }
     ];
 
@@ -139,7 +142,6 @@ in
     };
 
     systemd.paths.conary-gate-reuse = lib.mkIf reuse.enable {
-      burrow.pipeline.layer = "train";
       wantedBy = [ "paths.target" ];
       pathConfig.PathExists = "${cfg.dir}/key.pub";
     };
@@ -147,18 +149,23 @@ in
     # For runners GitHub hosts. The lookup reads at most 64 KiB of a
     # request, under nginx's own cap.
     services.nginx.virtualHosts = lib.mkIf (reuse.path != null) {
-      ${config.burrow.events.host}.locations.${reuse.path}.proxyPass = "http://${reuse.listen}";
+      ${reuse.host}.locations.${reuse.path}.proxyPass = "http://${reuse.listen}";
     };
 
     # Apart from the socket's conaryd, which keeps no network and no
     # token: this one needs both, and serves a socket of its own that only
     # it can reach.
     systemd.services.conary-gate-reuse = lib.mkIf reuse.enable {
-      burrow.pipeline.layer = "train";
       description = "ledger: answer gate-reuse lookups on ${reuse.listen}";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" "burrow-ledger-access.service" ];
-      wants = [ "network-online.target" "burrow-ledger-access.service" ];
+      after = [
+        "network-online.target"
+        "burrow-ledger-access.service"
+      ];
+      wants = [
+        "network-online.target"
+        "burrow-ledger-access.service"
+      ];
       # Restart atomically after daemon-reload rather than stopping before
       # reload while conary-gate-reuse.path's PathExists= would immediately
       # re-start it.
@@ -168,7 +175,6 @@ in
         CONARY_LEDGER = cfg.dir;
         CONARY_SOCKET = reuseSocket;
         CONARY_GATE_REUSE_CONFIG = "${reuseConfig}";
-        CONARY_CACHE_DIR = reuseCache;
         CONARY_INDEX_DIR = reuseCache;
       };
       serviceConfig = {

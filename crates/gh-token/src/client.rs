@@ -148,7 +148,6 @@ pub fn gh(gh: &str, args: &[String], socket: Option<&Path>) -> Error {
         run.env("GH_TOKEN", &token)
             .env("BURROW_GH_PROXY_OWNER", &owner);
         let refusals = std::env::var_os("PROJ_GITHUB_REFUSALS");
-        let kick = std::env::var("PROJ_GITHUB_KICK").ok();
         return match crate::quota::run(
             &mut run,
             crate::quota::Context {
@@ -158,7 +157,6 @@ pub fn gh(gh: &str, args: &[String], socket: Option<&Path>) -> Error {
                 owner: &owner,
                 dir: Path::new(&dir),
                 refusals: refusals.as_deref().map(Path::new),
-                kick: kick.as_deref(),
             },
         ) {
             Ok(code) => std::process::exit(code),
@@ -436,7 +434,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "legacy test")]
     fn quota_uses_the_token_apps_identity_and_preserves_failed_exit() {
         if let Some(gh) = std::env::var_os("PROJ_TEST_QUOTA_GH") {
             let socket = std::env::var_os("GH_TOKEN_SOCKET").unwrap();
@@ -468,48 +465,6 @@ exit 7
                 dir.path().display()
             ),
         );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let kick = format!("http://{}/kick/proj-watch", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let budget_started = dir.path().join("budget-started");
-        let wake = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut reader = std::io::BufReader::new(&stream);
-                        let mut request = String::new();
-                        reader.read_line(&mut request).unwrap();
-                        loop {
-                            let mut line = String::new();
-                            assert!(
-                                reader.read_line(&mut line).unwrap() > 0,
-                                "kick request ended before its headers"
-                            );
-                            if line == "\r\n" {
-                                break;
-                            }
-                        }
-                        assert!(
-                            !budget_started.exists(),
-                            "known hold was delayed until after the optional probe"
-                        );
-                        stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                        return request;
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(e) => panic!("quota observation did not wake the host: {e}"),
-                }
-            }
-        });
         let meters = dir.path().join("meters");
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -524,7 +479,6 @@ exit 7
             .env("GH_TOKEN_APP", "stale-engine-app")
             .env("PROJ_GITHUB_APP", "engine-app")
             .env("PROJ_GITHUB_DIR", &meters)
-            .env("PROJ_GITHUB_KICK", kick)
             .env("PROJ_GITHUB_REFUSALS", dir.path().join("refusals"))
             .output()
             .unwrap();
@@ -535,7 +489,6 @@ exit 7
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(server.join().unwrap(), ["sam\n"]);
-        assert!(wake.join().unwrap().starts_with("POST /kick/proj-watch "));
         let file = std::fs::read_dir(meters)
             .unwrap()
             .filter_map(Result::ok)

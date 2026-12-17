@@ -18,7 +18,7 @@
         HOST-health runs them (and burrow.heartbeat tells the owner about one
         that keeps failing). Failure notices include bounded diagnostics from
         failed checks. burrow adds its own (sshd, the nix daemon, user
-        manager, burrow-events, ZFS, DNS, GitHub, and tailscale).
+        manager, ZFS, DNS, GitHub, and tailscale).
       '';
     };
     explains = lib.mkOption {

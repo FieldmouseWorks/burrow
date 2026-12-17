@@ -1,6 +1,6 @@
 # HOST-health: the machine's health checks and the runner that reads them
 # (crates/burrow-health). Built and installed wherever a module that runs or
-# adds checks imports it (events, heartbeat, ops).
+# adds checks imports it (heartbeat, ops).
 #
 # Its own checks are the host's: the nix daemon, DNS, GitHub, and the
 # user's manager, sshd, tailscale and ZFS where the machine has them. Modules

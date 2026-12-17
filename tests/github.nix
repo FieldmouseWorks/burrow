@@ -184,41 +184,69 @@ let
   # dev's login in the keyring, where `gh auth login` keeps it when there's
   # one: unkeyed, so gh finds it even without a config naming dev. Then gh
   # without a config, and gh in the App's env, in that session.
-  keyring = env: pkgs.writeShellScript "keyring" ''
-    set -u
-    echo -n pw | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null
-    for _ in $(seq 50); do ${pkgs.libsecret}/bin/secret-tool search x y >/dev/null 2>&1 && break; sleep 0.2; done
-    echo -n keyring-token | ${pkgs.libsecret}/bin/secret-tool store --label=gh service gh:github.com username ""
-    echo "no config: $(GH_CONFIG_DIR=/run/gh-token/no-login ${pkgs.gh}/bin/gh auth token 2>&1)"
-    echo "the App's env: $(env ${env} ${pkgs.gh}/bin/gh auth token 2>&1)"
-  '';
+  keyring =
+    env:
+    pkgs.writeShellScript "keyring" ''
+      set -u
+      echo -n pw | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null
+      for _ in $(seq 50); do ${pkgs.libsecret}/bin/secret-tool search x y >/dev/null 2>&1 && break; sleep 0.2; done
+      echo -n keyring-token | ${pkgs.libsecret}/bin/secret-tool store --label=gh service gh:github.com username ""
+      echo "no config: $(GH_CONFIG_DIR=/run/gh-token/no-login ${pkgs.gh}/bin/gh auth token 2>&1)"
+      echo "the App's env: $(env ${env} ${pkgs.gh}/bin/gh auth token 2>&1)"
+    '';
 in
 pkgs.testers.runNixOSTest {
   name = "github";
 
   nodes.machine = { config, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.github ];
+    imports = [ self.nixosModules.github ];
     burrow.github.apps.workers = {
-      id = 7; accountId = 8;
+      id = 7;
+      accountId = 8;
       slug = "sam-workers";
       keyFile = "/run/keys/workers.pem";
       api = "http://127.0.0.1:8080";
     };
-    environment.systemPackages = [ config.burrow.tools.gh config.burrow.tools.gh-token config.burrow.tools.git-lfs config.programs.git.package pkgs.acl pkgs.krb5 pkgs.openssl ];
-    users.users.dev = { isNormalUser = true; };
-    users.users.eve = { isNormalUser = true; };
+    environment.systemPackages = [
+      config.burrow.tools.gh
+      config.burrow.tools.gh-token
+      config.burrow.tools.git-lfs
+      config.programs.git.package
+      pkgs.acl
+      pkgs.krb5
+      pkgs.openssl
+    ];
+    users.users.dev = {
+      isNormalUser = true;
+    };
+    users.users.eve = {
+      isNormalUser = true;
+    };
     # ann runs `gh auth setup-git` on a login of her own.
-    users.users.ann = { isNormalUser = true; };
+    users.users.ann = {
+      isNormalUser = true;
+    };
     # carol becomes one of its users with a switch, while her user manager,
     # and so every unit under it, runs from before.
-    users.users.carol = { isNormalUser = true; uid = 1002; linger = true; };
-    specialisation.carol.configuration.burrow.github.apps.workers.users = [ "dev" "carol" ];
+    users.users.carol = {
+      isNormalUser = true;
+      uid = 1002;
+      linger = true;
+    };
+    specialisation.carol.configuration.burrow.github.apps.workers.users = [
+      "dev"
+      "carol"
+    ];
     # A new gh-token, as any bump of it brings.
-    specialisation.answers.configuration.systemd.services."gh-token-workers@".environment.NEW_ANSWERS = "1";
+    specialisation.answers.configuration.systemd.services."gh-token-workers@".environment.NEW_ANSWERS =
+      "1";
     # The system from before ACLs, as a switch back to it finds it: a group,
     # and no unit that knows of ACLs.
     specialisation.groups.configuration = {
-      users.groups.gh-token-workers.members = [ "dev" "eve" ];
+      users.groups.gh-token-workers.members = [
+        "dev"
+        "eve"
+      ];
       systemd.services.gh-token-workers-access.enable = false;
       systemd.sockets.gh-token-workers = {
         bindsTo = pkgs.lib.mkForce [ ];
@@ -246,7 +274,11 @@ pkgs.testers.runNixOSTest {
       serviceConfig.ExecStart = github;
     };
     # github.com, and github.com. as curl looks it up.
-    networking.hosts."127.0.0.1" = [ "github.com" "github.com." "storage.example" ];
+    networking.hosts."127.0.0.1" = [
+      "github.com"
+      "github.com."
+      "storage.example"
+    ];
     security.pki.certificateFiles = [ "${cert}/cert.pem" ];
     systemd.services.fake-github-git = {
       wantedBy = [ "multi-user.target" ];
@@ -286,10 +318,14 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  testScript = { nodes, ... }:
+  testScript =
+    { nodes, ... }:
     let
-      env = builtins.concatStringsSep " " (pkgs.lib.mapAttrsToList (k: v: "${k}=${pkgs.lib.escapeShellArg v}")
-        nodes.machine.burrow.github.apps.workers.env);
+      env = builtins.concatStringsSep " " (
+        pkgs.lib.mapAttrsToList (
+          k: v: "${k}=${pkgs.lib.escapeShellArg v}"
+        ) nodes.machine.burrow.github.apps.workers.env
+      );
     in
     ''
       import base64

@@ -13,7 +13,6 @@ use std::{
 pub struct Config {
     pub app: String,
     pub meters: PathBuf,
-    pub kick: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,9 +156,6 @@ pub fn answer(
     )
     .map_err(io_error)
     .and_then(|()| output.flush());
-    if let Some(url) = &quota.kick {
-        let _ = burrow_events::kick::kick(url, Duration::from_secs(1));
-    }
     let probe = Request {
         owner: target.owner,
         method: "GET".into(),
@@ -175,9 +171,6 @@ pub fn answer(
         meter.budget(&value);
         if let Err(e) = publish(quota, &meter) {
             eprintln!("gh-token: quota state: {e}");
-        }
-        if let Some(url) = &quota.kick {
-            let _ = burrow_events::kick::kick(url, Duration::from_secs(1));
         }
     }
     delivered
@@ -252,7 +245,6 @@ mod tests {
             let quota = Config {
                 app: "actual-app".into(),
                 meters: tmp.path().join(path.trim_start_matches('/')),
-                kick: None,
             };
             let mut out = Vec::new();
             let request = json!({"owner":"sam","method":"GET","path":path,"headers":[["Authorization","Bearer forged"]],"body":""});
@@ -287,7 +279,6 @@ mod tests {
         let quota = Config {
             app: "actual-app".into(),
             meters: tmp.path().join("forged"),
-            kick: None,
         };
         let forged = json!({"owner":"sam","method":"GET","path":"/rate_limit","headers":[],"body":"","app":"other-app","retry_at":9999999999u64});
         assert!(
@@ -301,102 +292,5 @@ mod tests {
             .is_err()
         );
         assert!(!quota.meters.exists());
-    }
-}
-
-#[cfg(test)]
-mod extensions {
-    use super::*;
-    use crate::fake;
-    use std::{net::TcpListener, thread, time::Instant};
-    #[test]
-    fn a_delayed_probe_extension_emits_another_host_wake() {
-        let now = burrow_process::stamp().as_secs();
-        let server = fake::serve(move |r| {
-            if r.path.ends_with("/access_tokens") {
-                return (
-                    201,
-                    vec![],
-                    r#"{"token":"fixture","expires_at":"2099-01-01T00:00:00Z"}"#.into(),
-                );
-            }
-            if r.path.starts_with("/app/installations") {
-                return (200, vec![], fake::installations(&[(42, "sam")]));
-            }
-            if r.path == "/rate_limit" {
-                return (
-                    200,
-                    vec![],
-                    format!(
-                        r#"{{"resources":{{"core":{{"remaining":10,"reset":{0}}},"graphql":{{"remaining":0,"reset":{0}}}}}}}"#,
-                        now + 3600
-                    ),
-                );
-            }
-            (
-                200,
-                vec![],
-                r#"{"errors":[{"type":"RATE_LIMITED"}]}"#.into(),
-            )
-        });
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("key"), fake::key(true)).unwrap();
-        std::fs::create_dir(tmp.path().join("cache")).unwrap();
-        let config = answer::Config {
-            api: server.url.clone(),
-            proxy: None,
-            app_id: 7,
-            key: tmp.path().join("key"),
-            cache: tmp.path().join("cache"),
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let meters = tmp.path().join("meters");
-        let observed = meters.clone();
-        let quota = Config {
-            app: "host".into(),
-            meters,
-            kick: Some(format!(
-                "http://{}/kick/proj-watch",
-                listener.local_addr().unwrap()
-            )),
-        };
-        let watcher = thread::spawn(move || {
-            let mut deadlines = vec![];
-            let until = Instant::now() + Duration::from_secs(5);
-            while deadlines.len() < 2 && Instant::now() < until {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    thread::park_timeout(Duration::from_millis(5));
-                    continue;
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                let mut bytes = [0u8; 4096];
-                let n = stream.read(&mut bytes).unwrap();
-                assert!(String::from_utf8_lossy(&bytes[..n]).starts_with("POST /kick/proj-watch"));
-                let meter = std::fs::read_dir(&observed)
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .filter_map(|e| Meter::read(&e.path()))
-                    .next()
-                    .unwrap();
-                deadlines.push(meter.deadline().unwrap());
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .unwrap();
-            }
-            deadlines
-        });
-        let request = serde_json::json!({"owner":"sam","method":"POST","path":"/graphql","headers":[],"body":""});
-        answer(
-            &config,
-            &quota,
-            request.to_string().as_bytes(),
-            Vec::new(),
-            now as i64,
-        )
-        .unwrap();
-        assert_eq!(watcher.join().unwrap(), vec![now + 60, now + 3600]);
     }
 }

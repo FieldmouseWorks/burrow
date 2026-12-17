@@ -2,18 +2,12 @@
 //! Actions' token for one, or gh's own), the proxy and the host. burrow's
 //! programs that talk to GitHub share it; with the `fake` feature, their
 //! tests get a GitHub that answers from a script.
-//!
-//! door.rs is the door on a repo's issues that the programs answering an
-//! issue themselves (the probe, the settings and engines doors, the
-//! ledger's undo) share.
 
 use std::{fmt, thread, time::Duration};
 
 use serde_json::Value;
 
-mod author;
 pub mod quota;
-pub use author::{Author, author_names};
 
 /// Allocation bound for deadline-bound GitHub reads, including pagination.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -519,9 +513,6 @@ pub fn encode(value: &str) -> String {
         })
         .collect()
 }
-
-pub mod deferred;
-pub mod door;
 
 mod transport;
 pub use transport::{Gh, parse};

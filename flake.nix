@@ -42,7 +42,6 @@
       # nothing else.
       cnStandIn = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
       names = [
-        "settings"
         "health"
         "undo"
         "switch"
@@ -50,7 +49,6 @@
         "robot"
         "ops"
         "toolbox"
-        "events"
         "ledger"
         "browser"
         "heartbeat"
@@ -79,10 +77,7 @@
           "burrow-heartbeat"
           "burrow-notify"
         ];
-        burrow-ops = [
-          "burrow-robot"
-          "burrow-firmware"
-        ];
+        burrow-ops = [ "burrow-robot" ];
         burrow-conary = [
           "burrow-ledger-access"
           "burrow-ledger-sync"

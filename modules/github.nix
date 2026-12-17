@@ -327,7 +327,6 @@ in
     systemd.sockets = lib.mapAttrs' (
       name: app:
       lib.nameValuePair "gh-token-${name}" {
-        burrow.pipeline.layer = "essential";
         description = "Tokens of the GitHub App ${app.slug}";
         wantedBy = [ "sockets.target" ];
         listenStreams = [ app.socket ];
@@ -349,7 +348,6 @@ in
       lib.mapAttrs' (
         name: app:
         lib.nameValuePair "gh-token-${name}-access" {
-          burrow.pipeline.layer = "essential";
           description = "Who may ask for the GitHub App ${app.slug}'s tokens";
           # Pulled in by the switch itself: starting a socket that's already
           # running starts nothing with it.
@@ -370,7 +368,6 @@ in
       // lib.mapAttrs' (
         name: app:
         lib.nameValuePair "gh-token-${name}@" {
-          burrow.pipeline.layer = "essential";
           description = "A token of the GitHub App ${app.slug}, for one who asked";
           # One asker's answer: a failed one (the asker hung up, or GitHub said
           # ask later, which it's told) is gone with its log kept, not left for a

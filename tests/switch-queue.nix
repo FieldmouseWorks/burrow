@@ -16,7 +16,7 @@ pkgs.testers.runNixOSTest {
   node.pkgsReadOnly = false;
 
   nodes.machine = { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.switch ];
+    imports = [ self.nixosModules.switch ];
     burrow.switch.enable = true;
     users.users.dev.isNormalUser = true;
 
@@ -30,9 +30,15 @@ pkgs.testers.runNixOSTest {
     systemd.services.sweep = {
       wantedBy = [ "multi-user.target" ];
       wants = [ "prep.service" ];
-      after = [ "long.service" "prep.service" ];
+      after = [
+        "long.service"
+        "prep.service"
+      ];
       environment.FLAVOUR = lib.mkDefault "base";
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
       script = ''echo "$FLAVOUR" >/run/sweep'';
     };
     # A pass the switch starts again with multi-user.target, every switch.
@@ -67,13 +73,19 @@ pkgs.testers.runNixOSTest {
       before = [ "sysinit-reactivation.target" ];
       unitConfig.DefaultDependencies = false;
       environment.FLAVOUR = lib.mkDefault "base";
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
       script = ''echo "$FLAVOUR" >/run/setup'';
     };
     systemd.services.consumer = {
       wantedBy = [ "multi-user.target" ];
       environment.FLAVOUR = lib.mkDefault "base";
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
       script = "cat /run/setup >/run/consumer || true";
     };
 
@@ -89,7 +101,10 @@ pkgs.testers.runNixOSTest {
       # though all else waits behind the run.
       systemd.services.slow = {
         wantedBy = [ "multi-user.target" ];
-        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
         script = "sleep 8";
       };
     };

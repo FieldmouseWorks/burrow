@@ -1,19 +1,18 @@
 //! A pass: back up the newest snapshot, if it isn't off the box yet, then
-//! the day's upkeep. What stops one is handed to a Claude job and, once the
-//! newest copy off the box is old enough, told to the owner.
+//! the day's upkeep. What stops one is told to the owner once the newest
+//! copy off the box is old enough.
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::mounts::Mounts;
 use crate::{
-    Config, Run, age, backup_flags, child, drill, exit_code, hold, local, lock_path, now,
-    private_state, rclone, read, remove, snapshot, stamp, tail, upkeep, write, zfs,
+    Config, Run, backup_flags, child, drill, exit_code, hold, local, lock_path, now, private_state,
+    rclone, read, remove, snapshot, stamp, tail, upkeep, write, zfs,
 };
 
 /// What state/last.json keeps of the newest backup.
@@ -228,10 +227,7 @@ fn errors(stderr: &[u8]) -> String {
     lines.into_iter().take(5).collect::<Vec<_>>().join("\n")
 }
 
-/// Hands a failure of the automatic run to a Claude job in the machine's
-/// own project, once while one is still on it (or was in the last 6 hours).
-/// The owner hears only once the newest copy off the box is staleAfter hours
-/// old (at once, with no proj).
+/// Records when a run first failed and tells the owner directly.
 pub fn failed(run: &Run, why: &str) {
     let cfg = run.cfg;
     let state = &cfg.state;
@@ -243,49 +239,14 @@ pub fn failed(run: &Run, why: &str) {
     {
         eprintln!("{e}");
     }
-    let job = state.join("job");
-    let can_spawn_job = cfg.proj.is_some() && cfg.jobs_allowed();
-    if can_spawn_job
-        && let Some(proj) = &cfg.proj
-        && job_due(&job, SystemTime::now())
-    {
-        hand_over(run, proj, &task(cfg, why), &job);
-    }
     let last = std::fs::read(state.join("last.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Last>(&b).ok())
         .map_or(0, |l| l.epoch);
-    if owner_hears(cfg, can_spawn_job, last, now) {
-        let (title, body) = notice(cfg, can_spawn_job, last, why);
-        if let Err(e) = notify(run, &["open", "backup", &title, &body]) {
-            eprintln!("{e}");
-        }
+    let (title, body) = notice(cfg, last, why);
+    if let Err(e) = notify(run, &["open", "backup", &title, &body]) {
+        eprintln!("{e}");
     }
-}
-
-/// How long a job has a failure before it's handed on again: joining that
-/// job while it's at work ([`job_key`]), or to a fresh one once it has
-/// ended.
-const JOB: Duration = Duration::from_secs(6 * 3600);
-
-/// Whether a failure is handed on: no job has it, or it was last handed on
-/// 6 hours ago or more.
-fn job_due(job: &Path, now: SystemTime) -> bool {
-    match std::fs::metadata(job) {
-        Ok(m) if m.len() > 0 => m
-            .modified()
-            .ok()
-            .map(|t| age(t, now))
-            .is_none_or(|age| age >= JOB),
-        _ => true,
-    }
-}
-
-/// Whether the owner hears of a failure: at once when no Claude job may run
-/// (no proj, or pipeline level below `jobs` / unreadable), and with one once
-/// the newest copy off the box (`last`, 0 for none) is staleAfter hours old.
-fn owner_hears(cfg: &Config, can_spawn_job: bool, last: i64, now: i64) -> bool {
-    !can_spawn_job || stale(cfg, last, now)
 }
 
 /// Whether what's from `then` is staleAfter hours old at `now`.
@@ -294,84 +255,20 @@ pub(crate) fn stale(cfg: &Config, then: i64, now: i64) -> bool {
 }
 
 /// The owner's notice: its title and body.
-fn notice(cfg: &Config, can_spawn_job: bool, last: i64, why: &str) -> (String, String) {
+fn notice(cfg: &Config, last: i64, why: &str) -> (String, String) {
     let from = if last == 0 {
         "never".to_owned()
     } else {
         stamp(last)
     };
-    let job = if can_spawn_job {
-        " A Claude job has it (`proj status`)."
-    } else {
-        ""
-    };
     (
         format!("{}'s off-site backup is behind", cfg.host),
         format!(
-            "The newest copy off {host} is from {from}. The last run said: {why}\n\n`{name} status` on {host} shows more.{job}",
+            "The newest copy off {host} is from {from}. The last run said: {why}\n\n`{name} status` on {host} shows more.",
             host = cfg.host,
             name = cfg.name,
         ),
     )
-}
-
-/// What the job is told.
-fn task(cfg: &Config, why: &str) -> String {
-    format!(
-        "{name}, the off-site backup, failed on {host}: {why}\n\n\
-         The journal has the rest (journalctl -u {name}). Find the cause and fix it for good: in this flake if it's the machine's config, upstream in burrow (modules/backup.nix, crates/burrow-backup) if it's the module. \
-         `{name} status` shows where it stands and `sudo systemctl start {name}` runs it again (remove {state}/maintained first to redo the day's prune, check and drill). \
-         Never forget, prune or delete anything in the repository by hand, and never remove or re-create it: it's the only copy off the box. \
-         If it needs {owner} (a login only they can renew, say), say exactly what.",
-        name = cfg.name,
-        host = cfg.host,
-        state = cfg.state.display(),
-        owner = cfg.owner,
-    )
-}
-
-/// How the job told `task` starts, as `proj run` is given it but for its
-/// key and join: its flags, then the project and the task.
-fn start<'a>(cfg: &'a Config, task: &'a str) -> [&'a str; 4] {
-    ["--role", "backup", &cfg.project, task]
-}
-
-/// What the job told `task` is held under (`proj run --key KEY --join`):
-/// the backup's name and a digest of its whole start ([`start`]: its flags,
-/// project and task, which says what failed). A run that hands the same
-/// failure on while its job is still at work joins it, so one whose record
-/// of it was lost, or that comes past [`JOB`] with it still at work, starts
-/// no second beside it; another failure, or a start made otherwise, is
-/// another job.
-fn job_key(cfg: &Config, task: &str) -> String {
-    burrow_process::job_key::of_start(&format!("backup/{}", cfg.name), start(cfg, task))
-}
-
-fn hand_over(run: &Run, proj: &Path, task: &str, job: &Path) {
-    let cfg = run.cfg;
-    // runuser sets HOME from the user's entry; proj finds the user's
-    // runtime dir itself, so root's isn't passed on.
-    let [role, backup, project, task] = start(cfg, task);
-    let out = run
-        .as_user(&cfg.user, proj)
-        .args(["run", role, backup])
-        .args(["--key", &job_key(cfg, task), "--join"])
-        .args([project, task])
-        .env_remove("XDG_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let id = String::from_utf8_lossy(&o.stdout).trim_end().to_owned();
-            match write(job, format!("{id}\n").as_bytes()) {
-                Ok(()) => println!("handed to Claude: proj log {id}"),
-                Err(e) => eprintln!("{e}"),
-            }
-        }
-        Ok(o) => eprintln!("proj run failed ({})", o.status),
-        Err(e) => eprintln!("runuser: {e}"),
-    }
 }
 
 fn notify(run: &Run, args: &[&str]) -> Result<(), String> {
@@ -397,6 +294,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     fn lock_is_free(path: &Path) -> bool {
         crate::lock(path).unwrap().1
@@ -551,41 +449,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_goes_to_a_job_once_every_6_hours() {
-        let dir = tempfile::tempdir().unwrap();
-        let job = dir.path().join("job");
-        let now = SystemTime::now();
-        assert!(job_due(&job, now), "no job yet");
-        std::fs::write(&job, "").unwrap();
-        assert!(job_due(&job, now), "an empty one");
-        std::fs::write(&job, "42\n").unwrap();
-        assert!(!job_due(&job, now), "started a moment after now");
-        let started = std::fs::metadata(&job).unwrap().modified().unwrap();
-        assert!(!job_due(&job, started + JOB - Duration::from_secs(1)));
-        assert!(job_due(&job, started + JOB));
-    }
-
-    #[test]
-    fn the_owner_hears_once_the_copy_off_the_box_is_stale() {
-        let mut cfg = crate::config::for_tests(Path::new("/s"));
-        let now = 1_700_000_000;
-        assert!(!owner_hears(&cfg, true, now - 6 * 3600 + 1, now));
-        assert!(owner_hears(&cfg, true, now - 6 * 3600, now));
-        assert!(owner_hears(&cfg, true, 0, now), "never backed up");
-        cfg.proj = None;
-        assert!(owner_hears(&cfg, false, now, now), "no job to hand it to");
-    }
-
-    #[test]
-    fn the_notice_and_the_task_say_what_failed() {
-        let mut cfg = crate::config::for_tests(Path::new("/var/lib/burrow/backup"));
-        let (title, body) = notice(&cfg, true, 0, "restic backup of s exited 1: x");
+    fn the_notice_says_what_failed() {
+        let cfg = crate::config::for_tests(Path::new("/var/lib/burrow/backup"));
+        let (title, body) = notice(&cfg, 0, "restic backup of s exited 1: x");
         assert_eq!(title, "box's off-site backup is behind");
         assert_eq!(
             body,
-            "The newest copy off box is from never. The last run said: restic backup of s exited 1: x\n\n`box-backup status` on box shows more. A Claude job has it (`proj status`)."
+            "The newest copy off box is from never. The last run said: restic backup of s exited 1: x\n\n`box-backup status` on box shows more."
         );
-        let (_, body) = notice(&cfg, true, 1_700_000_000, "why");
+        let (_, body) = notice(&cfg, 1_700_000_000, "why");
         assert!(
             body.starts_with(&format!(
                 "The newest copy off box is from {}. ",
@@ -593,32 +465,16 @@ mod tests {
             )),
             "{body}"
         );
-        cfg.proj = None;
-        assert!(
-            notice(&cfg, false, 0, "why")
-                .1
-                .ends_with("`box-backup status` on box shows more.")
-        );
-        assert_eq!(
-            task(&cfg, "why"),
-            "box-backup, the off-site backup, failed on box: why\n\nThe journal has the rest (journalctl -u box-backup). Find the cause and fix it for good: in this flake if it's the machine's config, upstream in burrow (modules/backup.nix, crates/burrow-backup) if it's the module. `box-backup status` shows where it stands and `sudo systemctl start box-backup` runs it again (remove /var/lib/burrow/backup/maintained first to redo the day's prune, check and drill). Never forget, prune or delete anything in the repository by hand, and never remove or re-create it: it's the only copy off the box. If it needs Sam (a login only they can renew, say), say exactly what."
-        );
     }
 
     #[test]
-    fn failures_fall_back_to_notify_only_when_pipeline_is_below_jobs_or_unreadable() {
+    fn failed_records_timestamp_and_notifies_owner() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
+        let state = dir.path().join("state");
         std::fs::create_dir_all(&bin).unwrap();
-        let runuser_log = dir.path().join("runuser.log");
+        std::fs::create_dir_all(&state).unwrap();
         let notify_log = dir.path().join("notify.log");
-        burrow_test::executable(
-            bin.join("runuser"),
-            format!(
-                "#!/bin/sh\necho \"$*\" >>{}\necho job-99\n",
-                runuser_log.display()
-            ),
-        );
         let notify_bin = bin.join("box-notify");
         burrow_test::executable(
             &notify_bin,
@@ -628,109 +484,15 @@ mod tests {
             ),
         );
 
-        let write_fresh_last = |state: &Path| {
-            let last = Last {
-                time: stamp(now()),
-                epoch: now(),
-                snapshot: "snap-1".into(),
-                id: Value::String("abc".into()),
-                files: Value::from(1),
-                bytes: Value::from(1),
-                added: Value::from(1),
-            };
-            std::fs::write(
-                state.join("last.json"),
-                serde_json::to_string(&last).unwrap(),
-            )
-            .unwrap();
-        };
-
-        // The switch as `settings pipeline LEVEL` writes it, its level L.
-        const LEVEL: &str = r#"{"layer":"L","updatedAt":0,"actor":"sam","reason":"","drain":true}"#;
-        // Missing, corrupt, and every layer below `jobs` run notify-only
-        // without spawning `proj`.
-        for (case, content) in [
-            ("missing", None),
-            ("corrupt", Some("{bad".to_owned())),
-            ("off", Some(LEVEL.replace("L", "off"))),
-            ("train", Some(LEVEL.replace("L", "train"))),
-            ("proofs", Some(LEVEL.replace("L", "proofs"))),
-            ("review", Some(LEVEL.replace("L", "review"))),
-        ] {
-            let state = dir.path().join(format!("state-{case}"));
-            std::fs::create_dir_all(&state).unwrap();
-            write_fresh_last(&state);
-            let pipeline = dir.path().join(format!("pipeline-{case}.json"));
-            if let Some(body) = content {
-                std::fs::write(&pipeline, body).unwrap();
-            }
-            let _ = std::fs::remove_file(&runuser_log);
-            let _ = std::fs::remove_file(&notify_log);
-
-            let mut cfg = crate::config::for_tests(&state);
-            cfg.path = bin.display().to_string();
-            cfg.notify = notify_bin.clone();
-            cfg.pipeline = pipeline;
-            let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
-            failed(&run, "boom");
-
-            assert!(!runuser_log.exists(), "{case}: proj job must not spawn");
-            assert!(!state.join("job").exists(), "{case}: no job file");
-            let notified = std::fs::read_to_string(&notify_log).unwrap();
-            assert!(notified.contains("open backup"), "{case}: {notified}");
-            assert!(
-                !notified.contains("A Claude job has it"),
-                "{case}: {notified}"
-            );
-        }
-
-        // At `jobs`, a proj job spawns and a fresh backup does not page yet.
-        let state = dir.path().join("state-jobs");
-        std::fs::create_dir_all(&state).unwrap();
-        write_fresh_last(&state);
-        let pipeline = dir.path().join("pipeline-jobs.json");
-        std::fs::write(&pipeline, LEVEL.replace("L", "jobs")).unwrap();
-        let _ = std::fs::remove_file(&runuser_log);
-        let _ = std::fs::remove_file(&notify_log);
         let mut cfg = crate::config::for_tests(&state);
         cfg.path = bin.display().to_string();
-        cfg.notify = notify_bin.clone();
-        cfg.pipeline = pipeline;
+        cfg.notify = notify_bin;
         let run = Run::new(&cfg, &dir.path().join("cfg.json")).unwrap();
         failed(&run, "boom");
 
-        assert!(runuser_log.exists(), "jobs layer must spawn proj");
-        // Held under a key made from what it's told, joining its job at work.
-        let ran = std::fs::read_to_string(&runuser_log).unwrap();
-        let key = job_key(&cfg, &task(&cfg, "boom"));
-        assert!(
-            ran.contains(&format!(" run --role backup --key {key} --join box ")),
-            "{ran}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(state.join("job")).unwrap(),
-            "job-99\n"
-        );
-        assert!(
-            !notify_log.exists(),
-            "fresh backup defers notice when proj runs"
-        );
-    }
-
-    #[test]
-    fn a_failures_job_is_held_under_what_its_told() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = crate::config::for_tests(dir.path());
-        let key = job_key(&cfg, &task(&cfg, "boom"));
-        assert!(key.starts_with("backup/box-backup/"), "{key}");
-        assert!(burrow_process::job_key::valid(&key), "{key}");
-        // The same failure is the same job, and another failure another,
-        // as is the same one handed to another project.
-        assert_eq!(key, job_key(&cfg, &task(&cfg, "boom")));
-        assert_ne!(key, job_key(&cfg, &task(&cfg, "bang")));
-        let mut elsewhere = crate::config::for_tests(dir.path());
-        elsewhere.project = "elsewhere".into();
-        assert_ne!(key, job_key(&elsewhere, &task(&cfg, "boom")));
+        assert!(state.join("failed-since").exists());
+        let notified = std::fs::read_to_string(&notify_log).unwrap();
+        assert!(notified.contains("open backup"), "{notified}");
     }
 
     #[test]

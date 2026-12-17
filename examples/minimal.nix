@@ -6,12 +6,6 @@
 
   burrow = {
     owner = "Sam";
-    authors = [
-      {
-        login = "sam";
-        id = 1;
-      }
-    ];
     undo.datasets = [
       "rpool/safe/home"
       "rpool/safe/data"
@@ -81,10 +75,6 @@
         "^docs/"
         "(^|/)README\\.md$"
       ];
-    };
-    events = {
-      host = "example.org";
-      secretFile = "/run/secrets/burrow-webhook";
     };
     # The build store public runs of sam's repos substitute from and write.
     builds = {
