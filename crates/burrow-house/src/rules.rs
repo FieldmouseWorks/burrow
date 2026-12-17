@@ -477,7 +477,7 @@ pub fn comment(line: &str) -> bool {
 pub fn model(line: &str) -> bool {
     static MODEL: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
-            r"\bclaude-(opus|sonnet|haiku|fable|instant|[0-9])",
+            r"\bclaude-(opus|sonnet|haiku|fable|instant|[0-9](?:\.[0-9]+|-[A-Za-z0-9]+|\b))",
             r"|\b(Opus|Sonnet|Haiku|Fable) [0-9]",
             r"|\b[Gg][Pp][Tt]-?[0-9]",
             r"|\b[Gg]emini[- ][0-9]",
