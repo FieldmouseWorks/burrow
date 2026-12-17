@@ -15,19 +15,15 @@ impl Negative {
     /// `qs`' derivations in `tree`'s checks, in one evaluation, as a JSON
     /// list.
     fn eval_many(&self, tree: &Path, qs: &[&str]) -> Command {
-        let mut c = cmd(
-            "nix",
-            &[
-                "eval",
-                "--no-update-lock-file",
-                "--option",
-                "eval-cache",
-                "false",
-                "--log-format",
-                "internal-json",
-                "--json",
-            ],
-        );
+        let mut c = evaluator::nix_eval(&[
+            "--no-update-lock-file",
+            "--option",
+            "eval-cache",
+            "false",
+            "--log-format",
+            "internal-json",
+            "--json",
+        ]);
         let each: Vec<String> = qs
             .iter()
             .map(|q| format!("(o.checks.{}.{q}.drvPath)", self.system))
@@ -99,22 +95,18 @@ pub(super) fn coverage(
         "o: map (n: (o.checks.{}.${{n}} or {{ }}).testFiles or null) [ {qs} ]",
         n.system
     );
-    let o = output(cmd(
-        "nix",
-        &[
-            "eval",
-            "--no-update-lock-file",
-            "--option",
-            "eval-cache",
-            "false",
-            "--log-format",
-            "internal-json",
-            "--json",
-            &format!("{}#.", s(&work.join("base"))),
-            "--apply",
-            &apply,
-        ],
-    ))?;
+    let o = output(evaluator::nix_eval(&[
+        "--no-update-lock-file",
+        "--option",
+        "eval-cache",
+        "false",
+        "--log-format",
+        "internal-json",
+        "--json",
+        &format!("{}#.", s(&work.join("base"))),
+        "--apply",
+        &apply,
+    ]))?;
     if !o.status.success() {
         classify::errors(&o.stderr);
         return Err(err(

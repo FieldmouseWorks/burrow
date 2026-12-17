@@ -34,7 +34,7 @@ use std::{
 };
 
 use dir::{Backend, acquire_flock, current_creds, proc_hides_other_users, read_json_file};
-use peaks::PeakFile;
+use peaks::{PeakFile, TREE_KEY_PREFIX};
 
 /// Minimum expected peak reserved for any evaluation: 4 GiB.
 pub const RESERVE: i128 = 4 << 30;
@@ -218,7 +218,7 @@ pub fn eval_key(kind: &str) -> String {
         );
     let digest = Sha256::digest(anchor.as_bytes());
     let short: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("tree:{short}:{kind}")
+    format!("{TREE_KEY_PREFIX}{short}:{kind}")
 }
 
 /// Walks upward from `start` to find the repository's common `.git` directory
@@ -829,7 +829,7 @@ impl Pool {
         }
         let now = now_ms();
         let _ = self.with_state(true, |_, peaks| {
-            peaks.record(&self.key, peak, RESERVE, now);
+            let _ = peaks.learn(&self.key, peak, RESERVE, now, true);
             Ok(())
         });
     }

@@ -4,6 +4,7 @@ mod attest;
 mod build;
 mod builds;
 mod drvs;
+mod evaluator;
 mod gate;
 mod join;
 mod join_cli;
