@@ -27,5 +27,4 @@ mod pr_base;
 mod reuse;
 mod test_executables;
 mod timeouts;
-mod train;
 mod workspace_lints;

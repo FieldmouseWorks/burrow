@@ -1,28 +1,16 @@
 # burrow's own gate, through the same shared workflow every project calls
-# (flake-check.yml), taken from this checkout so a PR runs its own version.
-#
-# The merge train's candidates (a push to a conary/train/ branch: main with
-# the PRs in it merged on top) and pushes to main run it in `train`, from
-# main's pinned copy instead: Conary counts a result only when the workflow
-# that signed it is at a commit on burrow's main (its docs/ci-attestation.md,
-# "Checking one", rule 2), and routing main through `train` keeps workflow
-# identity identical to the candidate that just landed so gate-reuse hits
-# (Conary#388). A PR to main gets its negative run (`train / negative`) from
-# `train`, and runs `check` (with pr-gate on) only when it edits
-# `.github/workflows/flake-check.yml`, `.github/flake-check/**`, or
-# `.github/actions/flaky/**` (or when changed files can't be read, failing
-# closed); other PRs to main skip the redundant local gate (`pr-gate: false`).
-# The train asks for `train / check`, and `train / negative`.
-# No call skips a check (build-skip): the train counts no result that skipped
-# one. The agents test, which boots microVMs no hosted runner can, isn't a
-# check but a proof (flake.nix, legacyPackages.SYSTEM.proofs.agents), which
-# the machine builds on each PR's head and before every deploy.
+# (flake-check.yml), taken from this checkout so PRs and pushes to `main` run
+# the gate directly in `check` without merge-train routing.
+# No call skips a check (build-skip). The agents test, which boots microVMs no
+# hosted runner can, isn't a check but a proof
+# (flake.nix, legacyPackages.SYSTEM.proofs.agents), which the machine builds on
+# demand.
 name: flake
 on:
   # A PR retargeted onto another branch runs from flake-retarget.yml.
   pull_request:
   push:
-    branches: [main, "conary/train/**"]
+    branches: [main]
 # A PR's new run (a push, or a retarget from flake-retarget.yml, which has this
 # name) cancels its last one the moment it's made, every job of it, so a
 # superseded head's legs never hold a runner its new head waits for. The shared
@@ -33,22 +21,11 @@ concurrency:
   group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
   cancel-in-progress: true
 jobs:
-  # Non-train pushes, PRs to non-default branches, and PRs to main that edit
-  # flake-check.yml, .github/flake-check/**, or .github/actions/flaky/**
-  # (testing this checkout's copy).
   check:
-    if: needs.train-route.outputs.train != 'true' || needs.train-route.outputs.pr-gate == 'true'
-    # One negative run a head: on a PR to main, `train`'s from main's copy,
-    # the one the train counts, so not this call's. The router's exact
-    # comparison decides, not an expression's `==`, which ignores case.
-    needs: train-route
     uses: ./.github/workflows/flake-check.yml
     # What the shared workflow needs to attest its result, and issues: write to
-    # file a flaky check (flaky, below). A
-    # permission can't depend on the event, so a PR's run has it too, and
-    # `train` and flake-retarget.yml's calls grant the same as this one: it
-    # gives nothing a branch of this repo couldn't take by editing this
-    # file, and a PR from a fork gets a read-only token whatever this says.
+    # file a flaky check (flaky, below). A PR from a fork gets a read-only
+    # token whatever this says.
     permissions:
       contents: read
       id-token: write
@@ -57,7 +34,7 @@ jobs:
     with:
       # Evaluating the whole flake at once holds 6-7G until the last build
       # ends, beside everything else on remi, and flake-gate runs this same
-      # gate in Claude jobs there, inputs and all.
+      # gate there, inputs and all.
       eval-apart: true
       # One runner took 55 minutes over burrow's gate (10-31): its outputs
       # evaluated one after another for 10, then its builds and fifteen VM
@@ -78,81 +55,8 @@ jobs:
         !docs/CANON.md !docs/house-style.md !docs/settings.md
         !docs/settings-reference.md !docs/front-door.md
       docs-checks: guidance
-      negative: ${{ needs.train-route.outputs.train != 'true' }}
-      pr-gate: ${{ needs.train-route.outputs.pr-gate == 'true' }}
       # A check that fails gets one more try, and one that then passes is
       # filed as a `flaky:` issue (docs/CANON.md#flaky-tests), with issues: write.
       flaky: true
       gate-reuse: true
       gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
-  # GitHub expression equality ignores case; git branch names do not.
-  # Route using the event's exact refs, without checking out PR code.
-  train-route:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      train: ${{ steps.route.outputs.train }}
-      pr-gate: ${{ steps.route.outputs.pr-gate }}
-    steps:
-      - id: route
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          BASE: ${{ github.event.pull_request.base.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          DEFAULT: ${{ github.event.repository.default_branch }}
-        run: |
-          train=false
-          pr_gate=false
-          if [[ "$EVENT" == push && ("$REF" == refs/heads/conary/train/* || "$REF" == "refs/heads/$DEFAULT") ]]; then
-            train=true
-          elif [[ "$EVENT" == pull_request && "$BASE" == "$DEFAULT" ]]; then
-            train=true
-            if [ -z "$REPO" ] || [ -z "$PR_NUMBER" ] || ! files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)'); then
-              pr_gate=true
-            else
-              while IFS= read -r path; do
-                case "$path" in
-                  .github/workflows/flake-check.yml | .github/flake-check/* | .github/actions/flaky/*)
-                    pr_gate=true
-                    break
-                    ;;
-                esac
-              done <<< "$files"
-            fi
-          elif [[ "$EVENT" == pull_request ]]; then
-            pr_gate=true
-          fi
-          echo "train=$train" >> "$GITHUB_OUTPUT"
-          echo "pr-gate=$pr_gate" >> "$GITHUB_OUTPUT"
-  # The train's candidates, on GitHub's hosted runners (a VM of its own for
-  # each job, which Conary counts as started fresh for it), and a PR to main's
-  # negative run. The same gate as `check`, its twelve legs and all; pinned to
-  # a commit on main (I7, never a mutable @main ref), which Renovate leaves
-  # alone (renovate.json) so merges don't churn self-pin PRs.
-  train:
-    needs: train-route
-    if: needs.train-route.outputs.train == 'true'
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@cf0941431c1b8e29318498a9e74a77980f11ca6f # main
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-      issues: write
-    with:
-      eval-apart: true
-      legs: 12
-      docs-paths: >-
-        README.md AGENTS.md CLAUDE.md docs/**
-        !docs/CANON.md !docs/house-style.md !docs/settings.md
-        !docs/settings-reference.md !docs/front-door.md
-      docs-checks: guidance
-      flaky: true
-      gate-reuse: true
-      gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
-      pr-gate: false
