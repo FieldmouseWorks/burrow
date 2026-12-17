@@ -1,0 +1,9 @@
+[package]
+name = "house-nested-vendored"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+house-nested-helper = { path = "../helper" }
+
+[workspace]
