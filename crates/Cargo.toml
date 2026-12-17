@@ -4,15 +4,10 @@
 # checks.crates-*.
 [workspace]
 members = [
-    "burrow-agent",
     "burrow-backup",
+    "burrow-builds",
     "burrow-codeql",
     "burrow-conary",
-    "burrow-dashboard",
-    "burrow-deps",
-    "burrow-dispatch",
-    "burrow-engine-anthropic",
-    "burrow-engine-antigravity",
     "burrow-events",
     "burrow-flake-check",
     "burrow-github",
@@ -20,21 +15,12 @@ members = [
     "burrow-health",
     "burrow-heavy",
     "burrow-house",
-    "burrow-judge",
     "burrow-ops",
-    "burrow-probe",
-    "burrow-proj",
-    "burrow-settings",
     "burrow-process",
-    "burrow-builds",
-    "burrow-producer",
-    "burrow-fix",
-    "burrow-proof",
     "burrow-rustc-wrapper",
+    "burrow-settings",
     "burrow-switch",
     "burrow-test",
-    "burrow-update",
-    "burrow-watchdog",
     "gh-token",
 ]
 resolver = "3"
@@ -50,8 +36,8 @@ publish = false
 base64 = "0.23.1"
 # Conary's own types: one rev for every crate, so a bump moves them all, a
 # crate a branch adds meanwhile too.
-conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3" }
-conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "9fb44f8fd9ebea77ce5d23d4097db7243b3e69d3" }
+conary-core = { git = "https://github.com/FieldmouseWorks/Conary", rev = "02b7f3f9a434dbf9e6d3b548f8382f432e08d5ef" }
+conary-github = { git = "https://github.com/FieldmouseWorks/Conary", rev = "02b7f3f9a434dbf9e6d3b548f8382f432e08d5ef" }
 jiff = { version = "1.0.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

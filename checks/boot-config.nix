@@ -1,12 +1,20 @@
 # Completion events must drive trials; the calendar only backs them up.
-{ self, pkgs, nixpkgs, ... }:
+{
+  self,
+  pkgs,
+  nixpkgs,
+  ...
+}:
 let
   machine = nixpkgs.lib.nixosSystem {
     modules = [
       self.nixosModules.switch
       ../examples/machine.nix
       {
-        burrow.switch = { enable = true; trialBoot.enable = true; };
+        burrow.switch = {
+          enable = true;
+          trialBoot.enable = true;
+        };
       }
     ];
   };
@@ -18,8 +26,13 @@ let
   path = cfg.systemd.paths.burrow-boot-trial;
   withRunner = machine.extendModules {
     modules = [
-      self.nixosModules.dispatch
-      { burrow.dispatch.runners.ci = { repo = "sam/homelab"; labels = [ "self-hosted" ]; }; }
+      {
+        services.github-runners.ci = {
+          enable = true;
+          url = "https://github.com/sam/homelab";
+          tokenFile = "/run/secrets/runner-token";
+        };
+      }
     ];
   };
   withCpu = machine.extendModules {
@@ -41,20 +54,28 @@ let
   ];
   # Keep the generated unit graph, substituting only the boot executable:
   # verification must never build or execute a real boot/reboot command.
-  unitText = name:
+  unitText =
+    name:
     let
       text = builtins.unsafeDiscardStringContext cfg.systemd.units.${name}.text;
-      command = if lib.hasSuffix ".service" name
-        then builtins.unsafeDiscardStringContext cfg.systemd.services.${lib.removeSuffix ".service" name}.serviceConfig.ExecStart
-        else null;
-    in if command == null then text
-      else lib.replaceStrings [ command ] [ "${pkgs.coreutils}/bin/true" ] text;
-  files = pkgs.linkFarm "boot-graph-units" (map (name: {
-    inherit name;
-    path = pkgs.writeText name (unitText name);
-  }) names);
-  wanted = target: lib.filter (name:
-    builtins.elem target cfg.systemd.units.${name}.wantedBy) names;
+      command =
+        if lib.hasSuffix ".service" name then
+          builtins.unsafeDiscardStringContext
+            cfg.systemd.services.${lib.removeSuffix ".service" name}.serviceConfig.ExecStart
+        else
+          null;
+    in
+    if command == null then
+      text
+    else
+      lib.replaceStrings [ command ] [ "${pkgs.coreutils}/bin/true" ] text;
+  files = pkgs.linkFarm "boot-graph-units" (
+    map (name: {
+      inherit name;
+      path = pkgs.writeText name (unitText name);
+    }) names
+  );
+  wanted = target: lib.filter (name: builtins.elem target cfg.systemd.units.${name}.wantedBy) names;
 in
 assert builtins.elem "burrow-boot-check.service" trial.after;
 assert builtins.elem "burrow-boot-check.service" watch.after;

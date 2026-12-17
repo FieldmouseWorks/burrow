@@ -63,16 +63,27 @@ let
     enable = true;
     package = cn;
     inherit gh;
-    owners = [ "sam" "kim" ];
+    owners = [
+      "sam"
+      "kim"
+    ];
     anchorRepo = "sam/homelab";
-    reviewers = [ { login = "steward[bot]"; id = 2; } ];
+    reviewers = [
+      {
+        login = "steward[bot]";
+        id = 2;
+      }
+    ];
   };
 in
 pkgs.testers.runNixOSTest {
   name = "ledger";
 
   nodes.machine = { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    imports = [
+      (import ./pipeline-on.nix { })
+      self.nixosModules.ledger
+    ];
     burrow.ledger = ledger;
     # The test starts the full pass more often than systemd's start limit
     # lets a unit start.
@@ -84,10 +95,15 @@ pkgs.testers.runNixOSTest {
   };
   # The same, as the machine's own App, with GitHub's App API a stand-in.
   nodes.app = { lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger self.nixosModules.github ];
+    imports = [
+      (import ./pipeline-on.nix { })
+      self.nixosModules.ledger
+      self.nixosModules.github
+    ];
     burrow.github = {
       apps.workers = {
-        id = 7; accountId = 8;
+        id = 7;
+        accountId = 8;
         slug = "sam-workers";
         keyFile = "/run/keys/workers.pem";
         api = "http://127.0.0.1:8080";
@@ -97,7 +113,10 @@ pkgs.testers.runNixOSTest {
     burrow.ledger = ledger // {
       # Only sam has the App.
       owners = [ "sam" ];
-      gateReuse = { enable = true; repos = [ "sam/a" ]; };
+      gateReuse = {
+        enable = true;
+        repos = [ "sam/a" ];
+      };
     };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;
@@ -113,17 +132,28 @@ pkgs.testers.runNixOSTest {
   # keeps sync's 0700 cache/index private to burrow.user while other users keep
   # their default per-user fallback.
   nodes.daemon = { config, lib, ... }: {
-    imports = [ (import ./pipeline-on.nix { }) self.nixosModules.ledger ];
+    imports = [
+      (import ./pipeline-on.nix { })
+      self.nixosModules.ledger
+    ];
     burrow.ledger = {
       enable = true;
       daemon = true;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [ { login = "steward[bot]"; id = 2; } ];
+      reviewers = [
+        {
+          login = "steward[bot]";
+          id = 2;
+        }
+      ];
     };
     burrow.events.enable = lib.mkForce false;
     users.users.dev.isNormalUser = true;
-    users.users.other = { isNormalUser = true; group = config.users.users.dev.group; };
+    users.users.other = {
+      isNormalUser = true;
+      group = config.users.users.dev.group;
+    };
   };
 
   testScript = ''
@@ -157,7 +187,6 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /tmp/cn-cache") == "/var/cache/conary/sync /var/cache/conary/sync\n"
         assert machine.succeed("stat -c '%U %G %a' /var/cache/conary").strip() == "root root 755"
         assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/sync").strip() == "dev users 700"
-        assert machine.succeed("stat -c '%U %G %a' /var/cache/conary/flow").strip() == "dev users 700"
         machine.fail("runuser -l dev -c 'printenv CONARY_CACHE_DIR'")
         machine.fail("runuser -l dev -c 'printenv CONARY_INDEX_DIR'")
 

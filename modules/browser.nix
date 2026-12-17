@@ -11,7 +11,12 @@
 # reviewers or CI. The viewer is open to the network only on
 # burrow.browser.viewer.interfaces.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.browser;
   inherit (config.burrow) user;
@@ -21,7 +26,10 @@ let
   runDir = "/run/${account}";
   # Its own X server in a private /tmp: no other display to clash with.
   display = ":0";
-  ports = [ cfg.cdpPort cfg.viewer.port ];
+  ports = [
+    cfg.cdpPort
+    cfg.viewer.port
+  ];
   uid = toString config.users.users.${user}.uid;
   nft = config.networking.nftables.enable;
   # What keeps everyone else off its ports: nothing listens without it.
@@ -35,11 +43,15 @@ let
   rules = ''
     chain output {
       type filter hook output priority filter; policy accept;
-      oifname "lo" tcp dport { ${lib.concatMapStringsSep ", " toString ports} } meta skuid != ${uid} reject with tcp reset
+      oifname "lo" tcp dport { ${
+        lib.concatMapStringsSep ", " toString ports
+      } } meta skuid != ${uid} reject with tcp reset
     }
     chain input {
       type filter hook input priority filter; policy accept;
-      tcp dport ${toString cfg.viewer.port} iifname != { ${lib.concatMapStringsSep ", " (i: ''"${i}"'') ([ "lo" ] ++ cfg.viewer.interfaces)} } reject with tcp reset
+      tcp dport ${toString cfg.viewer.port} iifname != { ${
+        lib.concatMapStringsSep ", " (i: ''"${i}"'') ([ "lo" ] ++ cfg.viewer.interfaces)
+      } } reject with tcp reset
     }
   '';
   # Under iptables nothing else loads it, so a unit of its own does: replacing
@@ -50,10 +62,13 @@ let
     table inet ${account} {}
     delete table inet ${account}
   '';
-  nftLoad = pkgs.writeText "${account}.nft" (dropTable + ''
-    table inet ${account} {
-    ${rules}}
-  '');
+  nftLoad = pkgs.writeText "${account}.nft" (
+    dropTable
+    + ''
+      table inet ${account} {
+      ${rules}}
+    ''
+  );
   nftDrop = pkgs.writeText "${account}-drop.nft" dropTable;
 
   # Playwright's MCP server saves a file Claude names (a screenshot, a page's
@@ -135,7 +150,7 @@ let
     requires = [ "${account}-display.service" ];
     after = [ "${account}-display.service" ];
     partOf = [ "${account}-display.service" ];
-    wantedBy = [ "multi-user.target" ];
+    wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
     unitConfig.JoinsNamespaceOf = "${account}-display.service";
     environment.DISPLAY = display;
   };
@@ -144,7 +159,18 @@ in
   imports = [ (import ./common.nix inputs) ];
 
   options.burrow.browser = {
-    enable = lib.mkEnableOption "a signed-in browser on the machine that Claude drives and the owner watches";
+    enable = lib.mkEnableOption "a signed-in browser on the machine that agents drive and the owner watches";
+
+    autoStart = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether to start the browser, display, window manager, and noVNC viewer
+        automatically at boot. When false, the firewall guard still loads at
+        boot while the browser starts on demand (`systemctl start
+        burrow-browser burrow-browser-viewer`).
+      '';
+    };
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -195,7 +221,11 @@ in
 
     viewer.origins = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = map (h: "http://${h}:${toString cfg.viewer.port}") [ "localhost" "127.0.0.1" hostName ];
+      default = map (h: "http://${h}:${toString cfg.viewer.port}") [
+        "localhost"
+        "127.0.0.1"
+        hostName
+      ];
       defaultText = lib.literalExpression ''map (h: "http://''${h}:''${toString cfg.viewer.port}") [ "localhost" "127.0.0.1" config.networking.hostName ]'';
       description = ''
         The addresses the owner opens the viewer at, as origins: its WebSocket
@@ -206,14 +236,17 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [{
-      # CDP and the viewer answer anyone who can connect.
-      assertion = config.networking.firewall.enable;
-      message = "burrow.browser needs networking.firewall: it keeps every user but burrow.user off the browser's ports.";
-    } {
-      assertion = config.users.users.${user}.uid != null;
-      message = "burrow.browser needs burrow.user to have a fixed uid: the firewall lets only that uid reach the browser.";
-    }];
+    assertions = [
+      {
+        # CDP and the viewer answer anyone who can connect.
+        assertion = config.networking.firewall.enable;
+        message = "burrow.browser needs networking.firewall: it keeps every user but burrow.user off the browser's ports.";
+      }
+      {
+        assertion = config.users.users.${user}.uid != null;
+        message = "burrow.browser needs burrow.user to have a fixed uid: the firewall lets only that uid reach the browser.";
+      }
+    ];
 
     users.users.${account} = {
       isSystemUser = true;
@@ -226,14 +259,6 @@ in
     fonts.enableDefaultPackages = lib.mkDefault true;
 
     environment.systemPackages = [ mcp ];
-    # Claude's tools for it, in every session of burrow.user's.
-    burrow.mcpServers.browser = {
-      # Signed in as them, and it evaluates script in their pages.
-      actsAsOwner = true;
-      command = "/run/current-system/sw/bin/burrow-browser-mcp";
-      envVars = [ "XDG_RUNTIME_DIR" ];
-      writePaths = [ "/run/user/${uid}/burrow-browser" ];
-    };
 
     systemd.slices.${account}.description = "The signed-in browser";
 
@@ -243,7 +268,7 @@ in
       "${account}-display" = {
         burrow.pipeline.layer = "essential";
         description = "The browser's screen";
-        wantedBy = [ "multi-user.target" ];
+        wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
         # Everything else runs on the screen, so it all stops with the rules.
         bindsTo = [ guard ];
         after = [ guard ];
@@ -251,11 +276,23 @@ in
           RuntimeDirectory = account;
           RuntimeDirectoryMode = "0700";
           ExecStart = lib.escapeShellArgs [
-            "${pkgs.tigervnc}/bin/Xvnc" display
-            "-rfbunixpath" "${runDir}/vnc.sock" "-rfbport" "-1"
-            "-SecurityTypes" "None" "-AlwaysShared"
-            "-nolisten" "tcp" "-nolisten" "local"
-            "-geometry" "1280x800" "-desktop" "${hostName} browser"
+            "${pkgs.tigervnc}/bin/Xvnc"
+            display
+            "-rfbunixpath"
+            "${runDir}/vnc.sock"
+            "-rfbport"
+            "-1"
+            "-SecurityTypes"
+            "None"
+            "-AlwaysShared"
+            "-nolisten"
+            "tcp"
+            "-nolisten"
+            "local"
+            "-geometry"
+            "1280x800"
+            "-desktop"
+            "${hostName} browser"
           ];
           ExecStartPost = "${pkgs.bash}/bin/bash -c 'until [ -S /tmp/.X11-unix/X0 ]; do sleep 0.1; done'";
         };
@@ -267,13 +304,16 @@ in
         description = "The browser's window manager";
         serviceConfig = confined // {
           ExecStart = "${pkgs.matchbox}/bin/matchbox-window-manager -use_titlebar no";
+          SuccessExitStatus = "1";
         };
       };
 
       "${account}" = onDisplay // {
         burrow.pipeline.layer = "essential";
         description = "The signed-in browser";
-        environment = onDisplay.environment // { HOME = stateDir; };
+        environment = onDisplay.environment // {
+          HOME = stateDir;
+        };
         serviceConfig = confined // {
           StateDirectory = account;
           StateDirectoryMode = "0700";
@@ -319,11 +359,14 @@ in
         requires = [ "${account}-display.service" ];
         after = [ "${account}-display.service" ];
         partOf = [ "${account}-display.service" ];
-        wantedBy = [ "multi-user.target" ];
+        wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
         serviceConfig = confined // {
           ExecStart = lib.escapeShellArgs [
-            "${pkgs.python3.withPackages (ps: [ ps.websockify ])}/bin/python3" "-I" "${./browser/viewer.py}"
-            "--web=${pkgs.novnc}/share/webapps/novnc" "--file-only"
+            "${pkgs.python3.withPackages (ps: [ ps.websockify ])}/bin/python3"
+            "-I"
+            "${./browser/viewer.py}"
+            "--web=${pkgs.novnc}/share/webapps/novnc"
+            "--file-only"
             "--unix-target=${runDir}/vnc.sock"
             "--auth-plugin=websockify.auth_plugins.ExpectOrigin"
             "--auth-source=${lib.concatStringsSep " " cfg.viewer.origins}"
@@ -337,7 +380,9 @@ in
     # (connections to its own addresses leave through lo, whatever the
     # address), and from elsewhere only the viewer, on viewer.interfaces, even
     # where the firewall trusts an interface or opens the port more widely.
-    networking.firewall.interfaces = lib.genAttrs cfg.viewer.interfaces (_: { allowedTCPPorts = [ cfg.viewer.port ]; });
+    networking.firewall.interfaces = lib.genAttrs cfg.viewer.interfaces (_: {
+      allowedTCPPorts = [ cfg.viewer.port ];
+    });
     systemd.services."${account}-guard" = lib.mkIf (!nft) {
       burrow.pipeline.layer = "essential";
       description = "Keep everyone but ${user} off the browser's ports";
@@ -360,27 +405,5 @@ in
       family = "inet";
       content = rules;
     };
-
-    burrow.claude.referenceMd = lib.mkOrder 850 ''
-      ## The browser
-
-      A Chromium runs here for ${config.burrow.owner}, signed in to their accounts by them,
-      and the `browser` MCP server (Playwright) drives it. ${config.burrow.owner} watches it and
-      signs in at ${if cfg.viewer.interfaces != [ ]
-        then "http://${hostName}:${toString cfg.viewer.port}/vnc.html?autoconnect=true&resize=remote"
-        else "localhost:${toString cfg.viewer.port}/vnc.html through `ssh -L ${toString cfg.viewer.port}:localhost:${toString cfg.viewer.port} ${hostName}`"}.
-
-      - It's their browser, as them. Work in a tab of your own and close it after;
-        leave theirs alone.
-      - A site wants a login or a code: ask ${config.burrow.owner} to sign in at that address.
-        Never ask for, type or keep a password or 2FA code.
-      - Go at a person's pace on their own account: no scraping, bulk actions or
-        loops. Sites like LinkedIn forbid automation and ban accounts for it.
-      - Anything that publishes, sends, pays, accepts or deletes as them (a post,
-        a message, a connection request, a purchase, saving a profile edit) needs
-        their yes for that exact action first, unless they already approved the
-        exact content. Filling in a form up to its button doesn't.
-      - Its cookies and storage are their logins: never export, copy or print them.
-    '';
   };
 }

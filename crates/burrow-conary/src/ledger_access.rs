@@ -63,12 +63,9 @@ const DEFAULT: &str = "system.posix_acl_default";
 pub struct Access {
     /// burrow.user's uid.
     pub owner: u32,
-    /// The flow's controller's, if it has one of its own.
+    /// Optional secondary writer uid.
     pub controller: Option<u32>,
 }
-
-pub mod flow;
-pub mod pauses;
 
 /// The uid `/etc/passwd`'s text `passwd` gives `name`.
 pub fn uid_of(passwd: &str, name: &str) -> Option<u32> {

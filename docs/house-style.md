@@ -107,7 +107,7 @@ Every repo with code gets a `flake.nix` from the template
   Check what the build
   reads before listing a path: the docs burrow's crates' tests read (its
   canon, whose crate map they hold every crate to, the settings reference
-  and the docs they link, listed in `modules/autoland/baseline-docs.json`)
+  and the docs they link, listed in `docs/baseline-docs.json`)
   and its `house/` aren't on its list. A repo's heavier gates (VM replays, browser tiers, databases)
   stay its own jobs, alongside it, and run their tools from `nix develop`.
 - Beside it, `.github/workflows/house.yml` from the template runs burrow's

@@ -18,8 +18,6 @@ NixOS modules for a machine you run by talking to an agent. Where things live:
   the guidance states them (crates/burrow-guidance holds the rest to that).
 - [docs/house-style.md](docs/house-style.md): what every repo shares (the
   house blocks in [house/](house/), the flake gate, the repo baseline).
-- [docs/adding-an-engine.md](docs/adding-an-engine.md): a new engine's plugin
-  crate and module.
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## House rules
@@ -53,8 +51,6 @@ more than a Claude job on the machine may, so the gate evaluates each output
 apart. It builds the example machine (`examples/`), evaluates each module
 alone, runs `lib/project.nix`'s gates on the projects in `tests/house/`, and
 builds each check, one file per check in `checks/NAME.nix`.
-`nix build .#legacyPackages.x86_64-linux.proofs.agents -L` boots the agent
-sandboxes and needs `/dev/kvm`: a proof the machine builds, not a check.
 
 The programs the modules run are Rust, one Cargo workspace in `crates/`: each
 crate is a package of its own (`packages.SYSTEM.CRATE`) and a check
@@ -66,7 +62,7 @@ owns the shared gate and negative run.
 burrow is generic: anything about one machine (its hostname, users, owner,
 repos, addresses) is an option a machine's flake sets, never a value in a
 module. Pipeline options live in the settings source: change them through its
-door, read them with `proj settings show`, and link the
+door, read them with `settings show`, and link the
 [settings reference](docs/settings-reference.md) rather than restate a value or
 where one is kept.
 
@@ -98,29 +94,15 @@ For reviewers, the review bot included. Flag as P1:
 - secrets, tokens or personal data in the diff or the logs it adds
 - behavior changed beyond what the PR says it does
 <!-- house:review end -->
-- a one-way door that stops asking: an R2 `ask` rule in `modules/engines/anthropic.nix`
-  dropped or narrowed, or the guard (`crates/burrow-engine-anthropic/src/guard.rs`) letting a
-  delete through without its snapshot or a default-branch force-push without
-  asking
 - a system change that can stay live without being confirmed: the switch's
   revert, or the trial boot's fallback to the last good kernel, broken or
   skippable
-- a sandbox that reaches more than it's given: egress past the allowlist
-  proxy, a GitHub token, or host paths beyond its clones
-- the flow or a plugin landing what it shouldn't: a head whose own change
-  its reviewers didn't check, or a head CI didn't check, a one-way path, or
-  a PR with open threads
 - a unit, timer or actor that keeps running or writing to GitHub below its
-  pipeline layer, or a level, pause or landing record that can't be read
-  and doesn't mean stop
+  pipeline layer, or a level that can't be read and doesn't mean stop
 - a crate added without its line in the canon's crate map, or a rule given
   an owner while its old copies stay
 - a secret a reviewer could read: anything committed outside sops's
   encryption (Codex's GitHub connector reads every path GitHub holds)
-- `HOST-update` going live or confirming without the VM tests and health
-  checks passing first, or pushing to main anything but what went live or
-  that rebased onto a moved main and built (the push's own run tests the
-  rebased tree before it goes live)
 - a job acting on text from anyone outside its configured authors
 - one machine's details hard-coded into a generic module
 - an artificial context-window cutoff on any engine or model: let every

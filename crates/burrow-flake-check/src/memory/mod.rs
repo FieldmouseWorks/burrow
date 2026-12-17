@@ -523,7 +523,7 @@ mod tests {
         let items = [0usize, 1, 2, 3, 4];
         let side = Side::new(1);
         let stop = AtomicBool::new(false);
-        let ran = parallel_until(
+        let ran = parallel_until_test(
             &items,
             &side,
             &stop,

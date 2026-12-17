@@ -22,8 +22,8 @@ degradations, task-planning); their rules are in §4. Operational detail
 lives in the docs AGENTS.md maps: [front-door.md](front-door.md) for the
 doors, [settings.md](settings.md) and the
 [settings reference](settings-reference.md) for options,
-[house-style.md](house-style.md) for what every repo shares, and
-`docs/modules.md` and `docs/adding-an-engine.md` for modules and engines.
+[house-style.md](house-style.md) for what every repo shares, and `docs/modules.md`
+for module operational notes.
 
 ## 1. System map
 
@@ -86,50 +86,33 @@ After the steward (burrow#1310), what survives of each duplicate it left:
 Every crate in `crates/` has its line here (I8): which target crate it is or
 folds into, or why it goes. A crate without one fails
 [burrow-house's canon test](../crates/burrow-house/tests/canon.rs), so a new
-crate arrives with its owner named. Today's workspace has 32 crates; the
-target is 30, reached in P2 (§5) by folding along the subsystem lines, never
-into one mega-crate (each crate is a compile boundary: one edit rebuilds only
-what depends on it).
+crate arrives with its owner named. Today's workspace has 18 crates;
+each crate is a compile boundary so one edit rebuilds only what depends on it.
 
-| Subsystem | Target crate | Today's crates in it | What the fold does |
+| Subsystem | Target crate | Crates in it | Role |
 |---|---|---|---|
-| S2 | `burrow-producer` | `burrow-producer` | the plugin socket, signer and job kit, plus the prompt policy; a switch check at entry and re-adoption of `runs/`; the producers' bare mirrors (`mirror`) |
-| S2 | `burrow-proof` | `burrow-proof` | the producer's prepare and prove (steward-era CLI deleted) |
-| S2 | `burrow-judge` | `burrow-judge` | the judge and the two-pass machine reviewer, on Conary's markers and severities; judge builds in heavy slots |
-| S2 | `burrow-fix` | `burrow-fix` | the fix broker and connector verdict reader; the review-ask door lives here until the connector's reviews end (P3c), then goes |
-| S3 | `burrow-proj` | `burrow-proj` | proj and its scratch sweeper |
 | S3 | `burrow-heavy` | `burrow-heavy` | slots, plus a cgroup fence and the evaluation budget |
-| S3 | `burrow-agent` | `burrow-agent` | microVM sandboxes, admitted through heavy |
-| S3 | `burrow-engine-anthropic` | `burrow-engine-anthropic` | one owner for one provider's plugin, host guard and usage reset |
-| S3 | `burrow-engine-antigravity` | `burrow-engine-antigravity` | the second engine; one shared environment-scrub list |
-| S4 | `burrow-settings` | `burrow-settings` | the pipeline level, one overlay, grants, the engines door; the example plugin as its test fixture |
-| S4 | `burrow-conary` | `burrow-conary` | the Conary glue in one crate: landing record and events file, flow files, ledger paths (read from Conary's exported list, never a copy) |
-| S4 | `burrow-github` | `burrow-github` | one client outside the control plane, with timeouts and output caps |
-| S4 | `burrow-probe` | `burrow-probe` | the read-only diagnostic door |
+| S4 | `burrow-settings` | `burrow-settings` | pipeline layer switch, repository allow/pause overlay, and grants |
+| S4 | `burrow-conary` | `burrow-conary` | Tier-1 Conary ledger glue: ledger paths and ACLs (`burrow-ledger-access`, `burrow-ledger-sync`) read from Conary's exported layout |
+| S4 | `burrow-github` | `burrow-github` | one GitHub client with timeouts and output caps |
 | S4 | `burrow-events` | `burrow-events` | webhook dispatch, gated per handler by the level |
-| S4 | `burrow-dashboard` | `burrow-dashboard` | kept apart for its web dependencies |
 | S4 | `gh-token` | `gh-token` | App tokens, including bare token minting (`token --bare`) |
-| S5 | `burrow-update` | `burrow-update` | HOST-update: `covers`, a drvPath memo, the toplevel in a slot |
 | S5 | `burrow-switch` | `burrow-switch` | switch with an armed revert, and the trial boot |
 | S5 | `burrow-backup` | `burrow-backup` | backups, bounded and watched for age |
-| S5 | `burrow-health` | `burrow-health` | health checks, heartbeats and notices, out of the update module |
+| S5 | `burrow-health` | `burrow-health` | health checks, heartbeats and notices |
 | S5 | `burrow-ops` | `burrow-ops` | out-of-band recovery and the firmware check |
-| S5 | `burrow-deps` | `burrow-deps` | dependency upkeep, all in layer `jobs` |
 | S5 | `burrow-builds` | `burrow-builds` | the build store and its uploader, one protocol owner |
-| S5 | `burrow-dispatch` | `burrow-dispatch` | fresh CI runners (essential) apart from deploy watching (`train`) |
 | S5 | `burrow-flake-check` | `burrow-flake-check` | one CI program, served from the build store |
 | S5 | `burrow-house` | `burrow-house` | the house check, this crate map's check and the house sync |
-| S5 | `burrow-watchdog` | `burrow-watchdog` | detection (essential) apart from escalation (`jobs`) |
-| S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub, proj job keys, runuser's words for a program run as a user, a wrapper's words ahead of a program, the epoch stamp |
+| S5 | `burrow-process` | `burrow-process` | durable writes, bounded locks, process fences, the environment scrub, runuser wrappers and epoch stamps |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | kept apart: a hot-path binary |
+| S5 | `burrow-codeql` | `burrow-codeql` | CodeQL helper CLI |
+| S5 | `burrow-guidance` | `burrow-guidance` | Markdown fact & house block linter |
 | dev | `burrow-test` | `burrow-test` | shared test fixtures |
 
-Deleted, with what they hold moved first:
+Retired pipeline crates (deleted cleanly as interactive work moved to T3 Code):
 
-| Crate | Goes because | What moves first |
-|---|---|---|
-| `burrow-codeql` | a cold build per PR for a fixed language list | the scan, as a step of the CI program |
-| `burrow-guidance` | a regex linter over Markdown | the settings reference, generated from the schema and checked as such |
+- `burrow-agent`, `burrow-dashboard`, `burrow-deps`, `burrow-dispatch`, `burrow-engine-anthropic`, `burrow-engine-antigravity`, `burrow-fix`, `burrow-judge`, `burrow-probe`, `burrow-producer`, `burrow-proj`, `burrow-proof`, `burrow-update`, `burrow-watchdog`
 
 Conary keeps its six crates (`cn`, `conary-core`, `conary-flow`,
 `conary-github`, `conary-plugin`, `conaryd`).
@@ -505,14 +488,11 @@ request to the engine's socket ([burrow-agent](../crates/burrow-agent/src/plugin
 
 #### A plugin's conformance check
 
-`lib.engineConformance` ([engine-conformance.nix](../lib/engine-conformance.nix))
-builds a VM test for any engine's plugin, added to `proofs.agents`. It
-checks that `cn plugin check` passes in the plugin's sandbox with the
-owner's list; that the fixture plugin around it, trying every capability as
-its grant renders it, gets exactly what was declared and approved (once with
-the owner's list, once with every name a list can hold); and that no GitHub
-login is in its environment. A capability declared but not approved fails
-the check by name.
+Any engine plugin's conformance check verifies in its sandbox that
+`cn plugin check` passes with the owner's list, that the fixture plugin around
+it gets only what was declared and approved, and that no GitHub login is in
+its environment. A capability declared but not approved fails the check by
+name.
 
 ### The CI gate
 
