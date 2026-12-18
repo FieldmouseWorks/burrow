@@ -2,7 +2,13 @@
 # into the agent sandboxes (agents/guest.nix), so a job behaves the same in a
 # VM as on the host.
 inputs:
-{ config, lib, options, pkgs, ... }:
+{
+  config,
+  lib,
+  options,
+  pkgs,
+  ...
+}:
 let
   tools = import ./toolbox/packages.nix pkgs;
 in
@@ -12,25 +18,25 @@ in
   options.burrow.toolbox.enable = lib.mkEnableOption "the shared toolbox (on the host; sandboxes always get it)";
 
   config = lib.mkIf config.burrow.toolbox.enable {
-    environment.systemPackages = with pkgs; [
-      # VCS. gh and git-lfs are github.nix's, which know an App's env, where
-      # there is one.
-      config.burrow.tools.gh
-      (config.burrow.tools.git-lfs or git-lfs)
-    ] ++ tools.system ++ tools.toolchains ++ [
-      # VMs and backups
-      qemu_kvm
-      rclone
-      # gates: quarantining flaky tests (docs/CANON.md#flaky-tests), asking
-      # through the gh above
-      inputs.self.packages.${stdenv.hostPlatform.system}.burrow-flake-check
-      # gates: a repo's CI gate, run here (flake-gate)
-      (callPackage ../tools/flake-gate/package.nix { })
-      # secrets tooling for sops-nix
-      age
-      sops
-      ssh-to-age
-    ];
+    environment.systemPackages =
+      with pkgs;
+      [
+        # VCS. gh and git-lfs are github.nix's, which know an App's env, where
+        # there is one.
+        config.burrow.tools.gh
+        (config.burrow.tools.git-lfs or git-lfs)
+      ]
+      ++ tools.system
+      ++ tools.toolchains
+      ++ [
+        # VMs and backups
+        qemu_kvm
+        rclone
+        # secrets tooling for sops-nix
+        age
+        sops
+        ssh-to-age
+      ];
 
     # git over https uses gh's login, so `gh auth login` is the only GitHub
     # login a fresh box needs.

@@ -1,0 +1,76 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+
+  nix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.nixos.org
+      - name: Check Nix formatting
+        run: nix fmt -- --fail-on-change
+      - name: Build checks
+        run: |
+          nix build --no-link -L \
+            .#checks.x86_64-linux.standalone-health \
+            .#checks.x86_64-linux.standalone-undo \
+            .#checks.x86_64-linux.standalone-switch \
+            .#checks.x86_64-linux.standalone-notify \
+            .#checks.x86_64-linux.standalone-robot \
+            .#checks.x86_64-linux.standalone-ops \
+            .#checks.x86_64-linux.standalone-toolbox \
+            .#checks.x86_64-linux.standalone-browser \
+            .#checks.x86_64-linux.standalone-heartbeat \
+            .#checks.x86_64-linux.standalone-backup \
+            .#checks.x86_64-linux.standalone-github \
+            .#checks.x86_64-linux.standalone-rust-cache \
+            .#checks.x86_64-linux.standalone-cpu \
+            .#checks.x86_64-linux.example \
+            .#checks.x86_64-linux.boot-config \
+            .#checks.x86_64-linux.health-config \
+            .#checks.x86_64-linux.notify-config \
+            .#checks.x86_64-linux.robot-config \
+            .#checks.x86_64-linux.rustc-wrapper-config \
+            .#checks.x86_64-linux.tool-configs \
+            .#checks.x86_64-linux.package-aliases \
+            .#checks.x86_64-linux.projects-dir \
+            .#checks.x86_64-linux.one-git \
+            .#checks.x86_64-linux.git-token-url

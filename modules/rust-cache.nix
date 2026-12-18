@@ -12,7 +12,7 @@
 # One cache per user, never shared: a user is the trust boundary here (each CI
 # runner's pull requests run as a user of its own), and whatever a user's
 # builds put in the cache, that user's next build takes as compiled. Each
-# user's cache has one daemon, rust-cache-USER, the only process that reads
+# user's cache has one daemon, burrow-rust-cache-USER, the only process that reads
 # its index or writes it: sccache's disk cache keeps the index in memory, so
 # two daemons on one cache would miss each other's entries and overrun its
 # size. The compiles themselves run in the builds, under their own units'
@@ -75,7 +75,7 @@ let
   # What RUSTC_WRAPPER names. A process keeps the environment it started
   # with, and a CI runner or long-lived session outlives many switches.
   # Naming the wrapper itself would leave it on the one it started with, and
-  # naming /etc/rust-cache/rustc-wrapper would leave it naming nothing after a
+  # naming /etc/burrow/rust-cache/rustc-wrapper would leave it naming nothing after a
   # switch that turns the cache off, or back to a system from before it. So
   # it names this launcher, which runs whichever wrapper the running system
   # has there, or the compiler itself when there's none. It runs the wrapper
@@ -95,7 +95,7 @@ let
     executable = true;
     text = ''
       #!${pkgs.runtimeShell}
-      wrapper=$(${pkgs.coreutils}/bin/readlink -e /etc/rust-cache/rustc-wrapper)
+      wrapper=$(${pkgs.coreutils}/bin/readlink -e /etc/burrow/rust-cache/rustc-wrapper)
       if [ -x "$wrapper" ]; then
         exec "$wrapper" "$@"
       fi
@@ -118,7 +118,7 @@ in
       description = ''
         Where each user's cache (DIR/USER/cache) and the link to its daemon's
         socket (DIR/USER/sccache.sock) live; the socket itself is in
-        /run/rust-cache-USER. Keep it out of snapshots and backups: it's only
+        /run/burrow-rust-cache-USER. Keep it out of snapshots and backups: it's only
         a cache, and it churns with every toolchain and dependency bump. An
         ephemeral / is fine; a reboot only costs one cold build each.
       '';
@@ -150,13 +150,13 @@ in
     }) users;
 
     # What the launcher runs, replaced by each switch.
-    environment.etc."rust-cache/rustc-wrapper".source = lib.getExe wrapper;
+    environment.etc."burrow/rust-cache/rustc-wrapper".source = lib.getExe wrapper;
 
     # Every way a process here gets its environment: logins and their shells,
     # each user's systemd manager (and so proj's jobs), and the system manager,
     # for its units (the CI runners) and the ones systemd-run starts alike.
     environment.sessionVariables.RUSTC_WRAPPER = exe;
-    environment.etc."environment.d/60-rust-cache.conf".text = "RUSTC_WRAPPER=${exe}\n";
+    environment.etc."environment.d/60-burrow-rust-cache.conf".text = "RUSTC_WRAPPER=${exe}\n";
     systemd.settings.Manager.DefaultEnvironment = [ "RUSTC_WRAPPER=${exe}" ];
 
     # DIR/USER is root's, so only root decides where its socket link points:
@@ -173,7 +173,7 @@ in
       [
         "d ${cfg.dir}/${u} 0711 root root -"
         "d ${cfg.dir}/${u}/cache 0700 ${u} ${g} -"
-        "L+ ${cfg.dir}/${u}/sccache.sock - - - - /run/rust-cache-${u}/sccache.sock"
+        "L+ ${cfg.dir}/${u}/sccache.sock - - - - /run/burrow-rust-cache-${u}/sccache.sock"
       ]
     ) users;
 
@@ -182,9 +182,9 @@ in
         u:
         let
           cache = "${cfg.dir}/${u}/cache";
-          run = "/run/rust-cache-${u}";
+          run = "/run/burrow-rust-cache-${u}";
         in
-        lib.nameValuePair "rust-cache-${u}" {
+        lib.nameValuePair "burrow-rust-cache-${u}" {
           description = "The compile cache of ${u}'s Rust builds";
           wantedBy = [ "multi-user.target" ];
           environment = {
@@ -216,7 +216,7 @@ in
             # systemd removes it, and the socket with it, when the daemon stops,
             # so a build compiles without the cache at once rather than trying a
             # socket nobody is behind.
-            RuntimeDirectory = [ "rust-cache-${u}" ];
+            RuntimeDirectory = [ "burrow-rust-cache-${u}" ];
             RuntimeDirectoryMode = "0700";
             BindPaths = [ cache ];
             PrivateNetwork = true;

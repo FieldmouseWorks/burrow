@@ -1,16 +1,19 @@
 # burrow
 
-NixOS modules and shared project tooling for a self-operating machine.
+Reusable NixOS modules and small Rust tools for an agent-operated machine.
 
 burrow pairs an interactive host (driven through your terminal or T3 Code) with
-a layered safety net and shared CI infrastructure: ZFS `@pre-*` snapshot
-delegation and pruning, a dead man's switch and kernel trial boot for system
-changes, off-site encrypted backups, external healthchecks, hardware watchdog
-and `systemd-oomd` protection, an on-demand signed-in browser, and Conary's
-verifiable PR ledger and OIDC-attested binary build cache.
+a layered safety net: ZFS `@pre-*` snapshot delegation and pruning, a dead man's
+switch and kernel trial boot for system changes, off-site encrypted backups,
+external healthchecks, hardware watchdog and `systemd-oomd` protection, an
+on-demand signed-in browser, per-user compile caching, and a per-App GitHub
+token broker.
 
 MIT licensed. Architecture and invariants are specified in
 [the canon](docs/CANON.md).
+
+All burrow services, timers, sockets, and CLIs use the `burrow-` prefix
+(`burrow.prefix` defaults to `"burrow"`).
 
 ## Modules
 
@@ -21,12 +24,12 @@ once via `burrow.nixosModules.default`.
 
 | Module | Option | What it does |
 | --- | --- | --- |
-| [`health`](modules/health.nix) | `burrow.health` | `HOST-health` runner and host checks (`nix-daemon`, `dns`, `github`, `sshd`, `tailscale`, `zfs`, `user-manager`) installed on `PATH` and `/etc/burrow/health.d`. |
-| [`undo`](modules/undo.nix) | `burrow.undo` | Delegates ZFS snapshot rights on `burrow.undo.datasets` to `burrow.user` and prunes `@pre-*` snapshots. |
-| [`switch`](modules/switch.nix) | `burrow.switch` | Dead man's switch (`HOST-switch` / `HOST-confirm`) that reverts unconfirmed system changes, plus GRUB trial boot (`HOST-boot`) for new kernels. |
+| [`health`](modules/health.nix) | `burrow.health` | `burrow-health` runner and host checks (`nix-daemon`, `dns`, `github`, `sshd`, `tailscale`, `zfs`, `user-manager`) installed on `PATH` and `/etc/burrow/health.d`. |
+| [`undo`](modules/undo.nix) | `burrow.undo` | Delegates ZFS snapshot rights on `burrow.undo.datasets` to `burrow.user` (`burrow-undo-delegate`) and prunes `@pre-*` snapshots (`burrow-undo-prune`). |
+| [`switch`](modules/switch.nix) | `burrow.switch` | Dead man's switch (`burrow-switch` / `burrow-confirm`) that reverts unconfirmed system changes, plus GRUB trial boot (`burrow-boot`) for new kernels. |
 | [`backup`](modules/backup.nix) | `burrow.backup` | Off-site encrypted ZFS-snapshot backups via restic + rclone, with daily verification and restore drills. |
-| [`ops`](modules/ops.nix) | `burrow.ops` | Diagnostics toolset (`perf`, `bpftrace`, `strace`, `smartctl`, `fwupd`), hardware watchdog, and `systemd-oomd` protecting SSH/Tailscale, `zram-setup`, and `app.slice`. |
-| [`heartbeat`](modules/heartbeat.nix) | `burrow.heartbeat` | Off-box Healthchecks.io pings gated on `HOST-health`, plus optional external site checks. |
+| [`ops`](modules/ops.nix) | `burrow.ops` | Diagnostics toolset (`perf`, `bpftrace`, `strace`, `smartctl`, `fwupd`), hardware watchdog (`burrow-hardware-watchdog-link`), and `systemd-oomd` protecting SSH/Tailscale, `zram-setup`, and `app.slice`. |
+| [`heartbeat`](modules/heartbeat.nix) | `burrow.heartbeat` | Off-box Healthchecks.io pings gated on `burrow-health`, plus optional external site checks. |
 | [`robot`](modules/robot.nix) | `burrow.robot` | Hetzner Robot CLI (`status`, `rescue`, `reset`, `wol`) for out-of-band recovery. |
 | [`notify`](modules/notify.nix) | `burrow.notify` | Owner alerts as one GitHub issue per active problem, rate-limited daily and auto-closed when resolved. |
 
@@ -35,17 +38,10 @@ once via `burrow.nixosModules.default`.
 | Module | Option | What it does |
 | --- | --- | --- |
 | [`browser`](modules/browser.nix) | `burrow.browser` | On-demand (`autoStart = false` by default) signed-in Chromium exposed via Playwright MCP and noVNC, isolated by user and persistent nftables guard. |
-| [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU, `flaky`, `flake-gate`). |
-| [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons over Unix sockets in client-side mode for shared Rust builds. |
+| [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU). |
+| [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons (`burrow-rust-cache-USER`) over Unix sockets in client-side mode for shared Rust builds. |
 | [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests, and `burrow-eval-reserve`. |
-| [`github`](modules/github.nix) | `burrow.github` | Per-App GitHub installation-token broker over Unix sockets for `gh`, `git`, and LFS, with no fallback to personal logins. |
-
-### Ledger and binary cache
-
-| Module | Option | What it does |
-| --- | --- | --- |
-| [`ledger`](modules/ledger.nix) | `burrow.ledger` | Conary PR provenance ledger (`cn`), read-only `conaryd` socket daemon, and `gateReuse` HTTP lookup server. |
-| [`builds`](modules/builds.nix) | `burrow.builds` | Signed Nix binary cache served by nginx and writable only by OIDC-attested CI jobs ([the CI gate](docs/CANON.md#the-ci-gate)). |
+| [`github`](modules/github.nix) | `burrow.github` | Per-App GitHub installation-token broker (`burrow-gh-token-NAME`) over Unix sockets for `gh`, `git`, and LFS, with no fallback to personal logins. |
 
 ## Quick start
 
@@ -76,18 +72,17 @@ once via `burrow.nixosModules.default`.
 ```
 
 See [examples/minimal.nix](examples/minimal.nix) for a complete (diskless)
-machine enabling all 15 modules.
+machine enabling all 13 modules.
 
 ## Documentation
 
 - **The spec:** [docs/CANON.md](docs/CANON.md)
+- **Module details:** [docs/modules.md](docs/modules.md)
 - **Shared project conventions:** [docs/house-style.md](docs/house-style.md)
 
 ## Checks
 
-```sh
-flake-gate   # CI gate, evaluated per output (see AGENTS.md)
-```
+See `.github/workflows/ci.yml` and [AGENTS.md](AGENTS.md#build-and-test).
 
 ## License
 

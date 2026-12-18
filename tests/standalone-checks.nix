@@ -12,7 +12,6 @@
   nixpkgs,
   pkgs,
   names,
-  cnStandIn,
 }:
 let
   inherit (nixpkgs) lib;
@@ -86,39 +85,6 @@ let
           passwordFile = "/run/secrets/backup-password";
           rcloneConfigFile = "/run/secrets/backup-rclone";
           datasets = [ "rpool/safe/data" ];
-        };
-      }
-    ];
-    ledger = [
-      {
-        burrow.ledger = {
-          package = cnStandIn;
-          owners = [ "sam" ];
-          anchorRepo = "sam/homelab";
-          sessionLinks = [ "sam/homelab" ];
-          daemon = true;
-        };
-      }
-    ];
-    builds = [
-      {
-        burrow.builds = {
-          host = "example.org";
-          repos = [ "sam/homelab" ];
-        };
-        burrow.ledger = {
-          enable = true;
-          package = cnStandIn;
-          anchorRepo = "sam/homelab";
-        };
-        burrow.github = {
-          machinery = "workers";
-          apps.workers = {
-            id = 2;
-            accountId = 3;
-            slug = "sam-workers";
-            keyFile = "/run/secrets/workers-key";
-          };
         };
       }
     ];

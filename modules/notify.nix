@@ -3,7 +3,12 @@
 # itself when the problem clears (crates/burrow-health). With no repo, notices
 # go to the journal only. The trial boots and the update pipeline use it.
 inputs:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.burrow.notify;
   inherit (config.burrow) user;
@@ -14,24 +19,41 @@ let
   # What it's told, and the command with it built in. gh is the machine's
   # (as its own App, when it has one); id, runuser and chown run it as the
   # user, and systemd-cat writes the journal.
-  notifyConfig = pkgs.writeText "${name}.json" (builtins.toJSON {
-    inherit name dir user;
-    inherit (cfg) repo assignee label;
-    home = config.users.users.${user}.home;
-  });
-  notify = pkgs.runCommand name {
-    nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-    meta.mainProgram = name;
-  } ''
-    makeBinaryWrapper ${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-health}/bin/burrow-notify \
-      $out/bin/${name} --add-flags ${notifyConfig} \
-      --prefix PATH : ${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.systemd config.burrow.github.machineGh ]}
-  '';
+  notifyConfig = pkgs.writeText "${name}.json" (
+    builtins.toJSON {
+      inherit name dir user;
+      inherit (cfg) repo assignee label;
+      home = config.users.users.${user}.home;
+    }
+  );
+  notify =
+    pkgs.runCommand name
+      {
+        nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+        meta.mainProgram = name;
+      }
+      ''
+        makeBinaryWrapper ${
+          inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-health
+        }/bin/burrow-notify \
+          $out/bin/${name} --add-flags ${notifyConfig} \
+          --prefix PATH : ${
+            lib.makeBinPath [
+              pkgs.coreutils
+              pkgs.util-linux
+              pkgs.systemd
+              config.burrow.github.machineGh
+            ]
+          }
+      '';
 in
 {
   imports = [
     (import ./common.nix inputs)
-    { key = "burrow/github"; imports = [ (import ./github.nix inputs) ]; }
+    {
+      key = "burrow/github";
+      imports = [ (import ./github.nix inputs) ];
+    }
   ];
 
   options.burrow.notify = {
@@ -68,8 +90,16 @@ in
     (lib.mkIf cfg.enable {
       environment.systemPackages = [ notify ];
       systemd.tmpfiles.settings.burrow = {
-        ${config.burrow.stateDir}.d = { mode = "0755"; user = "root"; group = "root"; };
-        ${dir}.d = { mode = "0755"; inherit user; group = config.users.users.${user}.group; };
+        ${config.burrow.stateDir}.d = {
+          mode = "0755";
+          user = "root";
+          group = "root";
+        };
+        ${dir}.d = {
+          mode = "0755";
+          inherit user;
+          group = config.users.users.${user}.group;
+        };
       };
     })
   ];

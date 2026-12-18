@@ -6,7 +6,8 @@
 { self, pkgs, ... }:
 let
   robot = pkgs.lib.getExe self.nixosConfigurations.example.config.burrow.tools.robot;
-in pkgs.runCommand "robot-config-check" { } ''
+in
+pkgs.runCommand "robot-config-check" { } ''
   code=0
   ROBOT_USER=sam ROBOT_PASSWORD=hunter2 ROBOT_URL=http://127.0.0.1:9 ${robot} wol 2>err || code=$?
   [ "$code" = 1 ] || { echo "wol: exit $code: $(cat err)"; exit 1; }

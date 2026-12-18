@@ -83,18 +83,15 @@ pub struct Tools {
 }
 
 impl Config {
-    /// The user's units a reboot would cut off: Claude jobs and proof runs.
+    /// User units a reboot would cut off (none by default).
     pub fn user_work(&self) -> Vec<String> {
-        vec!["proj-*.service".into(), "autoland-proof-*.service".into()]
+        Vec::new()
     }
 
-    /// The system's units a reboot would cut off: sandboxes and
-    /// `busy_units`. Runners are apart: one is busy only while it has a
-    /// Runner.Worker in it.
+    /// System units a reboot would cut off (`busy_units`). Runners are apart:
+    /// one is busy only while it has a Runner.Worker in it.
     pub fn system_work(&self) -> Vec<String> {
-        let mut units = self.busy_units.clone();
-        units.push("microvm@*.service".into());
-        units
+        self.busy_units.clone()
     }
 
     /// Whether any `heavy` slot lock file (`slotN` or `all`) in `heavy_dir`

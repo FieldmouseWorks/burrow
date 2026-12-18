@@ -191,7 +191,7 @@ let
       echo -n pw | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null
       for _ in $(seq 50); do ${pkgs.libsecret}/bin/secret-tool search x y >/dev/null 2>&1 && break; sleep 0.2; done
       echo -n keyring-token | ${pkgs.libsecret}/bin/secret-tool store --label=gh service gh:github.com username ""
-      echo "no config: $(GH_CONFIG_DIR=/run/gh-token/no-login ${pkgs.gh}/bin/gh auth token 2>&1)"
+      echo "no config: $(GH_CONFIG_DIR=/run/burrow-gh-token/no-login ${pkgs.gh}/bin/gh auth token 2>&1)"
       echo "the App's env: $(env ${env} ${pkgs.gh}/bin/gh auth token 2>&1)"
     '';
 in
@@ -238,7 +238,7 @@ pkgs.testers.runNixOSTest {
       "carol"
     ];
     # A new gh-token, as any bump of it brings.
-    specialisation.answers.configuration.systemd.services."gh-token-workers@".environment.NEW_ANSWERS =
+    specialisation.answers.configuration.systemd.services."burrow-gh-token-workers@".environment.NEW_ANSWERS =
       "1";
     # The system from before ACLs, as a switch back to it finds it: a group,
     # and no unit that knows of ACLs.
@@ -247,8 +247,8 @@ pkgs.testers.runNixOSTest {
         "dev"
         "eve"
       ];
-      systemd.services.gh-token-workers-access.enable = false;
-      systemd.sockets.gh-token-workers = {
+      systemd.services.burrow-gh-token-workers-access.enable = false;
+      systemd.sockets.burrow-gh-token-workers = {
         bindsTo = pkgs.lib.mkForce [ ];
         socketConfig = {
           ExecStartPost = pkgs.lib.mkForce [ ];
@@ -355,11 +355,11 @@ pkgs.testers.runNixOSTest {
           assert status == 1 and "isn't installed on eve" in out, (status, out)
 
       with subtest("nobody else, and nobody reads the key or what's kept"):
-          status, out = machine.execute("su - eve -c 'GH_TOKEN_SOCKET=/run/gh-token/workers.sock gh-token get sam'")
+          status, out = machine.execute("su - eve -c 'GH_TOKEN_SOCKET=/run/burrow-gh-token/workers.sock gh-token get sam'")
           assert status != 0 and "ghs_" not in out, (status, out)
           machine.fail(dev("cat /run/keys/workers.pem"))
-          machine.fail(dev("ls /run/gh-token-cache/workers"))
-          machine.fail(dev("cat /run/gh-token-cache/workers/sam"))
+          machine.fail(dev("ls /run/burrow-gh-token-cache/workers"))
+          machine.fail(dev("cat /run/burrow-gh-token-cache/workers/sam"))
 
       machine.succeed(dev("mkdir -p ~/.config/gh && cp /etc/dev/hosts.yml ~/.config/gh/ && cp /etc/dev/gitconfig ~/.gitconfig", app=False))
       fill = "printf 'protocol=https\\nhost=github.com\\npath=%s\\n\\n' | git credential fill"
@@ -443,7 +443,7 @@ pkgs.testers.runNixOSTest {
               assert got and all(login.startswith("x-access-token:ghs_") for login in got), (call, got)
           # No token to be had, or nowhere to ask: none at all.
           assert logins("git ls-remote https://github.com/eve/x.git") == []
-          assert logins("GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote origin") == []
+          assert logins("GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote origin") == []
 
           # A header of dev's for every URL, and github.com as git and curl
           # also read it: with a trailing dot, escaped, over plain http.
@@ -457,7 +457,7 @@ pkgs.testers.runNixOSTest {
               assert got and all(login.startswith("x-access-token:ghs_") for login in got), (url, got)
           for url in spellings[2:]:
               assert logins(f"git ls-remote {url}") == [], url
-          assert logins(f"GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote {spellings[1]}") == []
+          assert logins(f"GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote {spellings[1]}") == []
           machine.succeed(dev("git config --global --unset http.extraHeader", app=False))
 
       with subtest("git, in the App's env, logs in to GitHub as the App only: no netrc of dev's"):
@@ -483,8 +483,8 @@ pkgs.testers.runNixOSTest {
           ]:
               got = logins(call)
               assert got and all(login.startswith("x-access-token:ghs_") for login in got), (call, got)
-          assert logins("GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote plain") == []
-          assert logins("GH_TOKEN_SOCKET=/run/gh-token/none.sock git push plain HEAD:refs/heads/x") == []
+          assert logins("GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote plain") == []
+          assert logins("GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git push plain HEAD:refs/heads/x") == []
           # FTP and FTPS, the other names of git's curl helper, from the
           # URL, a rewrite, or a remote's own helper: dev's logins without
           # the env, an anonymous one with it, with a broker or none.
@@ -502,7 +502,7 @@ pkgs.testers.runNixOSTest {
               "git ls-remote ftp://peter:url-token@github.com/sam/p.git",
               "git ls-remote https://ftp.example/sam/p.git",
               "git ls-remote viaftps",
-              "GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote ftp://peter:url-token@github.com/sam/p.git",
+              "GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote ftp://peter:url-token@github.com/sam/p.git",
           ]:
               got = logins(call)
               assert got and not any("peter" in login for login in got), (call, got)
@@ -540,8 +540,8 @@ pkgs.testers.runNixOSTest {
           # Nowhere to ask for a token, or plain http: none at all, from
           # the first request.
           for call in [
-              "GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote origin",
-              f"GH_TOKEN_SOCKET=/run/gh-token/none.sock git ls-remote {kerberos}",
+              "GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote origin",
+              f"GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock git ls-remote {kerberos}",
               "git ls-remote http://github.com/sam/r.git",
           ]:
               assert logins(call) == [], call
@@ -577,7 +577,7 @@ pkgs.testers.runNixOSTest {
               got = heard(call)
               assert any(line.startswith(f"/sam/{bundle}.bundle x-access-token:ghs_") for line in got), (bundle, got)
               assert not any("peter" in line for line in got), (bundle, got)
-              got = heard("GH_TOKEN_SOCKET=/run/gh-token/none.sock " + call)
+              got = heard("GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock " + call)
               assert not any("peter" in line for line in got), (bundle, got)
           machine.succeed(dev(" && ".join(f"{own} --remove-section {s}" for s in [
               "url.https://eve.example/b/", "http.https://eve.example/", "remote.https://github.com/sam/named.bundle",
@@ -678,7 +678,7 @@ pkgs.testers.runNixOSTest {
           machine.succeed(": > /tmp/logins")
           machine.succeed(dev("${pkgs.git-lfs}/bin/git-lfs smudge < pointer", at="~/lfs"))
           assert "peter:header" in machine.succeed("cat /tmp/logins")
-          for setup in ["GH_TOKEN_SOCKET=/run/gh-token/none.sock ", "git -c lfs.url=https://github.com/eve/x.git/info/lfs "]:
+          for setup in ["GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock ", "git -c lfs.url=https://github.com/eve/x.git/info/lfs "]:
               machine.succeed(dev("rm -rf .git/lfs/objects", app=False, at="~/lfs"))
               machine.succeed(": > /tmp/logins")
               call = setup + ("git lfs smudge" if setup.startswith("GH_TOKEN") else "lfs smudge")
@@ -734,7 +734,7 @@ pkgs.testers.runNixOSTest {
           for standalone in [True, False]:
               if not standalone:
                   machine.succeed(dev("git config --unset lfs.standalonetransferagent", app=False, at="~/lfs"))
-              for prefix in ["", "GH_TOKEN_SOCKET=/run/gh-token/none.sock "]:
+              for prefix in ["", "GH_TOKEN_SOCKET=/run/burrow-gh-token/none.sock "]:
                   for call in ["lfs smudge < pointer", "checkout-index -f -- x.bin"]:
                       machine.succeed(dev("rm -rf .git/lfs/objects && rm -f x.bin", app=False, at="~/lfs"))
                       machine.fail(dev(prefix + "git -c lfs.url=https://github.com/sam/custom.git/info/lfs " + call, at="~/lfs"))
@@ -787,12 +787,12 @@ pkgs.testers.runNixOSTest {
           # The wrapper on the PATH is this.
           assert "peter" not in machine.succeed(dev("gh auth status 2>&1 || true"))
 
-      gh_token = "GH_TOKEN_SOCKET=/run/gh-token/workers.sock ${nodes.machine.burrow.tools.gh-token}/bin/gh-token get sam 2>&1"
+      gh_token = "GH_TOKEN_SOCKET=/run/burrow-gh-token/workers.sock ${nodes.machine.burrow.tools.gh-token}/bin/gh-token get sam 2>&1"
       # Asked from carol's user manager, which started before any switch.
       carol = f"systemd-run --machine=carol@.host --user --wait --pipe --quiet -E {gh_token}"
       # Asked from a fresh login, with the groups the system says now.
       eve = "su - eve -c " + shlex.quote(gh_token)
-      socket = "/run/gh-token/workers.sock"
+      socket = "/run/burrow-gh-token/workers.sock"
 
       def switch(to):
           path = f"/run/booted-system/specialisation/{to}" if to else "/run/booted-system"
@@ -821,26 +821,26 @@ pkgs.testers.runNixOSTest {
           # A change of users never takes the socket down.
           assert machine.succeed(f"stat -c %i {socket}") == inode
           # A socket made again, as at boot, is its users' again.
-          machine.succeed("systemctl restart gh-token-workers.socket")
+          machine.succeed("systemctl restart burrow-gh-token-workers.socket")
           allowed(dev("gh-token get sam"))
           status, out = machine.execute(carol)
           assert status != 0 and "ghs_" not in out, (status, out)
 
       with subtest("a switch that changes what answers leaves the socket up, with an answer under way"):
-          answers = "systemctl list-units --state=running --no-legend --plain 'gh-token-workers@*'"
+          answers = "systemctl list-units --state=running --no-legend --plain 'burrow-gh-token-workers@*'"
           machine.succeed(f"systemd-run --unit=asker ${pkgs.socat}/bin/socat -u EXEC:'${pkgs.coreutils}/bin/sleep 600' UNIX-CONNECT:{socket}")
           machine.wait_until_succeeds(f"{answers} | grep -q .")
           under_way = machine.succeed(answers).split()[0]
           inode = machine.succeed(f"stat -c %i {socket}")
           switch("answers")
-          assert "NEW_ANSWERS" in machine.succeed("systemctl cat gh-token-workers@.service")
+          assert "NEW_ANSWERS" in machine.succeed("systemctl cat burrow-gh-token-workers@.service")
           assert machine.succeed(f"stat -c %i {socket}") == inode
           machine.succeed(f"systemctl is-active {under_way}")
           allowed(dev("gh-token get sam"))
           machine.succeed("systemctl stop asker")
           switch(None)
 
-      access = "gh-token-workers-access.service"
+      access = "burrow-gh-token-workers-access.service"
       dropins = f"/run/systemd/system/{access}.d"
 
       def drop_in(path):
@@ -851,8 +851,8 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a socket is ready only once its users can connect, with its access unit yet to run"):
           drop_in("${held}")
-          machine.succeed("systemctl stop gh-token-workers.socket")
-          machine.succeed("systemctl start gh-token-workers.socket")
+          machine.succeed("systemctl stop burrow-gh-token-workers.socket")
+          machine.succeed("systemctl start burrow-gh-token-workers.socket")
           assert machine.execute(f"systemctl is-active {access}")[1].strip() == "activating"
           assert "user:dev:rw-" in owned("root:root 660")
           allowed(dev("gh-token get sam"))
@@ -871,7 +871,7 @@ pkgs.testers.runNixOSTest {
       with subtest("a socket started on its own has its access unit, so a switch back still replaces it"):
           switch("carol")
           machine.succeed(f"systemctl stop {access}")
-          machine.succeed("systemctl start gh-token-workers.socket")
+          machine.succeed("systemctl start burrow-gh-token-workers.socket")
           machine.wait_until_succeeds(f"systemctl is-active {access}")
           allowed(carol)
           switch("groups")
@@ -880,17 +880,17 @@ pkgs.testers.runNixOSTest {
       with subtest("a socket doesn't outlive its access unit stopped alone, and a switch back starts that system's"):
           switch("carol")
           machine.succeed(f"systemctl stop --job-mode=ignore-dependencies {access}")
-          machine.wait_until_fails("systemctl is-active gh-token-workers.socket")
+          machine.wait_until_fails("systemctl is-active burrow-gh-token-workers.socket")
           switch("groups")
           groups_system()
 
       with subtest("a socket doesn't outlive its access unit failed, and a switch back starts that system's"):
           switch("carol")
           drop_in("${failing}")
-          machine.succeed("systemctl stop gh-token-workers.socket")
-          machine.succeed("systemctl start gh-token-workers.socket")
+          machine.succeed("systemctl stop burrow-gh-token-workers.socket")
+          machine.succeed("systemctl start burrow-gh-token-workers.socket")
           machine.wait_until_succeeds(f"systemctl is-failed {access}")
-          machine.wait_until_fails("systemctl is-active gh-token-workers.socket")
+          machine.wait_until_fails("systemctl is-active burrow-gh-token-workers.socket")
           no_drop_in()
           switch("groups")
           groups_system()
@@ -918,7 +918,7 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a switch brings back an access unit that isn't running, with a change of users in it"):
           machine.succeed(f"systemctl stop {access}")
-          machine.fail("systemctl is-active gh-token-workers.socket")
+          machine.fail("systemctl is-active burrow-gh-token-workers.socket")
           switch("carol")
           machine.succeed(f"systemctl is-active {access}")
           allowed(carol)

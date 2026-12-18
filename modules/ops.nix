@@ -168,7 +168,7 @@ in
         # would wait for the next boot: make it now. Bounded, well inside any
         # confirm window: activation waits for it while holding the lock the
         # switch's revert needs, so a stalled udev must fail it, not hang it.
-        systemd.services.hardware-watchdog-link = lib.mkIf pinned {
+        systemd.services.burrow-hardware-watchdog-link = lib.mkIf pinned {
           description = "Name the board's watchdog for systemd";
           wantedBy = [ "multi-user.target" ];
           after = [ "systemd-udevd.service" ];

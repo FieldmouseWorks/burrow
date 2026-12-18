@@ -56,25 +56,5 @@
       ];
       after = [ "sanoid.service" ];
     };
-    ledger = {
-      enable = true;
-      # A stand-in, so the example builds no Conary: a real machine leaves
-      # package at its default, Conary at the rev burrow's crates link.
-      package = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
-      owners = [ "sam" ];
-      anchorRepo = "sam/homelab";
-      daemon = true;
-      # A change to docs alone lands on green CI with no review round.
-      policy.docs = [
-        "^docs/"
-        "(^|/)README\\.md$"
-      ];
-    };
-    # The build store public runs of sam's repos substitute from and write.
-    builds = {
-      enable = true;
-      host = "example.org";
-      repos = [ "sam/homelab" ];
-    };
   };
 }

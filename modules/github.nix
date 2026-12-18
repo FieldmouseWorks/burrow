@@ -1,13 +1,13 @@
 # GitHub Apps' installation tokens for the processes that should act as an App
 # rather than as the user's own gh login, from a key none of them can read.
 #
-# Each App gets a socket, /run/gh-token/NAME.sock, that its `users` can
+# Each App gets a socket, /run/burrow-gh-token/NAME.sock, that its `users` can
 # connect to: by an ACL entry for each user, never a group, so a user who
 # becomes one has it at once. A group would reach only processes started
 # after it was given: a user manager, and every unit under it, keeps the
 # groups it started with until it's restarted. The socket sets the ACL as it
 # starts, so it's ready only once its users can connect. A switch never
-# restarts a changed socket, so gh-token-NAME-access brings a running one to
+# restarts a changed socket, so burrow-gh-token-NAME-access brings a running one to
 # what the new system says: a reload when `users` changes. A system without
 # that unit (one from before ACLs, or without the App) stops it and the socket
 # with it, and so starts its own socket, as that system says it should be.
@@ -138,7 +138,7 @@ let
     # user's: not in its config, not in the keyring (the session bus
     # it's reached on), not in gh's other variables, github.com's or
     # another host's (an empty one is none).
-    GH_CONFIG_DIR = "/run/gh-token/no-login";
+    GH_CONFIG_DIR = "/run/burrow-gh-token/no-login";
     DBUS_SESSION_BUS_ADDRESS = "disabled:";
     GITHUB_TOKEN = "";
     GH_ENTERPRISE_TOKEN = "";
@@ -205,7 +205,7 @@ in
         { name, config, ... }:
         let
           appCfg = config;
-          socket = "/run/gh-token/${name}.sock";
+          socket = "/run/burrow-gh-token/${name}.sock";
         in
         {
           options = {
@@ -262,7 +262,7 @@ in
             envFile = mkOption {
               type = types.str;
               readOnly = true;
-              default = "/etc/gh-token/${name}.env";
+              default = "/etc/burrow/gh-token/${name}.env";
               description = "`env`, as a file of `export` lines for a shell to source.";
             };
             gh = mkOption {
@@ -283,8 +283,8 @@ in
     default = null;
     example = "workers";
     description = ''
-      The App, one of `apps`, the machine's own jobs act as on GitHub:
-      the ledger's sync, notify, and builds.
+      The App, one of `apps`, the machine's own jobs act as on GitHub
+      (for example `notify` and external consumers like Conary).
       null: they act as burrow.user's own gh login.
     '';
   };
@@ -322,7 +322,7 @@ in
     burrow.tools.gh-token = package;
     environment.etc = lib.mapAttrs' (
       name: app:
-      lib.nameValuePair "gh-token/${name}.env" {
+      lib.nameValuePair "burrow/gh-token/${name}.env" {
         text = lib.concatStrings (
           lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") app.env
         );
@@ -338,7 +338,7 @@ in
 
     systemd.sockets = lib.mapAttrs' (
       name: app:
-      lib.nameValuePair "gh-token-${name}" {
+      lib.nameValuePair "burrow-gh-token-${name}" {
         description = "Tokens of the GitHub App ${app.slug}";
         wantedBy = [ "sockets.target" ];
         listenStreams = [ app.socket ];
@@ -352,21 +352,21 @@ in
         # Never up without its access unit, whatever stopped or failed that: a
         # system without the unit stops only an active one, and that stop is
         # what hands the socket over to that system's own.
-        bindsTo = [ "gh-token-${name}-access.service" ];
+        bindsTo = [ "burrow-gh-token-${name}-access.service" ];
       }
     ) cfg.apps;
 
     systemd.services =
       lib.mapAttrs' (
         name: app:
-        lib.nameValuePair "gh-token-${name}-access" {
+        lib.nameValuePair "burrow-gh-token-${name}-access" {
           description = "Who may ask for the GitHub App ${app.slug}'s tokens";
           # Pulled in by the switch itself: starting a socket that's already
           # running starts nothing with it.
           wantedBy = [ "multi-user.target" ];
-          requires = [ "gh-token-${name}.socket" ];
-          partOf = [ "gh-token-${name}.socket" ];
-          after = [ "gh-token-${name}.socket" ];
+          requires = [ "burrow-gh-token-${name}.socket" ];
+          partOf = [ "burrow-gh-token-${name}.socket" ];
+          after = [ "burrow-gh-token-${name}.socket" ];
           # A reload, never a stop: stopping this stops the socket.
           reloadIfChanged = true;
           serviceConfig = {
@@ -379,7 +379,7 @@ in
       ) cfg.apps
       // lib.mapAttrs' (
         name: app:
-        lib.nameValuePair "gh-token-${name}@" {
+        lib.nameValuePair "burrow-gh-token-${name}@" {
           description = "A token of the GitHub App ${app.slug}, for one who asked";
           # One asker's answer: a failed one (the asker hung up, or GitHub said
           # ask later, which it's told) is gone with its log kept, not left for a
@@ -394,7 +394,7 @@ in
           # who ask meanwhile, a unit the switch left running too, get refused.
           restartIfChanged = false;
           serviceConfig = {
-            ExecStart = "${package}/bin/gh-token answer --api ${lib.escapeShellArg app.api} --app-id ${toString app.id} --key %d/key --cache %t/gh-token-cache/${name}";
+            ExecStart = "${package}/bin/gh-token answer --api ${lib.escapeShellArg app.api} --app-id ${toString app.id} --key %d/key --cache %t/burrow-gh-token-cache/${name}";
             StandardInput = "socket";
             StandardOutput = "socket";
             StandardError = "journal";
@@ -403,7 +403,7 @@ in
             LoadCredential = [ "key:${app.keyFile}" ];
             ReadWritePaths = [ cfg.quotaDir ];
             # Tokens kept between answers, in memory only, for this user only.
-            RuntimeDirectory = "gh-token-cache/${name}";
+            RuntimeDirectory = "burrow-gh-token-cache/${name}";
             RuntimeDirectoryMode = "0700";
             RuntimeDirectoryPreserve = true;
             # An asker that never finishes its request.

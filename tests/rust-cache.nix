@@ -169,7 +169,7 @@ pkgs.testers.runNixOSTest {
     import json
     import shlex
 
-    sccache = "${nodes.machine.systemd.services.rust-cache-dev.serviceConfig.ExecStart}"
+    sccache = "${nodes.machine.systemd.services.burrow-rust-cache-dev.serviceConfig.ExecStart}"
     build = "CARGO_INCREMENTAL=0 cargo build -q"
 
     def place(src, path, owner):
@@ -213,20 +213,20 @@ pkgs.testers.runNixOSTest {
         assert status == 0, f"{what} failed: {out}"
         return out
 
-    machine.wait_for_unit("rust-cache-dev.service")
-    machine.wait_for_unit("rust-cache-ci.service")
+    machine.wait_for_unit("burrow-rust-cache-dev.service")
+    machine.wait_for_unit("burrow-rust-cache-ci.service")
     machine.wait_for_unit("runner.service")
 
     with subtest("each user's daemon is up, on a socket only its user can reach"):
         for user in ["dev", "ci"]:
             d = f"/var/cache/sccache/{user}"
             assert machine.succeed(f"stat -c '%U %a' {d}").split() == ["root", "711"]
-            run_dir = f"/run/rust-cache-{user}"
+            run_dir = f"/run/burrow-rust-cache-{user}"
             for sub in [f"{d}/cache", run_dir]:
                 assert machine.succeed(f"stat -c '%U %a' {sub}").split() == [user, "700"]
             assert machine.succeed(f"readlink {d}/sccache.sock").strip() == f"{run_dir}/sccache.sock"
             machine.wait_until_succeeds(f"test -S {d}/sccache.sock")
-        machine.fail("systemctl cat rust-cache-other.service")
+        machine.fail("systemctl cat burrow-rust-cache-other.service")
         machine.fail("ss -Hltnp | grep sccache")
         status, out = run(
             "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"/var/cache/sccache/dev/sccache.sock\")'",
@@ -302,7 +302,7 @@ pkgs.testers.runNixOSTest {
         assert stats("ci")["compile_requests"] > before, "the build never asked the daemon to compile"
         assert status == 0 and "runner.service" in ran, f"the build didn't compile itself: {out} {ran}"
         # A key can name any path, so the daemon's root holds nothing else.
-        pid = machine.succeed("systemctl show -P MainPID rust-cache-ci.service").strip()
+        pid = machine.succeed("systemctl show -P MainPID burrow-rust-cache-ci.service").strip()
         for path in ["/run/current-system", "/var/lib/ci", "/home", "/bin/sh", "${pkgs.rustc}"]:
             machine.fail(f"test -e /proc/{pid}/root{path}")
 
@@ -329,16 +329,16 @@ pkgs.testers.runNixOSTest {
         ok(run(f"cd a && rm -rf target && SCCACHE_LOG=debug {build}"), "SCCACHE_LOG")
         assert hits("dev") > before, "the user's SCCACHE_LOG kept the build out of the cache"
 
-        machine.succeed("systemctl stop rust-cache-dev.service")
-        machine.fail("test -e /run/rust-cache-dev")
+        machine.succeed("systemctl stop burrow-rust-cache-dev.service")
+        machine.fail("test -e /run/burrow-rust-cache-dev")
         out = ok(run(f"cd a && rm -rf target && {build}"), "a build with the daemon stopped")
         assert "sccache" not in out, out
 
         # A socket with nobody behind it, as a daemon that died before systemd
         # cleared up after it leaves one.
-        machine.succeed("install -d -o dev -g dev -m 700 /run/rust-cache-dev")
+        machine.succeed("install -d -o dev -g dev -m 700 /run/burrow-rust-cache-dev")
         ok(
-            run("python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"/run/rust-cache-dev/sccache.sock\")'"),
+            run("python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"/run/burrow-rust-cache-dev/sccache.sock\")'"),
             "leaving a socket",
         )
         machine.succeed("test -S /var/cache/sccache/dev/sccache.sock")
@@ -346,7 +346,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("pgrep -u dev sccache")
         machine.fail("test -e /home/dev/.cache/sccache")
 
-        machine.succeed("systemctl start rust-cache-dev.service")
+        machine.succeed("systemctl start burrow-rust-cache-dev.service")
         machine.wait_until_succeeds("test -S /var/cache/sccache/dev/sccache.sock")
         before = hits("dev")
         ok(run(f"cd a && rm -rf target && {build}"), "a build with the daemon back")
@@ -373,7 +373,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a runner that outlives a switch turning the cache off still builds"):
         machine.succeed(f"{base}/specialisation/off/bin/switch-to-configuration test")
         assert machine.succeed("systemctl show -P MainPID runner.service").strip() == pid, "the switch restarted the runner"
-        machine.fail("systemctl is-active rust-cache-ci.service")
+        machine.fail("systemctl is-active burrow-rust-cache-ci.service")
         status, out = job(f"cd x && rm -rf target && {build}")
         assert status == 0, f"the runner's build failed with the cache off: {out}"
   '';

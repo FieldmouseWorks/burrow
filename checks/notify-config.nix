@@ -4,7 +4,8 @@
 { self, pkgs, ... }:
 let
   notify = pkgs.lib.getExe self.nixosConfigurations.example.config.burrow.tools.notify;
-in pkgs.runCommand "notify-config-check" { } ''
+in
+pkgs.runCommand "notify-config-check" { } ''
   code=0
   ${notify} pending nothing-asked || code=$?
   [ "$code" = 1 ] || { echo "pending: exit $code"; exit 1; }

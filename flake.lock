@@ -1,33 +1,5 @@
 {
   "nodes": {
-    "conary": {
-      "inputs": {
-        "crane": [
-          "crane"
-        ],
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ]
-      },
-      "locked": {
-        "lastModified": 1797615834,
-        "narHash": "sha256-1XvWRQDUoCBHQlhliYOaW+OA+fy0Jsy4WaTmiVSv6e8=",
-        "ref": "main",
-        "rev": "d929ca103792a65671e975fb32deaf290630ec18",
-        "revCount": 576,
-        "type": "git",
-        "url": "https://github.com/FieldmouseWorks/Conary"
-      },
-      "original": {
-        "ref": "main",
-        "rev": "d929ca103792a65671e975fb32deaf290630ec18",
-        "type": "git",
-        "url": "https://github.com/FieldmouseWorks/Conary"
-      }
-    },
     "crane": {
       "locked": {
         "lastModified": 1794962885,
@@ -80,7 +52,6 @@
     },
     "root": {
       "inputs": {
-        "conary": "conary",
         "crane": "crane",
         "nixpkgs": "nixpkgs",
         "nixpkgs-unstable": "nixpkgs-unstable",

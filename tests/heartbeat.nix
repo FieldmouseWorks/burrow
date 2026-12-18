@@ -22,21 +22,26 @@ let
     printf '%s\n' "check:sshd ok" "check:github fail" "check:events ok"
   '';
   machine = self.nixosConfigurations.example.extendModules {
-    modules = [{
-      burrow.tools.health = lib.mkForce health;
-      # The discard port: nothing answers it.
-      burrow.heartbeat.url = "http://127.0.0.1:9";
-      burrow.heartbeat.sites = {
-        up = "http://127.0.0.1:8000/health";
-        # busybox httpd sends a directory asked for without its slash on.
-        moved = "http://127.0.0.1:8000/dir";
-        down = "http://127.0.0.1:9/health";
-      };
-    }];
+    modules = [
+      {
+        burrow.tools.health = lib.mkForce health;
+        # The discard port: nothing answers it.
+        burrow.heartbeat.url = "http://127.0.0.1:9";
+        burrow.heartbeat.sites = {
+          up = "http://127.0.0.1:8000/health";
+          # busybox httpd sends a directory asked for without its slash on.
+          moved = "http://127.0.0.1:8000/dir";
+          down = "http://127.0.0.1:9/health";
+        };
+      }
+    ];
   };
   inherit (machine.config.burrow.heartbeat) check;
-  beat = machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat".serviceConfig.ExecStart;
-  site = slug: machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat-site-${slug}".serviceConfig.ExecStart;
+  beat =
+    machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat".serviceConfig.ExecStart;
+  site =
+    slug:
+    machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat-site-${slug}".serviceConfig.ExecStart;
 in
 pkgs.runCommand "heartbeat-check" { } ''
   mkdir creds run

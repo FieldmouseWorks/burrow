@@ -1,8 +1,17 @@
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::machine::{Machine, ok, queued, said};
+
+fn with_busy_unit(m: &Machine, unit: &str) {
+    let path = m.path("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["busyUnits"] = serde_json::json!([unit]);
+    fs::write(path, config.to_string()).unwrap();
+}
 
 #[test]
 fn a_trial_reboots_once_into_its_menu_entry() {
@@ -34,8 +43,8 @@ fn a_trial_reboots_once_into_its_menu_entry() {
     );
     let systemctl = m.fake("systemctl");
     assert!(systemctl.ends_with("\nreboot\n"), "{systemctl}");
-    // The box was idle: it asked.
-    assert!(systemctl.starts_with("--user -M sam@ list-units --plain --no-legend --state=active,activating,deactivating,reloading proj-*.service autoland-proof-*.service\nlist-units --plain --no-legend --state=active,activating,deactivating,reloading microvm@*.service\n"), "{systemctl}");
+    // The box was idle: with no busy units or runners configured, no list-units call is made.
+    assert!(!systemctl.contains("list-units"), "{systemctl}");
     // The trial stays queued until the boot after settles it; a second trial
     // in the same boot leaves grubenv alone, and after a reboot an existing
     // grubenv is used as it is.
@@ -77,24 +86,25 @@ fn nothing_queued_or_proven_since_is_no_reboot() {
 }
 
 #[test]
-fn jobs_or_sandboxes_put_a_trial_off_until_the_deadline_or_forced() {
+fn busy_units_put_a_trial_off_until_the_deadline_or_forced() {
     let postponed = ok("work running; trial postponed\n");
-    for busy in ["jobs", "sandboxes"] {
-        let m = queued();
-        m.set(busy, "proj-1.service loaded active running x\n");
-        for words in [&["trial"][..], &["trial", "--deadline"]] {
-            assert_eq!(said(&m.run(words)), postponed, "{busy} {words:?}");
-        }
-        assert!(!m.fake("systemctl").contains("reboot"));
-        assert_eq!(m.state("boot-trying"), None);
-        // Forced, it goes.
-        assert_eq!(said(&m.run(&["trial", "--force"])), ok(""), "{busy}");
-        assert!(m.fake("systemctl").ends_with("reboot\n"));
+    let m = queued();
+    with_busy_unit(&m, "box-backup.service");
+    m.set("backup", "box-backup.service loaded activating start x\n");
+    for words in [&["trial"][..], &["trial", "--deadline"]] {
+        assert_eq!(said(&m.run(words)), postponed, "{words:?}");
     }
+    assert!(!m.fake("systemctl").contains("reboot"));
+    assert_eq!(m.state("boot-trying"), None);
+    // Forced, it goes.
+    assert_eq!(said(&m.run(&["trial", "--force"])), ok(""));
+    assert!(m.fake("systemctl").ends_with("reboot\n"));
+
     // Queued two days ago, the daily timer's start goes whatever's running;
     // one an event started still waits, at any hour.
     let m = queued();
-    m.set("jobs", "proj-1.service loaded active running x\n");
+    with_busy_unit(&m, "box-backup.service");
+    m.set("backup", "box-backup.service loaded activating start x\n");
     let set_since_ago = |secs| {
         let epoch = burrow_process::stamp().as_secs() - secs;
         fs::write(m.path("state/boot-trial-since"), format!("{epoch}\n")).unwrap();
@@ -113,7 +123,8 @@ fn jobs_or_sandboxes_put_a_trial_off_until_the_deadline_or_forced() {
 fn subsequent_deploys_do_not_reset_the_trial_deadline() {
     let postponed = ok("work running; trial postponed\n");
     let m = queued();
-    m.set("jobs", "proj-1.service loaded active running x\n");
+    with_busy_unit(&m, "box-backup.service");
+    m.set("backup", "box-backup.service loaded activating start x\n");
     let ago_secs = 2 * 24 * 3600 + 60;
     let ago = SystemTime::now() - Duration::from_secs(ago_secs);
     // Backdate whichever timestamp file records the initial queue time.
@@ -161,7 +172,8 @@ fn subsequent_deploys_do_not_reset_the_trial_deadline() {
 #[test]
 fn pre_upgrade_queued_trial_keeps_its_mtime_across_redeploy() {
     let m = queued();
-    m.set("jobs", "proj-1.service loaded active running x\n");
+    with_busy_unit(&m, "box-backup.service");
+    m.set("backup", "box-backup.service loaded activating start x\n");
     let _ = fs::remove_file(m.path("state/boot-trial-since"));
     let ago = SystemTime::now() - Duration::from_secs(2 * 24 * 3600 + 60);
     let trial = File::options()
@@ -188,7 +200,6 @@ fn a_kernel_that_failed_is_unqueued_never_trialled() {
         &["trial", "--force"],
     ] {
         let m = queued();
-        m.set("jobs", "");
         fs::write(m.path("state/boot-failed"), format!("{}\n", m.bits("two"))).unwrap();
         let out = m.run(words);
         assert_eq!(
@@ -215,7 +226,6 @@ fn a_kernel_that_failed_is_unqueued_never_trialled() {
 #[test]
 fn a_pending_switch_puts_a_trial_off_even_forced() {
     let m = queued();
-    m.set("jobs", "");
     fs::write(m.path("switch/pending"), "").unwrap();
     for words in [&["trial"][..], &["trial", "--force"]] {
         assert_eq!(
@@ -474,9 +484,10 @@ fn update_and_runner_work_postpone_until_the_completion_retry() {
 #[test]
 fn a_completion_event_requests_another_trial_attempt() {
     let m = queued();
+    with_busy_unit(&m, "box-backup.service");
     m.set(
         "events",
-        r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","USER_UNIT":"proj-1.service","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"init.scope"}
+        r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","UNIT":"box-backup.service","_SYSTEMD_UNIT":"init.scope"}
 "#,
     );
     let out = m.run(&["watch"]);
@@ -633,11 +644,12 @@ fn a_trial_does_not_touch_grubenv_when_the_system_is_stopping() {
 #[test]
 fn watch_does_not_kick_a_trial_while_rebooting() {
     let m = queued();
+    with_busy_unit(&m, "box-backup.service");
     fs::create_dir_all(m.path("run/box-boot")).unwrap();
     fs::write(m.path("run/box-boot/rebooting"), "").unwrap();
     m.set(
         "events",
-        r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","USER_UNIT":"proj-1.service","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"init.scope"}
+        r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","UNIT":"box-backup.service","_SYSTEMD_UNIT":"init.scope"}
 "#,
     );
     let out = m.run(&["watch"]);
@@ -686,8 +698,25 @@ fn a_held_heavy_slot_postpones_a_trial_until_released_or_forced() {
         config["heavyDir"] = serde_json::json!(heavy);
         fs::write(&path, config.to_string()).unwrap();
 
-        let held = File::open(heavy.join(lock_name)).unwrap();
-        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let mut holder = Command::new("sh")
+            .args([
+                "-c",
+                "exec 9<\"$1\"; flock -x 9; printf locked; read -r _ || true",
+                "_",
+            ])
+            .arg(heavy.join(lock_name))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0u8; 6];
+        holder
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"locked", "{lock_name}");
         for words in [&["trial"][..], &["trial", "--deadline"]] {
             assert_eq!(
                 said(&m.run(words)),
@@ -698,7 +727,8 @@ fn a_held_heavy_slot_postpones_a_trial_until_released_or_forced() {
         assert!(!m.fake("systemctl").contains("reboot"), "{lock_name}");
         assert_eq!(m.state("boot-trying"), None, "{lock_name}");
 
-        drop(held);
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success(), "{lock_name}");
         assert_eq!(said(&m.run(&["trial"])), ok(""), "{lock_name}");
         assert!(m.fake("systemctl").ends_with("reboot\n"), "{lock_name}");
     }

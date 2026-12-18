@@ -6,13 +6,15 @@
 lock:
 let
   root = lock.root or "root";
-  node = depth: entry:
-    if builtins.isString entry then entry
+  node =
+    depth: entry:
+    if builtins.isString entry then
+      entry
     else if builtins.isList entry && depth < 32 then
-      lib.foldl'
-        (at: step: if at == null then null else node (depth + 1) (lock.nodes.${at}.inputs.${step} or null))
-        root
-        entry
-    else null;
+      lib.foldl' (
+        at: step: if at == null then null else node (depth + 1) (lock.nodes.${at}.inputs.${step} or null)
+      ) root entry
+    else
+      null;
 in
 node 0
