@@ -168,6 +168,7 @@
     {
       # A project's dev shell and gate in a few lines; see lib/project.nix.
       lib.project = import ./lib/project.nix { inherit nixpkgs rust-overlay crane; };
+      lib.burrowAlignmentCheck = import ./lib/burrow-alignment.nix;
       # The Conary burrow's crates link (crates/Cargo.lock), and the ledger's
       # package by default.
       lib.conary = import ./lib/conary.nix {

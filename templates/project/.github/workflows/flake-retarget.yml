@@ -22,7 +22,7 @@ concurrency:
 jobs:
   check:
     if: github.event.changes.base
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@5e0baa25755c0a777dc1fa0720c7b06c3f89b00e # main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@0f0a7ce1787791ea4369fa98ef616e6b24c4b623 # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read

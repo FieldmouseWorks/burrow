@@ -292,7 +292,8 @@ in
 
     reviewers = mkOption {
       type = types.listOf githubAuthor;
-      default = [ ];
+      default = lib.optional (machineApp != null) machineApp.bot;
+      defaultText = lib.literalExpression "lib.optional (config.burrow.github.machineApp != null) config.burrow.github.machineApp.bot";
       description = ''
         App bot accounts whose statuses are landing decisions and whose reviews
         count as reviewer reviews, each matched by numeric id. Each must be a
