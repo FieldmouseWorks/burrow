@@ -88,8 +88,6 @@ fn reporters_fire_only_when_their_soft_step_fails() {
         ("gate", "builds", "builds"),
         ("docs", "builds", "builds"),
         ("docs", "builds-fallback", "builds-fallback"),
-        ("negative", "builds", "builds"),
-        ("negative", "builds-fallback", "builds-fallback"),
     ] {
         let job = &flow["jobs"][job_name];
         let reporter = steps(job)

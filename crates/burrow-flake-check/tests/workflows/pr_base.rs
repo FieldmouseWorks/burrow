@@ -181,7 +181,6 @@ fn inputs() -> Vec<(&'static str, V)> {
         ("inputs.legs", 1.into()),
         ("inputs.gate-reuse", false.into()),
         ("inputs.gate-reuse-lookup", "".into()),
-        ("inputs.negative-runner", "".into()),
         ("inputs.flaky", false.into()),
     ]
 }
@@ -233,9 +232,7 @@ fn group_of(c: &Value, leg: bool, r: &Run) -> String {
     value(text(&c["group"]), &c2).text()
 }
 
-const JOBS: [&str; 8] = [
-    "lane", "plan", "leg", "gate", "check", "docs", "commits", "negative",
-];
+const JOBS: [&str; 7] = ["lane", "plan", "leg", "gate", "check", "docs", "commits"];
 const TITLE: &[&str] = &["title"];
 const BODY: &[&str] = &["body"];
 const BASE: &[&str] = &["base"];
@@ -340,17 +337,6 @@ fn only_a_prs_newer_run_cancels() {
         distinct.dedup();
         assert_eq!(distinct.len(), others.len(), "{name}: {others:?}");
     }
-    // Where the negative runs is the negative's alone.
-    assert_ne!(
-        g(
-            "negative",
-            Run {
-                inputs: &[("negative-runner", "fresh-remi")],
-                ..PUSHED
-            }
-        ),
-        g("negative", PUSHED)
-    );
     let mut all: Vec<_> = JOBS.iter().map(|n| g(n, PUSHED)).collect();
     all.sort();
     all.dedup();
@@ -431,8 +417,6 @@ fn only_a_prs_newer_run_cancels() {
 /// Every input the workflow declares keys every job's group, so a new input
 /// can't be left out of one: two calls on one PR that differ only in it would
 /// otherwise cancel each other, and one of them never gives a result.
-/// `negative-runner` keys only the negative's (only_a_prs_newer_run_cancels
-/// holds it there), and `negative` none, as #1210 left it.
 #[test]
 fn every_input_keys_every_group() {
     let jobs = jobs();
@@ -443,9 +427,6 @@ fn every_input_keys_every_group() {
     let known = inputs();
     for (k, spec) in &declared {
         let k = text(k);
-        if k == "negative" {
-            continue;
-        }
         let (_, now) = known
             .iter()
             .find(|(n, _)| n.strip_prefix("inputs.") == Some(k))
@@ -469,9 +450,6 @@ fn every_input_keys_every_group() {
         let changed = Run { inputs, ..PUSHED };
         // reuse's group is its run's own, but a run's calls share it.
         for name in JOBS.iter().copied().chain(["reuse"]) {
-            if k == "negative-runner" && name != "negative" {
-                continue;
-            }
             assert_ne!(
                 group(&jobs, name, &changed),
                 group(&jobs, name, &PUSHED),

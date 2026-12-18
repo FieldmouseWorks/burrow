@@ -40,7 +40,7 @@ let
 
   # What conaryd reads (CONARY_GATE_REUSE_CONFIG; Conary's docs/gate-reuse.md,
   # "Running it"), which refuses a field it doesn't know. Whose attestations
-  # count is the train's own, from `env`: one fact, one home.
+  # count is the ledger's own, from `env`: one fact, one home.
   reuseConfig = pkgs.writeText "conary-gate-reuse.json" (builtins.toJSON reuse.settings);
 in
 {
@@ -50,7 +50,7 @@ in
       own answers, over HTTP on `listen`, whether CI already attested a pass
       of a gate on a push's tree, for burrow's flake-check.yml (its
       `gate-reuse` and `gate-reuse-lookup`). It runs as burrow.user, with
-      the ledger's GitHub tokens (as `writer` gets them) and the train's
+      the ledger's GitHub tokens (as `writer` gets them) and the ledger's
       signer workflow and fresh runners, and reaches the network; the
       socket's conaryd stays as it is. The package must have conaryd from
       FieldmouseWorks/Conary#380 or later
@@ -147,9 +147,19 @@ in
     };
 
     # For runners GitHub hosts. The lookup reads at most 64 KiB of a
-    # request, under nginx's own cap.
-    services.nginx.virtualHosts = lib.mkIf (reuse.path != null) {
-      ${reuse.host}.locations.${reuse.path}.proxyPass = "http://${reuse.listen}";
+    # request; enforce that cap and rate-limit per client IP at nginx so
+    # an internet flood cannot spend the machine App's GitHub quota.
+    services.nginx = lib.mkIf (reuse.path != null) {
+      commonHttpConfig = ''
+        limit_req_zone $binary_remote_addr zone=conary_gate_reuse:10m rate=10r/s;
+      '';
+      virtualHosts.${reuse.host}.locations.${reuse.path} = {
+        proxyPass = "http://${reuse.listen}";
+        extraConfig = ''
+          client_max_body_size 64k;
+          limit_req zone=conary_gate_reuse burst=20 nodelay;
+        '';
+      };
     };
 
     # Apart from the socket's conaryd, which keeps no network and no

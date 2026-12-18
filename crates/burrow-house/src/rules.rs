@@ -8,8 +8,8 @@ use regex::Regex;
 /// A rule a PR is held to, each a commit status of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
-    /// The title is `area: plain sentence`, the house commit style: the
-    /// steward squash-merges, so the title is the subject main gets.
+    /// The title is `area: plain sentence`, the house commit style: PRs
+    /// squash-merge onto main, so the title becomes main's commit subject.
     Title,
     /// A non-test code file's line limit is a backstop: pushing one across
     /// it or growing one already over it passes only by splitting it or
@@ -105,7 +105,7 @@ pub fn title_style(title: &str) -> Option<&'static str> {
 /// Renovate's branch prefix, its `branchPrefix`, which leaves Renovate at
 /// its default. Renovate takes every branch under it for its own: one it has
 /// no update for it calls abandoned, renaming its PR's title `... -
-/// abandoned`, a title the steward would squash onto main.
+/// abandoned`, a title that would be squashed onto main.
 pub const RENOVATE_PREFIX: &str = "renovate/";
 
 /// The mark every PR body Renovate writes ends with, on a line of its own.

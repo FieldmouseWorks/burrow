@@ -4,9 +4,9 @@
 # `heavy` (crates/burrow-heavy) is one machine-wide set of slots for heavy work (a
 # gate, a VM test, a replay, a large build), each with its share of the
 # threads for cargo and test runners to size themselves by. A repo's own
-# queue (the steward's proof slots, a repo's gate lock) decides which of its
-# jobs goes next; heavy decides whether the machine has room for it now,
-# and serves who waits for room in the order they came, HOST-update first.
+# queue (a repo's gate lock) decides which of its jobs goes next; heavy decides
+# whether the machine has room for it now, and serves who waits for room in
+# the order they came, HOST-update first.
 inputs:
 {
   config,

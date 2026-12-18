@@ -4,24 +4,23 @@
 //! Each started evaluation reserves its expected peak (learned from recent
 //! runs with a [`RESERVE`] floor), an unseen key is probed alone first, a
 //! local run in a heavy slot or self-hosted runner is capped at [`SHARED`]
-//! evaluations (its negative's check builds at [`SHARED_BUILDS`]), and below the watch floor the biggest non-eldest evaluation—or a lone
-//! evaluation on a shared host or alongside another active lease—is stopped
-//! before the host's OOM guard acts.
+//! evaluations, and below the watch floor the biggest non-eldest
+//! evaluation—or a lone evaluation on a shared host or alongside another
+//! active lease—is stopped before the host's OOM guard acts.
 use super::*;
 use crate::reserve::{RESERVE, machine_pool, read_rss_bytes, room_and_capacity_from, watch_floor};
 use std::ffi::OsStr;
 use std::time::Duration;
 
 mod batches;
+#[cfg(test)]
 mod guarded;
 mod parallel;
 mod watch;
 
 pub use batches::parallel_batches;
-pub use guarded::guarded_with_key;
 #[cfg(test)]
 pub(crate) use parallel::parallel_until_test;
-pub use parallel::{parallel, parallel_until, solo};
 pub use watch::Slot;
 
 /// Available memory and effective memory ceiling (min of `MemTotal` and any
@@ -48,12 +47,6 @@ fn room_and_capacity() -> Result<(i128, Option<i128>)> {
 
 fn room() -> Result<i128> {
     room_and_capacity().map(|(free, _)| free)
-}
-
-/// Effective memory ceiling (min of `MemTotal` and any finite cgroup limit)
-/// for this job, or `None` when unknown.
-pub(crate) fn capacity() -> Option<i128> {
-    room_and_capacity().ok().and_then(|(_, cap)| cap)
 }
 
 /// How often the watch reads the room left. An evaluation grows by tens of
@@ -107,20 +100,12 @@ impl Side {
             .map(|n| n - 1)
     }
 }
-#[cfg(test)]
-pub(crate) fn test_side(n: usize) -> Side {
-    Side::new(n)
-}
 /// How many evaluations a run that shares its machine has side by side at
 /// most, however much is free: one. Two of burrow's NixOS checks evaluated
 /// side by side hold 40G and more, past what a slot's share of the machine
 /// leaves, and the watch stopping one throws away all it had evaluated.
 const SHARED: usize = 1;
-/// How many of the negative's check builds a run that shares its machine
-/// has side by side at most ([`build_side`]). A build is the nix daemon's,
-/// not an evaluation of the run's own, and what a caught failure evaluates
-/// runs alone in its verify turn, so two builds side by side are never two
-/// evaluations.
+#[cfg(test)]
 const SHARED_BUILDS: usize = 2;
 /// Whether a run shares its machine: a run in a heavy slot (`HEAVY_SLOT`,
 /// which heavy sets for what it runs, a number or `all`) or a self-hosted
@@ -176,11 +161,6 @@ fn sized(free: Result<i128>, cores: usize, shared: Option<usize>) -> usize {
 /// than [`SHARED`].
 pub fn side() -> Side {
     sized_now(SHARED)
-}
-/// How many of the negative's check builds run side by side: as [`side`],
-/// but no more than [`SHARED_BUILDS`] on a machine it shares.
-pub fn build_side() -> Side {
-    sized_now(SHARED_BUILDS)
 }
 fn sized_now(shared_cap: usize) -> Side {
     let cores = string(cmd("nproc", &[]))

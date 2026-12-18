@@ -9,9 +9,8 @@
 //! the same places for the flake's checks. They run git, jq and nix, which
 //! `cargo test` here needs on PATH.
 //!
-//! One test target, all of it under `tests/`: the negative run knows a test
-//! by its path, and takes each module to the old code with the declaration
-//! that names it (gate/negative/layout.rs holds the crate to this).
+//! One test target, all of it under `tests/`: layout checks ensure test-only
+//! files stay apart from production modules (`gate/` and `test_executables`).
 
 mod attestation;
 mod baseline_docs;

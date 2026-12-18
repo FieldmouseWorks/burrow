@@ -1,6 +1,6 @@
 [package]
 name = "burrow-flake-check"
-description = "The shared CI gate, negative runner, gate-reuse lookup, flaky test quarantine CLI, and shared workflow tests"
+description = "The shared CI gate, gate-reuse lookup, flaky test quarantine CLI, and shared workflow tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

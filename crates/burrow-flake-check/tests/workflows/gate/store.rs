@@ -3,9 +3,6 @@
 //! - a leg substitutes a signed check from the store using `check`'s
 //!   `install-nix-action` `extra_nix_config`, without running its failing
 //!   builder and with no restore step;
-//! - the negative job substitutes a check's signed dependency from the store
-//!   using `negative`'s `install-nix-action` `extra_nix_config`, without
-//!   running its failing builder and with no restore step;
 //! - when the store is down (either skipped after `soft/builds` fails, or
 //!   unreachable / serving a corrupt NAR mid-run without global `fallback = true`),
 //!   a run drops only the build store and builds cold;
@@ -384,139 +381,12 @@ fn assert_leg_substitutes_from_store(
     );
 }
 
-/// Prepare a base+PR checkout where `checks.<system>.t` depends on
-/// `cached_expr` and fails on the base's code when run with the PR's test.
-fn prepare_negative_repo(rs: &RealStore, cached_expr: &str) -> (PathBuf, String) {
-    let system = &rs.system;
-    let origin = rs.s.join("neg-origin");
-    fs::create_dir_all(&origin).unwrap();
-    write(
-        &origin.join("flake.nix"),
-        &format!(
-            r#"{{
-  outputs = {{ self }}:
-    let
-      copy = path: builtins.path {{ inherit path; name = baseNameOf path; }};
-      dep = {cached_expr};
-    in {{
-      checks.{system}.t = derivation {{
-        name = "t";
-        system = "{system}";
-        builder = "/bin/sh";
-        args = [ "-c" "[ -f ${{dep}} ] && read -r a < ${{copy ./lib.txt}} && read -r b < ${{copy ./tests/want.txt}} && [ \"$a\" = \"$b\" ] && echo ok > $out" ];
-      }};
-    }};
-}}
-"#
-        ),
-    );
-    write(&origin.join("lib.txt"), "1\n");
-    write(&origin.join("tests/want.txt"), "1\n");
-    rs.s.git(&origin, &["init", "-q"]);
-    rs.s.git(&origin, &["add", "-A"]);
-    rs.s.git(&origin, &["commit", "-qm", "main"]);
-    let co = rs.s.join("neg-co");
-    rs.s.git(
-        rs.s.path(),
-        &[
-            "clone",
-            "-q",
-            origin.to_str().unwrap(),
-            co.to_str().unwrap(),
-        ],
-    );
-    rs.s.git(&origin, &["checkout", "-q", "-b", "pr"]);
-    write(&origin.join("lib.txt"), "2\n");
-    write(&origin.join("tests/want.txt"), "2\n");
-    rs.s.git(&origin, &["add", "-A"]);
-    rs.s.git(&origin, &["commit", "-qm", "pr"]);
-    let head = rs.s.git(&origin, &["rev-parse", "HEAD"]);
-    rs.s.git(
-        &co,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    rs.s.git(&co, &["checkout", "-q", "--detach", &head]);
-    (co, head)
-}
-
-/// The negative job substitutes `from-store` as a check dependency from the
-/// HTTP build store, with no restore step, while failing the PR's new test on
-/// the base's code.
-fn assert_negative_substitutes_from_store(
-    rs: &RealStore,
-    wf: &yaml_serde::Value,
-    url: &str,
-    cached_expr: &str,
-    cached_out: &str,
-) {
-    let (co, head) = prepare_negative_repo(rs, cached_expr);
-    rs.clear_store();
-    let neg_cfg = format!(
-        "{}\n{}",
-        rs.base_config(&rs.s.join("neg-state"), &rs.s.join("neg-log")),
-        extra_nix_config("negative", url, &rs.pk, "success")
-    );
-    let neg_temp = rs.s.mkdtemp();
-    let neg_job = &wf["jobs"]["negative"];
-    let paths = rs.s.bash(
-        script(step(neg_job, "paths")),
-        &co,
-        &[
-            ("NIX_CONFIG", &neg_cfg),
-            ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
-            ("XDG_CACHE_HOME", rs.s.join("neg-xdg").to_str().unwrap()),
-            ("RUNNER_TEMP", neg_temp.to_str().unwrap()),
-            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
-            ("BASE", "main"),
-            ("HEAD_SHA", &head),
-            ("SKIP", ""),
-            ("PATHS_ONLY", "true"),
-        ],
-    );
-    assert_eq!(paths.code, 0, "{}", paths.said());
-    assert!(paths.outputs.contains("needs=true"), "{}", paths.outputs);
-    let neg = rs.s.bash(
-        script(step(neg_job, "negative")),
-        &co,
-        &[
-            ("NIX_CONFIG", &neg_cfg),
-            ("NIX_STORE_DIR", rs.store.to_str().unwrap()),
-            ("XDG_CACHE_HOME", rs.s.join("neg-xdg").to_str().unwrap()),
-            ("RUNNER_TEMP", neg_temp.to_str().unwrap()),
-            ("TOOLS", repo_file(".github/flake-check").to_str().unwrap()),
-            ("BASE", "main"),
-            ("HEAD_SHA", &head),
-            ("SKIP", ""),
-            ("PATHS_ONLY", "false"),
-        ],
-    );
-    assert_eq!(
-        neg.code,
-        0,
-        "negative failed to substitute:\n{}",
-        neg.said()
-    );
-    let found: serde_json::Value =
-        serde_json::from_str(&read(&neg_temp.join("negative.json"))).unwrap();
-    assert_eq!(found["result"], "fail", "{found}");
-    assert!(
-        Path::new(cached_out).is_file(),
-        "dep wasn't substituted into negative store:\n{}",
-        neg.said()
-    );
-}
-
-/// Both a leg (`check`) and the negative (`negative`) substitute signed
-/// outputs from the HTTP build store using their job's `install-nix-action`
-/// `extra_nix_config`, with no restore step: the pre-populated derivation's
-/// builder exits 42 if ever executed, so passing proves substitution.
+/// A leg (`leg`) substitutes signed outputs from the HTTP build store using
+/// its `install-nix-action` `extra_nix_config`, with no restore step: the
+/// pre-populated derivation's builder exits 42 if ever executed, so passing
+/// proves substitution.
 #[test]
-fn a_leg_and_the_negative_substitute_from_the_store_with_no_restore_step() {
+fn a_leg_substitutes_from_the_store_with_no_restore_step() {
     let rs = RealStore::new();
     rs.stub_runner();
     let system = &rs.system;
@@ -532,7 +402,6 @@ fn a_leg_and_the_negative_substitute_from_the_store_with_no_restore_step() {
     let wf = workflow(".github/workflows/flake-check.yml");
 
     assert_leg_substitutes_from_store(&rs, &wf, &url, &cached_expr, &cached_out);
-    assert_negative_substitutes_from_store(&rs, &wf, &url, &cached_expr, &cached_out);
 }
 
 /// When the build store is unreachable—both when `soft/builds` fails and
@@ -1046,7 +915,7 @@ fn assert_runner_substituted(
 }
 
 /// Real Nix (no `nix` stub at all) substitutes `burrow-flake-check` from the
-/// HTTP build store through `.github/flake-check/run.sh` and `negative.sh`
+/// HTTP build store through `.github/flake-check/run.sh`
 /// using each job's `install-nix-action` `extra_nix_config`: the derivation's
 /// builder exits 42 if ever run, so passing proves store delivery without
 /// compiling or touching the caller's flake or ambient rustc.
@@ -1067,12 +936,10 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
 
     let wf_repo = rs.s.join("wf-repo");
     fs::create_dir_all(wf_repo.join(".github/flake-check")).unwrap();
-    for f in ["run.sh", "negative.sh"] {
-        burrow_test::copy_file(
-            repo_file(&format!(".github/flake-check/{f}")),
-            wf_repo.join(".github/flake-check").join(f),
-        );
-    }
+    burrow_test::copy_file(
+        repo_file(".github/flake-check/run.sh"),
+        wf_repo.join(".github/flake-check/run.sh"),
+    );
     write(
         &wf_repo.join("flake.nix"),
         &format!(
@@ -1114,11 +981,6 @@ fn run_sh_substitutes_burrow_flake_check_from_the_build_store() {
             "gate",
             "bash \"$TOOLS/run.sh\" join --plan /tmp/p.json",
             "store-delivered:join --plan /tmp/p.json",
-        ),
-        (
-            "negative",
-            "bash \"$TOOLS/negative.sh\"",
-            "store-delivered:negative",
         ),
     ] {
         assert_runner_substituted(&rs, &url, &runner_out, &caller, &tools, case);

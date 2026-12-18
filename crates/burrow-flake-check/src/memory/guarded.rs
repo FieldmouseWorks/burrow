@@ -1,21 +1,11 @@
-//! Single memory-heavy command execution under reservation admission and
+//! Test-only guarded single-command execution under reservation admission and
 //! runtime watch.
 use super::{Gauge, POLL, note};
-use crate::reserve::{Pool, RESERVE, machine_pool};
+use crate::reserve::{Pool, RESERVE};
 use crate::{Command, Output, Result, Stdio, err, io};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Run a single memory-heavy command under reservation admission and a runtime
-/// watch (`room() < floor` stops it), so a bulk evaluation never starves the
-/// machine before falling back. `key` isolates learned peaks per batch size
-/// (e.g. `whole-16`, `whole-8`, `whole-4`, `whole-2`).
-pub fn guarded_with_key(c: Command, what: &str, key: &str) -> Result<Output> {
-    let gauge = Gauge::machine();
-    let pool = machine_pool(key);
-    guarded_within_pool(&gauge, &pool, c, what)
-}
-#[cfg(test)]
 pub(super) fn guarded_within(gauge: &Gauge, c: Command, what: &str) -> Result<Output> {
     let pool = Pool::ephemeral("test:whole".into());
     guarded_within_pool(gauge, &pool, c, what)

@@ -1,53 +1,14 @@
-//! Concurrent (`parallel`, `parallel_until`) and standalone (`solo`)
-//! reservation-admitted execution under the memory watch.
+//! Reservation-admitted concurrent execution under the memory watch.
 use super::watch::Watch;
 use super::{Gauge, POLL, Side, Slot, note};
-use crate::reserve::{self, Admit, LeaseGuard, Pool, SplittableAdmit, machine_pool};
+use crate::reserve::{Admit, LeaseGuard, Pool, SplittableAdmit};
 #[cfg(test)]
 use crate::reserve::{FLOOR, RESERVE};
 use crate::{Result, err, io};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// All workers finish before results are consumed; logs are printed in plan
-/// order. Each worker reserves its expected peak in the machine-wide pool
-/// before starting; one the watch stopped runs again, alone, once the rest
-/// have.
-pub fn parallel<T: Sync, R: Send>(
-    items: &[T],
-    side: &Side,
-    f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Result<Vec<R>> {
-    let gauge = Gauge::machine();
-    let pool = machine_pool("apart");
-    within_with_pool(&gauge, &pool, items, side, reserve::max_wait(), f)
-}
-/// Like [`parallel`], but stops admitting or retrying remaining items once
-/// `stop` becomes `true`, and calls `ready` before admitting each new item
-/// (returning `false` stops claiming further items). Unstarted items return
-/// `None`.
-pub fn parallel_until<T: Sync, R: Send>(
-    items: &[T],
-    side: &Side,
-    stop: &std::sync::atomic::AtomicBool,
-    ready: impl Fn() -> bool + Sync,
-    f: impl Fn(&T, &Slot) -> R + Sync,
-) -> Result<Vec<Option<R>>> {
-    let gauge = Gauge::machine();
-    let pool = machine_pool("apart");
-    within_until_with(
-        &gauge,
-        Pools::Single(&pool),
-        items,
-        side,
-        stop,
-        &ready,
-        reserve::max_wait(),
-        &|_| None,
-        f,
-    )
-    .map(|(ran, _)| ran)
-}
+#[cfg(test)]
 pub(super) fn within_with_pool<T: Sync, R: Send>(
     gauge: &Gauge,
     pool: &Pool,
@@ -124,12 +85,14 @@ pub(super) fn within<T: Sync, R: Send>(
 }
 #[derive(Clone, Copy)]
 pub(super) enum Pools<'a> {
+    #[cfg(test)]
     Single(&'a Pool),
     PerItem(&'a [Pool]),
 }
 impl Pools<'_> {
     fn get(&self, i: usize) -> &Pool {
         match self {
+            #[cfg(test)]
             Self::Single(p) => p,
             Self::PerItem(ps) => &ps[i],
         }
@@ -384,13 +347,7 @@ fn retry_stopped<T: Sync, R: Send>(
     }
     Ok(())
 }
-/// Runs a single standalone evaluation under a machine-wide reservation
-/// lease and runtime memory watch, recording its peak on normal completion.
-pub fn solo<R>(f: impl FnOnce(&Slot) -> Result<R>) -> Result<R> {
-    let gauge = Gauge::machine();
-    let pool = machine_pool("apart");
-    solo_with_pool(&gauge, &pool, reserve::max_wait(), f)
-}
+#[cfg(test)]
 pub(super) fn solo_with_pool<R>(
     gauge: &Gauge,
     pool: &Pool,

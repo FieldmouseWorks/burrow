@@ -98,7 +98,7 @@ fn judge(rule: Rule, pr: &Seen, diff: &Diff, event: &Event) -> Verdict {
                 passed: false,
                 why: format!("the title isn't 'area: plain sentence': {what}"),
                 error: Some(format!(
-                    "::error title=PR title::This PR's title isn't in the house style: {what}. The steward squash-merges, so the title is the subject main gets, and the house rules want it as 'area: plain sentence', the area being the module, directory or tool the change is about. Lowercase after the colon, no trailing period, no feat:/fix: types. Editing the title runs this again."
+                    "::error title=PR title::This PR's title isn't in the house style: {what}. PRs squash-merge onto main, so the title becomes main's commit subject, and the house rules want it as 'area: plain sentence', the area being the module, directory or tool the change is about. Lowercase after the colon, no trailing period, no feat:/fix: types. Editing the title runs this again."
                 )),
             },
         },
@@ -115,7 +115,7 @@ fn judge(rule: Rule, pr: &Seen, diff: &Diff, event: &Event) -> Verdict {
                         rules::RENOVATE_PREFIX
                     ),
                     error: Some(format!(
-                        "::error title=Renovate's branch::This PR's head branch is under '{prefix}', Renovate's branch prefix, but Renovate didn't open it. Renovate takes every branch under '{prefix}' as its own: it renames the PR's title '... - abandoned', which the steward would squash onto main, and may rebase over the branch or close the PR. Push the work to a branch outside '{prefix}' (git push origin HEAD:refs/heads/AREA/TOPIC), open the PR from there and close this one.",
+                        "::error title=Renovate's branch::This PR's head branch is under '{prefix}', Renovate's branch prefix, but Renovate didn't open it. Renovate takes every branch under '{prefix}' as its own: it renames the PR's title '... - abandoned', which would be squashed onto main, and may rebase over the branch or close the PR. Push the work to a branch outside '{prefix}' (git push origin HEAD:refs/heads/AREA/TOPIC), open the PR from there and close this one.",
                         prefix = rules::RENOVATE_PREFIX
                     )),
                 }
