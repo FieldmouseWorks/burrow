@@ -1,0 +1,122 @@
+{
+  "conary": "note v1",
+  "change": "530b26krfrke32zn0f15z7m02y",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "burrow"
+  },
+  "pr": 2037,
+  "url": "https://github.com/fieldmouseworks/burrow/pull/2037",
+  "summary": "flake-check: judge a negative on a failing base by libtest's own failures",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "8bae40a3791216290124259e8b40dbd90b96e0a8b1c272641adc273e2ad39912",
+    "before": "4ac883c78c03276d11cf5005a060a4f7d9ad97ca",
+    "after": "eb0c385b05bf81f2262ca59716d759802284f1cc",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797471825000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "train / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223968/job/149604503775"
+    },
+    {
+      "kind": "ci",
+      "check": "train / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223968/job/149604503749"
+    },
+    {
+      "kind": "ci",
+      "check": "train-route",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223968/job/149604442158"
+    },
+    {
+      "kind": "ci",
+      "check": "train / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223968/job/149604503650"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223913/job/149604439544"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809/job/149604438617"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2037)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223809"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/48673223913/job/149604778584"
+    }
+  ]
+}
