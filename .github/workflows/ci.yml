@@ -12,7 +12,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cargo: ${{ steps.filter.outputs.cargo }}
+      nix: ${{ steps.filter.outputs.nix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "nix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
+            echo "Could not determine changed files; running both jobs."
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "nix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo=false
+          nix=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              docs/CANON.md)
+                # burrow-house tests read docs/CANON.md.
+                cargo=true
+                ;;
+              *.md|docs/*|.github/workflows/house.yml|.github/actions/house/*)
+                ;;
+              house/*)
+                cargo=true
+                ;;
+              *)
+                cargo=true
+                nix=true
+                ;;
+            esac
+          done <<< "$files"
+          echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
+          echo "nix=$nix" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          echo "$files"
+          echo "Selected: cargo=$cargo nix=$nix"
+
   cargo:
+    needs: changes
+    if: needs.changes.outputs.cargo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -35,16 +88,24 @@ jobs:
         run: cargo test --workspace --locked
 
   nix:
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v31
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
-          extra_nix_config: |
+          determinate: false
+          extra-conf: |
             extra-substituters = https://cache.nixos.org
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          use-gha-cache: true
+          diagnostic-endpoint: ""
       - name: Check Nix formatting
         run: nix fmt -- --fail-on-change
       - name: Build checks
