@@ -5,8 +5,8 @@
 //! `house/RULE (#N)`:
 //!
 //!   - title: the PR's title is `area: plain sentence`, the house commit
-//!     style. The steward squash-merges, so the title is the subject main
-//!     gets.
+//!     style. PRs squash-merge onto main, so the title becomes main's commit
+//!     subject.
 //!   - file-size: a non-test code file's line limit is a backstop, not the
 //!     measure (test files and Rust inline `#[cfg(test)]` blocks don't count).
 //!     A PR that pushes a file across the limit or grows a file already over

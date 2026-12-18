@@ -1,7 +1,7 @@
 //! Every job of the shared gate's workflow has a limit of its own, and one
-//! that runs the gate or the negative leaves its run room to stop itself
-//! first (#1488). A job with none takes GitHub's six hours, and one still
-//! going holds its run's failed jobs from being run again.
+//! that runs the gate leaves its run room to stop itself first (#1488). A job
+//! with none takes GitHub's six hours, and one still going holds its run's
+//! failed jobs from being run again.
 use crate::harness::{read, repo_file, steps, workflow};
 use yaml_serde::Value;
 
@@ -43,7 +43,6 @@ fn unbounded(workflow: &Value, run: u64) -> Vec<String> {
                 r.contains("$TOOLS/run.sh\" plan")
                     || r.contains("$TOOLS/run.sh\" leg")
                     || r.contains("$TOOLS/run.sh\" run")
-                    || r.contains("$TOOLS/negative.sh")
             })
         });
         let others: u64 = steps(body)

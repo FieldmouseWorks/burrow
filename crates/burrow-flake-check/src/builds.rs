@@ -264,7 +264,7 @@ impl FailureScan {
     }
 
     pub(crate) fn feed_line(&mut self, raw: &str) {
-        let clean = crate::negative::classify::plain(raw);
+        let clean = plain(raw);
         let line = clean.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
         // Never treat builder output excerpts (`       > ...`) as Nix diagnostics.
@@ -494,6 +494,24 @@ where
         }
         return Ok(false);
     }
+}
+
+/// Strip ANSI escape sequences from Nix diagnostic lines.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub(crate) mod flags;

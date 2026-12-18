@@ -145,7 +145,7 @@ fn nix_config_lines(job: &Value, c: &Ctx) -> Vec<String> {
         .collect()
 }
 
-/// Every job that installs Nix (`reuse`, `check`, `docs`, `negative`)
+/// Every job that installs Nix (`reuse`, `plan`, `leg`, `gate`, `docs`)
 /// probes the store before Nix starts and configures it as a substituter
 /// with its public key (never global `fallback = true`, which would turn a
 /// transient `cache.nixos.org` timeout into a nixpkgs bootstrap from
@@ -168,10 +168,7 @@ fn every_job_that_installs_nix_substitutes_from_the_store_with_no_restore_step()
         })
         .map(|(name, _)| text(name))
         .collect();
-    assert_eq!(
-        nix_jobs,
-        ["reuse", "plan", "leg", "gate", "docs", "negative"]
-    );
+    assert_eq!(nix_jobs, ["reuse", "plan", "leg", "gate", "docs"]);
 
     for name in nix_jobs {
         let job = &wf["jobs"][name];
@@ -229,20 +226,18 @@ fn every_job_that_installs_nix_substitutes_from_the_store_with_no_restore_step()
     }
 }
 
-/// A PR from a fork substitutes from the public store (both a leg and the
-/// negative) and writes nothing; a same-repo PR, default-branch push, or
-/// train candidate uploads after its gate ran (passed or failed) on a
-/// runner whose store is its own, never when cancelled or on a self-hosted
-/// runner.
+/// A PR from a fork substitutes from the public store and writes nothing;
+/// a same-repo PR, default-branch push, or train candidate uploads after its
+/// gate ran (passed or failed) on a runner whose store is its own, never when
+/// cancelled or on a self-hosted runner.
 #[test]
 fn a_pr_from_a_fork_substitutes_too_and_writes_nothing() {
     let wf = wf();
     let plan = &wf["jobs"]["plan"];
     let leg = &wf["jobs"]["leg"];
-    let negative = &wf["jobs"]["negative"];
 
     for head in [Some("someone/repo"), None] {
-        for (name, job) in [("plan", plan), ("leg", leg), ("negative", negative)] {
+        for (name, job) in [("plan", plan), ("leg", leg)] {
             let mut c = ctx_for(job, "pull_request", PR, head, true, URL, KEY);
             let did = ran(job, &c, &BTreeMap::new());
             assert!(
@@ -639,7 +634,7 @@ fn the_store_down_raises_degraded_builds_and_omits_the_substituter() {
     // When `builds` fails, every Nix-installing job runs `degraded/builds`
     // and omits the dead store from `extra_nix_config`.
     let failed = BTreeMap::from([("builds", "failure")]);
-    for name in ["reuse", "plan", "leg", "gate", "docs", "negative"] {
+    for name in ["reuse", "plan", "leg", "gate", "docs"] {
         let job = &wf["jobs"][name];
         let mut c = ctx_for(job, "pull_request", PR, Some("owner/repo"), true, URL, KEY);
         let did = ran(job, &c, &failed);
@@ -969,14 +964,11 @@ fn mid_run_substituter_fallback_raises_degraded_builds_fallback() {
     assert_builds_fallback_passes(&s, fallback, &log);
     assert_builds_fallback_fails(&s, fallback, &log);
 
-    // Runs in plan, leg, docs, and negative only when soft/builds succeeded
+    // Runs in plan, leg, and docs only when soft/builds succeeded
     // and the work step ran; degraded/builds-fallback runs on failure.
-    for name in ["plan", "leg", "docs", "negative"] {
+    for name in ["plan", "leg", "docs"] {
         let job = &wf["jobs"][name];
-        let mut c = ctx_for(job, "pull_request", PR, Some("owner/repo"), true, URL, KEY);
-        if name == "negative" {
-            c.insert("steps.paths.outputs.needs".into(), "true".into());
-        }
+        let c = ctx_for(job, "pull_request", PR, Some("owner/repo"), true, URL, KEY);
         let did = ran(job, &c, &BTreeMap::from([("builds-fallback", "failure")]));
         assert!(
             did.iter().any(|l| l == "builds-fallback"),
@@ -1219,7 +1211,7 @@ fn bootstrap_and_docs_retry_upstream_through_full_backoff_window() {
 #[test]
 fn install_nix_pins_release_url_and_sha256() {
     let wf = wf();
-    for name in ["reuse", "plan", "leg", "gate", "docs", "negative"] {
+    for name in ["reuse", "plan", "leg", "gate", "docs"] {
         let install = steps(&wf["jobs"][name])
             .iter()
             .find(|s| {

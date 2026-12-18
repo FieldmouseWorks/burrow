@@ -130,7 +130,7 @@ A degradation indicates reduced CI service (e.g., cache miss or upload fallback)
 Shared repository standards enforced across FieldmouseWorks repos live in [house-style.md#the-repo-baseline](house-style.md#the-repo-baseline):
 
 - `house/` blocks in `AGENTS.md` and commit/PR checks via `.github/workflows/house.yml`.
-- Shared flake gate (`.github/workflows/flake.yml` + `flake-retarget.yml` calling `flake-check.yml`) with verified commits (`commits`) and new-test failure validation (`negative`).
+- Shared flake gate (`.github/workflows/flake.yml` + `flake-retarget.yml` calling `flake-check.yml`) with verified commits (`commits`).
 - Path-scoped CodeQL scanning (`.github/workflows/code-scanning.yml` calling `codeql.yml`).
 
 ### Working rules

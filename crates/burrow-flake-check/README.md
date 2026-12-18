@@ -1,10 +1,10 @@
 # Shared flake runner
 
 `burrow-flake-check` (`plan`, `shared`, `leg`, `join`, `run`, `summary`,
-`predicate`, `reuse`, and `negative`) owns the shared workflow's evaluation,
-build scheduling, checkout snapshots, result assembly, and negative
-classification. The workflow's `.github/flake-check/*.sh` files only bootstrap
-it. `plan.rs` owns the Nix expression used to plan and evaluate outputs.
+`predicate`, and `reuse`) owns the shared workflow's evaluation,
+build scheduling, checkout snapshots, and result assembly. The workflow's
+`.github/flake-check/*.sh` files only bootstrap it. `plan.rs` owns the
+Nix expression used to plan and evaluate outputs.
 
 The runner uses `serde` and `serde_json` for JSON and `ureq` to read a build
 store's metadata over HTTP (one agent, whose connections every file shares),
@@ -26,22 +26,7 @@ it's short and, should it run out, stops the biggest but the eldest, to
 evaluate again alone once the rest have (#1484), or to split if it's a
 batch, and runs one fewer side by side for the rest of the run. On a shared
 machine, a batch there's no room for, with nothing else reserved to finish
-and make room, is split at once rather than waited for. The negative
-compares every check's
-derivation in its two trees from one evaluation of each tree, one tree after
-the other (`src/whole.rs`, #1687): a check whose own evaluation throws, or
-every check where that evaluation fails as a whole, is evaluated apart as
-above. A batch of that evaluation that runs short of memory is split in
-two, and the negative tree is evaluated in the batches the base's ended in,
-rather than running short again where the base did (#1730). To tell which
-new tests a check with no `testFiles` reads, it's evaluated in the tree
-without each one, the checks of each such tree in batches as the planner's
-outputs are (`src/coverage.rs`).
-A negative evaluation
-failure must repeat in a private local store without substituters, with the comparison tree evaluating afterwards.
-That store gets each input that can be fetched, one by one, so an unrelated
-host's outage can't decide the PR (#1212); a second try that reaches for an
-input it wasn't given can't tell.
+and make room, is split at once rather than waited for.
 
 ## Delivery and caller cost
 
@@ -63,17 +48,15 @@ fetches the same workflow commit and runs the same `run.sh`.
 
 When the build store (`BURROW_BUILDS_URL`, `BURROW_BUILDS_PUBLIC_KEY`) is
 configured, `install-nix-action` adds it as a substituter before `run.sh`
-runs in `reuse`, `plan`, `leg`, `gate`, and `negative`, so Nix substitutes
+runs in `reuse`, `plan`, `leg`, `gate`, and `docs`, so Nix substitutes
 `burrow-flake-check` directly from the store whenever that derivation is
 cached (and `plan`'s and `leg`'s `builds-write` steps upload what they built
 after a cold build). On self-hosted NixOS runners (`install-nix: false`), Nix
-reuses the machine's own store. Both gate and paths-only negative runs require
-Nix: the negative job installs it before its path filter, configured with the
-build store when set.
+reuses the machine's own store.
 
 The behavioral tests live in `tests/workflows/gate`: they run the workflow's
-own steps with real git and Nix evaluation, including store substitution, the private-store retry,
-base failures, fetches, signals, VM slots, memory limits and test coverage.
+own steps with real git and Nix evaluation, including store substitution,
+signals, VM slots, and memory limits.
 
 ## The build store
 
@@ -104,49 +87,23 @@ verifier can refuse a pass built from somewhere else.
 
 ## A build that stops making progress
 
-The gate and negative runs give every build Nix's `max-silent-time` of an
-hour (`SILENT_SECONDS` in `src/main.rs`), after the caller's own
-`NIX_CONFIG`: a build that prints nothing for that long is killed and the
-leg fails, rather than hold its runner until the run's own limit runs out.
-The other builds go on (`--keep-going`), and a push's leg keeps what they
-built. The longest quiet stretch in a burrow build that went on to pass was
-14 to 16 minutes (codex linking, on a hosted runner).
+The gate gives every build Nix's `max-silent-time` of an hour (`SILENT_SECONDS`
+in `src/main.rs`), after the caller's own `NIX_CONFIG`: a build that prints
+nothing for that long is killed and the leg fails, rather than hold its
+runner until the run's own limit runs out. The other builds go on
+(`--keep-going`), and a push's leg keeps what they built. The longest quiet
+stretch in a burrow build that went on to pass was 14 to 16 minutes (codex
+linking, on a hosted runner).
 
 A run, its evaluations and builds together, has a limit of its own
 (`RUN_SECONDS` in `src/main.rs`, which says why that figure): past it
 `timeout` stops the worker and everything it started, and the run can't
-tell, saying so: a gate signs `error` with why, and a
-negative leaves no result to attest. Each job of flake-check.yml has a
-`timeout-minutes` of its own: one that runs the gate or the negative gets
-its run's limit, the limits of its other steps and half an hour more, which
-`tests/workflows/timeouts.rs` holds it to (#1488). A job with none
-took GitHub's six hours, and one still going holds every failed job of
-its run from being run again.
-
-The negative builds each check it judges on its own, once what the check is
-built from has built under that hour, with Nix's shorter `timeout`
-(`CHECK_SECONDS` in `src/negative.rs`, which says why that figure), and keeps its
-log to say why it failed: no check is built a second time. While a failure
-is checked on the base, the other builds start no next step, and once the
-base is caught the builds still running are stopped, with all they
-started: nothing they find could change what the run says (#1730). A check that
-timed out there, where every build its log started was its own, is the new
-tests catching the base when the same check passes on the base and on the
-PR's head: a test that a wait ends waits forever on the code with that
-bug. Anything else about a timeout can't tell (#1212).
-
-A failure counts only where the same check passes on the base: otherwise the
-base's own failure could be the one seen. On a red default branch every PR's
-base fails, so a fix carrying tests could never get a negative, and nothing
-could land the fix (Conary's red `main` at `e54c5ca5`). There the run reads
-libtest's log (`src/red_base.rs`): the negative tree is the base with the
-PR's test files, so a test failing there, in a test binary whose run on the
-base ended with its own `test result: ok`, failed on the new tests, and the run says
-which. A binary the base failed in can't tell: its failure runs in the same
-process and can fail a neighbour (a poisoned lock, a file left behind). Nor
-can a binary the base's run never finished (a doctest section's summary
-after it isn't its own), a timeout, or a log libtest
-didn't write.
+tell, saying `error` with why. Each job of flake-check.yml has a
+`timeout-minutes` of its own: one that runs the gate gets its run's limit,
+the limits of its other steps and half an hour more, which
+`tests/workflows/timeouts.rs` holds it to (#1488). A job with none took
+GitHub's six hours, and one still going holds every failed job of its run
+from being run again.
 
 ## A check that flakes
 
@@ -162,62 +119,13 @@ first try's `nix log`, and counts as a pass; that pass is what the leg
 signs, its log holding both tries. A check that fails again, is named in
 `FLAKY_EXPIRED`, has a name the flaky tool refuses, or failed because a
 derivation it needs did (a build that broke, not a test), fails the gate
-as before. The planner (`cold`) and the negative run give no second try.
+as before; the planner (`cold`) gives no second try.
 
 The workflow's `flaky` input (off by default) runs the flaky action's
 `start` step before each leg's gate and its `file` step after, from the
 workflow's own commit, so the caller grants `issues: write`. A leg whose
 report can't be filed fails, and a pass it signs is then an `error`
 ("A gate that breaks"). A gate-reuse hit runs neither: it builds nothing.
-
-## A failure the negative tree made
-
-The negative tree is the base's code with the head's version of each test
-file the PR changes, deletions included, so it can take away a file the old
-code names: a moved test module's, and then nothing that declares it
-formats, compiles or evaluates, whatever its tests assert (#1418). A check
-that fails there, built or evaluated, is caught only where the new tests
-are what fail it (`src/removal.rs`):
-
-- With no test file deleted, or where the removal alone doesn't break the
-  check, the failure is the new tests', as judged above. Not compiling for
-  want of what the change adds is one. The removal alone is the base with
-  those files taken away and, where the PR replaced one, its old content in
-  what replaced it. A check only the new tests define has no control
-  there: the removal alone breaks it unless its derivation is the same with
-  every deleted file put back (a file or directory that took one's place
-  gone to make room), which says it reads none of them (#1434).
-- Where the removal breaks it by itself, it counts only if it fails, judged
-  the same way, with them put back beside the new tests.
-- Where it doesn't, the tree made the failure: it can't tell, so nothing is
-  signed unless another check catches the base. Where the removal breaks
-  the checks' names, each check is judged on the tree with them put back,
-  and only a catch is signed.
-
-A file the PR replaced is one that became a directory, or took a Rust
-module's or target's other spelling (`x.rs`, `x/mod.rs`, `x/main.rs`). Its
-paths don't say whether old code finds the replacement (`mod x;` does,
-`#[path]` doesn't) or whether the two clash (they do for `mod x;`), so a
-control does: the base with the files at the paths of the tree to judge by,
-and only old content in them. The replaced file stays away where that
-passes; else it goes back beside its replacement where that does (a
-directory's can't). Where neither does, a failure can't be told from the
-file's absence or the clash, so it can't tell. A file in a directory the PR
-made a file of its name can't go back beside it either. Every tree takes the
-deleted files away before it adds any, so that one's in the other's way in
-none.
-
-These trees are only to judge by: the one signed is the negative tree.
-They're built only for a check that failed, until one is caught, and never
-for one that isn't built here (build-skip).
-
-Three limits. A test changed in a file that moved out of the old code's
-reach isn't run by it, so it can't be the catch. A replaced file whose old
-content doesn't work from its new path (a relative `include_str!`, say)
-can't be shown to be found there, so it can't tell. And other copies that
-clash side by side (a Go test helper's in one package, two pytest modules
-of one name) aren't told apart from a failing test, where the removal
-breaks the check as well.
 
 ## A gate that breaks
 
@@ -249,8 +157,7 @@ it broke.
   or the daemon out of disk, while the gate could still write) is still
   `fail`: their log says which, and the gate doesn't read their words for it.
 
-The negative has no `error`: one whose log couldn't be written leaves
-nothing to attest, as when it can't tell.
+The gate only emits `fail` or `error` as described above.
 
 ## Reusing an attested pass
 

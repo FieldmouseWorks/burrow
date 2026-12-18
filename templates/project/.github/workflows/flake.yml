@@ -18,11 +18,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@5e0baa25755c0a777dc1fa0720c7b06c3f89b00e # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read
       id-token: write
       attestations: write
-    # On a self-hosted NixOS runner (a private repo out of hosted minutes):
+    # On a self-hosted NixOS runner (a private repo out of hosted minutes),
+    # guard with a fail-closed `refused` job and
+    # `github.event.pull_request.head.repo.full_name == github.repository`:
     # with: { runner: remi, install-nix: false }

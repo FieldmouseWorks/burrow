@@ -4,8 +4,7 @@
 # job skips. That's why this is a file of its own: in flake.yml the skipped run
 # would become that workflow's latest, and a ruleset requiring `check / check`
 # would stop counting the push's. It keeps flake.yml's name (the shared
-# workflow's concurrency group takes the two as one workflow, as autoland does by
-# these files' names), and its
+# workflow's concurrency group takes the two as one workflow), and its
 # call matches flake.yml's (crates/burrow-flake-check/tests/workflows/lane.rs).
 name: flake
 on:
@@ -23,7 +22,7 @@ concurrency:
 jobs:
   check:
     if: github.event.changes.base
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@5e0baa25755c0a777dc1fa0720c7b06c3f89b00e # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read

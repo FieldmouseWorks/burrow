@@ -59,7 +59,8 @@ let
     "off, there's no lookup" =
       !(has off "conary-gate-reuse.service")
       && !(has off "conary-gate-reuse.path")
-      && !(off.services.nginx.virtualHosts ? "example.org");
+      && !(off.services.nginx.virtualHosts ? "example.org")
+      && !(lib.hasInfix "conary_gate_reuse" off.services.nginx.commonHttpConfig);
     "the socket's conaryd is the same with it on" =
       unit off "conaryd.service" == unit hosted "conaryd.service";
     "on, it's a unit of its own" =
@@ -73,6 +74,14 @@ let
       hosted.services.nginx.virtualHosts."example.org".locations."/conary/gate-reuse".proxyPass
       == "http://127.0.0.1:8091"
       && hosted.burrow.ledger.gateReuse.url == "https://example.org/conary/gate-reuse";
+    "nginx caps gate-reuse body size and rate-limits by client IP" =
+      lib.hasInfix "limit_req_zone $binary_remote_addr zone=conary_gate_reuse:10m rate=10r/s;" hosted.services.nginx.commonHttpConfig
+      &&
+        lib.hasInfix "client_max_body_size 64k;"
+          hosted.services.nginx.virtualHosts."example.org".locations."/conary/gate-reuse".extraConfig
+      &&
+        lib.hasInfix "limit_req zone=conary_gate_reuse burst=20 nodelay;"
+          hosted.services.nginx.virtualHosts."example.org".locations."/conary/gate-reuse".extraConfig;
     "gate-reuse gets its own 0700 index dir and ReadWritePaths under ProtectSystem=strict" =
       let
         d = hosted.systemd.tmpfiles.settings.burrow."/var/cache/conary/gate-reuse".d;

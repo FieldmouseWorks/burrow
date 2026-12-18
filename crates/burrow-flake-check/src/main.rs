@@ -1,4 +1,4 @@
-//! The shared gate and negative runner, and gate-reuse's lookup. Delivered
+//! The shared gate runner and gate-reuse's lookup. Delivered
 //! from the Nix store at the workflow's pinned commit.
 mod attest;
 mod build;
@@ -10,7 +10,6 @@ mod join;
 mod join_cli;
 mod leg;
 mod memory;
-mod negative;
 mod plan;
 mod planner;
 mod reserve;
@@ -180,6 +179,7 @@ fn tee_with(
 /// process it started are stopped (`timeout` signals its whole process
 /// group, and kills it a minute later if it's still there), and that's the
 /// error, so a run that ran out never reads as one that said how it ended.
+#[cfg(test)]
 fn watch(c: Command, limit: u32, log: &mut dyn Write, out: &mut dyn Write) -> Result<Ended> {
     watch_duration(
         c,
@@ -245,12 +245,6 @@ fn derivations_map(json: &[u8]) -> Result<serde_json::Map<String, serde_json::Va
         .ok_or_else(|| err("derivations is not a JSON object"))?;
     Ok(map.clone())
 }
-fn nix_string(v: &str) -> String {
-    // JSON is a Nix string too, after escaping interpolation's dollar.
-    serde_json::to_string(v)
-        .expect("string serializes to JSON")
-        .replace('$', "\\$")
-}
 /// A build that prints nothing for this long has stopped making progress:
 /// nix kills it (its `max-silent-time`) and the gate fails, rather than hold
 /// its runner until the run's own limit ([`RUN_SECONDS`]) runs out (#1102). The rest of the
@@ -258,19 +252,19 @@ fn nix_string(v: &str) -> String {
 /// built. burrow's longest quiet stretch in a build that went on to pass
 /// was 14 to 16 minutes, codex linking on a hosted runner.
 const SILENT_SECONDS: u32 = 60 * 60;
-/// How long a gate or negative run may take, its evaluations and builds
-/// together: past it the worker and everything it started are stopped, and
-/// the run can't tell (a gate's `error`, a negative with no result), with
-/// why said, rather than hold its runner until the job is cut off with
-/// nothing said (#1488). Every build is bounded on its own, but a run is
-/// many of them, one after another, and its evaluations are bounded by
-/// nothing else. The longest jobs that passed, in 40 to 200 of each caller's
-/// (2026-11-23): a negative 112 minutes and a leg 87, burrow's on hosted
-/// runners, and remi's fresh check 99; every other caller's 30 at most. So
-/// this is the longest with room for a slower runner, and for a wait for a
-/// heavy slot, which counts against it as the job's own did. flake-check.yml's
-/// jobs each give their run this and what their other steps take
-/// (burrow-flake-check's workflows `timeouts` test holds them to it).
+/// How long a gate run may take, its evaluations and builds together:
+/// past it the worker and everything it started are stopped, and the run
+/// can't tell (a gate's `error`), with why said, rather than hold its
+/// runner until the job is cut off with nothing said (#1488). Every build
+/// is bounded on its own, but a run is many of them, one after another,
+/// and its evaluations are bounded by nothing else. The longest jobs that
+/// passed, in 40 to 200 of each caller's (2026-11-23): a leg 87 minutes,
+/// burrow's on hosted runners, and remi's fresh check 99; every other
+/// caller's 30 at most. So this is the longest with room for a slower
+/// runner, and for a wait for a heavy slot, which counts against it as the
+/// job's own did. flake-check.yml's jobs each give their run this and what
+/// their other steps take (burrow-flake-check's workflows `timeouts` test
+/// holds them to it).
 const RUN_SECONDS: u32 = 180 * 60;
 fn lines(v: &str) -> Vec<String> {
     v.lines().map(str::to_owned).collect()
@@ -330,6 +324,7 @@ fn system() -> Result<String> {
 /// The nix config every build the worker starts reads: a caller's first,
 /// then a build's silence limit, and, in a run that may write the build
 /// store, what keeps a flake's own config out of it (builds.rs).
+#[cfg(test)]
 fn worker_config(caller: &str, writes: bool) -> String {
     let mut c = format!("{caller}\nmax-silent-time = {SILENT_SECONDS}");
     if writes {
@@ -376,8 +371,10 @@ fn run_worker(args: &[String]) -> i32 {
     }
     builds::announce_bootstrap_drop();
     let result = match kind {
-        Some("negative") => negative::negative(),
-        _ => Err(err("expected negative, leg, or shared")),
+        Some(other) => Err(err(format!(
+            "unexpected worker mode {other}, expected leg or shared"
+        ))),
+        None => Err(err("expected leg or shared")),
     };
     match result {
         Ok(true) => 0,
@@ -424,36 +421,8 @@ fn main() {
     if mode == "--worker" {
         std::process::exit(run_worker(&rest));
     }
-    if mode != "negative" {
-        eprintln!("expected negative, reuse, plan, shared, leg, join, run, summary, or predicate");
-        std::process::exit(1);
-    }
-    let watched = (|| -> Result<Ended> {
-        let path = temp().join("negative.log");
-        let mut log = fs::File::create(&path)
-            .map_err(|e| err(format!("couldn't create {}: {e}", path.display())))?;
-        let mut c = merged(s(&env::current_exe()?), &["--worker", "negative"]);
-        // Every build the worker starts, its own and the nix and heavy
-        // processes it runs, reads this; a caller's settings come first.
-        c.env(
-            "NIX_CONFIG",
-            worker_config(&var("NIX_CONFIG"), builds::writes()),
-        );
-        watch(c, RUN_SECONDS, &mut log, &mut io::stdout())
-    })();
-    match watched {
-        Ok(ended) => std::process::exit(ended.code),
-        Err(e) => {
-            // What it found has no whole log to be signed over: it can't tell.
-            let _ = fs::remove_file(temp().join("negative.json"));
-            let _ = writeln!(
-                io::stdout(),
-                "::error title=The negative run couldn't tell::{}",
-                e.to_string().replace('%', "%25")
-            );
-            std::process::exit(1);
-        }
-    }
+    eprintln!("expected reuse, plan, shared, leg, join, run, summary, or predicate");
+    std::process::exit(1);
 }
 #[cfg(test)]
 mod tests {
