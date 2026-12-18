@@ -95,12 +95,6 @@ let
           package = cnStandIn;
           owners = [ "sam" ];
           anchorRepo = "sam/homelab";
-          reviewers = [
-            {
-              login = "sams-steward[bot]";
-              id = 123457;
-            }
-          ];
           sessionLinks = [ "sam/homelab" ];
           daemon = true;
         };
@@ -116,12 +110,6 @@ let
           enable = true;
           package = cnStandIn;
           anchorRepo = "sam/homelab";
-          reviewers = [
-            {
-              login = "sams-steward[bot]";
-              id = 123457;
-            }
-          ];
         };
         burrow.github = {
           machinery = "workers";

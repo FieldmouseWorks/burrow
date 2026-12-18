@@ -36,6 +36,7 @@ let
     echo "$CONARY_REVIEWERS" >/tmp/cn-reviewers
     echo "$CONARY_REVIEW_AUTHORS" >/tmp/cn-review-authors
     echo "$CONARY_REVIEW_ADAPTER" >/tmp/cn-review-adapter
+    echo "$CONARY_OWN_CONTEXTS" >/tmp/cn-own-contexts
     echo "''${CONARY_CACHE_DIR:-none} ''${CONARY_INDEX_DIR:-none}" >/tmp/cn-cache
     echo "''${GH_TOKEN:-none} ''${CONARY_TOKEN_COMMAND:-none}" >/tmp/cn-auth
     case $1 in
@@ -68,12 +69,6 @@ let
       "kim"
     ];
     anchorRepo = "sam/homelab";
-    reviewers = [
-      {
-        login = "steward[bot]";
-        id = 2;
-      }
-    ];
   };
 in
 pkgs.testers.runNixOSTest {
@@ -109,6 +104,13 @@ pkgs.testers.runNixOSTest {
     burrow.ledger = ledger // {
       # Only sam has the App.
       owners = [ "sam" ];
+      reviewers = [
+        {
+          login = "steward[bot]";
+          id = 2;
+        }
+      ];
+      ownContexts = [ "review-settled" ];
       gateReuse = {
         enable = true;
         repos = [ "sam/a" ];
@@ -136,12 +138,6 @@ pkgs.testers.runNixOSTest {
       daemon = true;
       owners = [ "sam" ];
       anchorRepo = "sam/homelab";
-      reviewers = [
-        {
-          login = "steward[bot]";
-          id = 2;
-        }
-      ];
     };
     systemd.timers.burrow-ledger.timerConfig.OnBootSec = lib.mkForce "1h";
     users.users.dev.isNormalUser = true;
@@ -167,13 +163,11 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start burrow-ledger@sam-a.service")
         assert calls() == ["init", "sync sam/a", "sync sam/a"], calls()
 
-    with subtest("only the steward's App's word is its, never the token's own login"):
-        assert machine.succeed("cat /tmp/cn-reviewers") == "steward[bot]:2\n"
-
-    with subtest("the connector's posts are the reviewer's word, recorded unattested"):
-        assert machine.succeed("cat /tmp/cn-review-authors") == "chatgpt-codex-connector[bot]:199175422\n"
-        # In the connector's own protocol, which cn's default isn't.
-        assert machine.succeed("cat /tmp/cn-review-adapter") == "codex\n"
+    with subtest("by default the ledger runs stewardless without review bots"):
+        assert machine.succeed("cat /tmp/cn-reviewers") == "\n"
+        assert machine.succeed("cat /tmp/cn-review-authors") == "\n"
+        assert machine.succeed("cat /tmp/cn-review-adapter") == "conary\n"
+        assert machine.succeed("cat /tmp/cn-own-contexts") == "\n"
 
     with subtest("as the user, cn has gh's login for every repo"):
         assert machine.succeed("cat /tmp/cn-auth") == "gho_stand_in none\n", machine.succeed("cat /tmp/cn-auth")
@@ -197,6 +191,8 @@ pkgs.testers.runNixOSTest {
         app.wait_for_unit("fake-github.service")
         app.succeed("install -d -m 0700 /run/keys && openssl genrsa -traditional -out /run/keys/workers.pem 2048 && chmod 0400 /run/keys/workers.pem")
         app.succeed("systemctl start burrow-ledger@sam-a.service")
+        assert app.succeed("cat /tmp/cn-reviewers") == "steward[bot]:2\n"
+        assert app.succeed("cat /tmp/cn-own-contexts") == "review-settled\n"
         token, command = app.succeed("cat /tmp/cn-auth").strip().split(" ", 1)
         assert token == "none" and command.endswith("/bin/gh-token get"), (token, command)
         assert app.succeed("cat /tmp/cn-token-sam-a").startswith("ghs_"), app.succeed("cat /tmp/cn-token-sam-a")

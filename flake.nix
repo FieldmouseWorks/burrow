@@ -14,7 +14,7 @@
     };
     crane.url = "git+https://github.com/ipetkov/crane?shallow=1";
     conary = {
-      url = "git+https://github.com/FieldmouseWorks/Conary?ref=main&rev=f9919c4841a4c9a407a5f1551c81912b0d24a189";
+      url = "git+https://github.com/FieldmouseWorks/Conary?ref=main&rev=d929ca103792a65671e975fb32deaf290630ec18";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.rust-overlay.follows = "rust-overlay";
       inputs.crane.follows = "crane";

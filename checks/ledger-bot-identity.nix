@@ -1,7 +1,8 @@
 # Checks that an App's `bot` account derives from `slug` and `accountId`
-# once, `burrow.ledger.reviewers` defaults to `machineApp.bot` when configured,
-# and `burrow.ledger` still refuses configs with neither `reviewers` nor
-# `machinery`.
+# once, `burrow.ledger` defaults to stewardless configuration (empty
+# reviewers, reviewAuthors, ownContexts, and reviewAdapter = "conary"),
+# accepts `conary/train` without reviewers, rejects blank `ownContexts`, and
+# fails closed when steward-gated `ownContexts` are set without `reviewers`.
 {
   self,
   pkgs,
@@ -45,7 +46,44 @@ let
   };
 
   withoutReviewers = eval { };
-  withoutReviewersFailures = failedAssertions withoutReviewers;
+
+  withSteward = eval (
+    { config, ... }:
+    {
+      burrow.github = {
+        apps.workers = {
+          id = 7;
+          accountId = 8;
+          slug = "sam-workers";
+          keyFile = "/run/keys/workers.pem";
+        };
+        machinery = "workers";
+      };
+      burrow.ledger = {
+        ownContexts = [ "review-settled" ];
+        reviewers = [ config.burrow.github.machineApp.bot ];
+      };
+    }
+  );
+
+  stewardWithoutReviewers = eval {
+    burrow.ledger.ownContexts = [ "review-settled" ];
+  };
+
+  trainOnly = eval {
+    burrow.ledger.ownContexts = [ "conary/train" ];
+  };
+
+  blankOwnContext = eval {
+    burrow.ledger.ownContexts = [ " " ];
+  };
+
+  hasDefaultStewardlessEnv =
+    c:
+    c.burrow.ledger.env.CONARY_REVIEWERS == ""
+    && c.burrow.ledger.env.CONARY_REVIEW_AUTHORS == ""
+    && c.burrow.ledger.env.CONARY_REVIEW_ADAPTER == "conary"
+    && c.burrow.ledger.env.CONARY_OWN_CONTEXTS == "";
 
   checks = {
     "apps.<name>.bot derives login and id from slug and accountId" =
@@ -53,11 +91,21 @@ let
         login = "sam-workers[bot]";
         id = 8;
       };
-    "burrow.ledger.reviewers defaults to machineApp.bot and formats CONARY_REVIEWERS" =
-      withMachinery.burrow.ledger.env.CONARY_REVIEWERS == "sam-workers[bot]:8"
-      && failedAssertions withMachinery == [ ];
-    "burrow.ledger still fails closed with neither machinery nor reviewers" =
-      builtins.any (lib.hasInfix "burrow.ledger.reviewers") withoutReviewersFailures;
+    "default stewardless config succeeds without reviewers (with or without machinery)" =
+      hasDefaultStewardlessEnv withMachinery
+      && failedAssertions withMachinery == [ ]
+      && hasDefaultStewardlessEnv withoutReviewers
+      && failedAssertions withoutReviewers == [ ];
+    "explicit steward-gated config accepts machineApp.bot and sets CONARY_REVIEWERS" =
+      withSteward.burrow.ledger.env.CONARY_REVIEWERS == "sam-workers[bot]:8"
+      && withSteward.burrow.ledger.env.CONARY_OWN_CONTEXTS == "review-settled"
+      && failedAssertions withSteward == [ ];
+    "steward-gated ownContexts without reviewers fails closed" =
+      builtins.any (lib.hasInfix "burrow.ledger.reviewers") (failedAssertions stewardWithoutReviewers);
+    "conary/train alone does not require reviewers" = failedAssertions trainOnly == [ ];
+    "blank ownContexts entry fails closed" = builtins.any (lib.hasInfix "burrow.ledger.ownContexts") (
+      failedAssertions blankOwnContext
+    );
   };
   failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) checks);
 in

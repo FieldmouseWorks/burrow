@@ -13,17 +13,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797539255,
-        "narHash": "sha256-bRpmvhdIYxnobu/opy8/msvvgdHn3FB0pi2js5fbIEI=",
+        "lastModified": 1797615834,
+        "narHash": "sha256-1XvWRQDUoCBHQlhliYOaW+OA+fy0Jsy4WaTmiVSv6e8=",
         "ref": "main",
-        "rev": "f9919c4841a4c9a407a5f1551c81912b0d24a189",
-        "revCount": 571,
+        "rev": "d929ca103792a65671e975fb32deaf290630ec18",
+        "revCount": 576,
         "type": "git",
         "url": "https://github.com/FieldmouseWorks/Conary"
       },
       "original": {
         "ref": "main",
-        "rev": "f9919c4841a4c9a407a5f1551c81912b0d24a189",
+        "rev": "d929ca103792a65671e975fb32deaf290630ec18",
         "type": "git",
         "url": "https://github.com/FieldmouseWorks/Conary"
       }
