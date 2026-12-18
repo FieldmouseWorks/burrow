@@ -27,4 +27,4 @@ jobs:
       pull-requests: read
       security-events: write
     with:
-      languages: '["actions", "c-cpp", "python", "rust"]'
+      languages: '["actions", "python", "rust"]'

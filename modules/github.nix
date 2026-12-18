@@ -50,6 +50,7 @@ inputs:
 }:
 let
   inherit (lib) mkOption types;
+  inherit (config.burrow) user;
   cfg = config.burrow.github;
   # gh-token (crates/gh-token), for burrow.tools.gh-token.
   package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.gh-token;
@@ -201,8 +202,9 @@ in
     '';
     type = types.attrsOf (
       types.submodule (
-        { name, ... }:
+        { name, config, ... }:
         let
+          appCfg = config;
           socket = "/run/gh-token/${name}.sock";
         in
         {
@@ -219,6 +221,16 @@ in
               type = types.str;
               description = "The App's slug: GitHub shows its bot as SLUG[bot].";
             };
+            bot = mkOption {
+              type = types.attrs;
+              readOnly = true;
+              default = {
+                login = "${appCfg.slug}[bot]";
+                id = appCfg.accountId;
+              };
+              defaultText = lib.literalExpression ''{ login = "''${slug}[bot]"; id = accountId; }'';
+              description = "The App's GitHub bot account (`{ login, id }`), derived once from `slug` and `accountId`.";
+            };
             keyFile = mkOption {
               type = types.str;
               description = "The App's private key (PEM), readable by root: a secret, never in the store.";
@@ -230,7 +242,7 @@ in
             };
             users = mkOption {
               type = types.listOf types.str;
-              default = [ config.burrow.user ];
+              default = [ user ];
               defaultText = lib.literalExpression "[ config.burrow.user ]";
               description = "Who may ask for its tokens.";
             };

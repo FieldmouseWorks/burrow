@@ -66,6 +66,7 @@
 }:
 let
   lib = nixpkgs.lib;
+  burrowAlignmentCheck = import ./burrow-alignment.nix;
   forAll = f: lib.genAttrs systems (system: f (import nixpkgs {
     inherit system;
     overlays = [ rust-overlay.overlays.default ];
@@ -827,7 +828,10 @@ in
   });
 
   checks = forAll (pkgs:
-    { secrets = secretsCheck pkgs; }
+    {
+      burrow-alignment = burrowAlignmentCheck pkgs self;
+      secrets = secretsCheck pkgs;
+    }
     // lib.optionalAttrs (rust != null) (rustChecks pkgs)
     // lib.optionalAttrs (python != null) (pyChecks pkgs)
     // checks pkgs);

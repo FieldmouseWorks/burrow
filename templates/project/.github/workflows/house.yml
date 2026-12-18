@@ -18,4 +18,4 @@ jobs:
       pull-requests: read
       statuses: write
     steps:
-      - uses: FieldmouseWorks/burrow/.github/actions/house@5e0baa25755c0a777dc1fa0720c7b06c3f89b00e # main
+      - uses: FieldmouseWorks/burrow/.github/actions/house@0f0a7ce1787791ea4369fa98ef616e6b24c4b623 # main
