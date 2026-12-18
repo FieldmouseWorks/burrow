@@ -1,6 +1,6 @@
 # Canon
 
-Architecture spec for burrow: subsystem boundaries, crate ownership, host invariants, shared CI gates, and repository baseline conventions. Anything specific to one host (hostnames, users, disks, secrets, repos) lives in that machine's flake and links here.
+Architecture spec for burrow: subsystem boundaries, crate ownership, host invariants, and repository baseline conventions. Anything specific to one host (hostnames, users, disks, secrets, repos) lives in that machine's flake and links here.
 
 How to read it:
 
@@ -9,14 +9,13 @@ How to read it:
 
 ## 1. System map
 
-Four active subsystems, each with a clear boundary and single ownership:
+Three active subsystems, each with a clear boundary and single ownership:
 
 | # | Subsystem | Code | Owns alone | Never owns |
 |---|---|---|---|---|
-| S1 | **Ledger & attestation**: Conary | `cn`, `conary-core`, `conaryd` | signed PR provenance ledger, `cn why` / `cn verify`, OIDC CI attestation verification, gate reuse (`cn gate-reuse`) | hostNixOS config, builds, VMs, or session orchestration |
 | S3 | **Admission**: `burrow-heavy` | `burrow-heavy` | machine-wide concurrency slots (`heavy`), cgroup priority weights, and Nix evaluation memory reservation (`burrow-eval-reserve`) | policy overlay or GitHub state |
-| S4 | **Ledger & GitHub tokens**: sync, ACLs, tokens | `burrow-conary`, `burrow-github`, `gh-token` | Tier-1 ledger sync/ownership helpers and App installation token sockets | builds or host switching |
-| S5 | **Host & CI tooling**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-builds`, `burrow-flake-check`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-codeql`, `burrow-test` | reproducible pins, dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, signed Nix binary cache, shared flake/house/CodeQL tooling | ledger attestation truth (reads S1) |
+| S4 | **GitHub tokens**: broker & HTTP client | `burrow-github`, `gh-token` | App installation token sockets and bounded GitHub CLI/HTTP helpers | builds or host switching |
+| S5 | **Host modules & standalone house check**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-test` | dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, and standalone `house.yml` PR check | ledger provenance or attestation (owned by standalone Conary) |
 
 Interactive development and orchestration run directly on the host via T3 Code or terminal sessions rather than in-repo automated fix/judge/sandbox loops.
 
