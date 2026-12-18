@@ -33,6 +33,11 @@ let
   notBots = map (a: a.login) (
     lib.filter (a: !(lib.hasSuffix "[bot]" a.login)) (cfg.reviewers ++ cfg.reviewAuthors)
   );
+  # Blank entries fail Config::check(); non-train contexts turn on steward-gated landings.
+  blankOwnContexts = lib.filter (c: builtins.match "[[:space:]]*" c != null) cfg.ownContexts;
+  stewardContexts = lib.filter (
+    c: c != "conary/train" && builtins.match "[[:space:]]*" c == null
+  ) cfg.ownContexts;
   # Where conaryd listens. Its directory is conaryd's own (RuntimeDirectory).
   socket = "/run/conary/conaryd.sock";
   syncCache = "${cfg.cacheDir}/sync";
@@ -292,23 +297,19 @@ in
 
     reviewers = mkOption {
       type = types.listOf githubAuthor;
-      default = lib.optional (machineApp != null) machineApp.bot;
-      defaultText = lib.literalExpression "lib.optional (config.burrow.github.machineApp != null) config.burrow.github.machineApp.bot";
+      default = [ ];
       description = ''
-        App bot accounts whose statuses are landing decisions and whose reviews
-        count as reviewer reviews, each matched by numeric id. Each must be a
-        GitHub App bot account (SLUG[bot]).
+        App bot accounts whose statuses settle landings when `ownContexts` names a
+        steward status context and whose reviews count as reviewer reviews, each
+        matched by numeric id. Each must be a GitHub App bot account
+        (SLUG[bot]), and can be left empty when `ownContexts` is empty and PRs
+        merge directly on GitHub.
       '';
     };
 
     reviewAuthors = mkOption {
       type = types.listOf githubAuthor;
-      default = [
-        {
-          login = "chatgpt-codex-connector[bot]";
-          id = 199175422;
-        }
-      ];
+      default = [ ];
       description = ''
         Accounts whose posts on a PR are recorded as unattested `review`
         results in the ledger, matched by numeric id (SLUG[bot]).
@@ -320,7 +321,7 @@ in
         "codex"
         "conary"
       ];
-      default = "codex";
+      default = "conary";
       description = ''
         The protocol `reviewAuthors` speak (Conary's review adapter): how
         verdicts and findings are read and named in the ledger
@@ -333,7 +334,10 @@ in
       default = [ ];
       description = ''
         Commit status contexts that aren't checks: excluded from evidence
-        tracking in the ledger.
+        tracking in the ledger. When non-empty (aside from `conary/train`),
+        `cn` requires a matching `"success"` status from `reviewers` to record
+        a `land`; when empty, directly merged GitHub PRs record a `land` with
+        `merge` authority.
       '';
     };
 
@@ -419,8 +423,12 @@ in
         message = "burrow.ledger: ${lib.concatStringsSep ", " handWritten} set by hand. burrow renders Conary's class policy from burrow.ledger.policy: change that instead.";
       }
       {
-        assertion = cfg.reviewers != [ ];
-        message = "burrow.ledger.reviewers: name at least one App bot account (its SLUG[bot]), or no merge could be told from a bypass.";
+        assertion = blankOwnContexts == [ ];
+        message = "burrow.ledger.ownContexts: entries must be non-empty status context names.";
+      }
+      {
+        assertion = stewardContexts == [ ] || cfg.reviewers != [ ];
+        message = "burrow.ledger.reviewers: name at least one App bot account (its SLUG[bot]) when burrow.ledger.ownContexts sets a steward status context (${lib.concatStringsSep ", " stewardContexts}).";
       }
       {
         assertion = notBots == [ ];

@@ -62,12 +62,6 @@
       # package at its default, Conary at the rev burrow's crates link.
       package = pkgs.writeShellScriptBin "cn" ''[ "$1" = policy ] && exit 0; exit 1'';
       owners = [ "sam" ];
-      reviewers = [
-        {
-          login = "sams-steward[bot]";
-          id = 123457;
-        }
-      ];
       anchorRepo = "sam/homelab";
       daemon = true;
       # A change to docs alone lands on green CI with no review round.
