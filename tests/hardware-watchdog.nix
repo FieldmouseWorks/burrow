@@ -103,9 +103,9 @@ pkgs.testers.runNixOSTest {
           control.succeed("udevadm control --stop-exec-queue")
           rc, out = control.execute(f"timeout 300 {base}/specialisation/stalled/bin/switch-to-configuration test 2>&1")
           assert rc != 124, "the switch hung on udev"
-          control.succeed("systemctl is-failed --quiet hardware-watchdog-link")
+          control.succeed("systemctl is-failed --quiet burrow-hardware-watchdog-link")
           control.succeed("udevadm control --start-exec-queue")
-          control.succeed("systemctl restart hardware-watchdog-link")
+          control.succeed("systemctl restart burrow-hardware-watchdog-link")
           retry(lambda _: checks(control).get("watchdog") == "ok")
           assert armed(control) == ["i6300ESB timer"], armed(control)
     '';

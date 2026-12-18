@@ -20,6 +20,3 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/house
-        with:
-          file-size-allow: |
-            .github/workflows/flake-check.yml # one reusable workflow that callers pin by path

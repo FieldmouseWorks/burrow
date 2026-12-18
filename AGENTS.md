@@ -1,11 +1,11 @@
 # burrow
 
-Reusable NixOS modules and shared CI tooling for a machine driven through T3 Code and terminal sessions alongside Tier-1 Conary provenance. Where things live:
+Reusable NixOS modules and small Rust host tools for an agent-operated machine, plus the standalone `house.yml` PR check. Where things live:
 
-- [docs/CANON.md](docs/CANON.md): the architecture spec (subsystems, crate map, invariants, CI gate, flaky tests, degradations, and repo baseline).
+- [docs/CANON.md](docs/CANON.md): the architecture spec (subsystems, crate map, invariants, working rules).
 - [README.md](README.md): overview, module summary, and quick start.
 - [docs/modules.md](docs/modules.md): each kept module's behavior and operational notes.
-- [docs/house-style.md](docs/house-style.md): shared repository baseline, house blocks (`house/`), flake gate, and Rust fixture helpers.
+- [docs/house-style.md](docs/house-style.md): shared repository baseline and house blocks (`house/`).
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here. -->
 ## House rules
@@ -28,11 +28,14 @@ Use `area: plain sentence` (lowercase after the colon, no trailing period, no `f
 
 ## Build and test
 
-`flake-gate` is the gate, the same locally as in CI (`.github/workflows/flake.yml`). Avoid running bare `nix flake check`: evaluating the whole flake at once holds 6–7G of memory, so `flake-gate` evaluates each output apart. It builds the example machine (`examples/`), evaluates each module alone, runs `lib/project.nix`'s gates on the fixtures in `tests/house/`, and builds each check (`checks/NAME.nix`).
+CI lives in `.github/workflows/ci.yml`:
 
-Rust tools live in one Cargo workspace (`crates/`): each crate is built as `packages.SYSTEM.CRATE` and tested via `checks.crates-*` (`crates-rust-fmt`, `crates-rust-clippy`, `crates-rust-test`). `crates/burrow-flake-check`'s `workflows` tests verify the shared GitHub workflows and expect `git`, `jq`, `nix`, and `rustc` on `PATH` ([the runner README](crates/burrow-flake-check/README.md)).
+- From `crates/`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.
+- Nix checks: `nix fmt -- --check flake.nix modules/*.nix checks/*.nix tests/*.nix examples/*.nix` and `nix build --no-link .#checks.x86_64-linux.<check>`.
 
-burrow is generic: machine-specific values (hostname, users, owner, repos, addresses) belong in a machine's flake options, never in a burrow module.
+Rust tools live in one Cargo workspace (`crates/`): each crate is built as `packages.x86_64-linux.<crate>` and checked via `checks.x86_64-linux.crates-*`.
+
+burrow is generic: machine-specific values (hostname, users, owner, repos, addresses) belong in a machine's flake options, never in a burrow module. All burrow services, timers, sockets, and CLIs use the `burrow-` prefix (`burrow.prefix` defaults to `"burrow"`).
 
 <!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here. -->
 ## Pull requests

@@ -20,7 +20,10 @@
     isNormalUser = true;
     uid = 1001;
     group = "dev";
-    extraGroups = [ "wheel" "kvm" ];
+    extraGroups = [
+      "wheel"
+      "kvm"
+    ];
   };
   users.groups.dev.gid = 1001;
   security.sudo.wheelNeedsPassword = false;

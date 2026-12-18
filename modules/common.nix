@@ -48,10 +48,9 @@ inputs: {
 
           prefix = mkOption {
             type = types.str;
-            default = config.networking.hostName;
-            defaultText = lib.literalExpression "config.networking.hostName";
+            default = "burrow";
             description = ''
-              Names the machine's own commands and their units: PREFIX-switch,
+              Names burrow's commands and their units: PREFIX-switch,
               PREFIX-confirm, PREFIX-boot, PREFIX-health, PREFIX-notify, PREFIX-backup.
             '';
           };

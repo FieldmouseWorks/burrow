@@ -4,7 +4,9 @@
 # and says nothing.
 { self, pkgs, ... }:
 pkgs.runCommand "rustc-wrapper-config-check" { } ''
-  said=$(${self.nixosConfigurations.example.config.environment.etc."rust-cache/rustc-wrapper".source} ${pkgs.coreutils}/bin/echo compiled 2>&1)
+  said=$(${
+    self.nixosConfigurations.example.config.environment.etc."burrow/rust-cache/rustc-wrapper".source
+  } ${pkgs.coreutils}/bin/echo compiled 2>&1)
   [ "$said" = compiled ] || { echo "the wrapper said: $said"; exit 1; }
   touch $out
 ''

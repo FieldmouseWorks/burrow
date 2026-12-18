@@ -487,6 +487,9 @@ impl<'a> Boot<'a> {
             return true;
         }
         let list = |user: bool, patterns: &[String]| -> Option<String> {
+            if patterns.is_empty() {
+                return Some(String::new());
+            }
             let mut cmd = Command::new(&self.cfg.tools.systemctl);
             if user {
                 cmd.args(["--user", "-M", &format!("{}@", self.cfg.user)]);
