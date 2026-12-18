@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "13gt6jg5grn612gavcrvz4ktv6",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2056,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2056",
+  "summary": "docs: align canon system map with slimmed burrow",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "a277357026b4eda3e7aa8d61a359dd73fa3163a6df4e95da14e3e5e272eb8bc9",
+    "before": "8bdc1595e2b1ec8e0ade70d52a9f98e17458f40d",
+    "after": "8d2f6806025dfeae4bbeb948bcc10670bb7564ea",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797636687000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587565/job/155528998920"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587504/job/155528997785"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2056)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587504"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2056)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587504"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2056)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587504"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2056)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587504"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50408587565/job/155528998167"
+    }
+  ]
+}
