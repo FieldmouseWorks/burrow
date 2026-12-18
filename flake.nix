@@ -13,6 +13,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "git+https://github.com/ipetkov/crane?shallow=1";
+    conary = {
+      url = "git+https://github.com/FieldmouseWorks/Conary?ref=main&rev=f9919c4841a4c9a407a5f1551c81912b0d24a189";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
+      inputs.crane.follows = "crane";
+    };
   };
 
   outputs =
@@ -21,6 +27,7 @@
       nixpkgs,
       rust-overlay,
       crane,
+      conary,
       ...
     }@inputs:
     let
@@ -163,7 +170,10 @@
       lib.project = import ./lib/project.nix { inherit nixpkgs rust-overlay crane; };
       # The Conary burrow's crates link (crates/Cargo.lock), and the ledger's
       # package by default.
-      lib.conary = import ./lib/conary.nix { inherit (nixpkgs) lib; };
+      lib.conary = import ./lib/conary.nix {
+        inherit (nixpkgs) lib;
+        inherit conary;
+      };
 
       templates.default = {
         path = ./templates/project;
