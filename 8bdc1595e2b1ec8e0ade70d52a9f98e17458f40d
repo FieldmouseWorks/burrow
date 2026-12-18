@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "7w1ddxctnvvans64jt0mrgvj0e",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2055,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2055",
+  "summary": "burrow: slim to reusable host modules with burrow-* naming",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "ded04ca3c1ff3b5b2a55cb1316f2c1919be11b43bf4d6f9de4d6a3bb3bc82904",
+    "before": "61f4ee10862745ec776b8a0c5d9735ba67fddc7c",
+    "after": "8bdc1595e2b1ec8e0ade70d52a9f98e17458f40d",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797633287000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985773/job/155496350468"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985621/job/155496208220"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2055)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985621"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2055)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985621"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2055)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985621"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2055)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985621"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50398985773/job/155496350919"
+    }
+  ]
+}
