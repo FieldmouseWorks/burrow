@@ -10,7 +10,6 @@ publish.workspace = true
 base64.workspace = true
 burrow-github = { path = "../burrow-github" }
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
-serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

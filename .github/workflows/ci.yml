@@ -18,6 +18,7 @@ jobs:
     outputs:
       cargo: ${{ steps.filter.outputs.cargo }}
       nix: ${{ steps.filter.outputs.nix }}
+      ci: ${{ steps.filter.outputs.ci }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -29,18 +30,26 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "cargo=true" >> "$GITHUB_OUTPUT"
             echo "nix=true" >> "$GITHUB_OUTPUT"
+            echo "ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
             echo "Could not determine changed files; running both jobs."
             echo "cargo=true" >> "$GITHUB_OUTPUT"
             echo "nix=true" >> "$GITHUB_OUTPUT"
+            echo "ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cargo=false
           nix=false
+          ci=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
+            case "$f" in
+              .github/*)
+                ci=true
+                ;;
+            esac
             case "$f" in
               docs/CANON.md)
                 # burrow-house tests read docs/CANON.md.
@@ -59,9 +68,10 @@ jobs:
           done <<< "$files"
           echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
           echo "nix=$nix" >> "$GITHUB_OUTPUT"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           echo "$files"
-          echo "Selected: cargo=$cargo nix=$nix"
+          echo "Selected: cargo=$cargo nix=$nix ci=$ci"
 
   cargo:
     needs: changes
@@ -139,3 +149,14 @@ jobs:
             .#checks.x86_64-linux.heartbeat \
             .#checks.x86_64-linux.switch-timeouts \
             .#checks.x86_64-linux.switch-eval
+
+  attest:
+    needs: [changes, cargo, nix]
+    if: always() && needs.cargo.result == 'success' && needs.nix.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    with:
+      jobs: ${{ toJSON(needs) }}

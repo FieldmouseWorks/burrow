@@ -11,8 +11,6 @@ use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::pem::PemObject;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::error::Error;
@@ -105,9 +103,11 @@ impl App {
                 "{path}: GitHub's answer isn't a token"
             )));
         }
-        let expires = OffsetDateTime::parse(&got.expires_at, &Rfc3339)
+        let expires = got
+            .expires_at
+            .parse::<jiff::Timestamp>()
             .map_err(|e| Error::refused(format!("{path}: its expires_at: {e}")))?
-            .unix_timestamp();
+            .as_second();
         Ok(Some(Minted {
             token: got.token,
             expires,

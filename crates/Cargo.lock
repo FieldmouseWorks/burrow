@@ -120,7 +120,6 @@ dependencies = [
  "burrow-github",
  "burrow-test",
  "regex",
- "serde",
  "serde_json",
  "tempfile",
 ]
@@ -432,12 +431,12 @@ dependencies = [
  "burrow-process",
  "burrow-test",
  "gh-token",
+ "jiff",
  "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
- "time",
  "ureq",
 ]
 
