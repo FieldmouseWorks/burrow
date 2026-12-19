@@ -179,8 +179,11 @@ inputs: {
         # flaking t7450-bad-git-dotfiles.sh test 48 (#1568). Drop each patch
         # once nixpkgs' git has it (it then stops applying). Here and not an
         # overlay: that would rebuild all that builds with git.
+        # Skip upstream git's ~5.5 min installCheck suite on every uncached
+        # rebuild; burrow's own git-token-url check verifies the curl patch.
         config.programs.git.package = lib.mkDefault (
           pkgs.git.overrideAttrs (old: {
+            doInstallCheck = false;
             patches = (old.patches or [ ]) ++ [
               ../patches/git-curl-effective-url.patch
               ../patches/git-submodule-parallel-gitdir.patch

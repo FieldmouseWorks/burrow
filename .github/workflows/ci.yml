@@ -12,7 +12,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cargo: ${{ steps.filter.outputs.cargo }}
+      nix: ${{ steps.filter.outputs.nix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "nix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
+            echo "Could not determine changed files; running both jobs."
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "nix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo=false
+          nix=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              docs/CANON.md)
+                # burrow-house tests read docs/CANON.md.
+                cargo=true
+                ;;
+              *.md|docs/*|.github/workflows/house.yml|.github/actions/house/*)
+                ;;
+              house/*)
+                cargo=true
+                ;;
+              *)
+                cargo=true
+                nix=true
+                ;;
+            esac
+          done <<< "$files"
+          echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
+          echo "nix=$nix" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          echo "$files"
+          echo "Selected: cargo=$cargo nix=$nix"
+
   cargo:
+    needs: changes
+    if: needs.changes.outputs.cargo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -35,6 +88,8 @@ jobs:
         run: cargo test --workspace --locked
 
   nix:
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -45,11 +100,17 @@ jobs:
         with:
           extra_nix_config: |
             extra-substituters = https://cache.nixos.org
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'crates/Cargo.lock', 'patches/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 4G
+          save: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Check Nix formatting
         run: nix fmt -- --fail-on-change
       - name: Build checks
         run: |
-          nix build --no-link -L \
+          nix build -o /tmp/burrow-ci-result -L \
             .#checks.x86_64-linux.standalone-health \
             .#checks.x86_64-linux.standalone-undo \
             .#checks.x86_64-linux.standalone-switch \
