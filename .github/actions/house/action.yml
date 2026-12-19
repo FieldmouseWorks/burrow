@@ -8,8 +8,8 @@
 #     - uses: FieldmouseWorks/burrow/.github/actions/house@<commit>
 #
 # It reads the PR's title and body when it runs, so fixing either runs it
-# again. That's why it's a workflow of its own rather than a job in
-# flake-check.yml: an edited body would rerun the whole gate.
+# again. That's why it's a workflow of its own rather than a job in ci.yml:
+# an edited body would rerun the whole gate.
 name: house
 description: Hold a PR to the house rules a machine can read
 inputs:

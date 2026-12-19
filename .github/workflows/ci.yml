@@ -134,4 +134,8 @@ jobs:
             .#checks.x86_64-linux.package-aliases \
             .#checks.x86_64-linux.projects-dir \
             .#checks.x86_64-linux.one-git \
-            .#checks.x86_64-linux.git-token-url
+            .#checks.x86_64-linux.git-token-url \
+            .#checks.x86_64-linux.cpu \
+            .#checks.x86_64-linux.heartbeat \
+            .#checks.x86_64-linux.switch-timeouts \
+            .#checks.x86_64-linux.switch-eval

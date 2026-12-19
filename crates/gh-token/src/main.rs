@@ -66,18 +66,7 @@ fn run(args: &[String]) -> Result<(), Stop> {
     match args.first().map(String::as_str) {
         Some("answer") => {
             let config = answer_config(&args[1..])?;
-            let quota = std::env::var_os("GH_TOKEN_QUOTA_DIR").map(|dir| gh_token::relay::Config {
-                app: std::env::var("GH_TOKEN_APP_NAME").unwrap_or_default(),
-                meters: dir.into(),
-            });
-            answer::answer_with_quota(
-                &config,
-                quota.as_ref(),
-                io::stdin().lock(),
-                io::stdout().lock(),
-                now(),
-            )
-            .map_err(io)?;
+            answer::answer(&config, io::stdin().lock(), io::stdout().lock(), now()).map_err(io)?;
             Ok(())
         }
         Some("token") => run_token(&args[1..]),

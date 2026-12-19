@@ -1,4 +1,4 @@
-# HOST-health: the machine's health checks and the runner that reads them
+# burrow-health: the machine's health checks and the runner that reads them
 # (crates/burrow-health). Built and installed wherever a module that runs or
 # adds checks imports it (heartbeat, ops).
 #
@@ -14,12 +14,12 @@ inputs:
 }:
 let
   cfg = config.burrow.health;
-  inherit (config.burrow) prefix user;
+  inherit (config.burrow) user;
   account = config.users.users.${user} or null;
   system = pkgs.stdenv.hostPlatform.system;
-  health = "${prefix}-health";
+  health = "burrow-health";
 
-  # HOST-health, with its config built in. Its checks are in /etc/HEALTHD,
+  # burrow-health, with its config built in. Its checks are in /etc/HEALTHD,
   # one for each of burrow.health.checks.
   healthD = "burrow/health.d";
   healthRunner = "burrow/health";
@@ -86,8 +86,7 @@ in
     readOnly = true;
     default = "/etc/${healthRunner}";
     description = ''
-      HOST-health as the live system has it: stable across a prefix or
-      hostname change.
+      burrow-health as the live system has it: stable across hostname changes.
     '';
   };
 

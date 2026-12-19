@@ -116,12 +116,7 @@ let
 
   # gh as everyone runs it: the App's token when GH_TOKEN_SOCKET asks for
   # one, the user's own login otherwise (client.rs).
-  apiGh = (import ./github/gh.nix pkgs).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ../patches/gh-quota-responses.patch ];
-    postBuild = (old.postBuild or "") + ''
-      go test ./api -run '^TestBurrowQuotaResponses$'
-    '';
-  });
+  apiGh = import ./github/gh.nix pkgs;
   gh = pkgs.writeShellScriptBin "gh" ''
     exec ${package}/bin/gh-token gh ${apiGh}/bin/gh "$@"
   '';
@@ -184,14 +179,6 @@ let
 in
 {
   imports = [ (import ./common.nix inputs) ];
-
-  options.burrow.github.quotaDir = mkOption {
-    type = types.str;
-    internal = true;
-    readOnly = true;
-    default = "${config.burrow.stateDir}/github-quota";
-    description = "Host-owned installation quota observations, outside job writable roots.";
-  };
 
   options.burrow.github.apps = mkOption {
     default = { };
@@ -329,12 +316,11 @@ in
       }
     ) cfg.apps;
 
-    users.users.gh-token = {
+    users.users.burrow-gh-token = {
       isSystemUser = true;
-      group = "gh-token";
+      group = "burrow-gh-token";
     };
-    users.groups.gh-token = { };
-    systemd.tmpfiles.rules = [ "d ${cfg.quotaDir} 0755 gh-token gh-token -" ];
+    users.groups.burrow-gh-token = { };
 
     systemd.sockets = lib.mapAttrs' (
       name: app:
@@ -384,10 +370,6 @@ in
           # One asker's answer: a failed one (the asker hung up, or GitHub said
           # ask later, which it's told) is gone with its log kept, not left for a
           # switch that happens to be running to count as its own failure.
-          environment = {
-            GH_TOKEN_APP_NAME = name;
-            GH_TOKEN_QUOTA_DIR = cfg.quotaDir;
-          };
           unitConfig.CollectMode = "inactive-or-failed";
           # One answer per connection, and the next is already the new system's. A
           # restart would close the socket for as long as the switch runs, and all
@@ -398,10 +380,9 @@ in
             StandardInput = "socket";
             StandardOutput = "socket";
             StandardError = "journal";
-            User = "gh-token";
-            Group = "gh-token";
+            User = "burrow-gh-token";
+            Group = "burrow-gh-token";
             LoadCredential = [ "key:${app.keyFile}" ];
-            ReadWritePaths = [ cfg.quotaDir ];
             # Tokens kept between answers, in memory only, for this user only.
             RuntimeDirectory = "burrow-gh-token-cache/${name}";
             RuntimeDirectoryMode = "0700";

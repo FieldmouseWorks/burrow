@@ -31,11 +31,11 @@ Use `area: plain sentence` (lowercase after the colon, no trailing period, no `f
 CI lives in `.github/workflows/ci.yml`:
 
 - From `crates/`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.
-- Nix checks: `nix fmt -- --check flake.nix modules/*.nix checks/*.nix tests/*.nix examples/*.nix` and `nix build --no-link .#checks.x86_64-linux.<check>`.
+- Nix checks: `nix fmt -- --fail-on-change` and `nix build --no-link .#checks.x86_64-linux.<check>`.
 
 Rust tools live in one Cargo workspace (`crates/`): each crate is built as `packages.x86_64-linux.<crate>` and checked via `checks.x86_64-linux.crates-*`.
 
-burrow is generic: machine-specific values (hostname, users, owner, repos, addresses) belong in a machine's flake options, never in a burrow module. All burrow services, timers, sockets, and CLIs use the `burrow-` prefix (`burrow.prefix` defaults to `"burrow"`).
+burrow is generic: machine-specific values (hostname, users, owner, repos, addresses) belong in a machine's flake options, never in a burrow module. All burrow services, timers, sockets, users, and host CLIs use the `burrow-` prefix (`heavy` and internal helper `gh-token` are the only unprefixed binaries).
 
 <!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here. -->
 ## Pull requests

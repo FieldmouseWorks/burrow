@@ -6,7 +6,7 @@
 # wired to (email, a push to their phone), with nothing here having to be
 # alive for it.
 #
-# The checks are HOST-health's (health.nix, burrow.health.checks): the
+# The checks are burrow-health's (health.nix, burrow.health.checks): the
 # host's own, and those other modules add, burrow.ops' watchdog say. Its timer
 # is on purpose: silence is the signal, and nothing sends an event when a
 # machine dies.
@@ -20,7 +20,7 @@ inputs:
 let
   cfg = config.burrow.heartbeat;
   inherit (lib) mkOption types;
-  name = "${config.burrow.prefix}-heartbeat";
+  name = "burrow-heartbeat";
 
   # What crates/burrow-health's heartbeat module reads (its Config).
   heartbeatConfig = pkgs.writeText "${name}.json" (

@@ -1,7 +1,7 @@
-# HOST-notify: how the machine tells its owner something they must know, as
+# burrow-notify: how the machine tells its owner something they must know, as
 # one GitHub issue per problem (GitHub's app puts it on their phone), closed by
 # itself when the problem clears (crates/burrow-health). With no repo, notices
-# go to the journal only. The trial boots and the update pipeline use it.
+# go to the journal only. Trial boots and backups use it.
 inputs:
 {
   config,
@@ -12,7 +12,7 @@ inputs:
 let
   cfg = config.burrow.notify;
   inherit (config.burrow) user;
-  name = "${config.burrow.prefix}-notify";
+  name = "burrow-notify";
 
   dir = "${config.burrow.stateDir}/notices";
 
@@ -57,7 +57,7 @@ in
   ];
 
   options.burrow.notify = {
-    enable = lib.mkEnableOption "HOST-notify, notices to the owner as GitHub issues";
+    enable = lib.mkEnableOption "burrow-notify, notices to the owner as GitHub issues";
 
     repo = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -79,7 +79,7 @@ in
     label = lib.mkOption {
       type = lib.types.str;
       default = "updates";
-      description = "The label every notice asks for; HOST-notify takes an issue with another label for someone else's.";
+      description = "The label every notice asks for; burrow-notify takes an issue with another label for someone else's.";
     };
   };
 

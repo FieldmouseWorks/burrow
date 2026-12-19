@@ -1,9 +1,7 @@
 //! Fixtures shared by the workspace's tests.
 
-use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::net::TcpListener;
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -35,24 +33,6 @@ pub fn executable(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-/// A command for a program under test that starts from the environment CI
-/// gives it: every `PROJ_*` variable the test inherited is removed.
-///
-/// A proj job runs with its own `PROJ_JOB`, `PROJ_CONFIG`, sockets and the
-/// rest, and proj's programs act on those first: a child that inherits them
-/// talks to the job's host and config instead of the test's fixture. Spawn
-/// proj's programs, and test binaries re-running themselves, through this, and
-/// set the `PROJ_*` variables the test means on the returned command.
-pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"PROJ_") {
-            command.env_remove(key);
-        }
-    }
-    command
 }
 
 /// What a command run to a deadline said, and whether it was killed there.
@@ -218,47 +198,6 @@ pub fn copy_file(from: impl AsRef<Path>, to: impl AsRef<Path>) {
     fs::copy(from, to).unwrap();
 }
 
-/// A directory served over HTTP under `/builds`, as nginx serves the
-/// machine's build store: a file it holds, or a 404. Returns its URL; it
-/// serves until the test process ends.
-pub fn build_store(dir: impl AsRef<Path>) -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/builds", l.local_addr().unwrap());
-    let dir = dir.as_ref().to_path_buf();
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            let Ok(mut c) = c else { continue };
-            let Ok(read) = c.try_clone() else { continue };
-            let mut r = BufReader::new(read);
-            let mut line = String::new();
-            let _ = r.read_line(&mut line);
-            let mut w = line.split_whitespace();
-            let (method, target) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
-            let mut h = String::new();
-            while r.read_line(&mut h).is_ok_and(|n| n > 0) && h != "\r\n" {
-                h.clear();
-            }
-            let file = target
-                .strip_prefix("/builds/")
-                .filter(|f| !f.split('/').any(|p| p == ".." || p.is_empty()))
-                .and_then(|f| fs::read(dir.join(f)).ok());
-            let (status, body) = match file {
-                Some(b) => ("200 OK", b),
-                None => ("404 Not Found", Vec::new()),
-            };
-            let _ = write!(
-                c,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            if method != "HEAD" {
-                let _ = c.write_all(&body);
-            }
-        }
-    });
-    url
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,39 +275,5 @@ mod tests {
         let source = dir.path().join("executable");
         executable(&source, "#!/bin/sh\nexit 0\n");
         copy_file(source, dir.path().join("copy"));
-    }
-
-    /// The child the parent starts with a job's environment; it checks what a
-    /// command built by [`command`] would see.
-    #[test]
-    fn command_child() {
-        if std::env::var_os("PROJ_JOB").is_none() {
-            return;
-        }
-        let out = command("env")
-            .env("PROJ_CONFIG", "fixture")
-            .output()
-            .unwrap();
-        let env = String::from_utf8(out.stdout).unwrap();
-        let proj: Vec<_> = env.lines().filter(|l| l.starts_with("PROJ_")).collect();
-        assert_eq!(proj, ["PROJ_CONFIG=fixture"]);
-        println!("checked");
-    }
-
-    #[test]
-    fn command_drops_the_inherited_job_environment() {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::command_child", "--nocapture"])
-            .env("PROJ_JOB", "job-1")
-            .env("PROJ_CONFIG", "/job/config.json")
-            .env("PROJ_HOST_JOBS_SOCKET", "/job/host.sock")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains("checked"));
     }
 }

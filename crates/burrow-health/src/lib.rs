@@ -1,44 +1,42 @@
-//! HOST-health: is the machine at least as healthy as it was a moment ago?
+//! burrow-health: is the machine at least as healthy as it was a moment ago?
 //!
-//!   HOST-health                         run the checks now and print them,
-//!                                       and on stderr why each one failed
-//!   HOST-health snapshot FILE           record which checks pass, and which
-//!                                       units have failed
-//!   HOST-health compare FILE [SECONDS]  after a change: wait up to SECONDS
-//!                                       (default 180) for everything that
-//!                                       passed in FILE to pass again, and for
-//!                                       no unit to have newly failed; exit 1
-//!                                       and say what regressed if it doesn't
+//!   burrow-health                         run the checks now and print them,
+//!                                         and on stderr why each one failed
+//!   burrow-health snapshot FILE           record which checks pass, and which
+//!                                         units have failed
+//!   burrow-health compare FILE [SECONDS]  after a change: wait up to SECONDS
+//!                                         (default 180) for everything that
+//!                                         passed in FILE to pass again, and for
+//!                                         no unit to have newly failed; exit 1
+//!                                         and say what regressed if it doesn't
 //!
-//! A check can explain others (`explains`, from burrow.updates.healthExplains):
-//! while it fails, what can't pass without it (the operator's check and the
-//! Remote Control units while Claude Code isn't logged in) isn't counted as
-//! the change's doing. Only a cause already failing before the change
-//! explains: a cause the snapshot has no line for is unobserved, so it
-//! counts like any new failure. A change that breaks the login is still a
-//! regression, explanations can't excuse each other in a ring, and a
-//! required check is never excused. A compare that passes says what it
-//! didn't count, after `healthy`.
+//! A check can explain others (`explains`, from `burrow.health.explains`):
+//! while it fails, what can't pass without it isn't counted as the change's
+//! doing. Only a cause already failing before the change explains: a cause
+//! the snapshot has no line for is unobserved, so it counts like any new
+//! failure. A change that breaks the dependency is still a regression,
+//! explanations can't excuse each other in a ring, and a required check is
+//! never excused. A compare that passes says what it didn't count, after
+//! `healthy`.
 //!
 //! The checks are the executables in the config's `dir` (/etc/burrow/health.d,
-//! one small script each, from burrow.updates.health), so every module can
+//! one small script each, from `burrow.health.checks`), so every module can
 //! add its own. Comparing against a snapshot means something that was already
-//! broken never blocks an update, and something an update breaks always does.
+//! broken never blocks a switch, and something a switch breaks always does.
 //!
 //! A report has a line for each: `check:NAME ok` or `check:NAME fail` for
 //! each check, in name order, then `unit:NAME fail` for each failed system
-//! unit and `user-unit:NAME fail` for each of the user's. HOST-heartbeat
+//! unit and `user-unit:NAME fail` for each of the user's. burrow-heartbeat
 //! reads it too.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use serde::Deserialize;
@@ -48,11 +46,11 @@ pub mod heartbeat;
 pub mod notify;
 use diagnostic::Diagnostic;
 
-/// What modules/updates.nix tells HOST-health, as JSON.
+/// What modules/health.nix tells burrow-health, as JSON.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
-    /// HOST-health, as its usage names it.
+    /// burrow-health, as its usage names it.
     pub name: String,
     /// Where the checks are.
     pub dir: PathBuf,
@@ -72,11 +70,6 @@ pub struct Config {
     /// By check: seconds it may run instead, for one that waits on purpose.
     #[serde(default)]
     pub check_timeouts: BTreeMap<String, u64>,
-    /// By check: path to a lock whose fresh mtime (< 60s) defers timeout
-    /// termination (`SIGTERM` and `SIGKILL`) so an in-progress refresh can
-    /// finish (e.g. Claude Code's `.oauth_refresh.lock` for `claude-login`).
-    #[serde(default)]
-    pub check_settle_locks: BTreeMap<String, PathBuf>,
     /// Seconds a compare waits before each look, to let restarts and
     /// reconnects settle.
     pub settle: u64,
@@ -273,11 +266,9 @@ pub fn report(cfg: &Config) -> Vec<Line> {
 
 /// The report and bounded stderr from failed checks, run once per look.
 pub fn report_details(cfg: &Config) -> (Vec<Line>, Vec<(String, String)>) {
-    let (mut lines, mut details) = checks(
-        &cfg.dir,
-        |name| Duration::from_secs(*cfg.check_timeouts.get(name).unwrap_or(&cfg.check_timeout)),
-        |name| cfg.check_settle_locks.get(name).map(PathBuf::as_path),
-    );
+    let (mut lines, mut details) = checks(&cfg.dir, |name| {
+        Duration::from_secs(*cfg.check_timeouts.get(name).unwrap_or(&cfg.check_timeout))
+    });
     for name in &cfg.required {
         if !lines.iter().any(|l| l.check() == Some(name)) {
             let key = format!("{CHECK}{name}");
@@ -294,12 +285,8 @@ pub fn report_details(cfg: &Config) -> (Vec<Line>, Vec<(String, String)>) {
 }
 
 /// Every executable in `dir` but its dotfiles, in name order, as a check
-/// that passes or fails, each given WITHIN (and optional SETTLE_LOCK) to run.
-fn checks<'a>(
-    dir: &Path,
-    within: impl Fn(&str) -> Duration,
-    settle_lock: impl Fn(&str) -> Option<&'a Path>,
-) -> (Vec<Line>, Vec<(String, String)>) {
+/// that passes or fails, each given WITHIN to run.
+fn checks(dir: &Path, within: impl Fn(&str) -> Duration) -> (Vec<Line>, Vec<(String, String)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
@@ -316,7 +303,7 @@ fn checks<'a>(
         .map(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let key = format!("{CHECK}{name}");
-            let (passed, text) = run_check_with_lock(&path, within(&name), settle_lock(&name));
+            let (passed, text) = run_check(&path, within(&name));
             if !passed && !text.is_empty() {
                 details.push((key.clone(), text));
             }
@@ -368,87 +355,17 @@ fn failed_units(cfg: &Config, users: bool) -> Vec<Line> {
 /// whatever is left of it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
-/// Same 60s staleness threshold Claude Code uses for `.oauth_refresh.lock`.
-const REFRESH_LOCK_STALE: Duration = Duration::from_secs(60);
 
 /// Whether the check at `path` exits 0 within `within`. It runs with
 /// nothing on stdin and captures bounded diagnostics, in a process group of its
 /// own. One that runs out of time fails, and its whole group is stopped:
 /// TERM, as timeout(1) sends it, then after GRACE a KILL for whatever is
-/// left, so a check that ignores its TERM doesn't hold HOST-health up.
+/// left, so a check that ignores its TERM doesn't hold burrow-health up.
 pub fn passes(path: &Path, within: Duration) -> bool {
     run_check(path, within).0
 }
 
 fn run_check(path: &Path, within: Duration) -> (bool, String) {
-    run_check_with_lock(path, within, None)
-}
-
-fn lock_fresh(path: &Path, now: SystemTime) -> bool {
-    match fs::symlink_metadata(path) {
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => false,
-        Err(_) => true,
-        Ok(meta) => meta
-            .modified()
-            .ok()
-            .and_then(|at| now.duration_since(at).ok())
-            .is_none_or(|age| age < REFRESH_LOCK_STALE),
-    }
-}
-
-fn wait_while_locked(
-    child: &Child,
-    settle_lock: Option<&Path>,
-    grace: Duration,
-    diagnostic: &mut Diagnostic,
-) -> bool {
-    let Some(lock) = settle_lock else {
-        return false;
-    };
-    if !lock_fresh(lock, SystemTime::now()) {
-        return false;
-    }
-    let mut deadline = Instant::now().checked_add(grace);
-    loop {
-        if exits(child, POLL, diagnostic) {
-            return true;
-        }
-        if lock_fresh(lock, SystemTime::now()) {
-            deadline = Instant::now().checked_add(grace);
-            continue;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return false;
-        }
-    }
-}
-
-fn wait_after_term(
-    child: &Child,
-    grace: Duration,
-    settle_lock: Option<&Path>,
-    diagnostic: &mut Diagnostic,
-) -> bool {
-    let mut deadline = Instant::now().checked_add(grace);
-    loop {
-        if exits(child, POLL, diagnostic) {
-            return true;
-        }
-        if settle_lock.is_some_and(|lock| lock_fresh(lock, SystemTime::now())) {
-            deadline = Instant::now().checked_add(grace);
-            continue;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return false;
-        }
-    }
-}
-
-fn run_check_with_lock(
-    path: &Path,
-    within: Duration,
-    settle_lock: Option<&Path>,
-) -> (bool, String) {
     let Ok(mut child) = Command::new(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -467,14 +384,12 @@ fn run_check_with_lock(
         }
     };
     let finished = exits(&child, within, &mut diagnostic);
-    if !finished && !wait_while_locked(&child, settle_lock, GRACE, &mut diagnostic) {
+    if !finished {
         // Until it's waited for, the check's process ID, and so its group's,
-        // can't be anyone else's. Defer both SIGTERM and SIGKILL while a fresh
-        // settle lock is present so wrappers such as runuser don't kill their
-        // child before it finishes refreshing.
+        // can't be anyone else's.
         let group = Pid::from_child(&child);
         let _ = rustix::process::kill_process_group(group, Signal::TERM);
-        if !wait_after_term(&child, GRACE, settle_lock, &mut diagnostic) {
+        if !exits(&child, GRACE, &mut diagnostic) {
             let _ = rustix::process::kill_process_group(group, Signal::KILL);
         }
     }

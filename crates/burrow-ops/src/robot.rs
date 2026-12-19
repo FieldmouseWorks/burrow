@@ -314,13 +314,13 @@ pub fn deliver(
     let noted = put(stderr, note);
     let mut told = String::new();
     if let Err(e) = &wrote {
-        let _ = writeln!(told, "robot: stdout: {e}: what the calls did stands");
+        let _ = writeln!(told, "burrow-robot: stdout: {e}: what the calls did stands");
     }
     if let Err(e) = &noted {
-        let _ = writeln!(told, "robot: stderr: {e}: what the calls did stands");
+        let _ = writeln!(told, "burrow-robot: stderr: {e}: what the calls did stands");
     }
     if let Err(e) = &ran {
-        let _ = writeln!(told, "robot: {e}");
+        let _ = writeln!(told, "burrow-robot: {e}");
     }
     // The last thing it can say: the return value tells it if this fails too.
     let _ = put(stderr, &told);
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(out.said(), "go");
         assert_eq!(
             err.said(),
-            "note\nrobot: stdout: full: what the calls did stands\n"
+            "note\nburrow-robot: stdout: full: what the calls did stands\n"
         );
     }
 
@@ -475,7 +475,7 @@ mod tests {
     fn a_failed_flush_fails_on_either_stream() {
         let (mut out, mut err) = (Stream::new(usize::MAX, false), Stream::fine());
         assert!(!super::deliver(Ok(()), "got\n", "", &mut out, &mut err));
-        assert!(err.said().contains("robot: stdout: flush failed"));
+        assert!(err.said().contains("burrow-robot: stdout: flush failed"));
         let (mut out, mut err) = (Stream::fine(), Stream::new(usize::MAX, false));
         assert!(!super::deliver(
             Ok(()),
@@ -512,7 +512,7 @@ mod tests {
         ));
         assert_eq!(
             err.said(),
-            "robot: stdout: full: what the calls did stands\nrobot: GET /x: 500\n"
+            "burrow-robot: stdout: full: what the calls did stands\nburrow-robot: GET /x: 500\n"
         );
         let (mut out, mut err) = (Stream::fine(), Stream::fine());
         assert!(!super::deliver(
@@ -523,7 +523,7 @@ mod tests {
             &mut err
         ));
         assert_eq!(out.said(), "got\n");
-        assert_eq!(err.said(), "robot: GET /x: 500\n");
+        assert_eq!(err.said(), "burrow-robot: GET /x: 500\n");
     }
 
     use super::*;

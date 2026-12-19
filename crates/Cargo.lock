@@ -81,7 +81,6 @@ version = "0.0.0"
 dependencies = [
  "burrow-process",
  "burrow-test",
- "serde",
  "serde_json",
  "tempfile",
 ]
@@ -144,9 +143,6 @@ version = "0.0.0"
 dependencies = [
  "burrow-test",
  "rustix",
- "serde",
- "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -433,7 +429,6 @@ name = "gh-token"
 version = "0.0.0"
 dependencies = [
  "base64",
- "burrow-github",
  "burrow-process",
  "burrow-test",
  "gh-token",

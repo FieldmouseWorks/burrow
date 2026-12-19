@@ -486,15 +486,11 @@ impl<'a> Boot<'a> {
         if self.cfg.heavy_busy() {
             return true;
         }
-        let list = |user: bool, patterns: &[String]| -> Option<String> {
+        let list = |patterns: &[String]| -> Option<String> {
             if patterns.is_empty() {
                 return Some(String::new());
             }
-            let mut cmd = Command::new(&self.cfg.tools.systemctl);
-            if user {
-                cmd.args(["--user", "-M", &format!("{}@", self.cfg.user)]);
-            }
-            let out = cmd
+            let out = Command::new(&self.cfg.tools.systemctl)
                 .args([
                     "list-units",
                     "--plain",
@@ -508,18 +504,14 @@ impl<'a> Boot<'a> {
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         };
-        let jobs = list(true, &self.cfg.user_work());
-        let units = list(false, &self.cfg.system_work());
-        if [jobs, units]
-            .iter()
-            .any(|out| out.as_ref().is_none_or(|s| !s.trim().is_empty()))
-        {
+        let units = list(&self.cfg.system_work());
+        if units.as_ref().is_none_or(|s| !s.trim().is_empty()) {
             return true;
         }
         if self.cfg.runners.is_empty() {
             return false;
         }
-        let Some(runners) = list(false, &self.cfg.runners) else {
+        let Some(runners) = list(&self.cfg.runners) else {
             return true;
         };
         runners.lines().any(|line| {

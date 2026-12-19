@@ -12,8 +12,7 @@ token broker.
 MIT licensed. Architecture and invariants are specified in
 [the canon](docs/CANON.md).
 
-All burrow services, timers, sockets, and CLIs use the `burrow-` prefix
-(`burrow.prefix` defaults to `"burrow"`).
+All burrow services, timers, sockets, users, and host CLIs use the `burrow-` prefix (`heavy` and internal helper `gh-token` are the only unprefixed binaries).
 
 ## Modules
 
@@ -40,7 +39,7 @@ once via `burrow.nixosModules.default`.
 | [`browser`](modules/browser.nix) | `burrow.browser` | On-demand (`autoStart = false` by default) signed-in Chromium exposed via Playwright MCP and noVNC, isolated by user and persistent nftables guard. |
 | [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU). |
 | [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons (`burrow-rust-cache-USER`) over Unix sockets in client-side mode for shared Rust builds. |
-| [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests, and `burrow-eval-reserve`. |
+| [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests. |
 | [`github`](modules/github.nix) | `burrow.github` | Per-App GitHub installation-token broker (`burrow-gh-token-NAME`) over Unix sockets for `gh`, `git`, and LFS, with no fallback to personal logins. |
 
 ## Quick start

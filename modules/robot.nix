@@ -1,7 +1,7 @@
-# robot: Hetzner's out-of-band controls (rescue system, hard reset, wake-on-LAN)
-# for a Hetzner dedicated server, from the server itself or from anywhere with
-# the Robot credentials (crates/burrow-ops). Cancelling and reinstalling are left
-# out on purpose, and the guard (crates/burrow-engine-anthropic/src/guard.rs) asks before a raw call to them.
+# burrow-robot: Hetzner's out-of-band controls (rescue system, hard reset,
+# wake-on-LAN) for a Hetzner dedicated server, from the server itself or from
+# anywhere with the Robot credentials (crates/burrow-ops). Cancelling and
+# reinstalling are left out on purpose.
 inputs:
 {
   config,
@@ -21,23 +21,23 @@ let
     }
   );
   robot =
-    pkgs.runCommand "robot"
+    pkgs.runCommand "burrow-robot"
       {
         nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-        meta.mainProgram = "robot";
+        meta.mainProgram = "burrow-robot";
       }
       ''
         makeBinaryWrapper ${
           inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.burrow-ops
         }/bin/burrow-robot \
-          $out/bin/robot --add-flags ${robotConfig}
+          $out/bin/burrow-robot --add-flags ${robotConfig}
       '';
 in
 {
   imports = [ (import ./common.nix inputs) ];
 
   options.burrow.robot = {
-    enable = lib.mkEnableOption "robot, the Hetzner Robot CLI";
+    enable = lib.mkEnableOption "burrow-robot, the Hetzner Robot CLI";
 
     serverIp = lib.mkOption {
       type = lib.types.str;

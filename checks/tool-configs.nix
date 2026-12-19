@@ -14,11 +14,10 @@ let
     grep -qxF ${pkgs.lib.escapeShellArg "usage: ${line}"} err || { echo "${exe} said: $(cat err)"; exit 1; }
   '';
   tool = name: pkgs.lib.getExe burrow.tools.${name};
-  p = burrow.prefix;
 in
 pkgs.runCommand "tool-configs-check" { } (
-  usage (tool "switch") "${p}-switch [FLAKE_DIR | --toplevel PATH | --status | --abort [SYSTEM]] [--allow-downgrade] [--unless-pending]"
-  + usage (tool "confirm") "${p}-confirm [SYSTEM]"
-  + usage (tool "boot") "${p}-boot default SYSTEM | trial [--deadline | --force] | check | status"
+  usage (tool "switch") "burrow-switch [FLAKE_DIR | --toplevel PATH | --status | --abort [SYSTEM]] [--allow-downgrade] [--unless-pending]"
+  + usage (tool "confirm") "burrow-confirm [SYSTEM]"
+  + usage (tool "boot") "burrow-boot default SYSTEM | trial [--deadline | --force] | check | status"
   + "touch $out\n"
 )

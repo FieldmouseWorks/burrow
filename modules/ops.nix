@@ -23,7 +23,7 @@ let
       ManagedOOMMemoryPressure=${action}
     '';
   # The board's own watchdog, by a name no other driver can take (and not
-  # burrow-watchdog, which is the stall watchdog, watchdog.nix). The name
+  # hardware watchdog symlink name). The name
   # carries the identity: systemd reopens its watchdog only when the path it's
   # given changes, so a switch to another identity must change the path too.
   pinned = cfg.watchdog && cfg.watchdogIdentity != null;
@@ -79,7 +79,7 @@ in
         /dev/watchdog0, which is whichever watchdog driver came up first, and a
         kernel can bring a second one (a CPU's overclocking watchdog, say). With
         this set, systemd pets that device whatever the order, in the initrd
-        too, and HOST-health's `watchdog` check fails unless it's the one armed.
+        too, and burrow-health's `watchdog` check fails unless it's the one armed.
       '';
     };
     oomd = lib.mkOption {

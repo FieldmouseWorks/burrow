@@ -1,4 +1,4 @@
-//! `burrow-robot CONFIG [ARGS…]`, which is `robot` (robot.rs) once
+//! `burrow-robot CONFIG [ARGS…]`, the Hetzner Robot CLI once
 //! modules/robot.nix builds the config in.
 
 use std::ffi::OsStr;
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     let cfg = match Config::read(Path::new(config)) {
         Ok(cfg) => cfg,
         Err(e) => {
-            say(format_args!("robot: {e}"));
+            say(format_args!("burrow-robot: {e}"));
             return ExitCode::from(2);
         }
     };
@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     ) {
         Ok(creds) => creds,
         Err(e) => {
-            say(format_args!("robot: {e}"));
+            say(format_args!("burrow-robot: {e}"));
             return ExitCode::FAILURE;
         }
     };

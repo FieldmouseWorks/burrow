@@ -1,5 +1,5 @@
-# HOST-health as the example machine builds it (crates/burrow-health,
-# whose tests are the rest): it reads its config, and installs HOST-health on
+# burrow-health as the example machine builds it (crates/burrow-health,
+# whose tests are the rest): it reads its config, and installs burrow-health on
 # PATH and its checks in /etc/burrow/health.d.
 { self, pkgs, ... }:
 let
@@ -10,7 +10,6 @@ let
       modules = [
         {
           networking.hostName = lib.mkForce "after";
-          burrow.prefix = "changed";
           burrow.health.required = [ "target-required" ];
         }
       ];
@@ -44,8 +43,8 @@ assert host.environment.etc."burrow/health".source == lib.getExe host.burrow.too
 assert lib.assertMsg (lib.all (installed host) essential)
   "missing host checks: ${toString (lib.filter (n: !(installed host n)) essential)}";
 pkgs.runCommand "health-config-check" { } ''
-  got=$(${health} 2>err) || { echo "HOST-health failed (exit $?): $(cat err)"; exit 1; }
-  [ -z "$got" ] || { echo "HOST-health unexpectedly reported: $got"; exit 1; }
+  got=$(${health} 2>err) || { echo "burrow-health failed (exit $?): $(cat err)"; exit 1; }
+  [ -z "$got" ] || { echo "burrow-health unexpectedly reported: $got"; exit 1; }
   [ -x ${targetHealth} ]
   ${targetHealth} > target 2>err
   grep -qx 'check:target-required fail' target

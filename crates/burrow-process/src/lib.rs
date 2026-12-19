@@ -2,7 +2,6 @@
 //! as another user ([`user`]), and now as a stamp since the epoch
 //! ([`stamp`]).
 pub mod durable;
-pub mod eval_reserve;
 pub mod lock;
 pub mod state_reads;
 pub mod systemd;

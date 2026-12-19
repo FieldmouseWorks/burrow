@@ -149,7 +149,7 @@
             inherit cargoArtifacts;
             pname = "burrow-clippy";
             version = "0.0.0";
-            cargoClippyExtraArgs = "--workspace --all-targets --locked -- -D warnings";
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
           }
         );
         rust-test = craneLib.cargoTest (
@@ -160,16 +160,11 @@
             sourceRoot = "source/crates";
             pname = "burrow-test";
             version = "0.0.0";
-            cargoTestExtraArgs = "--workspace --locked";
+            cargoTestExtraArgs = "--workspace";
             nativeCheckInputs = [
               pkgs.git
-              pkgs.gh
-              pkgs.jq
-              pkgs.nixVersions.latest
               pkgs.util-linux
               pkgs.openssl
-              pkgs.curl
-              pkgs.python3
             ];
           }
         );

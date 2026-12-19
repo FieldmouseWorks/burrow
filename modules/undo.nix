@@ -25,12 +25,6 @@ in
       default = 3;
       description = "How long a guard snapshot is kept.";
     };
-    notes = lib.mkOption {
-      type = lib.types.str;
-      default = "";
-      example = "Sanoid also snapshots rpool/safe every 15 minutes.";
-      description = "Said after the guard snapshots in the machine CLAUDE.md's Undo section.";
-    };
   };
 
   config = lib.mkIf cfg.enable {

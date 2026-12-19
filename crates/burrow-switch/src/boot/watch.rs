@@ -61,7 +61,6 @@ fn kick(cfg: &Config) -> Result<(), Broke> {
 }
 /// The units whose ending can make the box idle, as `busy` sees them.
 struct Work {
-    user: Vec<String>,
     system: Vec<String>,
     runners: Vec<String>,
 }
@@ -69,7 +68,6 @@ struct Work {
 impl Work {
     fn of(cfg: &Config) -> Work {
         Work {
-            user: cfg.user_work(),
             system: cfg.system_work(),
             runners: cfg.runners.clone(),
         }
@@ -103,9 +101,6 @@ fn wakes(line: &str, work: &Work) -> bool {
         if manager == "init.scope" {
             let unit = text("UNIT");
             return any(&work.system, unit) || any(&work.runners, unit);
-        }
-        if manager.starts_with("user@") && text("_SYSTEMD_USER_UNIT") == "init.scope" {
-            return any(&work.user, text("USER_UNIT"));
         }
         return false;
     }
@@ -147,7 +142,6 @@ mod tests {
 
     fn work() -> Work {
         Work {
-            user: vec!["proj-*.service".into(), "autoland-proof-*.service".into()],
             system: vec![
                 "box-update.service".into(),
                 "box-backup.service".into(),
@@ -162,9 +156,6 @@ mod tests {
     fn the_work_busy_waits_for_ending_wakes_it() {
         let w = work();
         for line in [
-            // A Claude job exiting by itself: the user manager accounts for it.
-            r#"{"MESSAGE_ID":"ae8f7b866b0347b9af31fe1c80b127c0","USER_UNIT":"proj-burrow\\x2d1.service","_SYSTEMD_UNIT":"user@1001.service","_SYSTEMD_USER_UNIT":"init.scope"}"#,
-            r#"{"MESSAGE_ID":"9d1aaa27d60140bd96365438aad20286","USER_UNIT":"autoland-proof-x.service","_SYSTEMD_UNIT":"user@1001.service","_SYSTEMD_USER_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"7ad2d189f7e94e70a38c781354912448","UNIT":"autoland@a-b.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"d9b373ed55a64feb8242e02dbe79a49c","UNIT":"box-update.service","_SYSTEMD_UNIT":"init.scope"}"#,
             r#"{"MESSAGE_ID":"7ad2d189f7e94e70a38c781354912448","UNIT":"box-backup.service","_SYSTEMD_UNIT":"init.scope"}"#,

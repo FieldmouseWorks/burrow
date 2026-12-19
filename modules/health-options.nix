@@ -15,7 +15,7 @@
       };
       description = ''
         Shell commands that exit 0 while the machine is healthy, by name.
-        HOST-health runs them (and burrow.heartbeat tells the owner about one
+        burrow-health runs them (and burrow.heartbeat tells the owner about one
         that keeps failing). Failure notices include bounded diagnostics from
         failed checks. burrow adds its own (sshd, the nix daemon, user
         manager, ZFS, DNS, GitHub, and tailscale).

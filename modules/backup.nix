@@ -1,4 +1,4 @@
-# Off-site backups: HOST-backup sends each new snapshot of the datasets worth
+# Off-site backups: burrow-backup sends each new snapshot of the datasets worth
 # keeping to a restic repository through rclone (Google Drive, S3, another box
 # over SFTP: anything rclone reaches). Restic deduplicates and compresses
 # (zstd), so after the first run each one sends only what changed, and
@@ -19,10 +19,10 @@ inputs:
 }:
 let
   cfg = config.burrow.backup;
-  inherit (config.burrow) prefix tools;
-  name = "${prefix}-backup";
+  inherit (config.burrow) tools;
+  name = "burrow-backup";
 
-  # HOST-backup (crates/burrow-backup), with its config built in.
+  # burrow-backup (crates/burrow-backup), with its config built in.
   backupConfig = pkgs.writeText "${name}.json" (
     builtins.toJSON {
       inherit name;
@@ -45,7 +45,7 @@ let
       excludeFile = pkgs.writeText "${name}-exclude" (lib.concatLines cfg.exclude);
       scratch = config.burrow.scratchDir;
       inherit (config.burrow) owner user;
-      notify = "${tools.notify}/bin/${prefix}-notify";
+      notify = "${tools.notify}/bin/burrow-notify";
       sudo = "${config.security.wrapperDir}/sudo";
       # What it runs by name, and what those run: restic's rclone, mount's
       # mount.zfs.
@@ -96,7 +96,7 @@ in
   ];
 
   options.burrow.backup = with lib; {
-    enable = mkEnableOption "HOST-backup, each new snapshot of burrow.backup.datasets off the box";
+    enable = mkEnableOption "burrow-backup, each new snapshot of burrow.backup.datasets off the box";
 
     repository = mkOption {
       type = types.str;
@@ -223,7 +223,7 @@ in
         the backup holds everything the snapshot had (what the backup's own
         rules leave out aside) by backing the snapshot up again and comparing
         the two listings: a backup pass, forgotten after, not a restore.
-        `HOST-backup drill PATH` drills anything else.
+        `burrow-backup drill PATH` drills anything else.
       '';
     };
 
@@ -232,7 +232,7 @@ in
       default = 6;
       description = ''
         Hours the newest copy off the box may age before the owner hears
-        about it. Failures before that go to a Claude job, with proj.
+        about it.
       '';
     };
 
