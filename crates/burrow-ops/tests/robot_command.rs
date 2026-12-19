@@ -296,7 +296,7 @@ fn a_refusal_says_robots_reason_after_what_it_got() {
     assert_eq!(stdout.matches("\n}\n").count(), 2, "{stdout}");
     assert_eq!(
         stderr,
-        "robot: GET /reset/203.0.113.7: HTTP 401 UNAUTHORIZED: Unauthorized\n"
+        "burrow-robot: GET /reset/203.0.113.7: HTTP 401 UNAUTHORIZED: Unauthorized\n"
     );
     // A server it doesn't know, and an answer that isn't Robot's.
     let ws = Webservice::serve(&[("POST /wol/203.0.113.7", 502, "<html>bad gateway</html>")]);
@@ -305,14 +305,14 @@ fn a_refusal_says_robots_reason_after_what_it_got() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         said(&out).1,
-        "robot: DELETE /boot/203.0.113.7/rescue: HTTP 404 NOT_FOUND: Not found\n"
+        "burrow-robot: DELETE /boot/203.0.113.7/rescue: HTTP 404 NOT_FOUND: Not found\n"
     );
     let out = b.run(&ws.url, &["wol"]);
     assert_eq!(
         said(&out),
         (
             String::new(),
-            "robot: POST /wol/203.0.113.7: HTTP 502\n".to_owned()
+            "burrow-robot: POST /wol/203.0.113.7: HTTP 502\n".to_owned()
         )
     );
 }
@@ -328,7 +328,7 @@ fn a_redirect_is_a_refusal_and_not_followed() {
         assert_eq!(out.status.code(), Some(1), "{status}");
         assert_eq!(
             said(&out).1,
-            format!("robot: POST /reset/203.0.113.7: HTTP {status}\n")
+            format!("burrow-robot: POST /reset/203.0.113.7: HTTP {status}\n")
         );
         assert_eq!(ws.calls(), ["POST /reset/203.0.113.7"], "{status}");
     }
@@ -342,7 +342,7 @@ fn a_webservice_it_cant_reach_is_said_without_the_credentials() {
     let (stdout, stderr) = said(&out);
     assert_eq!(stdout, "");
     assert!(
-        stderr.starts_with("robot: POST /reset/203.0.113.7: "),
+        stderr.starts_with("burrow-robot: POST /reset/203.0.113.7: "),
         "{stderr}"
     );
     assert!(
@@ -361,7 +361,7 @@ fn without_credentials_it_asks_nothing() {
     assert_eq!(
         said(&out).1,
         format!(
-            "robot: no Robot credentials: put user:password in {}\n",
+            "burrow-robot: no Robot credentials: put user:password in {}\n",
             b.creds.display()
         )
     );

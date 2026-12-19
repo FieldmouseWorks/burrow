@@ -1,6 +1,6 @@
 [package]
 name = "burrow-backup"
-description = "HOST-backup: each new ZFS snapshot off the box through restic, and the daily drill that restores it"
+description = "burrow-backup: each new ZFS snapshot off the box through restic, and the daily drill that restores it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -7,8 +7,6 @@ use std::{fmt, thread, time::Duration};
 
 use serde_json::Value;
 
-pub mod quota;
-
 /// Allocation bound for deadline-bound GitHub reads, including pagination.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 

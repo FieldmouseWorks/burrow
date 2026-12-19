@@ -1,6 +1,6 @@
 [package]
 name = "burrow-health"
-description = "HOST-health, HOST-heartbeat and HOST-notify: the machine's health checks, snapshots, regressions, pings and owner notices"
+description = "burrow-health, burrow-heartbeat and burrow-notify: the machine's health checks, snapshots, regressions, pings and owner notices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

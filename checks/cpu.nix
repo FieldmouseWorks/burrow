@@ -18,7 +18,6 @@ let
       ];
     }).config.burrow.tools.heavy;
   weight = self.nixosConfigurations.example.config.systemd.slices.ci.sliceConfig.CPUWeight;
-  exampleCfg = self.nixosConfigurations.example.config;
   # A gate slice with a dash in its name would be nested: refused.
   nested =
     (builtins.tryEval (
@@ -83,13 +82,6 @@ let
       ];
     }).config;
 in
-assert exampleCfg.burrow.evalReserve.enable;
-assert exampleCfg.users.users ? burrow-eval;
-assert exampleCfg.users.groups ? burrow-eval;
-assert !(builtins.elem "burrow-eval" exampleCfg.users.users.dev.extraGroups);
-assert exampleCfg.systemd.services ? burrow-eval-reserve;
-assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.StateDirectoryMode == "0700";
-assert exampleCfg.systemd.services.burrow-eval-reserve.serviceConfig.RuntimeDirectoryMode == "0755";
 assert threadsOwned.nix.settings.max-jobs == 2;
 assert threadsOwned.nix.settings.cores == 6;
 assert failed threadsOwned == [ ];

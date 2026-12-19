@@ -1,9 +1,9 @@
-# A dead man's switch for system changes: HOST-switch puts a new system live
-# without making it the boot default, and unless HOST-confirm runs in time the
+# A dead man's switch for system changes: burrow-switch puts a new system live
+# without making it the boot default, and unless burrow-confirm runs in time the
 # old one comes back by itself. So an agent can change anything about the box,
 # including what it needs to reach it, and a mistake undoes itself.
 #
-# With trialBoot, the same goes for kernels: HOST-boot boots a new kernel,
+# With trialBoot, the same goes for kernels: burrow-boot boots a new kernel,
 # initrd or kernel command line once, when idle, and GRUB only defaults
 # to it after it came up.
 inputs:
@@ -15,13 +15,13 @@ inputs:
 }:
 let
   cfg = config.burrow.switch;
-  inherit (config.burrow) prefix user stateDir;
-  switch = "${prefix}-switch";
-  confirm = "${prefix}-confirm";
-  boot = "${prefix}-boot";
+  inherit (config.burrow) user stateDir;
+  switch = "burrow-switch";
+  confirm = "burrow-confirm";
+  boot = "burrow-boot";
 
-  switchState = "/run/${prefix}-switch";
-  bootRunState = "/run/${prefix}-boot";
+  switchState = "/run/burrow-switch";
+  bootRunState = "/run/burrow-boot";
   system = pkgs.stdenv.hostPlatform.system;
   # A binary of one of burrow's crates, with its config built in.
   wrapped =
@@ -36,13 +36,13 @@ let
           --add-flags ${conf}
       '';
 
-  # HOST-boot (crates/burrow-switch, whose boot.rs says what each of these
+  # burrow-boot (crates/burrow-switch, whose boot.rs says what each of these
   # is).
   bootTool = wrapped boot "burrow-switch" "burrow-boot" (
     pkgs.writeText "boot.json" (
       builtins.toJSON {
         inherit boot user switchState;
-        busyUnits = [ "${prefix}-backup.service" ];
+        busyUnits = [ "burrow-backup.service" ];
         runners = lib.mapAttrsToList (name: _: "github-runner-${name}.service") (
           config.services.github-runners or { }
         );
@@ -69,12 +69,12 @@ let
     )
   );
 
-  # HOST-switch and HOST-confirm (crates/burrow-switch, whose lib.rs says
+  # burrow-switch and burrow-confirm (crates/burrow-switch, whose lib.rs says
   # what each of these is), one config for both.
   switchConfig = pkgs.writeText "switch.json" (
     builtins.toJSON {
       inherit switch confirm;
-      revert = "${prefix}-revert";
+      revert = "burrow-revert";
       state = switchState;
       flake = config.burrow.flake;
       configuration = cfg.configName;
@@ -250,7 +250,7 @@ in
   ];
 
   options.burrow.switch = {
-    enable = lib.mkEnableOption "HOST-switch and HOST-confirm, system changes with a dead man's switch";
+    enable = lib.mkEnableOption "burrow-switch and burrow-confirm, system changes with a dead man's switch";
 
     configName = lib.mkOption {
       type = lib.types.str;
@@ -262,7 +262,7 @@ in
     confirmWithin = lib.mkOption {
       type = lib.types.str;
       default = "10min";
-      description = "How long a switch waits for HOST-confirm before it reverts (systemd time span).";
+      description = "How long a switch waits for burrow-confirm before it reverts (systemd time span).";
     };
 
     flakeInputs = lib.mkOption {
@@ -272,7 +272,7 @@ in
       description = ''
         The machine flake's inputs. Their revisions go in /etc/burrow/inputs.json,
         self's is the system's configuration revision (unless the flake sets
-        its own), and HOST-switch refuses a system built from an older nixpkgs
+        its own), and burrow-switch refuses a system built from an older nixpkgs
         than the running one (it would quietly undo security fixes) unless told
         --allow-downgrade.
       '';
@@ -370,7 +370,7 @@ in
         ];
 
         # The commit the system was built from, `-dirty` from a dirty tree:
-        # `nixos-version --configuration-revision` says it, and HOST-update and
+        # `nixos-version --configuration-revision` says it, and burrow-switch and
         # the pipeline dispatcher read it to tell what's running.
         system.configurationRevision = lib.mkIf (cfg.flakeInputs ? self) (
           lib.mkDefault (cfg.flakeInputs.self.rev or cfg.flakeInputs.self.dirtyRev or null)

@@ -1,8 +1,8 @@
-# heartbeat's beat as the example machine builds it: its own HOST-heartbeat,
-# with a stand-in for HOST-health and nothing listening where the pings go.
+# heartbeat's beat as the example machine builds it: its own burrow-heartbeat,
+# with a stand-in for burrow-health and nothing listening where the pings go.
 # It reads the config its module builds in and says the beat (a skipped check
 # left out), and a ping that doesn't land is said, without the key, but never
-# fails the beat (a failed unit would make HOST-update's health compare revert
+# fails the beat (a failed unit would make burrow-switch's health compare revert
 # a switch). The beats themselves, and the pings against a stand-in
 # Healthchecks, are crates/burrow-health's heartbeat tests.
 #
@@ -17,9 +17,9 @@
 let
   inherit (pkgs) lib;
 
-  # HOST-health, as far as the beat can tell.
+  # burrow-health, as far as the beat can tell.
   health = pkgs.writeShellScriptBin "burrow-health" ''
-    printf '%s\n' "check:sshd ok" "check:github fail" "check:events ok"
+    printf '%s\n' "check:sshd ok" "check:github fail" "check:disk ok"
   '';
   machine = self.nixosConfigurations.example.extendModules {
     modules = [
@@ -37,11 +37,9 @@ let
     ];
   };
   inherit (machine.config.burrow.heartbeat) check;
-  beat =
-    machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat".serviceConfig.ExecStart;
+  beat = machine.config.systemd.services.burrow-heartbeat.serviceConfig.ExecStart;
   site =
-    slug:
-    machine.config.systemd.services."${machine.config.burrow.prefix}-heartbeat-site-${slug}".serviceConfig.ExecStart;
+    slug: machine.config.systemd.services."burrow-heartbeat-site-${slug}".serviceConfig.ExecStart;
 in
 pkgs.runCommand "heartbeat-check" { } ''
   mkdir creds run

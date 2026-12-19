@@ -31,28 +31,16 @@ pub struct Config {
 /// The longest request read: a target is shorter.
 const MAX_REQUEST: u64 = 256;
 
-pub fn answer(config: &Config, input: impl Read, output: impl Write, now: i64) -> io::Result<()> {
-    answer_with_quota(config, None, input, output, now)
-}
-pub fn answer_with_quota(
+pub fn answer(
     config: &Config,
-    quota: Option<&crate::relay::Config>,
     input: impl Read,
     mut output: impl Write,
     now: i64,
 ) -> io::Result<()> {
     let mut input = BufReader::new(input);
     let mut line = String::new();
-    // A relay request has a fixed preamble; its JSON body is separately bounded.
     input.by_ref().take(MAX_REQUEST).read_line(&mut line)?;
-    if line == "http\n" {
-        let quota = quota.ok_or_else(|| io::Error::other("HTTP relay is not configured"))?;
-        return crate::relay::answer(config, quota, input, output, now);
-    }
-    let reply = match Ok::<_, io::Error>(line.len()) {
-        Ok(_) => token(config, line.strip_suffix('\n').unwrap_or(&line), now),
-        Err(e) => Err(Error::refused(format!("the request: {e}"))),
-    };
+    let reply = token(config, line.strip_suffix('\n').unwrap_or(&line), now);
     let reply = match reply {
         Ok(t) => format!("token {t}\n"),
         Err(e) => {

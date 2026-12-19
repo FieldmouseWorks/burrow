@@ -6,7 +6,7 @@
 # threads for cargo and test runners to size themselves by. A repo's own
 # queue (a repo's gate lock) decides which of its jobs goes next; heavy decides
 # whether the machine has room for it now, and serves who waits for room in
-# the order they came, HOST-update first.
+# the order they came.
 inputs:
 {
   config,
@@ -118,7 +118,6 @@ in
     (lib.mkIf cfg.enable (
       lib.mkMerge [
         {
-          burrow.evalReserve.enable = true;
           environment.systemPackages = [ heavy ];
           systemd.slices = lib.genAttrs cfg.gates.slices (_: {
             sliceConfig.CPUWeight = cfg.gates.weight;

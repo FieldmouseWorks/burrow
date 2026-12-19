@@ -83,11 +83,6 @@ pub struct Tools {
 }
 
 impl Config {
-    /// User units a reboot would cut off (none by default).
-    pub fn user_work(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     /// System units a reboot would cut off (`busy_units`). Runners are apart:
     /// one is busy only while it has a Runner.Worker in it.
     pub fn system_work(&self) -> Vec<String> {
