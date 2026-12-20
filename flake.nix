@@ -52,6 +52,7 @@
         "ops"
         "toolbox"
         "browser"
+        "gate"
         "heartbeat"
         "backup"
         "github"

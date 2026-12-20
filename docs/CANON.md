@@ -22,7 +22,7 @@ Interactive development and orchestration run directly on the host via T3 Code o
 ### Three repositories, one seam
 
 - **A machine's flake** holds host-specific hardware, disko layout, secrets, ahead-of-channel patches, CI runners, and module values (`burrow.*`).
-- **burrow** holds reusable NixOS modules (safety net, ops, browser, toolbox, rust-cache, cpu, github) and the small Rust tools they run.
+- **burrow** holds reusable NixOS modules (safety net, ops, browser, gate, toolbox, rust-cache, cpu, github) and the small Rust tools they run.
 - **Conary** holds the standalone PR provenance ledger (`cn`, `conaryd`, `conary-mcp`), independent of burrow and Nix.
 
 There is no Nix or Cargo dependency from burrow to Conary or back.
