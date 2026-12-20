@@ -16,6 +16,8 @@ import argparse
 import asyncio
 import fcntl
 import grp
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -286,7 +288,7 @@ def http_response(
         f"Content-Type: {content_type}",
         "Content-Security-Policy: frame-ancestors 'none'",
         "X-Frame-Options: DENY",
-        "Referrer-Policy: no-referrer",
+        "Referrer-Policy: same-origin",
         "Cache-Control: no-store",
         f"Content-Length: {len(body)}",
         "Connection: close",
@@ -361,6 +363,7 @@ class GateDaemon:
         self.allowed_users = set(config["ui"].get("allowedUsers") or [])
         self.public_base = (config.get("publicBaseUrl") or "").rstrip("/")
         self.creds_dir = pathlib.Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+        self.csrf_key = secrets.token_bytes(32)
         notify = config.get("notify") or {}
         self.ping_burst = max(1, int(notify.get("pingBurst", 5)))
         self.ping_interval = max(1, int(notify.get("pingInterval", 60)))
@@ -495,6 +498,9 @@ class GateDaemon:
                 return 127, "", f"failed to run action command: {e}"
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _csrf_token(self, pid: str) -> str:
+        return hmac.new(self.csrf_key, pid.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _proposal_url(self, pid: str) -> str:
         return f"{self.public_base}/p/{pid}" if self.public_base else f"/p/{pid}"
@@ -676,8 +682,10 @@ class GateDaemon:
         controls = ""
         if p["status"] == "pending":
             pid_e = html.escape(p["id"])
+            csrf_e = html.escape(self._csrf_token(p["id"]))
             controls = (
                 f"<form method='post' action='/p/{pid_e}/approve'>"
+                f"<input type='hidden' name='csrf' value='{csrf_e}'>"
                 f"<textarea name='note' placeholder='Optional note (or revision feedback if rejecting)'></textarea>"
                 f"<div class='actions'>"
                 f"<button class='approve' type='submit'>Approve &amp; Run</button>"
@@ -750,24 +758,38 @@ class GateDaemon:
                     page = self._render_detail(p)
                     writer.write(http_response("200 OK", "text/html; charset=utf-8", page if method == "GET" else b""))
             elif method == "POST" and path.startswith("/p/") and (path.endswith("/approve") or path.endswith("/reject")):
-                origin = headers.get("origin", "")
-                if not origin or origin not in self.origins:
-                    writer.write(http_response("403 Forbidden", "text/plain; charset=utf-8", b"Forbidden origin\n"))
-                    await writer.drain()
-                    return
                 is_approve = path.endswith("/approve")
                 suffix = "/approve" if is_approve else "/reject"
                 pid = path[len("/p/") : -len(suffix)]
                 ctype = headers.get("content-type", "")
                 note = ""
+                form_csrf = ""
                 if "application/json" in ctype:
                     try:
-                        note = str(json.loads(body.decode("utf-8")).get("note", ""))
+                        parsed_body = json.loads(body.decode("utf-8"))
+                        note = str(parsed_body.get("note", ""))
+                        form_csrf = str(parsed_body.get("csrf", ""))
                     except Exception:
                         note = ""
                 else:
                     form = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
                     note = form.get("note", [""])[0]
+                    form_csrf = form.get("csrf", [""])[0]
+
+                origin = headers.get("origin", "").strip()
+                if origin and origin != "null":
+                    if origin not in self.origins:
+                        writer.write(http_response("403 Forbidden", "text/plain; charset=utf-8", b"Forbidden origin\n"))
+                        await writer.drain()
+                        return
+                else:
+                    # Safari/WebKit may send `Origin: null` or omit `Origin` on
+                    # same-origin HTML form POSTs; require our HMAC form token.
+                    expected_csrf = self._csrf_token(pid)
+                    if not form_csrf or not hmac.compare_digest(form_csrf, expected_csrf):
+                        writer.write(http_response("403 Forbidden", "text/plain; charset=utf-8", b"Forbidden origin\n"))
+                        await writer.drain()
+                        return
 
                 if is_approve:
                     p, state = self.store.claim_for_execution(pid, note, actor)

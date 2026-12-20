@@ -160,20 +160,33 @@ pkgs.testers.runNixOSTest {
         )
         assert "PRIVATE-BODY-TEXT" in page, page
 
-        # Missing or foreign Origin on POST approve is rejected
-        for bad_hdr in ("", "-H 'Origin: https://evil.example'"):
+        # Missing, null (without CSRF token), or foreign Origin on POST approve is rejected
+        for bad_hdr in ("", "-H 'Origin: null'", "-H 'Origin: https://evil.example'"):
             code = machine.succeed(
                 f"curl -s -o /dev/null -w %{{http_code}} -X POST --unix-socket /run/burrow-gate/ui.sock "
                 f"-H 'Tailscale-User-Login: owner@example.com' {bad_hdr} http://localhost/p/{pid}/approve"
             ).strip()
             assert code == "403", code
 
-        # Valid approval executes action with LoadCredential secret
+        # Foreign Origin is STILL rejected even with the valid hidden CSRF token
+        import re
+        m = re.search(r"name='csrf' value='([0-9a-f]+)'", page)
+        assert m, page
+        csrf_tok = m.group(1)
+        code = machine.succeed(
+            f"curl -s -o /dev/null -w %{{http_code}} -X POST --unix-socket /run/burrow-gate/ui.sock "
+            f"-H 'Tailscale-User-Login: owner@example.com' -H 'Origin: https://evil.example' "
+            f"-d 'csrf={csrf_tok}' http://localhost/p/{pid}/approve"
+        ).strip()
+        assert code == "403", code
+
+        # Safari/WebKit form POST with Origin: null + valid CSRF token succeeds
         approved = json.loads(machine.succeed(
             f"curl -fsS -X POST --unix-socket /run/burrow-gate/ui.sock "
             f"-H 'Tailscale-User-Login: owner@example.com' "
-            f"-H 'Origin: https://gate.example.ts.net:8445' "
+            f"-H 'Origin: null' "
             f"-H 'Accept: application/json' "
+            f"-d 'csrf={csrf_tok}' "
             f"http://localhost/p/{pid}/approve"
         ))
         assert approved["status"] == "executed", approved
