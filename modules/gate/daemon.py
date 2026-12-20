@@ -361,6 +361,11 @@ class GateDaemon:
         self.allowed_users = set(config["ui"].get("allowedUsers") or [])
         self.public_base = (config.get("publicBaseUrl") or "").rstrip("/")
         self.creds_dir = pathlib.Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+        notify = config.get("notify") or {}
+        self.ping_burst = max(1, int(notify.get("pingBurst", 5)))
+        self.ping_interval = max(1, int(notify.get("pingInterval", 60)))
+        self.ping_tokens = float(self.ping_burst)
+        self.ping_last_refill = time.monotonic()
 
     def _read_cred(self, name: str):
         if not name or not str(self.creds_dir):
@@ -370,13 +375,47 @@ class GateDaemon:
             return None
         return p.read_text("utf-8").strip()
 
-    def send_push(self, proposal: dict):
+    def _notify_endpoint(self):
         notify = self.cfg.get("notify") or {}
         url = notify.get("url") or ""
         if not url and notify.get("urlCredential"):
             url = self._read_cred(notify["urlCredential"]) or ""
+        token = self._read_cred(notify.get("tokenCredential") or "")
+        return url, token
+
+    def _allow_ping(self) -> bool:
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.ping_last_refill)
+        self.ping_last_refill = now
+        self.ping_tokens = min(float(self.ping_burst), self.ping_tokens + elapsed / float(self.ping_interval))
+        if self.ping_tokens < 1.0:
+            return False
+        self.ping_tokens -= 1.0
+        return True
+
+    def send_ntfy(self, title: str, message: str, click_url: str = "", priority: str = "default", tags: str = ""):
+        url, token = self._notify_endpoint()
         if not url:
-            return
+            return False, "notify URL not configured"
+        headers = {
+            "Title": title[:160],
+            "Priority": priority if priority in ("min", "low", "default", "high", "urgent") else "default",
+        }
+        if tags:
+            headers["Tags"] = tags
+        if click_url:
+            headers["Click"] = click_url[:512]
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, data=message[:1000].encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                r.read(256)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    def send_push(self, proposal: dict):
         action_cfg = self.actions.get(proposal["action"], {})
         summary_parts = []
         payload = proposal.get("payload") or {}
@@ -390,23 +429,16 @@ class GateDaemon:
         body_lines = [proposal["title"]]
         if summary_parts:
             body_lines.append(" | ".join(summary_parts))
-        msg = "\n".join(body_lines)[:300].encode("utf-8")
-        headers = {
-            "Title": f"Approve {proposal['action']}",
-            "Priority": "high",
-            "Tags": "lock",
-        }
-        if self.public_base:
-            headers["Click"] = f"{self.public_base}/p/{proposal['id']}"
-        token = self._read_cred(notify.get("tokenCredential") or "")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(url, data=msg, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                r.read(256)
-        except Exception as e:
-            print(f"burrow-gate: notify failed: {e}", file=sys.stderr, flush=True)
+        click = f"{self.public_base}/p/{proposal['id']}" if self.public_base else ""
+        ok, err = self.send_ntfy(
+            f"Approve {proposal['action']}",
+            "\n".join(body_lines)[:300],
+            click_url=click,
+            priority="high",
+            tags="lock",
+        )
+        if not ok and err != "notify URL not configured":
+            print(f"burrow-gate: notify failed: {err}", file=sys.stderr, flush=True)
 
     def execute_action_sync(self, proposal: dict):
         action_name = proposal["action"]
@@ -503,6 +535,34 @@ class GateDaemon:
                 for p in items:
                     p["url"] = self._proposal_url(p["id"])
                 send_json("200 OK", {"proposals": items})
+            elif method == "POST" and path == "/ping":
+                try:
+                    req = json.loads(body.decode("utf-8"))
+                except Exception:
+                    send_json("400 Bad Request", {"error": "invalid JSON body"})
+                    await writer.drain()
+                    return
+                title = str(req.get("title") or "").strip()[:160]
+                message = str(req.get("message") or title).strip()[:1000]
+                click_url = str(req.get("url") or "").strip()[:512]
+                priority = str(req.get("priority") or "default").strip()
+                if not title:
+                    send_json("400 Bad Request", {"error": "title is required"})
+                    await writer.drain()
+                    return
+                if not self._allow_ping():
+                    send_json("429 Too Many Requests", {"error": "ping rate limit exceeded"})
+                    await writer.drain()
+                    return
+                ok, err = await asyncio.to_thread(self.send_ntfy, title, message, click_url, priority, "bell")
+                append_jsonl(
+                    self.store.audit_path,
+                    {"ts": now_ts(), "event": "ping", "title": title, "ok": ok},
+                )
+                if not ok:
+                    send_json("502 Bad Gateway", {"error": err})
+                else:
+                    send_json("200 OK", {"sent": True, "title": title})
             elif method == "POST" and path == "/proposals":
                 try:
                     req = json.loads(body.decode("utf-8"))

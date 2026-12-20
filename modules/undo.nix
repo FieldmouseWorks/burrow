@@ -14,6 +14,54 @@ inputs:
 let
   cfg = config.burrow.undo;
   zfs = config.boot.zfs.package;
+  undoCli = pkgs.writeShellApplication {
+    name = "burrow-undo";
+    runtimeInputs = [
+      zfs
+      pkgs.coreutils
+      pkgs.gawk
+      pkgs.gnused
+    ];
+    text = ''
+      set -euo pipefail
+      datasets=(${lib.escapeShellArgs cfg.datasets})
+      cmd="''${1:-}"
+      case "$cmd" in
+        snap)
+          label="''${2:-manual}"
+          clean=$(printf '%s' "$label" | sed 's/[^a-zA-Z0-9._-]/-/g; s/^-*//; s/-*$//' | cut -c1-48)
+          clean="''${clean:-manual}"
+          tag="pre-''${clean}-$(date -u +%Y%m%d-%H%M%S)"
+          for ds in "''${datasets[@]}"; do
+            zfs snapshot "''${ds}@''${tag}"
+            printf '%s@%s\n' "$ds" "$tag"
+          done
+          ;;
+        list)
+          zfs list -H -t snapshot -o name,creation,used -r "''${datasets[@]}" \
+            | awk '$1 ~ /@pre-/'
+          ;;
+        path)
+          snap="''${2:-}"
+          [ -n "$snap" ] || { echo "usage: burrow-undo path <pre-...>" >&2; exit 2; }
+          snap="''${snap#*@}"
+          for ds in "''${datasets[@]}"; do
+            mp=$(zfs list -H -o mountpoint "$ds")
+            if [ -n "$mp" ] && [ "$mp" != "none" ] && [ "$mp" != "legacy" ]; then
+              printf '%s/.zfs/snapshot/%s\n' "$mp" "$snap"
+            else
+              mp=$(awk -v d="$ds" '$1 == d { print $2; exit }' /proc/mounts)
+              [ -n "$mp" ] && printf '%s/.zfs/snapshot/%s\n' "$mp" "$snap"
+            fi
+          done
+          ;;
+        *)
+          echo "usage: burrow-undo snap [LABEL] | list | path <SNAP>" >&2
+          exit 2
+          ;;
+      esac
+    '';
+  };
 in
 {
   imports = [ (import ./common.nix inputs) ];
@@ -36,6 +84,8 @@ in
         message = "burrow.undo: set burrow.undo.datasets to the datasets the guard should snapshot.";
       }
     ];
+
+    environment.systemPackages = [ undoCli ];
 
     systemd.services.burrow-undo-prune = {
       description = "Drop guard-hook snapshots older than ${toString cfg.keepDays} days";
