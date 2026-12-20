@@ -36,7 +36,7 @@ once via `burrow.nixosModules.default`.
 
 | Module | Option | What it does |
 | --- | --- | --- |
-| [`browser`](modules/browser.nix) | `burrow.browser` | On-demand (`autoStart = false` by default) signed-in Chromium exposed via Playwright MCP and noVNC, isolated by user and persistent nftables guard. |
+| [`browser`](modules/browser.nix) | `burrow.browser` | On-demand (`autoStart = false` by default) signed-in `--headless=new` Chromium with auto-detected GPU, idle auto-stop, `burrow-browser` CLI + Playwright MCP, and a mobile/desktop CDP viewer over TCP or Unix socket, isolated by user and persistent nftables guard. |
 | [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU). |
 | [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons (`burrow-rust-cache-USER`) over Unix sockets in client-side mode for shared Rust builds. |
 | [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests. |
