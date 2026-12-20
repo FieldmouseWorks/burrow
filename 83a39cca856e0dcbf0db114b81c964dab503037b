@@ -1,0 +1,85 @@
+{
+  "conary": "note v1",
+  "change": "56afs9n4m95swt7zn23n5gnwqm",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2061,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2061",
+  "summary": "gate: add burrow.gate human-in-the-loop approval broker module",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "17358a1f9129c7096d5c2d00db0d839ebd3ac2568806b8db43f9331a68b1fa6f",
+    "before": "69c2c3e55689e7853cf67c1d69930e7c12bfa2d5",
+    "after": "83a39cca856e0dcbf0db114b81c964dab503037b",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797737671000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854379/job/156058930058"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854379/job/156058052191"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854379/job/156058052166"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854379/job/156057990923"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854154/job/156057990460"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2061)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854154"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2061)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854154"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2061)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854154"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2061)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/50575854154"
+    }
+  ]
+}
