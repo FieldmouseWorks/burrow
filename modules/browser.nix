@@ -1,15 +1,19 @@
-# browser: a Chromium that stays up on the machine, signed in to the owner's
-# accounts by the owner, that job engines on the machine can drive. The owner
-# watches it and signs in through noVNC in their own browser; agents drive it
-# with Playwright's MCP server over the Chrome DevTools Protocol (CDP).
+# browser: a Chromium that stays signed in to the owner's accounts, that agents
+# can drive over CDP (via `burrow-browser` CLI or `burrow-browser-mcp`) and the
+# owner can watch and take over from a phone or laptop via a lightweight CDP
+# screencast viewer (over TCP or a Unix socket for `tailscale serve` HTTPS).
+#
+# Runs Chromium directly in `--headless=new` mode (auto-enabling Intel/Mesa EGL
+# hardware rendering when `/dev/dri/renderD128` and `/run/opengl-driver/lib/dri`
+# are present, and falling back to `--disable-gpu` on GPU-less hosts/VMs)—no
+# Xvnc, no window manager, no noVNC.
 #
 # Its profile holds the owner's sessions, so it's kept like a secret: its own
-# user, mode 0700, outside the data dataset the sandboxes clone. Its X display
-# lives in a private /tmp and its VNC on a socket only that user opens. CDP
-# and the viewer are TCP on this machine, so the firewall refuses both to
-# every local user but burrow.user: not the sandboxes' egress proxy, the
-# reviewers or CI. The viewer is open to the network only on
-# burrow.browser.viewer.interfaces.
+# user (`burrow-browser`), mode 0700, outside the data dataset. CDP and the
+# viewer's TCP port are guarded by an always-active nftables table: only
+# `burrow.user` (and the confined `burrow-browser` viewer for CDP) may connect
+# locally, and remote TCP access to the viewer is restricted solely to
+# `viewer.interfaces`.
 inputs:
 {
   config,
@@ -24,12 +28,6 @@ let
   account = "burrow-browser";
   stateDir = "/var/lib/${account}";
   runDir = "/run/${account}";
-  # Its own X server in a private /tmp: no other display to clash with.
-  display = ":0";
-  ports = [
-    cfg.cdpPort
-    cfg.viewer.port
-  ];
   uid = toString config.users.users.${user}.uid;
   nft = config.networking.nftables.enable;
   # What keeps everyone else off its ports: nothing listens without it.
@@ -44,7 +42,10 @@ let
     chain output {
       type filter hook output priority filter; policy accept;
       oifname "lo" tcp dport { ${
-        lib.concatMapStringsSep ", " toString ports
+        lib.concatMapStringsSep ", " toString [
+          cfg.cdpPort
+          cfg.viewer.port
+        ]
       } } meta skuid != ${uid} reject with tcp reset
     }
     chain input {
@@ -54,10 +55,6 @@ let
       } } reject with tcp reset
     }
   '';
-  # Under iptables nothing else loads it, so a unit of its own does: replacing
-  # the table in one `nft -f` (an install or reload that fails leaves the old
-  # one), and deleting it the same way, which is a no-op when it's gone and an
-  # error when it can't be done.
   dropTable = ''
     table inet ${account} {}
     delete table inet ${account}
@@ -71,12 +68,10 @@ let
   );
   nftDrop = pkgs.writeText "${account}-drop.nft" dropTable;
 
-  # Playwright's MCP server saves a file Claude names (a screenshot, a page's
-  # text) in Claude's workspace, the checkout it works in, and only the ones it
-  # names itself in its output dir. A page from a signed-in site, or a key read
-  # off one, would land where git and backups see it. Patched, every file it
-  # writes goes to the output dir unless Claude gives a full path. A Playwright
-  # that no longer has this line fails the build rather than lose the patch.
+  # Playwright's MCP server saves a file an agent names (a screenshot, a page's
+  # text) in the agent's workspace, the checkout it works in, and only the ones
+  # it names itself in its output dir. Patched, every file it writes goes to
+  # the output dir unless an absolute path is given.
   mcpServer = cfg.mcpPackage.override (args: {
     playwright-test = args.playwright-test.overrideAttrs (old: {
       postInstall = (old.postInstall or "") + ''
@@ -89,26 +84,75 @@ let
     });
   });
 
-  # What Claude starts for each session: Playwright's MCP server on the running
-  # browser. What it saves goes to the user's runtime dir (RAM, the user's
-  # alone), not the project, unless Claude gives a full path.
+  # Zero-idle-token CLI for driving the signed-in browser over CDP.
+  cli = pkgs.writeShellApplication {
+    name = "burrow-browser";
+    text = ''
+      export BURROW_BROWSER_CDP_PORT=${toString cfg.cdpPort}
+      export BURROW_BROWSER_UNIT=${account}.service
+      export BURROW_BROWSER_SYSTEMCTL=${pkgs.systemd}/bin/systemctl
+      exec ${pkgs.python3}/bin/python3 -I ${./browser/cli.py} "$@"
+    '';
+  };
+
+  # Playwright MCP wrapper: wakes the browser automatically if asleep, then
+  # attaches to CDP with outputs confined to $XDG_RUNTIME_DIR/burrow-browser.
   mcp = pkgs.writeShellApplication {
     name = "burrow-browser-mcp";
     text = ''
+      ${cli}/bin/burrow-browser wake >/dev/null
       exec ${lib.getExe mcpServer} --cdp-endpoint http://127.0.0.1:${toString cfg.cdpPort} \
         --output-dir "''${XDG_RUNTIME_DIR:?}/burrow-browser" "$@"
     '';
   };
-  # The browser is up once its DevTools port answers burrow.user, the only one
-  # it answers: not once it's listening, as a busy Chromium accepts the
-  # connection long before it answers on it.
+
+  # Launch Chromium in `--headless=new`, auto-enabling hardware EGL on hosts
+  # with `/dev/dri/renderD128` + Mesa drivers and falling back to `--disable-gpu`
+  # in GPU-less VMs. Derives a clean non-HeadlessChrome User-Agent from the
+  # installed binary's major version so strict sign-in flows (Google, SSO) work.
+  launch = pkgs.writeShellScript "${account}-launch" ''
+    set -euo pipefail
+    ver=$(${lib.getExe cfg.package} --version 2>/dev/null | ${pkgs.gnugrep}/bin/grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | ${pkgs.coreutils}/bin/head -n1 || true)
+    major="''${ver%%.*}"
+    major="''${major:-130}"
+    ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/''${major}.0.0.0 Safari/537.36"
+
+    gpu_args=(--disable-gpu)
+    if [ -c /dev/dri/renderD128 ] && [ -d /run/opengl-driver/lib/dri ]; then
+      gpu_args=(
+        --use-gl=angle
+        --use-angle=gl-egl
+        --enable-webgl
+        --ignore-gpu-blocklist
+      )
+    fi
+
+    exec ${lib.getExe cfg.package} \
+      --headless=new \
+      --ozone-platform=headless \
+      "''${gpu_args[@]}" \
+      --user-data-dir=${lib.escapeShellArg "${stateDir}/profile"} \
+      --profile-directory=${lib.escapeShellArg cfg.profile} \
+      --remote-debugging-port=${toString cfg.cdpPort} \
+      --remote-debugging-address=127.0.0.1 \
+      --disable-blink-features=AutomationControlled \
+      --user-agent="$ua" \
+      --password-store=basic \
+      --no-first-run \
+      --no-default-browser-check \
+      --window-size=1280,800 \
+      --restore-last-session
+  '';
+
+  # Ready once DevTools answers burrow.user, not merely once the socket binds.
   ready = pkgs.writeShellScript "${account}-ready" ''
     until ${lib.getExe pkgs.curl} -fsS -o /dev/null http://127.0.0.1:${toString cfg.cdpPort}/json/version; do
-      sleep 0.5
+      ${pkgs.coreutils}/bin/sleep 0.2
     done
   '';
-  # Closed as its window would be (`Browser.close` over CDP), so Chromium
-  # flushes cookies held in memory before exiting; a SIGTERM skips that flush.
+
+  # Closed via `Browser.close` over CDP so Chromium flushes session cookies to
+  # disk before exiting; a bare SIGTERM skips that flush.
   close = pkgs.writeShellScript "${account}-close" ''
     set -euo pipefail
     [ -n "''${MAINPID:-}" ] && [[ "$MAINPID" =~ ^[0-9]+$ ]] || {
@@ -131,9 +175,7 @@ let
     echo "${account}-close: the browser was still up 20s after Browser.close" >&2
     exit 1
   '';
-  # Each piece runs as the browser's user, sees no /home, and writes only its
-  # state and runtime dirs. Chromium's own sandbox needs user namespaces, so
-  # those stay allowed.
+
   confined = {
     User = account;
     Group = account;
@@ -144,16 +186,10 @@ let
     NoNewPrivileges = true;
     Restart = "always";
     RestartSec = 1;
+    TimeoutStopSec = "35s";
   };
-  # The pieces that draw on the display share its /tmp, where its socket is.
-  onDisplay = {
-    requires = [ "${account}-display.service" ];
-    after = [ "${account}-display.service" ];
-    partOf = [ "${account}-display.service" ];
-    wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
-    unitConfig.JoinsNamespaceOf = "${account}-display.service";
-    environment.DISPLAY = display;
-  };
+
+  viewerListenHost = if cfg.viewer.interfaces == [ ] then "127.0.0.1" else "0.0.0.0";
 in
 {
   imports = [ (import ./common.nix inputs) ];
@@ -165,10 +201,21 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Whether to start the browser, display, window manager, and noVNC viewer
-        automatically at boot. When false, the firewall guard still loads at
-        boot while the browser starts on demand (`systemctl start
-        burrow-browser burrow-browser-viewer`).
+        Whether to start Chromium (`burrow-browser.service`) automatically at
+        boot. When false, the firewall guard still loads at boot while Chromium
+        wakes on demand via `burrow-browser`, `burrow-browser-mcp`, or the
+        viewer.
+      '';
+    };
+
+    idleTimeout = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 900;
+      description = ''
+        Seconds of inactivity (no connected viewer WebSocket and no established
+        CDP clients) before `burrow-browser-viewer` gracefully stops
+        `burrow-browser.service` (flushing cookies via `Browser.close`). Set to
+        `0` to disable idle shutdown.
       '';
     };
 
@@ -176,69 +223,90 @@ in
       type = lib.types.package;
       default = pkgs.chromium;
       defaultText = lib.literalExpression "pkgs.chromium";
-      description = "The browser. It has to speak CDP: Chromium or Chrome.";
+      description = "The browser. It has to speak CDP and `--headless=new`: Chromium or Chrome.";
     };
 
     mcpPackage = lib.mkOption {
       type = lib.types.package;
       default = pkgs.playwright-mcp;
       defaultText = lib.literalExpression "pkgs.playwright-mcp";
-      description = "Playwright's MCP server, which Claude drives the browser with: nixpkgs' playwright-mcp or one built like it, which the module patches so the files Claude names go to its output dir too.";
+      description = "Playwright's MCP server (`burrow-browser-mcp`), patched so agent-named files also land in `$XDG_RUNTIME_DIR/burrow-browser`.";
     };
 
     profile = lib.mkOption {
       type = lib.types.strMatching "[^/]+";
       default = "Default";
       example = "Profile 1";
-      description = "The Chromium profile it opens, the one your logins are in, by its directory's name in ${stateDir}/profile. It opens that one at every start, so a person added in the viewer doesn't leave it on Chromium's profile picker, where Claude can't reach your logins.";
+      description = "The Chromium profile directory name under ${stateDir}/profile holding the owner's logins.";
     };
 
     cdpPort = lib.mkOption {
       type = lib.types.port;
       default = 9222;
-      description = "The browser's DevTools port, which Chromium opens on 127.0.0.1, for burrow.user only.";
+      description = "The browser's DevTools port on 127.0.0.1, restricted to burrow.user and burrow-browser.";
     };
 
     viewer = {
+      autoStart = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.autoStart;
+        defaultText = lib.literalExpression "config.burrow.browser.autoStart";
+        description = ''
+          Whether to start the lightweight CDP screencast viewer at boot. Set
+          `true` with `autoStart = false` to keep the viewer ready (e.g. behind
+          `tailscale serve` HTTPS) while Chromium itself wakes on demand and
+          sleeps when idle.
+        '';
+      };
+
       port = lib.mkOption {
         type = lib.types.port;
         default = 6080;
-        description = "noVNC, the owner's view of the browser, at /vnc.html.";
+        description = "TCP port for the viewer (loopback-only unless `viewer.interfaces` is non-empty).";
       };
+
+      socketPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "${runDir}/viewer.sock";
+        description = ''
+          Unix domain socket path for the viewer (mode `0660`, owned by
+          `burrow-browser:burrow-browser`), suitable for `tailscale serve
+          unix:...` HTTPS proxying without exposing any TCP port on network
+          interfaces. Set to `null` to disable.
+        '';
+      };
+
       interfaces = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
         example = [ "tailscale0" ];
         description = ''
-          Interfaces the viewer is open on, such as a tailnet's. It asks for no
-          password: whoever reaches it can use every account the browser is
-          signed in to, so only name interfaces that reach only the owner.
-          Empty: only burrow.user on the machine, or an SSH tunnel
-          (`ssh -L PORT:localhost:PORT`).
+          Network interfaces on which the viewer's TCP port is reachable. Empty
+          keeps TCP bound to 127.0.0.1 only (recommended when exposing via
+          `tailscale serve unix:/run/burrow-browser/viewer.sock`).
         '';
       };
-    };
 
-    viewer.origins = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = map (h: "http://${h}:${toString cfg.viewer.port}") [
-        "localhost"
-        "127.0.0.1"
-        hostName
-      ];
-      defaultText = lib.literalExpression ''map (h: "http://''${h}:''${toString cfg.viewer.port}") [ "localhost" "127.0.0.1" config.networking.hostName ]'';
-      description = ''
-        The addresses the owner opens the viewer at, as origins: its WebSocket
-        refuses a page from anywhere else, so another site open in their browser
-        can't watch or drive it.
-      '';
+      origins = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = map (h: "http://${h}:${toString cfg.viewer.port}") [
+          "localhost"
+          "127.0.0.1"
+          hostName
+        ];
+        defaultText = lib.literalExpression ''map (h: "http://''${h}:''${toString cfg.viewer.port}") [ "localhost" "127.0.0.1" config.networking.hostName ]'';
+        description = ''
+          Allowed `Origin` values for the viewer's `/ws` WebSocket endpoint
+          (include your `https://<host>.<tailnet>.ts.net:<port>` origin when
+          fronting via `tailscale serve`).
+        '';
+      };
     };
   };
 
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        # CDP and the viewer answer anyone who can connect.
         assertion = config.networking.firewall.enable;
         message = "burrow.browser needs networking.firewall: it keeps every user but burrow.user off the browser's ports.";
       }
@@ -251,6 +319,7 @@ in
     users.users.${account} = {
       isSystemUser = true;
       group = account;
+      extraGroups = [ "render" ];
       home = stateDir;
     };
     users.groups.${account} = { };
@@ -258,144 +327,107 @@ in
     # Without fonts every page is boxes.
     fonts.enableDefaultPackages = lib.mkDefault true;
 
-    environment.systemPackages = [ mcp ];
+    # Allow burrow.user (CLI, MCP, and the confined viewer) to wake/stop
+    # burrow-browser units cleanly without sudo or password prompts.
+    security.polkit.enable = true;
+    security.polkit.extraConfig = ''
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            (action.lookup("unit") == "${account}.service" ||
+             action.lookup("unit") == "${account}-viewer.service") &&
+            subject.user == "${user}") {
+          return polkit.Result.YES;
+        }
+      });
+    '';
+
+    environment.systemPackages = [
+      cli
+      mcp
+    ];
 
     systemd.slices.${account}.description = "The signed-in browser";
 
     systemd.services = {
-      # The screen: an X server whose VNC is a socket only its user opens. No
-      # TCP, no abstract socket; its X socket is in its private /tmp.
-      "${account}-display" = {
-        description = "The browser's screen";
+      "${account}" = {
+        description = "The signed-in browser";
         wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
-        # Everything else runs on the screen, so it all stops with the rules.
         bindsTo = [ guard ];
         after = [ guard ];
-        serviceConfig = confined // {
-          RuntimeDirectory = account;
-          RuntimeDirectoryMode = "0700";
-          ExecStart = lib.escapeShellArgs [
-            "${pkgs.tigervnc}/bin/Xvnc"
-            display
-            "-rfbunixpath"
-            "${runDir}/vnc.sock"
-            "-rfbport"
-            "-1"
-            "-SecurityTypes"
-            "None"
-            "-AlwaysShared"
-            "-nolisten"
-            "tcp"
-            "-nolisten"
-            "local"
-            "-geometry"
-            "1280x800"
-            "-desktop"
-            "${hostName} browser"
-          ];
-          ExecStartPost = "${pkgs.bash}/bin/bash -c 'until [ -S /tmp/.X11-unix/X0 ]; do sleep 0.1; done'";
-        };
-      };
-
-      # Every window full screen, and still so when the viewer resizes it.
-      "${account}-wm" = onDisplay // {
-        description = "The browser's window manager";
-        serviceConfig = confined // {
-          ExecStart = "${pkgs.matchbox}/bin/matchbox-window-manager -use_titlebar no";
-          SuccessExitStatus = "1";
-        };
-      };
-
-      "${account}" = onDisplay // {
-        description = "The signed-in browser";
-        environment = onDisplay.environment // {
-          HOME = stateDir;
-        };
+        environment.HOME = stateDir;
         serviceConfig = confined // {
           StateDirectory = account;
           StateDirectoryMode = "0700";
-          # Closed as its window would be, so it writes its cookies first. As
-          # burrow.user: the only one its DevTools port answers.
           ExecStop = "+${pkgs.util-linux}/bin/runuser -u ${user} -- ${close}";
-          # Started once Claude can drive it, so whatever waits on the unit
-          # (a restart, a switch, a boot) waits for that. A loaded machine can
-          # take minutes; past this it's restarted.
           ExecStartPost = "+${pkgs.util-linux}/bin/runuser -u ${user} -- ${ready}";
           TimeoutStartSec = "10min";
-          ExecStart = lib.escapeShellArgs [
-            (lib.getExe cfg.package)
-            "--user-data-dir=${stateDir}/profile"
-            # With two profiles and none named, Chromium asks which at every
-            # start, and the MCP server gets none of the logins meanwhile.
-            "--profile-directory=${cfg.profile}"
-            "--remote-debugging-port=${toString cfg.cdpPort}"
-            # No keyring here: Chromium would wait for one.
-            "--password-store=basic"
-            "--no-first-run"
-            "--no-default-browser-check"
-            "--start-maximized"
-            # Its screen has no GL (Xvnc has no GLX), so the GPU process fails
-            # to start, exits and is started again, over and over, while the
-            # browser waits on it; it draws in software either way.
-            "--disable-gpu"
-            # Its tabs come back after a restart, and with them the cookies
-            # that have no expiry date, which many sites keep a login in:
-            # without it, every restart (a deploy, a reboot) signs the owner
-            # out of those.
-            "--restore-last-session"
-          ];
+          ExecStart = "${launch}";
         };
       };
 
-      # noVNC and the WebSocket it talks to the screen through.
       "${account}-viewer" = {
-        description = "The owner's view of the browser (noVNC)";
-        # It asks for no password, so a page of any other site in the owner's
-        # browser mustn't get to open its WebSocket.
-        requires = [ "${account}-display.service" ];
-        after = [ "${account}-display.service" ];
-        partOf = [ "${account}-display.service" ];
-        wantedBy = lib.mkIf cfg.autoStart [ "multi-user.target" ];
+        description = "The owner's view of the browser (CDP screencast)";
+        wantedBy = lib.mkIf cfg.viewer.autoStart [ "multi-user.target" ];
+        bindsTo = [ guard ];
+        after = [ guard ];
         serviceConfig = confined // {
-          ExecStart = lib.escapeShellArgs [
-            "${pkgs.python3.withPackages (ps: [ ps.websockify ])}/bin/python3"
-            "-I"
-            "${./browser/viewer.py}"
-            "--web=${pkgs.novnc}/share/webapps/novnc"
-            "--file-only"
-            "--unix-target=${runDir}/vnc.sock"
-            "--auth-plugin=websockify.auth_plugins.ExpectOrigin"
-            "--auth-source=${lib.concatStringsSep " " cfg.viewer.origins}"
-            (toString cfg.viewer.port)
+          # Run as burrow.user (so CDP's uid guard allows it without hardcoding
+          # a numeric uid for burrow-browser), confined away from /home, /data,
+          # and the browser's raw profile directory.
+          User = user;
+          Group = account;
+          InaccessiblePaths = [
+            "-/data"
+            "-${stateDir}"
           ];
+          RuntimeDirectory = account;
+          RuntimeDirectoryMode = "0750";
+          ExecStart = lib.escapeShellArgs (
+            [
+              "${pkgs.python3}/bin/python3"
+              "-I"
+              "${./browser/viewer.py}"
+              "--cdp-port"
+              (toString cfg.cdpPort)
+              "--listen-host"
+              viewerListenHost
+              "--port"
+              (toString cfg.viewer.port)
+              "--browser-unit"
+              "${account}.service"
+              "--systemctl"
+              "${pkgs.systemd}/bin/systemctl"
+              "--ss-bin"
+              "${pkgs.iproute2}/bin/ss"
+              "--idle-timeout"
+              (toString cfg.idleTimeout)
+            ]
+            ++ lib.optionals (cfg.viewer.socketPath != null) [
+              "--unix-socket"
+              cfg.viewer.socketPath
+            ]
+            ++ [ "--origins" ]
+            ++ cfg.viewer.origins
+          );
         };
       };
     };
 
-    # Only burrow.user may connect to CDP or the viewer from this machine
-    # (connections to its own addresses leave through lo, whatever the
-    # address), and from elsewhere only the viewer, on viewer.interfaces, even
-    # where the firewall trusts an interface or opens the port more widely.
     networking.firewall.interfaces = lib.genAttrs cfg.viewer.interfaces (_: {
       allowedTCPPorts = [ cfg.viewer.port ];
     });
     systemd.services."${account}-guard" = lib.mkIf (!nft) {
       description = "Keep everyone but ${user} off the browser's ports";
       wantedBy = [ "multi-user.target" ];
-      # A change replaces the table in place; a restart would open a gap.
       reloadIfChanged = true;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${pkgs.nftables}/bin/nft -f ${nftLoad}";
         ExecReload = "${pkgs.nftables}/bin/nft -f ${nftLoad}";
-        # Post, not Stop: it runs after a failed start too, and after
-        # everything listening has stopped (the screen is After= this unit).
         ExecStopPost = "${pkgs.nftables}/bin/nft -f ${nftDrop}";
       };
     };
-    # Under nftables, part of the ruleset, which loads in one transaction and
-    # goes with the module.
     networking.nftables.tables.${account} = lib.mkIf nft {
       family = "inet";
       content = rules;
