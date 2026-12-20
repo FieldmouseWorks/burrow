@@ -96,6 +96,8 @@ let
         url = cfg.notify.url;
         urlCredential = if cfg.notify.urlFile != null then "notify-url" else null;
         tokenCredential = if cfg.notify.tokenFile != null then "notify-token" else null;
+        pingBurst = cfg.notify.pingBurst;
+        pingInterval = cfg.notify.pingInterval;
       };
       actions = lib.mapAttrs (actionName: actionCfg: {
         inherit (actionCfg)
@@ -176,6 +178,18 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional secret file containing an ntfy Bearer token (loaded via systemd LoadCredential).";
+      };
+
+      pingBurst = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 5;
+        description = "Maximum burst size for one-way `burrow-gate ping` notifications before rate-limiting (HTTP 429).";
+      };
+
+      pingInterval = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 60;
+        description = "Seconds per token refill for one-way `burrow-gate ping` notifications.";
       };
     };
 

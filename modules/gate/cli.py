@@ -74,6 +74,12 @@ def main():
     cn = sub.add_parser("cancel", help="Cancel a pending proposal")
     cn.add_argument("id")
 
+    pg = sub.add_parser("ping", help="Send a one-way rate-limited notification to the owner's phone")
+    pg.add_argument("--title", required=True, help="Notification title")
+    pg.add_argument("--message", default="", help="Short notification body")
+    pg.add_argument("--url", default="", help="Optional click-through URL (e.g. T3 Code thread link)")
+    pg.add_argument("--priority", default="default", choices=["min", "low", "default", "high", "urgent"])
+
     args = p.parse_args()
 
     if args.cmd == "actions":
@@ -91,6 +97,20 @@ def main():
 
     if args.cmd == "cancel":
         print(json.dumps(request_json("POST", f"/proposals/{urllib.parse.quote(args.id)}/cancel"), indent=2))
+        return
+
+    if args.cmd == "ping":
+        res = request_json(
+            "POST",
+            "/ping",
+            {
+                "title": args.title,
+                "message": args.message or args.title,
+                "url": args.url,
+                "priority": args.priority,
+            },
+        )
+        print(json.dumps(res, indent=2))
         return
 
     if args.cmd == "propose":

@@ -75,6 +75,8 @@ pkgs.testers.runNixOSTest {
       notify = {
         url = "http://127.0.0.1:18080/secret-topic";
         tokenFile = "/etc/gate-ntfy-token";
+        pingBurst = 2;
+        pingInterval = 600;
       };
       actions.demo-send = {
         description = "Send a demo outbound message";
@@ -208,5 +210,17 @@ pkgs.testers.runNixOSTest {
         after = json.loads(machine.succeed(f"su dev -c 'burrow-gate status {pid2}'"))
         assert after["status"] == "rejected" and after["decisionNote"] == "make it shorter", after
         assert "rejected" in machine.succeed("cat /var/lib/burrow-gate/audit.jsonl")
+
+    with subtest("burrow-gate ping sends one-way notifications and enforces burst rate limit"):
+        p1 = json.loads(machine.succeed(
+            "su dev -c 'burrow-gate ping --title \"Build done\" --message \"All checks green\" --url https://remi.tail0d5a38.ts.net:8443'"
+        ))
+        assert p1["sent"] is True, p1
+        ntfy = json.loads(machine.succeed("tail -n 1 /tmp/ntfy-log.jsonl"))
+        assert ntfy["title"] == "Build done" and ntfy["click"] == "https://remi.tail0d5a38.ts.net:8443", ntfy
+        machine.succeed("su dev -c 'burrow-gate ping --title \"Second ping\"'")
+        # Third ping exceeds pingBurst=2 -> 429 Too Many Requests.
+        err = machine.fail("su dev -c 'burrow-gate ping --title \"Third ping\"' 2>&1")
+        assert "429" in err, err
   '';
 }
