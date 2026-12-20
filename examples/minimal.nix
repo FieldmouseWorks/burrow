@@ -35,6 +35,10 @@
       enable = true;
       autoStart = true;
     };
+    gate = {
+      enable = true;
+      publicBaseUrl = "https://example.tailnet.ts.net:8445";
+    };
     # The App the machine's own jobs act as, rather than as sam.
     github = {
       apps.workers = {
