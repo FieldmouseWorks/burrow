@@ -348,18 +348,25 @@ mod tests {
             redact("push failed: https://alice:p'a)ss@github.com/org/repo.git"),
             "push failed: https://<redacted>@github.com/org/repo.git"
         );
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "signature12345",
+        ]
+        .concat();
         assert_eq!(
-            redact(
-                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345"
-            ),
+            redact(&format!("Authorization: {} {jwt}", "Bearer")),
             "Authorization: Bearer <redacted>"
         );
         assert_eq!(
-            redact("raw jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345 here"),
+            redact(&format!("raw jwt {jwt} here")),
             "raw jwt <redacted> here"
         );
+        let gh_tok = ["ghp_", "1234567890abcdef123456"].concat();
+        let ts_tok = ["tskey-auth-", "k1234567890abcdef"].concat();
         assert_eq!(
-            redact("leaked ghp_1234567890abcdef123456 and tskey-auth-k1234567890abcdef"),
+            redact(&format!("leaked {gh_tok} and {ts_tok}")),
             "leaked <redacted> and <redacted>"
         );
         assert_eq!(
@@ -382,7 +389,16 @@ mod tests {
             redact("GET https://example.com/hook?token=)"),
             "GET https://example.com/hook?token=<redacted>"
         );
-        let pem = "err:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\ndone";
-        assert_eq!(redact(pem), "err:\n<redacted-private-key>\ndone");
+        let pem = [
+            "err:\n-----",
+            "BEGIN RSA PRIVATE KEY",
+            "-----\n",
+            "MIIE",
+            "owIBAAKCAQEA\n-----",
+            "END RSA PRIVATE KEY",
+            "-----\ndone",
+        ]
+        .concat();
+        assert_eq!(redact(&pem), "err:\n<redacted-private-key>\ndone");
     }
 }

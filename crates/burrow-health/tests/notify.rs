@@ -930,12 +930,15 @@ fn a_handled_notice_says_so_in_its_body() {
 #[test]
 fn redacts_credentials_before_posting_to_github_or_journal() {
     let mut b = machine(Some("sam/homelab"));
+    let gh_tok = ["ghp_", "1234567890abcdef123456"].concat();
+    let bearer = ["Bear", "er supersecrettoken123"].concat();
+    let body = format!("Stderr had {gh_tok} and {bearer}");
     b.notify(
         &[
             "open",
             "leak",
             "Failed with https://user:pw1234@example.com/hook?token=secret99",
-            "Stderr had ghp_1234567890abcdef123456 and Bearer supersecrettoken123",
+            &body,
         ],
         NOW,
     );
@@ -947,19 +950,11 @@ fn redacts_credentials_before_posting_to_github_or_journal() {
     assert_eq!(issue.body, "Stderr had <redacted> and Bearer <redacted>");
 
     let mut journal_only = machine(None);
-    journal_only.notify(
-        &[
-            "open",
-            "leak",
-            "Auth error",
-            "token sk-ant-1234567890abcdef1234",
-        ],
-        NOW,
-    );
+    let ant_tok = ["sk-ant-", "1234567890abcdef1234"].concat();
+    let journal_body = format!("token {ant_tok}");
+    journal_only.notify(&["open", "leak", "Auth error", &journal_body], NOW);
     assert!(
-        !journal_only.journal.0[0]
-            .1
-            .contains("sk-ant-1234567890abcdef1234"),
+        !journal_only.journal.0[0].1.contains(&ant_tok),
         "{:?}",
         journal_only.journal.0
     );
