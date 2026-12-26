@@ -101,8 +101,15 @@ pkgs.runCommand "agents-check"
             s.listen(1)
             socks.append(s)
 
+        xauth_b = pathlib.Path(tmp) / "xauth-b"
+        xauth_b.write_bytes(b"cookie")
+        xauth_b.chmod(0o600)
+        xauth_sym = pathlib.Path(tmp) / "xauth-sym"
+        xauth_sym.symlink_to(xauth_b)
+
         (by_key / "sess-a").write_text(":151\n")
-        (by_key / "sess-b").write_text(":152\n")
+        (by_key / "sess-b").write_text(f":152\n{xauth_b}\n")
+        (by_key / "sess-sym-xauth").write_text(f":152\n{xauth_sym}\n")
         (by_key / "sess-lobby").write_text(":99\n")
         (by_key / "sess-bad").write_text(":151; echo pwn\n")
         (by_key / "sess-nosock").write_text(":199\n")
@@ -110,38 +117,41 @@ pkgs.runCommand "agents-check"
         def run_shell(extra_env):
             env = {"PATH": os.environ["PATH"], "BURROW_X11_DIR": str(x11), **extra_env}
             out = subprocess.check_output(
-                ["bash", "-c", f'. "{patched}"; printf "%s|%s" "''${{DISPLAY:-}}" "''${{BURROW_SCREEN:-}}"'],
+                ["bash", "-c", f'. "{patched}"; printf "%s|%s|%s" "''${{DISPLAY:-}}" "''${{BURROW_SCREEN:-}}" "''${{XAUTHORITY:-}}"'],
                 env=env,
                 text=True,
             )
-            return tuple(out.split("|", 1))
+            return tuple(out.split("|", 2))
 
         try:
             # Main display :99 is unset even without any session ID.
-            assert run_shell({"DISPLAY": ":99", "BURROW_AGENT": "codex"}) == ("", "")
+            assert run_shell({"DISPLAY": ":99", "BURROW_AGENT": "codex"}) == ("", "", "")
             # Main display :99 is unset; private session display resolves.
-            assert run_shell({"DISPLAY": ":99", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == (":151", "sess-a :151")
+            assert run_shell({"DISPLAY": ":99", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == (":151", "sess-a :151", "")
             # Mapping pointing back to the lobby :99 is rejected even if X99 socket exists.
-            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-lobby"}) == ("", "")
+            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-lobby"}) == ("", "", "")
             # Explicit non-lobby display (e.g. xvfb-run / SSH forwarding) is preserved.
-            assert run_shell({"DISPLAY": ":55", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == (":55", "")
+            assert run_shell({"DISPLAY": ":55", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == (":55", "", "")
             # env -u DISPLAY is respected when BURROW_SCREEN already remembers this session/display.
-            assert run_shell({"BURROW_SCREEN": "sess-a :151", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == ("", "sess-a :151")
-            # Nested codex agent clears inherited outer claude display and picks its own.
+            assert run_shell({"BURROW_SCREEN": "sess-a :151", "BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-a"}) == ("", "sess-a :151", "")
+            # Nested codex agent clears inherited outer claude display+xauth and picks its own.
             assert run_shell({
                 "DISPLAY": ":151",
+                "XAUTHORITY": "/tmp/outer-xauth",
                 "BURROW_SCREEN": "sess-a :151",
                 "BURROW_AGENT": "codex",
                 "CLAUDE_CODE_SESSION_ID": "sess-a",
                 "CODEX_THREAD_ID": "sess-b",
-            }) == (":152", "sess-b :152")
+            }) == (":152", "sess-b :152", str(xauth_b))
+            # Symlinked XAUTHORITY path is ignored while DISPLAY still resolves.
+            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-sym-xauth"}) == (":152", "sess-sym-xauth :152", "")
             # Invalid display string or missing X socket is ignored.
-            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-bad"}) == ("", "")
-            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-nosock"}) == ("", "")
+            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-bad"}) == ("", "", "")
+            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-nosock"}) == ("", "", "")
             # Symlinked by-key entry is rejected.
             sym_key = by_key / "sess-sym"
             sym_key.symlink_to(by_key / "sess-a")
-            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-sym"}) == ("", "")
+            assert run_shell({"BURROW_AGENT": "claude", "CLAUDE_CODE_SESSION_ID": "sess-sym"}) == ("", "", "")
             # Symlinked spacesDir itself is rejected.
             sym_spaces = pathlib.Path(tmp) / "spaces-link"
             sym_spaces.symlink_to(spaces)

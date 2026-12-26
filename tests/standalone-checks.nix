@@ -78,6 +78,12 @@ let
   needs = {
     robot = [ { burrow.robot.serverIp = "203.0.113.7"; } ];
     undo = [ { burrow.undo.datasets = [ "rpool/safe/data" ]; } ];
+    desktop = [
+      {
+        users.users.dev.linger = true;
+        burrow.desktop.vncPasswordFile = "/run/secrets/burrow-vnc-password";
+      }
+    ];
     backup = [
       {
         burrow.backup = {

@@ -114,7 +114,7 @@ let
 
     if [[ $_burrow_key =~ ^[a-zA-Z0-9-]{1,64}$ ]]; then
       if [[ -n ''${BURROW_SCREEN:-} && ''${DISPLAY:-} == "''${BURROW_SCREEN#* }" && ''${BURROW_SCREEN% *} != "$_burrow_key" ]]; then
-        unset DISPLAY
+        unset DISPLAY XAUTHORITY
       fi
 
       _burrow_dir=${lib.escapeShellArg cfg.spacesDir}
@@ -122,15 +122,21 @@ let
       if [[ -z ''${DISPLAY:-} && -d $_burrow_dir && ! -L $_burrow_dir && -O $_burrow_dir && \
         -d "$_burrow_dir/by-key" && ! -L "$_burrow_dir/by-key" && -O "$_burrow_dir/by-key" && \
         -f "$_burrow_dir/by-key/$_burrow_key" && ! -L "$_burrow_dir/by-key/$_burrow_key" && \
-        -O "$_burrow_dir/by-key/$_burrow_key" && -r "$_burrow_dir/by-key/$_burrow_key" ]] && \
-        IFS= read -r _burrow_display <"$_burrow_dir/by-key/$_burrow_key" && \
-        [[ $_burrow_display != ${lib.escapeShellArg cfg.mainDisplay} && $_burrow_display != ${lib.escapeShellArg "${cfg.mainDisplay}.0"} ]] && \
-        [[ ''${BURROW_SCREEN:-} != "$_burrow_key $_burrow_display" ]] && \
-        [[ $_burrow_display =~ ^:[0-9]{2,4}$ && -S "$_burrow_x11/X''${_burrow_display#:}" ]]; then
-        export DISPLAY="$_burrow_display" BURROW_SCREEN="$_burrow_key $_burrow_display"
+        -O "$_burrow_dir/by-key/$_burrow_key" && -r "$_burrow_dir/by-key/$_burrow_key" ]]; then
+        _burrow_display=""
+        _burrow_xauth=""
+        { IFS= read -r _burrow_display; IFS= read -r _burrow_xauth || true; } <"$_burrow_dir/by-key/$_burrow_key"
+        if [[ $_burrow_display != ${lib.escapeShellArg cfg.mainDisplay} && $_burrow_display != ${lib.escapeShellArg "${cfg.mainDisplay}.0"} ]] && \
+          [[ ''${BURROW_SCREEN:-} != "$_burrow_key $_burrow_display" ]] && \
+          [[ $_burrow_display =~ ^:[0-9]{2,4}$ && -S "$_burrow_x11/X''${_burrow_display#:}" ]]; then
+          export DISPLAY="$_burrow_display" BURROW_SCREEN="$_burrow_key $_burrow_display"
+          if [[ -n $_burrow_xauth && $_burrow_xauth == /* && -f $_burrow_xauth && ! -L $_burrow_xauth && -O $_burrow_xauth && -r $_burrow_xauth ]]; then
+            export XAUTHORITY="$_burrow_xauth"
+          fi
+        fi
       fi
     fi
-    unset _burrow_key _burrow_display _burrow_dir _burrow_x11
+    unset _burrow_key _burrow_display _burrow_xauth _burrow_dir _burrow_x11
   '';
 
   claudeSettings = {
