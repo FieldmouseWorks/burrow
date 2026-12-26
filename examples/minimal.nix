@@ -35,6 +35,11 @@
       enable = true;
       autoStart = true;
     };
+    agents = {
+      enable = true;
+      claude.enable = true;
+      codex.enable = true;
+    };
     gate = {
       enable = true;
       publicBaseUrl = "https://example.tailnet.ts.net:8445";

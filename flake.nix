@@ -52,6 +52,7 @@
         "ops"
         "toolbox"
         "browser"
+        "agents"
         "gate"
         "heartbeat"
         "backup"
