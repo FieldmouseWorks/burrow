@@ -63,7 +63,15 @@ pub struct Config {
     /// held slot means a heavy run is underway and a trial boot waits.
     #[serde(default)]
     pub heavy_dir: Option<PathBuf>,
+    /// Where `systemd-pstore` keeps saved kernel crash logs, read when a
+    /// trial boot fails to come up.
+    #[serde(default = "default_pstore")]
+    pub pstore: PathBuf,
     pub tools: Tools,
+}
+
+fn default_pstore() -> PathBuf {
+    PathBuf::from("/var/lib/systemd/pstore")
 }
 
 /// What it runs, by path.

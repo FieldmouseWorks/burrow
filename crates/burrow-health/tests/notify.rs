@@ -926,3 +926,42 @@ fn a_handled_notice_says_so_in_its_body() {
         assert!(!handled(body), "{body}");
     }
 }
+
+#[test]
+fn redacts_credentials_before_posting_to_github_or_journal() {
+    let mut b = machine(Some("sam/homelab"));
+    b.notify(
+        &[
+            "open",
+            "leak",
+            "Failed with https://user:pw1234@example.com/hook?token=secret99",
+            "Stderr had ghp_1234567890abcdef123456 and Bearer supersecrettoken123",
+        ],
+        NOW,
+    );
+    let issue = &b.github.issues[0];
+    assert_eq!(
+        issue.title,
+        "[leak] Failed with https://<redacted>@example.com/hook?token=<redacted>"
+    );
+    assert_eq!(issue.body, "Stderr had <redacted> and Bearer <redacted>");
+
+    let mut journal_only = machine(None);
+    journal_only.notify(
+        &[
+            "open",
+            "leak",
+            "Auth error",
+            "token sk-ant-1234567890abcdef1234",
+        ],
+        NOW,
+    );
+    assert!(
+        !journal_only.journal.0[0]
+            .1
+            .contains("sk-ant-1234567890abcdef1234"),
+        "{:?}",
+        journal_only.journal.0
+    );
+    assert!(journal_only.journal.0[0].1.contains("<redacted>"));
+}

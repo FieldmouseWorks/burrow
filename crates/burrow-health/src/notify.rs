@@ -32,6 +32,7 @@
 //! until it has.
 
 mod github;
+pub mod redact;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -211,9 +212,9 @@ pub fn run(cfg: &Config, ask: &Ask, api: &mut dyn Api, journal: &mut dyn Journal
             }
             | Ask::Ensure {
                 key, title, body, ..
-            } => vec![key.as_str(), title, body],
-            Ask::Close { key, what } => vec![key.as_str(), what],
-            Ask::Pending { key } => vec![key.as_str()],
+            } => vec![key.clone(), redact::redact(title), redact::redact(body)],
+            Ask::Close { key, what } => vec![key.clone(), redact::redact(what)],
+            Ask::Pending { key } => vec![key.clone()],
         };
         let priority = match ask {
             Ask::Open { .. } | Ask::Ensure { .. } => Priority::Warning,
@@ -232,14 +233,26 @@ pub fn run(cfg: &Config, ask: &Ask, api: &mut dyn Api, journal: &mut dyn Journal
             title,
             body,
             handled,
-        } => notices.open(key, title, &marked(body, *handled), now, true),
+        } => notices.open(
+            key,
+            &redact::redact(title),
+            &marked(&redact::redact(body), *handled),
+            now,
+            true,
+        ),
         Ask::Ensure {
             key,
             title,
             body,
             handled,
-        } => notices.open(key, title, &marked(body, *handled), now, false),
-        Ask::Close { key, what } => notices.close(key, what),
+        } => notices.open(
+            key,
+            &redact::redact(title),
+            &marked(&redact::redact(body), *handled),
+            now,
+            false,
+        ),
+        Ask::Close { key, what } => notices.close(key, &redact::redact(what)),
         Ask::Pending { .. } => Ok(()),
     };
     if let Err(e) = done {

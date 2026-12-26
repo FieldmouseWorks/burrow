@@ -21,7 +21,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -365,15 +365,15 @@ impl<'a> Boot<'a> {
                 "err",
                 &format!("TRIAL FAILED: {t} did not come up; booted {b} instead"),
             );
-            let notified = self.notify(&[
-                "open",
-                NOTICE,
-                "A new kernel didn't boot",
-                &format!(
-                    "{} tried to boot {t} once and came back up on {b} instead (panic, hang or watchdog reset). That kernel won't be tried again. The default is still the last good one. Claude is looking into it.",
-                    cfg.host
-                ),
-            ]);
+            let mut body = format!(
+                "{} tried to boot {t} once and came back up on {b} instead (panic, hang or watchdog reset). That kernel won't be tried again. The default is still the last good one. Claude is looking into it.",
+                cfg.host
+            );
+            if let Some(reason) = pstore_crash_reason(&cfg.pstore, trying) {
+                body.push_str("\n\n");
+                body.push_str(&reason);
+            }
+            let notified = self.notify(&["open", NOTICE, "A new kernel didn't boot", &body]);
             noted(ok, &cfg.boot, notified);
             return Ok(false);
         }
@@ -796,4 +796,94 @@ fn say(line: &str) {
 
 fn complain(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// Resolve the kernel release string (`uname -r`) of a NixOS system closure.
+fn kernel_release(system: &Path) -> Option<String> {
+    let modules = system.join("kernel-modules/lib/modules");
+    if let Ok(entries) = fs::read_dir(modules) {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        if let Some(first) = names.into_iter().next() {
+            return Some(first);
+        }
+    }
+    let kernel = fs::canonicalize(system.join("kernel")).ok()?;
+    let parent = kernel.parent()?.file_name()?.to_str()?;
+    let (_, ver) = parent.split_once("-linux-")?;
+    (!ver.is_empty()).then(|| ver.to_owned())
+}
+
+/// Whether `line` carries the kernel's `Not tainted` / `Tainted:` banner for `release`.
+fn matches_tainted_kernel(line: &str, release: &str) -> bool {
+    let Some(pos) = line.find("ainted") else {
+        return false;
+    };
+    let tail = &line[pos..];
+    tail.split_whitespace().any(|tok| tok == release)
+}
+
+fn pstore_dmesg_files(pstore: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(pstore) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let direct = dir.join("dmesg.txt");
+        if direct.is_file() {
+            files.push(direct);
+        }
+        // systemd-pstore writes EFI dumps under <timestamp>/<count>/dmesg.txt.
+        if let Ok(subs) = fs::read_dir(&dir) {
+            for sub in subs.flatten() {
+                let nested = sub.path().join("dmesg.txt");
+                if nested.is_file() {
+                    files.push(nested);
+                }
+            }
+        }
+    }
+    files.sort();
+    files.reverse();
+    files
+}
+
+/// Extract a bounded `BUG:` / `Oops:` / `Kernel panic` line from the newest
+/// `systemd-pstore` dump (ERST or EFI layout) matching `trying`'s kernel
+/// release, if present.
+fn pstore_crash_reason(pstore: &Path, trying: &Path) -> Option<String> {
+    const MAX_READ: u64 = 256 * 1024;
+    let release = kernel_release(trying)?;
+    for dmesg in pstore_dmesg_files(pstore) {
+        let Ok(file) = fs::File::open(&dmesg) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file.take(MAX_READ).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if !text.lines().any(|l| matches_tainted_kernel(l, &release)) {
+            continue;
+        }
+        let summary = text
+            .lines()
+            .find_map(|line| {
+                for marker in ["Kernel panic", "BUG:", "Oops:"] {
+                    if let Some(idx) = line.find(marker) {
+                        let snippet: String = line[idx..].trim().chars().take(160).collect();
+                        return Some(snippet);
+                    }
+                }
+                None
+            })
+            .unwrap_or_else(|| "unknown crash".into());
+        return Some(format!("pstore crash ({release}): {summary}"));
+    }
+    None
 }

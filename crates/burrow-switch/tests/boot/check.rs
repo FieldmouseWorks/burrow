@@ -363,3 +363,42 @@ fn a_check_interrupted_before_sshd_verdict_has_not_forgotten_boot_trying() {
     assert_eq!(m.state("boot-trying"), None);
     assert!(m.fake("systemctl").ends_with("reboot\n"));
 }
+
+#[test]
+fn a_failed_trial_includes_matching_pstore_crash_reason_in_notice() {
+    let m = queued();
+    // Point config's pstore at a test dir and give `two` a kernel release dir.
+    let pstore = m.path("pstore");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(m.path("config.json")).unwrap()).unwrap();
+    cfg["pstore"] = serde_json::json!(pstore);
+    fs::write(m.path("config.json"), cfg.to_string()).unwrap();
+    fs::create_dir_all(m.path("systems/two/kernel-modules/lib/modules/6.12.9-trial")).unwrap();
+
+    // Older matching crash (EFI nested `<timestamp>/<count>/dmesg.txt` layout)
+    // + newer crash for an unrelated kernel (ERST layout): the matching one wins.
+    fs::create_dir_all(pstore.join("1700000100/1")).unwrap();
+    fs::write(
+        pstore.join("1700000100/1/dmesg.txt"),
+        "[   12.34] CPU: 0 PID: 1 Comm: init Not tainted 6.12.9-trial #1-NixOS\n[   12.35] Kernel panic - not syncing: VFS: Unable to mount root fs\n",
+    )
+    .unwrap();
+    fs::create_dir_all(pstore.join("1700000200")).unwrap();
+    fs::write(
+        pstore.join("1700000200/dmesg.txt"),
+        "[    4.00] CPU: 0 PID: 1 Comm: init Not tainted 6.11.0-other #1-NixOS\n[    4.01] BUG: unrelated crash\n",
+    )
+    .unwrap();
+
+    m.run(&["trial"]);
+    // Still booted on `one` (the trial did not come up).
+    assert_eq!(said(&m.run(&["check"])), ok(""));
+    let notify = m.fake("notify");
+    assert!(
+        notify.contains(
+            "pstore crash (6.12.9-trial): Kernel panic - not syncing: VFS: Unable to mount root fs"
+        ),
+        "{notify}"
+    );
+    assert!(!notify.contains("unrelated crash"), "{notify}");
+}

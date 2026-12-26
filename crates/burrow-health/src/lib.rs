@@ -125,6 +125,43 @@ pub fn render(report: &[Line]) -> String {
         .collect()
 }
 
+/// Structured JSON view of a report and its failed-check diagnostics.
+pub fn render_json(cfg: &Config, report: &[Line], details: &[(String, String)]) -> String {
+    let detail_map: BTreeMap<&str, &str> = details
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut checks = Vec::new();
+    let mut failed_units = Vec::new();
+    let mut failed_user_units = Vec::new();
+    for line in report {
+        if let Some(name) = line.check() {
+            let timeout = *cfg.check_timeouts.get(name).unwrap_or(&cfg.check_timeout);
+            let mut entry = serde_json::json!({
+                "name": name,
+                "ok": line.state == State::Ok,
+                "timeout": timeout,
+            });
+            if let Some(&detail) = detail_map.get(line.key.as_str()) {
+                entry["detail"] = serde_json::Value::String(detail.to_owned());
+            }
+            checks.push(entry);
+        } else if let Some(unit) = line.key.strip_prefix("unit:") {
+            failed_units.push(unit);
+        } else if let Some(unit) = line.key.strip_prefix("user-unit:") {
+            failed_user_units.push(unit);
+        }
+    }
+    let healthy = report.iter().all(|l| l.state == State::Ok);
+    let doc = serde_json::json!({
+        "healthy": healthy,
+        "checks": checks,
+        "failedUnits": failed_units,
+        "failedUserUnits": failed_user_units,
+    });
+    format!("{}\n", serde_json::to_string_pretty(&doc).unwrap())
+}
+
 /// A report read back, for a compare and for the heartbeat: each line is
 /// KEY and its state after the last space. A line that isn't one means the
 /// report isn't what `render` wrote, so none of it is taken.
