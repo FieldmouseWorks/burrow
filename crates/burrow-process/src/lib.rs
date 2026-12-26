@@ -8,12 +8,13 @@ pub mod systemd;
 pub mod user;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::{Pid, Signal, getpgid, kill_process, kill_process_group},
+    process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open, pidfd_send_signal},
 };
 use std::{
     collections::HashSet,
     fs,
     io::{self, Read, Write},
+    os::fd::{AsRawFd, OwnedFd},
     os::unix::process::CommandExt,
     process::{Command, Output, Stdio},
     thread::sleep,
@@ -101,56 +102,112 @@ pub fn output_unless(
     stream_unless(command, input, Some(until), max, stop, &mut |_| {}).map_err(|e| e.reason)
 }
 
-fn tree_pids(root_pid: u32) -> Vec<u32> {
-    const MAX_PIDS: usize = 512;
-    let mut seen = HashSet::new();
-    let mut queue = vec![root_pid];
-    let mut order = Vec::new();
-    while let Some(pid) = queue.pop() {
-        if !seen.insert(pid) {
+/// `(ppid, starttime)` parsed from `/proc/<pid>/stat` (fields 4 and 22).
+fn proc_identity(pid: u32) -> Option<(u32, String)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(") ")?.1;
+    let mut fields = rest.split_whitespace();
+    let ppid = fields.nth(1)?.parse::<u32>().ok()?;
+    let starttime = fields.nth(17)?.to_owned();
+    Some((ppid, starttime))
+}
+
+struct PinnedProc {
+    pid: u32,
+    fd: OwnedFd,
+    starttime: String,
+}
+
+/// Current numeric PID referenced by `fd` via `/proc/self/fdinfo/<fd>`.
+/// Returns `None` once the pinned process has been reaped (`Pid: -1`).
+fn pidfd_pid(fd: &OwnedFd) -> Option<u32> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|val| val.trim().parse::<u32>().ok())
+}
+
+/// Whether `target`'s `pidfd` still refers to the same live, unreaped process
+/// at `target.pid`.
+fn still_pinned(target: &PinnedProc) -> bool {
+    pidfd_pid(&target.fd) == Some(target.pid)
+        && proc_identity(target.pid).is_some_and(|(_, st)| st == target.starttime)
+}
+
+/// Open a kernel-pinned `pidfd` for `pid` and verify its `/proc/<pid>/stat`
+/// identity (and `ppid == expected_parent`, when given) while the fd is held.
+/// Returns `None` if the process is gone, recycled to another parent, or
+/// unverifiable.
+fn pin_process(pid: u32, expected_parent: Option<&PinnedProc>) -> Option<PinnedProc> {
+    let p = i32::try_from(pid).ok().and_then(Pid::from_raw)?;
+    let fd = pidfd_open(p, PidfdFlags::empty()).ok()?;
+    if pidfd_pid(&fd) != Some(pid) {
+        return None;
+    }
+    let (ppid, starttime) = proc_identity(pid)?;
+    if let Some(parent) = expected_parent
+        && (ppid != parent.pid || !still_pinned(parent))
+    {
+        return None;
+    }
+    Some(PinnedProc { pid, fd, starttime })
+}
+
+fn collect_tree(root_pid: u32) -> Vec<PinnedProc> {
+    const MAX_PIDS: usize = 256;
+    let Some(root) = pin_process(root_pid, None) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::from([root_pid]);
+    let mut pinned = vec![root];
+    let mut idx = 0;
+    while idx < pinned.len() {
+        if !still_pinned(&pinned[idx]) {
+            idx += 1;
             continue;
         }
-        order.push(pid);
-        if order.len() >= MAX_PIDS {
-            break;
-        }
-        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        let parent_pid = pinned[idx].pid;
+        let Ok(tasks) = fs::read_dir(format!("/proc/{parent_pid}/task")) else {
+            idx += 1;
             continue;
         };
+        let mut discovered = Vec::new();
         for entry in tasks.flatten() {
             let Ok(children) = fs::read_to_string(entry.path().join("children")) else {
                 continue;
             };
             for word in children.split_whitespace() {
-                if order.len() + queue.len() >= MAX_PIDS {
-                    return order;
-                }
-                if let Ok(child) = word.parse::<u32>()
-                    && !seen.contains(&child)
-                {
-                    queue.push(child);
+                if let Ok(child) = word.parse::<u32>() {
+                    discovered.push(child);
                 }
             }
         }
+        // Re-verify the parent stayed alive and unrecycled across the scan,
+        // and verify again per child inside `pin_process`.
+        if still_pinned(&pinned[idx]) {
+            for child in discovered {
+                if pinned.len() >= MAX_PIDS {
+                    return pinned;
+                }
+                if seen.insert(child)
+                    && let Some(target) = pin_process(child, Some(&pinned[idx]))
+                {
+                    pinned.push(target);
+                }
+            }
+        }
+        idx += 1;
     }
-    order
+    pinned
 }
 
-/// Kill `root_pid`, its descendants (including any started in a separate
-/// session via `setsid`), and each distinct process group they lead without
-/// ever signaling the caller's own process group.
+/// Kill `root_pid` and its verified descendants (including any started in a
+/// separate session via `setsid`) through pinned `pidfd`s so recycled PIDs are
+/// never signaled.
 pub fn kill_tree(root_pid: u32) {
-    let my_pgid = getpgid(None).ok();
-    for pid in tree_pids(root_pid).into_iter().rev() {
-        let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-            continue;
-        };
-        if let (Some(my), Ok(pgid)) = (my_pgid, getpgid(Some(p)))
-            && pgid != my
-        {
-            let _ = kill_process_group(pgid, Signal::KILL);
-        }
-        let _ = kill_process(p, Signal::KILL);
+    let targets = collect_tree(root_pid);
+    for target in targets.iter().rev() {
+        let _ = pidfd_send_signal(&target.fd, Signal::KILL);
     }
 }
 
@@ -507,5 +564,40 @@ mod tests {
             !std::path::Path::new(&format!("/proc/{}", child.trim())).exists()
         });
         assert!(gone, "setsid descendant {child} still alive");
+    }
+
+    #[test]
+    fn pin_process_rejects_mismatched_parent_and_signals_verified_child() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let me = pin_process(std::process::id(), None).expect("self pins");
+        let (ppid, starttime) = proc_identity(pid).expect("child has /proc/<pid>/stat identity");
+        assert_eq!(ppid, me.pid);
+        assert!(starttime.bytes().all(|b| b.is_ascii_digit()), "{starttime}");
+
+        // A mismatched parent PID simulates a recycled PID and refuses to pin.
+        let wrong_parent = PinnedProc {
+            pid: me.pid.wrapping_add(1),
+            fd: pidfd_open(Pid::from_raw(me.pid as i32).unwrap(), PidfdFlags::empty()).unwrap(),
+            starttime: me.starttime.clone(),
+        };
+        assert!(pin_process(pid, Some(&wrong_parent)).is_none());
+        assert!(child.try_wait().unwrap().is_none());
+
+        // With the real live parent, the process pins and exits on pidfd signal;
+        // once reaped, `still_pinned` reports false.
+        let pinned = pin_process(pid, Some(&me)).expect("child pins under real parent");
+        assert!(still_pinned(&pinned));
+        pidfd_send_signal(&pinned.fd, Signal::KILL).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(!still_pinned(&pinned));
     }
 }

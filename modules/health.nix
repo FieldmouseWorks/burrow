@@ -29,6 +29,7 @@ let
       dir = "/etc/${healthD}";
       required = cfg.required;
       explains = cfg.explains;
+      checkTimeouts = cfg.checkTimeouts;
       inherit user;
       systemctl = lib.getExe' config.systemd.package "systemctl";
       checkTimeout = 90;
@@ -59,6 +60,44 @@ let
     ++ config.boot.zfs.extraPools
   );
 
+  pseudoFsTypes = [
+    "proc"
+    "sysfs"
+    "devtmpfs"
+    "devpts"
+    "tmpfs"
+    "ramfs"
+    "cgroup"
+    "cgroup2"
+    "securityfs"
+    "debugfs"
+    "tracefs"
+    "pstore"
+    "efivarfs"
+    "configfs"
+    "fusectl"
+    "mqueue"
+    "hugetlbfs"
+    "autofs"
+    "binfmt_misc"
+    "rpc_pipefs"
+    "bpf"
+    "nsfs"
+    "swap"
+  ];
+
+  requiredMounts =
+    if cfg.mounts != null then
+      cfg.mounts
+    else
+      lib.unique (
+        map (fs: fs.mountPoint) (
+          lib.filter (
+            fs: fs.mountPoint != "/" && !(lib.elem "noauto" fs.options) && !(lib.elem fs.fsType pseudoFsTypes)
+          ) config.system.build.fileSystems
+        )
+      );
+
   # What the health checks may call, beyond the system's own PATH.
   checkPath = lib.makeBinPath (
     (with pkgs; [
@@ -69,6 +108,10 @@ let
       getent
       util-linux
       gnugrep
+      gnused
+      gawk
+      findutils
+      pciutils
     ])
     ++ lib.optional config.services.tailscale.enable config.services.tailscale.package
     ++ lib.optional (zfsPools != [ ]) config.boot.zfs.package
@@ -106,11 +149,111 @@ in
       }
     ) cfg.checks;
 
+    burrow.health.explains = lib.optionalAttrs (cfg.clock.enable && cfg.clock.urls != [ ]) {
+      clock = lib.mkDefault [ "check:github" ];
+    };
+
     burrow.health.checks = lib.mapAttrs (_: lib.mkDefault) (
       {
         nix-daemon = "systemctl -q is-active nix-daemon.socket";
         dns = "getent hosts github.com";
         github = "curl -fsS -o /dev/null --max-time 15 https://github.com";
+        kernel-crash = ''
+          pstore="''${BURROW_PSTORE_DIR:-/var/lib/systemd/pstore}"
+          [ -d "$pstore" ] || exit 0
+          kernel=$(uname -r)
+          found=0
+          while IFS= read -r log; do
+            [ -f "$log" ] || continue
+            if grep -qE "ainted.* ''${kernel//./[.]}($| )" "$log"; then
+              rel="''${log#"$pstore/"}"
+              ts="''${rel%%/*}"
+              what=$(grep -m1 -oE '(Kernel panic|BUG:|Oops:).*' "$log" | cut -c1-120 || true)
+              echo "kernel $kernel crashed ($ts): ''${what:-unknown crash}" >&2
+              found=1
+              break
+            fi
+          done < <(find "$pstore" -mindepth 2 -maxdepth 3 -name dmesg.txt 2>/dev/null | sort -r)
+          [ "$found" -eq 0 ]
+        '';
+        network-driver = ''
+          pci="''${BURROW_PCI_DIR:-/sys/bus/pci/devices}"
+          [ -d "$pci" ] || exit 0
+          bad=0
+          for dev in "$pci"/*; do
+            [ -e "$dev/class" ] || continue
+            case "$(cat "$dev/class" 2>/dev/null)" in
+              0x02*)
+                if [ ! -e "$dev/driver" ]; then
+                  slot=$(basename "$dev")
+                  desc=$(lspci -s "$slot" 2>/dev/null | cut -d' ' -f2- | cut -c1-80 || true)
+                  echo "no driver for ''${desc:-network device $slot}" >&2
+                  bad=1
+                fi
+                ;;
+            esac
+          done
+          [ "$bad" -eq 0 ]
+        '';
+      }
+      // lib.optionalAttrs (requiredMounts != [ ]) {
+        mounts = ''
+          missing=()
+          for mp in ${lib.concatMapStringsSep " " lib.escapeShellArg requiredMounts}; do
+            findmnt --mountpoint "$mp" >/dev/null 2>&1 || missing+=("$mp")
+          done
+          if [ "''${#missing[@]}" -gt 0 ]; then
+            echo "not mounted: ''${missing[*]}" >&2
+            exit 1
+          fi
+        '';
+      }
+      // lib.optionalAttrs (cfg.clock.enable && cfg.clock.urls != [ ]) {
+        # Fails only on measured clock skew so explains.clock -> check:github
+        # cannot excuse a broken GitHub check merely because references are unreachable.
+        # Bound total probe time inside the check's configured timeout so
+        # burrow-health never kills it as a timeout failure.
+        clock =
+          let
+            checkTimeout = cfg.checkTimeouts.clock or 90;
+            totalBudget = checkTimeout - 2;
+            urlCount = builtins.length cfg.clock.urls;
+            perUrl = lib.max 1 (lib.min 8 (totalBudget / urlCount));
+          in
+          if totalBudget < 1 then
+            "exit 0"
+          else
+            ''
+              max=${toString cfg.clock.maxSkewSeconds}
+              per_url=${toString perUrl}
+              deadline=$(( $(date -u +%s) + ${toString totalBudget} ))
+              for url in ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.clock.urls}; do
+                now=$(date -u +%s)
+                rem=$(( deadline - now ))
+                [ "$rem" -gt 0 ] || break
+                t="$per_url"
+                [ "$rem" -lt "$t" ] && t="$rem"
+                before=$(date -u +%s.%N)
+                out=$(curl -fsSI --max-time "$t" -w '\n__TIMING__ %{time_appconnect} %{time_starttransfer}\n' "$url" 2>/dev/null) || continue
+                date_hdr=$(printf '%s\n' "$out" | grep -i '^date:' | head -n1 | sed -E 's/^[Dd][Aa][Tt][Ee]:[[:space:]]*//; s/\r$//')
+                [ -n "$date_hdr" ] || continue
+                remote=$(date -u -d "$date_hdr" +%s 2>/dev/null) || continue
+                timing=$(printf '%s\n' "$out" | awk '/^__TIMING__/ {print $2, $3; exit}')
+                app=$(printf '%s' "$timing" | awk '{print $1}')
+                ttfb=$(printf '%s' "$timing" | awk '{print $2}')
+                skew=$(awk -v b="$before" -v a="''${app:-0}" -v t="''${ttfb:-0}" -v r="$remote" 'BEGIN {
+                  mid = b + (a + t) / 2.0;
+                  printf "%d", (mid - r >= 0) ? int(mid - r + 0.5) : int(mid - r - 0.5);
+                }')
+                abs=''${skew#-}
+                if [ "$abs" -gt "$max" ]; then
+                  echo "clock skew ''${skew}s vs $url (limit ''${max}s)" >&2
+                  exit 1
+                fi
+                exit 0
+              done
+              exit 0
+            '';
       }
       // lib.optionalAttrs (account != null && (account.linger or null) == true) {
         # Up with no one logged in only while the user lingers.

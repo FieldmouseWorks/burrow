@@ -33,31 +33,42 @@ let
   # What keeps everyone else off its ports: nothing listens without it.
   guard = if nft then "nftables.service" else "${account}-guard.service";
 
+  ports = lib.concatMapStringsSep ", " toString [
+    cfg.cdpPort
+    cfg.viewer.port
+  ];
+  allowedIfaces = lib.concatMapStringsSep ", " (i: ''"${i}"'') ([ "lo" ] ++ cfg.viewer.interfaces);
+
   # Who may reach the ports, as an nftables table under either firewall. A
   # reject in any base chain is final, so no other chain's accept gets past it:
   # not the firewall's, a trusted interface's, or one Tailscale or another
-  # manager puts first in iptables' INPUT later. The table covers IPv4 and
-  # IPv6 at once and loads in one transaction.
+  # manager puts first in iptables' INPUT later. Checking both `tcp dport` and
+  # `ct original proto-dst` across `input` and `forward` also closes DNAT and
+  # Docker-published-port bypasses. The table covers IPv4 and IPv6 at once and
+  # loads in one transaction.
   rules = ''
     chain output {
       type filter hook output priority filter; policy accept;
-      oifname "lo" tcp dport { ${
-        lib.concatMapStringsSep ", " toString [
-          cfg.cdpPort
-          cfg.viewer.port
-        ]
-      } } meta skuid != ${uid} reject with tcp reset
+      oifname "lo" tcp dport { ${ports} } meta skuid != ${uid} reject with tcp reset
+      oifname "lo" meta l4proto tcp ct direction original ct original proto-dst { ${ports} } meta skuid != ${uid} reject with tcp reset
     }
     chain input {
       type filter hook input priority filter; policy accept;
-      tcp dport ${toString cfg.viewer.port} iifname != { ${
-        lib.concatMapStringsSep ", " (i: ''"${i}"'') ([ "lo" ] ++ cfg.viewer.interfaces)
-      } } reject with tcp reset
+      iifname != "lo" tcp dport ${toString cfg.cdpPort} reject with tcp reset
+      iifname != "lo" meta l4proto tcp ct direction original ct original proto-dst ${toString cfg.cdpPort} reject with tcp reset
+      iifname != { ${allowedIfaces} } tcp dport ${toString cfg.viewer.port} reject with tcp reset
+      iifname != { ${allowedIfaces} } meta l4proto tcp ct direction original ct original proto-dst ${toString cfg.viewer.port} reject with tcp reset
+    }
+    chain forward {
+      type filter hook forward priority filter; policy accept;
+      ct status dnat tcp dport ${toString cfg.cdpPort} reject with tcp reset
+      ct status dnat meta l4proto tcp ct direction original ct original proto-dst ${toString cfg.cdpPort} reject with tcp reset
+      ct status dnat iifname != { ${allowedIfaces} } tcp dport ${toString cfg.viewer.port} reject with tcp reset
+      ct status dnat iifname != { ${allowedIfaces} } meta l4proto tcp ct direction original ct original proto-dst ${toString cfg.viewer.port} reject with tcp reset
     }
   '';
   dropTable = ''
-    table inet ${account} {}
-    delete table inet ${account}
+    destroy table inet ${account}
   '';
   nftLoad = pkgs.writeText "${account}.nft" (
     dropTable
@@ -91,6 +102,8 @@ let
       export BURROW_BROWSER_CDP_PORT=${toString cfg.cdpPort}
       export BURROW_BROWSER_UNIT=${account}.service
       export BURROW_BROWSER_SYSTEMCTL=${pkgs.systemd}/bin/systemctl
+      export BURROW_BROWSER_CHROME=${lib.getExe cfg.package}
+      export BURROW_BROWSER_SH=${pkgs.bash}/bin/sh
       exec ${pkgs.python3}/bin/python3 -I ${./browser/cli.py} "$@"
     '';
   };
@@ -192,7 +205,10 @@ let
   viewerListenHost = if cfg.viewer.interfaces == [ ] then "127.0.0.1" else "0.0.0.0";
 in
 {
-  imports = [ (import ./common.nix inputs) ];
+  imports = [
+    ./health-options.nix
+    (import ./common.nix inputs)
+  ];
 
   options.burrow.browser = {
     enable = lib.mkEnableOption "a signed-in browser on the machine that agents drive and the owner watches";
@@ -432,5 +448,51 @@ in
       family = "inet";
       content = rules;
     };
+
+    burrow.health.checks.browser-guard = ''
+      ${
+        lib.optionalString (!nft)
+          "systemctl -q is-active ${account}-guard.service || { echo '${account}-guard.service is not active' >&2; exit 1; }\n"
+      }out=$(${pkgs.nftables}/bin/nft list table inet ${account} 2>/dev/null) || { echo "nft table inet ${account} is missing" >&2; exit 1; }
+      printf '%s\n' "$out" | ${pkgs.gawk}/bin/awk \
+        -v uid="${uid}" \
+        -v cdp="${toString cfg.cdpPort}" \
+        -v viewer="${toString cfg.viewer.port}" '
+        function has_num(s, n) { return s ~ ("(^|[^0-9])" n "([^0-9]|$)") }
+        function has_uid(s)    { return s ~ ("meta skuid != " uid "([[:space:]]|$)") }
+        function is_orig(s)    { return s ~ /ct direction original/ && s ~ /ct original proto-dst/ }
+        function dport_has(s, n) {
+          return match(s, /tcp dport[[:space:]]*(\{[^}]*\}|[0-9]+)/) && has_num(substr(s, RSTART, RLENGTH), n)
+        }
+        function orig_has(s, n) {
+          return is_orig(s) && match(s, /ct original proto-dst[[:space:]]*(\{[^}]*\}|[0-9]+)/) && has_num(substr(s, RSTART, RLENGTH), n)
+        }
+        /^[[:space:]]*chain output[[:space:]]*\{/  { c="output"; next }
+        /^[[:space:]]*chain input[[:space:]]*\{/   { c="input"; next }
+        /^[[:space:]]*chain forward[[:space:]]*\{/ { c="forward"; next }
+        /^[[:space:]]*\}/                          { c=""; next }
+        c=="output" && has_uid($0) && /reject/ {
+          if (dport_has($0, cdp) && dport_has($0, viewer)) out_dport=1
+          if (orig_has($0, cdp) && orig_has($0, viewer))   out_orig=1
+        }
+        c=="input" && /reject/ {
+          if (dport_has($0, cdp))    in_cdp_dport=1
+          if (orig_has($0, cdp))     in_cdp_orig=1
+          if (dport_has($0, viewer)) in_vw_dport=1
+          if (orig_has($0, viewer))  in_vw_orig=1
+        }
+        c=="forward" && /ct status dnat/ && /reject/ {
+          if (dport_has($0, cdp))    fwd_cdp_dport=1
+          if (orig_has($0, cdp))     fwd_cdp_orig=1
+          if (dport_has($0, viewer)) fwd_vw_dport=1
+          if (orig_has($0, viewer))  fwd_vw_orig=1
+        }
+        END {
+          exit !(out_dport && out_orig &&
+                 in_cdp_dport && in_cdp_orig && in_vw_dport && in_vw_orig &&
+                 fwd_cdp_dport && fwd_cdp_orig && fwd_vw_dport && fwd_vw_orig)
+        }
+      ' || { echo "nft table inet ${account} is missing required guard rules" >&2; exit 1; }
+    '';
   };
 }

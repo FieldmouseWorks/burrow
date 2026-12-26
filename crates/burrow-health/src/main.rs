@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use burrow_health::{Config, compare, parse, render, report, report_details, require};
+use burrow_health::{Config, compare, parse, render, render_json, report, report_details, require};
 
 enum Ask {
     Now,
+    NowJson,
     Snapshot(PathBuf),
     Compare(PathBuf, u64),
 }
@@ -31,6 +32,7 @@ fn ask(words: &[OsString]) -> Option<Ask> {
     let file = |f: &OsString| (!f.is_empty()).then(|| PathBuf::from(f));
     match words {
         [] => Some(Ask::Now),
+        [w] if w == "--json" => Some(Ask::NowJson),
         [w, f] if w == "snapshot" => file(f).map(Ask::Snapshot),
         [w, f] if w == "compare" => file(f).map(|f| Ask::Compare(f, WITHIN)),
         [w, f, secs] if w == "compare" => {
@@ -46,7 +48,7 @@ fn ask(words: &[OsString]) -> Option<Ask> {
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some((config, words)) = args.split_first() else {
-        say("usage: burrow-health CONFIG [snapshot FILE | compare FILE [SECONDS]]");
+        say("usage: burrow-health CONFIG [--json | snapshot FILE | compare FILE [SECONDS]]");
         return ExitCode::from(2);
     };
     let cfg = match Config::read(Path::new(config)) {
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
     };
     let Some(ask) = ask(words) else {
         say(&format!(
-            "usage: {} [snapshot FILE | compare FILE [SECONDS]]",
+            "usage: {} [--json | snapshot FILE | compare FILE [SECONDS]]",
             cfg.name
         ));
         return ExitCode::from(2);
@@ -72,6 +74,14 @@ fn main() -> ExitCode {
                 }
             }
             print(&cfg, &render(&report), ExitCode::SUCCESS)
+        }
+        Ask::NowJson => {
+            let (report, details) = report_details(&cfg);
+            print(
+                &cfg,
+                &render_json(&cfg, &report, &details),
+                ExitCode::SUCCESS,
+            )
         }
         Ask::Snapshot(file) => match fs::write(&file, render(&report(&cfg))) {
             Ok(()) => ExitCode::SUCCESS,

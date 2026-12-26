@@ -10,10 +10,13 @@ import base64
 import json
 import os
 import pathlib
+import select
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -22,6 +25,8 @@ import urllib.request
 CDP_PORT = int(os.environ.get("BURROW_BROWSER_CDP_PORT", "9222"))
 BROWSER_UNIT = os.environ.get("BURROW_BROWSER_UNIT", "burrow-browser.service")
 SYSTEMCTL = os.environ.get("BURROW_BROWSER_SYSTEMCTL", "systemctl")
+CHROME_BIN = os.environ.get("BURROW_BROWSER_CHROME", "")
+SH_BIN = os.environ.get("BURROW_BROWSER_SH", "/bin/sh")
 
 
 def http_json(path: str, method: str = "GET", timeout: float = 5.0):
@@ -239,6 +244,138 @@ SNAPSHOT_JS = r"""(() => {
 })()"""
 
 
+def resolve_chrome(explicit: str = "") -> str:
+    candidate = explicit or CHROME_BIN
+    if not candidate:
+        raise RuntimeError("no Chromium/Chrome binary configured (set BURROW_BROWSER_CHROME or --chrome)")
+    return candidate
+
+
+def kill_proc_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_selftest(chrome: str = "", timeout: float = 20.0) -> dict:
+    """Exercise rendering (2 animation frames) and trusted mouse input in an
+    isolated headless browser over Chromium's `--remote-debugging-pipe`
+    (fds 3/4, NUL-delimited JSON). Opens no TCP port and never wakes or touches
+    the persistent signed-in profile.
+    """
+    binary = resolve_chrome(chrome)
+    started = time.monotonic()
+    deadline = started + timeout
+
+    gpu_args = ["--disable-gpu"]
+    if os.path.exists("/dev/dri/renderD128") and os.path.isdir("/run/opengl-driver/lib/dri"):
+        gpu_args = [
+            "--use-gl=angle",
+            "--use-angle=gl-egl",
+            "--enable-webgl",
+            "--ignore-gpu-blocklist",
+        ]
+
+    with tempfile.TemporaryDirectory(prefix="burrow-browser-selftest-") as tmpdir, tempfile.TemporaryFile() as log:
+        cmd = [
+            binary,
+            "--headless=new",
+            "--ozone-platform=headless",
+            *gpu_args,
+            f"--user-data-dir={tmpdir}",
+            "--remote-debugging-pipe",
+            "--password-store=basic",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=640,480",
+            "about:blank",
+        ]
+        launch = [SH_BIN, "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null', "sh", *cmd]
+        with subprocess.Popen(
+            launch,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            start_new_session=True,
+        ) as browser:
+            assert browser.stdin is not None and browser.stdout is not None
+            session: dict = {}
+            pending = b""
+            seq = 0
+
+            def call(method: str, **params) -> dict:
+                nonlocal pending, seq
+                seq += 1
+                msg = {"id": seq, "method": method, "params": params, **session}
+                browser.stdin.write(json.dumps(msg).encode() + b"\0")
+                browser.stdin.flush()
+                while True:
+                    while b"\0" not in pending:
+                        left = deadline - time.monotonic()
+                        if left <= 0 or not select.select([browser.stdout], [], [], left)[0]:
+                            raise TimeoutError(f"timed out waiting for {method}")
+                        chunk = os.read(browser.stdout.fileno(), 65536)
+                        if not chunk:
+                            raise BrokenPipeError("browser exited before replying")
+                        pending += chunk
+                    line, _, pending = pending.partition(b"\0")
+                    reply = json.loads(line.decode("utf-8", errors="replace"))
+                    if reply.get("id") == seq:
+                        if "error" in reply:
+                            raise RuntimeError(f"CDP {method}: {reply['error']}")
+                        return reply.get("result", {})
+
+            try:
+                target = call("Target.createTarget", url="about:blank")
+                attached = call("Target.attachToTarget", targetId=target["targetId"], flatten=True)
+                session["sessionId"] = attached["sessionId"]
+                ready = call(
+                    "Runtime.evaluate",
+                    awaitPromise=True,
+                    returnByValue=True,
+                    expression="""
+                    new Promise(resolve => {
+                        document.body.innerHTML = '<button style="position:fixed;left:0;top:0;width:120px;height:60px">Click</button>';
+                        document.querySelector('button').onclick = e => { if (e.isTrusted) document.title = 'ok'; };
+                        requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+                        setTimeout(() => resolve(false), 3000);
+                    })""",
+                )
+                if not ready.get("result", {}).get("value"):
+                    raise RuntimeError("fewer than two animation frames in 3s")
+                for event in ("mousePressed", "mouseReleased"):
+                    call("Input.dispatchMouseEvent", type=event, x=50, y=30, button="left", clickCount=1)
+                title = call("Runtime.evaluate", returnByValue=True, expression="document.title")
+                if title.get("result", {}).get("value") != "ok":
+                    raise RuntimeError("button did not receive trusted click")
+                session.clear()
+                call("Browser.close")
+                rc = browser.wait(timeout=max(0.5, min(3.0, deadline - time.monotonic())))
+                if rc != 0:
+                    raise RuntimeError(f"browser exited with status {rc}")
+                return {
+                    "ok": True,
+                    "chrome": binary,
+                    "elapsedMs": int((time.monotonic() - started) * 1000),
+                }
+            except BrokenPipeError:
+                log.seek(0)
+                lines = [ln.strip() for ln in log.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                detail = lines[-1][:200] if lines else "browser exited unexpectedly"
+                raise RuntimeError(detail) from None
+            finally:
+                if browser.poll() is None:
+                    kill_proc_group(browser)
+
+
 def main():
     p = argparse.ArgumentParser(prog="burrow-browser", description="Drive the signed-in burrow browser")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -248,6 +385,11 @@ def main():
 
     sub.add_parser("wake", help="Start burrow-browser.service and wait for DevTools")
     sub.add_parser("stop", help="Stop burrow-browser.service cleanly (flushing cookies)")
+
+    st = sub.add_parser("selftest", help="Run an isolated CDP-pipe render and trusted-click check without waking the signed-in browser")
+    st.add_argument("--json", action="store_true")
+    st.add_argument("--chrome", default="", help="Override Chromium binary path")
+    st.add_argument("--timeout", type=float, default=20.0)
 
     t = sub.add_parser("tabs", help="List open tabs")
     t.add_argument("--json", action="store_true")
@@ -305,6 +447,21 @@ def main():
         if res.returncode != 0:
             sys.exit(f"burrow-browser: failed to stop {BROWSER_UNIT}: {res.stderr.strip()}")
         print("stopped")
+        return
+
+    if args.cmd == "selftest":
+        try:
+            res = run_selftest(chrome=args.chrome, timeout=args.timeout)
+        except Exception as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"burrow-browser selftest failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"ok ({res['elapsedMs']}ms)")
         return
 
     ensure_awake()

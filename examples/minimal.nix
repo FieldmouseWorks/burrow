@@ -4,6 +4,8 @@
 {
   imports = [ ./machine.nix ];
 
+  users.users.dev.linger = true;
+
   burrow = {
     owner = "Sam";
     undo.datasets = [
@@ -34,6 +36,15 @@
     browser = {
       enable = true;
       autoStart = true;
+    };
+    agents = {
+      enable = true;
+      claude.enable = true;
+      codex.enable = true;
+    };
+    desktop = {
+      enable = true;
+      vncPasswordFile = "/run/secrets/burrow-vnc-password";
     };
     gate = {
       enable = true;

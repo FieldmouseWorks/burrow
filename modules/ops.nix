@@ -12,6 +12,9 @@ inputs:
 }:
 let
   cfg = config.burrow.ops;
+  inherit (config.burrow) user;
+  account = config.users.users.${user} or null;
+  hasKvmGroup = account != null && builtins.elem "kvm" (account.extraGroups or [ ]);
   # One of oomd's pressure watches, or a unit's way out of it, as a drop-in
   # with a name of its own: a unit's own one stands in for the one for every
   # slice, and NixOS's (overrides.conf, for any setting) stands in for
@@ -142,7 +145,36 @@ in
 
         programs.bcc.enable = true;
 
-        systemd.settings.Manager = lib.mkIf cfg.watchdog (
+        # Reboot on kernel panic/oops when watchdog is enabled, and raise
+        # nofile ceilings so dev servers, browsers, and parallel builds don't
+        # exhaust open descriptors (NixOS already raises inotify and mmap limits).
+        boot.kernel.sysctl = lib.mkIf cfg.watchdog {
+          "kernel.panic" = lib.mkDefault 10;
+          "kernel.panic_on_oops" = lib.mkDefault 1;
+        };
+        security.pam.loginLimits = [
+          {
+            domain = "*";
+            type = "soft";
+            item = "nofile";
+            value = "65536";
+          }
+          {
+            domain = "*";
+            type = "hard";
+            item = "nofile";
+            value = "1048576";
+          }
+        ];
+        environment.etc."systemd/user.conf.d/50-burrow-nofile.conf".text = ''
+          [Manager]
+          DefaultLimitNOFILE=65536:1048576
+        '';
+
+        systemd.settings.Manager = {
+          DefaultLimitNOFILE = lib.mkDefault "65536:1048576";
+        }
+        // lib.optionalAttrs cfg.watchdog (
           {
             RuntimeWatchdogSec = "30s";
             RebootWatchdogSec = "10min";
@@ -186,14 +218,59 @@ in
         };
         # The device systemd pets is the board's own, and armed. Found through
         # its major:minor, as systemd finds it, so any name for it works.
-        burrow.health.checks.watchdog = lib.mkIf pinned ''
-          dev=$(readlink -f "$(systemctl show -p WatchdogDevice --value)")
-          [ -c "$dev" ] || { echo "systemd's watchdog device isn't there"; exit 1; }
-          sys=/sys/dev/char/$(stat -c '%Hr:%Lr' "$dev")
-          id=$(cat "$sys/identity") && state=$(cat "$sys/state") || exit 1
-          [ "$id" = ${lib.escapeShellArg cfg.watchdogIdentity} ] || { echo "systemd pets $dev ($id), not ${cfg.watchdogIdentity}"; exit 1; }
-          [ "$state" = active ] || { echo "$dev ($id) isn't armed"; exit 1; }
-        '';
+        burrow.health.checks = {
+          watchdog = lib.mkIf pinned ''
+            dev=$(readlink -f "$(systemctl show -p WatchdogDevice --value)")
+            [ -c "$dev" ] || { echo "systemd's watchdog device isn't there"; exit 1; }
+            sys=/sys/dev/char/$(stat -c '%Hr:%Lr' "$dev")
+            id=$(cat "$sys/identity") && state=$(cat "$sys/state") || exit 1
+            [ "$id" = ${lib.escapeShellArg cfg.watchdogIdentity} ] || { echo "systemd pets $dev ($id), not ${cfg.watchdogIdentity}"; exit 1; }
+            [ "$state" = active ] || { echo "$dev ($id) isn't armed"; exit 1; }
+          '';
+          watchdog-runtime = lib.mkIf (cfg.watchdog && !pinned) ''
+            wd=$(systemctl show -p RuntimeWatchdogUSec --value)
+            case "$wd" in
+              ""|0|infinity) echo "RuntimeWatchdogUSec is disabled ($wd)" >&2; exit 1 ;;
+            esac
+            active=0
+            for dir in /sys/class/watchdog/watchdog*; do
+              [ -r "$dir/state" ] || continue
+              [ "$(cat "$dir/state" 2>/dev/null)" = "active" ] || continue
+              id=$(cat "$dir/identity" 2>/dev/null || true)
+              if [ -n "$id" ] && [ "$id" != "Software Watchdog" ]; then
+                active=1
+                break
+              fi
+            done
+            [ "$active" -eq 1 ] || { echo "no active hardware watchdog in /sys/class/watchdog" >&2; exit 1; }
+            panic=$(cat /proc/sys/kernel/panic 2>/dev/null || echo 0)
+            [ "$panic" -gt 0 ] || { echo "kernel.panic is $panic" >&2; exit 1; }
+          '';
+          oomd = lib.mkIf cfg.oomd "systemctl -q is-active systemd-oomd.service";
+          watchers = ''
+            w=$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null || echo 0)
+            [ "$w" -ge 524288 ] || { echo "fs.inotify.max_user_watches is $w (< 524288)" >&2; exit 1; }
+          '';
+          kvm = lib.mkIf hasKvmGroup ''
+            [ -c /dev/kvm ] || exit 0
+            kvm_gid=$(stat -c '%g' /dev/kvm)
+            uid=$(id -u ${lib.escapeShellArg user}) || exit 1
+            if ! id -G ${lib.escapeShellArg user} | tr ' ' '\n' | grep -qx "$kvm_gid"; then
+              echo "${user} is not in /dev/kvm group $kvm_gid" >&2
+              exit 1
+            fi
+            if systemctl -q is-active "user@$uid.service"; then
+              pid=$(systemctl show -p MainPID --value "user@$uid.service")
+              if [ -n "$pid" ] && [ "$pid" -gt 0 ] && [ -r "/proc/$pid/status" ]; then
+                groups=$(awk '/^Groups:/ { $1=""; print }' "/proc/$pid/status")
+                if ! printf '%s\n' "$groups" | tr ' ' '\n' | grep -qx "$kvm_gid"; then
+                  echo "user@$uid.service predates kvm group $kvm_gid (restart user manager or reboot)" >&2
+                  exit 1
+                fi
+              fi
+            fi
+          '';
+        };
 
         # Pressure is watched on every slice except root, user.slice, user-.slice,
         # system-systemd\x2dzram\x2dsetup.slice (swap.target cycle at boot), and

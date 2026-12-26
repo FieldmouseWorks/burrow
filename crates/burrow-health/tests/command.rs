@@ -521,7 +521,7 @@ fn what_it_cant_run() {
         assert_eq!(ran.status.code(), Some(2), "{args:?}");
         assert_eq!(
             stderr(&ran),
-            "usage: box-health [snapshot FILE | compare FILE [SECONDS]]\n",
+            "usage: box-health [--json | snapshot FILE | compare FILE [SECONDS]]\n",
             "{args:?}"
         );
         assert_eq!(stdout(&ran), "", "{args:?}");
@@ -659,4 +659,48 @@ fn a_descendant_holding_stderr_does_not_delay_the_verdict() {
         stdout(&ran),
         "check:descendant is failing\ncheck:descendant: diagnostic\n"
     );
+}
+
+#[test]
+fn json_report_includes_checks_timeouts_details_and_failed_units() {
+    let m = Machine::new(&[("config", "bad-config"), ("dns", "pass")]);
+    let mut config: serde_json::Value = serde_json::from_str(&m.read("config.json")).unwrap();
+    config["checkTimeouts"] = serde_json::json!({"dns": 45});
+    fs::write(m.path("config.json"), config.to_string()).unwrap();
+
+    let ran = m.run(
+        &[("FAILED", FAILED), ("USER_FAILED", USER_FAILED)],
+        &["--json"],
+    );
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&ran)).unwrap();
+    assert_eq!(doc["healthy"], false);
+    assert_eq!(
+        doc["checks"],
+        serde_json::json!([
+            {
+                "name": "config",
+                "ok": false,
+                "timeout": 1,
+                "detail": "roles line 2: unknown engine old-model"
+            },
+            {
+                "name": "dns",
+                "ok": true,
+                "timeout": 45
+            }
+        ])
+    );
+    assert_eq!(
+        doc["failedUnits"],
+        serde_json::json!(["a.service", r"systemd-fsck@dev-disk-by\x2duuid-1.service"])
+    );
+    assert_eq!(doc["failedUserUnits"], serde_json::json!(["c.service"]));
+
+    // Passing checks with no failed units report healthy: true.
+    let healthy = Machine::new(&[("dns", "pass")]);
+    let ran = healthy.run(&[], &["--json"]);
+    assert_eq!(ran.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&ran)).unwrap();
+    assert_eq!(doc["healthy"], true);
 }

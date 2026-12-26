@@ -37,6 +37,8 @@ once via `burrow.nixosModules.default`.
 | Module | Option | What it does |
 | --- | --- | --- |
 | [`browser`](modules/browser.nix) | `burrow.browser` | On-demand (`autoStart = false` by default) signed-in `--headless=new` Chromium with auto-detected GPU, idle auto-stop, `burrow-browser` CLI + Playwright MCP, and a mobile/desktop CDP viewer over TCP or Unix socket, isolated by user and persistent nftables guard. |
+| [`agents`](modules/agents.nix) | `burrow.agents` | Nix-generated `/etc/burrow/AGENTS.md` manifest, pure-Bash headless-safe `DISPLAY` shell hook, and opt-in global Claude Code / Codex managed config. |
+| [`desktop`](modules/desktop.nix) | `burrow.desktop` | Opt-in per-session ephemeral Xvnc virtual desktops (`burrow-desktop`) and stdlib Desktop MCP (`burrow-desktop-mcp`) in memory-capped user slices, loopback-only by default. |
 | [`gate`](modules/gate.nix) | `burrow.gate` | Human-in-the-loop approval broker (`burrow-gate`) isolating outbound credentials via `LoadCredential`, splitting agent proposals (`agent.sock`) from 1-tap mobile HTTPS approval (`ui.sock`) with optional `ntfy` push notifications. |
 | [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU). |
 | [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons (`burrow-rust-cache-USER`) over Unix sockets in client-side mode for shared Rust builds. |
