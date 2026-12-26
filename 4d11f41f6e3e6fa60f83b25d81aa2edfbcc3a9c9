@@ -1,0 +1,85 @@
+{
+  "conary": "note v1",
+  "change": "4s0sfmf578q7z02ck986c4bcqg",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2065,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2065",
+  "summary": "health: assemble synthetic redaction test fixtures at runtime",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": "t3:f4bbc5c9-123e-468d-99e8-9ce5c64a6397"
+  },
+  "landing": {
+    "revision": "ea9010398339ce0a2aa15c460bdbbf890d5b4a5a5e490e3081cffe3944f8e5d9",
+    "before": "b235e3ed5e5f2d25c3850c71049573db7eb18751",
+    "after": "4d11f41f6e3e6fa60f83b25d81aa2edfbcc3a9c9",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798276789000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327714/job/160545106159"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327714/job/160545039833"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327407/job/160545039310"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2065)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327407"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2065)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327407"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2065)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327407"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2065)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327407"
+    },
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327714/job/160547337345"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/51926327714/job/160545105898"
+    }
+  ]
+}
