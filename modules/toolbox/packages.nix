@@ -8,6 +8,7 @@ pkgs: {
     # search and files
     ripgrep
     fd
+    jq
     tree
     file
     unzip
