@@ -1,5 +1,6 @@
-# Checks for burrow.agents: generated manifest, Claude JSON / Codex TOML
-# validity, SessionStart hook safety, and shell.sh DISPLAY resolution rules.
+# Checks for burrow.agents: generated manifest, Claude CLAUDE.md + JSON /
+# Codex TOML validity, SessionStart hook safety, shell.sh DISPLAY resolution
+# rules, desktop option alignment, and the `agents` readiness health check.
 { self, pkgs, ... }:
 let
   inherit (pkgs) lib;
@@ -7,6 +8,7 @@ let
     (self.nixosConfigurations.example.extendModules {
       modules = [
         {
+          burrow.desktop.socketDir = "/tmp/burrow-agents-test";
           burrow.agents = {
             enable = true;
             claude.enable = true;
@@ -18,15 +20,47 @@ let
       ];
     }).config;
 
+  mismatchedDesktop =
+    (self.nixosConfigurations.example.extendModules {
+      modules = [
+        {
+          burrow.desktop.socketDir = "/tmp/burrow-desktop-a";
+          burrow.agents = {
+            enable = true;
+            spacesDir = "/tmp/burrow-desktop-b";
+          };
+        }
+      ];
+    }).config;
+
   manifest = host.environment.etc."burrow/AGENTS.md".text;
-  shellHook = host.environment.etc."burrow/agent/shell.sh".text;
-  claudeJson = host.environment.etc."claude-code/managed-settings.json".text;
+  manifestSrc = host.environment.etc."burrow/AGENTS.md".source;
+  claudeMd = host.environment.etc."claude-code/CLAUDE.md".text;
+  claudeMdSrc = host.environment.etc."claude-code/CLAUDE.md".source;
+  shellHookSrc = host.environment.etc."burrow/agent/shell.sh".source;
+  claudeJsonSrc = host.environment.etc."claude-code/managed-settings.json".source;
   codexToml = host.environment.etc."codex/managed_config.toml".source;
+  readinessScript = pkgs.writeShellScript "agents-readiness-check" ''
+    export PATH="$TEST_MOCK_BIN:${
+      lib.makeBinPath (
+        with pkgs;
+        [
+          coreutils
+          gnugrep
+        ]
+      )
+    }"
+    ${host.burrow.health.checks.agents}
+  '';
 in
 assert lib.hasInfix "burrow-undo" manifest;
 assert lib.hasInfix "burrow-browser" manifest;
 assert lib.hasInfix "burrow-gate" manifest;
 assert lib.hasInfix "Custom host note." manifest;
+assert claudeMd == manifest;
+assert lib.any (
+  a: !a.assertion && lib.hasInfix "burrow.desktop.socketDir" a.message
+) mismatchedDesktop.assertions;
 pkgs.runCommand "agents-check"
   {
     nativeBuildInputs = [
@@ -35,17 +69,10 @@ pkgs.runCommand "agents-check"
     ];
   }
   ''
-    cat >shell.sh <<'EOF'
-    ${shellHook}
-    EOF
-    cat >claude.json <<'EOF'
-    ${claudeJson}
-    EOF
+    python3 - "${shellHookSrc}" "${claudeJsonSrc}" "${codexToml}" "${manifestSrc}" "${claudeMdSrc}" "${readinessScript}" "${host.system.path}/bin" <<'PY'
+    import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, tomllib
 
-    python3 - "$PWD/shell.sh" "$PWD/claude.json" "${codexToml}" <<'PY'
-    import json, os, pathlib, socket, subprocess, sys, tempfile, tomllib
-
-    shell_sh, claude_path, codex_path = sys.argv[1:4]
+    shell_sh, claude_path, codex_path, manifest_path, claude_md_path, readiness_bin, system_bin = sys.argv[1:8]
 
     # 1. Validate Claude JSON and Codex TOML.
     claude = json.loads(pathlib.Path(claude_path).read_text())
@@ -166,6 +193,103 @@ pkgs.runCommand "agents-check"
         finally:
             for s in socks:
                 s.close()
+
+    # 4. Validate the `agents` readiness health check (passes healthy, fails on each defect).
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        etc = root / "etc"
+        (etc / "burrow").mkdir(parents=True)
+        (etc / "claude-code").mkdir(parents=True)
+        (etc / "codex").mkdir(parents=True)
+        shutil.copyfile(manifest_path, etc / "burrow/AGENTS.md")
+        shutil.copyfile(claude_md_path, etc / "claude-code/CLAUDE.md")
+        shutil.copyfile(claude_path, etc / "claude-code/managed-settings.json")
+        shutil.copyfile(codex_path, etc / "codex/managed_config.toml")
+
+        mocks = root / "mocks"
+        mocks.mkdir()
+        uid = os.getuid()
+        for name, body in {
+            "id": f"#!/bin/sh\necho {uid}\n",
+            "runuser": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
+            "systemctl": "#!/bin/sh\nprintf '%s\\n' \"''${FAKE_USER_ENV:-PATH=/usr/bin}\"\n",
+            "systemd-run": "#!/bin/sh\nexit ''${FAKE_SYSTEMD_RUN_RC:-0}\n",
+        }.items():
+            p = mocks / name
+            p.write_text(body)
+            p.chmod(0o755)
+
+        cg = root / "cgroup" / "user.slice" / f"user-{uid}.slice"
+        cg.mkdir(parents=True)
+        (cg / "memory.current").write_text("12345\n")
+
+        # Use the example machine's actual realized system path so missing
+        # advertised binaries cannot be hidden by test mocks.
+        base_env = {
+            "PATH": os.environ["PATH"],
+            "TEST_MOCK_BIN": str(mocks),
+            "BURROW_AGENTS_ETC": str(etc),
+            "BURROW_AGENTS_PATH": system_bin,
+            "BURROW_AGENTS_SHELL_HOOK": shell_sh,
+            "BURROW_AGENTS_CGROUP_ROOT": str(root / "cgroup"),
+        }
+
+        def run_readiness(**overrides):
+            return subprocess.run(
+                [readiness_bin],
+                env={**base_env, **overrides},
+                capture_output=True,
+                text=True,
+            )
+
+        res = run_readiness()
+        assert res.returncode == 0, res.stderr
+
+        # Divergent CLAUDE.md fails.
+        (etc / "claude-code/CLAUDE.md").write_text("stale\n")
+        res = run_readiness()
+        assert res.returncode != 0 and "differs" in res.stderr, res.stderr
+        shutil.copyfile(claude_md_path, etc / "claude-code/CLAUDE.md")
+
+        # Stale Codex developer_instructions fails.
+        orig_codex = (etc / "codex/managed_config.toml").read_text()
+        (etc / "codex/managed_config.toml").write_text(orig_codex.replace("Custom host note.", "Stale host note."))
+        res = run_readiness()
+        assert res.returncode != 0 and "differs" in res.stderr, res.stderr
+
+        # Broken Codex shell_snapshot fails.
+        (etc / "codex/managed_config.toml").write_text(orig_codex.replace("shell_snapshot = false", "shell_snapshot = true"))
+        res = run_readiness()
+        assert res.returncode != 0 and "shell_snapshot" in res.stderr, res.stderr
+        (etc / "codex/managed_config.toml").write_text(orig_codex)
+
+        # Shell hook failing to strip DISPLAY=:99 fails.
+        bad_hook = root / "bad-hook.sh"
+        bad_hook.write_text("# noop\n")
+        res = run_readiness(BURROW_AGENTS_SHELL_HOOK=str(bad_hook))
+        assert res.returncode != 0 and "failed to unset :99" in res.stderr, res.stderr
+
+        # Missing advertised tool fails.
+        trimmed = root / "trimmed-tools"
+        trimmed.mkdir()
+        for entry in pathlib.Path(system_bin).iterdir():
+            if entry.name != "burrow-confirm":
+                (trimmed / entry.name).symlink_to(entry)
+        res = run_readiness(BURROW_AGENTS_PATH=str(trimmed))
+        assert res.returncode != 0 and "burrow-confirm" in res.stderr, res.stderr
+
+        # User manager leaking DISPLAY=:99 fails.
+        res = run_readiness(FAKE_USER_ENV="PATH=/usr/bin\nDISPLAY=:99")
+        assert res.returncode != 0 and "leaks DISPLAY=:99" in res.stderr, res.stderr
+
+        # Broken systemd-run --user fails.
+        res = run_readiness(FAKE_SYSTEMD_RUN_RC="1")
+        assert res.returncode != 0 and "systemd-run --user failed" in res.stderr, res.stderr
+
+        # Missing cgroup memory.current fails.
+        (cg / "memory.current").unlink()
+        res = run_readiness()
+        assert res.returncode != 0 and "memory.current" in res.stderr, res.stderr
     PY
 
     touch $out
