@@ -1,0 +1,85 @@
+{
+  "conary": "note v1",
+  "change": "5zh3430jy7xx536xq8pqyvm2z9",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2066,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2066",
+  "summary": "agents: deliver Claude managed memory and add agents readiness check",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": "t3:f031c0c0-2778-4146-9539-f054f9a0f29f"
+  },
+  "landing": {
+    "revision": "e638d9145b04f5caa51b025c038e415f8459ca57274a0359de04a0aca0f76f03",
+    "before": "4d11f41f6e3e6fa60f83b25d81aa2edfbcc3a9c9",
+    "after": "65625dc81d6add1e182afeb76d3bd6c39da2feff",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798568023000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833894/job/162704816377"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833894/job/162700562576"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833894/job/162700562421"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833894/job/162700451985"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833437/job/162700450377"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2066)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833437"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2066)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833437"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2066)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833437"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2066)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/52581833437"
+    }
+  ]
+}
