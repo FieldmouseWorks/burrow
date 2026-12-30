@@ -11,6 +11,7 @@ members = [
     "burrow-ops",
     "burrow-process",
     "burrow-rustc-wrapper",
+    "burrow-stats",
     "burrow-switch",
     "burrow-test",
     "gh-token",

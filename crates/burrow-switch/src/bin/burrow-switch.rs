@@ -79,13 +79,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match switch::run(&cfg, &me, &within, &word) {
-        Ok(code) => ExitCode::from(code),
+    let start = std::time::Instant::now();
+    let exit = match switch::run(&cfg, &me, &within, &word) {
+        Ok(code) => code,
         Err(Broke(why)) => {
             eprintln!("{}: {why}", cfg.switch);
-            ExitCode::FAILURE
+            1
         }
+    };
+    if matches!(word, Word::Switch { .. }) {
+        burrow_process::telemetry::Event::Switch {
+            run_ms: start.elapsed().as_millis() as u64,
+            exit,
+        }
+        .emit();
     }
+    ExitCode::from(exit)
 }
 
 #[cfg(test)]

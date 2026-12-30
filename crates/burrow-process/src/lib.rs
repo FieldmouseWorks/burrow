@@ -5,6 +5,7 @@ pub mod durable;
 pub mod lock;
 pub mod state_reads;
 pub mod systemd;
+pub mod telemetry;
 pub mod user;
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},

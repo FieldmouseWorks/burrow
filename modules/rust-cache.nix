@@ -42,10 +42,13 @@ let
   sccache =
     inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.sccache.overrideAttrs
       (old: {
-        patches = (old.patches or [ ]) ++ [
-          ./rust-cache/sccache-storage-only.patch
-          ./rust-cache/sccache-target-dir-key.patch
-        ];
+        patches =
+          (old.patches or [ ])
+          ++ [
+            ./rust-cache/sccache-storage-only.patch
+            ./rust-cache/sccache-target-dir-key.patch
+          ]
+          ++ lib.optional (config.burrow.telemetry.enable or false) ./rust-cache/sccache-evictions.patch;
         cargoBuildNoDefaultFeatures = true;
       });
   # No config file: the environment below is all of it, for the daemon and
@@ -144,6 +147,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    burrow.tools.sccache = sccache;
     assertions = map (u: {
       assertion = config.users.users ? ${u};
       message = "burrow.rustCache.users: there is no user ${u}.";

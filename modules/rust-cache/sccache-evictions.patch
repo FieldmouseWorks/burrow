@@ -1,0 +1,28 @@
+--- a/src/lru_disk_cache/mod.rs
++++ b/src/lru_disk_cache/mod.rs
+@@ -25,1 +25,5 @@
++// One disk-only daemon per user. Count actual LRU removals, including the
++// preprocessor cache, without retaining keys or scanning the cache.
++pub(crate) static EVICTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
+ struct FileSize;
+@@ -221,6 +225,7 @@
+         //TODO: ideally LRUCache::insert would give us back the entries it had to remove.
+         while self.size() + size > self.capacity() {
+             let (rel_path, _) = self.lru.remove_lru().expect("Unexpectedly empty cache!");
++            EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             let remove_path = self.rel_to_abs_path(rel_path);
+             //TODO: check that files are removable during `init`, so that this is only
+             // due to outside interference.
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1903,2 +1903,3 @@
+     pub basedirs: Vec<String>,
++    pub evictions: u64,
+ }
+@@ -2253,4 +2254,5 @@
+             version,
+             basedirs,
++            evictions: crate::lru_disk_cache::EVICTIONS.load(std::sync::atomic::Ordering::Relaxed),
+         })
+     }

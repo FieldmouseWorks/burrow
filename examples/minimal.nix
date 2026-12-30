@@ -23,6 +23,10 @@
     };
     toolbox.enable = true;
     rustCache.enable = true;
+    telemetry = {
+      enable = true;
+      owners = [ "sam" ];
+    };
     ops.enable = true;
     robot = {
       enable = true;
