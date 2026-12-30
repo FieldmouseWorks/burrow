@@ -41,10 +41,13 @@ pub fn sample(db: &mut Connection, sadf: &Path, dir: &Path, cutoff: i64) -> Resu
         if modified.as_millis() < start as u128 {
             continue;
         }
+        // sadf consumes the first sample after -s as its counter baseline.
+        // Allow one full interval of lookback, then filter in parse. Otherwise
+        // each replay silently drops the first interval of the last minute.
         let mut cmd = Command::new(sadf);
         cmd.env("LC_ALL", "C")
             .args(["-d", "-U", "-h", "-s"])
-            .arg((start / 1000).to_string())
+            .arg((start / 1000 - 60).to_string())
             .arg(file.path())
             .args(["--", "-q", "PSI"]);
         let Ok(raw) = bounded(&mut cmd, 10, 4 * 1024 * 1024) else {
