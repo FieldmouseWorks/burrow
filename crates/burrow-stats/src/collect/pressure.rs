@@ -10,6 +10,9 @@ use rusqlite::{Connection, params};
 
 use super::bounded;
 
+// Allow ordinary ten-minute sysstat schedules and delayed timer ticks.
+const MAX_INTERVAL_SECS: i64 = 3600;
+
 #[derive(Default)]
 struct Minute {
     seconds: i64,
@@ -47,7 +50,7 @@ pub fn sample(db: &mut Connection, sadf: &Path, dir: &Path, cutoff: i64) -> Resu
         let mut cmd = Command::new(sadf);
         cmd.env("LC_ALL", "C")
             .args(["-d", "-U", "-h", "-s"])
-            .arg((start / 1000 - 60).to_string())
+            .arg((start / 1000 - MAX_INTERVAL_SECS).to_string())
             .arg(file.path())
             .args(["--", "-q", "PSI"]);
         let Ok(raw) = bounded(&mut cmd, 10, 4 * 1024 * 1024) else {
@@ -99,7 +102,7 @@ fn parse(minutes: &mut BTreeMap<i64, Minute>, raw: &str, start: i64, end: i64) -
         let Some(seconds) = fields[1]
             .parse::<i64>()
             .ok()
-            .filter(|s| (1..=60).contains(s))
+            .filter(|s| (1..=MAX_INTERVAL_SECS).contains(s))
         else {
             continue;
         };
@@ -131,6 +134,17 @@ fn parse(minutes: &mut BTreeMap<i64, Minute>, raw: &str, start: i64, end: i64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_ten_minute_sysstat_intervals_and_late_minute_ticks() {
+        let raw = "# hostname;interval;timestamp;%scpu;%sio;%smem
+node;600;1200;10;20;30
+node;61;1261;40;50;60";
+        let mut minutes = BTreeMap::new();
+        parse(&mut minutes, raw, 0, 1_300_000).unwrap();
+        assert_eq!(minutes[&1_200_000].seconds, 600);
+        assert_eq!(minutes[&1_260_000].sum, [2440., 3050., 3660.]);
+    }
 
     #[test]
     fn first_file_after_boot_can_begin_with_a_restart_before_the_header() {

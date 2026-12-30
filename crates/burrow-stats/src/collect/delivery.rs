@@ -150,6 +150,7 @@ pub fn ledger(db: &Connection, path: &Path) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut reader = BufReader::new(socket);
+    let mut failed = false;
     for (repo, pr, head) in todo {
         let request =
             json!({"jsonrpc":"2.0","id":1,"method":"change.get","params":{"repo":repo,"pr":pr}});
@@ -162,10 +163,19 @@ pub fn ledger(db: &Connection, path: &Path) -> Result<()> {
             return Err("incomplete RPC response".into());
         }
         let response: Value = serde_json::from_slice(&line)?;
-        if response["id"] != 1 || response.get("result").is_none() {
-            return Err("RPC failed".into());
+        if response["id"] != 1 {
+            return Err("unexpected RPC response".into());
         }
-        join(db, &repo, pr, &head, &response["result"])?;
+        // A per-change RPC failure must not monopolize the front of the
+        // queue. Advance it like a missing change but report a partial sync.
+        let result = response
+            .get("result")
+            .filter(|_| response.get("error").is_none());
+        failed |= result.is_none();
+        join(db, &repo, pr, &head, result.unwrap_or(&Value::Null))?;
+    }
+    if failed {
+        return Err("incomplete ledger sync".into());
     }
     Ok(())
 }
@@ -297,6 +307,44 @@ mod tests {
                 |row| row.get::<_, bool>(0)
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn one_rpc_error_marks_the_source_unhealthy_but_does_not_block_other_prs() {
+        let db = database();
+        save(&db, "team/repo", &pull()).unwrap();
+        db.execute(
+            "INSERT INTO pulls(repo,pr,sha,at) SELECT repo,43,sha,at+1 FROM pulls",
+            [],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conaryd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket);
+            for reply in [
+                json!({"id":1,"error":{"code":-32603}}),
+                json!({"id":1,"result":null}),
+            ] {
+                if reader.read_line(&mut String::new()).unwrap() == 0 {
+                    break;
+                }
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+            }
+        });
+        assert!(ledger(&db, &path).is_err());
+        server.join().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(checked) FROM pulls WHERE reverted IS NULL",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
         );
     }
 

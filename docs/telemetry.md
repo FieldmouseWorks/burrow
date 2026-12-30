@@ -70,7 +70,8 @@ To investigate an opaque job name, use the JSON fields `slowest_run` and
   within the window, excluding resets and daemon changes. The first sample is
   a baseline. Capacity and size are the latest bytes. Pressure is the percent
   of time some task stalled on CPU, IO or memory, from the interval columns
-  of `sadf -q PSI`. The mean weights elapsed seconds, p95 uses minute means
+  of `sadf -q PSI`. Each interval (up to one hour) belongs to its ending
+  minute. The mean weights elapsed seconds, p95 uses populated minute means
   and peak uses individual samples.
 
 ## Operation
