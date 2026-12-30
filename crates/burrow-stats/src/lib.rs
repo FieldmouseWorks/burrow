@@ -17,13 +17,22 @@ pub fn timestamp(s: &str) -> Option<i64> {
 }
 
 pub fn open(path: &Path, write: bool) -> Result<Connection> {
+    // On activation the listener and timers can race to change an empty
+    // database to WAL mode. SQLite may reject concurrent lock upgrades
+    // immediately, even with a busy timeout. Serialize only writer setup.
+    let timeout = Duration::from_secs(3);
+    let _setup = (write && path != Path::new(":memory:"))
+        .then(|| {
+            burrow_process::lock::open_exclusive(&path.with_added_extension("init.lock"), timeout)
+        })
+        .transpose()?;
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    db.busy_timeout(Duration::from_secs(3))?;
+    db.busy_timeout(timeout)?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
     )?;

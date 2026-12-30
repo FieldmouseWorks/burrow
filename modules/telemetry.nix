@@ -144,7 +144,7 @@ in
         description = "Receive local burrow timing and cache samples";
         wantedBy = [ "multi-user.target" ];
         serviceConfig = service "listen" // {
-          Type = "simple";
+          Type = "notify";
           RuntimeDirectory = "burrow-telemetry";
           RuntimeDirectoryMode = "0755";
           Restart = "on-failure";
@@ -181,6 +181,7 @@ in
       in
       {
         description = "Sample a single rust-cache daemon";
+        wants = [ "burrow-telemetry.service" ];
         after = [
           "burrow-telemetry.service"
           "${daemon}.service"

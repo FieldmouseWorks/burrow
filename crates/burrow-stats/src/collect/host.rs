@@ -2,8 +2,9 @@
 //! event kinds and anonymous cache slots. Each sampler runs as its cache user.
 use std::io::IoSliceMut;
 use std::mem::MaybeUninit;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::Path;
 use std::process::Command;
 use std::{fs, io};
@@ -71,6 +72,15 @@ pub fn listen(db: &Connection, cfg: &Config) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let socket = bind(&cfg.socket)?;
+    // On a live activation the timers can already be due. Let systemd start
+    // the cache samplers only once they can send to the credentialed socket.
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        let addr = match path.as_encoded_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(path)?,
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr)?;
+    }
     let mut last = vec![(0, 0); users.len() + 1];
     loop {
         let Some((uid, event)) = receive(&socket)? else {

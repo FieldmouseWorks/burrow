@@ -5,6 +5,24 @@ pub fn database() -> Connection {
 }
 
 #[test]
+fn timers_and_listener_can_initialize_the_same_empty_database() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..6 {
+        let path = dir.path().join(i.to_string());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let db = open(&path, true).unwrap();
+                    status(&db, "startup", "", true).unwrap();
+                });
+            }
+        });
+    }
+}
+
+#[test]
 fn prune_is_inclusive_at_start_and_cascades_through_jobs_and_timings() {
     let mut db = database();
     db.execute_batch(
