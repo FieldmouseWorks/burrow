@@ -1,0 +1,18 @@
+{
+  "r2": [
+    "^flake\\.(nix|lock)$",
+    "^house/",
+    "^modules/(switch|github|gate)(/|\\.nix$)",
+    "^crates/(burrow-(switch|github|house)|gh-token)/",
+    "^patches/",
+    "^(checks|tests)/(switch|boot-|git-token-url|github|gate)"
+  ],
+  "docs": [
+    "^docs/",
+    "(^|/)README\\.md$"
+  ],
+  "notDocs": [
+    "^docs/CANON\\.md$"
+  ],
+  "live": false
+}
