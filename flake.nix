@@ -60,6 +60,7 @@
         "github"
         "rust-cache"
         "cpu"
+        "telemetry"
       ];
       # Each module evaluated on its own (standalone-NAME), and what keeps
       # a machine runnable (the example's held to it too).

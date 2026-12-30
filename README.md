@@ -43,6 +43,7 @@ once via `burrow.nixosModules.default`.
 | [`toolbox`](modules/toolbox.nix) | `burrow.toolbox` | Standard dev toolchains (`gh`, `jj`, Rust, Go, Node, Python, `uv`, QEMU). |
 | [`rust-cache`](modules/rust-cache.nix) | `burrow.rustCache` | Per-user chrooted `sccache` daemons (`burrow-rust-cache-USER`) over Unix sockets in client-side mode for shared Rust builds. |
 | [`cpu`](modules/cpu.nix) | `burrow.cpu` | Slice CPU weights favoring CI gates plus `heavy`, a machine-wide slot queue for builds and VM tests. |
+| [`telemetry`](modules/telemetry.nix) | `burrow.telemetry` | [`burrow-stats`](docs/telemetry.md) reports local build timings, cache use, pressure, Actions, Conary phases and delivery history. |
 | [`github`](modules/github.nix) | `burrow.github` | Per-App GitHub installation-token broker (`burrow-gh-token-NAME`) over Unix sockets for `gh`, `git`, and LFS, with no fallback to personal logins. |
 
 ## Quick start

@@ -629,6 +629,23 @@ fn runs_gh_under_its_via() {
     assert_eq!(r.body, "/configured/gh api -i -X GET a|/configured/socket");
 }
 
+#[test]
+fn job_logs_use_the_app_and_discard_partial_output_and_diagnostics() {
+    let gh = under("GH_TOKEN_OWNER");
+    let bytes = gh.job_log("sam/repo", 123).unwrap();
+    assert!(
+        bytes
+            .ends_with(b"gh api --allow-escape-sequences repos/sam/repo/actions/jobs/123/logs|sam")
+    );
+    assert!(gh.job_log("sam/../repo", 123).is_err());
+    // gh can receive a 200, write the headers and still fail reading the log.
+    let failed = scripted("printf 'HTTP/1.1 200 OK\\n\\npartial'; echo private >&2; exit 1");
+    assert_eq!(
+        failed.job_log("sam/repo", 123).unwrap_err().why,
+        "job log unavailable"
+    );
+}
+
 /// A Gh whose gh is `script`, run by sh in its place (as `under` does),
 /// with no deadline of its own.
 fn scripted(script: &str) -> Gh {

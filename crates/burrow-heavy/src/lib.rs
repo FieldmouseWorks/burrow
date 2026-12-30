@@ -249,16 +249,31 @@ pub(crate) fn not_run(e: &io::Error) -> u8 {
 /// the deadline only while it hasn't, so `--wait 0` still tries every lock
 /// once, and once a run has waited the deadline holds for all of it.
 struct Clock {
+    queued: Instant,
     deadline: Option<Instant>,
     slept: bool,
 }
 
 impl Clock {
     fn new(wait: Option<u64>) -> Clock {
+        let queued = Instant::now();
         Clock {
-            deadline: wait.map(|s| Instant::now() + Duration::from_secs(s)),
+            queued,
+            deadline: wait.map(|s| queued + Duration::from_secs(s)),
             slept: false,
         }
+    }
+
+    // A command may itself exit 75. Only a missing start means no admission.
+    fn finish(&self, started: Option<Instant>, exit: u8) -> u8 {
+        let end = Instant::now();
+        burrow_process::telemetry::Event::Heavy {
+            wait_ms: (started.unwrap_or(end) - self.queued).as_millis() as u64,
+            run_ms: started.map(|start| (end - start).as_millis() as u64),
+            exit,
+        }
+        .emit();
+        exit
     }
 
     fn expired(&self) -> bool {
@@ -337,9 +352,10 @@ fn take(
     match got {
         Err(code) => code,
         Ok(Some((i, slot))) => {
+            let started = Instant::now();
             let code = run::run(config, &i.to_string(), share, nix_jobs, command);
             drop(slot);
-            code
+            clock.finish(Some(started), code)
         }
         Ok(None) => {
             let waited = wait.unwrap_or(0);
@@ -348,7 +364,7 @@ fn take(
             } else {
                 note!("heavy: every slot still busy after {waited}s");
             }
-            BUSY
+            clock.finish(None, BUSY)
         }
     }
 }
@@ -394,7 +410,7 @@ fn take_all(
                 "heavy: another run still waiting for every slot after {}s",
                 wait.unwrap_or(0)
             );
-            return BUSY;
+            return clock.finish(None, BUSY);
         }
     };
     // The turn holds the rest off from here on.
@@ -406,14 +422,15 @@ fn take_all(
             Ok(Some(slot)) => held.push(slot),
             Ok(None) => {
                 note!("heavy: slot{i} still busy after {}s", wait.unwrap_or(0));
-                return BUSY;
+                return clock.finish(None, BUSY);
             }
         }
     }
+    let started = Instant::now();
     let code = run::run(config, "all", threads, nix_jobs, command);
     drop(held);
     drop(turn);
-    code
+    clock.finish(Some(started), code)
 }
 
 /// Whether an `--all` run holds the turn: a shared lock it can't have.

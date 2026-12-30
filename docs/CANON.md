@@ -9,20 +9,21 @@ How to read it:
 
 ## 1. System map
 
-Three active subsystems, each with a clear boundary and single ownership:
+Four active subsystems, each with a clear boundary and single ownership:
 
 | # | Subsystem | Code | Owns alone | Never owns |
 |---|---|---|---|---|
 | S3 | **Admission**: `burrow-heavy` | `burrow-heavy` | machine-wide concurrency slots (`heavy`) and cgroup priority weights | policy overlay or GitHub state |
 | S4 | **GitHub tokens**: broker & HTTP client | `burrow-github`, `gh-token` | App installation token sockets and bounded GitHub CLI/HTTP helpers | builds or host switching |
 | S5 | **Host modules & standalone house check**: NixOS modules & CLI tools | `burrow-switch`, `burrow-backup`, `burrow-health`, `burrow-ops`, `burrow-house`, `burrow-process`, `burrow-rustc-wrapper`, `burrow-test` | dead-man's-switch deploy + trial boot, encrypted backups, health checks + heartbeats, watchdog/oomd, and standalone `house.yml` PR check | ledger provenance or attestation (owned by standalone Conary) |
+| S6 | **[Operational history](telemetry.md)** | `burrow-stats` | retained local performance samples and reports | signed evidence, ledger writes or deployment decisions |
 
 Interactive development and orchestration run directly on the host via T3 Code or terminal sessions rather than in-repo automated fix/judge/sandbox loops.
 
 ### Three repositories, one seam
 
 - **A machine's flake** holds host-specific hardware, disko layout, secrets, ahead-of-channel patches, CI runners, and module values (`burrow.*`).
-- **burrow** holds reusable NixOS modules (safety net, ops, browser, gate, toolbox, rust-cache, cpu, github) and the small Rust tools they run.
+- **burrow** holds reusable NixOS modules (safety net, ops, browser, gate, toolbox, rust-cache, cpu, github, telemetry) and the small Rust tools they run.
 - **Conary** holds the standalone PR provenance ledger (`cn`, `conaryd`, `conary-mcp`), independent of burrow and Nix.
 
 There is no Nix or Cargo dependency from burrow to Conary or back.
@@ -41,8 +42,9 @@ Every crate in `crates/` has a single line here (I8), verified by [burrow-house'
 | S5 | `burrow-health` | `burrow-health` | `burrow-health` snapshot/compare runner, `burrow-heartbeat` external pinger, and `burrow-notify` alerts |
 | S5 | `burrow-ops` | `burrow-ops` | out-of-band server recovery tooling (`burrow-robot`) |
 | S5 | `burrow-house` | `burrow-house` | PR house rules checker (`burrow-house`) and canon crate-map checker |
-| S5 | `burrow-process` | `burrow-process` | durable atomic file writes and bounded flocks |
+| S5 | `burrow-process` | `burrow-process` | bounded subprocesses, durable file writes, locks and the numeric telemetry event format |
 | S5 | `burrow-rustc-wrapper` | `burrow-rustc-wrapper` | hot-path `sccache` wrapper binary for Cargo builds |
+| S6 | `burrow-stats` | `burrow-stats` | local collectors and the read-only `burrow-stats` CLI, optionally reading conaryd over JSON-RPC |
 | dev | `burrow-test` | `burrow-test` | ETXTBSY-safe executable fixture and permission helpers for Rust tests |
 
 Retired crates:

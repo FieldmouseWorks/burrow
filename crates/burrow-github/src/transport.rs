@@ -53,6 +53,34 @@ impl Api for Gh {
     }
 }
 
+impl Gh {
+    /// Fetch only an Actions job log. Retry in the caller's backfill queue.
+    /// Logs contain terminal escapes and private data. Never print the bytes
+    /// or include the response or gh diagnostics in an error.
+    pub fn job_log(&self, repo: &str, job: i64) -> Result<Vec<u8>, super::Error> {
+        if !super::repo_name(repo) || job <= 0 {
+            return Err("invalid job".into());
+        }
+        let mut cmd = command(self, repo.split_once('/').map(|(owner, _)| owner));
+        cmd.args([
+            "api",
+            "--allow-escape-sequences",
+            &format!("repos/{repo}/actions/jobs/{job}/logs"),
+        ]);
+        let end = Instant::now() + Duration::from_secs(15);
+        burrow_process::output(
+            &mut cmd,
+            None,
+            self.until.map_or(end, |until| end.min(until)),
+            8 * 1024 * 1024,
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout)
+        .ok_or_else(|| "job log unavailable".into())
+    }
+}
+
 /// What bounds one gh call: how long it runs when its Gh has no deadline
 /// of its own, and the most of each output it may write.
 pub(crate) struct Bounds {
@@ -83,19 +111,10 @@ fn gh_api(
     gh_api_within(gh, method, path, body, etag, owner, &BOUNDS)
 }
 
-pub(crate) fn gh_api_within(
-    gh: &Gh,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-    etag: Option<&str>,
-    owner: Option<&str>,
-    bounds: &Bounds,
-) -> Result<Response, Failed> {
+fn command(gh: &Gh, owner: Option<&str>) -> std::process::Command {
     let program = gh.program.as_deref().unwrap_or(std::ffi::OsStr::new("gh"));
     let mut cmd = burrow_process::prefixed(&gh.via, program);
     cmd.envs(gh.env.iter().cloned());
-    cmd.args(["api", "-i", "-X", method, path]);
     if let Some(t) = &gh.token {
         cmd.env("GH_TOKEN", t);
     } else if let Some(owner) = owner {
@@ -106,6 +125,20 @@ pub(crate) fn gh_api_within(
             .env_remove("GIT_DIR")
             .current_dir("/");
     }
+    cmd
+}
+
+pub(crate) fn gh_api_within(
+    gh: &Gh,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    etag: Option<&str>,
+    owner: Option<&str>,
+    bounds: &Bounds,
+) -> Result<Response, Failed> {
+    let mut cmd = command(gh, owner);
+    cmd.args(["api", "-i", "-X", method, path]);
     if let Some(tag) = etag {
         cmd.args(["-H", &format!("If-None-Match: {tag}")]);
     }

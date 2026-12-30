@@ -90,6 +90,15 @@ let
       tools = [ "heavy" ];
     }
     {
+      when = enabled [
+        "burrow"
+        "telemetry"
+        "enable"
+      ];
+      line = "- Use `burrow-stats status` for coverage and `burrow-stats ci|jobs|phases|host|delivery|review` for local measurements (`--since 7d`, `--json`, `compare BEFORE AFTER --repo OWNER/REPO`).";
+      tools = [ "burrow-stats" ];
+    }
+    {
       when = config.burrow ? health && config.burrow.health ? runner;
       line = "- `burrow-health` (`${config.burrow.health.runner}`): host health checks (plain and `--json`).";
       tools = [ "burrow-health" ];
