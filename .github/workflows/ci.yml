@@ -157,6 +157,6 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@6e0975ae52694259fb6b02d8b71e815b313f63b2 # v0.4.0
     with:
       jobs: ${{ toJSON(needs) }}
