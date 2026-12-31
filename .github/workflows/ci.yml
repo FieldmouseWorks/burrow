@@ -220,48 +220,257 @@ jobs:
           work="$RUNNER_TEMP/conary-negative"
           rm -rf "$work"
           mkdir -p "$work"
-          cat > "$work/run-nix.sh" <<'EOF'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          ref="path:${CONARY_TREE_DIR}"
-          nix build --no-link -L \
-            "${ref}#checks.x86_64-linux.standalone-health" \
-            "${ref}#checks.x86_64-linux.standalone-undo" \
-            "${ref}#checks.x86_64-linux.standalone-switch" \
-            "${ref}#checks.x86_64-linux.standalone-notify" \
-            "${ref}#checks.x86_64-linux.standalone-robot" \
-            "${ref}#checks.x86_64-linux.standalone-ops" \
-            "${ref}#checks.x86_64-linux.standalone-toolbox" \
-            "${ref}#checks.x86_64-linux.standalone-browser" \
-            "${ref}#checks.x86_64-linux.standalone-heartbeat" \
-            "${ref}#checks.x86_64-linux.standalone-backup" \
-            "${ref}#checks.x86_64-linux.standalone-github" \
-            "${ref}#checks.x86_64-linux.standalone-rust-cache" \
-            "${ref}#checks.x86_64-linux.standalone-cpu" \
-            "${ref}#checks.x86_64-linux.example" \
-            "${ref}#checks.x86_64-linux.boot-config" \
-            "${ref}#checks.x86_64-linux.health-config" \
-            "${ref}#checks.x86_64-linux.notify-config" \
-            "${ref}#checks.x86_64-linux.robot-config" \
-            "${ref}#checks.x86_64-linux.rustc-wrapper-config" \
-            "${ref}#checks.x86_64-linux.tool-configs" \
-            "${ref}#checks.x86_64-linux.package-aliases" \
-            "${ref}#checks.x86_64-linux.projects-dir" \
-            "${ref}#checks.x86_64-linux.one-git" \
-            "${ref}#checks.x86_64-linux.git-token-url" \
-            "${ref}#checks.x86_64-linux.cpu" \
-            "${ref}#checks.x86_64-linux.heartbeat" \
-            "${ref}#checks.x86_64-linux.switch-timeouts" \
-            "${ref}#checks.x86_64-linux.switch-eval"
+          cat > "$work/run-nix.py" <<'EOF'
+          #!/usr/bin/env python3
+          """Evaluate and build burrow's 28 Nix checks for Conary's negative judge.
+
+          Exit codes:
+            0  — all 28 checks evaluated and built cleanly.
+            42 — verified test assertion failure (check derivation builder exited
+                 non-zero or a check failed an explicit Nix/NixOS/runnable
+                 assertion) with zero unrelated eval/build/dependency errors.
+            1  — fail-closed on missing attributes, syntax/option/type errors,
+                 dependency build failures, or infrastructure errors.
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          TEST_FAIL_EXIT = 42
+          ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          CHECKS = [
+              "standalone-health",
+              "standalone-undo",
+              "standalone-switch",
+              "standalone-notify",
+              "standalone-robot",
+              "standalone-ops",
+              "standalone-toolbox",
+              "standalone-browser",
+              "standalone-heartbeat",
+              "standalone-backup",
+              "standalone-github",
+              "standalone-rust-cache",
+              "standalone-cpu",
+              "example",
+              "boot-config",
+              "health-config",
+              "notify-config",
+              "robot-config",
+              "rustc-wrapper-config",
+              "tool-configs",
+              "package-aliases",
+              "projects-dir",
+              "one-git",
+              "git-token-url",
+              "cpu",
+              "heartbeat",
+              "switch-timeouts",
+              "switch-eval",
+          ]
+
+
+          def strip_ansi(text: str) -> str:
+              return ANSI_RE.sub("", text)
+
+
+          def is_verified_eval_assertion(stderr: str) -> bool:
+              clean = strip_ansi(stderr)
+              lines = clean.splitlines()
+              leaf_idx = None
+              for i, line in enumerate(lines):
+                  if re.match(r"^\s*error:(?: |$)", line):
+                      leaf_idx = i
+              if leaf_idx is None:
+                  return False
+              leaf = lines[leaf_idx].lstrip()
+              trace_frames = [
+                  ln.strip()
+                  for ln in lines[:leaf_idx]
+                  if ln.lstrip().startswith("… ")
+              ]
+              if re.match(r"^error: assertion '.*' failed$", leaf):
+                  return not (
+                      trace_frames
+                      and trace_frames[-1] == "… while calling the 'throw' builtin"
+                  )
+              if re.match(
+                  r"^error: [a-z0-9-]+: (?:services with nothing to run|memory caps that let their units swap):",
+                  leaf,
+              ):
+                  return True
+              if leaf == "error:" and leaf_idx + 1 < len(lines):
+                  if lines[leaf_idx + 1].strip() == "Failed assertions:":
+                      return True
+              # Nix >=2.26 formats failed `assert a == b` with an equality diff
+              # immediately under an assertion-condition trace frame.
+              if re.match(r"^error: .+ is not equal to .+$", leaf):
+                  if trace_frames and trace_frames[-1].startswith(
+                      "… while evaluating the condition of the assertion "
+                  ):
+                      return True
+              return False
+
+
+          def classify_build_failures(stderr: str, check_drvs: set[str]) -> bool:
+              clean = strip_ansi(stderr)
+              lines = clean.splitlines()
+              failed_checks: set[str] = set()
+              i = 0
+              while i < len(lines):
+                  line = lines[i]
+                  if not line.startswith("error:"):
+                      i += 1
+                      continue
+                  m = re.match(r"^error: Cannot build '(/nix/store/[^']+\.drv)'\.$", line)
+                  if m:
+                      drv = m.group(1)
+                      reason = lines[i + 1] if i + 1 < len(lines) else ""
+                      if drv in check_drvs and re.match(
+                          r"^\s+Reason: builder failed with exit code [1-9][0-9]*\.$",
+                          reason,
+                      ):
+                          failed_checks.add(drv)
+                          i += 2
+                          continue
+                      return False
+                  m = re.match(
+                      r"^error: builder for '(/nix/store/[^']+\.drv)' failed with exit code [1-9][0-9]*",
+                      line,
+                  )
+                  if m and m.group(1) in check_drvs:
+                      failed_checks.add(m.group(1))
+                      i += 1
+                      continue
+                  m = re.match(r"^error: build of (.+) failed$", line)
+                  if m:
+                      listed = re.findall(r"'(/nix/store/[^']+\.drv)(?:\^[^']*)?'", m.group(1))
+                      if listed and all(drv in failed_checks for drv in listed):
+                          i += 1
+                          continue
+                      return False
+                  return False
+              return bool(failed_checks)
+
+
+          def main() -> int:
+              tree = os.environ.get("CONARY_TREE_DIR", "").strip()
+              if not tree:
+                  print("run-nix.py: CONARY_TREE_DIR is unset", file=sys.stderr)
+                  return 1
+              ref = f"path:{tree}"
+              names_nix = " ".join(json.dumps(c) for c in CHECKS)
+              apply_expr = (
+                  "cs: builtins.listToAttrs (map (n: { name = n; value = cs.${n}.drvPath; }) "
+                  f"[ {names_nix} ])"
+              )
+
+              drvs: dict[str, str] = {}
+              eval_assertion_failed = False
+
+              batched = subprocess.run(
+                  [
+                      "nix",
+                      "eval",
+                      "--no-write-lock-file",
+                      "--json",
+                      f"{ref}#checks.x86_64-linux",
+                      "--apply",
+                      apply_expr,
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              if batched.returncode == 0:
+                  try:
+                      parsed = json.loads(batched.stdout)
+                  except json.JSONDecodeError as exc:
+                      print(f"run-nix.py: invalid nix eval json: {exc}", file=sys.stderr)
+                      return 1
+                  if not isinstance(parsed, dict) or set(parsed.keys()) != set(CHECKS):
+                      print("run-nix.py: missing expected checks in eval output", file=sys.stderr)
+                      return 1
+                  for name, drv in parsed.items():
+                      if not (
+                          isinstance(drv, str)
+                          and drv.startswith("/nix/store/")
+                          and drv.endswith(".drv")
+                      ):
+                          print(f"run-nix.py: invalid drvPath for {name}: {drv!r}", file=sys.stderr)
+                          return 1
+                      drvs[name] = drv
+              else:
+                  for name in CHECKS:
+                      ev = subprocess.run(
+                          [
+                              "nix",
+                              "eval",
+                              "--show-trace",
+                              "--no-write-lock-file",
+                              "--raw",
+                              f"{ref}#checks.x86_64-linux.{name}.drvPath",
+                          ],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if ev.returncode == 0:
+                          drv = ev.stdout.strip()
+                          if not (drv.startswith("/nix/store/") and drv.endswith(".drv")):
+                              print(f"run-nix.py: invalid drvPath for {name}: {drv!r}", file=sys.stderr)
+                              return 1
+                          drvs[name] = drv
+                      else:
+                          sys.stderr.write(ev.stderr)
+                          if is_verified_eval_assertion(ev.stderr):
+                              eval_assertion_failed = True
+                          else:
+                              print(
+                                  f"run-nix.py: non-assertion eval failure in check {name}; failing closed",
+                                  file=sys.stderr,
+                              )
+                              return 1
+
+              if not drvs:
+                  return TEST_FAIL_EXIT if eval_assertion_failed else 1
+
+              build_cmd = [
+                  "nix",
+                  "build",
+                  "--no-link",
+                  "-L",
+                  "--keep-going",
+                  *(f"{drv}^*" for drv in sorted(set(drvs.values()))),
+              ]
+              build = subprocess.run(build_cmd, capture_output=True, text=True)
+              if build.stdout:
+                  sys.stderr.write(build.stdout)
+              if build.stderr:
+                  sys.stderr.write(build.stderr)
+              if build.returncode == 0:
+                  return TEST_FAIL_EXIT if eval_assertion_failed else 0
+              if classify_build_failures(build.stderr, set(drvs.values())):
+                  return TEST_FAIL_EXIT
+              print(
+                  "run-nix.py: nix build failed outside verified check builders; failing closed",
+                  file=sys.stderr,
+              )
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
           EOF
-          chmod 0755 "$work/run-nix.sh"
+          chmod 0755 "$work/run-nix.py"
           repo="$(pwd)"
           "$CN_BIN" attest prepare-negative --repo "$repo" --base "$BASE" --head "$HEAD" > "$work/plan.json"
           "$CN_BIN" attest judge-negative \
             --plan "$work/plan.json" \
             --repo "$repo" \
             --cargo \
-            --extra-run "$work/run-nix.sh" > "$work/result.txt"
+            --extra-run "$work/run-nix.py" \
+            --extra-fail-exit-code 42 > "$work/result.txt"
           result="$(tr -d '[:space:]' < "$work/result.txt")"
           echo "result=$result" >> "$GITHUB_OUTPUT"
           test "$result" = "fail" || test "$result" = "none"
