@@ -291,7 +291,81 @@ jobs:
               return frames
 
 
-          def is_verified_eval_assertion(stderr: str, self_out: str) -> bool:
+          def resolve_flake_origins(ref: str) -> tuple[str, list[str]]:
+              meta_ev = subprocess.run(
+                  ["nix", "flake", "metadata", "--json", "--no-write-lock-file", ref],
+                  capture_output=True,
+                  text=True,
+              )
+              if meta_ev.returncode != 0:
+                  return "", []
+              try:
+                  meta = json.loads(meta_ev.stdout)
+              except json.JSONDecodeError:
+                  return "", []
+              self_out = meta.get("path", "")
+              if not (isinstance(self_out, str) and self_out.startswith("/nix/store/")):
+                  return "", []
+
+              nixpkgs_patterns: list[str] = []
+              nodes = (meta.get("locks") or {}).get("nodes") or {}
+              root_node = nodes.get(meta.get("locks", {}).get("root", "root")) or {}
+              nixpkgs_key = (root_node.get("inputs") or {}).get("nixpkgs")
+              if isinstance(nixpkgs_key, list) and nixpkgs_key:
+                  nixpkgs_key = nixpkgs_key[-1]
+              locked = (nodes.get(nixpkgs_key) or {}).get("locked") if isinstance(nixpkgs_key, str) else None
+              if isinstance(locked, dict):
+                  rev = locked.get("rev", "")
+                  ltype = locked.get("type", "")
+                  flake_uri = ""
+                  if ltype == "git" and isinstance(locked.get("url"), str) and isinstance(rev, str) and rev:
+                      url = locked["url"]
+                      nixpkgs_patterns.append(
+                          rf"^at «git\+{re.escape(url)}\?[^»]*\brev={re.escape(rev)}\b[^»]*»/lib/asserts\.nix:[0-9]+:[0-9]+:$"
+                      )
+                      params = [f"rev={rev}"]
+                      if isinstance(locked.get("ref"), str) and locked["ref"]:
+                          params.insert(0, f"ref={locked['ref']}")
+                      if locked.get("shallow"):
+                          params.append("shallow=1")
+                      flake_uri = f"git+{url}?{'&'.join(params)}"
+                  elif (
+                      ltype == "github"
+                      and isinstance(locked.get("owner"), str)
+                      and isinstance(locked.get("repo"), str)
+                      and isinstance(rev, str)
+                      and rev
+                  ):
+                      owner, repo = locked["owner"], locked["repo"]
+                      nixpkgs_patterns.append(
+                          rf"^at «github:{re.escape(owner)}/{re.escape(repo)}/{re.escape(rev)}[^»]*»/lib/asserts\.nix:[0-9]+:[0-9]+:$"
+                      )
+                      flake_uri = f"github:{owner}/{repo}/{rev}"
+                  if flake_uri:
+                      np_ev = subprocess.run(
+                          ["nix", "flake", "metadata", "--json", "--no-write-lock-file", "--offline", flake_uri],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if np_ev.returncode == 0:
+                          try:
+                              np_path = json.loads(np_ev.stdout).get("path", "")
+                          except json.JSONDecodeError:
+                              np_path = ""
+                          if (
+                              isinstance(np_path, str)
+                              and np_path.startswith("/nix/store/")
+                              and np_path != self_out
+                          ):
+                              nixpkgs_patterns.append(
+                                  rf"^at {re.escape(np_path)}/lib/asserts\.nix:[0-9]+:[0-9]+:$"
+                              )
+              return self_out, nixpkgs_patterns
+
+
+          def is_verified_eval_assertion(
+              stderr: str, self_out: str, nixpkgs_patterns: list[str]
+          ) -> bool:
               clean = strip_ansi(stderr)
               lines = clean.splitlines()
               leaf_idx = None
@@ -324,26 +398,30 @@ jobs:
 
               if leaf == "error:" and leaf_idx + 1 < len(lines):
                   if lines[leaf_idx + 1].strip() == "Failed assertions:":
-                      self_prefix = f"at {self_out}/" if self_out else ""
-                      nixpkgs_assert_re = (
-                          r"^at (?:«git\+https://github\.com/NixOS/nixpkgs[^»]*»|"
-                          r"/nix/store/[0-9a-z]{32}-source)/lib/asserts\.nix:[0-9]+:[0-9]+:$"
-                      )
+                      if not self_out or not nixpkgs_patterns:
+                          return False
                       return (
                           last_frame == "… while calling the 'throw' builtin"
-                          and bool(re.match(nixpkgs_assert_re, last_loc))
-                          and not (self_prefix and last_loc.startswith(self_prefix))
+                          and any(re.match(pat, last_loc) for pat in nixpkgs_patterns)
                           and prev_frame == "… while calling 'checkAssertWarn'"
-                          and bool(re.match(nixpkgs_assert_re, prev_loc))
-                          and not (self_prefix and prev_loc.startswith(self_prefix))
+                          and any(re.match(pat, prev_loc) for pat in nixpkgs_patterns)
                       )
 
               # Nix >=2.26 formats failed `assert a == b` with an equality diff
               # under an assertion-condition frame, optionally followed by list
               # or attribute-set comparison frames.
-              if re.match(r"^error: .+ is not equal to .+$", leaf) or re.match(
-                  r"^error: attribute name '.*' is contained in .*, but not in .*$",
-                  leaf,
+              if (
+                  re.match(r"^error: .+ is not equal to .+$", leaf)
+                  or re.match(
+                      r"^error: attribute name '.*' is contained in .*, but not in .*$",
+                      leaf,
+                  )
+                  or re.match(
+                      r"^error: attribute names of attribute set '.*' differs? from attribute set '.*'$",
+                      leaf,
+                  )
+                  or leaf
+                  == "error: distinct functions and immediate comparisons of identical functions compare as unequal"
               ):
                   k = len(frames) - 1
                   while k >= 0 and (
@@ -446,19 +524,13 @@ jobs:
                           return 1
                       drvs[name] = drv
               else:
-                  meta_ev = subprocess.run(
-                      ["nix", "flake", "metadata", "--json", "--no-write-lock-file", ref],
-                      capture_output=True,
-                      text=True,
-                  )
-                  self_out = ""
-                  if meta_ev.returncode == 0:
-                      try:
-                          meta_path = json.loads(meta_ev.stdout).get("path", "")
-                          if isinstance(meta_path, str) and meta_path.startswith("/nix/store/"):
-                              self_out = meta_path
-                      except json.JSONDecodeError:
-                          self_out = ""
+                  self_out, nixpkgs_patterns = resolve_flake_origins(ref)
+                  if not self_out:
+                      print(
+                          "run-nix.py: failed to resolve flake metadata; failing closed",
+                          file=sys.stderr,
+                      )
+                      return 1
                   for name in CHECKS:
                       ev = subprocess.run(
                           [
@@ -480,7 +552,7 @@ jobs:
                           drvs[name] = drv
                       else:
                           sys.stderr.write(ev.stderr)
-                          if is_verified_eval_assertion(ev.stderr, self_out):
+                          if is_verified_eval_assertion(ev.stderr, self_out, nixpkgs_patterns):
                               eval_assertion_failed = True
                           else:
                               print(
