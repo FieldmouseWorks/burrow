@@ -276,7 +276,22 @@ jobs:
               return ANSI_RE.sub("", text)
 
 
-          def is_verified_eval_assertion(stderr: str) -> bool:
+          def extract_trace_frames(lines: list[str]) -> list[tuple[str, str]]:
+              frames: list[tuple[str, str]] = []
+              for idx, line in enumerate(lines):
+                  stripped = line.lstrip()
+                  if not stripped.startswith("… "):
+                      continue
+                  loc = ""
+                  if idx + 1 < len(lines):
+                      nxt = lines[idx + 1].lstrip()
+                      if nxt.startswith("at "):
+                          loc = nxt
+                  frames.append((stripped, loc))
+              return frames
+
+
+          def is_verified_eval_assertion(stderr: str, self_out: str) -> bool:
               clean = strip_ansi(stderr)
               lines = clean.splitlines()
               leaf_idx = None
@@ -286,28 +301,57 @@ jobs:
               if leaf_idx is None:
                   return False
               leaf = lines[leaf_idx].lstrip()
-              trace_frames = [
-                  ln.strip()
-                  for ln in lines[:leaf_idx]
-                  if ln.lstrip().startswith("… ")
-              ]
+              frames = extract_trace_frames(lines[:leaf_idx])
+              last_frame, last_loc = frames[-1] if frames else ("", "")
+              prev_frame, prev_loc = frames[-2] if len(frames) >= 2 else ("", "")
+
               if re.match(r"^error: assertion '.*' failed$", leaf):
-                  return not (
-                      trace_frames
-                      and trace_frames[-1] == "… while calling the 'throw' builtin"
-                  )
+                  return last_frame != "… while calling the 'throw' builtin"
+
               if re.match(
-                  r"^error: [a-z0-9-]+: (?:services with nothing to run|memory caps that let their units swap):",
+                  r"^error: [a-z0-9-]+: (?:services with nothing to run|memory caps that let their units swap \(give each MemorySwapMax = 0\)):",
                   leaf,
               ):
-                  return True
+                  if not self_out:
+                      return False
+                  runnable_prefix = f"at {self_out}/tests/standalone-checks.nix:"
+                  return (
+                      last_frame == "… while calling the 'throw' builtin"
+                      and last_loc.startswith(runnable_prefix)
+                      and prev_frame == "… while calling 'runnable'"
+                      and prev_loc.startswith(runnable_prefix)
+                  )
+
               if leaf == "error:" and leaf_idx + 1 < len(lines):
                   if lines[leaf_idx + 1].strip() == "Failed assertions:":
-                      return True
+                      self_prefix = f"at {self_out}/" if self_out else ""
+                      nixpkgs_assert_re = (
+                          r"^at (?:«git\+https://github\.com/NixOS/nixpkgs[^»]*»|"
+                          r"/nix/store/[0-9a-z]{32}-source)/lib/asserts\.nix:[0-9]+:[0-9]+:$"
+                      )
+                      return (
+                          last_frame == "… while calling the 'throw' builtin"
+                          and bool(re.match(nixpkgs_assert_re, last_loc))
+                          and not (self_prefix and last_loc.startswith(self_prefix))
+                          and prev_frame == "… while calling 'checkAssertWarn'"
+                          and bool(re.match(nixpkgs_assert_re, prev_loc))
+                          and not (self_prefix and prev_loc.startswith(self_prefix))
+                      )
+
               # Nix >=2.26 formats failed `assert a == b` with an equality diff
-              # immediately under an assertion-condition trace frame.
-              if re.match(r"^error: .+ is not equal to .+$", leaf):
-                  if trace_frames and trace_frames[-1].startswith(
+              # under an assertion-condition frame, optionally followed by list
+              # or attribute-set comparison frames.
+              if re.match(r"^error: .+ is not equal to .+$", leaf) or re.match(
+                  r"^error: attribute name '.*' is contained in .*, but not in .*$",
+                  leaf,
+              ):
+                  k = len(frames) - 1
+                  while k >= 0 and (
+                      frames[k][0].startswith("… while comparing ")
+                      or frames[k][0] in ("… where left hand side is", "… where right hand side is")
+                  ):
+                      k -= 1
+                  if k >= 0 and frames[k][0].startswith(
                       "… while evaluating the condition of the assertion "
                   ):
                       return True
@@ -402,6 +446,19 @@ jobs:
                           return 1
                       drvs[name] = drv
               else:
+                  meta_ev = subprocess.run(
+                      ["nix", "flake", "metadata", "--json", "--no-write-lock-file", ref],
+                      capture_output=True,
+                      text=True,
+                  )
+                  self_out = ""
+                  if meta_ev.returncode == 0:
+                      try:
+                          meta_path = json.loads(meta_ev.stdout).get("path", "")
+                          if isinstance(meta_path, str) and meta_path.startswith("/nix/store/"):
+                              self_out = meta_path
+                      except json.JSONDecodeError:
+                          self_out = ""
                   for name in CHECKS:
                       ev = subprocess.run(
                           [
@@ -423,7 +480,7 @@ jobs:
                           drvs[name] = drv
                       else:
                           sys.stderr.write(ev.stderr)
-                          if is_verified_eval_assertion(ev.stderr):
+                          if is_verified_eval_assertion(ev.stderr, self_out):
                               eval_assertion_failed = True
                           else:
                               print(
