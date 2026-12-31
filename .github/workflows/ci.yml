@@ -150,13 +150,142 @@ jobs:
             .#checks.x86_64-linux.switch-timeouts \
             .#checks.x86_64-linux.switch-eval
 
+  negative:
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.changes.outputs.ci != 'true'
+      && (needs.changes.outputs.cargo == 'true' || needs.changes.outputs.nix == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.judge.outputs.result }}
+    steps:
+      - name: Install verified cn judge binary in isolated temp directory
+        id: tool
+        shell: bash
+        env:
+          CN_VERSION: "v0.4.3"
+          CN_SHA256: "3a698c574de80fcdc5010d96c523c40206bd8b4e7e770fecb5256fd99e335d8b"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          if [ "$arch" != "x86_64" ]; then
+            echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
+            exit 1
+          fi
+          work="$RUNNER_TEMP/conary-judge-tool"
+          rm -rf "$work"
+          mkdir -p "$work"
+          stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+          archive="${stem}.tar.gz"
+          url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            -o "$work/$archive" "$url"
+          printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+          tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+          install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+          rm -f "$work/$archive"
+          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
+      - name: Checkout candidate git history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify Rust toolchain
+        working-directory: crates
+        run: rustup show active-toolchain
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.nixos.org
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'crates/Cargo.lock', 'patches/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 4G
+          save: false
+      - name: Plan and judge mixed Cargo + Nix negative run
+        id: judge
+        shell: bash
+        env:
+          CN_BIN: ${{ steps.tool.outputs.cn }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/conary-negative"
+          rm -rf "$work"
+          mkdir -p "$work"
+          cat > "$work/run-nix.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          ref="path:${CONARY_TREE_DIR}"
+          nix build --no-link -L \
+            "${ref}#checks.x86_64-linux.standalone-health" \
+            "${ref}#checks.x86_64-linux.standalone-undo" \
+            "${ref}#checks.x86_64-linux.standalone-switch" \
+            "${ref}#checks.x86_64-linux.standalone-notify" \
+            "${ref}#checks.x86_64-linux.standalone-robot" \
+            "${ref}#checks.x86_64-linux.standalone-ops" \
+            "${ref}#checks.x86_64-linux.standalone-toolbox" \
+            "${ref}#checks.x86_64-linux.standalone-browser" \
+            "${ref}#checks.x86_64-linux.standalone-heartbeat" \
+            "${ref}#checks.x86_64-linux.standalone-backup" \
+            "${ref}#checks.x86_64-linux.standalone-github" \
+            "${ref}#checks.x86_64-linux.standalone-rust-cache" \
+            "${ref}#checks.x86_64-linux.standalone-cpu" \
+            "${ref}#checks.x86_64-linux.example" \
+            "${ref}#checks.x86_64-linux.boot-config" \
+            "${ref}#checks.x86_64-linux.health-config" \
+            "${ref}#checks.x86_64-linux.notify-config" \
+            "${ref}#checks.x86_64-linux.robot-config" \
+            "${ref}#checks.x86_64-linux.rustc-wrapper-config" \
+            "${ref}#checks.x86_64-linux.tool-configs" \
+            "${ref}#checks.x86_64-linux.package-aliases" \
+            "${ref}#checks.x86_64-linux.projects-dir" \
+            "${ref}#checks.x86_64-linux.one-git" \
+            "${ref}#checks.x86_64-linux.git-token-url" \
+            "${ref}#checks.x86_64-linux.cpu" \
+            "${ref}#checks.x86_64-linux.heartbeat" \
+            "${ref}#checks.x86_64-linux.switch-timeouts" \
+            "${ref}#checks.x86_64-linux.switch-eval"
+          EOF
+          chmod 0755 "$work/run-nix.sh"
+          repo="$(pwd)"
+          "$CN_BIN" attest prepare-negative --repo "$repo" --base "$BASE" --head "$HEAD" > "$work/plan.json"
+          "$CN_BIN" attest judge-negative \
+            --plan "$work/plan.json" \
+            --repo "$repo" \
+            --cargo \
+            --extra-run "$work/run-nix.sh" > "$work/result.txt"
+          result="$(tr -d '[:space:]' < "$work/result.txt")"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          test "$result" = "fail" || test "$result" = "none"
+
   attest:
     needs: [changes, cargo, nix]
-    if: always() && needs.cargo.result == 'success' && needs.nix.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
+    if: always() && needs.cargo.result == 'success' && needs.nix.result == 'success' && (github.event_name == 'push' || (needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository))
     permissions:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@6e0975ae52694259fb6b02d8b71e815b313f63b2 # v0.4.0
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
     with:
       jobs: ${{ toJSON(needs) }}
+
+  attest-negative:
+    needs: [changes, negative]
+    if: always() && github.event_name == 'pull_request' && needs.negative.result == 'success' && needs.changes.outputs.ci != 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@e8ce8d0956328990b1bff914dd4435389c4982eb # v0.4.3
+    with:
+      jobs: ${{ toJSON(needs) }}
+      negative-result: ${{ needs.negative.outputs.result }}
+      negative-check: "cargo test --workspace --locked --no-fail-fast + nix checks"
