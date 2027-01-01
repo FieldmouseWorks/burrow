@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "76ggjfsfcndpeamhejxhjx284f",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "burrow"
+  },
+  "pr": 2071,
+  "url": "https://github.com/FieldmouseWorks/burrow/pull/2071",
+  "summary": "ci: remove Conary gate, negative judge, and attestation workflows",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "90877ca855717fabc25099e057415aa7c687b6c16941170309eb17829dbd7704",
+    "before": "58648e23ac8629e315e25028e1afcad819648ae1",
+    "after": "20ecfb696b2411af74d1bc9cde4f5c62a1c94657",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798767055000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163850/job/164332413947"
+    },
+    {
+      "kind": "ci",
+      "check": "nix",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163850/job/164332413919"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163850/job/164332349513"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163848/job/164332349475"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#2071)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163848"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#2071)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163848"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#2071)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163848"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#2071)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069163848"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069215380"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/burrow/actions/runs/53069496282"
+    }
+  ]
+}
